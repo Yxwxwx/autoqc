@@ -1,0 +1,20 @@
+build/
+out/
+/compile_commands.json
+__pycache__/
+
+.vscode/
+.agents/
+.codex/
+.claude/
+.aws/
+.cache/
+.DS_Store
+
+*.pdf
+*.docx
+*.xlsx
+
+# for debug
+plan/
+tmp/

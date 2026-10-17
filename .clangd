@@ -1,0 +1,34 @@
+# AutoQC: editor diagnostics and indexing (clangd 17+).
+# The compilation database is authoritative for includes, macros and the driver.
+# Keep machine-specific compiler paths out of this repository.
+CompileFlags:
+  CompilationDatabase: Ancestors
+
+Index:
+  Background: Build
+
+Diagnostics:
+  UnusedIncludes: Strict
+  MissingIncludes: Strict
+  ClangTidy:
+    # Run every enabled check, including checks with unknown or slow timing.
+    FastCheckFilter: None
+
+Completion:
+  AllScopes: Yes
+
+InlayHints:
+  Enabled: Yes
+  ParameterNames: Yes
+  DeducedTypes: Yes
+  Designators: Yes
+  BlockEnd: No
+  TypeNameLimit: 32
+
+---
+# C++20 baseline, including fallback for standalone files without a database.
+# C translation units (including vendored C libraries) are not affected.
+If:
+  PathMatch: '.*\.(cc|cpp|cxx|h|hh|hpp|hxx|ixx|cppm)$'
+CompileFlags:
+  Add: [-std=c++20]

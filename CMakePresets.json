@@ -1,0 +1,94 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "core-only",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/tmp/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_COMPILER": "$env{CC}",
+        "CMAKE_CXX_COMPILER": "$env{CXX}",
+        "CMAKE_INSTALL_PREFIX": "${sourceDir}/tmp/sdk-${presetName}",
+        "BUILD_TESTING": "ON"
+      }
+    },
+    {
+      "name": "native-release",
+      "inherits": "core-only",
+      "cacheVariables": {
+        "AUTOQC_THREAD_BACKEND": "OpenMP",
+        "AUTOQC_ENABLE_MPI": "ON",
+        "AUTOQC_ENABLE_STORAGE": "ON",
+        "AUTOQC_ENABLE_NUMERICS": "ON",
+        "AUTOQC_NUMERICS_BACKEND": "MKL"
+      }
+    },
+    {
+      "name": "native-debug",
+      "inherits": "native-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "core-only",
+      "configurePreset": "core-only",
+      "jobs": 1
+    },
+    {
+      "name": "native-release",
+      "configurePreset": "native-release",
+      "jobs": 1
+    },
+    {
+      "name": "native-debug",
+      "configurePreset": "native-debug",
+      "jobs": 1
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "core-only",
+      "configurePreset": "core-only",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "jobs": 1
+      }
+    },
+    {
+      "name": "native-release",
+      "configurePreset": "native-release",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "jobs": 1
+      },
+      "filter": {
+        "exclude": {
+          "label": "mpi"
+        }
+      }
+    },
+    {
+      "name": "native-debug",
+      "configurePreset": "native-debug",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "jobs": 1
+      },
+      "filter": {
+        "exclude": {
+          "label": "mpi"
+        }
+      }
+    }
+  ]
+}

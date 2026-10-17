@@ -1,0 +1,382 @@
+// Native microkernels adapted from the user's tmp_backend/blas.hpp and
+// wick_qc (Apache-2.0; docs/wick_qc.LICENSE). Extended to N/T/C and beta.
+#ifndef AUTOQC_BLAS_HPP
+#define AUTOQC_BLAS_HPP
+#include <algorithm>
+#include <cmath>
+#include <complex>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <string_view>
+#include <type_traits>
+#if defined(AUTOQC_USE_MKL)
+#include <mkl_cblas.h>
+#include <mkl_service.h>
+static_assert(sizeof(MKL_INT) == 4, "autoqc requires LP64 MKL");
+#elif defined(AUTOQC_USE_CBLAS)
+#include <cblas.h>
+#endif
+namespace autoqc {
+enum class BlasBackend : std::uint8_t { kNative, kMkl, kOpenBlas, kCblas };
+enum class BlasThreadBackend : std::uint8_t {
+  kUnknown,
+  kSerial,
+  kPthreads,
+  kOpenMp
+};
+enum class BlasSupport : std::uint8_t { kUnknown, kSupported, kUnsupported };
+struct BlasCapabilities {
+  BlasBackend backend = BlasBackend::kCblas;
+  BlasThreadBackend threading = BlasThreadBackend::kUnknown;
+  bool local_thread_override = false;
+  BlasSupport concurrent_calls = BlasSupport::kUnknown;
+  int fixed_threads = 0;  // Zero means unknown or a thread-local override.
+  static constexpr std::size_t kIntegerLimit =
+      static_cast<std::size_t>(std::numeric_limits<int>::max());
+  constexpr bool SupportsThreads(int threads) const {
+    return threads > 0 && (local_thread_override || threads == fixed_threads);
+  }
+  constexpr std::string_view Name() const {
+    switch (backend) {
+      case BlasBackend::kNative:
+        return "native";
+      case BlasBackend::kMkl:
+        return "MKL";
+      case BlasBackend::kOpenBlas:
+        return "OpenBLAS";
+      case BlasBackend::kCblas:
+        return "unknown CBLAS";
+    }
+    return "unknown";
+  }
+};
+// Describes the linked SDK contract without querying mutable vendor state.
+constexpr BlasCapabilities ConfiguredBlasCapabilities() {
+#if defined(AUTOQC_USE_MKL)
+#if defined(AUTOQC_BLAS_THREADED)
+  return {BlasBackend::kMkl, BlasThreadBackend::kOpenMp, true,
+          BlasSupport::kSupported, 0};
+#else
+  return {BlasBackend::kMkl, BlasThreadBackend::kSerial, false,
+          BlasSupport::kSupported, 1};
+#endif
+#elif defined(AUTOQC_USE_OPENBLAS)
+  BlasCapabilities result{BlasBackend::kOpenBlas, BlasThreadBackend::kUnknown,
+                          false, BlasSupport::kUnknown, 0};
+#if defined(AUTOQC_OPENBLAS_SERIAL)
+  result.threading = BlasThreadBackend::kSerial;
+  result.fixed_threads = 1;
+#endif
+#if defined(AUTOQC_OPENBLAS_CONCURRENT)
+  result.concurrent_calls = BlasSupport::kSupported;
+#endif
+  return result;
+#elif defined(AUTOQC_USE_CBLAS)
+  return {BlasBackend::kCblas, BlasThreadBackend::kUnknown, false,
+          BlasSupport::kUnknown, 0};
+#else
+  return {BlasBackend::kNative, BlasThreadBackend::kSerial, false,
+          BlasSupport::kSupported, 1};
+#endif
+}
+// Call during serialized host initialization: OpenBLAS's config query uses a
+// shared vendor buffer. Snapshot once; never query this from numerical workers.
+inline BlasCapabilities GetBlasCapabilities() {
+  auto result = ConfiguredBlasCapabilities();
+#if defined(AUTOQC_USE_OPENBLAS)
+  const int parallel = openblas_get_parallel();
+  result.threading = parallel == 0   ? BlasThreadBackend::kSerial
+                     : parallel == 1 ? BlasThreadBackend::kPthreads
+                     : parallel == 2 ? BlasThreadBackend::kOpenMp
+                                     : BlasThreadBackend::kUnknown;
+  result.fixed_threads = openblas_get_num_threads();
+  const char* config = openblas_get_config();
+  result.concurrent_calls =
+      config && std::string_view(config).find("USE_LOCKING") !=
+                    std::string_view::npos
+          ? BlasSupport::kSupported
+          : BlasSupport::kUnknown;
+#endif
+  return result;
+}
+constexpr bool BlasCapabilitiesCompatible(const BlasCapabilities& requested) {
+  const auto known = ConfiguredBlasCapabilities();
+  return requested.backend == known.backend &&
+         requested.threading <= BlasThreadBackend::kOpenMp &&
+         requested.concurrent_calls <= BlasSupport::kUnsupported &&
+         requested.local_thread_override == known.local_thread_override &&
+         requested.fixed_threads >= 0 &&
+         (!requested.local_thread_override || requested.fixed_threads == 0) &&
+         (requested.threading != BlasThreadBackend::kSerial ||
+          requested.fixed_threads == 1) &&
+         (known.threading == BlasThreadBackend::kUnknown ||
+          requested.threading == known.threading) &&
+         (!known.fixed_threads ||
+          requested.fixed_threads == known.fixed_threads);
+}
+template <class T>
+constexpr BlasCapabilities BlasCapabilitiesFor(
+    BlasCapabilities configured = ConfiguredBlasCapabilities()) {
+  if constexpr (std::is_same_v<T, float> || std::is_same_v<T, double> ||
+                std::is_same_v<T, std::complex<float>> ||
+                std::is_same_v<T, std::complex<double>>) {
+    return configured;
+  } else {
+    // BlasGemm uses the serial native fallback for these types.
+    return {BlasBackend::kNative, BlasThreadBackend::kSerial, false,
+            BlasSupport::kSupported, 1};
+  }
+}
+// MKL's override is thread-local and restored; no process-wide thread mutation.
+class BlasThreadScope {
+ public:
+  explicit BlasThreadScope(int threads) noexcept {
+#if defined(AUTOQC_BLAS_THREADED) && defined(AUTOQC_USE_MKL)
+    if (threads > 0) {
+      previous_ = mkl_set_num_threads_local(threads);
+      applied_ = true;
+    }
+#else
+    (void)threads;
+#endif
+  }
+  ~BlasThreadScope() {
+#if defined(AUTOQC_BLAS_THREADED) && defined(AUTOQC_USE_MKL)
+    if (applied_) {
+      mkl_set_num_threads_local(previous_);
+    }
+#endif
+  }
+  BlasThreadScope(const BlasThreadScope&) = delete;
+  BlasThreadScope& operator=(const BlasThreadScope&) = delete;
+  bool IsApplied() const noexcept {
+    return applied_;
+  }
+
+ private:
+  bool applied_ = false;
+#if defined(AUTOQC_BLAS_THREADED) && defined(AUTOQC_USE_MKL)
+  int previous_ = 0;
+#endif
+};
+enum class BlasOperation : std::uint8_t { kNone, kTranspose, kAdjoint };
+#if defined(__clang__)
+#define AUTOQC_BLAS_UNROLL _Pragma("clang loop unroll(full)")
+#elif defined(__GNUC__)
+#define AUTOQC_BLAS_UNROLL _Pragma("GCC unroll 4")
+#else
+#define AUTOQC_BLAS_UNROLL
+#endif
+#if defined(_MSC_VER)
+#define AUTOQC_BLAS_RESTRICT __restrict
+#elif defined(__GNUC__) || defined(__clang__)
+#define AUTOQC_BLAS_RESTRICT __restrict__
+#else
+#define AUTOQC_BLAS_RESTRICT
+#endif
+
+// Independent output lanes preserve each dot product's reduction order.
+template <class T, BlasOperation op_a, BlasOperation op_b, std::size_t rows,
+          std::size_t cols>
+inline void BlasNativeGemmTile(std::size_t k, T alpha,
+                               const T* AUTOQC_BLAS_RESTRICT a, std::size_t lda,
+                               const T* AUTOQC_BLAS_RESTRICT b, std::size_t ldb,
+                               T beta, T* AUTOQC_BLAS_RESTRICT c,
+                               std::size_t ldc) {
+  using Real =
+      std::conditional_t<std::is_arithmetic_v<T>, T, decltype(std::real(T{}))>;
+  Real real[rows * cols]{}, imag[rows * cols]{};
+  for (std::size_t q = 0; q < k; ++q) {
+    AUTOQC_BLAS_UNROLL
+    for (std::size_t j = 0; j < cols; ++j) {
+      T right = b[op_b == BlasOperation::kNone ? q * ldb + j : j * ldb + q];
+      if constexpr (!std::is_arithmetic_v<T> &&
+                    op_b == BlasOperation::kAdjoint) {
+        right = std::conj(right);
+      }
+      AUTOQC_BLAS_UNROLL
+      for (std::size_t i = 0; i < rows; ++i) {
+        T left = a[op_a == BlasOperation::kNone ? i * lda + q : q * lda + i];
+        if constexpr (!std::is_arithmetic_v<T> &&
+                      op_a == BlasOperation::kAdjoint) {
+          left = std::conj(left);
+        }
+        if constexpr (std::is_arithmetic_v<T>) {
+          real[j * rows + i] += left * right;
+        } else {
+          Real re = left.real() * right.real() - left.imag() * right.imag();
+          Real im = left.real() * right.imag() + left.imag() * right.real();
+          real[j * rows + i] += re;
+          imag[j * rows + i] += im;
+        }
+      }
+    }
+  }
+  AUTOQC_BLAS_UNROLL
+  for (std::size_t i = 0; i < rows; ++i) {
+    AUTOQC_BLAS_UNROLL
+    for (std::size_t j = 0; j < cols; ++j) {
+      const T sum = [&] {
+        if constexpr (std::is_arithmetic_v<T>) {
+          return T(real[j * rows + i]);
+        } else {
+          // A product needing complex infinity recovery makes both sums NaN.
+          // Recompute only that dot product; ordinary lanes stay vectorizable.
+          if (std::isnan(real[j * rows + i]) &&
+              std::isnan(imag[j * rows + i])) {
+            T value{};
+            for (std::size_t q = 0; q < k; ++q) {
+              T left =
+                  a[op_a == BlasOperation::kNone ? i * lda + q : q * lda + i];
+              T right =
+                  b[op_b == BlasOperation::kNone ? q * ldb + j : j * ldb + q];
+              if constexpr (op_a == BlasOperation::kAdjoint) {
+                left = std::conj(left);
+              }
+              if constexpr (op_b == BlasOperation::kAdjoint) {
+                right = std::conj(right);
+              }
+              value += left * right;
+            }
+            return value;
+          }
+          return T(real[j * rows + i], imag[j * rows + i]);
+        }
+      }();
+      c[i * ldc + j] =
+          beta == T{} ? alpha * sum : alpha * sum + beta * c[i * ldc + j];
+    }
+  }
+}
+
+template <class T, BlasOperation op_a, BlasOperation op_b>
+inline void BlasNativeGemm(std::size_t m, std::size_t n, std::size_t k, T alpha,
+                           const T* a, std::size_t lda, const T* b,
+                           std::size_t ldb, T beta, T* c, std::size_t ldc) {
+  const auto columns = [&]<std::size_t cols>(std::size_t j) {
+    const auto tile = [&]<std::size_t rows>(std::size_t i) {
+      BlasNativeGemmTile<T, op_a, op_b, rows, cols>(
+          k, alpha, a + (op_a == BlasOperation::kNone ? i * lda : i), lda,
+          b + (op_b == BlasOperation::kNone ? j : j * ldb), ldb, beta,
+          c + i * ldc + j, ldc);
+    };
+    std::size_t i = 0;
+    for (; i + 4 <= m; i += 4) {
+      tile.template operator()<4>(i);
+    }
+    if (i + 2 <= m) {
+      tile.template operator()<2>(i);
+      i += 2;
+    }
+    if (i < m) {
+      tile.template operator()<1>(i);
+    }
+  };
+  std::size_t j = 0;
+  for (; j + 4 <= n; j += 4) {
+    columns.template operator()<4>(j);
+  }
+  if (j + 2 <= n) {
+    columns.template operator()<2>(j);
+    j += 2;
+  }
+  if (j < n) {
+    columns.template operator()<1>(j);
+  }
+}
+#undef AUTOQC_BLAS_UNROLL
+#undef AUTOQC_BLAS_RESTRICT
+
+// Row-major C = alpha op(A) op(B) + beta C. C must not overlap A or B;
+// the read-only inputs may alias. No physical transpose or heap workspace.
+// False rejects dimensions before writing; no allocation or thread-policy
+// changes.
+template <class T>
+bool BlasGemm(BlasOperation op_a, BlasOperation op_b, std::size_t m,
+              std::size_t n, std::size_t k, T alpha, const T* a,
+              std::size_t lda, const T* b, std::size_t ldb, T beta, T* c,
+              std::size_t ldc) {
+  const auto valid = [](BlasOperation op) {
+    return op == BlasOperation::kNone || op == BlasOperation::kTranspose ||
+           op == BlasOperation::kAdjoint;
+  };
+  if (!valid(op_a) || !valid(op_b)) {
+    return false;
+  }
+  if (m == 0 || n == 0) {
+    return true;
+  }
+  constexpr auto limit =
+      static_cast<std::size_t>(std::numeric_limits<int>::max());
+  if (m > limit || n > limit || k > limit || lda > limit || ldb > limit ||
+      ldc > limit || ldc < n || !c) {
+    return false;
+  }
+  if (alpha == T{} || k == 0) {
+    for (std::size_t i = 0; i < m; ++i) {
+      for (std::size_t j = 0; j < n; ++j) {
+        c[i * ldc + j] = beta == T{} ? T{} : beta * c[i * ldc + j];
+      }
+    }
+    return true;
+  }
+  if (!a || !b || lda < (op_a == BlasOperation::kNone ? k : m) ||
+      ldb < (op_b == BlasOperation::kNone ? n : k)) {
+    return false;
+  }
+#if defined(AUTOQC_USE_CBLAS) || defined(AUTOQC_USE_MKL)
+  const auto operation = [](BlasOperation op) {
+    return op == BlasOperation::kNone        ? CblasNoTrans
+           : op == BlasOperation::kTranspose ? CblasTrans
+                                             : CblasConjTrans;
+  };
+  if constexpr (std::is_same_v<T, double>) {
+    cblas_dgemm(CblasRowMajor, operation(op_a), operation(op_b), m, n, k, alpha,
+                a, lda, b, ldb, beta, c, ldc);
+    return true;
+  } else if constexpr (std::is_same_v<T, float>) {
+    cblas_sgemm(CblasRowMajor, operation(op_a), operation(op_b), m, n, k, alpha,
+                a, lda, b, ldb, beta, c, ldc);
+    return true;
+  } else if constexpr (std::is_same_v<T, std::complex<double>>) {
+    cblas_zgemm(CblasRowMajor, operation(op_a), operation(op_b), m, n, k,
+                &alpha, a, lda, b, ldb, &beta, c, ldc);
+    return true;
+  } else if constexpr (std::is_same_v<T, std::complex<float>>) {
+    cblas_cgemm(CblasRowMajor, operation(op_a), operation(op_b), m, n, k,
+                &alpha, a, lda, b, ldb, &beta, c, ldc);
+    return true;
+  }
+#endif
+  const auto dispatch = [&]<BlasOperation operation_a>() {
+    switch (op_b) {
+      case BlasOperation::kNone:
+        BlasNativeGemm<T, operation_a, BlasOperation::kNone>(
+            m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
+        break;
+      case BlasOperation::kTranspose:
+        BlasNativeGemm<T, operation_a, BlasOperation::kTranspose>(
+            m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
+        break;
+      case BlasOperation::kAdjoint:
+        BlasNativeGemm<T, operation_a, BlasOperation::kAdjoint>(
+            m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
+        break;
+    }
+  };
+  switch (op_a) {
+    case BlasOperation::kNone:
+      dispatch.template operator()<BlasOperation::kNone>();
+      break;
+    case BlasOperation::kTranspose:
+      dispatch.template operator()<BlasOperation::kTranspose>();
+      break;
+    case BlasOperation::kAdjoint:
+      dispatch.template operator()<BlasOperation::kAdjoint>();
+      break;
+  }
+  return true;
+}
+}  // namespace autoqc
+#endif  // AUTOQC_BLAS_HPP

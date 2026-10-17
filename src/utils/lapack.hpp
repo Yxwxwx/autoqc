@@ -1,0 +1,203 @@
+// LAPACKE provider boundary; least-squares conventions follow wick_qc
+// (Apache-2.0; docs/wick_qc.LICENSE). All matrices here are column-major.
+#ifndef AUTOQC_LAPACK_HPP
+#define AUTOQC_LAPACK_HPP
+
+#include <algorithm>
+#include <cmath>
+#include <complex>
+#include <cstddef>
+#include <limits>
+#include <span>
+#include <type_traits>
+#if defined(AUTOQC_USE_MKL)
+#include <mkl_lapacke.h>
+#elif defined(AUTOQC_USE_CBLAS)
+#include <lapacke.h>
+#endif
+
+namespace autoqc {
+template <class T>
+concept LapackScalar =
+    std::is_same_v<T, double> || std::is_same_v<T, std::complex<double>>;
+inline constexpr int kLapackUnavailable = -10000;
+inline constexpr int kLapackInvalidWorkspace = -10001;
+struct LapackWorkspaceSize {
+  std::size_t scalar = 0, real = 0, integer = 0;
+  int info = 0;
+};
+template <LapackScalar T>
+struct LapackWorkspace {
+  std::span<T> scalar;
+  std::span<double> real;
+  std::span<int> integer;
+};
+
+#if defined(AUTOQC_USE_MKL) || defined(AUTOQC_USE_CBLAS)
+static_assert(std::is_same_v<lapack_int, int> && sizeof(lapack_int) == 4,
+              "autoqc requires LP64 LAPACKE");
+// Provider complex types have the documented interleaved double ABI. Keep the
+// cast at this C boundary; do not dereference the foreign type in C++ code.
+#if defined(AUTOQC_USE_MKL)
+using LapackComplex = lapack_complex_double;
+#else
+using LapackComplex = decltype(lapack_make_complex_double(0., 0.));
+#endif
+inline LapackComplex* LapackPointer(std::complex<double>* pointer) {
+  static_assert(sizeof(LapackComplex) == sizeof(std::complex<double>));
+  static_assert(alignof(LapackComplex) <= alignof(std::complex<double>));
+  return reinterpret_cast<LapackComplex*>(pointer);
+}
+#endif
+
+// Raw _work entry points: caller validates dimensions, buffer capacities and
+// disjointness. Query mode (-1) only needs one scalar per pointer. No
+// high-level LAPACKE allocation or row-major conversion; vendor internal memory
+// is external.
+template <LapackScalar T>
+int LapackEigh(int n, T* a, double* values, T* work, int lwork, double* real) {
+#if defined(AUTOQC_USE_MKL) || defined(AUTOQC_USE_CBLAS)
+  const int lda = std::max(1, n);
+  if constexpr (std::is_same_v<T, double>) {
+    (void)real;
+    return LAPACKE_dsyev_work(LAPACK_COL_MAJOR, 'V', 'L', n, a, lda, values,
+                              work, lwork);
+  } else {
+    return LAPACKE_zheev_work(LAPACK_COL_MAJOR, 'V', 'L', n, LapackPointer(a),
+                              lda, values, LapackPointer(work), lwork, real);
+  }
+#else
+  (void)n;
+  (void)a;
+  (void)values;
+  (void)work;
+  (void)lwork;
+  (void)real;
+  return kLapackUnavailable;
+#endif
+}
+template <LapackScalar T>
+int LapackSvd(int m, int n, T* a, double* values, T* u, T* vh, T* work,
+              int lwork, double* real) {
+#if defined(AUTOQC_USE_MKL) || defined(AUTOQC_USE_CBLAS)
+  const int lda = std::max(1, m), ldvh = std::max(1, std::min(m, n));
+  if constexpr (std::is_same_v<T, double>) {
+    (void)real;
+    return LAPACKE_dgesvd_work(LAPACK_COL_MAJOR, 'S', 'S', m, n, a, lda, values,
+                               u, lda, vh, ldvh, work, lwork);
+  } else {
+    return LAPACKE_zgesvd_work(LAPACK_COL_MAJOR, 'S', 'S', m, n,
+                               LapackPointer(a), lda, values, LapackPointer(u),
+                               lda, LapackPointer(vh), ldvh,
+                               LapackPointer(work), lwork, real);
+  }
+#else
+  (void)m;
+  (void)n;
+  (void)a;
+  (void)values;
+  (void)u;
+  (void)vh;
+  (void)work;
+  (void)lwork;
+  (void)real;
+  return kLapackUnavailable;
+#endif
+}
+template <LapackScalar T>
+int LapackSolve(int n, int nrhs, T* a, T* b, int* pivots) {
+#if defined(AUTOQC_USE_MKL) || defined(AUTOQC_USE_CBLAS)
+  const int lda = std::max(1, n);
+  int info;
+  if constexpr (std::is_same_v<T, double>) {
+    info = LAPACKE_dgetrf_work(LAPACK_COL_MAJOR, n, n, a, lda, pivots);
+    return info ? info
+                : LAPACKE_dgetrs_work(LAPACK_COL_MAJOR, 'N', n, nrhs, a, lda,
+                                      pivots, b, lda);
+  } else {
+    info = LAPACKE_zgetrf_work(LAPACK_COL_MAJOR, n, n, LapackPointer(a), lda,
+                               pivots);
+    return info ? info
+                : LAPACKE_zgetrs_work(LAPACK_COL_MAJOR, 'N', n, nrhs,
+                                      LapackPointer(a), lda, pivots,
+                                      LapackPointer(b), lda);
+  }
+#else
+  (void)n;
+  (void)nrhs;
+  (void)a;
+  (void)b;
+  (void)pivots;
+  return kLapackUnavailable;
+#endif
+}
+
+inline bool LapackWorkLength(double value) {
+  return std::isfinite(value) && value >= 1 &&
+         value <= std::numeric_limits<int>::max();
+}
+template <LapackScalar T>
+LapackWorkspaceSize LapackEighWorkspace(std::size_t n, bool optimal = true) {
+  if (n == 0) {
+    return {};
+  }
+  if (n > static_cast<std::size_t>(std::numeric_limits<int>::max()) / 3) {
+    return {0, 0, 0, kLapackInvalidWorkspace};
+  }
+  LapackWorkspaceSize size{
+      std::is_same_v<T, double> ? std::max(std::size_t{1}, 3 * n - 1)
+                                : std::max(std::size_t{1}, 2 * n - 1),
+      std::is_same_v<T, double> ? 0 : std::max(std::size_t{1}, 3 * n - 2)};
+  if (optimal) {
+    T a{}, work{};
+    double values{}, real{};
+    size.info = LapackEigh(static_cast<int>(n), &a, &values, &work, -1, &real);
+    if (!size.info && !LapackWorkLength(std::real(work))) {
+      size.info = kLapackInvalidWorkspace;
+    }
+    if (!size.info) {
+      size.scalar =
+          std::max(size.scalar, std::size_t(std::ceil(std::real(work))));
+    }
+  }
+  return size;
+}
+template <LapackScalar T>
+LapackWorkspaceSize LapackSvdWorkspace(std::size_t m, std::size_t n,
+                                       bool optimal = true) {
+  if (m > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
+      n > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+    return {0, 0, 0, kLapackInvalidWorkspace};
+  }
+  const auto r = std::min(m, n);
+  if (!r) {
+    return {};
+  }
+  const double rank = static_cast<double>(r);
+  const double longest = static_cast<double>(std::max(m, n));
+  const double minimum = std::is_same_v<T, double>
+                             ? std::max(3. * rank + longest, 5. * rank)
+                             : 2. * rank + longest;
+  if (!LapackWorkLength(minimum) ||
+      5. * rank > std::numeric_limits<int>::max()) {
+    return {0, 0, 0, kLapackInvalidWorkspace};
+  }
+  LapackWorkspaceSize size{static_cast<std::size_t>(minimum),
+                           std::is_same_v<T, double> ? 0 : 5 * r};
+  if (optimal) {
+    T a{}, u{}, vh{}, work{};
+    double values{}, real{};
+    size.info = LapackSvd(static_cast<int>(m), static_cast<int>(n), &a, &values,
+                          &u, &vh, &work, -1, &real);
+    if (!size.info && !LapackWorkLength(std::real(work))) {
+      size.info = kLapackInvalidWorkspace;
+    }
+    if (!size.info) {
+      size.scalar =
+          std::max(size.scalar, std::size_t(std::ceil(std::real(work))));
+    }
+  }
+  return size;
+}
+}  // namespace autoqc
+#endif  // AUTOQC_LAPACK_HPP

@@ -1,0 +1,101 @@
+# AutoQC C++20: correctness first, then performance and Google naming.
+# Keep lint practical for allocation, SIMD, tensor and template-heavy kernels.
+InheritParentConfig: false
+
+Checks: >
+  -*,
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-unchecked-optional-access,
+  clang-analyzer-*,
+  cppcoreguidelines-slicing,
+  cppcoreguidelines-special-member-functions,
+  cppcoreguidelines-virtual-class-destructor,
+  google-*,
+  -google-objc-*,
+  -google-readability-todo,
+  performance-*,
+  modernize-avoid-bind,
+  modernize-make-shared,
+  modernize-make-unique,
+  modernize-use-default-member-init,
+  modernize-use-emplace,
+  modernize-use-equals-default,
+  modernize-use-nullptr,
+  modernize-use-override,
+  modernize-use-transparent-functors,
+  modernize-use-using,
+  readability-identifier-naming,
+  readability-inconsistent-declaration-parameter-name,
+  readability-misleading-indentation,
+  readability-redundant-*,
+  readability-simplify-boolean-expr,
+  readability-simplify-subscript-expr
+
+# Every enabled project check must pass, including style and performance.
+WarningsAsErrors: '*'
+
+# Header filters do not suppress diagnostics from explicitly analyzed .cpp files.
+HeaderFilterRegex: '(^|.*/)(src|unit_test)/.*'
+ExcludeHeaderFilterRegex: '(^|.*/)(tmp|build|build-[^/]*|third_party|external|vendor)/.*'
+SystemHeaders: false
+FormatStyle: file
+
+CheckOptions:
+  # A deliberate exception for non-copyable RAII resources (allocators, handles).
+  cppcoreguidelines-special-member-functions.AllowMissingMoveFunctions: 'true'
+  cppcoreguidelines-special-member-functions.AllowMissingMoveFunctionsWhenCopyIsDeleted: 'true'
+
+  # Google type/namespace conventions.
+  readability-identifier-naming.NamespaceCase: lower_case
+  readability-identifier-naming.ClassCase: CamelCase
+  readability-identifier-naming.StructCase: CamelCase
+  readability-identifier-naming.UnionCase: CamelCase
+  readability-identifier-naming.EnumCase: CamelCase
+  readability-identifier-naming.ConceptCase: CamelCase
+  readability-identifier-naming.TypeAliasCase: CamelCase
+  readability-identifier-naming.TypedefCase: CamelCase
+  readability-identifier-naming.TypeTemplateParameterCase: CamelCase
+  readability-identifier-naming.TemplateTemplateParameterCase: CamelCase
+  readability-identifier-naming.ValueTemplateParameterCase: lower_case
+  readability-identifier-naming.ValueTemplateParameterIgnoredRegexp: '^k[A-Z][A-Za-z0-9]*$'
+
+  # Google functions are PascalCase, except STL-compatible APIs and accessors.
+  readability-identifier-naming.FunctionCase: CamelCase
+  readability-identifier-naming.FunctionIgnoredRegexp: '^(main|swap|begin|end|cbegin|cend)$'
+  readability-identifier-naming.MethodCase: CamelCase
+  readability-identifier-naming.MethodIgnoredRegexp: '^(operator.*|begin|end|cbegin|cend|rbegin|rend|crbegin|crend|size|empty|data|front|back|at|swap|count|find|contains|shape|strides|rank|rows|cols|ndim|extent|get_[a-z0-9_]+|set_[a-z0-9_]+)$'
+
+  # Variables and parameters use snake_case; isolated math symbols may be capital.
+  readability-identifier-naming.VariableCase: lower_case
+  readability-identifier-naming.ParameterCase: lower_case
+  readability-identifier-naming.LocalVariableIgnoredRegexp: '^[A-Z]$'
+  readability-identifier-naming.ParameterIgnoredRegexp: '^[A-Z]$'
+  readability-identifier-naming.MemberCase: lower_case
+  readability-identifier-naming.ClassMemberCase: lower_case
+  readability-identifier-naming.ClassMemberSuffix: '_'
+  readability-identifier-naming.PrivateMemberCase: lower_case
+  readability-identifier-naming.PrivateMemberSuffix: '_'
+
+  # File-scope and static constants use kCamelCase. Local const/constexpr may
+  # follow either kCamelCase or snake_case (both allowed by Google).
+  readability-identifier-naming.GlobalConstantCase: CamelCase
+  readability-identifier-naming.GlobalConstantPrefix: 'k'
+  readability-identifier-naming.StaticConstantCase: CamelCase
+  readability-identifier-naming.StaticConstantPrefix: 'k'
+  readability-identifier-naming.ClassConstantCase: CamelCase
+  readability-identifier-naming.ClassConstantPrefix: 'k'
+  readability-identifier-naming.LocalConstantCase: lower_case
+  readability-identifier-naming.LocalConstantIgnoredRegexp: '^k[A-Z][A-Za-z0-9]*$'
+
+  readability-identifier-naming.EnumConstantCase: CamelCase
+  readability-identifier-naming.EnumConstantPrefix: 'k'
+  readability-identifier-naming.ScopedEnumConstantCase: CamelCase
+  readability-identifier-naming.ScopedEnumConstantPrefix: 'k'
+  readability-identifier-naming.MacroDefinitionCase: UPPER_CASE
+  readability-identifier-naming.MacroDefinitionPrefix: 'AUTOQC_'
+
+  # Fixed-width types (std::int64_t, etc.) instead of platform-dependent long.
+  google-runtime-int.SignedTypePrefix: 'int'
+  google-runtime-int.UnsignedTypePrefix: 'uint'
+  google-runtime-int.TypeSuffix: '_t'

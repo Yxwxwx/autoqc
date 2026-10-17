@@ -1,0 +1,26 @@
+# Shared editor whitespace policy; clang-format is authoritative for C++ layout.
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+indent_style = space
+insert_final_newline = true
+trim_trailing_whitespace = true
+
+[*.{cc,cpp,cxx,h,hh,hpp,hxx,ixx,cppm}]
+indent_size = 2
+tab_width = 2
+max_line_length = 80
+
+[*.{cmake,json,yaml,yml}]
+indent_size = 2
+
+[CMakeLists.txt]
+indent_size = 2
+
+[Makefile]
+indent_style = tab
+
+[*.md]
+trim_trailing_whitespace = false
