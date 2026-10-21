@@ -1,30 +1,25 @@
 # autoqc
 
-C++20 量子化学项目。当前实现是供后续科学方法复用的基础设施，尚不包含完整的
-量子化学计算方法。
+C++23 量子化学基础库，尚未实现完整的电子结构方法。
 
-## 代码布局
+## 功能
 
-- `src/utils/`：显式 allocator、NDArray、BLAS/LAPACK、内存规划、OpenMP/MPI、
-  HDF5、scratch 和 checkpoint；所有项目类型仍在 `autoqc` 命名空间。
-- `unit_test/utils/`：对应的 C++ 测试及可选 NumPy/h5py 互操作测试。
-- `cmake/`：可安装的 `autoqc::core` / `autoqc::native` 配置与依赖发现。
-- `docs/`：接口契约及注明验证范围的历史报告。
-- `tmp/`：被忽略的构建、安装、benchmark、临时探针及日志。
+- `src/utils/`：显式内存分配、NDArray/einsum、BLAS/LAPACK、xsimd、
+  OpenMP、可选 MPI 和 HDF5 scratch/checkpoint。
+- `src/mol/`：分子、基组、编译期 AO 尺寸查询及 AO 积分接口。
+- `src/mdgint/`：独立积分模块，支持 Cartesian、球谐和 spinor 积分；
+  项目还提供可选 libcint 后端。
 
-代码统一使用 `#include "utils/ndarray.hpp"` 等路径。安装后头文件位于
-`include/autoqc/utils/`；链接导出的 CMake target 即可沿用同样的 include。
-没有保留旧的根目录头文件转发层。
+## 依赖
 
-NDArray 优先提供本地及节点内 OpenMP 运算，MPI 显式用于跨节点。科学方法决定
-跨节点的数据分布和调度；MPI 支持不得牺牲本地性能，具体要求和当前验证缺口见
-[ndarray](docs/ndarray.md)。内存来源和工作区必须显式提供。
+- C++23 编译器（主工具链 Clang/LLVM 21.1.8）、CMake 3.28+、Ninja。
+- xsimd 14.3.0；测试使用 GoogleTest。
+- 按功能启用 LLVM libomp、MPI、HDF5、MKL LP64 或 OpenBLAS；mdgint 使用 MKL。
+- 普通 C++ SDK 和 CLI 不依赖 Python，配置时不自动下载依赖。
 
-## 构建与测试
+## 构建与使用
 
-需要 CMake 3.28+、C++20 编译器和 Ninja；构建测试还需要 GoogleTest。
-原生后端按选项查找 OpenMP、MPI、HDF5 及 MKL/OpenBLAS，不自动下载依赖。
-本集群的工具链由 `tools/dev-env.sh` 提供；其他环境可直接使用 CMake。
+本集群使用固定工具链；构建和数值测试在计算节点执行：
 
 ```sh
 tools/dev-env.sh cmake --preset core-only
@@ -33,7 +28,28 @@ tools/dev-env.sh ctest --preset core-only
 tools/dev-env.sh cmake --install tmp/core-only
 ```
 
-`native-release` / `native-debug` preset 启用原生后端，其默认测试仅运行本地项。
-在计算节点运行编译和数值测试，跨节点测试另行申请资源，每节点一个 MPI rank。
-测试分类、启动器配置与 Python 依赖见 [unit_test/README.md](unit_test/README.md)。
-编辑器和严格诊断配置见 [TOOLING.md](TOOLING.md)。
+用户输入是普通 C++，例如 `h2o.cpp`：
+
+```cpp
+#include <mol/mole_builder.hpp>
+#include <cstdio>
+
+int main() {
+  constexpr auto water = autoqc::Mole::Create()
+      .Atom("O", 0, 0, 0)
+      .Atom("H", 0, .757, .587)
+      .Atom("H", 0, -.757, .587)
+      .Basis("cc-pvdz");
+  static_assert(water.NumAOs(autoqc::AoRepresentation::kSpherical) == 24);
+  const auto mol = water.Build();
+  std::printf("natm=%zu nao=%zu\n", mol.NumAtoms(),
+              mol.NumAOs(autoqc::AoRepresentation::kSpherical));
+}
+```
+
+```sh
+tmp/sdk-core-only/bin/autoqc run h2o.cpp
+```
+
+详见 [Mole/SDK](docs/mol.md)、[NDArray/einsum](docs/ndarray.md)、
+[AO 积分](docs/gto-integrals.md)、[测试](unit_test/README.md)和[代码规范](TOOLING.md)。

@@ -3,7 +3,6 @@
 `checkpoint.hpp` 在现有 ScratchSession、HdfFile/Dataset 和 IOPlan 上提供多数组一致性
 检查点。一个 generation 的全部必需数组写入同一个 staging HDF5 文件，提交只替换
 一个正式文件名。NDArray 和数值 kernel 不增加 I/O 或分配逻辑。
-项目 B 的最终逐项验收与完整运行记录见 [交付报告](parallel_hdf5_report.md)。
 
 这里的“完整性”指完整写入状态及 schema/manifest 一致性：必需数组集合、完成
 标志、dtype、shape、generation 和布局经过校验。当前不计算或比对 payload checksum，
@@ -122,53 +121,4 @@ pack/POD 转换，metadata 校验打开的 dataset 同样使用配置的 chunk c
 `HdfFileState` 是逻辑 schema 状态，新增 ctor 参数默认 ordinary，不改变普通数据文件
 的用途。default HdfFile Open 不把 snapshot 或 staging 当作普通 state=0 文件。
 
-## SDK 示例与验证
-
-可编译的安装 SDK 示例在 `tmp/infrastructure-b/checkpoint-example/`，用 CMake
-`find_package(autoqc CONFIG REQUIRED COMPONENTS native)`，不直接包含源码树路径。
-同一算法准备真正分布式四维复数 contraction 和实数组，生成数值，计算、提交并以
-不同 tiling 读回；不在数值算法内编写 MPI、OMP、HDF5 调用或拼接路径。
-
-```sh
-tools/dev-env.sh cmake -S tmp/infrastructure-b/checkpoint-example \
-  -B tmp/infrastructure-b/checkpoint-example-hybrid -G Ninja \
-  -Dautoqc_DIR="$PWD/tmp/infrastructure-b/sdk-hybrid/lib/cmake/autoqc"
-tools/dev-env.sh cmake --build tmp/infrastructure-b/checkpoint-example-hybrid
-sbatch tmp/infrastructure-b/checkpoint-example.slurm
-```
-
-运行入口为 `checkpoint_example write ROOT PUBLICATION_TXT` 或
-`checkpoint_example read FORMAL_FILE`。driver 在四套 SDK 上构建，C++ 写出结果由
-独立 NumPy/h5py 验证；另生成不同 chunk 的 Python snapshot 交给 C++ 读取。
-当前记录为四种 SDK 全部通过，2 ranks 写、3/4 ranks 换 tiling 读取，另有 MPI 写/
-Serial 或 OpenMP 读，以及 Python 写/Serial 和 hybrid 读。结果见后文原始目录；
-不能只引用代码或旧阶段日志。
-
-输出记录准备/执行、compute/pack/payload/protocol/I/O 分段、计数、80B IO buffer、
-受控 heap peak 和 Linux process ru_maxrss。时间为 rank 最大值，分段可能重叠，不能
-相加当作 wall time；RSS 包含库、launcher/运行时历史，不等于受控 buffer 内存。
-这些是单次小型基础设施计时，OS page cache 未控制、立即读取可能为 warm cache；不据此
-声称物理磁盘带宽、可扩展性或相对其他框架的加速。
-
-## 当前通过记录（2026-10-17）
-
-Slurm `257795`（8 核，COMPLETED 0:0）四模式 145/153/158/166 CTest，GCC 与
-ASan/UBSan/LSan 各 13 项，HDF5-off 4 项；6 组 tidy、8 组 clangd 无项目诊断。
-首个 `257793` 的运行通过但因测试冗余转换诊断失败，修代码后重跑；`257794`
-覆盖相同功能，随后补齐 metadata dataset 的受控 chunk cache，最终记录采用 257795。
-
-`257797`（8 核，COMPLETED 0:0）从四套安装 SDK 构建同一示例，14 次写/读运行全部
-通过。四份 C++ snapshot 由独立 NumPy/h5py 核对，Python 创建的不同 chunk snapshot
-由 core 及 4 ranks×2 threads 的 hybrid 读取；示例格式/tidy/clangd 通过。前一个
-`257796` 的数值和 oracle 通过但 clangd 将仅在 generic callback 使用的静态函数报为
-未使用；改为算法所需的具体 callback 类型后重新构建、运行和检查，未抑制诊断。
-
-`257798`（两节点 cu02/cu03，总计 4 核）每 rank 6 项运行测试通过，包括失败保留
-旧完整 generation、13 dtype、四维/零尺寸/空 rank、跨 tiling 读取、缺少/损坏 manifest。
-每 rank 的 actual Parallel 测试明确 skip。`257799`（2 核）guarded MPIO 一组 tidy、
-4 个 TU syntax-only 通过；这些不是实际 MPIO 链接或运行。当前 HDF5 仍为 serial
-1.14.5 / thread-safe OFF，不能把 RootStreaming 的成功替代该未验证项。
-
-原始路径：`tmp/infrastructure-b/verify-B6-257795/`、
-`checkpoint-example-verify-257797/results/summary.json`、`two-nodes-B6-257798/`、
-`guard-B6-257799/`。四模式的十个安装头文件应与对应最终源码哈希一起核对。
+测试见 `unit_test/utils/checkpoint_test.cpp`。

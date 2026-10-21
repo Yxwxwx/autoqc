@@ -63,5 +63,4 @@ plan/资源描述符的别名。Get 拒绝不活跃或类型不匹配的 slot。
 最大所需对齐的 byte owner，也可使用调用方已拥有的对齐字节区域。动态 rank NDArray
 仍须借用稳定的 shape/stride 元数据，ModuleResources 不隐式创建或拥有这些元数据。
 
-可运行合成示例和本轮测量保存在 `tmp/infrastructure-a/`，成熟测试为
-`unit_test/utils/memory_plan_test.cpp`。没有新增 MPI/HDF5 依赖或科学工作流。
+测试见 `unit_test/utils/memory_plan_test.cpp`。

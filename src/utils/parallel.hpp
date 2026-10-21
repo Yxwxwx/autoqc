@@ -1,6 +1,10 @@
 #ifndef AUTOQC_PARALLEL_HPP
 #define AUTOQC_PARALLEL_HPP
 
+#if defined(AUTOQC_USE_HDF5)
+#include <H5public.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -24,9 +28,6 @@
 #endif
 #if defined(AUTOQC_USE_MPI)
 #include <mpi.h>
-#endif
-#if defined(AUTOQC_USE_HDF5)
-#include <hdf5.h>
 #endif
 
 namespace autoqc {

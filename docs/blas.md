@@ -73,8 +73,12 @@ MatmulInto 和 LAPACK Into 保留调用方管理 BLAS 线程的契约，不隐�
 其 raw backend 调用及第三方运行时开销须单独预算，不能把 workspace=0 解释为进程
 零 malloc 或 RSS 被 AutoQC 完整控制。
 
-本轮实际线程观测工具在 `tmp/infrastructure-a/thread-observer/`：BLAS 入口记录线程
-限制，LLVM OMPT 记录真实团队大小和嵌套团队乘积。验证 MKL 的 Serial/Outer/Inner，
-OpenBLAS locked serial 的 Serial/Outer，以及两者在已有 team/serialized region
-中的行为。OpenBLAS pthread/OpenMP 库内并行构建、未知 vendor、macOS/Windows/WASM
-运行情况未作实际验证，不据能力声明冒充通过。
+## LAPACK 与失败语义
+
+`utils/lapack.hpp` 接收 column-major 矩阵及显式工作区，实数与复数路径独立。
+常用分解、求解与特征值接口通过成熟后端执行；维数、leading dimension、LP64 范围、
+容量和非支持 alias 在调用前校验。底层分解可覆盖输入，数值失败不承诺回滚。
+高层 Into 调用与 workspace 查询位于 `ndarray.hpp`。workspace=0 仅表示不需要调用方
+临时区，不代表第三方库没有缓存或内部申请。
+
+测试见 `unit_test/utils/blas_test.cpp` 与 `unit_test/utils/lapack_test.cpp`。

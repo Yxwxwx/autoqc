@@ -88,20 +88,4 @@ rename/H5Fflush 不承诺断电持久性或一般分布式事务。
 OOM，在任何 staging 文件打开前匹配 dtype/rank/预算。原 Local 构造保持可用，两者
 共用数据执行和缓冲实现。
 
-当前代码验证：Slurm `257790`（8 核）四模式 CTest 为 144/152/155/163，HDF5-off
-3 项；4 组 clang-tidy、6 组 clangd 无项目诊断。初次 `257785` 的运行检查通过，但
-因无效目录句柄的 analyzer 诊断失败；补充显式句柄校验后重新验证，没有关闭检查。
-GCC/ASan/UBSan/LSan 的最终 12/12 验证采用 `257792`（4 核），所有相关 integration
-二进制均已按当前头文件重建，避免使用未重建目标的旧结果。
-
-两节点 `257791`（总计 4 核，cu02/cu03 各 1 rank）每 rank 的 8 个 Scratch 测试
-通过，覆盖 rank-local 隔离、共享 writer 为最后一个 rank、保留/清理、写/close/
-rename 前失败、旧文件可读及替换后的新数据。记录包含实际 CPU mask 和 allocation。
-Prepare 后登记和 block I/O 不申请上游 metadata，重复 Open/Close/Remove 的 heap
-live bytes 回到基线；Open 的有限路径申请和 HDF5 内部申请不冒充零分配。
-
-另外仅在 host 上强制 unsupported 分支编译运行了已安装 core SDK 的能力拒绝探针，
-不把它算作真实 WASM/Windows 验证。`257792` 的 guarded MPIO 三个 TU syntax-only
-和一组 tidy 也只是条件分支检查；真正 Parallel HDF5 仍因未安装而未验证。
-原始日志位于 `tmp/infrastructure-b/verify-B5-257790/`、`finish-B5-257792/` 和
-`two-nodes-B5-257791/`，复现入口为 `phase-B5.slurm`/`multinode-B5.slurm`。
+测试见 `unit_test/utils/scratch_test.cpp`。

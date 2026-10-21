@@ -1,7 +1,7 @@
-# AutoQC C++20 formatting: Google style with a small, stable override set.
+# AutoQC C++23 formatting: Google style with a small, stable override set.
 BasedOnStyle: Google
 Language: Cpp
-Standard: c++20
+Standard: Latest
 
 ColumnLimit: 80
 IndentWidth: 2

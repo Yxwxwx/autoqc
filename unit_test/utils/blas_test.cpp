@@ -3,10 +3,17 @@
 #include <array>
 #include <cmath>
 #include <complex>
+#include <cstddef>
 #include <limits>
 #include <type_traits>
 
 #include <gtest/gtest.h>
+
+#if defined(AUTOQC_USE_MKL)
+#include <mkl_service.h>
+#endif
+
+#include "utils/simd.hpp"
 
 namespace autoqc {
 TEST(Blas, CapabilitySnapshotAndScalarFallbackAreExplicit) {
@@ -76,7 +83,8 @@ T BlasTestValue(double real, double imag = 0) {
   }
 }
 template <class T>
-void CheckBlasLayouts() {
+void CheckBlasLayouts(std::size_t first = 1, std::size_t last = 9,
+                      decltype(&BlasGemm<T>) gemm = &BlasGemm<T>) {
   constexpr std::array operations{
       BlasOperation::kNone, BlasOperation::kTranspose, BlasOperation::kAdjoint};
   constexpr double tolerance =
@@ -85,9 +93,9 @@ void CheckBlasLayouts() {
           : 2e-13;
   for (auto oa : operations) {
     for (auto ob : operations) {
-      for (std::size_t m = 1; m <= 9; ++m) {
-        for (std::size_t n = 1; n <= 9; ++n) {
-          for (std::size_t k : {0u, 1u, 3u, 8u, 17u}) {
+      for (std::size_t m = first; m <= last; ++m) {
+        for (std::size_t n = first; n <= last; ++n) {
+          for (std::size_t k : {0u, 1u, 3u, 8u, 17u, 32u, 33u}) {
             for (bool accumulate : {false, true}) {
               SCOPED_TRACE(::testing::Message()
                            << int(oa) << ',' << int(ob) << ':' << m << ',' << n
@@ -95,7 +103,7 @@ void CheckBlasLayouts() {
               const auto lda = (oa == BlasOperation::kNone ? k : m) + 2;
               const auto ldb = (ob == BlasOperation::kNone ? n : k) + 3;
               const auto ldc = n + 2;
-              std::array<T, 256> a{}, b{}, c{};
+              std::array<T, 1536> a{}, b{}, c{};
               for (std::size_t i = 0; i < a.size(); ++i) {
                 a[i] = BlasTestValue<T>(static_cast<double>(i % 17) / 19 - .4,
                                         static_cast<double>(i % 7) / 11 - .2);
@@ -115,8 +123,8 @@ void CheckBlasLayouts() {
                 }
               }
               const auto initial = c;
-              ASSERT_TRUE(BlasGemm(oa, ob, m, n, k, alpha, a.data(), lda,
-                                   b.data(), ldb, beta, c.data(), ldc));
+              ASSERT_TRUE(gemm(oa, ob, m, n, k, alpha, a.data(), lda, b.data(),
+                               ldb, beta, c.data(), ldc));
               const auto read = [](const auto& data, std::size_t row,
                                    std::size_t col, std::size_t ld,
                                    BlasOperation op) {
@@ -155,18 +163,109 @@ void CheckBlasLayouts() {
     }
   }
 }
+#if defined(AUTOQC_RUNTIME_SIMD)
+extern "C" const BlasGemmKernels* AutoqcBlasBaseline();
+extern "C" const BlasGemmKernels* AutoqcBlasAvx2();
+extern "C" const BlasGemmKernels* AutoqcBlasAvx512();
+TEST(Blas, AllAvailableRuntimeKernelsPreserveLayoutsAndBounds) {
+  using Getter = const BlasGemmKernels* (*)();
+  const std::array<Getter, 3> entries{AutoqcBlasBaseline, AutoqcBlasAvx2,
+                                      AutoqcBlasAvx512};
+  for (std::size_t isa = 0; isa <= static_cast<std::size_t>(SimdRuntimeIsa());
+       ++isa) {
+    SCOPED_TRACE(isa);
+    const auto& kernels = *entries[isa]();
+    CheckBlasLayouts<float>(31, 33, kernels.real_float);
+    CheckBlasLayouts<double>(31, 33, kernels.real_double);
+    CheckBlasLayouts<std::complex<float>>(31, 33, kernels.complex_float);
+    CheckBlasLayouts<std::complex<double>>(31, 33, kernels.complex_double);
+  }
+}
+#endif
+
 TEST(Blas, DoubleAllLayoutsAndTileRemainders) {
   CheckBlasLayouts<double>();
+  CheckBlasLayouts<double>(31, 33);
 }
 TEST(Blas, ComplexDoubleAllLayoutsAndTileRemainders) {
   CheckBlasLayouts<std::complex<double>>();
+  CheckBlasLayouts<std::complex<double>>(31, 33);
 }
 TEST(Blas, FloatAllLayoutsAndTileRemainders) {
   CheckBlasLayouts<float>();
+  CheckBlasLayouts<float>(31, 33);
 }
 TEST(Blas, ComplexFloatAllLayoutsAndTileRemainders) {
   CheckBlasLayouts<std::complex<float>>();
+  CheckBlasLayouts<std::complex<float>>(31, 33);
 }
+
+#if !defined(XSIMD_NO_SUPPORTED_ARCHITECTURE)
+template <class T>
+static void CheckBlasVectorBoundaries() {
+  constexpr auto width = SimdBatch<T>::size;
+  constexpr T guard = -91;
+  for (auto operation : {BlasOperation::kNone, BlasOperation::kTranspose,
+                         BlasOperation::kAdjoint}) {
+    for (std::size_t m : {1u, 2u, 3u, 4u, 5u, 7u}) {
+      for (std::size_t n : {width - 1, width, width + 1, 2 * width - 1,
+                            2 * width, 2 * width + 1}) {
+        for (std::size_t k : {4u, 5u, 17u}) {
+          for (const T beta : {T(0), T(.25)}) {
+            SCOPED_TRACE(::testing::Message()
+                         << static_cast<int>(operation) << ':' << m << ',' << n
+                         << ',' << k << ':' << beta);
+            const auto lda = (operation == BlasOperation::kNone ? k : m) + 3;
+            const auto ldb = n + 2, ldc = n + 3;
+            std::array<T, 1024> a{}, b{}, c{};
+            ASSERT_LE(1 + k * ldb, b.size());
+            ASSERT_LE(1 + m * ldc, c.size());
+            c.fill(guard);
+            for (std::size_t i = 0; i < a.size(); ++i) {
+              a[i] = T(static_cast<int>(i % 17) - 8) / T(19);
+              b[i] = T(static_cast<int>(i % 13) - 6) / T(17);
+            }
+            for (std::size_t i = 0; i < m; ++i) {
+              for (std::size_t j = 0; j < n; ++j) {
+                c[1 + i * ldc + j] =
+                    beta == 0 ? std::numeric_limits<T>::quiet_NaN() : T(.1);
+              }
+            }
+            ASSERT_TRUE(BlasGemm(operation, BlasOperation::kNone, m, n, k,
+                                 T(.7), a.data() + 1, lda, b.data() + 1, ldb,
+                                 beta, c.data() + 1, ldc));
+            for (std::size_t i = 0; i < m; ++i) {
+              for (std::size_t j = 0; j < n; ++j) {
+                long double sum = 0;
+                for (std::size_t q = 0; q < k; ++q) {
+                  const T left =
+                      a[1 + (operation == BlasOperation::kNone ? i * lda + q
+                                                               : q * lda + i)];
+                  sum += static_cast<long double>(left) * b[1 + q * ldb + j];
+                }
+                const auto expected = T(.7) * sum + beta * T(.1);
+                EXPECT_LE(std::abs(c[1 + i * ldc + j] - expected),
+                          32 * std::numeric_limits<T>::epsilon() *
+                              (1 + std::abs(expected)));
+              }
+            }
+            for (std::size_t q = 0; q < c.size(); ++q) {
+              if (q == 0 || (q - 1) / ldc >= m || (q - 1) % ldc >= n) {
+                EXPECT_EQ(c[q], guard);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(Blas, RealVectorBoundariesKeepOffsetsPaddingAndZeroBeta) {
+  CheckBlasVectorBoundaries<float>();
+  CheckBlasVectorBoundaries<double>();
+}
+#endif
 
 TEST(Blas, InvalidArgumentsNeverWriteOutput) {
   double a = 2, b = 3, c = 71;

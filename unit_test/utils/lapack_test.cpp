@@ -1,12 +1,16 @@
+#include "utils/lapack.hpp"
+
 #include <algorithm>
 #include <array>
 #include <complex>
+#include <cstddef>
 #include <limits>
 #include <new>
 #include <span>
 
 #include <gtest/gtest.h>
 
+#include "utils/allocator.hpp"
 #include "utils/ndarray.hpp"
 
 namespace autoqc {

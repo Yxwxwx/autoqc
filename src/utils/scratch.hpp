@@ -10,7 +10,6 @@
 #include <cstdio>
 #include <exception>
 #include <limits>
-#include <memory_resource>
 #include <span>
 #include <string_view>
 #include <system_error>
@@ -18,17 +17,18 @@
 #include <vector>
 
 #include "utils/allocator.hpp"
-#include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
 #include "utils/storage.hpp"
 
 #if (defined(__unix__) || defined(__APPLE__)) && !defined(__EMSCRIPTEN__) && \
     !defined(__wasm__)
 #include <fcntl.h>
+#include <stdio.h>
 #include <unistd.h>
 
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/types.h>
 #endif
 
 namespace autoqc {

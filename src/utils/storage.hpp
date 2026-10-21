@@ -1,6 +1,23 @@
 #ifndef AUTOQC_STORAGE_HPP
 #define AUTOQC_STORAGE_HPP
 
+#if defined(AUTOQC_HDF5_PARALLEL)
+#include <H5FDmpio.h>
+#endif
+#if defined(AUTOQC_USE_HDF5)
+#include <H5ACpublic.h>
+#include <H5Apublic.h>
+#include <H5Cpublic.h>
+#include <H5Dpublic.h>
+#include <H5Fpublic.h>
+#include <H5Gpublic.h>
+#include <H5Ipublic.h>
+#include <H5Ppublic.h>
+#include <H5Spublic.h>
+#include <H5Tpublic.h>
+#include <H5public.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -21,10 +38,6 @@
 #include "utils/allocator.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
-
-#if defined(AUTOQC_USE_HDF5)
-#include <hdf5.h>
-#endif
 
 namespace autoqc {
 

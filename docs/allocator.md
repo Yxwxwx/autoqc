@@ -133,12 +133,14 @@ PMR 的零字节请求转换为一个物理字节并配对释放。此适配路�
 TensorMemoryPlan 的每-slot 对齐字段会改变对象布局；所有混用头文件的调用方须统一
 重新编译，不能将旧头文件构建的对象与新对象跨 ABI 传递。
 
-## 验证
+## SDK 默认资源
 
-24 项 GoogleTest 位于 unit_test/utils/allocator_test.cpp；Clang 21.1.8 Debug/Release、GCC 13.3.0 Release 、ASan+UBSan+LSan 和 core TSan 已通过。
-覆盖值句柄、零长度、超对齐、错误位置、溢出、移动 remap、realloc 失败保留原值、fixed 原地扩缩、
-Arena 增长失败与保留复用、跨资源 clone、四线程预算竞争及默认 PMR 拒绝下的嵌套容器复制。
+`utils/resources.hpp` 为普通 Mole 用户管理进程内显式资源来源。`AcquireDefaultResources()`
+返回 intrusive lease；注册表不持有 owner，最后一个 lease 释放 backing。高级调用者仍可
+传入自己的 Allocator，不需要使用默认资源。
 
-所有测试产物和旧实现对照保存在 tmp/。当前基础设施验收见 [infrastructure.md](infrastructure.md)；历史数值/MPI/HDF5 环境探针见 [toolchain.md](toolchain.md)。
-计量不包含系统分配器内部 rounding、异常运行时、GoogleTest、线程设施及第三方库缓存，也不等同于进程 RSS。
-更早版本迁移时，此 API 替换了上一版 SystemResource / BudgetResource / Workspace 和抛异常构造的 Buffer，没有保留第二套兼容接口。
+默认预算为每进程/rank 256 MiB、一个线程，不预分配全部预算。`AUTOQC_MEMORY` / `AUTOQC_THREADS`
+及 CLI 参数在第一次成功获取资源时冻结；失败初始化允许修正后重试。多个活对象共享同一
+线程安全预算，不能通过再次 Build 绕过限制。预算包含受控 metadata、文本和结果，不等于 RSS。
+
+测试见 `unit_test/utils/allocator_test.cpp` 与 `unit_test/mol/mole_test.cpp`。

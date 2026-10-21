@@ -2,7 +2,7 @@
 // wick_qc (Apache-2.0; docs/wick_qc.LICENSE). Extended to N/T/C and beta.
 #ifndef AUTOQC_BLAS_HPP
 #define AUTOQC_BLAS_HPP
-#include <algorithm>
+#include <array>
 #include <cmath>
 #include <complex>
 #include <cstddef>
@@ -10,6 +10,8 @@
 #include <limits>
 #include <string_view>
 #include <type_traits>
+
+#include "utils/simd.hpp"
 #if defined(AUTOQC_USE_MKL)
 #include <mkl_cblas.h>
 #include <mkl_service.h>
@@ -162,7 +164,13 @@ class BlasThreadScope {
 };
 enum class BlasOperation : std::uint8_t { kNone, kTranspose, kAdjoint };
 #if defined(__clang__)
+#if __has_feature(address_sanitizer) || \
+    __has_feature(undefined_behavior_sanitizer)
+// Instrumentation prevents the forced full-unroll transformation.
+#define AUTOQC_BLAS_UNROLL
+#else
 #define AUTOQC_BLAS_UNROLL _Pragma("clang loop unroll(full)")
+#endif
 #elif defined(__GNUC__)
 #define AUTOQC_BLAS_UNROLL _Pragma("GCC unroll 4")
 #else
@@ -250,10 +258,84 @@ inline void BlasNativeGemmTile(std::size_t k, T alpha,
   }
 }
 
+template <class T, BlasOperation operation, std::size_t rows>
+static void BlasVectorRows(std::size_t k, T alpha, const T* a, std::size_t lda,
+                           const T* b, std::size_t ldb, T beta, T* c,
+                           std::size_t ldc) {
+  using Batch = SimdBatch<T>;
+  std::array<Batch, rows> sum;
+  for (auto& value : sum) {
+    value = Batch(0);
+  }
+  for (std::size_t q = 0; q < k; ++q) {
+    const auto right = Batch::load_unaligned(b + q * ldb);
+    AUTOQC_BLAS_UNROLL
+    for (std::size_t i = 0; i < rows; ++i) {
+      const auto left = Batch(
+          a[operation == BlasOperation::kNone ? i * lda + q : q * lda + i]);
+      sum[i] += left * right;
+    }
+  }
+  AUTOQC_BLAS_UNROLL
+  for (std::size_t i = 0; i < rows; ++i) {
+    auto value = Batch(alpha) * sum[i];
+    if (beta != T{}) {
+      value += Batch(beta) * Batch::load_unaligned(c + i * ldc);
+    }
+    value.store_unaligned(c + i * ldc);
+  }
+}
+
 template <class T, BlasOperation op_a, BlasOperation op_b>
 inline void BlasNativeGemm(std::size_t m, std::size_t n, std::size_t k, T alpha,
                            const T* a, std::size_t lda, const T* b,
                            std::size_t ldb, T beta, T* c, std::size_t ldc) {
+#if !defined(XSIMD_NO_SUPPORTED_ARCHITECTURE)
+  if constexpr ((std::is_same_v<T, float> || std::is_same_v<T, double>) &&
+                op_b == BlasOperation::kNone) {
+    constexpr auto width = SimdBatch<T>::size;
+    if constexpr (width >= 4) {
+      if (m == 1 && n == 1 && k == 1) {
+        BlasNativeGemmTile<T, op_a, op_b, 1, 1>(1, alpha, a, lda, b, ldb, beta,
+                                                c, ldc);
+        return;
+      }
+      if (m == 4 && n == 4) {
+        BlasNativeGemmTile<T, op_a, op_b, 4, 4>(k, alpha, a, lda, b, ldb, beta,
+                                                c, ldc);
+        return;
+      }
+      // The measured short-K and incomplete-vector cases favor the old tile.
+      if (k >= 5 && n >= width) {
+        std::size_t j = 0;
+        for (; j + width <= n; j += width) {
+          const auto tile = [&]<std::size_t rows>(std::size_t i) {
+            BlasVectorRows<T, op_a, rows>(
+                k, alpha, a + (op_a == BlasOperation::kNone ? i * lda : i), lda,
+                b + j, ldb, beta, c + i * ldc + j, ldc);
+          };
+          std::size_t i = 0;
+          for (; i + 4 <= m; i += 4) {
+            tile.template operator()<4>(i);
+          }
+          if (i + 2 <= m) {
+            tile.template operator()<2>(i);
+            i += 2;
+          }
+          if (i < m) {
+            tile.template operator()<1>(i);
+          }
+        }
+        if (j == n) {
+          return;
+        }
+        b += j;
+        c += j;
+        n -= j;
+      }
+    }
+  }
+#endif
   const auto columns = [&]<std::size_t cols>(std::size_t j) {
     const auto tile = [&]<std::size_t rows>(std::size_t i) {
       BlasNativeGemmTile<T, op_a, op_b, rows, cols>(
@@ -378,5 +460,43 @@ bool BlasGemm(BlasOperation op_a, BlasOperation op_b, std::size_t m,
   }
   return true;
 }
+
+// Plan-level selection keeps CPU checks out of individual BlasGemm calls.
+#if defined(AUTOQC_RUNTIME_SIMD) || defined(AUTOQC_SIMD_ENTRY)
+struct BlasGemmKernels {
+  decltype(&BlasGemm<float>) real_float;
+  decltype(&BlasGemm<double>) real_double;
+  decltype(&BlasGemm<std::complex<float>>) complex_float;
+  decltype(&BlasGemm<std::complex<double>>) complex_double;
+};
+static_assert(std::is_standard_layout_v<BlasGemmKernels> &&
+              std::is_trivially_copyable_v<BlasGemmKernels>);
+#endif
+#if defined(AUTOQC_RUNTIME_SIMD)
+const BlasGemmKernels& SelectedBlasGemmKernels() noexcept;
+template <class T>
+auto BlasRuntimeGemm() {
+  if constexpr (std::is_same_v<T, float>) {
+    return SelectedBlasGemmKernels().real_float;
+  } else if constexpr (std::is_same_v<T, double>) {
+    return SelectedBlasGemmKernels().real_double;
+  } else if constexpr (std::is_same_v<T, std::complex<float>>) {
+    return SelectedBlasGemmKernels().complex_float;
+  } else if constexpr (std::is_same_v<T, std::complex<double>>) {
+    return SelectedBlasGemmKernels().complex_double;
+  } else {
+    return &BlasGemm<T>;
+  }
+}
+#endif
+#if defined(AUTOQC_SIMD_ENTRY)
+extern "C" const BlasGemmKernels* AUTOQC_SIMD_ENTRY() {
+  static constexpr BlasGemmKernels kKernels{&BlasGemm<float>, &BlasGemm<double>,
+                                            &BlasGemm<std::complex<float>>,
+                                            &BlasGemm<std::complex<double>>};
+  return &kKernels;
+}
+#endif
+
 }  // namespace autoqc
 #endif  // AUTOQC_BLAS_HPP

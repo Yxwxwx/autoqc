@@ -1,40 +1,31 @@
-# 基础设施测试
+# 单元测试
 
-`utils/` 对应 `src/utils/`。构建入口为本目录的 CMakeLists，所有编译产物及测试
-临时数据写入仓库 `tmp/` 下的构建目录。正式测试不依赖 `tmp/` 中预先存在的源码。
+所有正式测试使用 GoogleTest，构建与临时数据均写入仓库 `tmp/`。
+`utils/` 每个模块一个 `.cpp`；`mol/mole_test.cpp` 展示和验证分子模块的完整使用流程。
 
 | 文件 | 范围 |
 | --- | --- |
-| allocator_test.cpp | 显式分配、预算、arena 和失败路径 |
-| ndarray_test.cpp、einsum_test.cpp | 本地视图、布局、缩并、工作区与数值正确性 |
-| blas_test.cpp、lapack_test.cpp | 实复数后端、转置/共轭及失败边界 |
-| memory_plan_test.cpp | 单次 backing 布局及跨 phase 生命周期 |
-| parallel_test.cpp、parallel_mpi_test.cpp | 本地执行、MPI 上下文、协议与线程边界 |
-| ndarray_mpi_test.cpp | 显式数组广播/归约与方法层组合 |
-| ndarray_distributed_test.cpp | 分布式 NDArray、tile、远程访问及可选 GEMM 计划 |
-| storage_test.cpp、storage_integration_test.cpp | HDF5 类型/schema、有界 I/O 与跨 rank 读取 |
-| scratch_test.cpp、checkpoint_test.cpp | 文件资源生命周期及完整 checkpoint 提交 |
-
-所有测试带 `utils` 标签；多 rank 测试另带 `mpi` 标签，模块标签可组合筛选。
-默认 native test preset 排除 `mpi`，避免在单节点误启动多个 rank。
+| utils/allocator_test.cpp | 显式资源、预算、arena、失败释放 |
+| utils/memory_plan_test.cpp | phase 布局复用、对象生命周期和对齐 |
+| utils/simd_test.cpp | SIMD 尾部、融合 FMA 与退路 |
+| utils/ndarray_test.cpp | 本地视图、einsum、显式 MPI 与分布式数组 |
+| utils/blas_test.cpp、utils/lapack_test.cpp | 实复数后端、转置/共轭、工作区和数值失败 |
+| utils/parallel_test.cpp | OpenMP、MPI 生命周期、协议及线程限制 |
+| utils/storage_test.cpp | HDF5 schema、有界 I/O 和分布式读写 |
+| utils/scratch_test.cpp、utils/checkpoint_test.cpp | 文件资源、清理及 generation 提交 |
+| utils/autodiff_test.cpp | 可选 affine JVP/VJP |
+| mol/mole_test.cpp | Basis 解析/生成布局、Mole 构建与所有权、I/O、积分及并行消费 |
 
 ```sh
 ctest --test-dir tmp/native-release -LE mpi --output-on-failure
-ctest --test-dir tmp/native-release -L mpi -N
+ctest --test-dir tmp/native-release -L mol -LE mpi --output-on-failure
+ctest --test-dir tmp/native-release -L utils -LE mpi --output-on-failure
 ```
 
-跨节点验证应在分配好的 2/3/4 节点中运行，每节点一个 rank、每 rank 两个
-OpenMP worker，最多 8 核。通过 CMake 的 `MPIEXEC_EXECUTABLE`、
-`MPIEXEC_NUMPROC_FLAG`、`MPIEXEC_PREFLAGS`、`MPIEXEC_POSTFLAGS` 配置集群启动器。
-例如使用已正确绑定计算资源的 Open MPI，可将 PREFLAGS 配为
-`--map-by;ppr:1:node:PE=2;--bind-to;core`。网络接口选择由集群环境负责。
-只有两个节点时可用 `-L mpi -R '2Ranks$|HostSingle$'`，不要运行 3/4-rank 项。
-完整 `StorageMpi.CrossRankRead` 需要四个节点和共享工作目录，依次用 2 rank 写入、
-3/4 rank 读取。正式源码不内嵌站点 IP、临时启动器或固定机器路径。
+基组直接使用仓库 `basis/`，不另存重复数据。可选功能按实际构建配置注册检查。
+MPI 分支从相同模块文件独立编译，由自定义 GoogleTest main 负责 MPI 生命周期；
+仅在有节点分配时运行 `mpi` 标签，每节点一个 rank、节点内 OpenMP，最多使用 16 核。
+CMake 的 `MPIEXEC_*` 由调用方配置，不在正式源码中写入站点启动器或网络地址。
 
-启用 HDF5 且所选 Python 能导入 NumPy/h5py 时，CMake 注册两个 Python
-互操作驱动；可通过 `Python3_EXECUTABLE` 指定解释器。未安装这些可选依赖时，
-C++ 测试仍然运行，但不算作已覆盖 Python 互操作。真实 Parallel HDF5 测试还要求
-MPI-enabled HDF5；串行 HDF5 的 RootStreaming 通过不能替代该验证。
-
-Benchmark 保留在 `tmp/`，不作为默认构建目标或单元测试依赖。
+PySCF/h5py 参考、性能基准及安装 CLI 专项探针属于 `tmp/` 中的独立验证，
+不再作为正式单测目标；GoogleTest/SDK 不要求 Python。

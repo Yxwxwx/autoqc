@@ -1,6 +1,15 @@
 #ifndef AUTOQC_CHECKPOINT_HPP
 #define AUTOQC_CHECKPOINT_HPP
 
+#if defined(AUTOQC_USE_HDF5)
+#include <H5Dpublic.h>
+#include <H5Gpublic.h>
+#include <H5Ppublic.h>
+#include <H5Spublic.h>
+#include <H5Tpublic.h>
+#include <H5public.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <complex>
@@ -8,7 +17,6 @@
 #include <cstdint>
 #include <exception>
 #include <limits>
-#include <memory_resource>
 #include <span>
 #include <string_view>
 #include <type_traits>
@@ -20,10 +28,6 @@
 #include "utils/parallel.hpp"
 #include "utils/scratch.hpp"
 #include "utils/storage.hpp"
-
-#if defined(AUTOQC_USE_HDF5)
-#include <hdf5.h>
-#endif
 
 namespace autoqc {
 

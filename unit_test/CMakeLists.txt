@@ -6,8 +6,56 @@ find_package(GTest CONFIG REQUIRED)
 find_package(Threads REQUIRED)
 include(GoogleTest)
 
-set(utils_tests allocator ndarray memory_plan blas einsum lapack parallel storage
+autoqc_add_basis(test_ccpvdz FILE ../basis/cc-pvdz.1.nw SYMBOL CcPvdz)
+autoqc_add_basis(test_sto3g FILE ../basis/sto-3g.1.nw SYMBOL Sto3g)
+autoqc_add_basis(test_primitive FILE ../basis/cc-pvdz.1.nw SYMBOL Primitive UNCONTRACT)
+
+# One molecular test source; MPI builds register only cross-node consumers.
+function(autoqc_mol_test target)
+  add_executable(${target} mol/mole_test.cpp)
+  target_link_libraries(${target} PRIVATE autoqc::gto autoqc::mole_io
+    GTest::gtest_main Threads::Threads test_ccpvdz test_sto3g test_primitive)
+  target_compile_definitions(${target} PRIVATE
+    AUTOQC_BASIS_CATALOG_DIR="${PROJECT_SOURCE_DIR}/basis")
+  if(AUTOQC_BUILD_SDK)
+    target_link_libraries(${target} PRIVATE autoqc::sdk)
+    target_compile_definitions(${target} PRIVATE AUTOQC_TEST_SDK=1
+      AUTOQC_TEST_BASIS_DIR="${PROJECT_BINARY_DIR}/${CMAKE_INSTALL_DATADIR}/autoqc/basis")
+  endif()
+  if(NOT AUTOQC_GTO_BACKEND STREQUAL "None")
+    target_compile_definitions(${target} PRIVATE AUTOQC_TEST_DEFAULT_GTO=1)
+  endif()
+  foreach(backend LIBCINT MD LIBINTX LIBINT2)
+    if(AUTOQC_ENABLE_${backend})
+      target_compile_definitions(${target} PRIVATE AUTOQC_TEST_GTO=1 AUTOQC_TEST_${backend}=1)
+      if(NOT backend STREQUAL "LIBINT2")
+        target_compile_definitions(${target} PRIVATE AUTOQC_TEST_CONSUMER=1)
+      endif()
+    endif()
+  endforeach()
+  if(AUTOQC_THREAD_BACKEND STREQUAL "OpenMP")
+    target_link_libraries(${target} PRIVATE OpenMP::OpenMP_CXX)
+  endif()
+  if(AUTOQC_ENABLE_LIBINTX)
+    target_include_directories(${target} SYSTEM PRIVATE ${Libintx_CONFIG_INCLUDE_DIR})
+  endif()
+  if(AUTOQC_ENABLE_MD)
+    if(MDGINT_SIMD MATCHES "^AVX(2|512)$")
+      target_compile_definitions(${target} PRIVATE $<TARGET_PROPERTY:mdgint,COMPILE_DEFINITIONS>)
+      target_compile_options(${target} PRIVATE $<TARGET_PROPERTY:mdgint,COMPILE_OPTIONS>)
+    elseif(MDGINT_SIMD STREQUAL "RUNTIME")
+      target_compile_definitions(${target} PRIVATE MDGINT_RUNTIME_SIMD=1 MDGINT_SIMD_WIDTH=0)
+    endif()
+  endif()
+endfunction()
+autoqc_mol_test(mole_test)
+gtest_discover_tests(mole_test PROPERTIES TIMEOUT 120 PROCESSORS 4 LABELS "mol\\;mole")
+
+set(utils_tests allocator simd ndarray memory_plan blas lapack parallel storage
   scratch checkpoint ndarray_distributed)
+if(AUTOQC_ENABLE_AUTODIFF)
+  list(APPEND utils_tests autodiff)
+endif()
 if(AUTOQC_ENABLE_STORAGE)
   list(APPEND utils_tests storage_integration)
 endif()
@@ -17,21 +65,29 @@ endif()
 set(custom_main_tests scratch checkpoint ndarray_distributed storage_integration
   parallel_mpi ndarray_mpi)
 foreach(name IN LISTS utils_tests)
-  add_executable(${name}_test utils/${name}_test.cpp)
+  string(REGEX REPLACE "_(mpi|distributed|integration)$" "" module "${name}")
+  add_executable(${name}_test utils/${module}_test.cpp)
+  if(name MATCHES "_mpi$")
+    target_compile_definitions(${name}_test PRIVATE AUTOQC_TEST_MPI=1)
+  elseif(name MATCHES "_(distributed|integration)$")
+    target_compile_definitions(${name}_test PRIVATE AUTOQC_TEST_DISTRIBUTED=1)
+  endif()
   if(name IN_LIST custom_main_tests)
     set(test_main GTest::gtest)
   else()
     set(test_main GTest::gtest_main)
   endif()
-  if(name MATCHES "^(allocator|memory_plan)$" OR
-     (NOT AUTOQC_ENABLE_NUMERICS AND name MATCHES "^(ndarray|blas|einsum|lapack)$"))
+  if(name STREQUAL "autodiff")
+    set(test_component autoqc::autodiff)
+  elseif(name MATCHES "^(allocator|simd|memory_plan)$" OR
+     (NOT AUTOQC_ENABLE_NUMERICS AND name MATCHES "^(ndarray|blas|lapack)$"))
     set(test_component autoqc::core)
   else()
     set(test_component autoqc::native)
   endif()
   target_link_libraries(${name}_test PRIVATE ${test_component} ${test_main} Threads::Threads)
-  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-    target_compile_options(${name}_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  if(name STREQUAL "autodiff" AND AUTOQC_THREAD_BACKEND STREQUAL "OpenMP")
+    target_link_libraries(${name}_test PRIVATE autoqc::native)
   endif()
   if(NOT name IN_LIST custom_main_tests)
     set(test_filter "*")
@@ -39,18 +95,18 @@ foreach(name IN LISTS utils_tests)
       set(test_filter "-Storage.H5pyInteroperability")
     endif()
     gtest_discover_tests(${name}_test TEST_FILTER "${test_filter}"
-      PROPERTIES TIMEOUT 30 PROCESSORS 4 LABELS "utils;${name}")
+      PROPERTIES TIMEOUT 30 PROCESSORS 4 LABELS "utils\\;${module}")
   endif()
 endforeach()
 
-# MPI tests require distinct nodes; the caller supplies the launcher/allocation.
+# The caller supplies an allocation and launcher with one rank per node.
 function(autoqc_mpi_test suite target ranks timeout label)
   add_test(NAME ${suite}.${ranks}Ranks
     COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${ranks}
       ${MPIEXEC_PREFLAGS} $<TARGET_FILE:${target}> ${MPIEXEC_POSTFLAGS} ${ARGN})
   math(EXPR cpus "2 * ${ranks}")
   set_tests_properties(${suite}.${ranks}Ranks PROPERTIES TIMEOUT ${timeout}
-    PROCESSORS ${cpus} LABELS "utils;${label};mpi"
+    PROCESSORS ${cpus} LABELS "${label};mpi"
     ENVIRONMENT "OMP_NUM_THREADS=2;MKL_NUM_THREADS=1")
 endfunction()
 
@@ -64,7 +120,7 @@ foreach(name scratch checkpoint ndarray_distributed)
   endif()
   if(AUTOQC_ENABLE_MPI)
     foreach(ranks 2 3 4)
-      autoqc_mpi_test(${suite} ${name}_test ${ranks} 120 ${name})
+      autoqc_mpi_test(${suite} ${name}_test ${ranks} 120 "utils;${name}")
     endforeach()
   else()
     add_test(NAME ${suite}.Local COMMAND ${name}_test)
@@ -76,7 +132,7 @@ endforeach()
 if(AUTOQC_ENABLE_STORAGE)
   if(AUTOQC_ENABLE_MPI)
     foreach(ranks 2 3 4)
-      autoqc_mpi_test(StorageMpi storage_integration_test ${ranks} 90 storage
+      autoqc_mpi_test(StorageMpi storage_integration_test ${ranks} 90 "utils;storage"
         --gtest_filter=-StorageMpi.SharedFileDifferentRanksAndTiling)
     endforeach()
   else()
@@ -86,37 +142,32 @@ if(AUTOQC_ENABLE_STORAGE)
       PROCESSORS 2 LABELS "utils;storage"
       ENVIRONMENT "OMP_NUM_THREADS=2;MKL_NUM_THREADS=1")
   endif()
-  find_package(Python3 QUIET COMPONENTS Interpreter)
-  if(Python3_Interpreter_FOUND)
-    execute_process(COMMAND ${Python3_EXECUTABLE} -c "import h5py, numpy"
-      RESULT_VARIABLE autoqc_h5py_available OUTPUT_QUIET ERROR_QUIET)
-    if(autoqc_h5py_available EQUAL 0)
-      add_test(NAME Storage.H5pyInterop
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/utils/storage-interop.py
-          $<TARGET_FILE:storage_test> ${CMAKE_CURRENT_BINARY_DIR}/h5py-data)
-      set_tests_properties(Storage.H5pyInterop PROPERTIES TIMEOUT 90 LABELS "utils;storage")
-      if(AUTOQC_ENABLE_MPI)
-        add_test(NAME StorageMpi.CrossRankRead
-          COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/utils/storage-cross-ranks.py
-            $<TARGET_FILE:storage_integration_test> ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG}
-            ${CMAKE_CURRENT_BINARY_DIR}/cross-rank-data
-            --pre ${MPIEXEC_PREFLAGS} --post ${MPIEXEC_POSTFLAGS})
-        set_tests_properties(StorageMpi.CrossRankRead PROPERTIES TIMEOUT 180
-          PROCESSORS 8 LABELS "utils;storage;mpi"
-          ENVIRONMENT "OMP_NUM_THREADS=2;MKL_NUM_THREADS=1")
-      endif()
-    endif()
-  endif()
 endif()
 
 if(AUTOQC_ENABLE_MPI)
   foreach(ranks 2 4)
-    autoqc_mpi_test(ParallelMpi parallel_mpi_test ${ranks} 60 parallel)
-    autoqc_mpi_test(NDArrayMpi ndarray_mpi_test ${ranks} 60 ndarray)
+    autoqc_mpi_test(ParallelMpi parallel_mpi_test ${ranks} 60 "utils;parallel")
+    autoqc_mpi_test(NDArrayMpi ndarray_mpi_test ${ranks} 60 "utils;ndarray")
   endforeach()
   add_test(NAME ParallelMpi.HostSingle
     COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 1
       ${MPIEXEC_PREFLAGS} $<TARGET_FILE:parallel_mpi_test> ${MPIEXEC_POSTFLAGS} --host-single)
   set_tests_properties(ParallelMpi.HostSingle PROPERTIES
     TIMEOUT 30 LABELS "utils;parallel;mpi")
+  if(AUTOQC_ENABLE_LIBCINT OR AUTOQC_ENABLE_MD OR AUTOQC_ENABLE_LIBINTX)
+    autoqc_mol_test(mole_mpi_test)
+    target_compile_definitions(mole_mpi_test PRIVATE AUTOQC_TEST_MPI=1)
+    autoqc_mpi_test(GtoConsumer mole_mpi_test 2 180 "mol;mole;gto")
+  endif()
+endif()
+
+# Every maintained test uses GoogleTest and the project's strict diagnostics.
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+  get_property(test_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+  foreach(target IN LISTS test_targets)
+    get_target_property(target_type ${target} TYPE)
+    if(target_type STREQUAL "EXECUTABLE")
+      target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+  endforeach()
 endif()

@@ -1,6 +1,6 @@
 # AGENTS.md — autoqc Development Instructions
 
-This file defines the repository-wide instructions for coding agents working on **autoqc**, a high-performance, extensible C++20 quantum-chemistry platform with a focus on CPU and relativistic calculations. Follow these rules when adding, changing, reviewing, or optimizing code. Apply the project's existing public contracts and tests before proposing new abstractions.
+This file defines the repository-wide instructions for coding agents working on **autoqc**, a high-performance, extensible C++23 quantum-chemistry platform with a focus on CPU and relativistic calculations. Follow these rules when adding, changing, reviewing, or optimizing code. Apply the project's existing public contracts and tests before proposing new abstractions.
 
 **Authority:** Explicit user instructions take precedence. Otherwise follow this file, then established repository conventions, then the Google C++ Style Guide. The frozen autoqc project proposal is architectural context, not permission to implement features beyond the requested task. If an instruction conflicts with existing code or makes the task impossible, explain the conflict rather than silently changing the architecture.
 
@@ -14,11 +14,11 @@ This file defines the repository-wide instructions for coding agents working on 
 
 Do not add unrelated methods, algorithms, abstractions, or compatibility layers just because they may be useful later. Implement the requested behavior and its necessary contracts and tests.
 
-## 2. C++20, naming, and source layout
+## 2. C++23, naming, and source layout
 
-- **Strict C++20.** No C++23/26-only facilities (`std::expected`, standardized `std::mdspan`/`std::simd`, etc.) and no C++ Modules or `import` as a requirement. Use normal headers.
+- **Strict C++23.** No C++26-only facilities (including standardized `std::simd`) and no C++ Modules or `import` as a requirement. Use normal headers. Check standard-library feature availability independently of the compiler version.
 - **One project namespace: `autoqc`.** Do not introduce project sub-namespaces such as `autoqc::detail` or `autoqc::internal`. Keep implementation-only helpers translation-unit-local, e.g. `static` functions in a `.cpp` within `autoqc`. Language-mandated entry points (`main`) and required external C-linkage symbols are exceptions.
-- **Production headers and implementations live in `src/`.** Existing general infrastructure lives in `src/utils/`, with matching tests in `unit_test/utils/`; use `utils/xxx.hpp` includes and retain the single `autoqc` namespace. No separate source-tree `include/`. Use `.hpp` for new C++ headers and `.cpp` for implementations.
+- **Production headers and implementations live in `src/`.** Mathematical tools and programming infrastructure live in `src/utils/`, with matching tests in `unit_test/utils/`. Mole/Basis/GTO and molecule input I/O live in `src/mol/`, with tests in `unit_test/mol/`. Use `utils/xxx.hpp` or `mol/xxx.hpp` includes and retain the single `autoqc` namespace. No separate source-tree `include/`. Use `.hpp` for new C++ headers and `.cpp` for implementations.
 - Keep maintained tests in `unit_test/` and documentation in `docs/`. All benchmarks, builds and temporary probes belong in the ignored `tmp/` directory. Do not invent extensive directory hierarchies.
 - Prefer few cohesive files. Add a new file for a real API boundary, independent compilation unit, or demonstrable compilation/performance benefit—not one file per tiny type.
 - Google C++ Style Guide is the default style reference. Preserve established public naming. For new code, use `PascalCase` for types and functions, `snake_case` for variables/parameters, `snake_case_` for non-static members, and `kPascalCase` for named constants/enumerators, unless the surrounding API has a different established convention.
@@ -46,7 +46,7 @@ Reuse existing code (`ndarray`, Wick, AO2MO, and integral implementations) after
 
 **All autoqc-owned dynamic allocations must have an explicit resource origin.** The caller supplies an allocator/resource/workspace, or the owning object was explicitly constructed with one. This includes numerical data **and** metadata, strings, task descriptions, control blocks, caches, and generated AD data.
 
-- Base resource interfaces on C++20 `std::pmr::memory_resource` / `std::pmr::polymorphic_allocator` when suitable; adapt the configured System, TCMalloc, or oneTBB backend behind a controlled boundary.
+- Base resource interfaces on C++23 `std::pmr::memory_resource` / `std::pmr::polymorphic_allocator` when suitable; adapt the configured System, TCMalloc, or oneTBB backend behind a controlled boundary.
 - Do **not** use bare `new`/`delete`, `malloc`/`free`, implicit default-allocator containers, or unbound default PMR resources in ordinary autoqc implementation code. Low-level backend adapters are the explicit exception and must pair allocation/deallocation correctly.
 - `std::vector`, `std::string`, `std::function`, `std::make_shared`, futures, and nested container elements may allocate implicitly. Prefer fixed-size values or explicitly resource-bound PMR equivalents; audit nested resources and copy/move behavior. Do not presume small-object optimization makes an allocation impossible.
 - Distinguish **long-lived results**, **task/phase scratch**, **communication**, **I/O staging**, and **control metadata**. Returned objects must never reference a released scratch arena.
@@ -108,7 +108,7 @@ Follow the **TiledArray/TAMM design principles**, not their APIs or task runtime
 ## 9. Public API, workflows, and user extensibility
 
 - autoqc is first a usable **C++ SDK**. The workflow layer is optional. Built-in and user-defined algorithms should work through the same published scientific objects and numerical APIs.
-- The user input is normal **C++20 source**, compiled and linked against prebuilt autoqc components; do not require Python, a proprietary input DSL, or C++ Modules.
+- The user input is normal **C++23 source**, compiled and linked against prebuilt autoqc components; do not require Python, a proprietary input DSL, or C++ Modules.
 - Direct mode evaluates an algorithm. Planned mode creates typed tasks, validates what can be known before numerical execution, and runs a frozen plan. Do not duplicate the method implementation for these modes.
 - Ordinary user extensions may be regular functions with public inputs, outputs, and explicit resources. Do not force inheritance, modification of private registries, or integration into a monolithic base class.
 - Preflight checks distinguish compile/link errors, metadata/algorithm compatibility, resource feasibility, and conditions only knowable after a numerical result. Never describe runtime convergence or dependent dynamic decisions as compile-time guarantees. Compiled user C++ is executable code; checking it is not a security sandbox.
@@ -121,7 +121,7 @@ Follow the **TiledArray/TAMM design principles**, not their APIs or task runtime
 - Model MPI, HDF5, BLAS/LAPACK, Enzyme, and optional allocator/tensor providers as clearly scoped dependencies. Never add an unrelated package when the standard library or an existing dependency suffices.
 - Respect the configured standard library/ABI, BLAS integer width, MPI implementation, and OpenMP runtime. Do not silently mix `libomp`, `libgomp`, and `libiomp5`, or assume a high-level LAPACK wrapper avoids hidden allocations.
 - Linux is the primary performance/production platform. Keep macOS and native Windows supported through guarded platform implementations. WASM starts as a reduced serial core; do not require native MPI, HDF5 out-of-core, or Enzyme on WASM.
-- Isolate architecture-specific intrinsics. Start with portable/vectorizable C++20 and add measured AVX/NEON/SIMD specializations with a correct fallback and appropriate build-time or runtime dispatch.
+- Isolate architecture-specific intrinsics. Start with portable/vectorizable C++23 and add measured AVX/NEON/SIMD specializations with a correct fallback and appropriate build-time or runtime dispatch.
 - Respect third-party licenses and attribution. Borrow architectural ideas freely, but do not copy source from external repositories (particularly copyleft code) without an explicit license-compatibility review and user authorization.
 - Do not globally enable `-ffast-math`, unsafe reassociation, unguarded `-march=native`, or other semantic changes just to increase a benchmark score.
 - Build-time Wick/code generators run on the **host**; their generated numerical code compiles for the target platform. Do not attempt to execute a cross-compiled WASM generator during native builds.

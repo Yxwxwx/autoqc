@@ -1,4 +1,10 @@
-#include "utils/checkpoint.hpp"
+#include <stdlib.h>
+#if defined(AUTOQC_USE_HDF5)
+#include <H5Dpublic.h>
+#include <H5Fpublic.h>
+#include <H5Gpublic.h>
+#include <H5Ppublic.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -7,7 +13,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <limits>
 #include <span>
 #include <string_view>
 #include <type_traits>
@@ -15,6 +20,7 @@
 #include <gtest/gtest.h>
 
 #include "utils/allocator.hpp"
+#include "utils/checkpoint.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
 #include "utils/scratch.hpp"

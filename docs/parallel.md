@@ -1,29 +1,9 @@
-# MPI/OpenMP 执行层（项目 B）
+# MPI/OpenMP 执行上下文
 
-本页记录 Runtime 与 executor；统一 NDArray/PhasePlan 已实现，见 [tensor.md](tensor.md)。
-类型化 HDF5/共享存储已实现，见 [storage.md](storage.md)；单文件 checkpoint 已实现，见
-[checkpoint.md](checkpoint.md)。完整目标与验收项为
-`plan/base_tools/03_parallel_hdf5_project.md` 和执行附件。
-最终 B-01..B-18 核对、环境矩阵、严格检查和原始记录见
-[交付报告](parallel_hdf5_report.md)；真实 MPIO 保持未验证。
+`utils/parallel.hpp` 管理 Runtime、ExecutionContext 和节点内同步执行。
+本地与 MPI 路径共用线程预算和失败协议，数组与文件层复用此上下文。
 
-`parallel.hpp` 依赖 allocator/BLAS；`ndarray.hpp` 包含 parallel.hpp，并在启用 MPI
-时提供分布式数组和 MPI 辅助调用。名称 MpiArrayContext、
-MpiBroadcastInto、MpiAllreduceSumInto 保留。MpiArrayContext 是 ExecutionContext
-的别名，只有一套线程检查与错误协调逻辑。旧 helper 仍显式需要完整 caller scratch；
-新的分布式操作使用有界 panel，不把旧 helper 的 count 分块说成有界 tensor pack。
-
-| 层 | 职责 | 当前状态 |
-| --- | --- | --- |
-| Runtime | MPI 初始化责任、线程/后端能力、显式 shutdown | 已落地 |
-| ExecutionContext / WorkerContext | 统一协议、同步 executor、借用 worker scratch | 已落地，持续验证 |
-| ModuleResources / NDArray | 显式 backing、局部非拥有 view 和数值 kernel | 复用项目 A |
-| NDArray / PhasePlan | owner-only tiles、全局操作、顺序读写依赖 | 已实现并验证 |
-| HDF5 store / IOPlan | 类型化 schema、逻辑块、有界转换与传输 | 已实现；真实 MPIO 因环境缺失未验证 |
-| ScratchSession | 安全命名、登记、文件借用、保留/清理、文件替换原语 | 已实现，见 [scratch.md](scratch.md) |
-| snapshot | 多数组 manifest、完整性状态、单文件 staging 与提交 | 已实现并验证；真实 MPIO 缺环境 |
-
-## 当前公共契约
+## 接口与调用范围
 
 | 入口 | 范围 | 行为和寿命 |
 | --- | --- | --- |
@@ -133,70 +113,7 @@ MPI 线程/生命周期依据
 group 释放依据 [MPI_Comm_free](https://docs.open-mpi.org/en/v5.0.x/man-openmpi/man3/MPI_Comm_free.3.html)
 （2026-10-16 查阅；未复制上游源码）。
 
-## 当前环境和未完成项
-
-站点 GCC/Intel 两套 HDF5 1.14.5 均声明 Parallel OFF、Threadsafe OFF；目前没有实际
-Parallel HDF5 通过证据。CMake 的 AUTOQC_REQUIRE_PARALLEL_HDF5 要求 MPI/Storage
-启用，并在实际选中串行库时拒绝。native SDK 导出并核对 HDF5 parallel 能力，
-避免消费端静默换成另一种构建。Runtime 查询实际版本/线程安全，不以它推断并发 I/O。
-
-基线 `tmp/infrastructure-b/baseline-257419/`：core 121/121、native 131/131，包括
-原有 2/4-rank MPI；所有初始源码/config 的不可变快照与哈希在 before/。
-本阶段新增四模式回归和失败测试的入口是 `tmp/infrastructure-b/phase-B1.slurm`。
-
-预检 callback 协议保护增补前的验证来自 `257423`：core 129/129、OpenMP 137/137、MPI 133/133、
-hybrid 141/141，另有 GCC 8/8 和 OpenMP ASan/UBSan/LSan 8/8。该作业的数值/线程
-回归通过，最后因新 MPI test main 的启动异常逃逸诊断失败；不是整个作业通过。
-修复 main 的异常边界后，`257427` 重新构建 MPI/hybrid 入口并各通过 5/5 MPI CTest，
-补齐剩余严格检查。合计 6 组 clang-tidy、8 组 clangd 均无项目诊断；修改的 C++
-均已格式化。`tmp/infrastructure-b/B1-audit.json` 检查配置不变、未新增抑制、旧测试
-保留、源码哈希与四种安装 SDK 的头文件一致。仅测试 MPI 入口在跟进作业中改变，
-其余通过记录的生产源哈希保持一致；没有用旧测试二进制验证新代码。
-
-更早 `257421` 因两处规范诊断失败；`257422` 因线程诊断文字的测试断言未同步失败，
-都保留日志，不作为最终通过作业。失败未通过降级检查或跳过测试处理。
-
-随后补测发现 Validate 的本地 callback 仍可进入 collective；已用串行反例复现，
-增加 Context/Runtime 的预检保护，并加入单 rank 误用测试，防止在 payload 前失配。
-当前源码由 `257429` 重新回归：四种配置分别 130/138/134/142，sanitizer 和 GCC
-各 9 项，全部通过（COMPLETED 0:0，8 核，5 分 25 秒）。6 组 clang-tidy、6 组
-clangd 无项目诊断；`B1-audit.json` 已重新核对本轮最终源码、原有测试、配置及四种
-安装 SDK。上述旧记录不替代这一轮源码的验证。
-
-B2 已完成 subgroup、Tensor/PhasePlan、远程 GEMM 和四维复数缩并。作业 `257622`
-四模式通过 131/139/137/145 项，GCC 与 ASan/UBSan/LSan 各 10 项；严格 tidy/clangd
-检查通过。实际 2/3/4-rank 启动记录确认使用作业内独立 CPU。具体性能记录见 tensor.md。
-
-类型化 HDF5/IOPlan、RankLocal、SharedRootStreaming 与 guarded MPIO 已实现。
-SharedRootStreaming 已通过跨进程数/tiling 和两节点验证；真正 MPIO 仍缺运行环境。
-
-ScratchSession 已通过四模式和两节点验证，见 [scratch.md](scratch.md)。最终
-B-01..B-18 验收和交付核对见 [交付报告](parallel_hdf5_report.md)。
-多数组 snapshot、安装 SDK 示例和分段计时见
-[checkpoint.md](checkpoint.md)。不得以本地 executor 测试替代
-真正分布式和 MPIO 的要求。
-
-共享存储的整数传输补齐：Broadcast 接受动态或固定 extent 的可写 span，新增
-固定宽度整数和 byte 的 MPI datatype；Sum/Max 的数值域保持原约束。MaxCount
-使用 uint64_t MPI_MAX，并协调各端 size_t 上限，不经过 double。负面测试涵盖
-跨 rank signed/unsigned dtype 不一致，正面测试涵盖全部整数/byte 和超过 2⁵³ 的
-计数。这是共享存储实现前的传输阶段记录；共享后端现已实现，但这些传输测试
-本身不是 MPIO 已通过的证据。
-
-整数传输补齐由 Slurm `257742`（8 核，COMPLETED 0:0）验证：四模式
-133/141/146/154 项，GCC 与 sanitizer 各 19 项；3 组严格 clang-tidy、
-5 组 clangd 无项目诊断。源码/配置哈希与四种安装 SDK 的 8 个头文件核对通过，
-记录在 `tmp/infrastructure-b/B4-transport-audit.json`。B3 的完整存储验证仍为
-`257683`；后续传输修改由本轮覆盖，旧阶段日志不代替当前源码验证。
-
-## 跨节点 MPI 边界
-
-MPI 只用于跨节点，每个执行上下文在一个节点上最多一个 rank；节点内并行统一使用
-OpenMP，串行配置仍可用。创建上下文时用 MPI_COMM_TYPE_SHARED 检查拓扑；任意
-节点有多个 rank 时，整个通信组共同抛出 ArrayErrorCode::kTopology，临时节点通信组
-在报错前释放。Duplicate/Split 不会增加节点内 rank 数，普通查询不重复检查或通信。
-
-启动示例为 `mpiexec --map-by ppr:1:node -n N ...`；Slurm 使用 N 个节点、
-`--ntasks-per-node=1`，通过 `--cpus-per-task` 分配节点内 OpenMP 线程预算。
-MPI 保持 FUNNELED，OpenMP worker 不进入 MPI。单节点多 rank 只用于拒绝拓扑的
-负向测试，历史同节点 MPI 测量不能作为跨节点性能证据。
+MPI 仅跨节点，每节点一个 rank；节点内由 OpenMP 执行 ready 工作。Context 验证拓扑，
+拒绝把同一节点的多个 rank 当作跨节点配置。MPI_THREAD_FUNNELED 下仅初始化线程可调用
+MPI，包括经 HDF5 间接到达的调用。现有代码不提供通用异步 DAG 或后台通信线程。
+测试见 `unit_test/utils/parallel_test.cpp`；MPI 分支独立构建并要求调用方提供节点分配。

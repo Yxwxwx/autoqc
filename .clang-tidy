@@ -1,4 +1,4 @@
-# AutoQC C++20: correctness first, then performance and Google naming.
+# AutoQC C++23: correctness first, then performance and Google naming.
 # Keep lint practical for allocation, SIMD, tensor and template-heavy kernels.
 InheritParentConfig: false
 

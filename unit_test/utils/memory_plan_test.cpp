@@ -1,5 +1,6 @@
 #include "utils/memory_plan.hpp"
 
+#include <algorithm>
 #include <array>
 #include <complex>
 #include <cstddef>

@@ -1,4 +1,4 @@
-# 类型化 HDF5 与共享存储（项目 B）
+# 类型化 HDF5 与共享存储
 
 `storage.hpp` 提供同一套类型化 File/Dataset/IOPlan，覆盖 Serial、RankLocal 与
 Shared。Shared 可选真正的 Parallel HDF5 或显式允许的 RootStreaming；算法只声明
@@ -59,7 +59,7 @@ payload 前拒绝。threadsafe 标签不代表当前实现允许多 worker 并�
 
 Shared 必须声明 shared_path=true；相同路径字符串或 root 的 stat 不证明跨节点
 共享性。实际 Backend/Scope 可查询，构造时精确匹配 scope、request、root、预算和
-共享路径；不会静默改成 RankLocal。两节点验证记录见下文。RankLocal 不自动支持
+共享路径；不会静默改成 RankLocal。RankLocal 不自动支持
 跨进程数/节点恢复，读入检查原 writer rank/count；canonical Serial/Shared reader
 拒绝将 RankLocal 文件直接当作全局数据。全局 NDArray I/O 要求 Serial/Shared；
 RankLocal 使用明确的本地 NDArray 块接口和本地数组尺寸。
@@ -154,61 +154,5 @@ IOStats 记录成功 read/write bytes、native calls/empty calls、pack bytes/ti
 native I/O time 和 buffer 容量。Context 另记 typed payload、protocol 调用/时间和
 实际 worker team；计数是逻辑通信，不是 NIC 流量。Flush 不等于 fsync/断电持久性。
 
-## 验证与测量
-
-B3 历史验证 `257683`：四模式 132/140/145/153，GCC/sanitizer 各 18；C++ HDF5
-1.14.5 serial 与独立 h5py 3.11.0/HDF5 1.12.1 双向读写，包括复数与 >2^53 整数。
-B4 首轮 `257751`（8 核，COMPLETED 0:0）通过四模式 143/151/152/160，GCC 和
-ASan/UBSan/LSan 各 22；HDF5-off 能力检查 2 项。相同计算→写盘→重新切块读取源码
-在四模式实际运行，覆盖四种数值 scalar、13 种存储 dtype、空 rank、错误和资源稳定。
-3 组严格 tidy/7 组 clangd 通过；额外 `257753` 检查 MPIO 条件代码和 MPI-off
-integration TU，3 组 tidy/1 组 clangd 通过。编译检查不冒充真实 MPIO 运行。
-
-两节点作业 `257759`（COMPLETED 0:0）：cu09/cu10 各 1 rank×2 threads，共 4 核；
-CPU mask 来自各节点 srun prolog，MPI 启动前绑定，均与实际分配一致。远程 GEMM+
-共享 round-trip、错误协调与特殊布局 3 个测试在每 rank 通过；rank 0 创建目录，
-另一节点 writer 读写该路径，验证共享文件可见性。它使用 RootStreaming。
-
-微基准 `257758`（COMPLETED 0:0）记录 16 组 Serial/Shared1/2/4 的合成 double/complex
-数据，127×257 与 509×1021，4096 字节 IOPlan，重复三轮 write+Flush/read，校验
-不同 tiling 的结果。所有 AutoQC 执行期申请为 0，owner-only backing 随 rank 分摊。
-page cache 未控制；不能将结果解释成物理磁盘带宽。原始数据、通信/协议调用、
-pack/I/O 时间、metadata、controlled peak 与 RSS 在 shared-storage-bench-257758/。
-各段 rank-sum 时间包含等待与重叠，不能相加当作整体 wall time。
-相邻行分组最终配对为 `257778`（8 核，COMPLETED 0:0；3 轮交替，每轮 3 次中位数，
-16 组，容量保持 4096 字节）。509×1021 double 在 4 ranks 下写/读提升约
-3.29/4.42 倍，native calls 从 48864 降至 6498，rank-sum protocol calls 从
-2729544 降至 526512；complex<double> 同尺寸写/读约 1.69/1.06 倍。
-全部写入+读取总耗时改善 1.06–5.07 倍；127×257 小复数在 2/4 ranks 下读取单项
-耗时分别增加约 9%/27%，保留原始结果，不声称所有单项都提升。
-这比较的是此处行分组修改，不是 MPIO、物理磁盘或其他框架的加速承诺。
-全部配对仍无 AutoQC 执行期上游申请，数据、tile metadata 与 buffer 容量一致；
-原始记录在 shared-storage-paired-257778/results/summary.json。
-
-分组后最终常规验证为 `257777`（8 核，COMPLETED 0:0）：四模式仍为
-143/151/152/160，GCC/sanitizer 各 22，HDF5-off 2 项；3 tidy/7 clangd 通过。
-新增 3D 非自逆/负 stride 测试覆盖 prefix 边界、余行、完整数值和调用减少。
-h5py 双向 oracle 的 buffer 扩大到 8 个 complex 元素，实际覆盖多行 3D hyperslab；
-两个方向均通过，不能只靠同一套 pack/unpack 的 round-trip 证明 canonical 顺序。
-条件 MPIO 工具跟进 `257775`：3 tidy/1 clangd；两节点分组跟进 `257776`：
-cu09/cu10 各 1 rank×2 threads，每 rank 4 个测试通过。benchmark 额外规范检查
-`257779` 也通过。`B4-audit.json` 核对最终源码、未更改的 clang 配置、保留的旧测试、
-未增加的 NOLINT、四种 SDK 的 8 头文件、配对及两节点 CPU/数据证据；历史阶段日志
-不替代当前源码验证。
-
-实际环境是 HDF5 1.14.5 serial / thread-safe OFF、Open MPI 5.0.6、FUNNELED provided=1、
-LLVM libomp 与 MKL LP64。真正 Parallel HDF5 的测试已实现，会在库缺失时明确 skip；
-当前没有真实 MPIO 通过证据。ScratchSession 已由后续 B5 实现并验证，见
-[scratch.md](scratch.md)；完整 checkpoint 已由 B6 实现并验证，见
-[checkpoint.md](checkpoint.md)。最终 B-01..B-18 完整审计仍需完成，项目 B 保持 active。
-
-依据安装的 HDF5 1.14.5 C 头文件及官方
-[file access](https://support.hdfgroup.org/documentation/hdf5/latest/group___f_a_p_l.html)、
-[dataset transfer](https://support.hdfgroup.org/documentation/hdf5/latest/group___d_x_p_l.html)、
-[collective calls](https://support.hdfgroup.org/documentation/hdf5/latest/collective_calls.html)、
-[h5py complex 配置](https://docs.h5py.org/en/latest/config.html)；2026-10-17 查阅，
-未复制上游源码。
-
-当前 IOPlan 支持 Query(byte_limit) 与外部 packed/conversion span 绑定；完整契约和
-模块阶段复用示例见 [owner_batches.md](owner_batches.md)。ReadArrayInto/WriteArray
-在任何 tile I/O 前检查整个本地 payload 与 scratch 的重叠，不能仅按当前 tile 检查。
+测试见 `unit_test/utils/storage_test.cpp`。真实 Parallel HDF5 需要 MPI-enabled HDF5；
+RootStreaming 与串行回归不能替代 MPIO 验证。

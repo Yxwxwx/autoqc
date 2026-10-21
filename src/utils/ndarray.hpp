@@ -5,6 +5,10 @@
 #ifndef AUTOQC_NDARRAY_HPP
 #define AUTOQC_NDARRAY_HPP
 
+#if defined(AUTOQC_USE_MPI)
+#include <mpi.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -16,12 +20,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
-#include <functional>
 #include <initializer_list>
 #include <limits>
-#include <memory_resource>
 #include <optional>
-#include <ranges>
 #include <span>
 #include <string_view>
 #include <system_error>
@@ -29,14 +30,11 @@
 #include <utility>
 #include <vector>
 
-#if !defined(AUTOQC_DISABLE_EXPERIMENTAL_SIMD) && __has_include(<experimental/simd>)
-#include <experimental/simd>
-#endif
-
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
 #include "utils/lapack.hpp"
 #include "utils/parallel.hpp"
+#include "utils/simd.hpp"
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -689,28 +687,52 @@ static std::size_t ArraySimdUnitCopy([[maybe_unused]] const T* source,
                                      [[maybe_unused]] std::size_t count,
                                      [[maybe_unused]] bool conjugated) {
   std::size_t j = 0;
-#if defined(__cpp_lib_experimental_parallel_simd) && \
-    !defined(AUTOQC_DISABLE_EXPERIMENTAL_SIMD)
+#if !defined(XSIMD_NO_SUPPORTED_ARCHITECTURE)
   if constexpr (std::is_same_v<T, std::complex<float>> ||
                 std::is_same_v<T, std::complex<double>>) {
     using Real = ArrayReal<T>;
-    using Vector = std::experimental::fixed_size_simd<Real, 8>;
-    const auto odd =
-        Vector([](auto lane) { return Real(lane % 2); }) != Vector(Real{});
+    using Vector = SimdBatch<Real>;
+    constexpr auto kCount = Vector::size / 2;
+    const auto sign = SimdGenerate<Vector>(
+        [](auto lane) { return lane % 2 ? Real(-1) : Real(1); });
     const auto* input = reinterpret_cast<const Real*>(source);
     auto* dest = reinterpret_cast<Real*>(output);
-    for (; j + Vector::size() / 2 <= count; j += Vector::size() / 2) {
-      Vector value(input + 2 * j, std::experimental::element_aligned);
+    const auto copy = [&]<std::size_t unroll>() {
+      std::array<Vector, unroll> values;
+      bool normal = true;
+      for (std::size_t i = 0; i < unroll; ++i) {
+        values[i] = Vector::load_unaligned(input + 2 * j + i * Vector::size);
+        const auto magnitude = xsimd::abs(values[i]);
+        normal &=
+            xsimd::all((magnitude >= Vector(std::numeric_limits<Real>::min())) &
+                       (magnitude <= Vector(std::numeric_limits<Real>::max())));
+      }
       // For normal nonzero components, complex multiplication by one is exact.
-      // Zeros/subnormals/Inf/NaN retain the scalar complex arithmetic
-      // semantics.
-      if (!std::experimental::all_of(std::experimental::isnormal(value))) {
+      // Zeros/subnormals/Inf/NaN retain scalar complex arithmetic semantics.
+      if (!normal) {
+        return false;
+      }
+      for (std::size_t i = 0; i < unroll; ++i) {
+        if (conjugated) {
+          values[i] *= sign;
+        }
+        values[i].store_unaligned(dest + 2 * j + i * Vector::size);
+      }
+      return true;
+    };
+    for (; 4 * kCount <= count - j; j += 4 * kCount) {
+      if (!copy.template operator()<4>()) {
         break;
       }
-      if (conjugated) {
-        std::experimental::where(odd, value) = -value;
+    }
+    for (; kCount <= count - j; j += kCount) {
+      if (!copy.template operator()<1>()) {
+        for (std::size_t lane = 0; lane < kCount; ++lane) {
+          const T value = source[j + lane];
+          output[j + lane] =
+              T{1} * (conjugated ? ArrayConjugate(value) : value);
+        }
       }
-      value.copy_to(dest + 2 * j, std::experimental::element_aligned);
     }
   }
 #endif
@@ -871,9 +893,77 @@ void UnpackRangeInto(std::span<const std::type_identity_t<T>> packed,
   ArrayTransferRange<true>(output, first, packed);
 }
 
+// Two passes keep scaling safe without lane-wise rescaling in the sum.
+#if !defined(XSIMD_NO_SUPPORTED_ARCHITECTURE)
+template <class Real>
+static Real ArrayContiguousNorm(const Real* data, std::size_t count) {
+  using Batch = autoqc::SimdBatch<Real>;
+  Batch maximum(0);
+  std::size_t i = 0;
+  for (; i + Batch::size <= count; i += Batch::size) {
+    const auto value = xsimd::abs(Batch::load_unaligned(data + i));
+    if (xsimd::any(xsimd::isnan(value))) {
+      return std::numeric_limits<Real>::quiet_NaN();
+    }
+    maximum = xsimd::max(maximum, value);
+  }
+  Real scale = xsimd::reduce_max(maximum);
+  for (; i < count; ++i) {
+    if (std::isnan(data[i])) {
+      return std::numeric_limits<Real>::quiet_NaN();
+    }
+    scale = std::max(scale, std::abs(data[i]));
+  }
+  if (scale == 0 || std::isinf(scale)) {
+    return scale;
+  }
+  Batch sum0(0), sum1(0), sum2(0), sum3(0);
+  i = 0;
+  for (; i + 4 * Batch::size <= count; i += 4 * Batch::size) {
+    const auto x0 = Batch::load_unaligned(data + i) / Batch(scale);
+    const auto x1 =
+        Batch::load_unaligned(data + i + Batch::size) / Batch(scale);
+    const auto x2 =
+        Batch::load_unaligned(data + i + 2 * Batch::size) / Batch(scale);
+    const auto x3 =
+        Batch::load_unaligned(data + i + 3 * Batch::size) / Batch(scale);
+    sum0 += x0 * x0;
+    sum1 += x1 * x1;
+    sum2 += x2 * x2;
+    sum3 += x3 * x3;
+  }
+  for (; i + Batch::size <= count; i += Batch::size) {
+    const auto value = Batch::load_unaligned(data + i) / Batch(scale);
+    sum0 += value * value;
+  }
+  Real sum = xsimd::reduce_add((sum0 + sum1) + (sum2 + sum3));
+  for (; i < count; ++i) {
+    const Real value = data[i] / scale;
+    sum += value * value;
+  }
+  return scale * std::sqrt(sum);
+}
+#endif
+
 template <class Source>
 auto Norm(const Source& source) {
-  using Real = ArrayReal<typename Source::ValueType>;
+  using T = typename Source::ValueType;
+  using Real = ArrayReal<T>;
+  if (source.Size() == 1) {
+    return std::abs(source.Read(source.LinearOffset(0)));
+  }
+#if !defined(XSIMD_NO_SUPPORTED_ARCHITECTURE)
+  if constexpr (std::is_same_v<T, float> || std::is_same_v<T, double>) {
+    if constexpr (requires {
+                    source.IsContiguous();
+                    static_cast<const T*>(source.data());
+                  }) {
+      if (source.Size() >= 2 * SimdBatch<T>::size && source.IsContiguous()) {
+        return ArrayContiguousNorm(source.data(), source.Size());
+      }
+    }
+  }
+#endif
   Real scale = 0, sum = 1;
   bool infinite = false;
   for (std::size_t i = 0; i < source.Size(); ++i) {
@@ -1730,57 +1820,74 @@ class EinsumPlan {
         }
         continue;
       }
-      const auto run_batch = [&](std::size_t batch, T* scratch,
-                                 int pack_threads) {
-        const T* pa = a + Offset(node, 0, node.batch_end, batch, false);
-        const T* pb = b + Offset(node, 0, node.batch_end, batch, true);
-        auto la = node.la, lb = node.lb;
-        if (!la.leading) {
-          Pack(node, pa, scratch, false, nodes_[node.a].conjugated,
-               pack_threads);
-          pa = scratch;
-          la = {BlasOperation::kNone, node.k};
-        }
-        if (!lb.leading) {
-          T* packed = scratch + (node.la.leading ? 0 : node.m * node.k);
-          Pack(node, pb, packed, true, nodes_[node.b].conjugated, pack_threads);
-          pb = packed;
-          lb = {BlasOperation::kTranspose, node.k};
-        }
-        return BlasGemm(la.operation, lb.operation, node.m, node.n, node.k,
-                        scale, pa, la.leading, pb, lb.leading, accumulate,
-                        result + batch * node.m * node.n, node.n);
-      };
-      bool ok = true;
-      auto schedule = node.schedule;
+      const auto execute_kernel = [&](auto gemm) {
+        const auto run_batch = [&](std::size_t batch, T* scratch,
+                                   int pack_threads) {
+          const T* pa = a + Offset(node, 0, node.batch_end, batch, false);
+          const T* pb = b + Offset(node, 0, node.batch_end, batch, true);
+          auto la = node.la, lb = node.lb;
+          if (!la.leading) {
+            Pack(node, pa, scratch, false, nodes_[node.a].conjugated,
+                 pack_threads);
+            pa = scratch;
+            la = {BlasOperation::kNone, node.k};
+          }
+          if (!lb.leading) {
+            T* packed = scratch + (node.la.leading ? 0 : node.m * node.k);
+            Pack(node, pb, packed, true, nodes_[node.b].conjugated,
+                 pack_threads);
+            pb = packed;
+            lb = {BlasOperation::kTranspose, node.k};
+          }
+          return gemm(la.operation, lb.operation, node.m, node.n, node.k, scale,
+                      pa, la.leading, pb, lb.leading, accumulate,
+                      result + batch * node.m * node.n, node.n);
+        };
+        bool ok = true;
+        auto schedule = node.schedule;
 #ifdef _OPENMP
-      // A caller's existing team owns the budget; do not create nested teams.
-      if (nested) {
-        schedule = {};
-      }
-      if (schedule.threading == EinsumThreading::kBatch &&
-          schedule.threads > 1) {
+        // A caller's existing team owns the budget; do not create nested teams.
+        if (nested) {
+          schedule = {};
+        }
+        if (schedule.threading == EinsumThreading::kBatch &&
+            schedule.threads > 1) {
 #pragma omp parallel num_threads(schedule.threads) reduction(&& : ok)
-        {
-          BlasThreadScope serial_blas(backend.local_thread_override ? 1 : 0);
-          T* scratch = workspace_at(
-              capacity_ +
-              static_cast<std::size_t>(omp_get_thread_num()) * node.packing);
+          {
+            BlasThreadScope serial_blas(backend.local_thread_override ? 1 : 0);
+            T* scratch = workspace_at(
+                capacity_ +
+                static_cast<std::size_t>(omp_get_thread_num()) * node.packing);
 #pragma omp for schedule(static)
+            for (std::size_t batch = 0; batch < node.batches; ++batch) {
+              ok &= run_batch(batch, scratch, 1);
+            }
+          }
+        } else
+#endif
+        {
+          BlasThreadScope blas_threads(
+              backend.local_thread_override ? schedule.threads : 0);
           for (std::size_t batch = 0; batch < node.batches; ++batch) {
-            ok &= run_batch(batch, scratch, 1);
+            ok &= run_batch(batch, workspace_at(capacity_), schedule.threads);
           }
         }
-      } else
-#endif
-      {
-        BlasThreadScope blas_threads(
-            backend.local_thread_override ? schedule.threads : 0);
-        for (std::size_t batch = 0; batch < node.batches; ++batch) {
-          ok &= run_batch(batch, workspace_at(capacity_), schedule.threads);
+        ArrayRequire(ok, ArrayErrorCode::kBackend);
+      };
+#if defined(AUTOQC_RUNTIME_SIMD)
+      if constexpr (SimdCompiledIsa() != SimdIsa::kAvx512 &&
+                    BlasCapabilitiesFor<T>().backend == BlasBackend::kNative &&
+                    (std::is_same_v<T, float> || std::is_same_v<T, double> ||
+                     std::is_same_v<T, std::complex<float>> ||
+                     std::is_same_v<T, std::complex<double>>)) {
+        if (node.m >= 16 && node.n >= 32 && node.k >= 32 &&
+            SimdRuntimeIsa() > SimdCompiledIsa()) {
+          execute_kernel(BlasRuntimeGemm<T>());
+          continue;
         }
       }
-      ArrayRequire(ok, ArrayErrorCode::kBackend);
+#endif
+      execute_kernel([](auto... args) { return BlasGemm(args...); });
     }
     if (direct) {
       return;

@@ -1,4 +1,7 @@
-#include "utils/scratch.hpp"
+#include <stdlib.h>
+#if defined(AUTOQC_USE_HDF5)
+#include <H5Fpublic.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -15,6 +18,7 @@
 #include "utils/allocator.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
+#include "utils/scratch.hpp"
 #include "utils/storage.hpp"
 
 #if defined(AUTOQC_USE_MPI)
