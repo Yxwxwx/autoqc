@@ -17,6 +17,7 @@
 #include "utils/allocator.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
+#include "utils/ndarray_distributed.hpp"
 #include "utils/parallel.hpp"
 
 namespace autoqc {
@@ -73,6 +74,7 @@ TEST(NDArrayDistributed, OwnerOnlyNonuniformTilesAndPureHandleCopies) {
         {7, 5}, {}, {rows, columns}, NDArrayDistribution::kBlock};
     NDArrayStorage<double, 2> storage(context, budget.GetAllocator(), spec);
     auto tensor = storage.Handle();
+    EXPECT_THROW(tensor.Rebind(std::span<double>{}), ArrayError);
     auto copied = tensor;
     EXPECT_EQ(copied.Descriptor().Identity(), tensor.Descriptor().Identity());
     GenerateArray(context, tensor, [](const auto& index) {
@@ -872,7 +874,9 @@ int main(int argc, char** argv) try {
 
 #include <gtest/gtest.h>
 
+#include "utils/einsum.hpp"
 #include "utils/ndarray.hpp"
+#include "utils/ndarray_distributed.hpp"
 #include "utils/parallel.hpp"
 
 namespace autoqc {
@@ -1167,7 +1171,9 @@ int main(int argc, char** argv) {
 
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
+#include "utils/einsum.hpp"
 #include "utils/ndarray.hpp"
+#include "utils/symmetry.hpp"
 
 #if ((defined(AUTOQC_USE_MKL)))
 #include <mkl_service.h>
@@ -1199,6 +1205,48 @@ TEST(NDArray, StaticMetadataCopiesAndDynamicMetadataBorrows) {
   EXPECT_EQ(explicit_readonly.At({1, 2}), 7);
 }
 
+TEST(NDArray, RebindPreservesLayoutAndChecksNewStorage) {
+  std::array<double, 12> original{}, replacement{};
+  for (std::size_t i = 0; i < replacement.size(); ++i) {
+    replacement[i] = static_cast<double>(i) + .25;
+  }
+  const std::array<std::size_t, 2> shape{2, 3};
+  const std::array<std::ptrdiff_t, 2> strides{-5, 1};
+  const NDArray<double> source(original, shape, strides, 5);
+  const auto rebound = source.Rebind(replacement, 6);
+  EXPECT_EQ(rebound.shape().data(), shape.data());
+  EXPECT_EQ(rebound.strides().data(), strides.data());
+  EXPECT_EQ(rebound.Origin(), 6U);
+  EXPECT_EQ(source.Origin(), 5U);
+  EXPECT_EQ(source.data(), original.data() + 5);
+  for (std::size_t i = 0; i < 2; ++i) {
+    for (std::size_t j = 0; j < 3; ++j) {
+      EXPECT_EQ(rebound.At({i, j}), replacement[6 - 5 * i + j]);
+    }
+  }
+  EXPECT_THROW(source.Rebind(std::span(replacement).first(8), 6), ArrayError);
+  EXPECT_THROW(source.Rebind(replacement, 4), ArrayError);
+  EXPECT_THROW(source.Rebind(replacement, 13), ArrayError);
+  for (const auto value : original) {
+    EXPECT_EQ(value, 0.);
+  }
+  using T = std::complex<double>;
+  std::array<T, 4> a{}, b{T{1, 2}, T{3, 4}, T{5, 6}, T{7, 8}};
+  const NDArray<T, 2> fixed(a, {2, 2});
+  const auto conjugated = fixed.Conjugate().Rebind(b);
+  static_assert(std::is_same_v<std::remove_cv_t<decltype(conjugated)>,
+                               NDArray<const T, 2>>);
+  EXPECT_TRUE(conjugated.IsConjugated());
+  EXPECT_EQ(conjugated.Read(conjugated.LinearOffset(2)), std::conj(b[2]));
+  const NDArray<double, 2> empty({}, {0, 3},
+                                 {std::numeric_limits<std::ptrdiff_t>::min(),
+                                  std::numeric_limits<std::ptrdiff_t>::max()});
+  EXPECT_EQ(empty.Rebind({}).Size(), 0U);
+  EXPECT_EQ(empty.Rebind(replacement, replacement.size()).Size(), 0U);
+  const NDArray<double, 0> scalar(std::span(original).first(1), {});
+  EXPECT_THROW(scalar.Rebind({}), ArrayError);
+  EXPECT_EQ(scalar.Rebind(std::span(replacement).first(1)).At({}), .25);
+}
 TEST(NDArray, ColumnMajorAndPaddedRows) {
   std::array<double, 10> data{};
   Matrix padded(data, {2, 3}, {5, 1});
@@ -1496,11 +1544,13 @@ TEST(NDArray, CopyFoldsCommonSuffixWithoutCrossingThreadRanges) {
 TEST(NDArray, ReshapeAndStableNorm) {
   std::array<double, 6> data{1e200, -1e200};
   Matrix matrix(data, {2, 3});
-  auto flat = matrix.Reshape<1>({6});
+  auto flat = matrix.Reshape(std::array<std::size_t, 1>{6});
   EXPECT_EQ(flat.data(), matrix.data());
   EXPECT_NEAR(Norm(flat) / 1e200, std::sqrt(2.0), 1e-15);
-  EXPECT_THROW(matrix.TransposeView({1, 0}).Reshape<1>({6}), ArrayError);
-  EXPECT_THROW(matrix.Reshape<1>({7}), ArrayError);
+  EXPECT_THROW(
+      matrix.TransposeView({1, 0}).Reshape(std::array<std::size_t, 1>{6}),
+      ArrayError);
+  EXPECT_THROW(matrix.Reshape(std::array<std::size_t, 1>{7}), ArrayError);
 }
 
 TEST(NDArray, DynamicRankDoesNotHaveAnInlineRankLimit) {
@@ -3712,6 +3762,998 @@ TEST(Einsum, OutputBindingRejectsExtremePhysicalSpanBeforeExecution) {
       single_input,
       NDArray<double, 1>(std::span(&output, 1), {1}, singleton_layout), {});
   EXPECT_EQ(output, 1.);
+}
+
+TEST(SymmetryArray, CheckedPairsIncludeEmptyStrictAndLargeSpaces) {
+  static_assert(PairCount(4, PairKind::kSymmetric) == 10);
+  static_assert(PairCount(4, PairKind::kAntisymmetric) == 6);
+  static_assert(PairCoordinates(5, 4, PairKind::kAntisymmetric) ==
+                std::array<std::size_t, 2>{3, 2});
+  for (const auto kind : {PairKind::kSymmetric, PairKind::kAntisymmetric}) {
+    for (std::size_t n : {0U, 1U, 2U, 3U, 4U, 7U, 129U}) {
+      std::size_t index = 0;
+      for (std::size_t i = 0; i < n; ++i) {
+        for (std::size_t j = 0; j < i + (kind == PairKind::kSymmetric); ++j) {
+          EXPECT_EQ(PairIndex(i, j, kind), index);
+          EXPECT_EQ(PairCoordinates(index++, n, kind),
+                    (std::array<std::size_t, 2>{i, j}));
+        }
+      }
+      EXPECT_EQ(PairCount(n, kind), index);
+      EXPECT_THROW(PairCoordinates(index, n, kind), ArrayError);
+    }
+    EXPECT_THROW(PairCount(kMaxAllocation, kind), ArrayError);
+  }
+  constexpr std::size_t kLarge = 1000000000;
+  EXPECT_EQ(PairCoordinates(PairCount(kLarge, PairKind::kSymmetric) - 1, kLarge,
+                            PairKind::kSymmetric),
+            (std::array<std::size_t, 2>{kLarge - 1, kLarge - 1}));
+  EXPECT_THROW(PairIndex(1, 2, PairKind::kSymmetric), ArrayError);
+  EXPECT_THROW(PairIndex(1, 1, PairKind::kAntisymmetric), ArrayError);
+  EXPECT_THROW(ArraySymmetryPermutations(
+                   std::bit_cast<ArraySymmetry>(std::uint8_t{255})),
+               ArrayError);
+}
+
+TEST(SymmetryArray, PairReadCanonicalWriteAndIndependentDenseOracle) {
+  for (const auto kind : {PairKind::kSymmetric, PairKind::kAntisymmetric}) {
+    const auto symmetry = kind == PairKind::kSymmetric
+                              ? ArraySymmetry::kSymmetricPair
+                              : ArraySymmetry::kAntisymmetricPair;
+    for (std::size_t n : {0U, 1U, 2U, 3U, 4U, 7U}) {
+      std::array<double, 49> packed{}, dense{};
+      const IndexSpace domain{1, 3, n};
+      const std::array spaces{domain, domain};
+      const auto view = SymmetryView<double>::Trusted(
+          NDArray<double, 1>(packed, {PairCount(n, kind)}), spaces, symmetry,
+          SymmetryLayout::kPairs);
+      const SymmetryView<double> output(NDArray<double, 2>(dense, {n, n}),
+                                        spaces);
+      for (std::size_t i = 0; i < n; ++i) {
+        for (std::size_t j = 0; j < i + (kind == PairKind::kSymmetric); ++j) {
+          view.Canonical(std::array{i, j}) = static_cast<double>(7 * i + j + 1);
+        }
+      }
+      ConvertSymmetryInto(view.AsConst(), output);
+      view.Validate(0., 0.);
+      for (std::size_t i = 0; i < n; ++i) {
+        for (std::size_t j = 0; j < n; ++j) {
+          const double value =
+              static_cast<double>(7 * std::max(i, j) + std::min(i, j) + 1);
+          const double expected = kind == PairKind::kSymmetric ? value
+                                  : i == j                     ? 0.
+                                  : i > j                      ? value
+                                                               : -value;
+          EXPECT_EQ(dense[i * n + j], expected);
+          EXPECT_EQ(view.Read(std::array{i, j}), expected);
+        }
+      }
+      if (n > 1) {
+        EXPECT_THROW(view.Canonical(std::array<std::size_t, 2>{0, 1}),
+                     ArrayError);
+      }
+      if (n && kind == PairKind::kAntisymmetric) {
+        EXPECT_THROW(view.Canonical(std::array<std::size_t, 2>{0, 0}),
+                     ArrayError);
+      }
+    }
+  }
+}
+
+TEST(SymmetryArray, CoulombOrderInterleavingAndDeclarationValidation) {
+  constexpr IndexSpace kAo{2, 7, 4};
+  constexpr std::array spaces{kAo, kAo, kAo, kAo};
+  std::array<double, 55> values{};
+  std::array<double, 256> dense{};
+  std::array<double, 100> matrix{};
+  const auto s8 = SymmetryView<double>::Trusted(
+      NDArray<double, 1>(values, {55}), spaces, ArraySymmetry::kCoulomb,
+      SymmetryLayout::kPairTriangle);
+  const SymmetryView<double> s1(NDArray<double, 4>(dense, {4, 4, 4, 4}),
+                                spaces);
+  const auto s4 = SymmetryView<double>::Trusted(
+      NDArray<double, 2>(matrix, {10, 10}), spaces,
+      ArraySymmetry::kSymmetricPairs, SymmetryLayout::kPairs);
+  for (std::size_t i = 0; i < values.size(); ++i) {
+    values[i] = static_cast<double>(i + 1);
+  }
+  std::array<std::array<std::size_t, 2>, 10> pairs{};
+  std::size_t pair = 0;
+  for (std::size_t i = 0; i < 4; ++i) {
+    for (std::size_t j = 0; j <= i; ++j) {
+      pairs[pair++] = {i, j};
+    }
+  }
+  ConvertSymmetryInto(s8.AsConst(), s1);
+  ConvertSymmetryInto(s8.AsConst(), s4);
+  std::size_t index = 0;
+  for (std::size_t p = 0; p < pairs.size(); ++p) {
+    for (std::size_t q = 0; q <= p; ++q) {
+      const auto ij = pairs[p], kl = pairs[q];
+      EXPECT_EQ(dense[((ij[0] * 4 + ij[1]) * 4 + kl[0]) * 4 + kl[1]],
+                values[index++]);
+      EXPECT_EQ(matrix[p * 10 + q], matrix[q * 10 + p]);
+    }
+  }
+  EXPECT_EQ(s8.Read(std::array<std::size_t, 4>{2, 1, 3, 0}), values[25]);
+  EXPECT_THROW(ConvertSymmetryInto(s4.AsConst(), s8), ArrayError);
+  const auto trusted = SymmetryView<double>::Trusted(
+      NDArray<double, 4>(dense, {4, 4, 4, 4}), spaces, ArraySymmetry::kCoulomb);
+  trusted.Validate(1e-13, 1e-13);
+  dense[1] += .1;
+  EXPECT_THROW(trusted.Validate(1e-13, 1e-13), ArrayError);
+  EXPECT_THROW(trusted.Canonical(std::array<std::size_t, 4>{1, 0, 0, 0}),
+               ArrayError);
+}
+
+TEST(SymmetryArray, RccJointExchangeAndExplicitProjectionAreDistinct) {
+  constexpr IndexSpace kOccupied{10, 1, 2}, kVirtual{11, 1, 3};
+  constexpr std::array spaces{kOccupied, kOccupied, kVirtual, kVirtual};
+  std::array<double, 36> dense{};
+  std::array<double, 21> rcc{};
+  std::array<double, 3> ucc{}, unnormalized{};
+  for (std::size_t i = 0; i < dense.size(); ++i) {
+    dense[i] = std::sin(static_cast<double>(i + 1));
+  }
+  const SymmetryView<const double> input(
+      NDArray<const double, 4>(dense, {2, 2, 3, 3}), spaces);
+  const auto joint = SymmetryView<double>::Trusted(
+      NDArray<double, 1>(rcc, {21}), spaces, ArraySymmetry::kJointExchange,
+      SymmetryLayout::kCompositeTriangle);
+  const auto anti = SymmetryView<double>::Trusted(
+      NDArray<double, 2>(ucc, {1, 3}), spaces,
+      ArraySymmetry::kAntisymmetricPairs, SymmetryLayout::kPairs);
+  const auto sum = SymmetryView<double>::Trusted(
+      NDArray<double, 2>(unnormalized, {1, 3}), spaces,
+      ArraySymmetry::kAntisymmetricPairs, SymmetryLayout::kPairs);
+  EXPECT_THROW(ConvertSymmetryInto(input, joint), ArrayError);
+  ConvertSymmetryInto(input, joint, SymmetryConversion::kProject);
+  ConvertSymmetryInto(input, anti, SymmetryConversion::kProject);
+  ConvertSymmetryInto(input, sum, SymmetryConversion::kPermutationSum);
+  const auto at = [&](auto i, auto j, auto a, auto b) {
+    return dense[((i * 2 + j) * 3 + a) * 3 + b];
+  };
+  for (std::size_t i = 0; i < 2; ++i) {
+    for (std::size_t j = 0; j < 2; ++j) {
+      for (std::size_t a = 0; a < 3; ++a) {
+        for (std::size_t b = 0; b < 3; ++b) {
+          const std::array index{i, j, a, b};
+          const double expected =
+              at(i, j, a, b) - at(j, i, a, b) - at(i, j, b, a) + at(j, i, b, a);
+          EXPECT_NEAR(joint.Read(index), .5 * (at(i, j, a, b) + at(j, i, b, a)),
+                      1e-14);
+          EXPECT_NEAR(anti.Read(index), .25 * expected, 1e-14);
+          EXPECT_NEAR(sum.Read(index), expected, 1e-14);
+        }
+      }
+    }
+  }
+  EXPECT_NE(joint.Read(std::array<std::size_t, 4>{0, 1, 0, 1}),
+            joint.Read(std::array<std::size_t, 4>{1, 0, 0, 1}));
+}
+
+TEST(SymmetryArray, DomainsNegativeStridesComplexAndPreflight) {
+  constexpr IndexSpace kA{1, 2, 3}, kB{2, 2, 3};
+  std::array<double, 9> data{};
+  const auto reversed = SymmetryView<double>::Trusted(
+      NDArray<double, 1>(data, {6}, {-1}, 5), std::array{kA, kA},
+      ArraySymmetry::kSymmetricPair, SymmetryLayout::kPairs);
+  reversed.Canonical(std::array<std::size_t, 2>{2, 1}) = 17.;
+  const auto copied = reversed;
+  EXPECT_EQ(copied.Read(std::array<std::size_t, 2>{1, 2}), 17.);
+  EXPECT_THROW(SymmetryView<double>::Trusted(
+                   NDArray<double, 1>(data, {6}), std::array{kA, kB},
+                   ArraySymmetry::kSymmetricPair, SymmetryLayout::kPairs),
+               ArrayError);
+  auto changed = kA;
+  ++changed.version;
+  EXPECT_THROW(SymmetryView<double>::Trusted(
+                   NDArray<double, 1>(data, {6}), std::array{kA, changed},
+                   ArraySymmetry::kSymmetricPair, SymmetryLayout::kPairs),
+               ArrayError);
+  changed = kA;
+  changed.first = 1;
+  EXPECT_THROW(SymmetryView<double>::Trusted(
+                   NDArray<double, 1>(data, {6}), std::array{kA, changed},
+                   ArraySymmetry::kSymmetricPair, SymmetryLayout::kPairs),
+               ArrayError);
+  std::array<std::complex<double>, 9> complex{};
+  complex[0] = {0., 2.};
+  const NDArray<std::complex<double>, 2> matrix(complex, {3, 3});
+  const SymmetryView<const std::complex<double>> view(matrix.Conjugate(),
+                                                      std::array{kA, kB});
+  EXPECT_EQ(view.Read(std::array<std::size_t, 2>{0, 0}),
+            (std::complex<double>{0., -2.}));
+  EXPECT_THROW(SymmetryView<std::complex<double>>::Trusted(
+                   matrix, std::array{kA, kA}, ArraySymmetry::kSymmetricPair),
+               ArrayError);
+  EXPECT_THROW(ConvertSymmetryInto(reversed.AsConst(), reversed), ArrayError);
+  EXPECT_EQ(reversed.Read(std::array<std::size_t, 2>{1, 2}), 17.);
+}
+
+TEST(SymmetryEinsum, SameSpinLadderDirectAndMultiPanelHaveFullSumCoefficient) {
+  constexpr IndexSpace occupied{1, 1, 3}, virtuals{2, 1, 5};
+  constexpr std::array t_domains{occupied, occupied, virtuals, virtuals};
+  constexpr std::array w_domains{virtuals, virtuals, virtuals, virtuals};
+  std::array<double, 30> t{}, result{}, other{};
+  std::array<double, 100> w{};
+  const auto tv = [](std::size_t i, std::size_t j, std::size_t c,
+                     std::size_t d) {
+    return (static_cast<double>(i) - static_cast<double>(j)) *
+           (static_cast<double>(c) - static_cast<double>(d)) *
+           (1. + .03 * static_cast<double>((i + j)) +
+            .07 * static_cast<double>((c + d)));
+  };
+  const auto wv = [](std::size_t a, std::size_t b, std::size_t c,
+                     std::size_t d) {
+    return (static_cast<double>(a) - static_cast<double>(b)) *
+           (static_cast<double>(c) - static_cast<double>(d)) *
+           (1. + .11 * static_cast<double>((a + b)) +
+            .09 * static_cast<double>((c + d)));
+  };
+  std::size_t address = 0;
+  for (std::size_t i = 0; i < 3; ++i) {
+    for (std::size_t j = 0; j < i; ++j) {
+      for (std::size_t c = 0; c < 5; ++c) {
+        for (std::size_t d = 0; d < c; ++d) {
+          t[address++] = tv(i, j, c, d);
+        }
+      }
+    }
+  }
+  address = 0;
+  for (std::size_t a = 0; a < 5; ++a) {
+    for (std::size_t b = 0; b < a; ++b) {
+      for (std::size_t c = 0; c < 5; ++c) {
+        for (std::size_t d = 0; d < c; ++d) {
+          w[address++] = wv(a, b, c, d);
+        }
+      }
+    }
+  }
+  const auto amplitude = SymmetryView<const double>::Trusted(
+      NDArray<const double, 2>(t, {3, 10}), t_domains,
+      ArraySymmetry::kAntisymmetricPairs, SymmetryLayout::kPairs);
+  const auto integral = SymmetryView<const double>::Trusted(
+      NDArray<const double, 2>(w, {10, 10}), w_domains,
+      ArraySymmetry::kAntisymmetricPairs, SymmetryLayout::kPairs);
+  const auto output = SymmetryView<double>::Trusted(
+      NDArray<double, 2>(result, {3, 10}), t_domains,
+      ArraySymmetry::kAntisymmetricPairs, SymmetryLayout::kPairs);
+  const auto reversed = SymmetryView<double>::Trusted(
+      NDArray<double, 2>(other, {3, 10}, {-10, 1}, 20), t_domains,
+      ArraySymmetry::kAntisymmetricPairs, SymmetryLayout::kPairs);
+  const SymmetryEinsumPlan<double> direct("ijcd,abcd->ijab", amplitude,
+                                          integral, output, {}, 0);
+  const SymmetryEinsumPlan<double> panels("ijcd,abcd->ijab", amplitude,
+                                          integral, reversed, {}, 128);
+  EXPECT_TRUE(direct.Direct());
+  EXPECT_EQ(direct.WorkspaceBytes(), 0);
+  EXPECT_FALSE(panels.Direct());
+  EXPECT_LE(panels.WorkspaceBytes(), 128);
+  EXPECT_TRUE(panels.PanelShape()[0] < 3 || panels.PanelShape()[1] < 10);
+  auto scratch =
+      Buffer<double>::Create(SystemAllocator(), panels.WorkspaceElements())
+          .Value();
+  result.fill(std::numeric_limits<double>::quiet_NaN());
+  other.fill(7.);
+  direct.Execute(amplitude, integral, output, {}, .5);
+  panels.Execute(amplitude, integral, reversed, scratch.Span(), .5, -.2);
+  for (std::size_t i = 0; i < 3; ++i) {
+    for (std::size_t j = 0; j < 3; ++j) {
+      for (std::size_t a = 0; a < 5; ++a) {
+        for (std::size_t b = 0; b < 5; ++b) {
+          double expected = 0.;
+          for (std::size_t c = 0; c < 5; ++c) {
+            for (std::size_t d = 0; d < 5; ++d) {
+              expected += .5 * tv(i, j, c, d) * wv(a, b, c, d);
+            }
+          }
+          EXPECT_NEAR(output.Read(std::array{i, j, a, b}), expected, 1e-10);
+          if (i > j && a > b) {
+            EXPECT_NEAR(reversed.Read(std::array{i, j, a, b}), expected - 1.4,
+                        1e-10);
+          }
+        }
+      }
+    }
+  }
+  direct.Execute(amplitude, integral, output, {}, 0., 0.);
+  for (auto value : result) {
+    EXPECT_EQ(value, 0.);
+  }
+  t[0] += 2.;
+  direct.Execute(amplitude, integral, output, {}, .5);
+  double expected = 0.;
+  for (std::size_t k = 0; k < 10; ++k) {
+    expected += t[k] * w[k];
+  }
+  EXPECT_NEAR(result[0], expected, 1e-11);
+}
+
+TEST(SymmetryEinsum, CoulombFoldsArbitraryDensityAndExchangeKeepsSplitPairs) {
+  constexpr IndexSpace ao{10, 2, 5}, rhs{11, 1, 3};
+  std::array<double, 120> eri{};
+  std::array<double, 75> density{}, exchange{};
+  std::array<double, 105> coulomb{};
+  const auto g = [](std::size_t p, std::size_t q, std::size_t r,
+                    std::size_t s) {
+    const auto x = p * p + q * q + 3 * (p + q);
+    const auto y = r * r + s * s + 3 * (r + s);
+    return std::sin(.1 * static_cast<double>((x + y))) +
+           .01 * static_cast<double>(x) * static_cast<double>(y);
+  };
+  std::size_t address = 0, p_pair = 0;
+  for (std::size_t p = 0; p < 5; ++p) {
+    for (std::size_t q = 0; q <= p; ++q, ++p_pair) {
+      std::size_t r_pair = 0;
+      for (std::size_t r = 0; r < 5; ++r) {
+        for (std::size_t s = 0; s <= r; ++s, ++r_pair) {
+          if (r_pair <= p_pair) {
+            eri[address++] = g(p, q, r, s);
+          }
+        }
+      }
+    }
+  }
+  for (std::size_t i = 0; i < density.size(); ++i) {
+    density[i] = std::cos(.3 * static_cast<double>(i));
+  }
+  coulomb.fill(3.);
+  const auto source = SymmetryView<const double>::Trusted(
+      NDArray<const double, 1>(eri, {120}), std::array{ao, ao, ao, ao},
+      ArraySymmetry::kCoulomb, SymmetryLayout::kPairTriangle);
+  const SymmetryView<const double> d(
+      NDArray<const double, 3>(density, {5, 5, 3}, {-15, 3, 1}, 60),
+      std::array{ao, ao, rhs});
+  const auto j = SymmetryView<double>::Trusted(
+      NDArray<double, 2>(coulomb, {15, 3}, {-7, 2}, 98),
+      std::array{ao, ao, rhs}, ArraySymmetry::kSymmetricPair,
+      SymmetryLayout::kPairs);
+  const SymmetryView<double> k(NDArray<double, 3>(exchange, {5, 5, 3}),
+                               std::array{ao, ao, rhs});
+  const SymmetryEinsumPlan<double> jp("pqrs,rsh->pqh", source, d, j, {}, 256);
+  const SymmetryEinsumPlan<double> kp("prqs,rsh->pqh", source, d, k, {}, 256);
+  EXPECT_LT(jp.PanelShape()[2], 15);
+  EXPECT_LE(jp.WorkspaceBytes(), 256);
+  auto scratch = Buffer<double>::Create(
+                     SystemAllocator(),
+                     std::max(jp.WorkspaceElements(), kp.WorkspaceElements()))
+                     .Value();
+  jp.Execute(source, d, j, scratch.Span(), .7, -.2);
+  kp.Execute(source, d, k, scratch.Span());
+  for (std::size_t p = 0; p < 5; ++p) {
+    for (std::size_t q = 0; q < 5; ++q) {
+      for (std::size_t h = 0; h < 3; ++h) {
+        double j_expected = 0., k_expected = 0.;
+        for (std::size_t r = 0; r < 5; ++r) {
+          for (std::size_t s = 0; s < 5; ++s) {
+            const auto value = density[((4 - r) * 5 + s) * 3 + h];
+            j_expected += g(p, q, r, s) * value;
+            k_expected += g(p, r, q, s) * value;
+          }
+        }
+        EXPECT_NEAR(j.Read(std::array{p, q, h}), .7 * j_expected - .6, 1e-11);
+        EXPECT_NEAR(k.Read(std::array{p, q, h}), k_expected, 1e-11);
+      }
+    }
+  }
+  EXPECT_THROW(SymmetryEinsumPlan<double>("prqs,rsh->pqh", source, d, j),
+               ArrayError);
+  EXPECT_THROW(SymmetryEinsumPlan<double>("pqrs,rsh->pqh", source, d, j, {}, 0),
+               ArrayError);
+  const auto saved = coulomb;
+  EXPECT_THROW(jp.Execute(source, d, j, {}), ArrayError);
+  EXPECT_EQ(coulomb, saved);
+  auto wrong_domain = ao;
+  ++wrong_domain.version;
+  const SymmetryView<const double> invalid(
+      d.Payload(), std::array{wrong_domain, wrong_domain, rhs});
+  EXPECT_THROW(jp.Execute(source, invalid, j, scratch.Span()), ArrayError);
+  EXPECT_EQ(coulomb, saved);
+}
+
+TEST(SymmetryEinsum, ConstexprDirectPlanAndSymmetricTimesArbitrarySummand) {
+  static constexpr auto kPlan = []() consteval {
+    std::array<double, 4> a{}, b{}, c{};
+    const IndexSpace space{1, 1, 2};
+    const std::array domains{space, space};
+    return SymmetryEinsumPlan<double>(
+        "ij,jk->ik",
+        SymmetryView<const double>(NDArray<const double, 2>(a, {2, 2}),
+                                   domains),
+        SymmetryView<const double>(NDArray<const double, 2>(b, {2, 2}),
+                                   domains),
+        SymmetryView<double>(NDArray<double, 2>(c, {2, 2}), domains), {}, 0);
+  }();
+  static_assert(kPlan.Direct() && kPlan.WorkspaceBytes() == 0);
+  const IndexSpace space{1, 1, 2};
+  const std::array domains{space, space};
+  std::array<double, 3> symmetric{1., 3., 2.};
+  std::array<double, 4> arbitrary{4., 5., 7., 6.};
+  double scalar = 0.;
+  const auto a = SymmetryView<const double>::Trusted(
+      NDArray<const double, 1>(symmetric, {3}), domains,
+      ArraySymmetry::kSymmetricPair, SymmetryLayout::kPairs);
+  const SymmetryView<const double> b(
+      NDArray<const double, 2>(arbitrary, {2, 2}), domains);
+  const SymmetryView<double> out(NDArray<double, 0>(std::span(&scalar, 1), {}),
+                                 {});
+  const SymmetryEinsumPlan<double> dot("ij,ij->", a, b, out);
+  auto scratch =
+      Buffer<double>::Create(SystemAllocator(), dot.WorkspaceElements())
+          .Value();
+  dot.Execute(a, b, out, scratch.Span());
+  EXPECT_EQ(scalar, 1. * 4. + 3. * (5. + 7.) + 2. * 6.);
+}
+TEST(SymmetryEinsum,
+     RccJointExchangeRequiresDummyPermutationNotIndependentPairs) {
+  constexpr IndexSpace occupied{1, 1, 2}, virtuals{2, 1, 3};
+  const std::array td{occupied, occupied, virtuals, virtuals};
+  const std::array wd{virtuals, virtuals, virtuals, virtuals};
+  std::array<double, 21> t{}, result{};
+  std::array<double, 45> w{};
+  const auto value = [](std::size_t i, std::size_t j, std::size_t a,
+                        std::size_t b) {
+    return .5 * (std::sin(.13 * static_cast<double>((i + 1)) *
+                              static_cast<double>((b + 2)) +
+                          .21 * static_cast<double>((j + 1)) *
+                              static_cast<double>((a + 2))) +
+                 std::sin(.13 * static_cast<double>((j + 1)) *
+                              static_cast<double>((a + 2)) +
+                          .21 * static_cast<double>((i + 1)) *
+                              static_cast<double>((b + 2))));
+  };
+  std::size_t index = 0;
+  for (std::size_t ia = 0; ia < 6; ++ia) {
+    for (std::size_t jb = 0; jb <= ia; ++jb) {
+      t[index++] = value(ia / 3, jb / 3, ia % 3, jb % 3);
+    }
+  }
+  index = 0;
+  for (std::size_t ac = 0; ac < 9; ++ac) {
+    for (std::size_t bd = 0; bd <= ac; ++bd) {
+      w[index++] = value(ac / 3, bd / 3, ac % 3, bd % 3);
+    }
+  }
+  const auto a = SymmetryView<const double>::Trusted(
+      NDArray<const double, 1>(t, {21}), td, ArraySymmetry::kJointExchange,
+      SymmetryLayout::kCompositeTriangle);
+  const auto b = SymmetryView<const double>::Trusted(
+      NDArray<const double, 1>(w, {45}), wd, ArraySymmetry::kJointExchange,
+      SymmetryLayout::kCompositeTriangle);
+  const auto c = SymmetryView<double>::Trusted(
+      NDArray<double, 1>(result, {21}), td, ArraySymmetry::kJointExchange,
+      SymmetryLayout::kCompositeTriangle);
+  const SymmetryEinsumPlan<double> plan("ijcd,abcd->ijab", a, b, c, {}, 256);
+  auto scratch =
+      Buffer<double>::Create(SystemAllocator(), plan.WorkspaceElements())
+          .Value();
+  plan.Execute(a, b, c, scratch.Span());
+  for (std::size_t i = 0; i < 2; ++i) {
+    for (std::size_t j = 0; j < 2; ++j) {
+      for (std::size_t x = 0; x < 3; ++x) {
+        for (std::size_t y = 0; y < 3; ++y) {
+          double expected = 0.;
+          for (std::size_t u = 0; u < 3; ++u) {
+            for (std::size_t v = 0; v < 3; ++v) {
+              expected += value(i, j, u, v) * value(x, y, u, v);
+            }
+          }
+          EXPECT_NEAR(c.Read(std::array{i, j, x, y}), expected, 1e-12);
+        }
+      }
+    }
+  }
+  std::array<double, 3> invalid{};
+  const auto anti = SymmetryView<double>::Trusted(
+      NDArray<double, 2>(invalid, {1, 3}), td,
+      ArraySymmetry::kAntisymmetricPairs, SymmetryLayout::kPairs);
+  EXPECT_THROW(SymmetryEinsumPlan<double>("ijcd,abcd->ijab", a, b, anti),
+               ArrayError);
+}
+
+TEST(SymmetryEinsum, HoleLadderAndUnequalSpinDenseRemainDistinct) {
+  const IndexSpace o{1, 1, 3}, v{2, 1, 2};
+  std::array<double, 9> w{};
+  std::array<double, 3> t{.2, -.5, .7}, out{};
+  for (std::size_t i = 0; i < w.size(); ++i) {
+    w[i] = std::cos(static_cast<double>(i));
+  }
+  const auto a = SymmetryView<const double>::Trusted(
+      NDArray<const double, 2>(w, {3, 3}), std::array{o, o, o, o},
+      ArraySymmetry::kAntisymmetricPairs, SymmetryLayout::kPairs);
+  const auto b = SymmetryView<const double>::Trusted(
+      NDArray<const double, 2>(t, {3, 1}), std::array{o, o, v, v},
+      ArraySymmetry::kAntisymmetricPairs, SymmetryLayout::kPairs);
+  const auto c = SymmetryView<double>::Trusted(
+      NDArray<double, 2>(out, {3, 1}), std::array{o, o, v, v},
+      ArraySymmetry::kAntisymmetricPairs, SymmetryLayout::kPairs);
+  const SymmetryEinsumPlan<double> plan("ijkl,klab->ijab", a, b, c, {}, 0);
+  EXPECT_TRUE(plan.Direct());
+  plan.Execute(a, b, c, {}, .5);
+  std::array<double, 81> dense_w{};
+  std::array<double, 36> dense_t{};
+  std::size_t ip = 0;
+  for (std::size_t i = 0; i < 3; ++i) {
+    for (std::size_t j = 0; j < i; ++j, ++ip) {
+      dense_t[(i * 3 + j) * 4 + 2] = t[ip];
+      dense_t[(j * 3 + i) * 4 + 2] = -t[ip];
+      std::size_t kp = 0;
+      for (std::size_t k = 0; k < 3; ++k) {
+        for (std::size_t l = 0; l < k; ++l, ++kp) {
+          const double value = w[ip * 3 + kp];
+          dense_w[((i * 3 + j) * 3 + k) * 3 + l] = value;
+          dense_w[((j * 3 + i) * 3 + k) * 3 + l] = -value;
+          dense_w[((i * 3 + j) * 3 + l) * 3 + k] = -value;
+          dense_w[((j * 3 + i) * 3 + l) * 3 + k] = value;
+        }
+      }
+    }
+  }
+  ip = 0;
+  for (std::size_t i = 0; i < 3; ++i) {
+    for (std::size_t j = 0; j < i; ++j, ++ip) {
+      double expected = 0.;
+      for (std::size_t k = 0; k < 3; ++k) {
+        for (std::size_t l = 0; l < 3; ++l) {
+          expected += .5 * dense_w[((i * 3 + j) * 3 + k) * 3 + l] *
+                      dense_t[(k * 3 + l) * 4 + 2];
+        }
+      }
+      EXPECT_NEAR(out[ip], expected, 1e-14);
+    }
+  }
+  const IndexSpace oa{10, 1, 2}, ob{11, 1, 3}, va{12, 1, 3}, vb{13, 1, 2};
+  std::array<double, 36> ab{}, interaction{}, ab_result{};
+  for (std::size_t i = 0; i < 36; ++i) {
+    ab[i] = std::sin(.17 * static_cast<double>(i));
+    interaction[i] = std::cos(.23 * static_cast<double>(i));
+  }
+  const SymmetryView<const double> ab_t(
+      NDArray<const double, 4>(ab, {2, 3, 3, 2}), std::array{oa, ob, va, vb});
+  const SymmetryView<const double> ab_w(
+      NDArray<const double, 4>(interaction, {3, 2, 3, 2}),
+      std::array{va, vb, va, vb});
+  const SymmetryView<double> ab_c(NDArray<double, 4>(ab_result, {2, 3, 3, 2}),
+                                  std::array{oa, ob, va, vb});
+  const SymmetryEinsumPlan<double> ab_plan("ijcd,abcd->ijab", ab_t, ab_w, ab_c,
+                                           {}, 0);
+  ab_plan.Execute(ab_t, ab_w, ab_c);
+  for (std::size_t ij = 0; ij < 6; ++ij) {
+    for (std::size_t ab = 0; ab < 6; ++ab) {
+      double expected = 0.;
+      for (std::size_t cd = 0; cd < 6; ++cd) {
+        expected +=
+            ab_t.Payload().data()[ij * 6 + cd] * interaction[ab * 6 + cd];
+      }
+      EXPECT_NEAR(ab_result[ij * 6 + ab], expected, 1e-14);
+    }
+  }
+}
+
+TEST(SymmetryEinsum, FourComplexCoefficientSetsTransformRealPackedAoBlock) {
+  using C = std::complex<double>;
+  const IndexSpace ao{1, 1, 3}, i_space{2, 4, 2}, j_space{3, 4, 1},
+      k_space{4, 4, 2}, l_space{5, 4, 1};
+  std::array<double, 21> packed{};
+  const auto g = [](std::size_t p, std::size_t q, std::size_t r,
+                    std::size_t s) {
+    return 1. / (1. + static_cast<double>(p) + static_cast<double>(q) +
+                 static_cast<double>(r) + static_cast<double>(s)) +
+           .02 * static_cast<double>((p + q)) * static_cast<double>((r + s));
+  };
+  std::size_t address = 0, pq = 0;
+  for (std::size_t p = 0; p < 3; ++p) {
+    for (std::size_t q = 0; q <= p; ++q, ++pq) {
+      std::size_t rs = 0;
+      for (std::size_t r = 0; r < 3; ++r) {
+        for (std::size_t s = 0; s <= r; ++s, ++rs) {
+          if (rs <= pq) {
+            packed[address++] = g(p, q, r, s);
+          }
+        }
+      }
+    }
+  }
+  std::array<C, 6> c1{}, c3{};
+  std::array<C, 3> c2{}, c4{};
+  std::uint32_t seed = 0x82714U;
+  const auto sample = [&] {
+    seed = 1664525U * seed + 1013904223U;
+    return static_cast<double>(seed) / 2147483648. - 1.;
+  };
+  for (std::size_t p = 0; p < 6; ++p) {
+    c1[p] = C(sample(), sample());
+    c3[p] = C(sample(), sample());
+    if (p < 3) {
+      c2[p] = C(sample(), sample());
+      c4[p] = C(sample(), sample());
+    }
+  }
+  std::array<C, 54> first{};
+  std::array<C, 18> second{};
+  std::array<C, 12> third{};
+  std::array<C, 4> final{};
+  const auto source = SymmetryView<const double>::Trusted(
+      NDArray<const double, 1>(packed, {21}), std::array{ao, ao, ao, ao},
+      ArraySymmetry::kCoulomb, SymmetryLayout::kPairTriangle);
+  const SymmetryView<const C> ca(NDArray<const C, 2>(c1, {3, 2}).Conjugate(),
+                                 std::array{ao, i_space});
+  const SymmetryView<const C> cb(NDArray<const C, 2>(c2, {3, 1}),
+                                 std::array{ao, j_space});
+  const SymmetryView<const C> cc(NDArray<const C, 2>(c3, {3, 2}).Conjugate(),
+                                 std::array{ao, k_space});
+  const SymmetryView<const C> cd(NDArray<const C, 2>(c4, {3, 1}),
+                                 std::array{ao, l_space});
+  const SymmetryView<C> x1(NDArray<C, 4>(first, {2, 3, 3, 3}),
+                           std::array{i_space, ao, ao, ao});
+  const SymmetryView<C> x2(NDArray<C, 4>(second, {2, 1, 3, 3}),
+                           std::array{i_space, j_space, ao, ao});
+  const SymmetryView<C> x3(NDArray<C, 4>(third, {2, 1, 2, 3}),
+                           std::array{i_space, j_space, k_space, ao});
+  const SymmetryView<C> x4(NDArray<C, 4>(final, {2, 1, 2, 1}),
+                           std::array{i_space, j_space, k_space, l_space});
+  const SymmetryEinsumPlan<C, double, C> p1("pqrs,pi->iqrs", source, ca, x1, {},
+                                            512);
+  const SymmetryEinsumPlan<C> p2("iqrs,qj->ijrs", x1.AsConst(), cb, x2, {},
+                                 512);
+  const SymmetryEinsumPlan<C> p3("ijrs,rk->ijks", x2.AsConst(), cc, x3, {},
+                                 512);
+  const SymmetryEinsumPlan<C> p4("ijks,sl->ijkl", x3.AsConst(), cd, x4, {},
+                                 512);
+  auto scratch = Buffer<C>::Create(
+                     SystemAllocator(),
+                     std::max({p1.WorkspaceElements(), p2.WorkspaceElements(),
+                               p3.WorkspaceElements(), p4.WorkspaceElements()}))
+                     .Value();
+  p1.Execute(source, ca, x1, scratch.Span());
+  p2.Execute(x1.AsConst(), cb, x2, scratch.Span());
+  p3.Execute(x2.AsConst(), cc, x3, scratch.Span());
+  p4.Execute(x3.AsConst(), cd, x4, scratch.Span());
+  for (std::size_t i = 0; i < 2; ++i) {
+    for (std::size_t k = 0; k < 2; ++k) {
+      C expected{};
+      for (std::size_t p = 0; p < 3; ++p) {
+        for (std::size_t q = 0; q < 3; ++q) {
+          for (std::size_t r = 0; r < 3; ++r) {
+            for (std::size_t s = 0; s < 3; ++s) {
+              expected += g(p, q, r, s) * std::conj(c1[p * 2 + i]) * c2[q] *
+                          std::conj(c3[r * 2 + k]) * c4[s];
+            }
+          }
+        }
+      }
+      EXPECT_NEAR(std::abs(final[i * 2 + k] - expected), 0., 1e-12);
+    }
+  }
+  EXPECT_GT(std::abs(final[0].imag()), 1e-3);
+  EXPECT_NE(final[1], final[2]);
+}
+TEST(SymmetryEinsum, ZeroKEmptyOutputBudgetBindingAndOutputProof) {
+  const IndexSpace o{1, 1, 2}, v{2, 1, 3}, zero{3, 1, 0};
+  std::array<double, 3> data{};
+  data.fill(std::numeric_limits<double>::quiet_NaN());
+  const auto a = SymmetryView<const double>::Trusted(
+      NDArray<const double, 2>({}, {1, 0}), std::array{o, o, zero, zero},
+      ArraySymmetry::kAntisymmetricPairs, SymmetryLayout::kPairs);
+  const auto b = SymmetryView<const double>::Trusted(
+      NDArray<const double, 2>({}, {3, 0}), std::array{v, v, zero, zero},
+      ArraySymmetry::kAntisymmetricPairs, SymmetryLayout::kPairs);
+  const auto c = SymmetryView<double>::Trusted(
+      NDArray<double, 2>(data, {1, 3}), std::array{o, o, v, v},
+      ArraySymmetry::kAntisymmetricPairs, SymmetryLayout::kPairs);
+  const SymmetryEinsumPlan<double> zero_plan("ijcd,abcd->ijab", a, b, c, {}, 0);
+  zero_plan.Execute(a, b, c);
+  EXPECT_EQ(data, (std::array{0., 0., 0.}));
+  const IndexSpace single{4, 1, 1};
+  const auto empty_a = SymmetryView<const double>::Trusted(
+      NDArray<const double, 2>({}, {0, 0}),
+      std::array{single, single, zero, zero},
+      ArraySymmetry::kAntisymmetricPairs, SymmetryLayout::kPairs);
+  const auto empty_c = SymmetryView<double>::Trusted(
+      NDArray<double, 2>({}, {0, 3}), std::array{single, single, v, v},
+      ArraySymmetry::kAntisymmetricPairs, SymmetryLayout::kPairs);
+  const SymmetryEinsumPlan<double> empty_plan("ijcd,abcd->ijab", empty_a, b,
+                                              empty_c, {}, 0);
+  EXPECT_NO_THROW(empty_plan.Execute(empty_a, b, empty_c));
+  std::array<double, 3> p{1., 2., 3.}, q{7., 5., 4.}, y{9., 9., 9.};
+  const auto pair = [&](auto& values) {
+    return SymmetryView<double>::Trusted(
+        NDArray<double, 1>(values, {3}), std::array{o, o},
+        ArraySymmetry::kSymmetricPair, SymmetryLayout::kPairs);
+  };
+  const auto pv = pair(p), qv = pair(q), yv = pair(y);
+  EXPECT_THROW(
+      SymmetryEinsumPlan<double>("ik,kj->ij", pv.AsConst(), qv.AsConst(), yv),
+      ArrayError);
+  double result = 0.;
+  const SymmetryView<double> scalar(
+      NDArray<double, 0>(std::span(&result, 1), {}), {});
+  const SymmetryEinsumPlan<double> dot("ij,ij->", pv.AsConst(), qv.AsConst(),
+                                       scalar);
+  BudgetAllocator budget(SystemAllocator(), dot.WorkspaceBytes());
+  auto scratch =
+      Buffer<double>::Create(budget.GetAllocator(), dot.WorkspaceElements())
+          .Value();
+  const auto used = budget.Stats().live_bytes;
+  dot.Execute(pv.AsConst(), qv.AsConst(), scalar, scratch.Span());
+  EXPECT_EQ(result, 1. * 7. + 2. * 2. * 5. + 3. * 4.);
+  EXPECT_EQ(budget.Stats().live_bytes, used);
+  EXPECT_LE(dot.PackingBytes(), dot.WorkspaceBytes());
+  EXPECT_EQ(dot.PayloadBytes(), 7 * sizeof(double));
+  EXPECT_EQ(dot.MetadataBytes(), sizeof(dot));
+  EXPECT_THROW(dot.Execute(pv.AsConst(), qv.AsConst(), scalar, std::span(p)),
+               ArrayError);
+  EXPECT_EQ(result, 39.);
+  const auto anti = SymmetryView<const double>::Trusted(
+      NDArray<const double, 1>(p, {1}), std::array{o, o},
+      ArraySymmetry::kAntisymmetricPair, SymmetryLayout::kPairs);
+  std::array<double, 4> arbitrary{1., 5., 7., 2.};
+  const SymmetryView<const double> dense(
+      NDArray<const double, 2>(arbitrary, {2, 2}), std::array{o, o});
+  const SymmetryEinsumPlan<double> anti_dot("ij,ij->", anti, dense, scalar);
+  auto work =
+      Buffer<double>::Create(SystemAllocator(), anti_dot.WorkspaceElements())
+          .Value();
+  anti_dot.Execute(anti, dense, scalar, work.Span());
+  EXPECT_EQ(result, p[0] * (7. - 5.));
+  std::array<double, 4> dense_result{};
+  const SymmetryView<double> dense_output(
+      NDArray<double, 2>(dense_result, {2, 2}), std::array{o, o});
+  EXPECT_THROW(
+      SymmetryEinsumPlan<double>("ik,kj->ij", dense, dense, dense_output, {}, 0)
+          .Execute(dense, dense,
+                   SymmetryView<double>(NDArray<double, 2>(arbitrary, {2, 2}),
+                                        std::array{o, o})),
+      ArrayError);
+}
+
+#ifdef _OPENMP
+TEST(SymmetryEinsum, IndependentWorkspacesAndExistingTeamsKeepUniqueOutputs) {
+  const IndexSpace ao{1, 1, 12}, rhs{2, 1, 3};
+  std::array<double, 3081> eri{};
+  std::array<double, 432> density{};
+  std::array<std::array<double, 234>, 2> output{};
+  for (std::size_t i = 0; i < eri.size(); ++i) {
+    eri[i] = .1 + .01 * static_cast<double>(i);
+  }
+  for (std::size_t i = 0; i < density.size(); ++i) {
+    density[i] = .2 - .02 * static_cast<double>(i);
+  }
+  const auto source = SymmetryView<const double>::Trusted(
+      NDArray<const double, 1>(eri, {3081}), std::array{ao, ao, ao, ao},
+      ArraySymmetry::kCoulomb, SymmetryLayout::kPairTriangle);
+  const SymmetryView<const double> d(
+      NDArray<const double, 3>(density, {12, 12, 3}), std::array{ao, ao, rhs});
+  const auto bind = [&](std::size_t worker) {
+    return SymmetryView<double>::Trusted(
+        NDArray<double, 2>(output[worker], {78, 3}), std::array{ao, ao, rhs},
+        ArraySymmetry::kSymmetricPair, SymmetryLayout::kPairs);
+  };
+  const auto c = bind(0);
+  const SymmetryEinsumPlan<double> plan("pqrs,rsh->pqh", source, d, c,
+                                        {2, EinsumThreading::kAuto}, 1024);
+  auto workspace =
+      Buffer<double>::Create(SystemAllocator(), 2 * plan.WorkspaceElements())
+          .Value();
+  // Correctness-only concurrency on mu01; performance measurements use one
+  // thread.
+  std::array<bool, 2> ok{false, false};
+#pragma omp parallel num_threads(2)
+  {
+    const auto worker = static_cast<std::size_t>(omp_get_thread_num());
+    try {
+      plan.Execute(source, d, bind(worker),
+                   workspace.Span().subspan(worker * plan.WorkspaceElements(),
+                                            plan.WorkspaceElements()));
+      ok[worker] = true;
+    } catch (...) {
+      ok[worker] = false;
+    }
+  }
+  EXPECT_TRUE(ok[0] && ok[1]);
+  EXPECT_EQ(output[0], output[1]);
+  const auto expected = output[0];
+  const SymmetryEinsumPlan<double> outer("pqrs,rsh->pqh", source, d, c,
+                                         {2, EinsumThreading::kBatch}, 1024);
+  auto outer_work =
+      Buffer<double>::Create(SystemAllocator(), outer.WorkspaceElements())
+          .Value();
+  EXPECT_EQ(outer.Schedule().threads, 2);
+  outer.Execute(source, d, c, outer_work.Span());
+  for (std::size_t i = 0; i < expected.size(); ++i) {
+    EXPECT_NEAR(output[0][i], expected[i], 1e-9);
+  }
+  const auto saved_output = output[0];
+  auto policy = EinsumExecutionPolicy{2, EinsumThreading::kSerial};
+  policy.blas.concurrent_calls = BlasSupport::kUnsupported;
+  const SymmetryEinsumPlan<double> no_concurrent("pqrs,rsh->pqh", source, d, c,
+                                                 policy);
+  auto rejected_work =
+      Buffer<double>::Create(SystemAllocator(),
+                             2 * no_concurrent.WorkspaceElements())
+          .Value();
+  ok.fill(false);
+#pragma omp parallel num_threads(2)
+  {
+    const auto worker = static_cast<std::size_t>(omp_get_thread_num());
+    try {
+      no_concurrent.Execute(source, d, bind(worker),
+                            rejected_work.Span().subspan(
+                                worker * no_concurrent.WorkspaceElements(),
+                                no_concurrent.WorkspaceElements()));
+    } catch (const ArrayError& error) {
+      ok[worker] = error.Code() == ArrayErrorCode::kBackend;
+    }
+  }
+  EXPECT_TRUE(ok[0] && ok[1]);
+  EXPECT_EQ(output[0], saved_output);
+}
+#endif
+
+TEST(SymmetryEinsum, SplitPairsNeedCompletedAntisymmetrization) {
+  const IndexSpace o{1, 1, 3}, v{2, 1, 3};
+  const std::array domains{o, o, v, v};
+  std::array<double, 9> first{}, second{}, projected{};
+  std::array<double, 81> full{};
+  const auto value = [](std::size_t i, std::size_t j, std::size_t a,
+                        std::size_t b, double shift) {
+    return (static_cast<double>(i) - static_cast<double>(j)) *
+           (static_cast<double>(a) - static_cast<double>(b)) *
+           std::sin(shift + .3 * static_cast<double>((i + j)) +
+                    .7 * static_cast<double>((a + b)));
+  };
+  std::size_t offset = 0;
+  for (std::size_t i = 0; i < 3; ++i) {
+    for (std::size_t j = 0; j < i; ++j) {
+      for (std::size_t a = 0; a < 3; ++a) {
+        for (std::size_t b = 0; b < a; ++b, ++offset) {
+          first[offset] = value(i, j, a, b, .1);
+          second[offset] = value(i, j, a, b, .9);
+        }
+      }
+    }
+  }
+  const auto packed = [&](const auto& buffer) {
+    return SymmetryView<const double>::Trusted(
+        NDArray<const double, 2>(buffer, {3, 3}), domains,
+        ArraySymmetry::kAntisymmetricPairs, SymmetryLayout::kPairs);
+  };
+  const auto a = packed(first), b = packed(second);
+  const SymmetryView<double> dense(NDArray<double, 4>(full, {3, 3, 3, 3}),
+                                   domains);
+  const auto result = SymmetryView<double>::Trusted(
+      NDArray<double, 2>(projected, {3, 3}), domains,
+      ArraySymmetry::kAntisymmetricPairs, SymmetryLayout::kPairs);
+  EXPECT_THROW(SymmetryEinsumPlan<double>("ikac,kjcb->ijab", a, b, result),
+               ArrayError);
+  const SymmetryEinsumPlan<double> plan("ikac,kjcb->ijab", a, b, dense, {},
+                                        256);
+  auto scratch =
+      Buffer<double>::Create(SystemAllocator(), plan.WorkspaceElements())
+          .Value();
+  plan.Execute(a, b, dense, scratch.Span());
+  const auto oracle = [&](std::size_t i, std::size_t j, std::size_t x,
+                          std::size_t y) {
+    double sum = 0.;
+    for (std::size_t k = 0; k < 3; ++k) {
+      for (std::size_t c = 0; c < 3; ++c) {
+        sum += value(i, k, x, c, .1) * value(k, j, c, y, .9);
+      }
+    }
+    return sum;
+  };
+  ConvertSymmetryInto(dense.AsConst(), result,
+                      SymmetryConversion::kPermutationSum);
+  for (std::size_t i = 0; i < 3; ++i) {
+    for (std::size_t j = 0; j < 3; ++j) {
+      for (std::size_t x = 0; x < 3; ++x) {
+        for (std::size_t y = 0; y < 3; ++y) {
+          EXPECT_NEAR(dense.Read(std::array{i, j, x, y}), oracle(i, j, x, y),
+                      1e-13);
+          EXPECT_NEAR(result.Read(std::array{i, j, x, y}),
+                      oracle(i, j, x, y) - oracle(j, i, x, y) -
+                          oracle(i, j, y, x) + oracle(j, i, y, x),
+                      1e-13);
+        }
+      }
+    }
+  }
+}
+
+TEST(SymmetryEinsum, FrozenPanelPlanHasExactBudgetAndOwnsNoViewPointers) {
+  constexpr auto prepare = [](std::size_t limit) {
+    std::array<double, 6> eri{}, result{};
+    std::array<double, 8> density{};
+    const IndexSpace ao{1, 1, 2}, rhs{2, 1, 2};
+    return SymmetryEinsumPlan<double>(
+        "pqrs,rsh->pqh",
+        SymmetryView<const double>::Trusted(
+            NDArray<const double, 1>(eri, {6}), std::array{ao, ao, ao, ao},
+            ArraySymmetry::kCoulomb, SymmetryLayout::kPairTriangle),
+        SymmetryView<const double>(NDArray<const double, 3>(density, {2, 2, 2}),
+                                   std::array{ao, ao, rhs}),
+        SymmetryView<double>::Trusted(
+            NDArray<double, 2>(result, {3, 2}), std::array{ao, ao, rhs},
+            ArraySymmetry::kSymmetricPair, SymmetryLayout::kPairs),
+        {}, limit);
+  };
+  static constexpr auto kPlan = prepare(512);
+  static_assert(!kPlan.Direct() && kPlan.WorkspaceBytes() <= 512 &&
+                kPlan.WorkspaceBytes() > 0);
+  EXPECT_THROW(prepare(0), ArrayError);
+  std::array<double, 6> eri{1, 2, 3, 4, 5, 6}, result{};
+  std::array<double, 8> density{};
+  density.fill(1.);
+  result.fill(7.);
+  const IndexSpace ao{1, 1, 2}, rhs{2, 1, 2};
+  const auto a = SymmetryView<const double>::Trusted(
+      NDArray<const double, 1>(eri, {6}), std::array{ao, ao, ao, ao},
+      ArraySymmetry::kCoulomb, SymmetryLayout::kPairTriangle);
+  const SymmetryView<const double> b(
+      NDArray<const double, 3>(density, {2, 2, 2}), std::array{ao, ao, rhs});
+  const auto c = SymmetryView<double>::Trusted(
+      NDArray<double, 2>(result, {3, 2}), std::array{ao, ao, rhs},
+      ArraySymmetry::kSymmetricPair, SymmetryLayout::kPairs);
+  BudgetAllocator allocator(SystemAllocator(), kPlan.WorkspaceBytes());
+  auto scratch = Buffer<double>::Create(allocator.GetAllocator(),
+                                        kPlan.WorkspaceElements())
+                     .Value();
+  EXPECT_THROW(kPlan.Execute(a, b, c, scratch.Span().first(scratch.Size() - 1)),
+               ArrayError);
+  EXPECT_EQ(result, (std::array{7., 7., 7., 7., 7., 7.}));
+  const auto count = allocator.Stats().allocations;
+  kPlan.Execute(a, b, c, scratch.Span());
+  EXPECT_EQ(result, (std::array{9., 9., 13., 13., 20., 20.}));
+  EXPECT_EQ(allocator.Stats().allocations, count);
+}
+
+TEST(SymmetryEinsum, SharedBatchLabelsPreserveComplexStridesAndBeta) {
+  using C = std::complex<double>;
+  const IndexSpace i{1, 1, 2}, k{2, 1, 3}, j{3, 1, 4}, batch{4, 1, 2};
+  std::array<C, 12> aa{};
+  std::array<C, 24> bb{};
+  std::array<C, 16> cc{};
+  for (std::size_t n = 0; n < aa.size(); ++n) {
+    aa[n] = C(.1 * static_cast<double>(n), -.03 * static_cast<double>(n));
+  }
+  for (std::size_t n = 0; n < bb.size(); ++n) {
+    bb[n] = C(.2 - .01 * static_cast<double>(n), .04 * static_cast<double>(n));
+  }
+  const C previous(-.1, .3), alpha(.7, .2), beta(.3, -.2);
+  cc.fill(previous);
+  const SymmetryView<const C> a(
+      NDArray<const C, 3>(aa, {2, 3, 2}, {6, -2, 1}, 4),
+      std::array{i, k, batch});
+  const SymmetryView<const C> b(NDArray<const C, 3>(bb, {3, 4, 2}).Conjugate(),
+                                std::array{k, j, batch});
+  const SymmetryView<C> c(NDArray<C, 3>(cc, {2, 4, 2}),
+                          std::array{i, j, batch});
+  const SymmetryEinsumPlan<C> plan("ikb,kjb->ijb", a, b, c, {}, 192);
+  auto scratch =
+      Buffer<C>::Create(SystemAllocator(), plan.WorkspaceElements()).Value();
+  plan.Execute(a, b, c, scratch.Span(), alpha, beta);
+  for (std::size_t row = 0; row < 2; ++row) {
+    for (std::size_t column = 0; column < 4; ++column) {
+      for (std::size_t b = 0; b < 2; ++b) {
+        C expected{};
+        for (std::size_t contracted = 0; contracted < 3; ++contracted) {
+          expected += aa[row * 6 + (2 - contracted) * 2 + b] *
+                      std::conj(bb[contracted * 8 + column * 2 + b]);
+        }
+        EXPECT_NEAR(std::abs(cc[(row * 4 + column) * 2 + b] -
+                             (alpha * expected + beta * previous)),
+                    0., 1e-13);
+      }
+    }
+  }
+  aa.fill(C(std::numeric_limits<double>::quiet_NaN(), 0.));
+  cc.fill(aa[0]);
+  plan.Execute(a, b, c, scratch.Span(), C{}, C{});
+  for (auto value : cc) {
+    EXPECT_EQ(value, C{});
+  }
 }
 }  // namespace autoqc
 #endif

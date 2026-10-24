@@ -14,6 +14,7 @@ float、double 及对应复数，求导数学映射
 组件为 `autoqc::autodiff`。Enzyme 仅用于编译该组件，默认构建仍关闭 AD；
 普通消费者链接预编译导数，无需自行加载插件。可选组件随 CMake 导出，
 插件 SHA256 和启用状态进入 SDK 构建身份。当前工具链验证限 Clang 21.1.8。
+实现保存在同一个头文件中；CMake 仅在构建导数组件时编译该头文件并加载插件。
 
 - x、y、alpha、beta 均活动，长度和共轭标志为常量。
 - JVP 覆盖输出 tangent；VJP 累加输入及两项系数 adjoint，保留 seed。

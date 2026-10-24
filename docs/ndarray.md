@@ -1,6 +1,9 @@
 # NDArray 与 einsum：布局、工作区和调度
 
-`utils/ndarray.hpp` 单文件实现 `NDArray<T, Rank>`、本地数值核及显式可选分布式描述符。
+`utils/ndarray.hpp` 实现 `NDArray<T, Rank>` 与本地数值核。同一个 NDArray 仍可表示显式分布式描述符。
+收缩规划、对称压缩及分布式执行分别包含 `utils/einsum.hpp`、`utils/symmetry.hpp`、
+`utils/ndarray_distributed.hpp`；内存容量规划位于 `utils/memory_plan.hpp`。这些头文件按职责直接包含，
+没有新增 owning Tensor，也不在普通 dense 元素访问中引入对称性分派。
 BLAS/LAPACK 通过两个薄封装接入，执行上下文由 `parallel.hpp` 提供；普通本地操作不通信、
 不读写文件。没有独立 Tensor 类。
 
@@ -10,6 +13,10 @@ BLAS/LAPACK 通过两个薄封装接入，执行上下文由 `parallel.hpp` 提�
 
 可写到只读视图的转换使用 `AsConst()` 或显式构造
 `NDArray<const T, Rank>(view)`；不再允许隐式转换。普通同类型视图复制不受影响。
+
+`Rebind(storage, origin=0)` 返回绑定到另一段调用方存储的新本地视图，原视图不变；重新检查字节容量、
+origin 和可访问范围，复用已有 shape/stride 边界。它不搬运元素、不分配内存，保留只读和
+共轭语义；动态元数据仍需保持有效且不可修改。分布式描述符拒绝此操作，不触发通信。
 
 `TransposeView` 置换指标，`Conjugate` 返回带共轭读取语义的只读视图，`Adjoint` 同时转置和共轭。`data()` 始终指向原始存储，不能将其当作已经共轭的数组。输出必须具有可验证的非重叠布局；广播的重复存储不作为普通可写输出。
 
@@ -249,3 +256,144 @@ Stats 的 compute_rounds 是 GEMM 派发轮次，local_panels/local_gemm_calls �
 动态 rank 分布式描述符和任意多输入分布式 einsum 尚未实现。MPI-enabled 本地描述符
 包含状态指针及入口检查；既有完整 einsum 对照不能证明所有微操作均无性能回退。
 测试统一位于 `unit_test/utils/ndarray_test.cpp`，MPI 分支另行编译、按跨节点标签运行。
+
+## 显式对称性与有界二元收缩
+
+`SymmetryView<T>` 是已有 NDArray payload 上的值类型描述符，不拥有数值或
+资源，不改变普通 NDArray / dense EinsumPlan 的元素访问。它自己保存至多四轴
+元数据；复制描述符不复制数据。`Payload()` 借用描述符自身的 shape/stride，
+因此不能从临时描述符取得。原始 buffer、GTO 结果 owner 或本地 TileLease 必须
+覆盖全部使用期；描述符不能检测任意悬空 raw pointer。
+
+`IndexSpace{identity, version, extent, first, step}` 明确标识科学空间和有序切片。
+调用方负责让 identity 区分 AO/MO、occupied/virtual、alpha/beta、基组及
+系数组、轨道排列；version 标识这些定义的版本。相同长度不授权交换，地址也
+不是空间身份。这里没有按数值指针建立缓存；更新 t2 数值不需要重新准备相同
+布局的计划，更改空间版本或 strides 则必须重新准备。
+
+| 声明 / 布局 | 逻辑关系和物理容量 |
+| --- | --- |
+| `kSymmetricPair` / `kPairs` | `i>=j`，`i*(i+1)/2+j`；含对角，`n*(n+1)/2` |
+| `kAntisymmetricPair` / `kPairs` | `i>j`，`i*(i-1)/2+j`；重复指标为零，交换变号 |
+| `kSymmetricPairs` / `kPairs` | 两个独立正对称 pair 的矩阵；格式不证明 pair exchange |
+| `kAntisymmetricPairs` / `kPairs` | UCC aa/bb 两个独立反对称 pair，原始振幅矩阵 |
+| `kCoulomb` / `kPairTriangle` | 实 `g[pqrs]=(pq\|rs)` 的 s8；完整同一轨道空间，pair 矩阵下三角 |
+| `kJointExchange` / `kCompositeTriangle` | RCC `t[ijab]=t[jiba]`，对 `(i*nv+a,j*nv+b)` 压缩，不能当作 aa/bb |
+| `kNone` / `kDense` | 任意 affine dense，包括 ab、不等域和复数共轭视图 |
+
+实 Coulomb 的 s1 使用 `kDense`，s4 使用 `kPairs`；二者可以显式声明
+`kCoulomb`，但单凭 s4 格式不能推导此声明。payload 始终存原始代表值，没有
+隐含 2 或 sqrt(2) 权重。pair 反解是整数二分，没有浮点 sqrt 或 128 轨道上限。
+构造检查域、shape、stride、容量、三角数和字节溢出。
+
+`Trusted(payload, domains, symmetry, layout)` 是调用方的数学承诺，适用于已知
+构造来源（例如同一个 Mole 的实球谐 GtoPlan 输出）。`Validate(abs,rel)` 是
+独立、一次性的全逻辑域数值验证，不计入稳态 Execute。`Read(indices)` 只读
+逻辑值；`Canonical(indices)` 只接受唯一规范位置。对于存储中仍有等价副本的
+对称 dense 或 Coulomb s4，它拒绝单位置写入，避免破坏声明。
+
+`ConvertSymmetryInto(source,destination)` 显式展开/转换，目的对称关系必须已由
+源声明证明。`kProject` 显式执行归一化群投影；`kPermutationSum` 执行未归一化
+置换和。例如两个反对称 pair 分别是
+`(Xijab-Xjiab-Xijba+Xjiba)/4` 与不除 4 的表达式。转换覆盖目的全部物理元素，
+空间由调用方准备，输入输出不得 alias；它不是 Execute 的隐藏全量 fallback。
+
+### 计划、数学系数与调用
+
+`SymmetryEinsumPlan<T,A=T,B=T>` 支持两个输入、每个至多四轴的显式字母表达式。
+准备期检查所有同名指标域，并尝试输入已声明置换与合法 dummy 指标重命名，
+证明整个 summand 的输出关系。不能证明就拒绝压缩输出；对称矩阵的乘积、单个
+未完成的 CC 项都不能直接丢弃非规范输出。可先计算完整 dense 项，再显式
+置换求和/投影。该有限证明器不实现通用置换群或完整 CC 求解器。
+
+- 对称 A 与任意 B 的 `ij,ij->` 折叠为 `Aij*(Bij+Bji)`，对角只取一次。
+- J 的 `pqrs,rsh->pqh` 用 `Drrh` 和 `Drsh+Dsrh`；K 的
+  `prqs,rsh->pqh` 拆开积分 pair，保留全求和，不复用 J 的重数规则。
+- aa/bb ladder 中两个操作数都对 c/d 反对称时，全域和等于严格三角和的两倍。
+  调用方显式传方程前因子 `alpha=.5`，计划只消去一次重数，最终 pair GEMM
+  系数为 1。hole ladder 同理；RCC 联合交换不授权这种 1/2 消去。
+- 实 s8 与复数 MO 系数可以通过 `SymmetryEinsumPlan<complex<double>,double,
+  complex<double>>` 生成 dense 中间量，再继续四组系数的有界变换。四个输出域
+  分别标识系数组/切片；不能从源 s8 推出目标 s8。复数对称 packed 声明当前
+  明确拒绝，普通 complex dense transpose/conjugate/adjoint 语义保留。
+
+```cpp
+// t: [choose(no,2), choose(nv,2)], w: [choose(nv,2), choose(nv,2)]
+// y: caller-owned output with the same physical shape as t.
+const IndexSpace occ{occupied_id, orbital_version, no};
+const IndexSpace virt{virtual_id, orbital_version, nv};
+const auto tv = SymmetryView<const double>::Trusted(
+    t.AsConst(), std::array{occ, occ, virt, virt},
+    ArraySymmetry::kAntisymmetricPairs, SymmetryLayout::kPairs);
+const auto wv = SymmetryView<const double>::Trusted(
+    w.AsConst(), std::array{virt, virt, virt, virt},
+    ArraySymmetry::kAntisymmetricPairs, SymmetryLayout::kPairs);
+const auto result = SymmetryView<double>::Trusted(
+    y, std::array{occ, occ, virt, virt},
+    ArraySymmetry::kAntisymmetricPairs, SymmetryLayout::kPairs);
+const SymmetryEinsumPlan<double> plan(
+    "ijcd,abcd->ijab", tv, wv, result, {threads, EinsumThreading::kAuto}, budget);
+auto scratch = Buffer<double>::Create(allocator, plan.WorkspaceElements()).Value();
+plan.Execute(tv, wv, result, scratch.Span(), .5, 0.);
+```
+
+兼容的连续 pair 矩阵直接调用现有 BLAS，可能只需零 AutoQC workspace。
+其他情况准备有限 M/N/K 面板，K 分段累加；有规则的 s8 面板按三角区段读值，
+拆开的反对称 pair 在面板入口选择固定地址/符号路径。面板尺寸依预算缩小，
+绝不隐式 restore 整张 s8。普通小 dense 问题仍可选择原有 EinsumPlan；显式
+转换的成本、持久容量和重用次数应由调用方单独比较。
+
+### 资源、线程和失败行为
+
+计划是固定容量值元数据，没有动态 map 或 O(n^4) 索引表，也支持可满足常量
+求值条件的 constexpr 准备。`PayloadBytes()` 计入三个 payload 的逻辑容量；
+若两个输入共用 buffer，它是按操作数统计的上界。`MetadataBytes()` 是计划
+值大小。`WorkspaceBytes()` 包含所有 worker 的 A/B/C 面板和 64 字节对齐；
+`PackingBytes()` 已包含在其中。`PackingTraffic()/MergeTraffic()/MappingOperations()`
+是包括重复面板的策略成本估计，不是计时器；实际吞吐仍须测量。调用方还须
+计入原始 buffer capacity、同时存活的中间量、owner/lease 和外部资源。
+
+Execute 不增长元数据、不申请 AutoQC 数值内存、不借用 SystemAllocator。
+`TensorMemoryPlan` 计算面板与绑定对齐，调用方可把总 workspace 槽纳入现有
+ModuleMemoryPlan。没有另建资源池；需要自动资源的方法入口沿用
+DefaultResources/DefaultResourceLease。BLAS/OpenMP 运行库内部内存、固定栈控制
+变量及异常/诊断分配另计，workspace=0 不等于整个进程零 malloc。
+
+每个 canonical 输出 tile 只有一个 owner；可写连续输出直接累加，其他输出先
+在私有 tile 累加再写回，不用逐元素 atomic scatter。beta 只应用一次，beta=0
+不读旧输出，alpha=0/零 K 不读输入值。操作是同步的；同一只读计划可并发执行，
+但各调用必须使用独立输出和 workspace。
+
+线程来自 EinsumExecutionPolicy 和已在宿主串行取得的 BlasCapabilities 快照。
+只有后端允许 concurrent_calls 才可外层并发 BLAS。MKL 局部线程设置通过
+BlasThreadScope 恢复，不在 worker 改进程级设置；已有 OpenMP team 内不再开新
+team。预算、BLAS integer 范围、域/版本/stride、数据和描述符 alias 等可预检
+错误在写出前拒绝。运行中的后端故障可能使输出部分更新，应把输出视为无效，
+不承诺事务回滚。
+
+不支持重复字母、ellipsis、未共享的单操作数 reduction、超出四轴/有限声明的
+置换，以及分布式 compressed 描述符；显式本地 tile 输入可以使用。未改变
+MPI FUNNELED、存储或已有 AD 路径；新收缩器不宣称可由 Enzyme 自动微分。
+
+算法独立实现，借鉴
+[hast-ucc ctr.cpp](https://github.com/Yxwxwx/hast-ucc/blob/dca686af2c8e9056911cf331a46029b1db68e961/src/ctr.cpp)
+的组合代表、准备期规范化、局部面板和输出归并思想。hast-ucc 是 unrestricted
+CC，不能把其反对称组合等同于 Coulomb s8；其 GPL 源码仅在临时目录单独构建
+为对照，没有复制进 AutoQC。原始布局与振幅关系同时核对
+[PySCF restore](https://github.com/pyscf/pyscf/blob/58c2c330147065bab71af52aaae905312587fd57/pyscf/ao2mo/addons.py)、
+[ccsd.py](https://github.com/pyscf/pyscf/blob/58c2c330147065bab71af52aaae905312587fd57/pyscf/cc/ccsd.py) 和
+[uccsd.py](https://github.com/pyscf/pyscf/blob/58c2c330147065bab71af52aaae905312587fd57/pyscf/cc/uccsd.py)。
+本轮审计、冻结矩阵、构建身份、原始数据和复现命令在
+`tmp/symmetry-ndarray/`；mu01 单线程结果不代表 4/16 核或历史 6542Y 数字。
+
+2026-10-22 的 mu01 / 6526Y 单线程七组中位数：包含重新规划的同自旋
+ladder 比固定版本 hast-ucc 快 7.07–25.61 倍，拆 pair 交叉项快 2.53–3.20 倍。
+对照双方使用相同宿主 ISA，均不启用 fast-math，因此不是对上游默认
+fast-math 构建的结论。48 AO、32 RHS 的 J 稳态耗时为 s8 1.949 ms、
+s4 1.046 ms，现有 dense 为 4.021 ms；s8→s4 首次显式转换另需约 2.439 ms，
+保留的 s4 为 11,063,808 字节。原有 dense 回归中位数变化为 −0.13%～+1.33%。
+
+通用 fallback 仍有明显性能限制：拆 pair 的交叉项约比已展开 dense 慢两倍；
+本轮负 stride 配合非连续输出、K 和单轴 AO→MO 的有界路径慢约 18–47 倍。
+这些路径保证正确性和预算，不保证加速。详细误差、容量、分项和全部不利结果
+见 `tmp/symmetry-ndarray/report.md`，不以理论压缩比替代实测收益。

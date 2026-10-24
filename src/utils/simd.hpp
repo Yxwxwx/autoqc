@@ -32,7 +32,7 @@ namespace autoqc {
 
 enum class SimdIsa : std::uint8_t { kBaseline, kAvx2, kAvx512 };
 // Target flags belong to this translation unit, not a coalesced weak helper.
-static constexpr SimdIsa SimdCompiledIsa() noexcept {
+[[maybe_unused]] static constexpr SimdIsa SimdCompiledIsa() noexcept {
 #if defined(__AVX512F__) && defined(__AVX512CD__) && defined(__AVX512DQ__) && \
     defined(__AVX512VL__) && defined(__AVX2__) && defined(__FMA__)
   return SimdIsa::kAvx512;
@@ -114,5 +114,45 @@ SimdBatch<T, Arch> SimdFma(SimdBatch<T, Arch> x, SimdBatch<T, Arch> y,
 }
 
 }  // namespace autoqc
+
+#if defined(AUTOQC_SIMD_COMPILE)
+#include "utils/blas.hpp"
+namespace autoqc {
+extern "C" const BlasGemmKernels* AutoqcBlasBaseline();
+extern "C" const BlasGemmKernels* AutoqcBlasAvx2();
+extern "C" const BlasGemmKernels* AutoqcBlasAvx512();
+
+SimdIsa SimdRuntimeIsa() noexcept {
+  static const SimdIsa kIsa = [] {
+    __builtin_cpu_init();
+    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) {
+      if (__builtin_cpu_supports("avx512f") &&
+          __builtin_cpu_supports("avx512cd") &&
+          __builtin_cpu_supports("avx512dq") &&
+          __builtin_cpu_supports("avx512vl")) {
+        return SimdIsa::kAvx512;
+      }
+      return SimdIsa::kAvx2;
+    }
+    return SimdIsa::kBaseline;
+  }();
+  return kIsa;
+}
+const BlasGemmKernels& SelectedBlasGemmKernels() noexcept {
+  static const BlasGemmKernels* const kKernels = [] {
+    switch (SimdRuntimeIsa()) {
+      case SimdIsa::kBaseline:
+        return AutoqcBlasBaseline();
+      case SimdIsa::kAvx2:
+        return AutoqcBlasAvx2();
+      case SimdIsa::kAvx512:
+        return AutoqcBlasAvx512();
+    }
+    return AutoqcBlasBaseline();
+  }();
+  return *kKernels;
+}
+}  // namespace autoqc
+#endif
 
 #endif  // AUTOQC_UTILS_SIMD_HPP

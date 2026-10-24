@@ -17,6 +17,57 @@
 
 namespace autoqc {
 
+// capacity and offsets are constexpr when dimensions are known; the same plan
+// accepts runtime basis dimensions. Payload allocation stays explicit/runtime.
+template <AllocatorElement T, std::size_t slots>
+struct TensorMemoryPlan {
+  std::array<std::size_t, slots> offsets{}, counts{}, alignments{};
+  std::size_t used = 0, elements = 0;
+  constexpr std::size_t Add(std::span<const std::size_t> shape,
+                            std::size_t alignment = kDefaultAlignment) {
+    ArrayRequire(used < slots, ArrayErrorCode::kWorkspace);
+    ArrayRequire(ValidAlignment(alignment), ArrayErrorCode::kLayout);
+    alignment = std::max(alignment, alignof(T));
+    const auto count = ArrayProduct(shape);
+    const auto bytes = ArrayMultiply(elements, sizeof(T));
+    const auto padding = (alignment - bytes % alignment) % alignment;
+    ArrayRequire(padding % sizeof(T) == 0, ArrayErrorCode::kLayout);
+    const auto offset = ArraySizeAdd(bytes, padding) / sizeof(T);
+    const auto end = ArraySizeAdd(offset, count);
+    (void)ArrayMultiply(end, sizeof(T));
+    offsets[used] = offset;
+    counts[used] = count;
+    alignments[used] = alignment;
+    elements = end;
+    return used++;
+  }
+  constexpr std::size_t Bytes() const {
+    return elements * sizeof(T);
+  }
+  MemoryResult<Buffer<T>> Allocate(Allocator allocator) const {
+    std::size_t alignment = alignof(T);
+    for (std::size_t slot = 0; slot < used; ++slot) {
+      alignment = std::max(alignment, alignments[slot]);
+    }
+    return Buffer<T>::Create(allocator, elements, alignment);
+  }
+  std::span<T> Bind(std::span<T> storage, std::size_t slot) const {
+    ArrayRequire(used <= slots && slot < used && storage.size() >= elements &&
+                     offsets[slot] <= elements &&
+                     counts[slot] <= elements - offsets[slot],
+                 ArrayErrorCode::kBounds);
+    const auto alignment = alignments[slot];
+    ArrayRequire(ValidAlignment(alignment) && alignment >= alignof(T),
+                 ArrayErrorCode::kLayout);
+    ArrayRequire(counts[slot] == 0 || reinterpret_cast<std::uintptr_t>(
+                                          storage.data() + offsets[slot]) %
+                                              alignment ==
+                                          0,
+                 ArrayErrorCode::kWorkspace);
+    return storage.subspan(offsets[slot], counts[slot]);
+  }
+};
+
 enum class MemoryPurpose : std::uint8_t {
   kPersistent,
   kPhase,

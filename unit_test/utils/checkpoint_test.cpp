@@ -6,22 +6,16 @@
 #include <H5Ppublic.h>
 #endif
 
-#include <algorithm>
 #include <array>
-#include <complex>
-#include <cstddef>
-#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <span>
 #include <string_view>
-#include <type_traits>
 
 #include <gtest/gtest.h>
 
 #include "utils/allocator.hpp"
 #include "utils/checkpoint.hpp"
-#include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
 #include "utils/scratch.hpp"
 #include "utils/storage.hpp"
@@ -35,6 +29,17 @@
 #if (defined(__unix__) || defined(__APPLE__)) && !defined(__EMSCRIPTEN__) && \
     !defined(__wasm__)
 #include <unistd.h>
+#endif
+
+#ifdef AUTOQC_USE_HDF5
+#include <algorithm>
+#include <complex>
+#include <cstddef>
+#include <cstdint>
+#include <type_traits>
+
+#include "utils/ndarray.hpp"
+#include "utils/ndarray_distributed.hpp"
 #endif
 
 namespace autoqc {

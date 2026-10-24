@@ -20,6 +20,7 @@ mdgint 在独立 quartet 间向量化，低角动量短批通常使用四通道�
 分别编译 baseline、AVX2/FMA、AVX-512 F/CD/DQ/VL 内核。`cmake/IsolateSimd.cmake`
 隔离内部符号，检查入口、启动初始化和指令边界；检测器与公共入口以基线指令编译。
 不支持的 CPU 不进入宽指令对象。静态 SDK 导出本机对象，普通消费者无需 LLVM LTO 插件。
+检测器由 `simd.hpp` 直接编译，GEMM 对象由 `blas.hpp` 按各 ISA 编译；不需要对应的 `.cpp`。
 
 数学分派放在完整矩阵节点入口，小节点及已有最高 ISA 内联路径避免重复选择。
 `AUTOQC_MD_ISA=Runtime` 使用同一 CPU 检测和独立函数表，积分内部递推不反复检测。

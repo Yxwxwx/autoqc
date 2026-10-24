@@ -20,7 +20,6 @@
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <climits>
 #include <complex>
 #include <cstddef>
@@ -28,16 +27,21 @@
 #include <exception>
 #include <limits>
 #include <memory>
-#include <memory_resource>
 #include <span>
-#include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
 
 #include "utils/allocator.hpp"
-#include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
+
+#ifdef AUTOQC_USE_HDF5
+#include <chrono>
+#include <string>
+
+#include "utils/ndarray.hpp"
+#include "utils/ndarray_distributed.hpp"
+#endif
 
 namespace autoqc {
 

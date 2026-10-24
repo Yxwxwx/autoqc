@@ -37,7 +37,7 @@ WarningsAsErrors: '*'
 
 # Header filters do not suppress diagnostics from explicitly analyzed .cpp files.
 HeaderFilterRegex: '(^|.*/)(src|unit_test)/.*'
-ExcludeHeaderFilterRegex: '(^|.*/)(tmp|build|build-[^/]*|third_party|external|vendor)/.*'
+ExcludeHeaderFilterRegex: '(^|.*/)(tmp|build|build-[^/]*|third_party|external|vendor)/.*|(^|.*/)src/mdgint/.*'
 SystemHeaders: false
 FormatStyle: file
 
@@ -64,7 +64,7 @@ CheckOptions:
   readability-identifier-naming.FunctionCase: CamelCase
   readability-identifier-naming.FunctionIgnoredRegexp: '^(main|swap|begin|end|cbegin|cend)$'
   readability-identifier-naming.MethodCase: CamelCase
-  readability-identifier-naming.MethodIgnoredRegexp: '^(operator.*|begin|end|cbegin|cend|rbegin|rend|crbegin|crend|size|empty|data|front|back|at|swap|count|find|contains|shape|strides|rank|rows|cols|ndim|extent|get_[a-z0-9_]+|set_[a-z0-9_]+)$'
+  readability-identifier-naming.MethodIgnoredRegexp: '^(operator.*|begin|end|cbegin|cend|rbegin|rend|crbegin|crend|size|empty|data|front|back|at|swap|count|find|contains|shape|strides|rank|rows|cols|ndim|extent|get_[a-z0-9_]+|set_[a-z0-9_]+|print|println|format_to|format_to_n|write)$'
 
   # Variables and parameters use snake_case; isolated math symbols may be capital.
   readability-identifier-naming.VariableCase: lower_case

@@ -53,9 +53,13 @@ SHA-256 快照，运行期仅解析本次选中的文件，每个 Build 内相�
 
 当前本地目录有 924 个版本，815 个由现有解析器完整支持，109 个保留拒绝原因。
 ECP/REL 等未支持内容不会被静默丢弃。默认版本若不受支持会明确拒绝，不自动退到
-旧版本。Build 同时校验已编译目录、库目录、source/value/layout hashes、representation
+旧版本。Build 同时校验已编译目录、source/value/layout hashes、representation
 及逐 shell topology。修改安装数据后会报错，不能静默得到另一套数值。
 这证明本地快照一致性，不表示已经核验远端 BSE 的最新内容或来源签名。
+
+Mole、Basis 和默认资源均为头文件实现。命名基组位置由头文件位置和 CMake 导出的相对路径
+确定，不再依赖共享 SDK 库。安装包可先移动再编译消费者；已编译程序记录了当时的头文件位置，
+移动该安装包后需重新编译，或显式使用 `BasisFile`。
 
 ## 低层接口与静态注册
 

@@ -12,15 +12,12 @@
 
 #include <algorithm>
 #include <array>
-#include <complex>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <limits>
 #include <span>
 #include <string_view>
 #include <type_traits>
-#include <utility>
 #include <vector>
 
 #include "utils/allocator.hpp"
@@ -28,6 +25,12 @@
 #include "utils/parallel.hpp"
 #include "utils/scratch.hpp"
 #include "utils/storage.hpp"
+
+#ifdef AUTOQC_USE_HDF5
+#include <complex>
+#include <exception>
+#include <utility>
+#endif
 
 namespace autoqc {
 

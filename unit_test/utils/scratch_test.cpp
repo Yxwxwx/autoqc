@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -16,7 +15,6 @@
 #include <gtest/gtest.h>
 
 #include "utils/allocator.hpp"
-#include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
 #include "utils/scratch.hpp"
 #include "utils/storage.hpp"
@@ -33,6 +31,12 @@
 #include <unistd.h>
 
 #include <sys/stat.h>
+#endif
+
+#ifdef AUTOQC_USE_HDF5
+#include <cstddef>
+
+#include "utils/ndarray.hpp"
 #endif
 
 namespace autoqc {
