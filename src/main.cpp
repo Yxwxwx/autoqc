@@ -15,6 +15,7 @@
 #include <cstring>
 #include <exception>
 #include <initializer_list>
+#include <iterator>
 #include <memory>
 #include <memory_resource>
 #include <new>
@@ -34,6 +35,7 @@
 #endif
 
 #include "mol/basis.hpp"
+#include "utils/msg.hpp"
 
 namespace autoqc {
 
@@ -44,7 +46,8 @@ using CliFile = std::unique_ptr<std::FILE, decltype(&std::fclose)>;
 using CliArguments = std::pmr::vector<std::pmr::string>;
 
 static void Fail(const char* reason, const char* path = "") {
-  std::fprintf(stderr, "autoqc: %s%s%s\n", reason, *path ? ": " : "", path);
+  autoqc::msg::print<0>(stderr, "autoqc: {}{}{}\n", reason, *path ? ": " : "",
+                        path);
   throw CliFailure{2};
 }
 static std::string_view Environment(const char* key) {
@@ -213,7 +216,7 @@ static int Process(const CliArguments& arguments, bool build,
       dup2(STDERR_FILENO, STDOUT_FILENO);
     }
     execv(pointers.front(), pointers.data());
-    std::perror(pointers.front());
+    msg::println<0>(stderr, "{}: {}", pointers.front(), std::strerror(errno));
     _exit(127);
   }
   setpgid(child, child);
@@ -309,7 +312,9 @@ static void Memory(std::string_view text) {
 static void CopyProgram(const char* source, const std::pmr::string& output,
                         std::pmr::memory_resource* resource) {
   std::array<char, 32> pid{};
-  std::snprintf(pid.data(), pid.size(), "%d", static_cast<int>(getpid()));
+  const auto pid_text = msg::format_to_n(pid.data(), pid.size() - 1, "{}",
+                                         static_cast<int>(getpid()));
+  *pid_text.out = '\0';
   std::pmr::string temporary(output, resource);
   temporary += ".autoqc-";
   temporary += pid.data();
@@ -326,7 +331,7 @@ static void CopyProgram(const char* source, const std::pmr::string& output,
   while (!std::feof(input.get())) {
     const auto bytes = std::fread(buffer.data(), 1, buffer.size(), input.get());
     if (std::ferror(input.get()) ||
-        std::fwrite(buffer.data(), 1, bytes, file.get()) != bytes) {
+        autoqc::msg::write(file.get(), {buffer.data(), bytes}) != bytes) {
       okay = false;
       break;
     }
@@ -342,7 +347,8 @@ static void CopyProgram(const char* source, const std::pmr::string& output,
 
 static int Cli(std::span<const char* const> arguments) {
   if (arguments.size() == 2 && std::string_view(arguments[1]) == "--help") {
-    std::puts(
+    autoqc::msg::println<0>(
+        "{}",
         "autoqc build|run file.cpp [-o program] [--memory 2GiB] [--threads 8]\n"
         "  [--cache-dir path] [--build-type Debug|Release|RelWithDebInfo]\n"
         "  [--compiler path] [--jobs N] [-- program arguments]");
@@ -477,9 +483,8 @@ static int Cli(std::span<const char* const> arguments) {
   cache = Absolute(cache.c_str(), &resource);
   cache += '/';
   for (auto byte : hash) {
-    std::array<char, 3> hex{};
-    std::snprintf(hex.data(), hex.size(), "%02x", static_cast<unsigned>(byte));
-    cache += hex.data();
+    msg::format_to(std::back_inserter(cache), "{:02x}",
+                   static_cast<unsigned>(byte));
   }
   Directories(cache);
   std::pmr::string lock_path(cache, &resource);
@@ -527,7 +532,7 @@ static int Cli(std::span<const char* const> arguments) {
   if (write) {
     CliFile file(std::fopen(cmakelists.c_str(), "wb"), std::fclose);
     if (!file ||
-        std::fwrite(content.data(), 1, content.size(), file.get()) !=
+        autoqc::msg::write(file.get(), {content.data(), content.size()}) !=
             content.size() ||
         std::fflush(file.get())) {
       Fail("cannot write cached CMake project");
@@ -569,7 +574,7 @@ static int Cli(std::span<const char* const> arguments) {
     executable = output;
   }
   if (command == "build") {
-    std::puts(executable.c_str());
+    autoqc::msg::println<0>("{}", executable.c_str());
     return 0;
   }
   if (!memory.empty()) {
@@ -600,7 +605,12 @@ int main(int argc, char** argv) {
   } catch (const autoqc::CliFailure& error) {
     return error.code;
   } catch (const std::exception& error) {
-    std::fprintf(stderr, "autoqc: %s\n", error.what());
+    const std::array<std::string_view, 3> parts{"autoqc: ", error.what(), "\n"};
+    for (const auto part : parts) {
+      if (autoqc::msg::write(stderr, part) != part.size()) {
+        break;
+      }
+    }
     return 2;
   }
 }

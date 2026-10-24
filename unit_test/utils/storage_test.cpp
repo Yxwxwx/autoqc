@@ -35,7 +35,9 @@
 
 #include "utils/allocator.hpp"
 #include "utils/memory_plan.hpp"
+#include "utils/msg.hpp"
 #include "utils/ndarray.hpp"
+#include "utils/ndarray_distributed.hpp"
 #include "utils/parallel.hpp"
 #include "utils/storage.hpp"
 
@@ -50,9 +52,11 @@ static bool CreateStorageTestDirectory(std::span<char> directory) {
   const auto nonce =
       std::chrono::steady_clock::now().time_since_epoch().count();
   for (int attempt = 0; attempt < 128; ++attempt) {
-    const int size = std::snprintf(directory.data(), directory.size(),
-                                   "storage-shared-%lld-%d",
-                                   static_cast<long long>(nonce), attempt);
+    const auto formatted =
+        msg::format_to_n(directory.data(), directory.size() - 1,
+                         "storage-shared-{}-{}", nonce, attempt);
+    *formatted.out = '\0';
+    const auto size = formatted.size;
     if (size <= 0 || static_cast<std::size_t>(size) >= directory.size()) {
       return false;
     }
@@ -101,8 +105,11 @@ class SharedStorageTestPath {
       if (context.Rank() == 0) {
         StorageRequire(CreateStorageTestDirectory(directory_),
                        StorageErrorCode::kIo);
-        const int size = std::snprintf(path_.data(), path_.size(), "%s/data.h5",
-                                       directory_.data());
+        const auto formatted = msg::format_to_n(
+            path_.data(), static_cast<std::ptrdiff_t>(path_.size() - 1),
+            "{}/data.h5", directory_.data());
+        *formatted.out = '\0';
+        const auto size = formatted.size;
         ArrayRequire(size > 0 && static_cast<std::size_t>(size) < path_.size());
       }
     });
@@ -561,9 +568,11 @@ TEST(StorageMpi,
   SharedStorageTestPath shared(context);
   std::array<char, 192> local_path{};
   const auto path = std::string_view(shared.Get());
-  const int size =
-      std::snprintf(local_path.data(), local_path.size(), "%.*s-rank-%d.h5",
-                    static_cast<int>(path.size()), path.data(), context.Rank());
+  const auto formatted =
+      msg::format_to_n(local_path.data(), local_path.size() - 1,
+                       "{}-rank-{}.h5", path, context.Rank());
+  *formatted.out = '\0';
+  const auto size = formatted.size;
   context.Require(
       size > 0 && static_cast<std::size_t>(size) < local_path.size(),
       ArrayErrorCode::kBounds);
@@ -921,18 +930,12 @@ int main(int argc, char** argv) try {
 
 #else
 #include <array>
-#include <chrono>
 #include <cmath>
-#include <complex>
 #include <cstddef>
-#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <limits>
 #include <span>
 #include <string_view>
-#include <thread>
-#include <type_traits>
 
 #include <gtest/gtest.h>
 
@@ -942,6 +945,17 @@ int main(int argc, char** argv) try {
 #include "utils/storage.hpp"
 
 // storage
+#ifdef AUTOQC_USE_HDF5
+#include <chrono>
+#include <complex>
+#include <cstdint>
+#include <limits>
+#include <thread>
+#include <type_traits>
+
+#include "utils/msg.hpp"
+#endif
+
 namespace autoqc {
 TEST(Storage, CapabilityNamesAndBoundedBytePacking) {
 #if defined(AUTOQC_USE_HDF5)
@@ -1001,9 +1015,10 @@ class StorageTestPath {
   explicit StorageTestPath(const char* key) {
     const auto nonce =
         std::chrono::steady_clock::now().time_since_epoch().count();
-    const int size =
-        std::snprintf(path_.data(), path_.size(), "storage-%s-%lld.h5", key,
-                      static_cast<long long>(nonce));
+    const auto formatted = msg::format_to_n(path_.data(), path_.size() - 1,
+                                            "storage-{}-{}.h5", key, nonce);
+    *formatted.out = '\0';
+    const auto size = formatted.size;
     if (size <= 0 || static_cast<std::size_t>(size) >= path_.size()) {
       throw StorageError(StorageErrorCode::kName);
     }

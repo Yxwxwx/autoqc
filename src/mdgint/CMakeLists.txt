@@ -24,8 +24,33 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$" AND
   set(mdgint_baseline_flags -march=x86-64 -mno-avx -mno-avx2 -mno-fma -mno-avx512f)
 endif()
 
-add_library(mdgint runtime.cpp)
+add_library(mdgint runtime.cpp boys.cpp)
 add_library(mdgint::mdgint ALIAS mdgint)
+set(MDGINT_BOYS_CODEGEN "" CACHE FILEPATH "Host Boys table generator for cross compilation")
+if(MDGINT_BOYS_CODEGEN)
+  if(NOT EXISTS "${MDGINT_BOYS_CODEGEN}" OR IS_DIRECTORY "${MDGINT_BOYS_CODEGEN}")
+    message(FATAL_ERROR "MDGINT_BOYS_CODEGEN must name an existing host executable")
+  endif()
+  set(boys_generator "${MDGINT_BOYS_CODEGEN}")
+elseif(CMAKE_CROSSCOMPILING)
+  message(FATAL_ERROR "Cross compilation requires MDGINT_BOYS_CODEGEN built for the host")
+else()
+  add_executable(mdgint_boys_codegen boys_codegen.cpp boys.cpp)
+  target_compile_features(mdgint_boys_codegen PRIVATE cxx_std_23)
+  target_include_directories(mdgint_boys_codegen PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
+  set_target_properties(mdgint_boys_codegen PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(mdgint_boys_codegen PRIVATE -ffp-contract=off
+      -Wall -Wextra -Wpedantic -Werror)
+  endif()
+  set(boys_generator mdgint_boys_codegen)
+endif()
+set(boys_table "${CMAKE_CURRENT_BINARY_DIR}/boys_table.cpp")
+add_custom_command(OUTPUT "${boys_table}"
+  COMMAND "${boys_generator}" "${boys_table}.tmp"
+  COMMAND ${CMAKE_COMMAND} -E rename "${boys_table}.tmp" "${boys_table}"
+  DEPENDS "${boys_generator}" boys.hpp boys.cpp boys_codegen.cpp VERBATIM)
+target_sources(mdgint PRIVATE "${boys_table}")
 set_target_properties(mdgint PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_features(mdgint PUBLIC cxx_std_23)
 target_include_directories(mdgint PUBLIC
@@ -35,7 +60,7 @@ target_link_libraries(mdgint PUBLIC Threads::Threads MKL::MKL)
 target_link_libraries(mdgint PRIVATE xsimd)
 target_include_directories(mdgint PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-  set_source_files_properties(runtime.cpp PROPERTIES COMPILE_OPTIONS
+  set_source_files_properties(runtime.cpp boys.cpp PROPERTIES COMPILE_OPTIONS
     "${mdgint_baseline_flags};-UMDGINT_SIMD_WIDTH;-DMDGINT_SIMD_WIDTH=0")
 endif()
 
@@ -142,6 +167,4 @@ else()
 endif()
 install(TARGETS mdgint EXPORT mdgintTargets)
 install(EXPORT mdgintTargets NAMESPACE mdgint:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/mdgint)
-install(FILES mdgint.hpp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/mdgint)
-install(FILES LibintX-LICENSE LibintX-COPYING LibintX-GPL-3.0
-  DESTINATION ${CMAKE_INSTALL_DATADIR}/mdgint/licenses)
+install(FILES mdgint.hpp runtime.hpp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/mdgint)

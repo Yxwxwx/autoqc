@@ -18,13 +18,41 @@ Do not add unrelated methods, algorithms, abstractions, or compatibility layers 
 
 - **Strict C++23.** No C++26-only facilities (including standardized `std::simd`) and no C++ Modules or `import` as a requirement. Use normal headers. Check standard-library feature availability independently of the compiler version.
 - **One project namespace: `autoqc`.** Do not introduce project sub-namespaces such as `autoqc::detail` or `autoqc::internal`. Keep implementation-only helpers translation-unit-local, e.g. `static` functions in a `.cpp` within `autoqc`. Language-mandated entry points (`main`) and required external C-linkage symbols are exceptions.
-- **Production headers and implementations live in `src/`.** Mathematical tools and programming infrastructure live in `src/utils/`, with matching tests in `unit_test/utils/`. Mole/Basis/GTO and molecule input I/O live in `src/mol/`, with tests in `unit_test/mol/`. Use `utils/xxx.hpp` or `mol/xxx.hpp` includes and retain the single `autoqc` namespace. No separate source-tree `include/`. Use `.hpp` for new C++ headers and `.cpp` for implementations.
+- **The AutoQC library is implemented in `.hpp` files under `src/`.** Mathematical tools and programming infrastructure live in `src/utils/`, with matching tests in `unit_test/utils/`. Mole/Basis/GTO and molecule input I/O live in `src/mol/`, with tests in `unit_test/mol/`. Use `utils/xxx.hpp` or `mol/xxx.hpp` includes and retain the single `autoqc` namespace. Non-template header definitions must be inline and share process state correctly across translation units. `src/main.cpp`, executable tools under `tools/`, tests and generated build payloads remain ordinary translation units. Isolated SIMD and optional Enzyme providers may compile their `.hpp` directly.
+- **Treat `src/mdgint/` as an independently compiled dependency.** Preserve its namespace, public naming and numerical implementation. Reuse an archive built with the configured toolchain, ABI and ISA when supplied; ordinary AutoQC header changes should not require rebuilding its expensive kernels. Do not apply whole-project formatting or lint fixes to that module.
+- Keep `ndarray.hpp` focused on the NDArray descriptor and local operations. Include `einsum.hpp`, `symmetry.hpp` or `ndarray_distributed.hpp` explicitly for their respective planners and execution facilities; these use the same NDArray type.
 - Keep maintained tests in `unit_test/` and documentation in `docs/`. All benchmarks, builds and temporary probes belong in the ignored `tmp/` directory. Do not invent extensive directory hierarchies.
 - Prefer few cohesive files. Add a new file for a real API boundary, independent compilation unit, or demonstrable compilation/performance benefit—not one file per tiny type.
 - Google C++ Style Guide is the default style reference. Preserve established public naming. For new code, use `PascalCase` for types and functions, `snake_case` for variables/parameters, `snake_case_` for non-static members, and `kPascalCase` for named constants/enumerators, unless the surrounding API has a different established convention.
 - Use header guards, self-contained includes, and include-what-you-use. Avoid circular or expensive transitive headers, `using namespace std;`, global mutable state, and unnecessary macros.
 - Prefer RAII, `const`, `constexpr`, `enum class`, `std::span`, `std::array`, `std::string_view`, and constrained templates where they improve the contract. Avoid template metaprogramming, virtual dispatch, or type erasure without a clear benefit.
 - Comments explain invariants, numerical conventions, ownership, and why an optimization is safe. Do not narrate obvious lines of code.
+
+### Unified output and compile-time verbosity
+
+- **All maintained C++ text output must go through `utils/msg.hpp`.** This includes production code, host code generators, tests, examples, and documentation examples. Only `msg.hpp` may directly call standard output/formatting backends such as `std::cout`, `std::cerr`, `std::printf`/`fprintf`/`snprintf`, `std::print`/`println`, or `std::format_to`. Do not add a second logger, runtime verbosity state, or direct-output fallback elsewhere.
+- The default interface is `autoqc::msg::print(...)` / `println(...)`; `msg` aliases `Msg<3>`. Algorithms parameterized by compile-time verbosity use `Msg<verbose>::print<level>(...)` / `println<level>(...)`. The established lowercase `msg`, `print`, `println`, `format_to`, `format_to_n`, and `write` names are intentional public naming exceptions.
+- Levels are 1 error, 2 warning, 3 note, 4 info, and 5–9 debug. A message is enabled when `level <= verbose`; `verbose=0` suppresses ordinary messages. Use explicit level 0 only for required diagnostics or protocol/generated-file output that must not disappear. Preserve existing error destinations and visibility when migrating calls.
+- Filtering must use `if constexpr`; disabled output must not perform formatting or I/O. C++ still evaluates call arguments: protect expensive arguments at the call site with `if constexpr (Msg<verbose>::template Enabled<level>())`. Dependent member-template calls need the `template` disambiguator.
+
+```cpp
+#include "utils/msg.hpp"
+
+autoqc::msg::println("energy = {:.12f} Eh", energy);
+autoqc::msg::println<0>(stderr, "error: {}", reason);
+
+template <int verbose, class Details>
+void ReportDetails(Details&& details) {
+  if constexpr (autoqc::Msg<verbose>::template Enabled<4>()) {
+    autoqc::Msg<verbose>::template println<4>("details: {}", details());
+  }
+}
+```
+
+- `AUTOQC_USE_STD_PRINT` is selected centrally in `msg.hpp`: use `std::print/println` when available, otherwise `std::cout` plus `std::format_to`. Set it consistently across translation units; 0 forces the stream backend, and 1 requires standard-library support. Do not duplicate feature detection in callers or change the toolchain/ABI merely for output.
+- Explicit `ostream&` / `FILE*` destinations use the same interface. Metadata formatting uses `msg::format_to` / `format_to_n`; preserve bounds checks and caller-owned NUL termination. A `noexcept`, allocation-free diagnostic may assemble its fixed buffer with copying and `std::to_chars` rather than introduce potentially throwing formatting.
+- `msg::write(FILE*, string_view)` writes raw bytes without verbosity filtering; check its returned byte count. Generated files and binary payloads must never be suppressed as log messages. File ownership, input, and scientific HDF5/storage operations retain their existing explicit interfaces.
+- Standard-library formatting, I/O buffering and exception allocations are external memory, not allocator-controlled numerical workspace. See `docs/msg.md` and `docs/timer.md` for examples and timing semantics.
 
 ## 3. Architecture and dependency direction
 

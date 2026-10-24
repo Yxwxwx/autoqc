@@ -3,6 +3,7 @@
 
 #include <array>
 #include <complex>
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -25,6 +26,23 @@ struct Shell {
 };
 // Matching a/b and c/d lists; each list has uniform angular/contraction counts.
 using ShellBatch = std::array<std::span<const Shell>, 4>;
+// Borrowed shell descriptors, optionally selected in arbitrary order. All shell
+// storage and indices must remain valid and unchanged throughout the call.
+struct ShellRange {
+  std::span<const Shell> shells;
+  std::span<const std::size_t> indices;
+  std::size_t size() const {
+    return indices.empty() ? shells.size() : indices.size();
+  }
+  bool empty() const {
+    return size() == 0;
+  }
+  const Shell& operator[](std::size_t i) const {
+    return shells[indices.empty() ? i : indices[i]];
+  }
+};
+using ShellBatchView = std::array<ShellRange, 4>;
+
 // Preserve the established mdgint public enum names for source compatibility.
 // NOLINTBEGIN(readability-identifier-naming)
 enum class Representation : std::uint8_t { Cartesian, Spherical };
@@ -86,6 +104,14 @@ std::vector<double> ComputeSph(Operator op, const ShellBatch& shells,
 std::vector<std::complex<double>> ComputeSpinor(Operator op,
                                                 const ShellBatch& shells,
                                                 Accuracy accuracy = {});
+
+// Same layout/validation as ShellBatch; descriptors borrow existing shells.
+std::vector<double> ComputeCartBatch(Operator op, const ShellBatchView& shells,
+                                     Accuracy accuracy = {});
+std::vector<double> ComputeSphBatch(Operator op, const ShellBatchView& shells,
+                                    Accuracy accuracy = {});
+std::vector<std::complex<double>> ComputeSpinorBatch(
+    Operator op, const ShellBatchView& shells, Accuracy accuracy = {});
 
 // Spherical output is the default; these forwarding calls inline in consumers.
 inline std::vector<double> Compute(Operator op, const Shell& a, const Shell& b,

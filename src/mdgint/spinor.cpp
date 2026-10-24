@@ -59,8 +59,9 @@ std::vector<Complex> ComputeSpinor(Operator op, const Shell& a, const Shell& b,
              : evaluate.template operator()<double>();
 }
 
-std::vector<Complex> ComputeSpinor(Operator op, const ShellBatch& shells,
-                                   Accuracy accuracy) {
+std::vector<Complex> ComputeSpinorBatch(Operator op,
+                                        const ShellBatchView& shells,
+                                        Accuracy accuracy) {
   Validate(op, 4, false);
   const auto total =
       BatchSize(shells, Representation::Spherical, accuracy, true);
@@ -90,7 +91,7 @@ std::vector<Complex> ComputeSpinor(Operator op, const ShellBatch& shells,
     }
     return output;
   }
-  const auto spherical = ComputeSph(Operator::Coulomb, shells, accuracy);
+  const auto spherical = ComputeSphBatch(Operator::Coulomb, shells, accuracy);
   const auto real_block = spherical.size() / (nb * nk);
   if constexpr (kUseBlas) {
     const auto& a = shells[0][0];

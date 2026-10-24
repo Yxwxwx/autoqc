@@ -1,11 +1,7 @@
-#include <cmath>
 #include <complex>
-#include <numbers>
 #include <stdexcept>
-#include <utility>
 #include <vector>
 
-#include "boys.hpp"
 #include "mdgint.hpp"
 
 #ifdef MDGINT_RUNTIME_SIMD
@@ -14,62 +10,6 @@
 #endif
 
 namespace mdgint {
-
-// One baseline initializer is shared by every ISA implementation.
-const BoysInterpolation kBoysInterpolation = [] {
-  BoysInterpolation data{};
-  for (int k = 0; k < 8; ++k) {
-    data.nodes[k] =
-        std::cos(((2 * k + 1) * std::numbers::pi_v<long double>) / 16) / 2;
-  }
-  data.polynomial[0][0] = data.polynomial[1][1] = 1;
-  for (int i = 2; i < 8; ++i) {
-    for (int k = 0; k <= i; ++k) {
-      data.polynomial[i][k] = (k ? 2 * data.polynomial[i - 1][k - 1] : 0) -
-                              data.polynomial[i - 2][k];
-    }
-  }
-  auto& matrix = data.lu;
-  for (int row = 0; row < 8; ++row) {
-    for (int column = 0; column < 8; ++column) {
-      long double power = 1;
-      for (int k = 0; k <= column; ++k) {
-        matrix[row][column] += power * data.polynomial[column][k];
-        power *= data.nodes[row];
-      }
-    }
-  }
-  const auto absolute = [](long double value) {
-    return value < 0 ? -value : value;
-  };
-  for (int k = 0; k < 8; ++k) {
-    int pivot_row = k, pivot_column = k;
-    for (int column = k; column < 8; ++column) {
-      for (int row = k; row < 8; ++row) {
-        if (absolute(matrix[row][column]) >
-            absolute(matrix[pivot_row][pivot_column])) {
-          pivot_row = row;
-          pivot_column = column;
-        }
-      }
-    }
-    data.row_swaps[k] = pivot_row;
-    data.column_swaps[k] = pivot_column;
-    std::swap(matrix[k], matrix[pivot_row]);
-    for (auto& row : matrix) {
-      std::swap(row[k], row[pivot_column]);
-    }
-    for (int row = k + 1; row < 8; ++row) {
-      matrix[row][k] /= matrix[k][k];
-    }
-    for (int column = k + 1; column < 8; ++column) {
-      for (int row = k + 1; row < 8; ++row) {
-        matrix[row][column] -= matrix[row][k] * matrix[k][column];
-      }
-    }
-  }
-  return data;
-}();
 
 int Components(int angular, Representation representation) {
   if (angular < 0 || angular > 6) {
@@ -138,19 +78,36 @@ std::vector<std::complex<double>> ComputeSpinor(Operator op, const Shell& a,
                                                 Accuracy accuracy) {
   return SelectedIntegralKernels().spinor.two(op, a, b, c, d, accuracy);
 }
+std::vector<double> ComputeCartBatch(Operator op, const ShellBatchView& shells,
+                                     Accuracy accuracy) {
+  return SelectedIntegralKernels().cartesian.batch(op, shells, accuracy);
+}
+std::vector<double> ComputeSphBatch(Operator op, const ShellBatchView& shells,
+                                    Accuracy accuracy) {
+  return SelectedIntegralKernels().spherical.batch(op, shells, accuracy);
+}
+std::vector<std::complex<double>> ComputeSpinorBatch(
+    Operator op, const ShellBatchView& shells, Accuracy accuracy) {
+  return SelectedIntegralKernels().spinor.batch(op, shells, accuracy);
+}
+#endif
+
+static ShellBatchView BorrowShells(const ShellBatch& shells) {
+  return {ShellRange{shells[0], {}}, ShellRange{shells[1], {}},
+          ShellRange{shells[2], {}}, ShellRange{shells[3], {}}};
+}
 std::vector<double> ComputeCart(Operator op, const ShellBatch& shells,
                                 Accuracy accuracy) {
-  return SelectedIntegralKernels().cartesian.batch(op, shells, accuracy);
+  return ComputeCartBatch(op, BorrowShells(shells), accuracy);
 }
 std::vector<double> ComputeSph(Operator op, const ShellBatch& shells,
                                Accuracy accuracy) {
-  return SelectedIntegralKernels().spherical.batch(op, shells, accuracy);
+  return ComputeSphBatch(op, BorrowShells(shells), accuracy);
 }
 std::vector<std::complex<double>> ComputeSpinor(Operator op,
                                                 const ShellBatch& shells,
                                                 Accuracy accuracy) {
-  return SelectedIntegralKernels().spinor.batch(op, shells, accuracy);
+  return ComputeSpinorBatch(op, BorrowShells(shells), accuracy);
 }
-#endif
 
 }  // namespace mdgint

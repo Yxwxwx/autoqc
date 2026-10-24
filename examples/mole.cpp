@@ -1,6 +1,6 @@
-#include <cstdio>
-
 #include <mol/mole_builder.hpp>
+
+#include "utils/msg.hpp"
 
 int main() {
   constexpr auto water = autoqc::Mole::Create()
@@ -16,7 +16,7 @@ int main() {
   static_assert(water.ShellAOs(6, autoqc::AoRepresentation::kSpherical).begin ==
                 21);
   const auto mol = water.Build();
-  std::printf("natm=%zu nao=%zu shells=%zu\n", mol.NumAtoms(),
-              mol.NumAOs(autoqc::AoRepresentation::kSpherical),
-              mol.NumShells());
+  autoqc::msg::print<3>("natm={} nao={} shells={}\n", mol.NumAtoms(),
+                        mol.NumAOs(autoqc::AoRepresentation::kSpherical),
+                        mol.NumShells());
 }

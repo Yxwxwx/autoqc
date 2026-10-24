@@ -162,7 +162,7 @@ inline std::vector<std::uint16_t> MakeRMap(int left, int right) {
   return map;
 }
 
-inline std::size_t BatchSize(const ShellBatch& shells,
+inline std::size_t BatchSize(const ShellBatchView& shells,
                              Representation representation,
                              const Accuracy& accuracy, bool spinor = false);
 inline const std::vector<double>& Cart2Sph(int angular);

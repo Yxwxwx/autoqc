@@ -427,6 +427,20 @@ struct NativeMD4 {
     std::copy_n(kAngularPowers.begin(), values.size(), values.begin());
     return values;
   }();
+  template <int kNP, int kNQ>
+  static constexpr auto GatherIndices() {
+    static_assert(HermiteCount(kBra + kKet) - 1 <=
+                  std::numeric_limits<std::uint16_t>::max());
+    std::array<std::uint16_t, static_cast<std::size_t>(kNP) * kNQ> values{};
+    for (int iq = 0; iq < kNQ; ++iq) {
+      for (int ip = 0; ip < kNP; ++ip) {
+        const auto p = kPOrbitals[ip], q = kQOrbitals[iq];
+        values[iq * kNP + ip] =
+            HermiteIndex({p[0] + q[0], p[1] + q[1], p[2] + q[2]});
+      }
+    }
+    return values;
+  }
   template <int kNP, int kNQ, int kIQ = 0>
   static void ComputePQ(auto&& R, auto&& pq) {
     if constexpr (kNP * kNQ <= 84 * 84) {
@@ -540,25 +554,78 @@ struct NativeMD4 {
     if constexpr (kNq > 0) {
       if constexpr (kBra <= kOptimize.bra && 16 - kNq - 1 >= 5) {
         constexpr int tile = std::min(kNp, 16 - kNq - 1);
+        static constexpr auto kIndices = GatherIndices<kNp, kNq>();
 
-        for (int icd = 0; icd < kNcd; ++icd) {
-          T h[kNq];
-          for (int iq = 0; iq < kNq; ++iq) {
-            h[iq] = hcd[icd + iq * kNcd];
-          }
+        if constexpr (kPure && !std::is_scalar_v<T> && kKet >= 2) {
+          static_assert(kKet <= 3);
+          static constexpr auto kTransform =
+              NativePurePairTransform<kC, kD, true>();
+          NativeForEach<kNcd>([&](auto icd) {
+            constexpr int kCD = decltype(icd)::value;
+            static constexpr auto kActive = [] {
+              constexpr int nc = NativeAOCount<true>(kC);
+              std::array<bool, kNq> active{};
+              // Below degree four, only one factor can mix Cartesian monomials.
+              for (int p = 0; p < NativeCartCount(kKet); ++p) {
+                if (kTransform.data[p][kCD / nc][kCD % nc] == 0) {
+                  continue;
+                }
+                const auto a = kQOrbitals[kNq + p];
+                for (int q = 0; q < kNq; ++q) {
+                  const auto b = kQOrbitals[q];
+                  if (b[0] <= a[0] && b[1] <= a[1] && b[2] <= a[2]) {
+                    active[q] = true;
+                  }
+                }
+              }
+              return active;
+            }();
+            for (int base = 0; base < kNp; base += tile) {
+              T values[tile]{};
+              NativeForEach<kNq>([&](auto q) {
+                if constexpr (kActive[q]) {
+                  const T h(hcd[kCD + q * kNcd]);
+                  for (int p = 0; p < tile && base + p < kNp; ++p) {
+                    values[p] += h * r1[kIndices[q * kNp + base + p]];
+                  }
+                }
+              });
+              for (int p = 0; p < tile && base + p < kNp; ++p) {
+                p_cd[kCD][base + p] += values[p];
+              }
+            }
+          });
+        } else {
+          for (int icd = 0; icd < kNcd; ++icd) {
+            T h[kNq];
+            for (int iq = 0; iq < kNq; ++iq) {
+              h[iq] = hcd[icd + iq * kNcd];
+            }
 
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC unroll 455
 #endif
-          for (int ip_batch = 0; ip_batch < (kNp + tile - 1) / tile;
-               ++ip_batch) {
-            int ip_tile = ip_batch * tile;
-            T U[tile] = {};
+            for (int ip_batch = 0; ip_batch < (kNp + tile - 1) / tile;
+                 ++ip_batch) {
+              int ip_tile = ip_batch * tile;
+              T U[tile] = {};
 
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC unroll 16
 #endif
-            for (int iq = 0; iq < kNq; ++iq) {
+              for (int iq = 0; iq < kNq; ++iq) {
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 16
+#endif
+                for (int ip = 0; ip < tile; ++ip) {
+                  if (ip + ip_tile >= kNp) {
+                    break;
+                  }
+                  const auto pq = r1[kIndices[iq * kNp + ip + ip_tile]];
+                  U[ip] += h[iq] * pq;
+                }
+              }
+
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC unroll 16
 #endif
@@ -566,26 +633,12 @@ struct NativeMD4 {
                 if (ip + ip_tile >= kNp) {
                   break;
                 }
-                auto q = kQOrbitals[iq];
-                auto p = kPOrbitals[ip + ip_tile];
-                auto pq = r1[HermiteIndex(
-                    Powers{p[0] + q[0], p[1] + q[1], p[2] + q[2]})];
-                U[ip] += h[iq] * pq;
+                p_cd[icd][ip + ip_tile] += U[ip];
               }
             }
 
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC unroll 16
-#endif
-            for (int ip = 0; ip < tile; ++ip) {
-              if (ip + ip_tile >= kNp) {
-                break;
-              }
-              p_cd[icd][ip + ip_tile] += U[ip];
-            }
-          }
-
-        }  // ip_tile
+          }  // ip_tile
+        }
 
       }  // (NCD < 25)
 
@@ -621,18 +674,7 @@ struct NativeMD4 {
                             ((kBra == 2 || kBra == 4) && kKet == 6 &&
                              kNcd == 49))))) {
         // Fuse the small GEMM with the R gather instead of materializing [p|q].
-        static constexpr auto kIndices = []() consteval {
-          std::array<std::uint16_t, static_cast<std::size_t>(kNp) * kNq>
-              values{};
-          for (int iq = 0; iq < kNq; ++iq) {
-            for (int ip = 0; ip < kNp; ++ip) {
-              const auto p = kPOrbitals[ip], q = kQOrbitals[iq];
-              values[iq * kNp + ip] =
-                  HermiteIndex({p[0] + q[0], p[1] + q[1], p[2] + q[2]});
-            }
-          }
-          return values;
-        }();
+        static constexpr auto kIndices = GatherIndices<kNp, kNq>();
         constexpr bool wide_tile = kNativeLaneCount<T> == 8 && kNcd >= 21;
         constexpr int tile_p = kKet >= 5 ? 6 : (wide_tile ? 3 : 4);
         constexpr int tile_cd = kKet >= 5 ? 4 : (wide_tile ? 8 : 3);
@@ -956,7 +998,8 @@ template <int kL, typename T>
     constexpr int width = T::size;
     QuartetPacket<width> argument;
     argument.value = x;
-    if constexpr (kL >= 20) {
+    // Reuse the positive recurrence where one interpolation is cheaper.
+    if constexpr (kL >= 20 || (kL >= 3 && kL <= 8) || (kL == 2 && width == 8)) {
       const auto interpolate = (x < T(117.));
       if (xsimd::any(!interpolate)) {
         const T inverse =
@@ -1119,7 +1162,7 @@ struct NativePairBatch {
   std::vector<std::size_t> offsets;
   std::vector<NativeHermite<T>> hermites;
   std::vector<T, NativeOverwriteAllocator<T>> matrix;
-  std::span<const Shell> origins;
+  ShellRange origins;
 };
 
 template <typename T>
@@ -1131,10 +1174,27 @@ inline T NativeLoadLanes(const double* values) {
   }
 }
 
+inline std::size_t NativePairTriangle(std::size_t n) {
+  const auto a = n % 2 == 0 ? n / 2 : n;
+  const auto b = n % 2 == 0 ? n + 1 : n / 2 + 1;
+  if (a > std::numeric_limits<std::size_t>::max() / b) {
+    throw std::length_error("Primitive triangle exceeds size limits");
+  }
+  return a * b;
+}
+
+inline bool NativeFoldPair(const Shell& a, const Shell& b,
+                           double normalization) {
+  return &a == &b && a.exponents.size() > 1 &&
+         std::all_of(a.coefficients.begin(), a.coefficients.end(),
+                     [normalization](double c) {
+                       return std::abs(c) <= 0x1p+510 / normalization;
+                     });
+}
+
 template <int kA, int kB, typename T, bool kPure>
-inline NativePairBatch<T> NativePreparePairs(std::span<const Shell> as,
-                                             std::span<const Shell> bs,
-                                             int phase) {
+inline NativePairBatch<T> NativePreparePairs(ShellRange as, ShellRange bs,
+                                             int phase, bool fold_pairs) {
   constexpr int width = kNativeLaneCount<T>;
   constexpr int np = HermiteCount(kA + kB), nab = NativeAOCount<kPure>(kA, kB);
   const auto normalization = [](int l) {
@@ -1159,8 +1219,15 @@ inline NativePairBatch<T> NativePreparePairs(std::span<const Shell> as,
     std::size_t primitives = 0;
     for (std::size_t i = group * width;
          i < std::min(as.size(), (group + 1) * width); ++i) {
-      primitives =
-          std::max(primitives, as[i].exponents.size() * bs[i].exponents.size());
+      const auto count = [&] {
+        if constexpr (std::is_same_v<T, double> && kA == kB) {
+          if (fold_pairs && NativeFoldPair(as[i], bs[i], norm_a)) {
+            return NativePairTriangle(as[i].exponents.size());
+          }
+        }
+        return as[i].exponents.size() * bs[i].exponents.size();
+      }();
+      primitives = std::max(primitives, count);
     }
     basis.offsets[group + 1] = basis.offsets[group] + primitives;
   }
@@ -1171,6 +1238,26 @@ inline NativePairBatch<T> NativePreparePairs(std::span<const Shell> as,
     const int active =
         static_cast<int>(std::min<std::size_t>(width, as.size() - ij));
     const auto primitives = basis.offsets[group + 1] - basis.offsets[group];
+    if constexpr (std::is_same_v<T, double> && kA == kB) {
+      const auto& a = as[ij];
+      if (fold_pairs && NativeFoldPair(a, bs[ij], norm_a)) {
+        auto index = basis.offsets[group];
+        // A common center makes the polynomial product independent of the
+        // primitive order. Equal columns give two identical off-diagonal terms.
+        for (std::size_t j = 0; j < a.exponents.size(); ++j) {
+          for (std::size_t i = 0; i <= j; ++i, ++index) {
+            NativeMakePairBasis<kA, kB, kPure>(
+                a.exponents[i], norm_a * a.coefficients[i], a.center,
+                a.exponents[j], norm_b * a.coefficients[j], a.center, phase,
+                &basis.hermites[index], basis.matrix.data() + index * np * nab);
+            if (i != j) {
+              basis.hermites[index].coefficient *= 2;
+            }
+          }
+        }
+        continue;
+      }
+    }
     // Padding repeats finite geometry with zero coefficients.
     std::array<std::array<double, width>, 3> r1_lanes, r2_lanes;
     for (int axis = 0; axis < 3; ++axis) {
@@ -1221,6 +1308,12 @@ inline NativePairBatch<T> NativePreparePairs(std::span<const Shell> as,
     }
   }
   return basis;
+}
+
+template <int kA, int kB, typename T, bool kPure>
+inline NativePairBatch<T> NativePreparePairs(ShellRange as, ShellRange bs,
+                                             int phase) {
+  return NativePreparePairs<kA, kB, T, kPure>(as, bs, phase, false);
 }
 
 template <int kBra, int kKet, int kNcd, typename T>
@@ -1409,23 +1502,60 @@ inline std::vector<double> NativePreparedQuartets(
   return output;
 }
 
-template <int kA, int kB, int kC, int kD, typename T, bool kPure>
-inline std::vector<double> NativeFactoredQuartets(const ShellBatch& shells) {
-  const auto bra =
-      NativePreparePairs<kA, kB, T, kPure>(shells[0], shells[1], 1);
-  const auto ket =
-      NativePreparePairs<kC, kD, double, kPure>(shells[2], shells[3], -1);
-  const NativeQuartetFunctions<kA + kB, T> functions{
-      &NativeTransform2<kA, kB, T, kPure>};
-  return NativePreparedQuartets<kA + kB, kC, kD, T, kPure>(
-      bra, ket,
-      {NativeAOCount<kPure>(kA), NativeAOCount<kPure>(kB),
-       NativeAOCount<kPure>(kC), NativeAOCount<kPure>(kD)},
-      functions);
+template <bool kFoldBra, bool kPure>
+inline bool NativeCanFoldCoulomb(const ShellBatchView& shells) {
+  for (std::size_t side = kFoldBra ? 0 : 2; side < 4; side += 2) {
+    const int angular = shells[side][0].angular;
+    if (angular != shells[side + 1][0].angular) {
+      continue;
+    }
+    const double normalization =
+        kPure ? std::sqrt((2 * angular + 1) / (4 * std::numbers::pi)) : 1.;
+    for (std::size_t i = 0; i < shells[side].size(); ++i) {
+      if (NativeFoldPair(shells[side][i], shells[side + 1][i], normalization)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+template <class Compute>
+inline std::vector<double> NativeFoldCoulomb(bool fold,
+                                             const Compute& compute) {
+  auto values = compute(fold);
+  if (fold && std::any_of(values.begin(), values.end(),
+                          [](double x) { return !std::isfinite(x); })) {
+    // Free the failed payload before retrying the original arithmetic path.
+    std::vector<double>{}.swap(values);
+    values = compute(false);
+  }
+  return values;
 }
 
 template <int kA, int kB, int kC, int kD, typename T, bool kPure>
-inline std::vector<double> NativeQuartets(const ShellBatch& shells) {
+inline std::vector<double> NativeFactoredQuartets(
+    const ShellBatchView& shells) {
+  const bool fold =
+      NativeCanFoldCoulomb<std::is_same_v<T, double>, kPure>(shells);
+  return NativeFoldCoulomb(fold, [&](bool fold_pairs) {
+    const auto bra = NativePreparePairs<kA, kB, T, kPure>(shells[0], shells[1],
+                                                          1, fold_pairs);
+    const auto ket = NativePreparePairs<kC, kD, double, kPure>(
+        shells[2], shells[3], -1, fold_pairs);
+    const NativeQuartetFunctions<kA + kB, T> functions{
+        &NativeTransform2<kA, kB, T, kPure>};
+    return NativePreparedQuartets<kA + kB, kC, kD, T, kPure>(
+        bra, ket,
+        {NativeAOCount<kPure>(kA), NativeAOCount<kPure>(kB),
+         NativeAOCount<kPure>(kC), NativeAOCount<kPure>(kD)},
+        functions);
+  });
+}
+
+template <int kA, int kB, int kC, int kD, typename T, bool kPure>
+inline std::vector<double> NativeQuartetsKernel(const ShellBatchView& shells,
+                                                bool fold_pairs) {
   constexpr int width = kNativeLaneCount<T>;
   constexpr int np = HermiteCount(kA + kB), nq = HermiteCount(kC + kD);
   constexpr int nr = HermiteCount(kA + kB + kC + kD);
@@ -1448,21 +1578,32 @@ inline std::vector<double> NativeQuartets(const ShellBatch& shells) {
   const double norm_c = normalization(kC), norm_d = normalization(kD);
   std::vector<std::size_t> ket_offsets(ket_count + 1);
   for (std::size_t kl = 0; kl < ket_count; ++kl) {
-    ket_offsets[kl + 1] = ket_offsets[kl] + shells[2][kl].exponents.size() *
-                                                shells[3][kl].exponents.size();
+    const auto& c = shells[2][kl];
+    const bool fold =
+        fold_pairs && kC == kD && NativeFoldPair(c, shells[3][kl], norm_c);
+    const auto count =
+        fold ? NativePairTriangle(c.exponents.size())
+             : c.exponents.size() * shells[3][kl].exponents.size();
+    ket_offsets[kl + 1] = ket_offsets[kl] + count;
   }
   std::vector<NativeHermite<double>> ket(ket_offsets.back());
   std::vector<double> ket_e(ket.size() * nq * ncd);
   for (std::size_t kl = 0; kl < ket_count; ++kl) {
     const auto& c = shells[2][kl];
     const auto& d = shells[3][kl];
-    for (std::size_t k = 0; k < c.exponents.size() * d.exponents.size(); ++k) {
-      const auto ic = k % c.exponents.size(), id = k / c.exponents.size();
-      NativeMakePairBasis<kC, kD, kPure>(
-          c.exponents[ic], norm_c * c.coefficients[ic], c.center,
-          d.exponents[id], norm_d * d.coefficients[id], d.center, -1,
-          &ket[ket_offsets[kl] + k],
-          ket_e.data() + (ket_offsets[kl] + k) * nq * ncd);
+    const bool fold = fold_pairs && kC == kD && NativeFoldPair(c, d, norm_c);
+    auto index = ket_offsets[kl];
+    for (std::size_t id = 0; id < d.exponents.size(); ++id) {
+      for (std::size_t ic = 0; ic < (fold ? id + 1 : c.exponents.size());
+           ++ic, ++index) {
+        NativeMakePairBasis<kC, kD, kPure>(
+            c.exponents[ic], norm_c * c.coefficients[ic], c.center,
+            d.exponents[id], norm_d * d.coefficients[id], d.center, -1,
+            &ket[index], ket_e.data() + index * nq * ncd);
+        if (fold && ic != id) {
+          ket[index].coefficient *= 2;
+        }
+      }
     }
   }
   std::vector<NativeHermite<T>> bra;
@@ -1582,17 +1723,25 @@ inline std::vector<double> NativeQuartets(const ShellBatch& shells) {
   return output;
 }
 
+template <int kA, int kB, int kC, int kD, typename T, bool kPure>
+inline std::vector<double> NativeQuartets(const ShellBatchView& shells) {
+  const bool fold = kC == kD && NativeCanFoldCoulomb<false, kPure>(shells);
+  return NativeFoldCoulomb(fold, [&](bool fold_pairs) {
+    return NativeQuartetsKernel<kA, kB, kC, kD, T, kPure>(shells, fold_pairs);
+  });
+}
+
 // Keep the measured fixed-shape kernels; the other shapes share native
 // scheduling.
-bool NativeHotBatchAvailable(const ShellBatch& shells);
+bool NativeHotBatchAvailable(const ShellBatchView& shells);
 
-std::vector<double> NativeHotBatch(const ShellBatch& shells,
+std::vector<double> NativeHotBatch(const ShellBatchView& shells,
                                    Representation representation);
 
 template <typename T, bool kPure>
-NativePairBatch<T> NativePreparePairDispatch(std::span<const Shell> a,
-                                             std::span<const Shell> b,
-                                             int phase);
+NativePairBatch<T> NativePreparePairDispatch(ShellRange a, ShellRange b,
+                                             int phase,
+                                             bool fold_pairs = false);
 
 template <int kBra, typename T, bool kPure>
 inline NativeQuartetFunctions<kBra, T> NativeSelectQuartetFunctions(
@@ -1664,7 +1813,7 @@ extern template NativeQuartetDispatch<NativeMD4HalfVector>
 #endif
 
 template <int kBra>
-std::vector<double> NativeDispatchHotQuartets(const ShellBatch& shells,
+std::vector<double> NativeDispatchHotQuartets(const ShellBatchView& shells,
                                               Representation representation) {
   static_assert(kBra == 0 || kBra == 2 || kBra == 4 || kBra == 5);
   constexpr int kKet = kBra == 5 ? 1 : kBra;
@@ -1674,7 +1823,7 @@ std::vector<double> NativeDispatchHotQuartets(const ShellBatch& shells,
 #else
   using Vector = NativeMD4Vector;
 #endif
-  using Function = std::vector<double> (*)(const ShellBatch&);
+  using Function = std::vector<double> (*)(const ShellBatchView&);
   const auto functions = []<bool kPure>() {
     return []<std::size_t... kI>(std::index_sequence<kI...>) {
       return std::array<Function, sizeof...(kI)>{([] {
@@ -1698,7 +1847,7 @@ std::vector<double> NativeDispatchHotQuartets(const ShellBatch& shells,
   }
   return function(shells);
 }
-using NativeHotDispatch = std::vector<double>(const ShellBatch&,
+using NativeHotDispatch = std::vector<double>(const ShellBatchView&,
                                               Representation);
 extern template NativeHotDispatch NativeDispatchHotQuartets<0>;
 extern template NativeHotDispatch NativeDispatchHotQuartets<2>;
@@ -1709,7 +1858,7 @@ extern template NativeHotDispatch NativeDispatchHotQuartets<5>;
 
 // Keep short-batch specializations bounded to measured small-GEMM shapes.
 template <int Bra>
-inline std::vector<double> NativeLowHalfQuartets(const ShellBatch& shells) {
+inline std::vector<double> NativeLowHalfQuartets(const ShellBatchView& shells) {
   static_assert(Bra == 2 || Bra == 4 || Bra == 6);
   using T = NativeMD4HalfVector;
   const int ket = shells[2][0].angular * 7 + shells[3][0].angular;
@@ -1741,9 +1890,12 @@ inline std::vector<double> NativeLowHalfQuartets(const ShellBatch& shells) {
   }
   throw std::logic_error("Unmatched short-batch quartet shape");
 }
-extern template std::vector<double> NativeLowHalfQuartets<2>(const ShellBatch&);
-extern template std::vector<double> NativeLowHalfQuartets<4>(const ShellBatch&);
-extern template std::vector<double> NativeLowHalfQuartets<6>(const ShellBatch&);
+extern template std::vector<double> NativeLowHalfQuartets<2>(
+    const ShellBatchView&);
+extern template std::vector<double> NativeLowHalfQuartets<4>(
+    const ShellBatchView&);
+extern template std::vector<double> NativeLowHalfQuartets<6>(
+    const ShellBatchView&);
 
 using NativeHalfQuartetDispatch = std::vector<double>(
     const NativePairBatch<NativeMD4HalfVector>&, const NativePairBatch<double>&,
@@ -1810,10 +1962,10 @@ extern template NativeQuartetDispatch<NativeMD4Vector>
 extern template NativeQuartetDispatch<NativeMD4Vector>
     NativeDispatchQuartets<12, NativeMD4Vector>;
 
-std::vector<double> NativeSingleContractionBatch(const ShellBatch& shells,
+std::vector<double> NativeSingleContractionBatch(const ShellBatchView& shells,
                                                  Representation representation);
 
-std::vector<double> NativeBatch(const ShellBatch& shells,
+std::vector<double> NativeBatch(const ShellBatchView& shells,
                                 Representation representation);
 
 #if defined(__GNUC__) && !defined(__clang__)
@@ -2024,8 +2176,9 @@ inline std::vector<Real> TwoImpl(const Shell& a, const Shell& b, const Shell& c,
                                  const Shell& d, Representation representation,
                                  const Accuracy& accuracy) {
   if constexpr (std::is_same_v<Real, double>) {
-    const ShellBatch shells{std::span(&a, 1), std::span(&b, 1),
-                            std::span(&c, 1), std::span(&d, 1)};
+    const ShellBatchView shells{
+        ShellRange{std::span(&a, 1), {}}, ShellRange{std::span(&b, 1), {}},
+        ShellRange{std::span(&c, 1), {}}, ShellRange{std::span(&d, 1), {}}};
     if (a.contractions != 1 || b.contractions != 1 || c.contractions != 1 ||
         d.contractions != 1) {
       (void)BatchSize(shells, representation, accuracy);
@@ -2036,7 +2189,7 @@ inline std::vector<Real> TwoImpl(const Shell& a, const Shell& b, const Shell& c,
   }
 }
 
-inline std::size_t BatchSize(const ShellBatch& shells,
+inline std::size_t BatchSize(const ShellBatchView& shells,
                              Representation representation,
                              const Accuracy& accuracy, bool spinor) {
   Validate(accuracy);
@@ -2049,7 +2202,13 @@ inline std::size_t BatchSize(const ShellBatch& shells,
     throw std::invalid_argument("Batch pair lists have different lengths");
   }
   for (const auto axis : shells) {
-    for (const auto& shell : axis) {
+    for (const auto index : axis.indices) {
+      if (index >= axis.shells.size()) {
+        throw std::out_of_range("Batch shell index exceeds borrowed storage");
+      }
+    }
+    for (std::size_t i = 0; i < axis.size(); ++i) {
+      const auto& shell = axis[i];
       Validate(shell);
       if (shell.angular != axis[0].angular ||
           shell.contractions != axis[0].contractions) {
@@ -2087,7 +2246,7 @@ inline std::size_t BatchSize(const ShellBatch& shells,
 }
 
 template <typename Real>
-inline std::vector<double> DirectBatch(const ShellBatch& shells,
+inline std::vector<double> DirectBatch(const ShellBatchView& shells,
                                        Representation representation,
                                        const Accuracy& accuracy,
                                        std::size_t total) {

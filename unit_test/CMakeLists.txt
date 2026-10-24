@@ -21,6 +21,10 @@ function(autoqc_mol_test target)
     target_link_libraries(${target} PRIVATE autoqc::sdk)
     target_compile_definitions(${target} PRIVATE AUTOQC_TEST_SDK=1
       AUTOQC_TEST_BASIS_DIR="${PROJECT_BINARY_DIR}/${CMAKE_INSTALL_DATADIR}/autoqc/basis")
+    set(header_odr "${CMAKE_CURRENT_BINARY_DIR}/header_odr_${target}.cpp")
+    file(GENERATE OUTPUT "${header_odr}" CONTENT
+      "#include \"mol/gto.hpp\"\n#include \"mol/mole_builder.hpp\"\nnamespace autoqc {\nDefaultResourceLease HeaderResourceLeaseFromOtherTu() { return AcquireDefaultResources(); }\n}\n")
+    target_sources(${target} PRIVATE "${header_odr}")
   endif()
   if(NOT AUTOQC_GTO_BACKEND STREQUAL "None")
     target_compile_definitions(${target} PRIVATE AUTOQC_TEST_DEFAULT_GTO=1)
@@ -40,7 +44,7 @@ function(autoqc_mol_test target)
     target_include_directories(${target} SYSTEM PRIVATE ${Libintx_CONFIG_INCLUDE_DIR})
   endif()
   if(AUTOQC_ENABLE_MD)
-    if(MDGINT_SIMD MATCHES "^AVX(2|512)$")
+    if(MDGINT_SIMD MATCHES "^AVX(2|512)$" AND TARGET mdgint)
       target_compile_definitions(${target} PRIVATE $<TARGET_PROPERTY:mdgint,COMPILE_DEFINITIONS>)
       target_compile_options(${target} PRIVATE $<TARGET_PROPERTY:mdgint,COMPILE_OPTIONS>)
     elseif(MDGINT_SIMD STREQUAL "RUNTIME")
@@ -51,7 +55,7 @@ endfunction()
 autoqc_mol_test(mole_test)
 gtest_discover_tests(mole_test PROPERTIES TIMEOUT 120 PROCESSORS 4 LABELS "mol\\;mole")
 
-set(utils_tests allocator simd ndarray memory_plan blas lapack parallel storage
+set(utils_tests allocator msg timer simd ndarray memory_plan blas lapack parallel storage
   scratch checkpoint ndarray_distributed)
 if(AUTOQC_ENABLE_AUTODIFF)
   list(APPEND utils_tests autodiff)
@@ -79,7 +83,7 @@ foreach(name IN LISTS utils_tests)
   endif()
   if(name STREQUAL "autodiff")
     set(test_component autoqc::autodiff)
-  elseif(name MATCHES "^(allocator|simd|memory_plan)$" OR
+  elseif(name MATCHES "^(allocator|msg|timer|simd|memory_plan)$" OR
      (NOT AUTOQC_ENABLE_NUMERICS AND name MATCHES "^(ndarray|blas|lapack)$"))
     set(test_component autoqc::core)
   else()

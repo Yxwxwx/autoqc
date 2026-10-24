@@ -50,63 +50,70 @@ inline long double BoysInterpolationSample(long double argument, int order) {
            previous < term);
   return sum;
 }
+// Share the immutable native coefficients across every ISA implementation.
+extern const std::array<BoysPolynomial, 820 * 26> kBoys25;
 template <int kMaximum>
-[[gnu::noinline]] inline const auto& BoysInterpolationTable() {
+inline std::vector<BoysPolynomial> MakeBoysInterpolationTable() {
   constexpr int limit = 117;
-  static const auto kTable = [] {
-    std::vector<BoysPolynomial> values(
-        (static_cast<std::size_t>(limit) * 7 + 1) * (kMaximum + 1));
-    for (int bin = 0; bin < limit * 7; ++bin) {
-      std::array<std::array<double, 8>, kMaximum + 1> samples{};
-      for (int k = 0; k < 8; ++k) {
-        const long double x = (bin + .5L + kBoysInterpolation.nodes[k]) / 7;
-        const long double exponential = std::exp(-x);
-        long double value = BoysInterpolationSample(x, kMaximum);
-        samples[kMaximum][k] = static_cast<double>(value);
-        // Positive downward recurrence reuses one series for every order.
-        for (int order = kMaximum; order > 0; --order) {
-          value = (2 * x * value + exponential) / (2 * order - 1);
-          samples[order - 1][k] = static_cast<double>(value);
-        }
-      }
-      for (int order = 0; order <= kMaximum; ++order) {
-        std::array<long double, 8> chebyshev{}, polynomial{};
-        std::copy(samples[order].begin(), samples[order].end(),
-                  chebyshev.begin());
-        for (int k = 0; k < 8; ++k) {
-          std::swap(chebyshev[k], chebyshev[kBoysInterpolation.row_swaps[k]]);
-        }
-        for (int column = 0; column < 8; ++column) {
-          for (int row = column + 1; row < 8; ++row) {
-            chebyshev[row] -=
-                chebyshev[column] * kBoysInterpolation.lu[row][column];
-          }
-        }
-        for (int column = 7; column >= 0; --column) {
-          chebyshev[column] /= kBoysInterpolation.lu[column][column];
-          for (int row = 0; row < column; ++row) {
-            chebyshev[row] -=
-                chebyshev[column] * kBoysInterpolation.lu[row][column];
-          }
-        }
-        for (int k = 7; k >= 0; --k) {
-          std::swap(chebyshev[k],
-                    chebyshev[kBoysInterpolation.column_swaps[k]]);
-        }
-        for (int i = 0; i < 8; ++i) {
-          for (int k = 0; k <= i; ++k) {
-            polynomial[k] += chebyshev[i] * kBoysInterpolation.polynomial[i][k];
-          }
-        }
-        for (int k = 0; k < 8; ++k) {
-          values[bin * (kMaximum + 1) + order].coefficients[k] =
-              static_cast<double>(polynomial[k]);
-        }
+  std::vector<BoysPolynomial> values((static_cast<std::size_t>(limit) * 7 + 1) *
+                                     (kMaximum + 1));
+  for (int bin = 0; bin < limit * 7; ++bin) {
+    std::array<std::array<double, 8>, kMaximum + 1> samples{};
+    for (int k = 0; k < 8; ++k) {
+      const long double x = (bin + .5L + kBoysInterpolation.nodes[k]) / 7;
+      const long double exponential = std::exp(-x);
+      long double value = BoysInterpolationSample(x, kMaximum);
+      samples[kMaximum][k] = static_cast<double>(value);
+      // Positive downward recurrence reuses one series for every order.
+      for (int order = kMaximum; order > 0; --order) {
+        value = (2 * x * value + exponential) / (2 * order - 1);
+        samples[order - 1][k] = static_cast<double>(value);
       }
     }
-    return values;
-  }();
-  return kTable;
+    for (int order = 0; order <= kMaximum; ++order) {
+      std::array<long double, 8> chebyshev{}, polynomial{};
+      std::copy(samples[order].begin(), samples[order].end(),
+                chebyshev.begin());
+      for (int k = 0; k < 8; ++k) {
+        std::swap(chebyshev[k], chebyshev[kBoysInterpolation.row_swaps[k]]);
+      }
+      for (int column = 0; column < 8; ++column) {
+        for (int row = column + 1; row < 8; ++row) {
+          chebyshev[row] -=
+              chebyshev[column] * kBoysInterpolation.lu[row][column];
+        }
+      }
+      for (int column = 7; column >= 0; --column) {
+        chebyshev[column] /= kBoysInterpolation.lu[column][column];
+        for (int row = 0; row < column; ++row) {
+          chebyshev[row] -=
+              chebyshev[column] * kBoysInterpolation.lu[row][column];
+        }
+      }
+      for (int k = 7; k >= 0; --k) {
+        std::swap(chebyshev[k], chebyshev[kBoysInterpolation.column_swaps[k]]);
+      }
+      for (int i = 0; i < 8; ++i) {
+        for (int k = 0; k <= i; ++k) {
+          polynomial[k] += chebyshev[i] * kBoysInterpolation.polynomial[i][k];
+        }
+      }
+      for (int k = 0; k < 8; ++k) {
+        values[bin * (kMaximum + 1) + order].coefficients[k] =
+            static_cast<double>(polynomial[k]);
+      }
+    }
+  }
+  return values;
+}
+template <int kMaximum>
+[[gnu::noinline]] inline const auto& BoysInterpolationTable() {
+  if constexpr (kMaximum == 25) {
+    return kBoys25;
+  } else {
+    static const auto kTable = MakeBoysInterpolationTable<kMaximum>();
+    return kTable;
+  }
 }
 template <int kMaximum>
 inline void ChebyshevBoys(double argument, std::span<double> result,

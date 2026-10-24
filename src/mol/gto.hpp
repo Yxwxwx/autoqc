@@ -1,310 +1,1564 @@
 #ifndef AUTOQC_GTO_HPP
 #define AUTOQC_GTO_HPP
 
+#include <algorithm>
 #include <array>
+#include <atomic>
+#include <bit>
+#include <cmath>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <limits>
+#include <memory>
 #include <optional>
 #include <span>
-#include <string_view>
+#include <type_traits>
+#include <utility>
+#include <vector>
 
 #include "mol/basis.hpp"
 #include "mol/mole.hpp"
-#include "utils/memory_plan.hpp"
+#include "utils/allocator.hpp"
+#include "utils/blas.hpp"
 #include "utils/ndarray.hpp"
+#include "utils/parallel.hpp"
+#include "utils/simd.hpp"
+
+#ifdef AUTOQC_USE_LIBCINT
+#include "utils/memory_plan.hpp"
+#endif
+#ifdef AUTOQC_USE_MD
+#include <mdgint.hpp>
+#endif
+
+#include "mol/gto_backend.hpp"
+#include "mol/gto_types.hpp"  // IWYU pragma: export
 
 namespace autoqc {
 
-struct SpinorLabel {
-  int kappa, two_j, two_mj;
-};
-constexpr std::size_t SpinorAngularSize(std::uint32_t l, int kappa = 0) {
-  ArrayRequire(l <= 24, ArrayErrorCode::kLayout);
-  if (kappa == 0) {
-    return AngularSize(l, AoRepresentation::kSpinor);
-  }
-  ArrayRequire(kappa == -static_cast<int>(l) - 1 ||
-                   (l > 0 && kappa == static_cast<int>(l)),
-               ArrayErrorCode::kLayout);
-  return kappa > 0 ? 2 * static_cast<std::size_t>(l)
-                   : 2 * static_cast<std::size_t>(l) + 2;
+inline GtoPlan::GtoPlan(GtoRequest request, std::span<const MoleView> inputs,
+                        std::span<const GtoTask> tasks,
+                        Allocator planner_allocator,
+                        std::size_t execution_limit)
+    : request_(request) {
+  Prepare(inputs, tasks, planner_allocator, execution_limit);
 }
-constexpr SpinorLabel LabelSpinor(std::uint32_t l, std::size_t index,
-                                  int kappa = 0) {
-  ArrayRequire(index < SpinorAngularSize(l, kappa), ArrayErrorCode::kBounds);
-  if (kappa == 0) {
-    if (index < 2 * static_cast<std::size_t>(l)) {
-      kappa = static_cast<int>(l);
-    } else {
-      kappa = -static_cast<int>(l) - 1;
-      index -= 2 * static_cast<std::size_t>(l);
+inline void GtoPlan::Prepare(std::span<const MoleView> inputs,
+                             std::span<const GtoTask> tasks,
+                             Allocator planner_allocator,
+                             std::size_t execution_limit) {
+  const auto& request = request_;
+  const auto capability = QueryGto(request, inputs);
+  ArrayRequire(capability.support == GtoSupport::kNative ||
+                   capability.support == GtoSupport::kAdapted,
+               ArrayErrorCode::kBackend);
+  blocks_ = GtoAllocate<Block>(planner_allocator, tasks.size());
+  states_ = GtoAllocate<BasisDigest>(planner_allocator, inputs.size());
+  BasisHash key;
+  key.Text("autoqc-gto-plan-v3");
+  key.Text(capability.build);
+  key.Word(static_cast<std::uint64_t>(request.backend));
+  key.Word(static_cast<std::uint64_t>(request.op));
+  key.Word(static_cast<std::uint64_t>(request.representation));
+  key.Word(static_cast<std::uint64_t>(request.precision));
+  key.Word(static_cast<std::uint64_t>(request.memory_mode));
+  key.Word(std::bit_cast<std::uint64_t>(request.boys_tolerance));
+  key.Word(request.derivative_order);
+  key.Word(request.derivative_center);
+  key.Word(request.components);
+  key.Word(request.nuclear_slot);
+  key.Word(std::bit_cast<std::uint64_t>(
+      request.exponent_cutoff == 0 ? 0. : request.exponent_cutoff));
+  key.Word(std::bit_cast<std::uint64_t>(
+      request.schwarz_cutoff == 0 ? 0. : request.schwarz_cutoff));
+  key.Word(inputs.size());
+  for (std::size_t slot = 0; slot < inputs.size(); ++slot) {
+    states_.Span()[slot] = inputs[slot].state_hash;
+    for (const auto byte : states_.Span()[slot]) {
+      key.Byte(byte);
     }
   }
-  const int two_j =
-      kappa > 0 ? 2 * static_cast<int>(l) - 1 : 2 * static_cast<int>(l) + 1;
-  return {kappa, two_j, -two_j + 2 * static_cast<int>(index)};
-}
-constexpr std::array<std::uint32_t, 3> CartesianPowers(std::uint32_t l,
-                                                       std::size_t index) {
-  ArrayRequire(l <= 24 && index < AngularSize(l, AoRepresentation::kCartesian),
-               ArrayErrorCode::kBounds);
-  for (std::uint32_t yz = 0; yz <= l; ++yz) {
-    if (index <= yz) {
-      return {l - yz, yz - static_cast<std::uint32_t>(index),
-              static_cast<std::uint32_t>(index)};
+  key.Word(tasks.size());
+  auto shell_offsets = GtoAllocate<std::size_t>(planner_allocator,
+                                                ArraySizeAdd(inputs.size(), 1));
+  shell_offsets.Span()[0] = 0;
+  std::size_t coefficients = 0;
+  for (std::size_t slot = 0; slot < inputs.size(); ++slot) {
+    const auto& input = inputs[slot];
+    shell_offsets.Span()[slot + 1] =
+        ArraySizeAdd(shell_offsets.Span()[slot], input.layout.shells.size());
+    for (const auto instance : input.layout.shells) {
+      const auto shell =
+          input.bases[instance.basis_slot].shells[instance.radial_shell];
+      coefficients =
+          ArraySizeAdd(coefficients, ArrayMultiply(shell.nprim, shell.nctr));
     }
-    index -= yz + 1;
   }
-  throw ArrayError(ArrayErrorCode::kBounds);
-}
-constexpr int SphericalMagneticNumber(std::uint32_t l, std::size_t index) {
-  ArrayRequire(l <= 24 && index < AngularSize(l, AoRepresentation::kSpherical),
-               ArrayErrorCode::kBounds);
-  if (l == 1) {
-    return std::array{1, -1, 0}[index];
+  auto factor_offsets =
+      GtoAllocate<std::size_t>(planner_allocator, shell_offsets.Span().back());
+  const bool normalize = request.backend == GtoBackend::kLibcint ||
+                         request.backend == GtoBackend::kMd;
+  if (normalize) {
+    normalized_ = GtoAllocate<double>(planner_allocator, coefficients);
   }
-  return static_cast<int>(index) - static_cast<int>(l);
-}
-
-// Unit-normalized angular Cartesian monomial, including s/p. The radial part
-// uses integral r^(2*l+2) |R(r)|^2 dr = 1; no backend normalization is
-// implicit.
-double CartesianAngularNormalization(std::array<std::uint32_t, 3> powers);
-void NormalizeRadialCoefficientsInto(BasisView basis, std::size_t shell,
-                                     std::span<double> output);
-
-// chi_sph = chi_cart * C, with fully normalized Cartesian components. This
-// rectangular transform is an isometry in the AO metric, not the Euclidean one.
-void CartesianToSphericalInto(std::uint32_t l, NDArray<double, 2> output);
-// Rows are [alpha real-spherical AOs, beta real-spherical AOs]; columns use
-// LabelSpinor. Condon–Shortley complex harmonics and real p=(px,py,pz).
-void SphericalToSpinorInto(std::uint32_t l,
-                           NDArray<std::complex<double>, 2> output,
-                           int kappa = 0);
-
-enum class GtoBackend : std::uint8_t { kLibcint, kMd, kLibintx, kLibint2 };
-enum class GtoOperator : std::uint8_t {
-  kOverlap,
-  kKinetic,
-  kNuclear,
-  kCoulomb,
-  // Unscaled PySCF RKB kernels: small components omit (1/2c) per S axis.
-  // Gaunt kernels omit the physical minus sign; Breit includes -1/2.
-  kSmallOverlap,
-  kSmallNuclear,
-  kCoulombSSLL,
-  kCoulombSSSS,
-  kGauntLSLS,
-  kGauntLSSL,
-  kGauntSLLS,
-  kGauntSLSL,
-  kBreitLSLS,
-  kBreitLSSL,
-  kBreitSLLS,
-  kBreitSLSL
-};
-constexpr std::size_t GtoRank(GtoOperator op) {
-  return op == GtoOperator::kCoulomb || op >= GtoOperator::kCoulombSSLL ? 4 : 2;
-}
-#ifdef AUTOQC_GTO_BACKEND
-inline constexpr GtoBackend kGtoBackend =
-    static_cast<GtoBackend>(AUTOQC_GTO_BACKEND);
+  std::size_t shell_index = 0, factor_offset = 0, coefficient = 0;
+  for (const auto& input : inputs) {
+    for (const auto instance : input.layout.shells) {
+      const auto basis = input.bases[instance.basis_slot];
+      const auto shell = basis.shells[instance.radial_shell];
+      factor_offsets.Span()[shell_index++] = factor_offset;
+      factor_offset = ArraySizeAdd(
+          factor_offset,
+          ArrayMultiply(shell.nctr,
+                        AngularSize(shell.l, request.representation)));
+      const auto size = ArrayMultiply(shell.nprim, shell.nctr);
+      if (normalize) {
+        NormalizeRadialCoefficientsInto(
+            basis, instance.radial_shell,
+            normalized_.Span().subspan(coefficient, size));
+      }
+      coefficient += size;
+    }
+  }
+  std::size_t output = 0;
+  for (std::size_t t = 0; t < tasks.size(); ++t) {
+    auto& block = blocks_.Span()[t];
+    std::size_t cart_product = 1, contractions = 1;
+    block.shape.fill(1);
+    for (std::size_t axis = 0; axis < Rank(); ++axis) {
+      const auto task = tasks[t].axes[axis];
+      ArrayRequire(task.slot < inputs.size(), ArrayErrorCode::kBounds);
+      const auto& input = inputs[task.slot];
+      ArrayRequire(task.shell < input.layout.shells.size(),
+                   ArrayErrorCode::kBounds);
+      const auto instance = input.layout.shells[task.shell];
+      const auto shell =
+          input.bases[instance.basis_slot].shells[instance.radial_shell];
+      const auto index = shell_offsets.Span()[task.slot] + task.shell;
+      block.shells[axis] = GtoInteger(index);
+      block.shape[axis] = ArrayMultiply(
+          shell.nctr, AngularSize(shell.l, request.representation));
+      block.factors[axis] = factor_offsets.Span()[index];
+      cart_product = ArrayMultiply(
+          cart_product, AngularSize(shell.l, AoRepresentation::kCartesian));
+      contractions = ArrayMultiply(contractions, shell.nctr);
+      key.Word(task.slot);
+      key.Word(task.shell);
+    }
+    if (request.backend == GtoBackend::kLibcint) {
+      // libcint uses signed int intermediates even in its size query. Reject a
+      // conservative bound before entering that query, rather than detect wrap.
+      auto integer_bound =
+          ArrayMultiply(256, ArrayMultiply(cart_product, contractions));
+      if (Rank() == 2) {
+        integer_bound = ArraySizeAdd(
+            integer_bound,
+            ArrayMultiply(
+                64, ArrayMultiply(ArrayMultiply(cart_product, cart_product),
+                                  contractions)));
+      }
+      (void)GtoInteger(
+          ArraySizeAdd(integer_bound, std::size_t{128} * 64 * 64 * 4));
+    }
+    if (request.backend == GtoBackend::kMd) {
+      const auto capacity = request.op == GtoOperator::kCoulomb
+                                ? std::min(std::size_t{64}, tasks.size())
+                                : 1;
+      external_.batch_payload_bytes = std::max(
+          external_.batch_payload_bytes,
+          ArrayMultiply(ArrayMultiply(capacity, ArrayProduct(block.shape)),
+                        request.representation == AoRepresentation::kSpinor
+                            ? sizeof(std::complex<double>)
+                            : sizeof(double)));
+    }
+    output = std::max(output, ArrayProduct(block.shape));
+  }
+#ifdef AUTOQC_USE_LIBCINT
+  if (request.backend == GtoBackend::kLibcint) {
+    const auto counts = CintPackingCounts(inputs, request.representation);
+    const auto temporary =
+        CintMemory(counts, 0, 0, request.representation, execution_limit);
+    auto packing = GtoAllocate<std::byte>(planner_allocator, temporary.Bytes());
+    ModuleResources resources(temporary, packing.Span());
+    resources.BeginPhase(0);
+    PackCint(inputs, request, resources, normalized_.Span());
+    auto* function = CintFunction(request);
+    std::size_t cache = 0;
+    for (auto& block : blocks_.Span()) {
+      const auto required = function(
+          nullptr, nullptr, block.shells.data(), resources.Get<int>(0).data(),
+          GtoInteger(counts[0] / ATM_SLOTS), resources.Get<int>(1).data(),
+          GtoInteger(counts[1] / BAS_SLOTS), resources.Get<double>(2).data(),
+          nullptr, nullptr);
+      ArrayRequire(required > 0, ArrayErrorCode::kBackend);
+      cache = std::max(cache, static_cast<std::size_t>(required));
+    }
+    if (request.op >= GtoOperator::kBreitLSLS) {
+      external_.batch_payload_bytes =
+          ArrayMultiply(2 * sizeof(std::complex<double>), output);
+    }
+    const bool optimize = request.op == GtoOperator::kCoulomb &&
+                          counts[1] != 0 &&
+                          request.memory_mode == GtoMemoryMode::kAllowExternal;
+    if (optimize) {
+      external_.packing_payload_bytes =
+          CintOptimizerBytes(resources.Get<int>(1));
+      external_.unbounded_internal = true;
+    }
+    memory_.emplace(CintMemory(counts, cache, output, request.representation,
+                               execution_limit));
+    ArrayRequire(ArraySizeAdd(memory_->Bytes(),
+                              ArraySizeAdd(external_.packing_payload_bytes,
+                                           external_.batch_payload_bytes)) <=
+                     execution_limit,
+                 ArrayErrorCode::kWorkspace);
+    if (optimize) {
+      cint_packing_ = std::move(packing);
+      PrepareCintOptimizer();
+    }
+  }
 #endif
-enum class GtoSupport : std::uint8_t {
-  kNative,
-  kAdapted,
-  kUnsupported,
-  kUnavailable
-};
-enum class GtoPrecision : std::uint8_t { kBinary64, kExtended };
-enum class GtoMemoryMode : std::uint8_t { kControlled, kAllowExternal };
-enum class GtoWrite : std::uint8_t { kAssign, kAccumulate };
-struct GtoRequest {
-  constexpr GtoRequest(GtoBackend selected_backend,
-                       GtoOperator selected_operator,
-                       AoRepresentation selected_representation)
-      : backend(selected_backend),
-        op(selected_operator),
-        representation(selected_representation) {}
-  GtoBackend backend;
-  GtoOperator op;
-  AoRepresentation representation;
-  GtoPrecision precision = GtoPrecision::kBinary64;
-  GtoMemoryMode memory_mode = GtoMemoryMode::kControlled;
-  double boys_tolerance = 1e-14;
-  std::uint32_t derivative_order = 0;
-  std::uint32_t derivative_center = 0;
-  std::uint32_t components = 1;
-  std::size_t nuclear_slot = 0;
-  // Positive exponent-product screening cutoff; zero selects libcint's default.
-  // This is not a bound on integral error or a validation tolerance.
-  double exponent_cutoff = 0;
-};
-struct GtoCapability {
-  GtoSupport support;
-  std::string_view reason, build;
-  bool external_allocations = false;
-};
-struct GtoShell {
-  std::size_t slot, shell;
-};
-// Active axes are (mu,nu) or (mu,nu,lambda,sigma), in chemists' notation.
-// Each axis may refer to a different Mole snapshot; no implicit basis merging.
-struct GtoTask {
-  std::array<GtoShell, 4> axes;
-};
-GtoCapability QueryGto(const GtoRequest& request,
-                       std::span<const MoleView> inputs);
+#ifdef AUTOQC_USE_MD
+  if (request.backend == GtoBackend::kMd) {
+    std::size_t factors = 0;
+    for (const auto& input : inputs) {
+      factors = ArraySizeAdd(
+          factors, input.layout.counts
+                       .nao[static_cast<std::size_t>(request.representation)]);
+    }
+    memory_.emplace(MdMemory(request, inputs, factors, execution_limit));
+    const bool prepared_shells =
+        GtoMdState::PreparedCount(request, inputs) != 0;
+    for (const auto& input : inputs) {
+      for (const auto instance : input.layout.shells) {
+        const auto shell =
+            input.bases[instance.basis_slot].shells[instance.radial_shell];
+        external_.packing_payload_bytes = ArraySizeAdd(
+            external_.packing_payload_bytes,
+            ArrayMultiply(
+                ArrayMultiply(shell.nprim, ArraySizeAdd(shell.nctr, 1)),
+                sizeof(double)));
+        if (prepared_shells) {
+          external_.packing_payload_bytes =
+              ArraySizeAdd(external_.packing_payload_bytes,
+                           ArrayMultiply(ArrayMultiply(shell.nprim, shell.nctr),
+                                         2 * sizeof(double)));
+        }
+      }
+    }
+    external_.packing_payload_bytes =
+        ArraySizeAdd(external_.packing_payload_bytes,
+                     ArrayMultiply(inputs[request.nuclear_slot].centers.size(),
+                                   sizeof(mdgint::Nucleus)));
+    external_.unbounded_internal = true;
+    ArrayRequire(ArraySizeAdd(memory_->Bytes(),
+                              ArraySizeAdd(external_.packing_payload_bytes,
+                                           external_.batch_payload_bytes)) <=
+                     execution_limit,
+                 ArrayErrorCode::kWorkspace);
+  }
+#endif
+#ifdef AUTOQC_USE_LIBINTX
+  if (request.backend == GtoBackend::kLibintx) {
+    memory_.emplace(
+        GtoLibintxState::Prepare(*this, inputs, execution_limit, external_));
+  }
+#endif
+#ifdef AUTOQC_USE_LIBINT2
+  if (request.backend == GtoBackend::kLibint2) {
+    memory_.emplace(
+        GtoLibint2State::Prepare(*this, inputs, execution_limit, external_));
+    ArrayRequire(
+        ArraySizeAdd(memory_->Bytes(), external_.packing_payload_bytes) <=
+            execution_limit,
+        ArrayErrorCode::kWorkspace);
+  }
+#endif
+  (void)execution_limit;
+  key_ = key.Finish();
+  if (request.schwarz_cutoff != 0) {
+    PrepareSchwarz(inputs[0], planner_allocator, execution_limit);
+  }
+}
+inline std::span<const std::size_t> GtoPlan::Shape(std::size_t block) const& {
+  ArrayRequire(!whole_, ArrayErrorCode::kLayout);
+  ArrayRequire(block < Size(), ArrayErrorCode::kBounds);
+  return std::span(blocks_.Span()[block].shape).first(Rank());
+}
+inline void GtoPlan::RequireInputs(std::span<const MoleView> inputs) const {
+  ArrayRequire(inputs.size() == states_.Size(), ArrayErrorCode::kLayout);
+  for (std::size_t slot = 0; slot < inputs.size(); ++slot) {
+    ArrayRequire(inputs[slot].state_hash == states_.Span()[slot],
+                 ArrayErrorCode::kLayout);
+  }
+}
 
-// Planning copies task metadata and snapshot identities using
-// planner_allocator. Temporary backend packing is also charged to that resource
-// and released before return. The execution plan separately reports its exact
-// single-worker backing. For kAllowExternal, execution_limit also admits the
-// reported external payloads; unbounded third-party scratch remains outside it.
-struct GtoExternalMemory {
-  // Requested payload, not a bound on capacity, allocator overhead or kernel
-  // scratch.
-  std::size_t packing_payload_bytes = 0, batch_payload_bytes = 0;
-  bool unbounded_internal = false;
-};
-struct GtoMdState;
-struct GtoLibintxState;
-struct GtoLibint2State;
-class GtoPlan {
- public:
-  GtoPlan(GtoRequest request, std::span<const MoleView> inputs,
-          std::span<const GtoTask> tasks, Allocator planner_allocator,
-          std::size_t execution_limit = kMaxAllocation);
-  GtoPlan(const GtoPlan&) = delete;
-  GtoPlan& operator=(const GtoPlan&) = delete;
-  ~GtoPlan() = default;
-  const ModuleMemoryPlan<6>& Memory() const& {
-    return *memory_;
-  }
-  const ModuleMemoryPlan<6>& Memory() const&& = delete;
-  const GtoRequest& Request() const& {
-    return request_;
-  }
-  const GtoRequest& Request() const&& = delete;
-  std::size_t Rank() const {
-    return GtoRank(request_.op);
-  }
-  std::size_t Size() const {
-    return blocks_.Size();
-  }
-  std::span<const std::size_t> Shape(std::size_t block) const&;
-  std::span<const std::size_t> Shape(std::size_t block) const&& = delete;
-  std::size_t MetadataBytes() const {
-    return ArraySizeAdd(ArraySizeAdd(blocks_.Bytes(), states_.Bytes()),
-                        normalized_.Bytes());
-  }
-  GtoExternalMemory ExternalMemory() const {
-    return external_;
-  }
-  const BasisDigest& Key() const& {
-    return key_;
-  }
-  const BasisDigest& Key() const&& = delete;
+inline GtoEngine::GtoEngine(const GtoPlan& plan,
+                            std::span<const MoleView> inputs,
+                            Allocator allocator)
+    : GtoEngine(plan, (ValidateGtoInputs(inputs), inputs), allocator,
+                ValidatedInputs{}) {}
 
- private:
-  friend class GtoEngine;
-  friend class GtoTensorPlan;
-  friend struct GtoMdState;
-  friend struct GtoLibintxState;
-  friend struct GtoLibint2State;
-  struct Block {
-    std::array<int, 4> shells;
-    std::array<std::size_t, 4> shape, factors;
+inline GtoEngine::GtoEngine(const GtoPlan& plan,
+                            std::span<const MoleView> inputs,
+                            Allocator allocator, ValidatedInputs)
+    : plan_(plan),
+      backing_(GtoAllocate<std::byte>(allocator, plan.Memory().Bytes())),
+      resources_(plan.Memory(), backing_.Span()) {
+  plan.RequireInputs(inputs);
+  resources_.BeginPhase(0);
+#ifdef AUTOQC_USE_LIBCINT
+  if (plan.Request().backend == GtoBackend::kLibcint) {
+    PackCint(inputs, plan.Request(), resources_, plan.normalized_.Span());
+  }
+#endif
+#ifdef AUTOQC_USE_MD
+  if (plan.Request().backend == GtoBackend::kMd) {
+    md_ = std::construct_at(
+        reinterpret_cast<GtoMdState*>(resources_.Get<std::byte>(0).data()),
+        plan, inputs, resources_.Get<std::byte>(1), resources_.Get<double>(3),
+        resources_.Get<std::byte>(2), resources_.Get<std::byte>(4));
+  }
+#endif
+#ifdef AUTOQC_USE_LIBINTX
+  if (plan.Request().backend == GtoBackend::kLibintx) {
+    libintx_ = std::construct_at(
+        reinterpret_cast<GtoLibintxState*>(resources_.Get<std::byte>(0).data()),
+        plan, inputs, resources_.Get<int>(1), resources_.Get<double>(2));
+  }
+#endif
+#ifdef AUTOQC_USE_LIBINT2
+  if (plan.Request().backend == GtoBackend::kLibint2) {
+    libint2_ = std::construct_at(
+        reinterpret_cast<GtoLibint2State*>(resources_.Get<std::byte>(0).data()),
+        plan, inputs, resources_.Get<int>(1), resources_.Get<double>(2));
+  }
+#endif
+}
+inline GtoEngine::~GtoEngine() {
+#ifdef AUTOQC_USE_LIBINT2
+  if (libint2_) {
+    std::destroy_at(libint2_);
+  }
+#endif
+#ifdef AUTOQC_USE_LIBINTX
+  if (libintx_) {
+    std::destroy_at(libintx_);
+  }
+#endif
+#ifdef AUTOQC_USE_MD
+  if (md_) {
+    std::destroy_at(md_);
+  }
+#endif
+}
+inline std::size_t GtoEngine::ExternalBindingBytes() const {
+  if (!md_ && !libintx_ && !libint2_) {
+    return 0;
+  }
+#ifdef AUTOQC_USE_MD
+  if (md_) {
+    return md_->ExternalBytes();
+  }
+#endif
+#ifdef AUTOQC_USE_LIBINTX
+  if (libintx_) {
+    return libintx_->ExternalBytes();
+  }
+#endif
+#ifdef AUTOQC_USE_LIBINT2
+  if (libint2_) {
+    return libint2_->ExternalBytes();
+  }
+#endif
+  return 0;
+}
+
+template <bool kExchangePairs = false, class T>
+inline void GtoStoreS8(const T* source, T* output,
+                       const std::array<std::size_t, 4>& begin,
+                       const std::array<std::size_t, 4>& end, bool same_pair) {
+  // The whole plan checked triangle/byte capacities. same_pair describes
+  // parent shell pairs, including when begin/end select contraction slices.
+  const auto triangle = [](std::size_t i) { return i * (i + 1) / 2; };
+  const auto nk = end[2] - begin[2], nl = end[3] - begin[3];
+  const auto first_k = std::max(begin[2], begin[3]);
+  if (first_k >= end[2]) {
+    return;
+  }
+  const auto step = kExchangePairs ? (end[0] - begin[0]) * (end[1] - begin[1])
+                                   : std::size_t{1};
+  for (auto i = begin[0]; i < end[0]; ++i) {
+    for (auto j = begin[1]; j < std::min(end[1], i + 1); ++j) {
+      const auto p = triangle(i) + j, row = triangle(p);
+      const auto ij = (i - begin[0]) * (end[1] - begin[1]) + j - begin[1];
+      const auto* base = source + (kExchangePairs ? ij : ij * nk * nl);
+      for (auto k = first_k; k < end[2]; ++k) {
+        const auto* values = base + (k - begin[2]) * nl * step;
+        const auto count = std::min(end[3], k + 1) - begin[3];
+        const auto q = triangle(k) + begin[3];
+        const auto lower = q <= p ? std::min(count, p - q + 1) : 0;
+        if constexpr (kExchangePairs) {
+          for (std::size_t l = 0; l < lower; ++l) {
+            output[row + q + l] = values[l * step];
+          }
+        } else if (lower != 0) {
+          std::copy_n(values, lower, output + row + q);
+        }
+        // Different parent pairs retain their interleaved q>p elements.
+        if (!same_pair) {
+          for (auto l = lower; l < count; ++l) {
+            output[triangle(q + l) + p] = values[l * step];
+          }
+        }
+      }
+    }
+  }
+}
+
+#if defined(AUTOQC_USE_LIBCINT) || defined(AUTOQC_USE_MD)
+template <class T, std::size_t rank, bool column_major,
+          bool exchange_pairs = false>
+inline void CopyIntegralOutput(std::span<const T> source, NDArray<T> output,
+                               const std::array<std::size_t, 4>& dimensions,
+                               const std::array<std::size_t, 4>& offsets,
+                               std::span<const double> factors, GtoWrite write,
+                               std::ptrdiff_t target_offset = 0) {
+  const auto shape = dimensions;
+  const auto strides = output.strides();
+  const auto n2 = rank == 4 ? shape[2] : 1;
+  const auto n3 = rank == 4 ? shape[3] : 1;
+  const auto s2 = rank == 4 ? strides[2] : 0;
+  const auto s3 = rank == 4 ? strides[3] : 0;
+  T* target = output.data() + target_offset;
+  bool finite = true;
+  for (std::size_t i = 0; i < shape[0]; ++i) {
+    for (std::size_t j = 0; j < shape[1]; ++j) {
+      const auto scale_ij = factors[offsets[0] + i] * factors[offsets[1] + j];
+      const auto address_ij = static_cast<std::ptrdiff_t>(i) * strides[0] +
+                              static_cast<std::ptrdiff_t>(j) * strides[1];
+      for (std::size_t k = 0; k < n2; ++k) {
+        const auto scale_ijk =
+            scale_ij * (rank == 4 ? factors[offsets[2] + k] : 1.);
+        const auto address = address_ij + static_cast<std::ptrdiff_t>(k) * s2;
+        auto native = exchange_pairs ? ((k * n3) * shape[0] + i) * shape[1] + j
+                      : column_major ? i + shape[0] * (j + shape[1] * k)
+                                     : ((i * shape[1] + j) * n2 + k) * n3;
+        const auto step = exchange_pairs ? shape[0] * shape[1]
+                          : column_major ? shape[0] * shape[1] * n2
+                                         : 1;
+        for (std::size_t l = 0; l < n3; ++l, native += step) {
+          const auto scale =
+              scale_ijk * (rank == 4 ? factors[offsets[3] + l] : 1.);
+          const auto value = source[native] * scale;
+          finite &= std::isfinite(scale) && std::isfinite(std::real(value)) &&
+                    std::isfinite(std::imag(value));
+          auto& element = target[address + static_cast<std::ptrdiff_t>(l) * s3];
+          if (write == GtoWrite::kAssign) {
+            element = value;
+          } else {
+            element += value;
+          }
+        }
+      }
+    }
+  }
+  ArrayRequire(finite, ArrayErrorCode::kNumeric);
+}
+#endif
+
+template <class T>
+inline void GtoEngine::Compute(std::span<const MoleView> current,
+                               std::size_t first,
+                               std::span<const NDArray<T>> outputs,
+                               GtoWrite write) {
+  ArrayRequire(!plan_.whole_, ArrayErrorCode::kLayout);
+  ArrayRequire(first <= plan_.Size() && outputs.size() <= plan_.Size() - first,
+               ArrayErrorCode::kBounds);
+  ComputeBlocks(current, first, outputs, write,
+                plan_.blocks_.Span().subspan(first, outputs.size()));
+}
+
+template <class T, bool kDirectS8>
+inline void GtoEngine::ComputeBlocks(std::span<const MoleView> current,
+                                     std::size_t first,
+                                     std::span<const NDArray<T>> outputs,
+                                     GtoWrite write,
+                                     std::span<const GtoPlan::Block> blocks,
+                                     std::size_t bra_count,
+                                     const S8Output* packed) {
+  ArrayRequire(kDirectS8 ? outputs.empty() : blocks.size() == outputs.size(),
+               ArrayErrorCode::kShape);
+  ArrayRequire(
+      bra_count == 0 ||
+          (bra_count <= blocks.size() && blocks.size() % bra_count == 0 &&
+           plan_.Request().backend == GtoBackend::kMd &&
+           plan_.Request().op == GtoOperator::kCoulomb &&
+           plan_.Request().precision == GtoPrecision::kBinary64 &&
+           plan_.Request().representation == AoRepresentation::kSpherical),
+      ArrayErrorCode::kLayout);
+  plan_.RequireInputs(current);
+  ArrayRequire((plan_.Request().representation == AoRepresentation::kSpinor) ==
+                       std::is_same_v<T, std::complex<double>> &&
+                   write <= GtoWrite::kAccumulate,
+               ArrayErrorCode::kLayout);
+  ArrayRequire(first <= plan_.Size() && blocks.size() <= plan_.Size() - first,
+               ArrayErrorCode::kBounds);
+  static_assert(!kDirectS8 || std::is_same_v<T, double>);
+  if constexpr (kDirectS8) {
+    const auto& request = plan_.Request();
+    ArrayRequire(packed != nullptr && plan_.whole_.has_value() &&
+                     plan_.whole_->symmetry == GtoSymmetry::kS8 &&
+                     request.backend == GtoBackend::kMd &&
+                     request.op == GtoOperator::kCoulomb &&
+                     request.representation == AoRepresentation::kSpherical &&
+                     request.precision == GtoPrecision::kBinary64 &&
+                     write == GtoWrite::kAssign && current.size() == 1 &&
+                     packed->values.size() == plan_.whole_->shape[0],
+                 ArrayErrorCode::kLayout);
+    const auto expected_offsets =
+        current[0].layout.ao_loc[static_cast<std::size_t>(
+            AoRepresentation::kSpherical)];
+    ArrayRequire(!packed->ao_offsets.empty() &&
+                     packed->ao_offsets.data() == expected_offsets.data() &&
+                     packed->ao_offsets.size() == expected_offsets.size(),
+                 ArrayErrorCode::kLayout);
+    // GtoPlan validated the real target before worker admission. These blocks
+    // must match its bound AO ranges; no intermediate output views are used.
+    for (const auto& block : blocks) {
+      for (std::size_t axis = 0; axis < 4; ++axis) {
+        const auto shell = static_cast<std::size_t>(block.shells[axis]);
+        ArrayRequire(shell < packed->ao_offsets.size() - 1 &&
+                         block.shape[axis] == packed->ao_offsets[shell + 1] -
+                                                  packed->ao_offsets[shell],
+                     ArrayErrorCode::kShape);
+      }
+    }
+  }
+  // Validate the complete batch before writing any output.
+  const auto validate_shape = [&](std::size_t i) {
+    const auto& output = outputs[i];
+    ArrayRequire(!output.IsDistributed() && output.Rank() == plan_.Rank() &&
+                     std::equal(output.shape().begin(), output.shape().end(),
+                                blocks[i].shape.begin()),
+                 ArrayErrorCode::kShape);
+    // The first immutable layout is checked before sharing its proof.
+    const bool shared_layout =
+        i != 0 && output.shape().data() == outputs[0].shape().data() &&
+        output.strides().data() == outputs[0].strides().data();
+    ArrayRequire(shared_layout || output.IsNonOverlapping(),
+                 ArrayErrorCode::kAliasing);
   };
-  void RequireInputs(std::span<const MoleView> inputs) const;
-  GtoRequest request_;
-  Buffer<Block> blocks_;
-  Buffer<BasisDigest> states_;
-  Buffer<double> normalized_;
-  std::optional<ModuleMemoryPlan<6>> memory_;
-  BasisDigest key_{};
-  GtoExternalMemory external_{};
-};
+  bool ordered_outputs = false, separate_metadata = false;
+  if (outputs.size() > 1) {
+    using Range = std::array<const std::byte*, 2>;
+    Range data{}, shapes{}, strides{};
+    const std::less<> less;
+    const auto extend = [&](Range& range, const void* pointer,
+                            std::size_t bytes) {
+      if (bytes == 0) {
+        return;
+      }
+      const auto* begin = static_cast<const std::byte*>(pointer);
+      const auto* end = begin + bytes;
+      if (range[0] == nullptr || less(begin, range[0])) {
+        range[0] = begin;
+      }
+      if (range[1] == nullptr || less(range[1], end)) {
+        range[1] = end;
+      }
+    };
+    const auto disjoint = [&](const Range& a, const Range& b) {
+      return a[0] == nullptr || b[0] == nullptr || !less(a[0], b[1]) ||
+             !less(b[0], a[1]);
+    };
+    ordered_outputs = true;
+    const std::byte* previous_end = nullptr;
+    for (std::size_t i = 0; i < outputs.size(); ++i) {
+      validate_shape(i);
+      const auto& output = outputs[i];
+      const auto* begin =
+          reinterpret_cast<const std::byte*>(output.StorageBegin());
+      const auto bytes = ArrayMultiply(output.MaxStorageSpan(), sizeof(T));
+      if (previous_end != nullptr && less(begin, previous_end)) {
+        ordered_outputs = false;
+      }
+      previous_end = begin + bytes;
+      extend(data, begin, bytes);
+      extend(shapes, output.shape().data(), output.shape().size_bytes());
+      extend(strides, output.strides().data(), output.strides().size_bytes());
+    }
+    // Separated envelopes and ordered disjoint data prove the common batch
+    // case in linear time; unusual layouts retain the pairwise checks below.
+    separate_metadata = disjoint(data, shapes) && disjoint(data, strides);
+  }
+  for (std::size_t i = 0; i < outputs.size(); ++i) {
+    if (outputs.size() <= 1) {
+      validate_shape(i);
+    }
+    const auto& output = outputs[i];
+    const auto bytes = ArrayMultiply(output.MaxStorageSpan(), sizeof(T));
+    ArrayRequire(
+        !ArrayRangesOverlap(output.StorageBegin(), bytes, backing_.Data(),
+                            backing_.Bytes()) &&
+            !ArrayRangesOverlap(output.StorageBegin(), bytes,
+                                plan_.blocks_.Data(), plan_.blocks_.Bytes()) &&
+            !ArrayRangesOverlap(output.StorageBegin(), bytes,
+                                plan_.states_.Data(), plan_.states_.Bytes()) &&
+            !ArrayRangesOverlap(output.StorageBegin(), bytes,
+                                plan_.normalized_.Data(),
+                                plan_.normalized_.Bytes()) &&
+            !ArrayRangesOverlap(output.StorageBegin(), bytes, &plan_,
+                                sizeof(plan_)) &&
+            !ArrayRangesOverlap(output.StorageBegin(), bytes, this,
+                                sizeof(*this)) &&
+            !ArrayRangesOverlap(output.StorageBegin(), bytes, outputs.data(),
+                                outputs.size_bytes()),
+        ArrayErrorCode::kAliasing);
+    const auto disjoint = [&](auto region) {
+      ArrayRequire(!ArrayRangesOverlap(output.StorageBegin(), bytes,
+                                       region.data(), region.size_bytes()),
+                   ArrayErrorCode::kAliasing);
+    };
+    disjoint(blocks);
+    disjoint(plan_.schwarz_.Span());
+    disjoint(current);
+    for (const auto& input : current) {
+      disjoint(input.assignments);
+      disjoint(input.centers);
+      disjoint(input.bases);
+      disjoint(input.layout.shells);
+      disjoint(input.layout.atom_shell_offsets);
+      disjoint(input.layout.center_basis_values);
+      for (const auto offsets : input.layout.ao_loc) {
+        disjoint(offsets);
+      }
+      for (const auto& basis : input.bases) {
+        disjoint(basis.shells);
+        disjoint(basis.exponents);
+        disjoint(basis.coefficients);
+      }
+    }
+    if (!separate_metadata) {
+      for (const auto& other : outputs) {
+        disjoint(other.shape());
+        disjoint(other.strides());
+      }
+    }
+    if (!ordered_outputs) {
+      for (std::size_t j = 0; j < i; ++j) {
+        ArrayRequire(!output.Overlaps(outputs[j]), ArrayErrorCode::kAliasing);
+      }
+    }
+  }
+#ifdef AUTOQC_USE_LIBINTX
+  if (plan_.Request().backend == GtoBackend::kLibintx) {
+    if constexpr (std::is_same_v<T, double>) {
+      libintx_->Compute(plan_, first, outputs, resources_.Get<double>(5),
+                        write);
+    } else {
+      libintx_->ComputeSpinor(plan_, first, outputs, resources_, write);
+    }
+    return;
+  }
+#endif
+#ifdef AUTOQC_USE_LIBINT2
+  if (plan_.Request().backend == GtoBackend::kLibint2) {
+    libint2_->Compute(plan_, first, outputs, resources_, write);
+    return;
+  }
+#endif
+#ifdef AUTOQC_USE_MD
+  if (plan_.Request().backend == GtoBackend::kMd) {
+    const BlasThreadScope threads(1);
+    const auto& request = plan_.Request();
+    const mdgint::Accuracy accuracy{request.precision == GtoPrecision::kBinary64
+                                        ? mdgint::Arithmetic::FP64
+                                        : mdgint::Arithmetic::Extended,
+                                    request.boys_tolerance};
+    const auto representation =
+        request.representation == AoRepresentation::kCartesian
+            ? mdgint::Representation::Cartesian
+            : mdgint::Representation::Spherical;
+    const auto factors = resources_.Get<double>(3);
+    for (std::size_t t = 0; t < blocks.size();) {
+      if (!plan_.Keep(blocks[t])) {
+        if constexpr (!kDirectS8) {
+          if (write == GtoWrite::kAssign) {
+            FillInto(outputs[t], T{});
+          }
+        }
+        ++t;
+        continue;
+      }
+      const auto index = t;
+      const auto run = [&](bool fixed_bra) {
+        std::size_t count = 1;
+        while (t + count < blocks.size()) {
+          if (!plan_.Keep(blocks[t + count])) {
+            break;
+          }
+          bool compatible = true;
+          for (std::size_t axis = 0; axis < 4; ++axis) {
+            const auto a = md_->Axis(blocks, index, 1, axis);
+            const auto b = md_->Axis(blocks, index + count, 1, axis);
+            if ((axis < 2) == fixed_bra) {
+              compatible &= blocks[index].shells[axis] ==
+                            blocks[index + count].shells[axis];
+            } else {
+              compatible &= a[0].angular == b[0].angular &&
+                            a[0].contractions == b[0].contractions &&
+                            md_->CanBatch(count + 1);
+            }
+          }
+          if (!compatible) {
+            break;
+          }
+          ++count;
+        }
+        return count;
+      };
+      const auto bra_run =
+          bra_count == 0 && request.op == GtoOperator::kCoulomb ? run(true) : 1;
+      const auto ket_run = bra_count == 0 && request.op == GtoOperator::kCoulomb
+                               ? run(false)
+                               : 1;
+      const bool fixed_bra =
+          bra_count == 0 ? bra_run > ket_run : bra_count == 1;
+      const auto count =
+          bra_count == 0 ? std::max(bra_run, ket_run) : blocks.size();
+      mdgint::ShellBatchView batch{};
+      for (std::size_t axis = 0; axis < plan_.Rank(); ++axis) {
+        batch[axis] =
+            bra_count == 0
+                ? md_->Axis(
+                      blocks, index,
+                      plan_.Rank() == 2 || (axis < 2) == fixed_bra ? 1 : count,
+                      axis)
+                : md_->Axis(blocks, index,
+                            axis < 2 ? bra_count : count / bra_count, axis,
+                            axis < 2 ? 1 : bra_count);
+      }
+#ifdef AUTOQC_MD_RUNTIME
+      const bool vector_pairs = SimdRuntimeIsa() != SimdIsa::kBaseline;
+#elif defined(AUTOQC_MD_AVX2) || defined(AUTOQC_MD_AVX512)
+      constexpr bool vector_pairs = true;
+#else
+      constexpr bool vector_pairs = false;
+#endif
+      // General contractions also supply independent pair lanes. Compare the
+      // expanded counts before choosing which pair occupies the SIMD bra.
+      const auto bra_pairs = batch[0].size(), ket_pairs = batch[2].size();
+      const auto expanded_pairs = [&](std::size_t axis) {
+        return ArrayMultiply(
+            batch[axis].size(),
+            ArrayMultiply(
+                static_cast<std::size_t>(batch[axis][0].contractions),
+                static_cast<std::size_t>(batch[axis + 1][0].contractions)));
+      };
+      const bool exchange_pairs = vector_pairs && std::is_same_v<T, double> &&
+                                  request.op == GtoOperator::kCoulomb &&
+                                  expanded_pairs(0) < expanded_pairs(2);
+      if (exchange_pairs) {
+        std::swap(batch[0], batch[2]);
+        std::swap(batch[1], batch[3]);
+      }
+      std::array<std::size_t, 4> contractions{};
+      for (std::size_t axis = 0; axis < plan_.Rank(); ++axis) {
+        contractions[axis] =
+            static_cast<std::size_t>(batch[axis][0].contractions);
+      }
+      const bool prepared = md_->PrepareBatch(batch, vector_pairs, kDirectS8);
+      // The library owns these returned values and all of its hidden scratch;
+      // this path is available only with explicit kAllowExternal admission.
+      auto op = static_cast<mdgint::Operator>(
+          request.op >= GtoOperator::kBreitLSLS
+              ? static_cast<unsigned>(request.op) - 2
+              : static_cast<unsigned>(request.op));
+      const auto values = [&] {
+        if constexpr (std::is_same_v<T, std::complex<double>>) {
+          if (request.op == GtoOperator::kCoulomb) {
+            return mdgint::ComputeSpinorBatch(op, batch, accuracy);
+          }
+          if (plan_.Rank() == 4) {
+            return mdgint::ComputeSpinor(op, batch[0][0], batch[1][0],
+                                         batch[2][0], batch[3][0], accuracy);
+          }
+          return mdgint::ComputeSpinor(op, batch[0][0], batch[1][0],
+                                       md_->Nuclei(), accuracy);
+        } else {
+          if (plan_.Rank() == 4) {
+            return representation == mdgint::Representation::Cartesian
+                       ? mdgint::ComputeCartBatch(op, batch, accuracy)
+                       : mdgint::ComputeSphBatch(op, batch, accuracy);
+          }
+          return representation == mdgint::Representation::Cartesian
+                     ? mdgint::ComputeCart(op, batch[0][0], batch[1][0],
+                                           md_->Nuclei(), accuracy)
+                     : mdgint::ComputeSph(op, batch[0][0], batch[1][0],
+                                          md_->Nuclei(), accuracy);
+        }
+      }();
+      const auto elements =
+          kDirectS8 ? ArrayProduct(blocks[t].shape) : outputs[t].Size();
+      ArrayRequire(values.size() == ArrayMultiply(count, elements),
+                   ArrayErrorCode::kBackend);
+      if constexpr (kDirectS8) {
+        bool finite = true;
+        for (const auto value : values) {
+          finite &= std::isfinite(value);
+        }
+        ArrayRequire(finite, ArrayErrorCode::kNumeric);
+      }
+      for (std::size_t i = 0; i < count; ++i) {
+        const auto& block = blocks[index + i];
+        const auto store_s8 = [&]<bool kExchange>(
+                                  std::span<const double> value,
+                                  const std::array<std::size_t, 4>& dimensions,
+                                  const std::array<std::size_t, 4>& indices) {
+          std::array<std::size_t, 4> begin{}, end{};
+          for (std::size_t axis = 0; axis < 4; ++axis) {
+            begin[axis] =
+                packed
+                    ->ao_offsets[static_cast<std::size_t>(block.shells[axis])] +
+                indices[axis] * dimensions[axis];
+            end[axis] = begin[axis] + dimensions[axis];
+          }
+          GtoStoreS8<kExchange>(value.data(), packed->values.data(), begin, end,
+                                block.shells[0] == block.shells[2] &&
+                                    block.shells[1] == block.shells[3]);
+        };
+        const auto source =
+            exchange_pairs ? (i % bra_pairs) * ket_pairs + i / bra_pairs : i;
+        if (prepared) {
+          const std::array<std::size_t, 4> ctr =
+              exchange_pairs ? std::array{contractions[2], contractions[3],
+                                          contractions[0], contractions[1]}
+                             : contractions;
+          auto angular = block.shape;
+          for (std::size_t axis = 0; axis < 4; ++axis) {
+            angular[axis] /= ctr[axis];
+          }
+          const auto angular_elements = ArrayProduct(angular);
+          for (std::size_t c = 0; c < ArrayProduct(ctr); ++c) {
+            std::array<std::size_t, 4> indices{};
+            auto remainder = c;
+            for (std::size_t axis = 4; axis-- > 0;) {
+              indices[axis] = remainder % ctr[axis];
+              remainder /= ctr[axis];
+            }
+            auto physical = indices;
+            if (exchange_pairs) {
+              std::swap(physical[0], physical[2]);
+              std::swap(physical[1], physical[3]);
+            }
+            const auto p = (exchange_pairs ? i / bra_pairs : i % bra_pairs) *
+                               contractions[0] * contractions[1] +
+                           physical[0] * contractions[1] + physical[1];
+            const auto q = (exchange_pairs ? i % bra_pairs : i / bra_pairs) *
+                               contractions[2] * contractions[3] +
+                           physical[2] * contractions[3] + physical[3];
+            const auto value = std::span(values).subspan(
+                (q * batch[0].size() + md_->BraPosition(p)) * angular_elements,
+                angular_elements);
+            if constexpr (kDirectS8) {
+              if (exchange_pairs) {
+                store_s8.template operator()<true>(value, angular, indices);
+              } else {
+                store_s8.template operator()<false>(value, angular, indices);
+              }
+              continue;
+            }
+            const auto& output = outputs[t + i];
+            auto factor_offsets = block.factors;
+            std::ptrdiff_t target_offset = 0;
+            // Batch preflight validated the full view; contraction ranges are
+            // bounded by its shell shape and retain the original strides.
+            for (std::size_t axis = 0; axis < 4; ++axis) {
+              const auto start = indices[axis] * angular[axis];
+              target_offset = ArrayAdd(
+                  target_offset,
+                  ArrayStrideProduct(static_cast<std::ptrdiff_t>(start),
+                                     output.strides()[axis]));
+              factor_offsets[axis] += start;
+            }
+            if (exchange_pairs) {
+              CopyIntegralOutput<T, 4, false, true>(value, output, angular,
+                                                    factor_offsets, factors,
+                                                    write, target_offset);
+            } else {
+              CopyIntegralOutput<T, 4, false>(value, output, angular,
+                                              factor_offsets, factors, write,
+                                              target_offset);
+            }
+          }
+          continue;
+        }
+        const auto value =
+            std::span(values).subspan(source * elements, elements);
+        if constexpr (kDirectS8) {
+          if (exchange_pairs) {
+            store_s8.template operator()<true>(value, block.shape, {});
+          } else {
+            store_s8.template operator()<false>(value, block.shape, {});
+          }
+          continue;
+        }
+        if (plan_.Rank() == 2) {
+          CopyIntegralOutput<T, 2, false>(value, outputs[t + i], block.shape,
+                                          block.factors, factors, write);
+        } else if (exchange_pairs) {
+          CopyIntegralOutput<T, 4, false, true>(value, outputs[t + i],
+                                                block.shape, block.factors,
+                                                factors, write);
+        } else {
+          CopyIntegralOutput<T, 4, false>(value, outputs[t + i], block.shape,
+                                          block.factors, factors, write);
+        }
+      }
+      t += count;
+    }
+    return;
+  }
+#endif
 
-// One binding per worker; no concurrent calls on the same engine. Plan must
-// outlive the engine. Bind copies backend data; Mole/Basis are only borrowed
-// during binding and when their current identities are checked at batch entry.
-class GtoEngine {
-  friend class GtoTensorPlan;
-  class ValidatedInputs {
-    friend class GtoEngine;
-    friend class GtoTensorPlan;
-    explicit ValidatedInputs() = default;
+#ifdef AUTOQC_USE_LIBCINT
+  auto* function = CintFunction(plan_.Request());
+  const auto atoms = resources_.Get<int>(0), shells = resources_.Get<int>(1);
+  const auto env = resources_.Get<double>(2),
+             factors = resources_.Get<double>(3);
+  const auto cache = resources_.Get<double>(4);
+  const auto raw = resources_.Get<T>(5);
+  for (std::size_t t = 0; t < outputs.size(); ++t) {
+    const auto& block = blocks[t];
+    auto indices = block.shells;
+    const auto present = function(
+        reinterpret_cast<double*>(raw.data()), nullptr, indices.data(),
+        atoms.data(), GtoInteger(atoms.size() / ATM_SLOTS), shells.data(),
+        GtoInteger(shells.size() / BAS_SLOTS), env.data(),
+        static_cast<CINTOpt*>(plan_.cint_optimizer_.get()), cache.data());
+    ArrayRequire(present >= 0, ArrayErrorCode::kBackend);
+    const auto& output = outputs[t];
+    if (!present) {
+      if (write == GtoWrite::kAssign) {
+        FillInto(output, T{});
+      }
+    } else if (plan_.Rank() == 2) {
+      CopyIntegralOutput<T, 2, true>(raw, output, block.shape, block.factors,
+                                     factors, write);
+    } else {
+      CopyIntegralOutput<T, 4, true>(raw, output, block.shape, block.factors,
+                                     factors, write);
+    }
+  }
+#endif
+}
+inline void GtoEngine::ComputeBatch(std::span<const MoleView> current,
+                                    std::size_t first,
+                                    std::span<const NDArray<double>> outputs,
+                                    GtoWrite write) {
+  Compute(current, first, outputs, write);
+}
+inline void GtoEngine::ComputeBatch(
+    std::span<const MoleView> current, std::size_t first,
+    std::span<const NDArray<std::complex<double>>> outputs, GtoWrite write) {
+  Compute(current, first, outputs, write);
+}
+
+inline std::size_t GtoPair(std::size_t i, std::size_t j) {
+  if (i < j) {
+    std::swap(i, j);
+  }
+  return ArraySizeAdd(ArrayMultiply(i, ArraySizeAdd(i, 1)) / 2, j);
+}
+inline void GtoPlan::PrepareSchwarz(MoleView molecule, Allocator allocator,
+                                    std::size_t execution_limit) {
+  const auto shells = molecule.layout.shells.size();
+  const auto pairs = shells == 0 ? 0 : GtoPair(shells - 1, shells - 1) + 1;
+  schwarz_ = GtoAllocate<double>(allocator, pairs);
+  if (pairs == 0) {
+    return;
+  }
+  auto tasks = GtoAllocate<GtoTask>(allocator, pairs);
+  for (std::size_t i = 0; i < shells; ++i) {
+    for (std::size_t j = 0; j <= i; ++j) {
+      tasks.Span()[GtoPair(i, j)] = GtoTask{
+          {GtoShell{0, i}, GtoShell{0, j}, GtoShell{0, i}, GtoShell{0, j}}};
+    }
+  }
+  auto request = request_;
+  request.schwarz_cutoff = 0;
+  request.precision = GtoPrecision::kExtended;
+  request.boys_tolerance = std::min(request.boys_tolerance, 1e-18);
+  const std::array inputs{molecule};
+  const GtoPlan extended(request, inputs, tasks.Span(), allocator,
+                         execution_limit);
+  request.precision = GtoPrecision::kBinary64;
+  request.boys_tolerance = 1e-14;
+  const GtoPlan binary(request, inputs, tasks.Span(), allocator,
+                       execution_limit);
+  GtoEngine extended_engine(extended, inputs, allocator),
+      binary_engine(binary, inputs, allocator);
+  std::size_t elements = 0;
+  for (std::size_t p = 0; p < pairs; ++p) {
+    elements = std::max(elements, ArrayProduct(extended.Shape(p)));
+  }
+  auto high = GtoAllocate<double>(allocator, elements);
+  auto low = GtoAllocate<double>(allocator, elements);
+  for (std::size_t p = 0; p < pairs; ++p) {
+    const auto shape = extended.Shape(p);
+    std::array<std::ptrdiff_t, 4> strides{};
+    ContiguousStrides(shape, strides, ArrayOrder::kRowMajor);
+    const std::array high_output{NDArray<double>(high.Span(), shape, strides)},
+        low_output{NDArray<double>(low.Span(), shape, strides)};
+    extended_engine.ComputeBatch(inputs, p, high_output);
+    binary_engine.ComputeBatch(inputs, p, low_output);
+    const auto n = ArrayMultiply(shape[0], shape[1]);
+    double maximum = 0, disagreement = 0;
+    bool positive = true;
+    for (std::size_t i = 0; i < n; ++i) {
+      const auto a = high.Span()[i * n + i];
+      const auto b = low.Span()[i * n + i];
+      maximum = std::max({maximum, std::abs(a), std::abs(b)});
+      disagreement = std::max(disagreement, std::abs(a - b));
+      positive &= a >= 0 && b >= 0;
+    }
+    // Compare independently evaluated Extended/FP64 diagonals, then round the
+    // self norm upward. Negative diagonals retain the pair rather than screen.
+    // The floor also avoids underestimating a self norm lost to underflow.
+    const auto padded = maximum + 32 * disagreement +
+                        64 * std::numeric_limits<double>::epsilon() * maximum;
+    schwarz_.Span()[p] =
+        positive
+            ? std::nextafter(std::sqrt(std::max(
+                                 padded, std::numeric_limits<double>::min())),
+                             std::numeric_limits<double>::infinity())
+            : std::numeric_limits<double>::infinity();
+  }
+}
+inline bool GtoPlan::Keep(const Block& block) const {
+  if (schwarz_.Size() == 0) {
+    return true;
+  }
+  const auto bra = GtoPair(static_cast<std::size_t>(block.shells[0]),
+                           static_cast<std::size_t>(block.shells[1]));
+  const auto ket = GtoPair(static_cast<std::size_t>(block.shells[2]),
+                           static_cast<std::size_t>(block.shells[3]));
+  // Round the quotient down; avoid overflow/underflow in a double product.
+  return schwarz_.Span()[bra] >
+         std::nextafter(request_.schwarz_cutoff / schwarz_.Span()[ket], 0.);
+}
+inline GtoPlan::GtoPlan(GtoRequest request, MoleView molecule,
+                        GtoSymmetry symmetry, Allocator allocator,
+                        std::size_t execution_limit)
+    : request_(request) {
+  Whole whole{{}, GtoRank(request.op), 0, symmetry, false};
+  ArrayRequire(symmetry <= GtoSymmetry::kS8 &&
+                   (symmetry == GtoSymmetry::kS1 ||
+                    (request.op == GtoOperator::kCoulomb &&
+                     request.representation != AoRepresentation::kSpinor)),
+               ArrayErrorCode::kLayout);
+  const std::array inputs{molecule};
+  const auto capability = QueryGto(request, inputs);
+  ArrayRequire(capability.support == GtoSupport::kNative ||
+                   capability.support == GtoSupport::kAdapted,
+               ArrayErrorCode::kBackend);
+  const auto n = molecule.layout.counts
+                     .nao[static_cast<std::size_t>(request.representation)];
+  whole.rank = GtoRank(request.op);
+  std::fill_n(whole.shape.begin(), whole.rank, n);
+  if (symmetry != GtoSymmetry::kS1) {
+    const auto pairs = n == 0 ? 0 : GtoPair(n - 1, n - 1) + 1;
+    whole.rank = symmetry == GtoSymmetry::kS4 ? 2 : 1;
+    whole.shape[0] = symmetry == GtoSymmetry::kS4 ? pairs
+                     : pairs == 0                 ? 0
+                                  : GtoPair(pairs - 1, pairs - 1) + 1;
+    whole.shape[1] = pairs;
+  }
+  (void)ArrayMultiply(ArrayProduct(std::span(whole.shape).first(whole.rank)),
+                      request.representation == AoRepresentation::kSpinor
+                          ? sizeof(std::complex<double>)
+                          : sizeof(double));
+  const auto shells = molecule.layout.shells.size();
+  const bool symmetric = request.op == GtoOperator::kCoulomb &&
+                         request.representation != AoRepresentation::kSpinor;
+  const auto pairs = shells == 0 ? 0 : GtoPair(shells - 1, shells - 1) + 1;
+  const auto count = GtoRank(request.op) == 2 ? ArrayMultiply(shells, shells)
+                     : symmetric
+                         ? pairs == 0 ? 0 : GtoPair(pairs - 1, pairs - 1) + 1
+                         : ArrayMultiply(ArrayMultiply(shells, shells),
+                                         ArrayMultiply(shells, shells));
+  whole.count = count;
+  whole.compact = symmetric && request.backend == GtoBackend::kMd;
+  auto tasks = GtoAllocate<GtoTask>(allocator, whole.compact ? pairs : count);
+  std::size_t t = 0;
+  for (std::size_t i = 0; i < shells; ++i) {
+    for (std::size_t j = 0; j < shells; ++j) {
+      if (symmetric && i < j) {
+        continue;
+      }
+      if (whole.compact) {
+        tasks.Span()[t++] = GtoTask{
+            {GtoShell{0, i}, GtoShell{0, j}, GtoShell{0, i}, GtoShell{0, j}}};
+        continue;
+      }
+      for (std::size_t k = 0; k < (GtoRank(request.op) == 2 ? 1 : shells);
+           ++k) {
+        for (std::size_t l = 0; l < (GtoRank(request.op) == 2 ? 1 : shells);
+             ++l) {
+          if (symmetric && (k < l || GtoPair(i, j) < GtoPair(k, l))) {
+            continue;
+          }
+          tasks.Span()[t++] = GtoTask{
+              {GtoShell{0, i}, GtoShell{0, j}, GtoShell{0, k}, GtoShell{0, l}}};
+        }
+      }
+    }
+  }
+  ArrayRequire(t == tasks.Size(), ArrayErrorCode::kLayout);
+  Prepare(inputs, tasks.Span(), allocator, execution_limit);
+  if (whole.compact) {
+    for (const auto& block : blocks_.Span()) {
+      external_.batch_payload_bytes =
+          std::max(external_.batch_payload_bytes,
+                   ArrayMultiply(ArrayMultiply(std::min(std::size_t{64}, count),
+                                               ArrayProduct(block.shape)),
+                                 sizeof(double)));
+    }
+    ArrayRequire(ArraySizeAdd(memory_->Bytes(),
+                              ArraySizeAdd(external_.packing_payload_bytes,
+                                           external_.batch_payload_bytes)) <=
+                     execution_limit,
+                 ArrayErrorCode::kWorkspace);
+    if (request.precision == GtoPrecision::kBinary64 &&
+        request.representation == AoRepresentation::kSpherical && pairs != 0) {
+      pair_order_ = GtoAllocate<std::size_t>(allocator, pairs);
+      for (std::size_t p = 0; p < pairs; ++p) {
+        pair_order_.Span()[p] = p;
+      }
+      const auto shape_key = [&](std::size_t p) {
+        std::array<std::size_t, 4> result{};
+        for (std::size_t axis = 0; axis < 2; ++axis) {
+          const auto instance = molecule.layout.shells[static_cast<std::size_t>(
+              blocks_.Span()[p].shells[axis])];
+          const auto radial =
+              molecule.bases[instance.basis_slot].shells[instance.radial_shell];
+          result[2 * axis] = radial.l;
+          result[2 * axis + 1] = radial.nctr;
+        }
+        return result;
+      };
+      std::sort(pair_order_.Span().begin(), pair_order_.Span().end(),
+                [&](auto a, auto b) {
+                  const auto ka = shape_key(a), kb = shape_key(b);
+                  return ka == kb ? a < b : ka < kb;
+                });
+      const auto end = [&](std::size_t begin) {
+        const auto key = shape_key(pair_order_.Span()[begin]);
+        const auto width =
+            std::clamp(std::size_t{24} / ArrayMultiply(key[1], key[3]),
+                       std::size_t{1}, std::size_t{8});
+        auto next = begin + 1;
+        while (next < pairs && next - begin < width &&
+               shape_key(pair_order_.Span()[next]) ==
+                   shape_key(pair_order_.Span()[begin])) {
+          ++next;
+        }
+        return next;
+      };
+      std::size_t batches = 0;
+      for (std::size_t begin = 0; begin < pairs; begin = end(begin)) {
+        ++batches;
+      }
+      pair_batches_ =
+          GtoAllocate<std::size_t>(allocator, ArraySizeAdd(batches, 1));
+      std::size_t begin = 0;
+      for (auto& boundary : pair_batches_.Span()) {
+        boundary = begin;
+        if (begin < pairs) {
+          begin = end(begin);
+        }
+      }
+    }
+  }
+  whole_ = whole;
+  BasisHash key;
+  key.Text("autoqc-gto-whole-v2");
+  for (auto byte : key_) {
+    key.Byte(byte);
+  }
+  key.Word(static_cast<std::uint64_t>(symmetry));
+  key_ = key.Finish();
+}
+
+inline std::span<const std::size_t> GtoPlan::Shape() const& {
+  ArrayRequire(whole_.has_value(), ArrayErrorCode::kLayout);
+  return std::span(whole_->shape).first(whole_->rank);
+}
+inline GtoPlan::Block GtoPlan::Quartet(std::size_t index) const {
+  std::size_t low = 0, high = blocks_.Size();
+  while (low + 1 < high) {
+    const auto mid = low + (high - low) / 2;
+    if (GtoPair(mid, 0) <= index) {
+      low = mid;
+    } else {
+      high = mid;
+    }
+  }
+  return Quartet(low, index - GtoPair(low, 0));
+}
+inline GtoPlan::Block GtoPlan::Quartet(std::size_t bra,
+                                       std::size_t ket_index) const {
+  auto block = blocks_.Span()[bra];
+  const auto& ket = blocks_.Span()[ket_index];
+  for (std::size_t axis = 0; axis < 2; ++axis) {
+    block.shells[axis + 2] = ket.shells[axis];
+    block.shape[axis + 2] = ket.shape[axis];
+    block.factors[axis + 2] = ket.factors[axis];
+  }
+  return block;
+}
+inline GtoPlan::GtoPlan(const GtoPlan& source, Allocator allocator)
+    : request_(source.request_),
+      blocks_(GtoAllocate<Block>(allocator, source.Size())),
+      states_(GtoAllocate<BasisDigest>(allocator, source.states_.Size())),
+      normalized_(GtoAllocate<double>(allocator, source.normalized_.Size())),
+      schwarz_(GtoAllocate<double>(allocator, source.schwarz_.Size())),
+      cint_packing_(
+          GtoAllocate<std::byte>(allocator, source.cint_packing_.Size())),
+      memory_(source.memory_),
+      key_(source.key_),
+      external_(source.external_) {
+  std::ranges::copy(source.states_.Span(), states_.Data());
+  std::ranges::copy(source.normalized_.Span(), normalized_.Data());
+  std::ranges::copy(source.schwarz_.Span(), schwarz_.Data());
+  std::ranges::copy(source.cint_packing_.Span(), cint_packing_.Data());
+  PrepareCintOptimizer();
+  for (std::size_t i = 0; i < source.Size(); ++i) {
+    blocks_.Span()[i] = source.whole_ && source.whole_->compact
+                            ? source.Quartet(i)
+                            : source.blocks_.Span()[i];
+  }
+  if (source.whole_) {
+    BasisHash key;
+    key.Text("autoqc-gto-materialized-v1");
+    for (auto byte : key_) {
+      key.Byte(byte);
+    }
+    key_ = key.Finish();
+  }
+}
+inline GtoPlan GtoPlan::MaterializeShellPlan(Allocator allocator) const {
+  return GtoPlan(*this, allocator);
+}
+
+template <class T>
+inline void GtoPlan::Compute(MoleView molecule, NDArray<T> output,
+                             Allocator allocator,
+                             ExecutionContext& context) const {
+  ArrayRequire(whole_.has_value(), ArrayErrorCode::kLayout);
+  const auto& whole = *whole_;
+  const std::array inputs{molecule};
+  RequireInputs(inputs);
+  ValidateGtoInputs(inputs);
+  ArrayRequire(
+      context.Size() == 1 && context.Policy().mode != ExecutionMode::kInnerBlas,
+      ArrayErrorCode::kThread);
+  ArrayRequire((std::is_same_v<T, std::complex<double>> ==
+                (Request().representation == AoRepresentation::kSpinor)) &&
+                   output.Rank() == whole.rank &&
+                   std::ranges::equal(output.shape(), Shape()) &&
+                   output.IsContiguous(ArrayOrder::kRowMajor) &&
+                   !output.IsConjugated(),
+               ArrayErrorCode::kLayout);
+  const auto bytes = ArrayMultiply(output.Size(), sizeof(T));
+  const auto disjoint = [&](auto values) {
+    ArrayRequire(!ArrayRangesOverlap(output.data(), bytes, values.data(),
+                                     values.size_bytes()),
+                 ArrayErrorCode::kAliasing);
   };
-
- public:
-  GtoEngine(const GtoPlan& plan, std::span<const MoleView> inputs,
-            Allocator allocator);
-  // Tensor execution validates shared inputs once before binding its workers.
-  GtoEngine(const GtoPlan& plan, std::span<const MoleView> inputs,
-            Allocator allocator, ValidatedInputs);
-  GtoEngine(GtoPlan&&, std::span<const MoleView>, Allocator) = delete;
-  GtoEngine(const GtoPlan&&, std::span<const MoleView>, Allocator) = delete;
-  GtoEngine(const GtoEngine&) = delete;
-  GtoEngine& operator=(const GtoEngine&) = delete;
-  ~GtoEngine();
-  // Observable native vector capacities only; containers without a capacity
-  // query and internal caches are omitted. ExternalMemory reports known
-  // payload.
-  std::size_t ExternalBindingBytes() const;
-  void ComputeBatch(std::span<const MoleView> current, std::size_t first,
-                    std::span<const NDArray<double>> outputs,
-                    GtoWrite write = GtoWrite::kAssign);
-  void ComputeBatch(std::span<const MoleView> current, std::size_t first,
-                    std::span<const NDArray<std::complex<double>>> outputs,
-                    GtoWrite write = GtoWrite::kAssign);
-
- private:
-  template <class T>
-  void Compute(std::span<const MoleView> current, std::size_t first,
-               std::span<const NDArray<T>> outputs, GtoWrite write);
-  const GtoPlan& plan_;
-  Buffer<std::byte> backing_;
-  ModuleResources<6> resources_;
-  GtoMdState* md_ = nullptr;
-  GtoLibintxState* libintx_ = nullptr;
-  GtoLibint2State* libint2_ = nullptr;
-};
-
-enum class GtoSymmetry : std::uint8_t { kS1, kS4, kS8 };
-class ExecutionContext;
-// Whole-molecule chemists' integrals. s4 = [npair,npair], s8 = [npairpair],
-// pair(i,j)=i*(i+1)/2+j, i>=j. Only real Coulomb permits pair packing.
-// Into overwrites caller-owned output. It prepares explicit worker bindings
-// before execution; numerical loops reuse their scratch. No MPI communication.
-class GtoTensorPlan {
- public:
-  GtoTensorPlan(GtoRequest request, MoleView molecule, GtoSymmetry symmetry,
-                Allocator planner_allocator,
-                std::size_t worker_limit = kMaxAllocation);
-  std::span<const std::size_t> Shape() const& {
-    return std::span(shape_).first(rank_);
+  disjoint(std::span(inputs));
+  disjoint(std::span(this, 1));
+  disjoint(std::span(&context, 1));
+  disjoint(blocks_.Span());
+  disjoint(states_.Span());
+  disjoint(normalized_.Span());
+  disjoint(schwarz_.Span());
+  disjoint(pair_order_.Span());
+  disjoint(pair_batches_.Span());
+  disjoint(cint_packing_.Span());
+  disjoint(output.shape());
+  disjoint(output.strides());
+  disjoint(molecule.assignments);
+  disjoint(molecule.centers);
+  disjoint(molecule.bases);
+  disjoint(molecule.layout.shells);
+  disjoint(molecule.layout.atom_shell_offsets);
+  disjoint(molecule.layout.center_basis_values);
+  for (auto offsets : molecule.layout.ao_loc) {
+    disjoint(offsets);
   }
-  std::span<const std::size_t> Shape() const&& = delete;
-  const GtoPlan& ShellPlan() const& {
-    return *plan_;
+  for (const auto& basis : molecule.bases) {
+    disjoint(basis.shells);
+    disjoint(basis.exponents);
+    disjoint(basis.coefficients);
   }
-  const GtoPlan& ShellPlan() const&& = delete;
-  void Into(MoleView molecule, NDArray<double> output,
-            Allocator worker_allocator, ExecutionContext& context) const;
-  void Into(MoleView molecule, NDArray<std::complex<double>> output,
-            Allocator worker_allocator, ExecutionContext& context) const;
-
- private:
-  template <class T>
-  void Compute(MoleView molecule, NDArray<T> output, Allocator worker_allocator,
-               ExecutionContext& context) const;
-  std::optional<GtoPlan> plan_;
-  GtoSymmetry symmetry_;
-  std::array<std::size_t, 4> shape_{};
-  std::size_t rank_ = 0;
-};
+  std::size_t block_size = 0;
+  for (const auto& block : blocks_.Span()) {
+    block_size = std::max(block_size, ArrayProduct(block.shape));
+  }
+  const auto count = std::min(
+      Size(), context.Policy().mode == ExecutionMode::kOuterParallel
+                  ? static_cast<std::size_t>(context.Policy().max_threads)
+                  : std::size_t{1});
+  constexpr std::size_t kBatchLimit = 64;
+  const bool symmetric = Request().op == GtoOperator::kCoulomb &&
+                         Request().representation != AoRepresentation::kSpinor;
+  const auto capacity =
+      symmetric && Request().backend == GtoBackend::kMd
+          ? std::min(
+                kBatchLimit,
+                std::max(std::size_t{1},
+                         (std::size_t{256} << 10) /
+                             ArrayMultiply(std::max(block_size, std::size_t{1}),
+                                           sizeof(T))))
+          : std::size_t{1};
+  const auto worker_elements =
+      pair_batches_.Size() > 1 &&
+              block_size < (std::size_t{256} << 10) / sizeof(T)
+          ? std::min(ArrayMultiply(kBatchLimit, block_size),
+                     (std::size_t{256} << 10) / sizeof(T))
+          : ArrayMultiply(block_size, capacity);
+  struct alignas(kDefaultAlignment) Worker {
+    std::optional<GtoEngine> engine;
+    Buffer<T> data;
+    std::optional<std::pmr::vector<NDArray<T>>> views;
+  };
+  const auto offsets =
+      molecule.layout
+          .ao_loc[static_cast<std::size_t>(Request().representation)];
+  GtoEngine::S8Output packed{};
+#ifdef AUTOQC_USE_MD
+  if constexpr (std::is_same_v<T, double>) {
+    if (whole.symmetry == GtoSymmetry::kS8 &&
+        Request().backend == GtoBackend::kMd &&
+        Request().representation == AoRepresentation::kSpherical &&
+        Request().precision == GtoPrecision::kBinary64) {
+      packed = {{output.data(), output.Size()}, offsets};
+    }
+  }
+#endif
+  PmrResource resource(allocator);
+  std::pmr::vector<Worker> workers(count, &resource);
+  for (auto& worker : workers) {
+    if (packed.values.empty()) {
+      worker.data = GtoAllocate<T>(allocator, worker_elements);
+      worker.views.emplace(&resource);
+      worker.views->reserve(kBatchLimit);
+    }
+    worker.engine.emplace(*this, inputs, allocator,
+                          GtoEngine::ValidatedInputs{});
+  }
+  const auto n = molecule.layout.counts
+                     .nao[static_cast<std::size_t>(Request().representation)];
+  // Do this only after all validation and resource admission have succeeded.
+  // Filtered pair tiles do not visit every skipped output orbit.
+  if (schwarz_.Size() != 0) {
+    std::fill_n(output.data(), output.Size(), T{});
+  }
+  std::atomic<std::size_t> next{0};
+  context.ForEach(count, [&](std::size_t w, WorkerContext&) {
+    auto& worker = workers[w];
+    std::array<std::array<std::ptrdiff_t, 4>, kBatchLimit> strides{};
+    std::array<Block, kBatchLimit> generated{};
+    const auto execute = [&](std::span<const Block> blocks, std::size_t first,
+                             std::size_t bra_count) {
+      const auto size = blocks.size();
+#ifdef AUTOQC_USE_MD
+      if constexpr (std::is_same_v<T, double>) {
+        if (!packed.values.empty()) {
+          worker.engine->template ComputeBlocks<T, true>(
+              inputs, first, {}, GtoWrite::kAssign, blocks, bra_count, &packed);
+          return;
+        }
+      }
+#endif
+      auto& batch = *worker.views;
+      batch.clear();
+      std::size_t offset = 0;
+      for (std::size_t b = 0; b < size; ++b) {
+        const auto shape = std::span(blocks[b].shape).first(Rank());
+        auto row_strides = std::span(strides[b]).first(Rank());
+        const auto elements = ArrayProduct(shape);
+        ArrayRequire(offset <= worker.data.Size() &&
+                         elements <= worker.data.Size() - offset,
+                     ArrayErrorCode::kWorkspace);
+        const auto storage = worker.data.Span().subspan(offset, elements);
+        if (bra_count != 0 && b != 0) {
+          // Pair tiles share one layout; ComputeBlocks checks every shape.
+          batch.push_back(batch.front().Rebind(storage));
+        } else {
+          ContiguousStrides(shape, row_strides, ArrayOrder::kRowMajor);
+          batch.emplace_back(storage, shape, row_strides);
+        }
+        offset += elements;
+      }
+      worker.engine->template ComputeBlocks<T>(
+          inputs, first, batch, GtoWrite::kAssign, blocks, bra_count);
+      for (std::size_t b = 0; b < size; ++b) {
+        const auto& block = blocks[b];
+        std::array<std::size_t, 4> begin{}, end{};
+        for (std::size_t axis = 0; axis < Rank(); ++axis) {
+          begin[axis] = offsets[static_cast<std::size_t>(block.shells[axis])];
+          end[axis] = begin[axis] + block.shape[axis];
+        }
+        const auto* source = batch[b].data();
+        if (Rank() == 2) {
+          for (auto i = begin[0]; i < end[0]; ++i) {
+            std::copy_n(source, block.shape[1],
+                        output.data() + i * n + begin[1]);
+            source += block.shape[1];
+          }
+          continue;
+        }
+        if (whole.symmetry == GtoSymmetry::kS8) {
+          GtoStoreS8(source, output.data(), begin, end,
+                     block.shells[0] == block.shells[2] &&
+                         block.shells[1] == block.shells[3]);
+          continue;
+        }
+        for (auto i = begin[0]; i < end[0]; ++i) {
+          for (auto j = begin[1]; j < end[1]; ++j) {
+            const auto p = GtoPair(i, j);
+            for (auto k = begin[2]; k < end[2]; ++k) {
+              if (!symmetric) {
+                std::copy_n(
+                    source, block.shape[3],
+                    output.data() + ((i * n + j) * n + k) * n + begin[3]);
+                source += block.shape[3];
+                continue;
+              }
+              for (auto l = begin[3]; l < end[3]; ++l) {
+                const auto value = *source++;
+                const auto q = GtoPair(k, l);
+                if (whole.symmetry == GtoSymmetry::kS4) {
+                  output.data()[p * whole.shape[1] + q] = value;
+                  output.data()[q * whole.shape[1] + p] = value;
+                } else {
+                  const auto put = [&](auto a, auto b, auto c, auto d) {
+                    output.data()[((a * n + b) * n + c) * n + d] = value;
+                  };
+                  put(i, j, k, l);
+                  put(j, i, k, l);
+                  put(i, j, l, k);
+                  put(j, i, l, k);
+                  put(k, l, i, j);
+                  put(l, k, i, j);
+                  put(k, l, j, i);
+                  put(l, k, j, i);
+                }
+              }
+            }
+          }
+        }
+      }
+    };
+    if (pair_batches_.Size() > 1) {
+      const auto batches = pair_batches_.Size() - 1;
+      const auto pairs = [&](std::size_t b) {
+        const auto begin = pair_batches_.Span()[b];
+        return pair_order_.Span().subspan(begin,
+                                          pair_batches_.Span()[b + 1] - begin);
+      };
+      const auto emit = [&](std::span<const std::size_t> bra,
+                            std::span<const std::size_t> ket) {
+        std::size_t size = 0;
+        for (auto q : ket) {
+          for (auto p : bra) {
+            const auto block = Quartet(p, q);
+            if (Keep(block)) {
+              generated[size++] = block;
+            }
+          }
+          if (schwarz_.Size() != 0 && size != 0) {
+            execute(std::span(generated).first(size), 0, size);
+            size = 0;
+          }
+        }
+        if (size != 0) {
+          execute(std::span(generated).first(size), 0, bra.size());
+        }
+      };
+      // Small pair tiles distribute expensive general contractions across
+      // workers. Boundary pieces retain the original canonical p>=q ownership.
+      const auto jobs = ArrayMultiply(batches, batches);
+      for (auto job = next.fetch_add(1); job < jobs; job = next.fetch_add(1)) {
+        const auto bra = pairs(job / batches);
+        const auto ket = pairs(job % batches);
+        if (ket.front() > bra.back()) {
+          continue;
+        }
+        const auto elements =
+            ArrayMultiply(ArrayMultiply(blocks_.Span()[bra.front()].shape[0],
+                                        blocks_.Span()[bra.front()].shape[1]),
+                          ArrayMultiply(blocks_.Span()[ket.front()].shape[0],
+                                        blocks_.Span()[ket.front()].shape[1]));
+        const auto cells = std::min(kBatchLimit, worker_elements / elements);
+        ArrayRequire(cells != 0, ArrayErrorCode::kWorkspace);
+        for (std::size_t begin = 0; begin < bra.size();) {
+          const auto rows =
+              bra.subspan(begin, std::min(cells, bra.size() - begin));
+          const auto prefix = static_cast<std::size_t>(
+              std::upper_bound(ket.begin(), ket.end(), rows.front()) -
+              ket.begin());
+          for (std::size_t q = 0; q < prefix;) {
+            const auto nk = std::min(cells / rows.size(), prefix - q);
+            emit(rows, ket.subspan(q, nk));
+            q += nk;
+          }
+          for (std::size_t r = 1; r < rows.size(); ++r) {
+            const auto stop = static_cast<std::size_t>(
+                std::upper_bound(ket.begin(), ket.end(), rows[r]) -
+                ket.begin());
+            for (auto q = prefix; q < stop;) {
+              const auto nk = std::min(cells, stop - q);
+              emit(rows.subspan(r, 1), ket.subspan(q, nk));
+              q += nk;
+            }
+          }
+          begin += rows.size();
+        }
+      }
+      return;
+    }
+    for (auto first = next.fetch_add(capacity); first < Size();
+         first = next.fetch_add(capacity)) {
+      const auto size = std::min(capacity, Size() - first);
+      const auto blocks = whole.compact
+                              ? std::span<const Block>(generated).first(size)
+                              : blocks_.Span().subspan(first, size);
+      if (whole.compact) {
+        for (std::size_t b = 0; b < size; ++b) {
+          generated[b] = Quartet(first + b);
+        }
+      }
+      execute(blocks, first, 0);
+    }
+  });
+}
+inline void GtoPlan::Into(MoleView molecule, NDArray<double> output,
+                          Allocator allocator,
+                          ExecutionContext& context) const {
+  Compute(molecule, output, allocator, context);
+}
+inline void GtoPlan::Into(MoleView molecule,
+                          NDArray<std::complex<double>> output,
+                          Allocator allocator,
+                          ExecutionContext& context) const {
+  Compute(molecule, output, allocator, context);
+}
 
 }  // namespace autoqc
-#endif
+#endif  // AUTOQC_GTO_HPP
