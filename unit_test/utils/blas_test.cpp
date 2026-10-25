@@ -16,6 +16,28 @@
 #include "utils/simd.hpp"
 
 namespace autoqc {
+TEST(Blas, DotcDotuNegativeLogicalIncrementsAndLp64Validation) {
+  using C = std::complex<double>;
+  std::array<C, 5> x{{{1, 2}, {2, -1}, {3, .2}, {-1, 4}, {2, 3}}};
+  std::array<C, 5> y{{{2, 1}, {-1, 3}, {2, -2}, {4, 1}, {1, -1}}};
+  for (bool conjugate : {false, true}) {
+    C value{}, oracle{};
+    for (std::size_t i = 0; i < 5; ++i) {
+      oracle += (conjugate ? std::conj(x[4 - i]) : x[4 - i]) * y[i];
+    }
+    ASSERT_TRUE(
+        BlasDotc<C>(5, x.data() + 4, -1, y.data(), 1, value, conjugate));
+    EXPECT_NEAR(std::abs(value - oracle), 0, 3e-14);
+  }
+  double result = 7;
+  EXPECT_TRUE(BlasDotc<double>(0, nullptr, 0, nullptr, 0, result));
+  EXPECT_EQ(result, 0);
+  result = 7;
+  EXPECT_FALSE(BlasDotc<double>(BlasCapabilities::kIntegerLimit + 1, nullptr, 1,
+                                nullptr, 1, result));
+  EXPECT_EQ(result, 7);
+}
+
 TEST(Blas, CapabilitySnapshotAndScalarFallbackAreExplicit) {
   static_assert(BlasCapabilities{}.concurrent_calls == BlasSupport::kUnknown);
   static_assert(!BlasCapabilities{}.SupportsThreads(1));

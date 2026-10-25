@@ -137,6 +137,99 @@ inline bool LapackWorkLength(double value) {
          value <= std::numeric_limits<int>::max();
 }
 template <LapackScalar T>
+int LapackQr(int m, int n, T* a, T* tau, T* work, int lwork,
+             bool generate_q = false) {
+#if defined(AUTOQC_USE_MKL) || defined(AUTOQC_USE_CBLAS)
+  const int lda = std::max(1, m), k = std::min(m, n);
+  if constexpr (std::is_same_v<T, double>) {
+    return generate_q ? LAPACKE_dorgqr_work(LAPACK_COL_MAJOR, m, k, k, a, lda,
+                                            tau, work, lwork)
+                      : LAPACKE_dgeqrf_work(LAPACK_COL_MAJOR, m, n, a, lda, tau,
+                                            work, lwork);
+  } else {
+    return generate_q
+               ? LAPACKE_zungqr_work(LAPACK_COL_MAJOR, m, k, k,
+                                     LapackPointer(a), lda, LapackPointer(tau),
+                                     LapackPointer(work), lwork)
+               : LAPACKE_zgeqrf_work(LAPACK_COL_MAJOR, m, n, LapackPointer(a),
+                                     lda, LapackPointer(tau),
+                                     LapackPointer(work), lwork);
+  }
+#else
+  (void)m;
+  (void)n;
+  (void)a;
+  (void)tau;
+  (void)work;
+  (void)lwork;
+  (void)generate_q;
+  return kLapackUnavailable;
+#endif
+}
+template <LapackScalar T>
+LapackWorkspaceSize LapackQrWorkspace(std::size_t m, std::size_t n,
+                                      bool optimal = true) {
+  if (m > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
+      n > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+    return {0, 0, 0, kLapackInvalidWorkspace};
+  }
+  if (!m || !n) {
+    return {};
+  }
+  LapackWorkspaceSize size{std::max(std::size_t{1}, n)};
+  if (optimal) {
+    for (bool generate : {false, true}) {
+      T a{}, tau{}, work{};
+      size.info = LapackQr(int(m), int(n), &a, &tau, &work, -1, generate);
+      if (size.info) {
+        return size;
+      }
+      if (!LapackWorkLength(std::real(work))) {
+        return {0, 0, 0, kLapackInvalidWorkspace};
+      }
+      size.scalar = std::max(
+          size.scalar, static_cast<std::size_t>(std::ceil(std::real(work))));
+    }
+  }
+  return size;
+}
+template <LapackScalar T>
+int LapackCholesky(int n, T* a) {
+#if defined(AUTOQC_USE_MKL) || defined(AUTOQC_USE_CBLAS)
+  if constexpr (std::is_same_v<T, double>) {
+    return LAPACKE_dpotrf_work(LAPACK_COL_MAJOR, 'L', n, a, std::max(1, n));
+  } else {
+    return LAPACKE_zpotrf_work(LAPACK_COL_MAJOR, 'L', n, LapackPointer(a),
+                               std::max(1, n));
+  }
+#else
+  (void)n;
+  (void)a;
+  return kLapackUnavailable;
+#endif
+}
+// A is lower triangular; adjoint=true solves L^H X=B, otherwise L X=B.
+template <LapackScalar T>
+int LapackTriangularSolve(int n, int nrhs, T* a, T* b, bool adjoint = false) {
+#if defined(AUTOQC_USE_MKL) || defined(AUTOQC_USE_CBLAS)
+  if constexpr (std::is_same_v<T, double>) {
+    return LAPACKE_dtrtrs_work(LAPACK_COL_MAJOR, 'L', adjoint ? 'T' : 'N', 'N',
+                               n, nrhs, a, std::max(1, n), b, std::max(1, n));
+  } else {
+    return LAPACKE_ztrtrs_work(LAPACK_COL_MAJOR, 'L', adjoint ? 'C' : 'N', 'N',
+                               n, nrhs, LapackPointer(a), std::max(1, n),
+                               LapackPointer(b), std::max(1, n));
+  }
+#else
+  (void)n;
+  (void)nrhs;
+  (void)a;
+  (void)b;
+  (void)adjoint;
+  return kLapackUnavailable;
+#endif
+}
+template <LapackScalar T>
 LapackWorkspaceSize LapackEighWorkspace(std::size_t n, bool optimal = true) {
   if (n == 0) {
     return {};

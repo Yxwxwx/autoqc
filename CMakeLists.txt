@@ -205,7 +205,6 @@ if(AUTOQC_BUILD_SDK)
   install(TARGETS autoqc_sdk EXPORT autoqcCoreTargets)
   install(FILES src/mol/mole_builder.hpp src/mol/basis_catalog.hpp "${autoqc_catalog_header}"
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/mol)
-  install(FILES src/utils/resources.hpp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/utils)
   install(DIRECTORY basis/ DESTINATION ${CMAKE_INSTALL_DATADIR}/autoqc/basis)
   install(FILES "${autoqc_catalog_manifest}" DESTINATION ${CMAKE_INSTALL_DATADIR}/autoqc/basis)
   file(RELATIVE_PATH autoqc_driver_package "/${CMAKE_INSTALL_BINDIR}"
@@ -494,7 +493,9 @@ write_basic_package_version_file(${CMAKE_CURRENT_BINARY_DIR}/autoqcConfigVersion
 set(autoqc_utils_headers
   src/utils/allocator.hpp src/utils/ndarray.hpp src/utils/einsum.hpp
   src/utils/symmetry.hpp src/utils/ndarray_distributed.hpp src/utils/blas.hpp src/utils/simd.hpp
-  src/utils/timer.hpp
+  src/utils/timer.hpp src/utils/resources.hpp src/utils/solver.hpp
+  src/utils/orthogonalization.hpp src/utils/linear_solver.hpp
+  src/utils/eigensolver.hpp src/utils/mixing.hpp
   src/utils/msg.hpp
   src/utils/autodiff.hpp
   src/utils/lapack.hpp src/utils/memory_plan.hpp src/utils/parallel.hpp
@@ -538,7 +539,7 @@ if(AUTOQC_RUNTIME_SIMD)
 endif()
 if(AUTOQC_BUILD_SDK)
   list(APPEND autoqc_sdk_sources src/mol/mole_builder.hpp
-    src/mol/basis_catalog.hpp src/utils/resources.hpp src/main.cpp cmake/autoqc-driver.conf.in)
+    src/mol/basis_catalog.hpp src/main.cpp cmake/autoqc-driver.conf.in)
 endif()
 foreach(header IN LISTS autoqc_sdk_sources)
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${header})

@@ -461,6 +461,64 @@ bool BlasGemm(BlasOperation op_a, BlasOperation op_b, std::size_t m,
   return true;
 }
 
+// Logical-first vector pointers, including negative increments. Caller owns
+// accessible storage. Invalid LP64 increments return false without writing.
+template <class T>
+  requires(std::is_same_v<T, double> || std::is_same_v<T, std::complex<double>>)
+bool BlasDotc(std::size_t n, const T* x, std::ptrdiff_t incx, const T* y,
+              std::ptrdiff_t incy, T& result, bool conjugate_first = true) {
+  if (!n) {
+    result = T{};
+    return true;
+  }
+  if (n == 1) {
+    incx = incy = 1;
+  }
+  constexpr auto kLimit = std::numeric_limits<int>::max();
+  if (n > static_cast<std::size_t>(kLimit) || !incx || !incy ||
+      incx < -kLimit || incx > kLimit || incy < -kLimit || incy > kLimit) {
+    return false;
+  }
+  for (auto step : {incx, incy}) {
+    const auto magnitude = static_cast<std::size_t>(step < 0 ? -step : step);
+    if (n - 1 >
+        static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max()) /
+            magnitude) {
+      return false;
+    }
+  }
+#if defined(AUTOQC_USE_MKL) || defined(AUTOQC_USE_CBLAS)
+  const auto* px = incx < 0 ? x + std::ptrdiff_t(n - 1) * incx : x;
+  const auto* py = incy < 0 ? y + std::ptrdiff_t(n - 1) * incy : y;
+  if constexpr (std::is_same_v<T, double>) {
+    (void)conjugate_first;
+    result = cblas_ddot(int(n), px, int(incx), py, int(incy));
+  } else {
+    if (conjugate_first) {
+      cblas_zdotc_sub(int(n), px, int(incx), py, int(incy), &result);
+    } else {
+      cblas_zdotu_sub(int(n), px, int(incx), py, int(incy), &result);
+    }
+  }
+#else
+  T sum{}, correction{};
+  for (std::size_t i = 0; i < n; ++i) {
+    T first = x[std::ptrdiff_t(i) * incx];
+    if constexpr (!std::is_same_v<T, double>) {
+      if (conjugate_first) {
+        first = std::conj(first);
+      }
+    }
+    const T value = first * y[std::ptrdiff_t(i) * incy] - correction;
+    const T next = sum + value;
+    correction = (next - sum) - value;
+    sum = next;
+  }
+  result = sum;
+#endif
+  return true;
+}
+
 // Plan-level selection keeps CPU checks out of individual BlasGemm calls.
 #if defined(AUTOQC_RUNTIME_SIMD) || defined(AUTOQC_SIMD_ENTRY)
 struct BlasGemmKernels {

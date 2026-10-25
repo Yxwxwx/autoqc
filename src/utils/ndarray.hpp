@@ -10,6 +10,7 @@
 #include <charconv>
 #include <cmath>
 #include <complex>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
@@ -1358,6 +1359,271 @@ LeastSquaresResult LeastSquaresInto(
   CopyInto(NDArray<const double, 1>(workspace.real.first(r), {r}), values);
   return {0, rank};
 }
+
+// Coefficient=double on complex storage selects the realified inner product.
+// All handles borrow storage; this adapter never owns, gathers or communicates.
+template <LapackScalar T, class Coefficient = T>
+  requires(std::same_as<Coefficient, T> || std::same_as<Coefficient, double>)
+class NDArraySpace {
+ public:
+  using StorageScalar = T;
+  using Scalar = Coefficient;
+  using Vector = NDArray<T, 1>;
+  using ConstVector = NDArray<const T, 1>;
+  using Block = NDArray<T, 2>;
+  explicit NDArraySpace(std::size_t dimension) : dimension_(dimension) {
+    ArrayRequire(dimension <= BlasCapabilities::kIntegerLimit,
+                 ArrayErrorCode::kOverflow);
+  }
+  std::size_t Dimension() const {
+    if constexpr (!std::same_as<T, double> && std::same_as<Scalar, double>) {
+      return ArrayMultiply(2, dimension_);
+    } else {
+      return dimension_;
+    }
+  }
+  std::size_t StorageElements(std::size_t columns) const {
+    ArrayRequire(columns <= BlasCapabilities::kIntegerLimit,
+                 ArrayErrorCode::kOverflow);
+    return ArrayMultiply(dimension_, columns);
+  }
+  Block Bind(std::span<T> storage, std::size_t columns) const {
+    ArrayRequire(storage.size() >= StorageElements(columns),
+                 ArrayErrorCode::kWorkspace);
+    return {storage.first(StorageElements(columns)),
+            {dimension_, columns},
+            ArrayOrder::kColumnMajor};
+  }
+  template <class U, std::size_t rank>
+  void Validate(NDArray<U, rank> vector) const {
+    static_assert(rank == 1 || rank == 2);
+    static_assert(std::same_as<std::remove_const_t<U>, T>);
+    ArrayRequire(!vector.IsDistributed(), ArrayErrorCode::kLayout);
+    ArrayRequire(vector.shape()[0] == dimension_);
+    if constexpr (!std::is_const_v<U>) {
+      ArrayRequire(vector.IsNonOverlapping(), ArrayErrorCode::kAliasing);
+    }
+  }
+  template <class U, std::size_t rank>
+  auto ReadOnly(NDArray<U, rank> vector) const {
+    return vector.AsConst();
+  }
+  template <class U, std::size_t rank>
+  void ValidateVector(NDArray<U, rank> vector) const {
+    Validate(vector);
+    ArrayRequire(vector.Rank() == 1);
+  }
+  template <class U, std::size_t rank>
+  void ValidateBlock(NDArray<U, rank> block) const {
+    Validate(block);
+    ArrayRequire(block.Rank() == 2);
+  }
+  template <class U>
+  std::size_t Columns(NDArray<U, 2> block) const {
+    return block.shape()[1];
+  }
+  template <class U>
+  auto Column(NDArray<U, 2> block, std::size_t column) const {
+    Validate(block);
+    ArrayRequire(column < Columns(block), ArrayErrorCode::kBounds);
+    const auto origin =
+        block.Size()
+            ? ArrayAdd(static_cast<std::ptrdiff_t>(block.Origin()),
+                       ArrayStrideProduct(static_cast<std::ptrdiff_t>(column),
+                                          block.strides()[1]))
+            : static_cast<std::ptrdiff_t>(block.Origin());
+    return NDArray<U, 1>(block.Storage(), {dimension_}, {block.strides()[0]},
+                         static_cast<std::size_t>(origin),
+                         block.IsConjugated());
+  }
+  template <class U>
+  auto Slice(NDArray<U, 2> block, std::size_t first, std::size_t count) const {
+    Validate(block);
+    ArrayRequire(first <= Columns(block) && count <= Columns(block) - first,
+                 ArrayErrorCode::kBounds);
+    const auto origin =
+        count && dimension_
+            ? ArrayAdd(static_cast<std::ptrdiff_t>(block.Origin()),
+                       ArrayStrideProduct(static_cast<std::ptrdiff_t>(first),
+                                          block.strides()[1]))
+            : static_cast<std::ptrdiff_t>(block.Origin());
+    return NDArray<U, 2>(block.Storage(), {dimension_, count},
+                         {block.strides()[0], block.strides()[1]},
+                         static_cast<std::size_t>(origin),
+                         block.IsConjugated());
+  }
+  template <class A, class B>
+  bool Overlaps(A a, B b) const {
+    return a.Overlaps(b);
+  }
+  template <class V>
+  void CheckStorage(std::span<std::byte> scratch, V vector) const {
+    Validate(vector);
+    ArrayCheckScratch(scratch, vector);
+  }
+  template <class A, class B>
+  void Copy(A x, B y) const {
+    Validate(x);
+    Validate(y);
+    CopyInto(x, y);
+  }
+  template <class Y>
+  void Fill(Y y, Scalar value = {}) const {
+    Validate(y);
+    FillInto(y, T(value));
+  }
+  template <class Y>
+  void Scale(Scalar alpha, Y y) const {
+    Validate(y);
+    CopyInto(y, y, T(alpha), T{});
+  }
+  template <class X, class Y>
+  void Axpy(Scalar alpha, X x, Y y) const {
+    Validate(x);
+    Validate(y);
+    CopyInto(x, y, T(alpha), T{1});
+  }
+  template <class X>
+  double Norm(X x) const {
+    Validate(x);
+    return autoqc::Norm(x);
+  }
+  template <class A, class B>
+  Scalar Dotc(NDArray<A, 1> x, NDArray<B, 1> y) const {
+    Validate(x);
+    Validate(y);
+    ArrayRequire(x.Size() == y.Size());
+    T sum{}, correction{};
+    const bool conjugate_first = x.IsConjugated() == y.IsConjugated();
+    if (BlasDotc<T>(x.Size(), x.data(), x.strides()[0], y.data(),
+                    y.strides()[0], sum, conjugate_first)) {
+      if (y.IsConjugated()) {
+        sum = ArrayConjugate(sum);
+      }
+      if constexpr (std::same_as<Scalar, T>) {
+        return sum;
+      } else {
+        return std::real(sum);
+      }
+    }
+    // Compensated accumulation helps cancellation without squaring a norm.
+    for (std::size_t i = 0; i < x.Size(); ++i) {
+      const auto product =
+          ArrayConjugate(x.Read(std::ptrdiff_t(i) * x.strides()[0])) *
+          y.Read(std::ptrdiff_t(i) * y.strides()[0]);
+      const auto value = product - correction;
+      const auto next = sum + value;
+      correction = (next - sum) - value;
+      sum = next;
+    }
+    if constexpr (std::same_as<Scalar, T>) {
+      return sum;
+    } else {
+      return std::real(sum);
+    }
+  }
+  template <class Q, class W>
+  void GramInto(Q q, W w, NDArray<Scalar, 2> h) const {
+    Validate(q);
+    Validate(w);
+    ArrayRequire(h.shape()[0] == Columns(q) && h.shape()[1] == Columns(w));
+    ArrayCheckOutput(h, q, w);
+    if constexpr (std::same_as<Scalar, T>) {
+      const auto a = w.TransposeView({1, 0});
+      const auto b = q.Conjugate();
+      auto output = h.TransposeView({1, 0});
+      if (MatmulWorkspace(a, b, output) == 0) {
+        MatmulInto(a, b, output);
+        return;
+      }
+    }
+    for (std::size_t j = 0; j < Columns(w); ++j) {
+      for (std::size_t i = 0; i < Columns(q); ++i) {
+        h.At({i, j}) = Dotc(Column(q, i), Column(w, j));
+      }
+    }
+  }
+  template <class Q, class C, class Y>
+  void CombineInto(Q q, C c, Y y, Scalar alpha = Scalar{1},
+                   Scalar beta = {}) const {
+    Validate(q);
+    Validate(y);
+    ArrayRequire(c.shape()[0] == Columns(q) && c.shape()[1] == Columns(y));
+    ArrayCheckOutput(y, q, c);
+    if constexpr (std::same_as<Scalar, T>) {
+      const auto a = c.TransposeView({1, 0});
+      const auto b = q.TransposeView({1, 0});
+      auto output = y.TransposeView({1, 0});
+      if (MatmulWorkspace(a, b, output) == 0) {
+        MatmulInto(a, b, output, {}, alpha, beta);
+        return;
+      }
+    }
+    for (std::size_t j = 0; j < Columns(y); ++j) {
+      auto column = Column(y, j);
+      Scale(beta, column);
+      if (alpha != Scalar{}) {
+        for (std::size_t i = 0; i < Columns(q); ++i) {
+          Axpy(alpha * c.At({i, j}), Column(q, i), column);
+        }
+      }
+    }
+  }
+
+ private:
+  std::size_t dimension_;
+};
+
+// P(shift) r approximates (diag(d)-shift I)^-1 r. Davidson applies its own
+// minus sign. Regularisation preserves the denominator's sign, including -0.
+class DiagonalPreconditioner {
+ public:
+  explicit DiagonalPreconditioner(std::span<const double> diagonal,
+                                  double absolute_cutoff = 1e-12,
+                                  double relative_cutoff = 1e-8)
+      : diagonal_(diagonal),
+        absolute_(absolute_cutoff),
+        relative_(relative_cutoff) {
+    ArrayRequire(std::isfinite(absolute_) && absolute_ > 0 &&
+                     std::isfinite(relative_) && relative_ >= 0,
+                 ArrayErrorCode::kNumeric);
+    for (double value : diagonal_) {
+      ArrayRequire(std::isfinite(value), ArrayErrorCode::kNumeric);
+      scale_ = std::max(scale_, std::abs(value));
+    }
+  }
+  template <class Space, class T, std::size_t rank>
+  void Validate(const Space&, NDArray<T, rank> output,
+                std::span<const std::byte> workspace) const {
+    ArrayRequire(diagonal_.size() == output.shape()[0]);
+    ArrayCheckScratch(diagonal_, output);
+    ArrayRequire(!ArrayRangesOverlap(diagonal_.data(), diagonal_.size_bytes(),
+                                     workspace.data(), workspace.size()),
+                 ArrayErrorCode::kAliasing);
+  }
+  template <class U, class T, class Step>
+  void operator()(NDArray<U, 1> r, NDArray<T, 1> z, Step step) const {
+    ArrayRequire(r.Size() == diagonal_.size() && z.Size() == diagonal_.size());
+    ArrayCheckOutput(z, r);
+    ArrayCheckScratch(diagonal_, z);
+    const auto cutoff =
+        std::max(absolute_, relative_ * std::max(scale_, std::abs(step.shift)));
+    for (std::size_t i = 0; i < diagonal_.size(); ++i) {
+      double denominator = diagonal_[i] - step.shift;
+      if (std::abs(denominator) < cutoff) {
+        denominator = std::copysign(cutoff, denominator);
+        if (step.denominator_corrections) {
+          ++*step.denominator_corrections;
+        }
+      }
+      z.At({i}) = r.At({i}) / denominator;
+    }
+  }
+
+ private:
+  std::span<const double> diagonal_;
+  double absolute_, relative_, scale_ = 0;
+};
 
 }  // namespace autoqc
 #endif  // AUTOQC_NDARRAY_HPP

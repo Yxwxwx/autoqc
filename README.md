@@ -6,7 +6,7 @@ C++23 量子化学基础库，尚未实现完整的电子结构方法。
 ## 功能
 
 - `src/utils/`：显式内存分配、[消息输出](docs/msg.md)、[计时器](docs/timer.md)、
-  NDArray/einsum、BLAS/LAPACK、xsimd、
+  NDArray/einsum、BLAS/LAPACK、[矩阵无关 solver](docs/solvers.md)、xsimd、
   OpenMP、可选 MPI 和 HDF5 scratch/checkpoint。
 - `src/mol/`：分子、基组、编译期 AO 尺寸查询及 AO 积分接口。
 - `src/mdgint/`：独立积分模块，支持 Cartesian、球谐和 spinor 积分；
