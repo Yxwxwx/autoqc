@@ -98,13 +98,15 @@ inline void ValidateGtoInputs(std::span<const MoleView> inputs) {
     std::size_t shell_index = 0;
     for (std::size_t center = 0; center < input.assignments.size(); ++center) {
       const auto assignment = input.assignments[center];
-      const auto basis = input.bases[assignment.basis_slot];
-      for (std::size_t radial = 0; radial < basis.shells.size(); ++radial) {
-        if (basis.shells[radial].element == assignment.element) {
-          ArrayRequire(
-              input.layout.shells[shell_index++] ==
-                  BasisShellInstance{center, assignment.basis_slot, radial},
-              ArrayErrorCode::kLayout);
+      if (assignment.HasBasis()) {
+        const auto basis = input.bases[assignment.basis_slot];
+        for (std::size_t radial = 0; radial < basis.shells.size(); ++radial) {
+          if (basis.shells[radial].element == assignment.element) {
+            ArrayRequire(
+                input.layout.shells[shell_index++] ==
+                    BasisShellInstance{center, assignment.basis_slot, radial},
+                ArrayErrorCode::kLayout);
+          }
         }
       }
       const auto nucleus = input.centers[center];
@@ -124,12 +126,13 @@ inline void ValidateGtoInputs(std::span<const MoleView> inputs) {
 inline GtoCapability QueryGto(const GtoRequest& request,
                               std::span<const MoleView> inputs) {
   ValidateGtoInputs(inputs);
-  if (request.op > GtoOperator::kBreitSLSL ||
+  if (request.op > GtoOperator::kP1VXP1 ||
       request.representation > AoRepresentation::kSpinor ||
       request.precision > GtoPrecision::kExtended ||
       request.memory_mode > GtoMemoryMode::kAllowExternal ||
       request.derivative_order != 0 || request.derivative_center != 0 ||
-      request.components != 1 || request.nuclear_slot >= inputs.size() ||
+      request.components != (request.op == GtoOperator::kP1VXP1 ? 3U : 1U) ||
+      request.nuclear_slot >= inputs.size() ||
       !std::isfinite(request.exponent_cutoff) || request.exponent_cutoff < 0 ||
       request.exponent_cutoff > 700 || !std::isfinite(request.schwarz_cutoff) ||
       request.schwarz_cutoff < 0 || !std::isfinite(request.boys_tolerance) ||
@@ -147,8 +150,31 @@ inline GtoCapability QueryGto(const GtoRequest& request,
             "outer Schwarz requires same-space spherical Md Coulomb",
             {}};
   }
+  if (request.op == GtoOperator::kP1VXP1 &&
+      (request.backend != GtoBackend::kLibcint ||
+       request.representation == AoRepresentation::kSpinor)) {
+    return {GtoSupport::kUnsupported,
+            "p1vxp1 requires real Cartesian/spherical libcint; no fallback",
+            {}};
+  }
   std::string_view build;
+  if (request.op == GtoOperator::kScalarPNuclearP &&
+      (request.backend != GtoBackend::kLibcint ||
+       request.representation != AoRepresentation::kSpherical)) {
+    return {GtoSupport::kUnsupported,
+            "scalar p V p requires spherical libcint",
+            {}};
+  }
+  if ((request.op == GtoOperator::kScalarCoulombSSLL ||
+       request.op == GtoOperator::kScalarCoulombSSSS) &&
+      request.backend != GtoBackend::kLibcint) {
+    return {GtoSupport::kUnsupported,
+            "spin-free RKB Coulomb kernels require libcint; no fallback",
+            {}};
+  }
   if (request.op > GtoOperator::kCoulomb &&
+      request.op != GtoOperator::kScalarPNuclearP &&
+      request.op != GtoOperator::kP1VXP1 &&
       ((request.backend != GtoBackend::kLibcint &&
         request.backend != GtoBackend::kMd) ||
        request.representation != AoRepresentation::kSpinor)) {
@@ -164,7 +190,8 @@ inline GtoCapability QueryGto(const GtoRequest& request,
 #else
     build = AUTOQC_LIBCINT_BUILD;
     max_l = 8;
-    if (request.op >= GtoOperator::kBreitLSLS &&
+    if ((request.op >= GtoOperator::kBreitLSLS &&
+         request.op <= GtoOperator::kBreitSLSL) &&
         request.memory_mode != GtoMemoryMode::kAllowExternal) {
       return {GtoSupport::kUnsupported,
               "libcint Breit owns temporary allocations", build, true};
@@ -215,14 +242,6 @@ inline GtoCapability QueryGto(const GtoRequest& request,
       return {GtoSupport::kUnsupported,
               "MD does not expose that screening or binary64 Boys control",
               build, true};
-    }
-    if (request.op == GtoOperator::kNuclear) {
-      for (const auto center : inputs[request.nuclear_slot].centers) {
-        if (center.charge != 0 && center.model != NuclearModel::kPoint) {
-          return {GtoSupport::kUnsupported,
-                  "MD nuclear kernel supports point charges", build, true};
-        }
-      }
     }
 #endif
   } else if (request.backend == GtoBackend::kLibintx) {
@@ -326,7 +345,8 @@ inline GtoCapability QueryGto(const GtoRequest& request,
           "canonical output; inspect plan for controlled and external memory",
           build,
           request.backend != GtoBackend::kLibcint ||
-              request.op >= GtoOperator::kBreitLSLS ||
+              (request.op >= GtoOperator::kBreitLSLS &&
+               request.op <= GtoOperator::kBreitSLSL) ||
               (request.op == GtoOperator::kCoulomb &&
                request.memory_mode == GtoMemoryMode::kAllowExternal)};
 }
@@ -335,6 +355,21 @@ inline GtoCapability QueryGto(const GtoRequest& request,
 static_assert(std::is_same_v<FINT, int> && std::is_same_v<CACHE_SIZE_T, int>);
 static_assert(sizeof(std::complex<double>) == 2 * sizeof(double));
 inline CINTIntegralFunction* CintFunction(const GtoRequest& request) {
+  if (request.op == GtoOperator::kP1VXP1) {
+    return request.representation == AoRepresentation::kCartesian
+               ? int2e_p1vxp1_cart
+               : int2e_p1vxp1_sph;
+  }
+
+  if (request.op == GtoOperator::kScalarPNuclearP) {
+    return int1e_pnucp_sph;
+  }
+  if (request.op == GtoOperator::kScalarCoulombSSLL) {
+    return int2e_pp1_spinor;
+  }
+  if (request.op == GtoOperator::kScalarCoulombSSSS) {
+    return int2e_pp1pp2_spinor;
+  }
   if (request.op > GtoOperator::kCoulomb) {
     static const std::array<CINTIntegralFunction*, 12> kSpinor{
         int1e_spsp_spinor,           int1e_spnucsp_spinor,
@@ -675,7 +710,9 @@ struct GtoMdState {
     }
     nuclei_.reserve(inputs[plan.Request().nuclear_slot].centers.size());
     for (const auto center : inputs[plan.Request().nuclear_slot].centers) {
-      nuclei_.push_back({center.position, static_cast<double>(center.charge)});
+      nuclei_.push_back(
+          {center.position, static_cast<double>(center.charge),
+           center.model == NuclearModel::kGaussian ? center.zeta : 0.});
     }
     ArrayRequire(
         offset == factors.size() && coefficient == plan.normalized_.Size(),

@@ -44,6 +44,7 @@ struct CheckpointArraySpec {
   std::array<std::size_t, 32> shape{}, chunks{};
   HdfLayout layout = HdfLayout::kContiguous;
 };
+enum class CheckpointReadMode : std::uint8_t { kExact, kDiscoverShapes };
 template <StorageScalar T, std::size_t rank>
 CheckpointArraySpec CheckpointArray(std::string_view name,
                                     std::array<std::size_t, rank> shape,
@@ -181,6 +182,9 @@ class CheckpointManifest {
     }
     throw StorageError(StorageErrorCode::kSchema);
   }
+#if defined(AUTOQC_USE_HDF5)
+  void DiscoverShapes(HdfFile& file);
+#endif
 
  private:
   PmrResource resource_;
@@ -223,6 +227,46 @@ inline HdfHandle CheckpointDiskType(StorageDtype dtype, HdfGuard guard) {
 // Metadata hooks reuse the existing file's checked native/MPIO boundary.
 class CheckpointMetadata {
  public:
+  // The caller supplies a bounded, ordered schema: only a prefix may exist.
+  // Names, scalar types and ranks remain prescribed; only extents are read.
+  static std::size_t DiscoverShapes(HdfFile& file,
+                                    std::span<CheckpointEntry> entries) {
+    StorageRequire(file.Scope() == StorageScope::kSerial,
+                   StorageErrorCode::kSchema);
+    std::size_t count = 0;
+    Native(file, [&] {
+      const auto guard = file.guard_;
+      const auto required =
+          HdfReadInteger(file.file_.Get(), "required_arrays", guard);
+      guard.Require(required > 0 && required <= entries.size(),
+                    StorageErrorCode::kSchema);
+      count = static_cast<std::size_t>(required);
+      HdfHandle manifest(H5Gopen2(file.file_.Get(), "/manifest", H5P_DEFAULT),
+                         H5Gclose, guard);
+      for (auto& entry : entries.first(count)) {
+        HdfHandle group(
+            H5Gopen2(manifest.Get(), entry.name.data(), H5P_DEFAULT), H5Gclose,
+            guard);
+        HdfMatchText(group.Get(), "logical_dtype", StorageTypeName(entry.dtype),
+                     guard);
+        guard.Require(HdfReadInteger(group.Get(), "rank", guard) == entry.rank,
+                      StorageErrorCode::kSchema);
+        for (std::size_t axis = 0; axis < entry.rank; ++axis) {
+          ScratchPath name;
+          name.Assign("extent_");
+          name.Number(axis);
+          const auto extent = HdfReadInteger(group.Get(), name.CStr(), guard);
+          ArrayRequire(std::in_range<std::size_t>(extent),
+                       ArrayErrorCode::kOverflow);
+          entry.shape[axis] = static_cast<std::size_t>(extent);
+        }
+        (void)ArrayMultiply(
+            ArrayProduct(std::span(entry.shape).first(entry.rank)),
+            CheckpointElementBytes(entry.dtype));
+      }
+    });
+    return count;
+  }
   template <class F>
   static void Execute(F&& function) {
     try {
@@ -419,6 +463,10 @@ class CheckpointMetadata {
     file.state_ = HdfFileState::kComplete;
   }
 };
+
+inline void CheckpointManifest::DiscoverShapes(HdfFile& file) {
+  entries_.resize(CheckpointMetadata::DiscoverShapes(file, entries_));
+}
 
 class CheckpointWriter;
 class CheckpointPlan {
@@ -756,8 +804,8 @@ class CheckpointReader {
                    std::span<const CheckpointArraySpec> arrays,
                    HdfStoragePolicy policy = {},
                    std::uint64_t expected_generation = 0,
-                   HdfCacheLimits limits = {},
-                   StorageFaults* faults = nullptr) try
+                   HdfCacheLimits limits = {}, StorageFaults* faults = nullptr,
+                   CheckpointReadMode mode = CheckpointReadMode::kExact) try
       : context_(context),
         manifest_(context, allocator, arrays),
         file_(context, allocator,
@@ -765,6 +813,13 @@ class CheckpointReader {
               HdfFileMode::kReadOnly, 0, limits, faults, policy,
               HdfFileState::kComplete) {
     try {
+      context_.Require(mode <= CheckpointReadMode::kDiscoverShapes,
+                       ArrayErrorCode::kLayout);
+      context_.MatchWords(
+          std::array<std::uint64_t, 1>{static_cast<std::uint64_t>(mode)});
+      if (mode == CheckpointReadMode::kDiscoverShapes) {
+        manifest_.DiscoverShapes(file_);
+      }
       CheckpointMetadata::Verify(file_, manifest_.Entries(),
                                  Publication(formal_path));
       context_.Require(
@@ -825,11 +880,17 @@ class CheckpointReader {
   HdfBackend Backend() const noexcept {
     return file_.Backend();
   }
+  std::span<const CheckpointEntry> Entries() const noexcept {
+    return manifest_.Entries();
+  }
 
  private:
   static std::string_view Publication(std::string_view path) {
     const auto slash = path.find_last_of("/\\");
     const auto filename = path.substr(slash == path.npos ? 0 : slash + 1);
+    if (filename.ends_with(".chk")) {
+      return filename;
+    }
     StorageRequire(filename.ends_with(".h5"), StorageErrorCode::kName);
     return filename.substr(0, filename.size() - 3);
   }

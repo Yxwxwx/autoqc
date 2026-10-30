@@ -1440,6 +1440,25 @@ TEST(NDArray, CopyHandlesZeroBetaAndRejectsUnsafeAlias) {
   EXPECT_EQ(result[0], 0);
 }
 
+TEST(NDArray, CopyPromotesRealToComplexAndRejectsCrossScalarAlias) {
+  using C = std::complex<double>;
+  const std::array<double, 4> real{1, 2, 3, 4};
+  std::array<C, 4> values{};
+  values.fill(C(std::numeric_limits<double>::quiet_NaN(), 1));
+  const NDArray<const double, 2> source(real, {2, 2}, {-2, 1}, 2);
+  const NDArray<C, 2> output(values, {2, 2});
+  CopyInto(source, output, C(0, 2));
+  EXPECT_EQ(values[0], C(0, 6));
+  EXPECT_EQ(values[3], C(0, 4));
+  CopyInto(source, output, C(1), C(.5));
+  EXPECT_EQ(values[0], C(3, 3));
+  const auto saved = values;
+  const NDArray<const double, 2> aliased(
+      std::span(reinterpret_cast<const double*>(values.data()), 8), {2, 2});
+  EXPECT_THROW(CopyInto(aliased, output), ArrayError);
+  EXPECT_EQ(values, saved);
+}
+
 template <class Real>
 static void CheckComplexUnitCopy() {
   using T = std::complex<Real>;
@@ -4140,6 +4159,20 @@ TEST(SymmetryEinsum, CoulombFoldsArbitraryDensityAndExchangeKeepsSplitPairs) {
   }
   EXPECT_THROW(SymmetryEinsumPlan<double>("prqs,rsh->pqh", source, d, j),
                ArrayError);
+  // The packed source itself may also have a negative stride.
+  std::array<double, 120> reversed{};
+  std::reverse_copy(eri.begin(), eri.end(), reversed.begin());
+  const auto backwards = SymmetryView<const double>::Trusted(
+      NDArray<const double, 1>(reversed, {120}, {-1}, 119),
+      std::array{ao, ao, ao, ao}, ArraySymmetry::kCoulomb,
+      SymmetryLayout::kPairTriangle);
+  const SymmetryEinsumPlan<double> reversed_plan("prqs,rsh->pqh", backwards, d,
+                                                 k, {}, 256);
+  const auto expected_exchange = exchange;
+  reversed_plan.Execute(backwards, d, k, scratch.Span());
+  for (std::size_t i = 0; i < exchange.size(); ++i) {
+    EXPECT_NEAR(exchange[i], expected_exchange[i], 1e-11);
+  }
   EXPECT_THROW(SymmetryEinsumPlan<double>("pqrs,rsh->pqh", source, d, j, {}, 0),
                ArrayError);
   const auto saved = coulomb;

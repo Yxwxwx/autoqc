@@ -31,6 +31,9 @@ class HdfFile;
 // outlive this object; views and numerical plans must die before it.
 class MoleInput {
  public:
+  // Canonical owned wire payload for embedding the molecule in a larger
+  // checkpoint transaction. Pack validates all scientific identities.
+  struct Payload;
   MoleInput(const MoleInput&) = delete;
   MoleInput& operator=(const MoleInput&) = delete;
   ~MoleInput() = default;
@@ -38,6 +41,11 @@ class MoleInput {
     return molecule_->View();
   }
   MoleView View() const&& = delete;
+  const Mole& Molecule() const& {
+    return *molecule_;
+  }
+  const Mole& Molecule() const&& = delete;
+  MoleInput(Payload&& payload, Allocator allocator, std::size_t byte_limit);
 
   // Collective, FUNNELED. Only root supplies input; other ranks pass nullptr.
   // The caller parses on root inside context.Validate before entering here.
@@ -54,7 +62,6 @@ class MoleInput {
                         std::size_t byte_limit, std::size_t io_bytes);
 
  private:
-  struct Payload;
   MoleInput(Payload&& payload, Allocator allocator, std::size_t byte_limit,
             ExecutionContext* context);
   void Decode(Payload& payload, Allocator allocator, std::size_t byte_limit);
@@ -89,7 +96,9 @@ inline BasisDigest DecodeMoleDigest(std::span<const std::uint64_t> words) {
   return digest;
 }
 
-// Schema 1 binds autoqc-ao-v1 and bse-nwchem-v1. All offsets are explicit
+// Schema 2 adds max_memory (MB); schema 1 reads with the default budget.
+// Schema 3 reserves UINT64_MAX for a center without an orbital basis.
+// All bind autoqc-ao-v1 and bse-nwchem-v1. All offsets are explicit
 // integer fields; no structs, padding, pointers or backend state go on wire.
 struct MoleInput::Payload {
   // magic, schema, centers, bases, shells, exponents, coefficients, charge
@@ -99,7 +108,7 @@ struct MoleInput::Payload {
   Buffer<double> values;
   std::size_t WordCount() const {
     return ArraySizeAdd(
-        8,
+        header[1] >= 2 ? 9 : 8,
         ArraySizeAdd(ArrayMultiply(MoleInputSize(header[2]), 4),
                      ArraySizeAdd(ArrayMultiply(MoleInputSize(header[3]), 17),
                                   ArrayMultiply(MoleInputSize(header[4]), 6))));
@@ -113,15 +122,21 @@ struct MoleInput::Payload {
     return ArraySizeAdd(ArrayMultiply(WordCount(), sizeof(std::uint64_t)),
                         ArrayMultiply(ValueCount(), sizeof(double)));
   }
-  void Allocate(Allocator allocator, std::size_t limit) {
-    ArrayRequire(header[0] == 0x4151434d && header[1] == 1 && header[2] > 0 &&
-                     header[3] > 0 && header[4] > 0,
+  void ValidateHeader() const {
+    const bool populated = header[3] > 0 && header[4] > 0;
+    const bool nuclei_only = header[1] == 3 && header[3] == 0 && header[4] == 0;
+    ArrayRequire(header[0] == 0x4151434d && header[1] >= 1 && header[1] <= 3 &&
+                     header[2] > 0 && (populated || nuclei_only),
                  ArrayErrorCode::kLayout);
+  }
+  void Allocate(Allocator allocator, std::size_t limit) {
+    ValidateHeader();
     ArrayRequire(Bytes() <= limit, ArrayErrorCode::kWorkspace);
     words = MoleInputBuffer<std::uint64_t>(allocator, WordCount());
     values = MoleInputBuffer<double>(allocator, ValueCount());
   }
   static Payload Pack(MoleView input, Allocator allocator, std::size_t limit) {
+    limit = std::min(limit, MoleMemoryBytes(input.max_memory));
     const auto identity = IdentifyMole(input);
     ArrayRequire(identity.layout == input.layout_hash &&
                      identity.state == input.state_hash,
@@ -129,7 +144,7 @@ struct MoleInput::Payload {
     Payload result;
     auto& h = result.header;
     h = {0x4151434d,
-         1,
+         2,
          input.centers.size(),
          input.bases.size(),
          0,
@@ -144,15 +159,23 @@ struct MoleInput::Payload {
       h[5] = ArraySizeAdd(MoleInputSize(h[5]), basis.exponents.size());
       h[6] = ArraySizeAdd(MoleInputSize(h[6]), basis.coefficients.size());
     }
+    if (std::ranges::any_of(input.assignments, [](const auto& center) {
+          return !center.HasBasis();
+        })) {
+      h[1] = 3;
+    }
     result.Allocate(allocator, limit);
     auto w = result.words.Span();
     EncodeMoleDigest(input.layout_hash, w.first(4));
     EncodeMoleDigest(input.state_hash, w.subspan(4, 4));
-    std::size_t wi = 8, vi = 0;
+    w[8] = input.max_memory;
+    std::size_t wi = 9, vi = 0;
     for (std::size_t i = 0; i < input.centers.size(); ++i) {
       const auto& center = input.centers[i];
       w[wi++] = input.assignments[i].element;
-      w[wi++] = input.assignments[i].basis_slot;
+      w[wi++] = input.assignments[i].HasBasis()
+                    ? input.assignments[i].basis_slot
+                    : std::numeric_limits<std::uint64_t>::max();
       w[wi++] = center.charge;
       w[wi++] = static_cast<std::uint64_t>(center.model);
       for (double x : center.position) {
@@ -191,6 +214,16 @@ struct MoleInput::Payload {
 };
 
 inline MoleInput::MoleInput(Payload&& payload, Allocator allocator,
+                            std::size_t byte_limit) {
+  payload.ValidateHeader();
+  ArrayRequire(payload.words.Size() == payload.WordCount() &&
+                   payload.values.Size() == payload.ValueCount(),
+               ArrayErrorCode::kShape);
+  ArrayRequire(payload.Bytes() <= byte_limit, ArrayErrorCode::kWorkspace);
+  Decode(payload, allocator, byte_limit);
+}
+
+inline MoleInput::MoleInput(Payload&& payload, Allocator allocator,
                             std::size_t byte_limit, ExecutionContext* context) {
   if (context != nullptr) {
     context->Validate([&] { Decode(payload, allocator, byte_limit); });
@@ -200,6 +233,10 @@ inline MoleInput::MoleInput(Payload&& payload, Allocator allocator,
 }
 inline void MoleInput::Decode(Payload& payload, Allocator allocator,
                               std::size_t byte_limit) {
+  const auto max_memory = payload.header[1] >= 2
+                              ? MoleInputSize(payload.words.Span()[8])
+                              : kDefaultMoleMaxMemory;
+  byte_limit = std::min(byte_limit, MoleMemoryBytes(max_memory));
   const auto atoms = MoleInputSize(payload.header[2]);
   const auto bases = MoleInputSize(payload.header[3]);
   const auto shells = MoleInputSize(payload.header[4]);
@@ -217,12 +254,17 @@ inline void MoleInput::Decode(Payload& payload, Allocator allocator,
   shells_ = MoleInputBuffer<RadialShell>(allocator, shells);
   values_ = std::move(payload.values);
   auto w = payload.words.Span();
-  std::size_t wi = 8, vi = 0, si = 0, exponents = 0, coefficients = 0;
+  std::size_t wi = payload.header[1] >= 2 ? 9 : 8;
+  std::size_t vi = 0, si = 0, exponents = 0, coefficients = 0;
   for (std::size_t i = 0; i < atoms; ++i) {
     ArrayRequire(w[wi] <= 118 && w[wi + 2] <= 118 && w[wi + 3] <= 1,
                  ArrayErrorCode::kLayout);
+    const bool no_basis =
+        payload.header[1] == 3 &&
+        w[wi + 1] == std::numeric_limits<std::uint64_t>::max();
+    ArrayRequire(no_basis || w[wi + 1] < bases, ArrayErrorCode::kBounds);
     assignments.Span()[i] = {static_cast<std::uint32_t>(w[wi]),
-                             MoleInputSize(w[wi + 1])};
+                             no_basis ? kNoBasis : MoleInputSize(w[wi + 1])};
     auto& center = centers.Span()[i];
     center.charge = static_cast<std::uint32_t>(w[wi + 2]);
     center.model = static_cast<NuclearModel>(w[wi + 3]);
@@ -278,7 +320,7 @@ inline void MoleInput::Decode(Payload& payload, Allocator allocator,
   ArrayRequire(bytes <= byte_limit, ArrayErrorCode::kWorkspace);
   molecule_.emplace(assignments.Span(), std::span(basis_views), centers.Span(),
                     std::bit_cast<std::int64_t>(payload.header[7]),
-                    LengthUnit::kBohr, allocator);
+                    LengthUnit::kBohr, allocator, max_memory);
   const auto restored = View();
   ArrayRequire(restored.layout_hash == DecodeMoleDigest(w.first(4)) &&
                    restored.state_hash == DecodeMoleDigest(w.subspan(4, 4)),
@@ -335,6 +377,7 @@ inline void MoleInput::Write(HdfFile& file, MoleView input, Allocator allocator,
                              std::size_t byte_limit, std::size_t io_bytes) {
   StorageRequire(file.Scope() == StorageScope::kSerial,
                  StorageErrorCode::kSchema);
+  byte_limit = std::min(byte_limit, MoleMemoryBytes(input.max_memory));
   const auto staging = ArrayMultiply(io_bytes, 2);
   ArrayRequire(staging <= byte_limit, ArrayErrorCode::kWorkspace);
   auto payload = Payload::Pack(input, allocator, byte_limit - staging);

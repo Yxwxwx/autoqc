@@ -813,10 +813,15 @@ void CopyInto(const Source& source, NDArray<T, r> output, T alpha = T{1},
   ArrayRequire(std::equal(source.shape().begin(), source.shape().end(),
                           output.shape().begin(), output.shape().end()));
   ArrayRequire(output.IsNonOverlapping(), ArrayErrorCode::kAliasing);
-  const bool same =
-      source.data() == output.data() &&
-      std::equal(source.strides().begin(), source.strides().end(),
-                 output.strides().begin(), output.strides().end());
+  const bool same = [&] {
+    if constexpr (std::is_convertible_v<decltype(source.data()), const T*>) {
+      return source.data() == output.data() &&
+             std::equal(source.strides().begin(), source.strides().end(),
+                        output.strides().begin(), output.strides().end());
+    } else {
+      return false;
+    }
+  }();
   ArrayRequire(same || !output.Overlaps(source), ArrayErrorCode::kAliasing);
   if (output.Size() == 0) {
     return;

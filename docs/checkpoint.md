@@ -4,6 +4,12 @@
 检查点。一个 generation 的全部必需数组写入同一个 staging HDF5 文件，提交只替换
 一个正式文件名。NDArray 和数值 kernel 不增加 I/O 或分配逻辑。
 
+名称传入 `"scf.chk"` 时正式文件直接使用 `.chk` 后缀，内容仍是 HDF5；
+原有无后缀名称继续生成 `.h5`。例如将下例的 `"snapshot"` 换为 `"scf.chk"`，
+保存 `plan.Path()`，在后续进程用 `CheckpointReader` 加载即可。
+这是 AutoQC 的 checkpoint schema，不是 PySCF chkfile 的磁盘格式。
+SCF 的分子、哈密顿量兼容性和重新构建 Fock 属于方法层；本接口只保证数组快照。
+
 这里的“完整性”指完整写入状态及 schema/manifest 一致性：必需数组集合、完成
 标志、dtype、shape、generation 和布局经过校验。当前不计算或比对 payload checksum，
 不保证检测任意数据损坏。不同 rank 数/tiling 恢复只适用于支持的 Shared snapshot；
@@ -92,7 +98,7 @@ generation、完整 manifest 和正式 publication name。stage 即使已写 com
 
 root complete 写在 checked close 前；若 close 或 rename 失败，可能存在完整但未发布
 的 staging。Reader 不扫描/自动选择 staging：它要求 root 的 publication_name 与所
-配置正式路径去除 `.h5` 的 basename 一致，因此即使 staging 的 root state=complete，也不能作为
+配置正式路径的 publication name 一致（`.h5` 去除后缀，`.chk` 保留后缀），因此即使 staging 的 root state=complete，也不能作为
 正式版本读取。文件可移到别的目录而保留 basename；直接改正式 basename 会拒绝，
 不静默修改发布身份。
 
@@ -122,3 +128,9 @@ pack/POD 转换，metadata 校验打开的 dataset 同样使用配置的 chunk c
 的用途。default HdfFile Open 不把 snapshot 或 staging 当作普通 state=0 文件。
 
 测试见 `unit_test/utils/checkpoint_test.cpp`。
+
+`CheckpointReadMode::kDiscoverShapes` 仅支持串行读取：调用方提供有界、有序的名称/类型/秩
+模式，读取器发现 extents 和可选尾部数组数量，再执行原有完整性、generation 与数据集校验。
+`Entries()` 返回读取器拥有的元数据视图；默认 `kExact` 行为不变。发现过程不能绕过容量、
+字节溢出或类型检查，不支持任意未知 schema 枚举。SCF 的文件名轨道初猜使用此入口，
+读取预算包含元数据、IO staging 和源轨道；HDF5 内部缓存仍作为外部内存单独计费。

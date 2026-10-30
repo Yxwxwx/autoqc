@@ -16,6 +16,30 @@ MPI is not involved in assembling these local NDArrays.
 | LibintX CPU | Unsupported by its pure-spherical CPU kernel | Yes | Spherical integrals plus explicit spin projection | Unsupported |
 | `src/mdgint` | Yes | Yes | Native | Small-component Coulomb; LSLS/LSSL magnetic kernels |
 
+libcint and mdgint support point and Gaussian nuclear charge distributions for
+both ordinary nuclear attraction and native-spinor small-component attraction.
+`NuclearModel::kGaussian` uses the caller's positive `zeta` in Bohr⁻² with density
+`Z*(zeta/pi)^(3/2)*exp(-zeta*r²)`, matching PySCF `set_nuc_mod`.
+The MD adapter preserves each source's model and width, including mixed models;
+it does not infer nuclear radii. Libint2/LibintX retain their point-only contract.
+Updating the mdgint `Nucleus` layout requires rebuilding its archive together
+with the public header; prebuilt archives from before Gaussian support are incompatible.
+
+`mol/potential.hpp` additionally provides `GaussianPotentialInto(mol, request,
+terms, V, W, allocator, byte_limit)` for signed external Gaussian potentials.
+Each `GaussianPotentialTerm{center, weight, zeta}` denotes
+`weight*erf(sqrt(zeta)*r)/r`, with positive zeta in Bohr⁻². It does not alter
+the Mole's nuclear sources. Current support is libcint with a nuclear/spherical
+request and real outputs (`W=p.V.p`), or nuclear/native-spinor and complex
+outputs (`W=sigma.p V sigma.p`), all unscaled. Outputs overwrite caller-owned
+local views with arbitrary valid affine strides; aliases are rejected.
+Packing, normalized orbital coefficients, cache and one shell-pair panel have
+explicit allocation origins and join both output payloads in the byte limit.
+Integral loops make no new AutoQC allocations. Preflight/admission errors
+preserve outputs; a numeric/backend failure during integration invalidates them.
+No implicit file access, whole-ERI allocation or backend fallback occurs.
+The overload with just `V` omits the momentum kernel/cache at compile time.
+
 `Md` builds the in-repository module, not the old installed mdgint archive.
 Its GEMM calls directly use `utils/blas.hpp`; there is no legacy BLAS file or
 adapter wrapper. Module-owned vectors/caches remain outside the autoqc allocator
@@ -57,9 +81,13 @@ ordering, and copy directly into contraction slices of the caller's output.
 This removes per-batch shell copies and the extra contraction reorder buffer.
 Index scratch uses planned storage; column vectors and native scratch remain
 external memory, with the additional column payload included in admission. The current
-whole-molecule real Md Coulomb plan stores O(nshell^2) diagonal shell-pair
-descriptors and generates at most 64 quartet descriptors per worker. Other
-whole-molecule requests retain explicit task metadata. `Shape()` describes a
+whole-molecule real Md Coulomb and libcint two-electron plans store
+O(nshell²) self-pair descriptors and generate at most 64 quartet descriptors
+per worker. Real Coulomb uses canonical pairs; spinor and other libcint
+two-electron operators use ordered pairs. Other backends retain explicit tasks.
+Libcint preparation queries the cache requirement of every generated quartet
+(O(nshell⁴) queries, O(nshell²) metadata); it never assumes self-pair cache
+requirements bound mixed angular-momentum or spinor kernels. `Shape()` describes a
 whole result; `Shape(block)` describes an explicitly supplied task.
 Compatible real spherical FP64 pairs are grouped by angular momentum and
 contraction count. Workers draw small pair tiles, preserve the original
@@ -196,6 +224,17 @@ does not construct the complete AO tensor. HF/direct and AO→MO code can consum
 each block immediately or pass it to an explicit storage layer. The integral
 kernel neither chooses an in-core/out-of-core algorithm nor writes files.
 
+Whole-molecule plans can also bind the same engine directly. `ShellTask(i)`
+returns shell indices in `ComputeBatch` order; derive each axis size from the
+molecule’s AO offsets. Real Coulomb enumerates unique s8 shell quartets even
+for s1/s4 output layouts; other operators and spinors enumerate the ordered
+domain. The caller is responsible for symmetry completion when consuming these
+blocks. A whole-plan batch accepts at most `GtoEngine::kBatchLimit` (64)
+outputs, with no execution-time AutoQC allocation; buffers and their shape/stride
+metadata must survive the synchronous call. Reuse the binding across all batches
+and iterations. Existing shape, alias, snapshot and assign/accumulate checks
+apply before any batch output is written. Backend failures invalidate the batch.
+
 `MaterializeShellPlan(allocator)` explicitly returns an independent task plan
 when all canonical shell blocks are actually needed. It can require
 O(nshell^4) metadata; the returned plan owns its metadata and normalization data
@@ -238,6 +277,34 @@ against Extended and reject changed basis snapshots. These finite checks do not
 certify arbitrary bases. H2O retains every quartet at `1e-14`, and table setup
 slows the full call; screening remains optional and disabled by default.
 
+The scalar `kScalarPNuclearP` operator exposes `int1e_pnucp_sph` for spin-free
+X2C: rank two, spherical libcint only, unscaled real `p V p`; it is distinct
+from the spinor small-nuclear operator below. Other backends and representations
+are explicitly rejected.
+
+`TimeReverseSpinor(l, index, kappa)` in `gto_types.hpp` is constexpr and returns
+the angular partner index and phase for `Theta=-i sigma_y K`; applying it twice
+gives phase −1. It uses the same Condon–Shortley/native spinor order as
+`LabelSpinor` and libcint, including separately selected j branches.
+`SpinorKramersOrderInto(molecule.View(), order)` fills caller-owned `size_t`
+storage of length `NumAOs(kSpinor)` with a paired-to-native permutation. Positive
+phase representatives come first, then their partners, giving `[u,Theta u]`
+without additional sign multiplication. It allocates nothing and checks shell
+offsets, output capacity and metadata aliases before writing.
+
+For a time-even matrix, `Hpaired(i,j)=Hnative(order[i],order[j])` has the
+quaternion structure accepted by `utils/kramers.hpp`; backtransform coefficients
+with `Cnative(order[i],j)=Cpaired(i,j)`. No source views are retained. Associate
+the permutation with the source AO frame and regenerate it after basis/order
+changes. Pass `AOFrameLayout::kRkb` as the third argument for native RKB storage
+`[large,small]`: the output length is twice `NumAOs(kSpinor)` and the paired
+order is `[large u,small u,large Theta u,small Theta u]`. Each small-component
+native index is offset by `NumAOs(kSpinor)`; there is no extra phase or RKB
+scaling in this permutation. Spin-stacked spatial AO layouts are rejected.
+The helper does not impose Kramers occupations or project a time-odd operator. The angular phases
+are independently tested through the real-spherical spin transformation and
+the native permutation is checked against PySCF's `gto.mole.time_reversal_map`.
+
 Additional operators follow the **unscaled PySCF kernel** conventions:
 
 | GtoOperator | PySCF/libcint kernel |
@@ -245,6 +312,7 @@ Additional operators follow the **unscaled PySCF kernel** conventions:
 | `kSmallOverlap` | `int1e_spsp_spinor` (= twice spinor kinetic) |
 | `kSmallNuclear` | `int1e_spnucsp_spinor` |
 | `kCoulombSSLL`, `kCoulombSSSS` | `int2e_spsp1_spinor`, `int2e_spsp1spsp2_spinor` |
+| `kScalarCoulombSSLL`, `kScalarCoulombSSSS` | `int2e_pp1_spinor`, `int2e_pp1pp2_spinor` (libcint only) |
 | `kGauntLSLS/LSSL/SLLS/SLSL` | `int2e_ssp1ssp2/ssp1sps2/sps1ssp2/sps1sps2_spinor` |
 | `kBreitLSLS/LSSL/SLLS/SLSL` | the same four suffixes with `int2e_breit_` |
 
@@ -324,6 +392,25 @@ These conventions agree with the inspected PySCF implementation
 They define a spin-angular space, not kinetic balance, a small component, SOC,
 Gaunt/Breit, or picture change.
 
+## Prepared shell point evaluation
+
+`GtoSpinorShellValues(basis, shell, allocator, byte_limit)` owns normalized
+radial coefficients, exponents, Cartesian powers and the combined angular
+transform. The original basis may be destroyed; the allocator must survive.
+`Size()` is the contraction-major spinor count. `Into(displacement, output)`
+overwrites a local complex NDArray of shape `[4,2,Size()]`: value/dx/dy/dz,
+alpha/beta, spinor. Displacement is relative to the shell center in bohr.
+It performs no numerical allocation and uses a fixed 3x25 power workspace.
+Independent outputs may be evaluated concurrently using the same plan.
+
+Preparation admission includes persistent arrays, temporary transform arrays
+and their controls. Non-affine/distributed, overlapping or incorrectly shaped
+outputs and invalid coordinates are rejected before writing; arithmetic overflow
+during evaluation invalidates output. Strided writable outputs are supported.
+The plan covers kappa=0 (both j branches), l<=24 as in existing angular helpers.
+It does not apply RKB scaling: the caller forms sigma.p/(2c) from derivatives.
+This is shell evaluation, not a molecular grid, spatial integral or QED-SCF API.
+
 ## Testing boundaries
 
 `unit_test/mol/mole_test.cpp` checks analytic Gaussian identities, normalization/transform metrics,
@@ -332,3 +419,14 @@ OpenMP worker isolation. External PySCF comparisons and performance drivers are 
 experiments under `tmp/`; they are not dependencies of GoogleTest or the public SDK.
 Libint-family backends remain optional and are not required by the main libcint/mdgint path.
 No production GTO AD API is provided; derivative integral kernels are a separate scientific feature.
+
+`CrossOverlapInto` 在准备期计算不同 Mole/basis/geometry 的矩形交叉度量；
+`kOverlap` 为普通 overlap，spinor 的 `kSmallOverlap` 为未乘 `1/(2c)` 的
+`<sigma.p bra | sigma.p ket>`。其他算符拒绝；输出与规划/worker 内存显式计费。
+
+显式无 AO 核源可通过 `Mole::Create().Nucleus(symbol,x,y,z)` 定义，并与独立
+`GhostAtom` 基组中心混合。它仍进入 libcint 的核坐标/电荷表，但不生成 shell/BAS
+条目；既有 shell→center 映射承担 AO 位置，核势直接遍历真实核源。
+这是同一 GTO/JK 数值路径，未增加另一套外势积分或修改 mdgint kernel。
+此布局的 point/Gaussian、real/native spinor 验证范围与限制见 `docs/mol.md` 和
+`docs/scf.md`；ECP 不由无 AO 核源或有效电荷近似实现。

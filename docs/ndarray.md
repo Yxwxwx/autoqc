@@ -339,7 +339,8 @@ plan.Execute(tv, wv, result, scratch.Span(), .5, 0.);
 
 兼容的连续 pair 矩阵直接调用现有 BLAS，可能只需零 AutoQC workspace。
 其他情况准备有限 M/N/K 面板，K 分段累加；有规则的 s8 面板按三角区段读值，
-拆开的反对称 pair 在面板入口选择固定地址/符号路径。面板尺寸依预算缩小，
+拆开的 s8 和反对称 pair 在面板入口选择固定地址/符号路径；s8 直接计算两级
+三角地址，保留 packed payload 的 stride。面板尺寸依预算缩小，
 绝不隐式 restore 整张 s8。普通小 dense 问题仍可选择原有 EinsumPlan；显式
 转换的成本、持久容量和重用次数应由调用方单独比较。
 

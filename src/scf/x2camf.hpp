@@ -1,0 +1,171 @@
+#ifndef AUTOQC_SCF_X2CAMF_HPP
+#define AUTOQC_SCF_X2CAMF_HPP
+
+#include <array>
+#include <complex>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+
+#include "scf/atomic.hpp"
+#include "scf/x2c.hpp"
+
+namespace autoqc {
+
+// Molecular one-electron X2C plus local atomic two-electron spin-dependent
+// mean fields, including the entire selected magnetic interaction. Molecular
+// JK stays in the original AO basis; this is not full two-electron PCC or AOC.
+template <DiracOptions physical =
+              DiracOptions{.interaction = DiracInteraction::kBreit},
+          bool uncontract_basis = true>
+struct X2CAMF
+    : private X2C1e<X2COneBodyOptions{physical.light_speed, uncontract_basis}> {
+  using Base = X2C1e<X2COneBodyOptions{physical.light_speed, uncontract_basis}>;
+  static constexpr auto kOptions = physical;
+  using Base::MakeFrame;
+  using Base::metric_cutoff;
+  using Base::uncontract;
+  X2CAMF() {
+    (void)RkbHamiltonian<physical>::kTerms;
+  }
+  JKAlgorithm atomic_algorithm = JKAlgorithm::kDirect;
+  SCFOptions atomic_options = [] {
+    SCFOptions options;
+    options.energy_tolerance = 1e-12;
+    options.gradient_tolerance = options.density_tolerance = 1e-9;
+    return options;
+  }();
+
+  BasisDigest Identity(const BasisDigest& method) const {
+    BasisHash hash;
+    hash.Text("autoqc-x2camf-neutral-spherical-full-branch-v1");
+    for (auto byte : Base::Identity(method)) {
+      hash.Byte(byte);
+    }
+    hash.Word(static_cast<std::uint64_t>(physical.interaction));
+    if constexpr (!physical.with_ssss)
+      hash.Text("omit-ssss");
+    return hash.Finish();
+  }
+
+  AtomicPreparationReport Into(MoleView molecule, GtoRequest request,
+                               NDArray<std::complex<double>, 2> overlap,
+                               NDArray<std::complex<double>, 2> hcore,
+                               NDArray<std::complex<double>, 2>,
+                               Allocator allocator, ExecutionContext& context,
+                               std::size_t byte_limit) const {
+    ArrayRequire(request.backend == GtoBackend::kLibcint &&
+                     atomic_algorithm <= JKAlgorithm::kDirect,
+                 ArrayErrorCode::kBackend);
+    AtomicRkbOrbitals::ValidateOptions(atomic_options);
+    ArrayCheckScratch(std::span(this, 1), overlap, hcore);
+    request.op = GtoOperator::kCoulomb;
+    AtomicPreparationReport preparation;
+    this->template PrepareInto<>(
+        molecule, request, overlap, hcore, allocator, context, byte_limit,
+        [&](MoleView source, auto h, auto correction, auto& budget,
+            std::size_t limit) {
+          FillInto(correction, std::complex<double>{});
+          const auto offset = [&](std::size_t center) {
+            return source.layout
+                .ao_loc[2][source.layout.atom_shell_offsets[center]];
+          };
+          const auto block = [&](std::size_t center) {
+            return correction
+                .SliceAxis(
+                    0, NDArraySlice::Range(offset(center), offset(center + 1)))
+                .SliceAxis(
+                    1, NDArraySlice::Range(offset(center), offset(center + 1)));
+          };
+          for (std::size_t center = 0; center < source.centers.size();
+               ++center) {
+            const auto nucleus = source.centers[center];
+            if (nucleus.charge == 0) {
+              continue;
+            }
+            const auto assignment = source.assignments[center];
+            ArrayRequire(
+                assignment.HasBasis() && nucleus.charge == assignment.element,
+                ArrayErrorCode::kLayout);
+            const auto populations = AtomicDiracPopulations(assignment.element);
+            std::size_t previous = 0;
+            for (; previous < center; ++previous) {
+              const auto other = source.centers[previous];
+              const auto basis = source.assignments[previous];
+              if (basis.element == assignment.element &&
+                  basis.basis_slot == assignment.basis_slot &&
+                  other.charge == nucleus.charge &&
+                  other.model == nucleus.model && other.zeta == nucleus.zeta) {
+                break;
+              }
+            }
+            if (previous < center) {
+              CopyInto(block(previous), block(center));
+              continue;
+            }
+            const auto atom =
+                BuildAtomicProblem(source, center, budget.GetAllocator());
+            const auto atomic = WithAtomicDiracReference(
+                atom, populations, request, RkbHamiltonian<physical>{},
+                atomic_options, atomic_algorithm, budget.GetAllocator(),
+                context, limit - budget.Stats().live_bytes,
+                [&](const auto& problem, auto state, Allocator resource,
+                    std::size_t available) {
+                  using C = std::complex<double>;
+                  BudgetAllocator scratch(resource, available);
+                  const auto n = state.frame.dimension,
+                             square = ArrayMultiply(n, n);
+                  auto values = GtoAllocate<C>(scratch.GetAllocator(),
+                                               ArrayMultiply(3, square));
+                  const NDArray<C, 2> j(values.Span().first(square), {n, n}),
+                      k(values.Span().subspan(square, square), {n, n}),
+                      spin_dependent(values.Span().subspan(2 * square), {n, n});
+                  const std::array densities{
+                      DensityView<C>{state.frame, state.Density(0).AsConst(),
+                                     DensitySymmetry::kHermitian}};
+                  const std::array outputs{JKOutput<C>{j, k}};
+                  const auto accumulate = [&]<bool scalar>() {
+                    constexpr auto selected = [] {
+                      auto options = physical;
+                      if constexpr (scalar)
+                        options.interaction = DiracInteraction::kCoulomb;
+                      return options;
+                    }();
+                    const RkbJKPlan plan(
+                        atom.View(), request, atomic_algorithm,
+                        RkbHamiltonian<selected, scalar ? RkbCoulomb::kSpinFree
+                                                        : RkbCoulomb::kFull>{},
+                        scratch.GetAllocator(), context, available);
+                    RkbJKWorkspace workspace(plan, 1, scratch.GetAllocator());
+                    const auto fixed =
+                        sizeof(plan) + sizeof(workspace) + sizeof(scratch);
+                    ArrayRequire(
+                        ArraySizeAdd(fixed, workspace.ExternalPayloadBytes()) <=
+                            available - scratch.Stats().live_bytes,
+                        ArrayErrorCode::kWorkspace);
+                    GetJKInto(workspace, densities, outputs);
+                    CopyInto(j, spin_dependent, C{scalar ? -1. : 1.},
+                             C{scalar ? 1. : 0.});
+                    CopyInto(k, spin_dependent, C{scalar ? 1. : -1.}, C{1});
+                  };
+                  accumulate.template operator()<false>();
+                  accumulate.template operator()<true>();
+                  X2CWorkspace<C> pc(n / 2, scratch.GetAllocator(),
+                                     available - scratch.Stats().live_bytes);
+                  pc.PictureChange(
+                      state.Coefficients(0)
+                          .SliceAxis(1, NDArraySlice::Range(n / 2, n))
+                          .AsConst(),
+                      problem.overlap, spin_dependent.AsConst(), block(center));
+                });
+            preparation.Add({1, atomic.exact_fock_calls});
+          }
+          CopyInto(correction, h, std::complex<double>{1},
+                   std::complex<double>{1});
+        });
+    return preparation;
+  }
+};
+
+}  // namespace autoqc
+#endif

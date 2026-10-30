@@ -11,6 +11,8 @@
 #include <gtest/gtest.h>
 
 #include "utils/allocator.hpp"
+#include "utils/kramers.hpp"
+#include "utils/msg.hpp"
 #include "utils/ndarray.hpp"
 
 namespace autoqc {
@@ -271,4 +273,403 @@ TEST(Lapack, EmptyDimensionsAndIntegerOverflow) {
   EXPECT_THROW(SvdWorkspace<double>(large, 2), ArrayError);
   EXPECT_THROW(SolveWorkspace<double>(2, large), ArrayError);
 }
+TEST(Lapack, KramersWorkspaceAdmissionAndEmptyProblem) {
+  const auto size = KramersEighWorkspace(4);
+  EXPECT_EQ(size.controlled.scalar, 16U);
+  EXPECT_EQ(size.controlled.real, 2U);
+  EXPECT_EQ(size.external_bytes,
+            (6100U + 223U * 2) * sizeof(std::complex<double>));
+  EXPECT_EQ(KramersEighWorkspace(4, size.Bytes()).Bytes(), size.Bytes());
+  EXPECT_THROW(KramersEighWorkspace(4, size.Bytes() - 1), ArrayError);
+  EXPECT_THROW(KramersEighWorkspace(3), ArrayError);
+  EXPECT_THROW(KramersEighWorkspace(65536), ArrayError);
+  EXPECT_THROW(
+      KramersEighWorkspace(std::numeric_limits<std::size_t>::max() - 1),
+      ArrayError);
+  EXPECT_EQ(KramersEighInto({{}, {0, 0}}, {{}, {0}}, {{}, {0, 0}}, {}), 0);
+  const auto metric = KramersMetricWorkspace(4);
+  EXPECT_EQ(metric.controlled.scalar, 32U);
+  EXPECT_EQ(metric.controlled.real, 4U);
+  EXPECT_EQ(metric.external_bytes, size.external_bytes);
+  EXPECT_THROW(KramersMetricWorkspace(4, metric.Bytes() - 1), ArrayError);
+  EXPECT_EQ(KramersMetricInto({{}, {0, 0}}, {{}, {0, 0}}, {}).rank, 0U);
+  const auto generalized = KramersGeneralizedEighWorkspace(4);
+  EXPECT_EQ(generalized.controlled.scalar, 64U);
+  EXPECT_EQ(generalized.controlled.real, 4U);
+  EXPECT_EQ(generalized.external_bytes, size.external_bytes);
+  EXPECT_EQ(KramersGeneralizedEighWorkspace(4, generalized.Bytes()).Bytes(),
+            generalized.Bytes());
+  EXPECT_THROW(KramersGeneralizedEighWorkspace(4, generalized.Bytes() - 1),
+               ArrayError);
+  const auto empty = KramersGeneralizedEighInto({{}, {0, 0}}, {{}, {0, 0}},
+                                                {{}, {0}}, {{}, {0, 0}}, {});
+  EXPECT_EQ(empty.rank, 0U);
+  EXPECT_EQ(empty.info, 0);
+}
+
+#ifndef AUTOQC_USE_ZQUATEV
+TEST(Lapack, KramersUnavailableDoesNotPublish) {
+  using Complex = std::complex<double>;
+  std::array<Complex, 4> raw{1., 0., 0., 1.}, result{7., 8., 9., 10.};
+  std::array<double, 1> eigen{3.};
+  const auto saved = result;
+  LapackTestSpace<Complex> space(KramersEighWorkspace(2).controlled);
+  EXPECT_EQ(KramersEighInto({raw, {2, 2}}, {eigen, {1}}, {result, {2, 2}},
+                            space.Get()),
+            kLapackUnavailable);
+  EXPECT_EQ(result, saved);
+  EXPECT_EQ(eigen[0], 3.);
+  LapackTestSpace<Complex> metric(KramersMetricWorkspace(2).controlled);
+  EXPECT_EQ(
+      KramersMetricInto({raw, {2, 2}}, {result, {2, 2}}, metric.Get()).info,
+      kLapackUnavailable);
+  EXPECT_EQ(result, saved);
+  LapackTestSpace<Complex> generalized(
+      KramersGeneralizedEighWorkspace(2).controlled);
+  EXPECT_EQ(
+      KramersGeneralizedEighInto({raw, {2, 2}}, {raw, {2, 2}}, {eigen, {1}},
+                                 {result, {2, 2}}, generalized.Get())
+          .info,
+      kLapackUnavailable);
+  EXPECT_EQ(result, saved);
+  EXPECT_EQ(eigen[0], 3.);
+}
+#else
+TEST(Lapack, KramersPackedStridesSpectrumAndTimeReversal) {
+  using Complex = std::complex<double>;
+  for (const std::size_t dimension : {2U, 4U, 8U, 44U}) {
+    const auto half = dimension / 2;
+    std::array<Complex, 46 * 44> raw{}, result{}, reference{};
+    std::array<double, 44> eigen{}, expected{};
+    const auto ld = static_cast<std::ptrdiff_t>(dimension + 2);
+    NDArray<Complex, 2> input(raw, {dimension, dimension}, {1, ld});
+    NDArray<Complex, 2> vectors(result, {dimension, dimension}, {ld, -1},
+                                dimension - 1);
+    NDArray<Complex, 2> oracle(reference, {dimension, dimension});
+    for (std::size_t i = 0; i < half; ++i) {
+      for (std::size_t j = i; j < half; ++j) {
+        const Complex a = i == j ? Complex(double(i + 1))
+                                 : Complex(std::sin(double(i + j)),
+                                           .3 * std::cos(double(i + 2 * j)));
+        const Complex b = i == j ? Complex{} : Complex(.1 * double(i + j), .2);
+        input.At({i, j}) = a;
+        input.At({j, i}) = std::conj(a);
+        input.At({i + half, j}) = b;
+        input.At({j + half, i}) = -b;
+      }
+    }
+    for (std::size_t i = 0; i < half; ++i) {
+      for (std::size_t j = 0; j < half; ++j) {
+        input.At({i, j + half}) = -std::conj(input.At({i + half, j}));
+        input.At({i + half, j + half}) = std::conj(input.At({i, j}));
+      }
+    }
+    const auto saved = raw;
+    LapackTestSpace<Complex> space(KramersEighWorkspace(dimension).controlled);
+    LapackTestSpace<Complex> dense(EighWorkspace<Complex>(dimension));
+    for (const bool conjugated : {false, true}) {
+      const NDArray<const Complex, 2> source(raw, {dimension, dimension},
+                                             {1, ld}, 0, conjugated);
+      ASSERT_EQ(KramersEighInto(source, {eigen, {half}}, vectors, space.Get()),
+                0);
+      ASSERT_EQ(EighInto(source, NDArray<double, 1>(expected, {dimension}),
+                         oracle, dense.Get()),
+                0);
+      double residual = 0, gram_defect = 0, spectrum = 0;
+      for (std::size_t i = 0; i < dimension; ++i) {
+        spectrum = std::max(
+            spectrum, std::abs(eigen[i % half] - expected[2 * (i % half)]));
+        EXPECT_NEAR(eigen[i % half], expected[2 * (i % half)], 1e-10);
+        for (std::size_t j = 0; j < dimension; ++j) {
+          Complex product{}, gram{};
+          for (std::size_t k = 0; k < dimension; ++k) {
+            product += source.At({i, k}) * vectors.At({k, j});
+            gram += std::conj(vectors.At({k, i})) * vectors.At({k, j});
+          }
+          residual = std::max(
+              residual,
+              std::abs(product - eigen[j % half] * vectors.At({i, j})));
+          gram_defect = std::max(gram_defect, std::abs(gram - double(i == j)));
+        }
+      }
+      EXPECT_LT(residual, 1e-10);
+      EXPECT_LT(gram_defect, 1e-10);
+      msg::println(
+          "Kramers dim={} conjugated={} residual={:.3e} gram={:.3e} "
+          "spectrum={:.3e}",
+          dimension, conjugated, residual, gram_defect, spectrum);
+      for (std::size_t i = 0; i < half; ++i) {
+        for (std::size_t j = 0; j < half; ++j) {
+          EXPECT_EQ(vectors.At({i, j + half}),
+                    -std::conj(vectors.At({i + half, j})));
+          EXPECT_EQ(vectors.At({i + half, j + half}),
+                    std::conj(vectors.At({i, j})));
+        }
+      }
+      EXPECT_EQ(raw, saved);
+    }
+  }
+}
+
+TEST(Lapack, KramersRejectsBeforePublishing) {
+  using Complex = std::complex<double>;
+  std::array<Complex, 16> input{}, output{};
+  std::array<double, 2> values{7, 8};
+  NDArray<Complex, 2> a(input, {4, 4}), q(output, {4, 4});
+  for (std::size_t i = 0; i < 4; ++i) {
+    a.At({i, i}) = double(i % 2 + 1);
+  }
+  output.fill(Complex(19, 3));
+  const auto saved = output;
+  const auto size = KramersEighWorkspace(4);
+  LapackTestSpace<Complex> space(size.controlled);
+  const auto call = [&](std::size_t limit) {
+    return KramersEighInto(a.AsConst(), {values, {2}}, q, space.Get(), limit);
+  };
+  EXPECT_THROW(call(size.Bytes() - 1), ArrayError);
+  a.At({3, 3}) = 3.;  // Hermitian but not time-reversal symmetric.
+  EXPECT_THROW(call(size.Bytes()), ArrayError);
+  a.At({3, 3}) = 2.;
+  a.At({0, 0}) = Complex(1, .1);
+  EXPECT_THROW(call(size.Bytes()), ArrayError);
+  a.At({0, 0}) = 1.;
+  auto short_space = space.Get();
+  short_space.scalar = short_space.scalar.first(15);
+  EXPECT_THROW(KramersEighInto(a.AsConst(), {values, {2}}, q, short_space),
+               ArrayError);
+  EXPECT_THROW(KramersEighInto(a.AsConst(), {values, {2}}, a, space.Get()),
+               ArrayError);
+  auto alias_space = space.Get();
+  alias_space.scalar = output;
+  EXPECT_THROW(KramersEighInto(a.AsConst(), {values, {2}}, q, alias_space),
+               ArrayError);
+  a.At({0, 0}) = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_THROW(call(size.Bytes()), ArrayError);
+  EXPECT_EQ(output, saved);
+  EXPECT_EQ(values, (std::array<double, 2>{7, 8}));
+}
+
+TEST(Lapack, KramersGeneralizedComplexMetricAndKnownSpectrum) {
+  using Complex = std::complex<double>;
+  constexpr std::size_t kDimension = 6, kHalf = 3;
+  std::array<Complex, 36> transform{}, h{}, s{}, result{};
+  const std::array<double, 3> expected{-.8, .2, 1.4};
+  std::array<double, 3> eigen{};
+  // General, nonunitary self-dual L; S=L†L, H=L† diag(e,e) L.
+  for (std::size_t i = 0; i < kHalf; ++i) {
+    for (std::size_t j = 0; j < kHalf; ++j) {
+      const Complex a(2 * double(i == j) + .05 * double(i + j),
+                      .02 * double(i + j + 1));
+      const Complex b(.03 * double(i + 1), -.04 * double(j + 1));
+      transform[i * 6 + j] = a;
+      transform[(i + 3) * 6 + j + 3] = std::conj(a);
+      transform[(i + 3) * 6 + j] = b;
+      transform[i * 6 + j + 3] = -std::conj(b);
+    }
+  }
+  for (std::size_t i = 0; i < 6; ++i) {
+    for (std::size_t j = 0; j < 6; ++j) {
+      for (std::size_t k = 0; k < 6; ++k) {
+        const auto term =
+            std::conj(transform[k * 6 + i]) * transform[k * 6 + j];
+        h[i * 6 + j] += expected[k % 3] * term;
+        s[i * 6 + j] += term;
+      }
+    }
+  }
+  const auto metric_size = KramersMetricWorkspace(6);
+  LapackTestSpace<Complex> metric_space(metric_size.controlled);
+  std::array<Complex, 36> whitening{};
+  const NDArray<Complex, 2> x(whitening, {6, 6}, {6, -1}, 5);
+  const auto prepared = KramersMetricInto({s, {6, 6}}, x, metric_space.Get(),
+                                          1e-12, metric_size.Bytes());
+  ASSERT_EQ(prepared.info, 0);
+  ASSERT_EQ(prepared.rank, 6U);
+  double whitening_defect = 0;
+  for (std::size_t i = 0; i < 6; ++i) {
+    for (std::size_t j = 0; j < 6; ++j) {
+      Complex gram{};
+      for (std::size_t p = 0; p < 6; ++p) {
+        for (std::size_t q = 0; q < 6; ++q) {
+          gram += std::conj(x.At({p, i})) * s[p * 6 + q] * x.At({q, j});
+        }
+      }
+      whitening_defect =
+          std::max(whitening_defect, std::abs(gram - double(i == j)));
+    }
+  }
+  EXPECT_LT(whitening_defect, 1e-12);
+  // Reuse the prepared metric for distinct H without another S eigensolve.
+  const auto metric_allocations = metric_space.budget.Stats().allocations;
+  for (const double shift : {0., .7}) {
+    std::array<Complex, 36> reduced{}, reduced_vectors{};
+    std::array<double, 3> reduced_eigen{};
+    for (std::size_t i = 0; i < 6; ++i) {
+      for (std::size_t j = 0; j < 6; ++j) {
+        for (std::size_t p = 0; p < 6; ++p) {
+          for (std::size_t q = 0; q < 6; ++q) {
+            reduced[i * 6 + j] += std::conj(x.At({p, i})) *
+                                  (h[p * 6 + q] + shift * s[p * 6 + q]) *
+                                  x.At({q, j});
+          }
+        }
+      }
+    }
+    ASSERT_EQ(KramersEighInto({reduced, {6, 6}}, {reduced_eigen, {3}},
+                              {reduced_vectors, {6, 6}}, metric_space.Get()),
+              0);
+    for (std::size_t i = 0; i < 3; ++i) {
+      EXPECT_NEAR(reduced_eigen[i], expected[i] + shift, 1e-12);
+    }
+  }
+  EXPECT_EQ(metric_space.budget.Stats().allocations, metric_allocations);
+  msg::println("Kramers cached metric defect={:.3e}", whitening_defect);
+  const auto saved_whitening = whitening;
+  EXPECT_THROW(KramersMetricInto({s, {6, 6}}, x, metric_space.Get(), 1e-12,
+                                 metric_size.Bytes() - 1),
+               ArrayError);
+  auto short_metric = metric_space.Get();
+  short_metric.scalar =
+      short_metric.scalar.first(short_metric.scalar.size() - 1);
+  EXPECT_THROW(KramersMetricInto({s, {6, 6}}, x, short_metric), ArrayError);
+  EXPECT_THROW(KramersMetricInto({s, {6, 6}}, {s, {6, 6}}, metric_space.Get()),
+               ArrayError);
+  EXPECT_EQ(whitening, saved_whitening);
+  const auto saved_h = h, saved_s = s;
+  const auto size = KramersGeneralizedEighWorkspace(kDimension);
+  LapackTestSpace<Complex> space(size.controlled);
+  const auto allocations = space.budget.Stats().allocations;
+  NDArray<Complex, 2> vectors(result, {6, 6}, {6, -1}, 5);
+  for (const bool conjugated : {false, true}) {
+    const NDArray<const Complex, 2> hv(h, {6, 6}, {6, 1}, 0, conjugated);
+    const NDArray<const Complex, 2> sv(s, {6, 6}, {6, 1}, 0, conjugated);
+    const auto report = KramersGeneralizedEighInto(
+        hv, sv, {eigen, {3}}, vectors, space.Get(), 1e-12, size.Bytes());
+    ASSERT_EQ(report.info, 0);
+    ASSERT_EQ(report.rank, 6U);
+    double residual = 0, metric_defect = 0, pairing_defect = 0;
+    for (std::size_t i = 0; i < 6; ++i) {
+      EXPECT_NEAR(eigen[i % 3], expected[i % 3], 1e-12);
+      for (std::size_t j = 0; j < 6; ++j) {
+        Complex hc{}, sc{}, gram{};
+        for (std::size_t k = 0; k < 6; ++k) {
+          hc += hv.At({i, k}) * vectors.At({k, j});
+          sc += sv.At({i, k}) * vectors.At({k, j});
+          for (std::size_t l = 0; l < 6; ++l) {
+            gram += std::conj(vectors.At({k, i})) * sv.At({k, l}) *
+                    vectors.At({l, j});
+          }
+        }
+        residual = std::max(residual, std::abs(hc - eigen[j % 3] * sc));
+        metric_defect =
+            std::max(metric_defect, std::abs(gram - double(i == j)));
+      }
+    }
+    for (std::size_t i = 0; i < 3; ++i) {
+      for (std::size_t j = 0; j < 3; ++j) {
+        pairing_defect = std::max({pairing_defect,
+                                   std::abs(vectors.At({i, j + 3}) +
+                                            std::conj(vectors.At({i + 3, j}))),
+                                   std::abs(vectors.At({i + 3, j + 3}) -
+                                            std::conj(vectors.At({i, j})))});
+      }
+    }
+    EXPECT_LT(residual, 1e-12);
+    EXPECT_LT(metric_defect, 1e-12);
+    EXPECT_LT(pairing_defect, 1e-12);
+    EXPECT_EQ(space.budget.Stats().allocations, allocations);
+    EXPECT_EQ(h, saved_h);
+    EXPECT_EQ(s, saved_s);
+    msg::println(
+        "Kramers generalized conjugated={} residual={:.3e} metric={:.3e} "
+        "pairing={:.3e}",
+        conjugated, residual, metric_defect, pairing_defect);
+  }
+}
+
+TEST(Lapack, KramersGeneralizedDropsWholePairsAndRejectsInvalidMetrics) {
+  using Complex = std::complex<double>;
+  std::array<Complex, 36> h{}, s{}, result{};
+  std::array<double, 3> eigen{};
+  const std::array<double, 9> a{7, .3, .2, .3, 2, .4, .2, .4, 6};
+  for (std::size_t i = 0; i < 3; ++i) {
+    for (std::size_t j = 0; j < 3; ++j) {
+      h[i * 6 + j] = h[(i + 3) * 6 + j + 3] = a[i * 3 + j];
+    }
+    s[i * 6 + i] = s[(i + 3) * 6 + i + 3] = double(i);
+  }
+  const auto size = KramersGeneralizedEighWorkspace(6);
+  LapackTestSpace<Complex> space(size.controlled);
+  NDArray<Complex, 2> vectors(result, {6, 6});
+  const auto call = [&](std::size_t limit) {
+    return KramersGeneralizedEighInto({h, {6, 6}}, {s, {6, 6}}, {eigen, {3}},
+                                      vectors, space.Get(), 1e-12, limit);
+  };
+  const auto report = call(size.Bytes());
+  ASSERT_EQ(report.info, 0);
+  ASSERT_EQ(report.rank, 4U);
+  EXPECT_NEAR(eigen[0], (5 - std::sqrt(1.32)) / 2, 1e-12);
+  EXPECT_NEAR(eigen[1], (5 + std::sqrt(1.32)) / 2, 1e-12);
+  EXPECT_EQ(eigen[2], 0);
+  double projected = 0, omitted = 0, metric = 0;
+  for (std::size_t i = 0; i < 6; ++i) {
+    EXPECT_EQ(vectors.At({i, 4}), Complex{});
+    EXPECT_EQ(vectors.At({i, 5}), Complex{});
+    for (std::size_t j = 0; j < 4; ++j) {
+      Complex residual{};
+      for (std::size_t k = 0; k < 6; ++k) {
+        residual +=
+            (h[i * 6 + k] - eigen[j % 2] * s[i * 6 + k]) * vectors.At({k, j});
+      }
+      auto& maximum = i % 3 == 0 ? omitted : projected;
+      maximum = std::max(maximum, std::abs(residual));
+    }
+  }
+  for (std::size_t i = 0; i < 4; ++i) {
+    for (std::size_t j = 0; j < 4; ++j) {
+      Complex gram{};
+      for (std::size_t k = 0; k < 6; ++k) {
+        gram +=
+            std::conj(vectors.At({k, i})) * s[k * 6 + k] * vectors.At({k, j});
+      }
+      metric = std::max(metric, std::abs(gram - double(i == j)));
+    }
+  }
+  EXPECT_LT(projected, 1e-12);
+  EXPECT_LT(metric, 1e-12);
+  EXPECT_GT(omitted, .1);
+  msg::println(
+      "Kramers rank-loss projected={:.3e} metric={:.3e} omitted={:.3e}",
+      projected, metric, omitted);
+  // Tiny positive and roundoff-negative eigenvalues are discarded in pairs.
+  for (double small : {1e-14, -1e-16}) {
+    s[0] = s[21] = small;
+    const auto near_singular = call(size.Bytes());
+    ASSERT_EQ(near_singular.info, 0);
+    EXPECT_EQ(near_singular.rank, 4U);
+  }
+  s[0] = s[21] = 0;
+  const auto saved = result;
+  const auto saved_values = eigen;
+  EXPECT_THROW(call(size.Bytes() - 1), ArrayError);
+  auto short_space = space.Get();
+  short_space.scalar = short_space.scalar.first(short_space.scalar.size() - 1);
+  EXPECT_THROW(KramersGeneralizedEighInto({h, {6, 6}}, {s, {6, 6}},
+                                          {eigen, {3}}, vectors, short_space),
+               ArrayError);
+  EXPECT_THROW(
+      KramersGeneralizedEighInto({h, {6, 6}}, {s, {6, 6}}, {eigen, {3}},
+                                 {s, {6, 6}}, space.Get()),
+      ArrayError);
+  s[0] = s[21] = -.1;
+  EXPECT_THROW(call(size.Bytes()), ArrayError);
+  s[0] = s[21] = 0;
+  s[7] = 1.1;  // Break the metric's pair symmetry.
+  EXPECT_THROW(call(size.Bytes()), ArrayError);
+  s.fill(0);
+  EXPECT_THROW(call(size.Bytes()), ArrayError);
+  EXPECT_EQ(result, saved);
+  EXPECT_EQ(eigen, saved_values);
+}
+#endif
 }  // namespace autoqc

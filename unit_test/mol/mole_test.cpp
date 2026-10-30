@@ -4,13 +4,18 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <complex>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
+#include <memory_resource>
 #include <new>
+#include <numbers>
 #include <span>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -19,6 +24,7 @@
 #include "mol/gto.hpp"
 #include "mol/mole_io.hpp"
 #include "utils/allocator.hpp"
+#include "utils/kramers.hpp"
 #include "utils/msg.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
@@ -45,8 +51,11 @@
 #include <barrier>
 #include <string>
 #include <thread>
+#include <type_traits>
 
+#include "mol/atomic.hpp"
 #include "mol/mole_builder.hpp"
+#include "mol/selection.hpp"
 #include "utils/resources.hpp"
 #endif
 #if defined(AUTOQC_TEST_LIBCINT) && !defined(AUTOQC_TEST_MPI)
@@ -521,6 +530,14 @@ TEST(Mole, GeometryAndNuclearStateCreateNewIdentities) {
   const auto same =
       original.WithGeometry(kNuclei, LengthUnit::kBohr, SystemAllocator());
   EXPECT_EQ(same.View().state_hash, original.View().state_hash);
+  const auto frame = MakeAOFrame(original.View(), AoRepresentation::kSpherical);
+  EXPECT_NE(frame, MakeAOFrame(changed.View(), AoRepresentation::kSpherical));
+  EXPECT_EQ(frame, MakeAOFrame(finite.View(), AoRepresentation::kSpherical));
+  EXPECT_EQ(frame, MakeAOFrame(same.View(), AoRepresentation::kSpherical));
+  EXPECT_NE(frame, MakeAOFrame(original.View(), AoRepresentation::kSpinor));
+  const Mole ion(kAssignments, bases, kNuclei, 1, LengthUnit::kBohr,
+                 SystemAllocator(), 17);
+  EXPECT_EQ(frame, MakeAOFrame(ion.View(), AoRepresentation::kSpherical));
 }
 TEST(Mole, UnitsGhostAndMixedCenterBases) {
   const std::array bases{CcPvdzBasis(), Sto3gBasis()};
@@ -593,6 +610,507 @@ static_assert(kWaterDefinition.ShellAOs(6, AoRepresentation::kSpinor).end ==
 static constexpr auto kMixed =
     kWaterDefinition.BasisForAtom(2, "sto-3g").Basis("cc-pvdz", 1);
 static_assert(kMixed.NumAOs(AoRepresentation::kSpherical) == 20);
+
+static constexpr auto kSmallMemory =
+    Mole::Create().MaxMemory(1).Atom("He", 0, 0, 0).Basis("sto-3g").Bohr();
+static_assert(kSmallMemory.MaxMemory() == 1);
+static_assert(kSmallMemory.MaxMemoryBytes() == 1000000);
+static_assert(kSmallMemory.Atom("He", 2, 0, 0).MaxMemory() == 1);
+
+constexpr auto kIndependentNuclearDefinition = Mole::Create()
+                                                   .Nucleus("H", 0, 0, 0)
+                                                   .Nucleus("H", 0, 0, .74)
+                                                   .GhostAtom("H", 0, 0, -.15)
+                                                   .GhostAtom("H", 0, 0, .89)
+                                                   .Basis("sto-3g", 0)
+                                                   .MaxMemory(64);
+static_assert(kIndependentNuclearDefinition.NumAtoms() == 4);
+static_assert(kIndependentNuclearDefinition.NumShells() == 2);
+static_assert(
+    kIndependentNuclearDefinition.NumAOs(AoRepresentation::kSpherical) == 2);
+static_assert(Mole::Create().Nucleus("He", 0, 0, 0).NumShells() == 0);
+static_assert(kIndependentNuclearDefinition.BasisForAtom(0, "sto-3g", 0)
+                  .NumShells() == 3);
+
+TEST(MoleSelection, IndependentNuclearAndFloatingBasisCenters) {
+  const auto mol = kIndependentNuclearDefinition.Build();
+  const auto input = mol.View();
+  EXPECT_FALSE(input.assignments[0].HasBasis());
+  EXPECT_FALSE(input.assignments[1].HasBasis());
+  EXPECT_TRUE(input.assignments[2].HasBasis());
+  EXPECT_EQ(input.electrons, 2U);
+  const auto nuclei = SelectNuclearSources(mol, "H");
+  EXPECT_EQ(nuclei.Size(), 2U);
+  EXPECT_EQ(SelectAOs(mol, SelectCenters(mol, nuclei)).Size(), 0U);
+  EXPECT_THROW(MakeNuclearSourceId(input, 2), ArrayError);
+  const auto floating =
+      SelectCenters(mol, {MakeCenterId(input, 3), MakeCenterId(input, 2)});
+  const std::array<std::size_t, 2> expected{1, 0};
+  const auto floating_aos = SelectAOs(mol, floating);
+  EXPECT_TRUE(std::ranges::equal(floating_aos.Indices(), expected));
+  const auto selected =
+      SelectCenters(mol, {MakeCenterId(input, 2), MakeCenterId(input, 0)});
+  const auto fragment = MakeFragment(
+      mol, selected, FragmentSpec(0, 1, FragmentNuclei::kSelectedOnly));
+  EXPECT_EQ(fragment.Molecule().NumAOs(AoRepresentation::kSpherical), 1U);
+  EXPECT_EQ(fragment.Molecule().View().electrons, 1U);
+  EXPECT_TRUE(fragment.Molecule().View().assignments[0].HasBasis());
+  EXPECT_FALSE(fragment.Molecule().View().assignments[1].HasBasis());
+  const auto fragment_aos = fragment.AOs();
+  EXPECT_EQ(fragment_aos.Indices()[0], 0U);
+  const auto atom = BuildAtomicProblem(mol, MakeAtomId(input, 0));
+  EXPECT_EQ(atom.NumAOs(AoRepresentation::kSpherical), 0U);
+  EXPECT_EQ(atom.View().electrons, 1U);
+  std::array<NuclearCenter, 4> moved{};
+  std::ranges::copy(input.centers, moved.begin());
+  moved[0].position[0] += .1;
+  const auto displaced = mol.WithGeometry(moved, LengthUnit::kBohr);
+  EXPECT_NE(displaced.View().state_hash, input.state_hash);
+  EXPECT_EQ(MakeAOFrame(displaced.View(), AoRepresentation::kSpherical),
+            MakeAOFrame(input, AoRepresentation::kSpherical));
+  EXPECT_THROW(ValidateMolecularId(displaced.View(), nuclei.At(0)), ArrayError);
+  moved[2].position[0] += .1;
+  const auto basis_displaced = mol.WithGeometry(moved, LengthUnit::kBohr);
+  EXPECT_NE(MakeAOFrame(basis_displaced.View(), AoRepresentation::kSpherical),
+            MakeAOFrame(input, AoRepresentation::kSpherical));
+}
+TEST(Mole, NoBasisIsExplicitAndDefaultIdentitiesRemainCompatible) {
+  const auto bare = Mole::Create().Nucleus("He", 0, 0, 0).MaxMemory(4).Build();
+  EXPECT_EQ(bare.NumAOs(AoRepresentation::kSpherical), 0U);
+  EXPECT_TRUE(bare.View().bases.empty());
+  EXPECT_EQ(bare.View().electrons, 2U);
+  EXPECT_EQ(IdentifyMole(bare.View()).state, bare.View().state_hash);
+  EXPECT_THROW(Mole::Create().Atom("H", 0, 0, 0).Build(), BasisError);
+  EXPECT_THROW(Mole::Create().Nucleus("H", 0, 0, 0).NoBasis(1), ArrayError);
+  const std::array<CenterBasis, 1> invalid{{{1, kNoBasis - 1}}};
+  EXPECT_THROW(CountBasisLayout(invalid, std::span<const BasisView>{}),
+               ArrayError);
+  const std::array<CenterBasis, 1> none{{{1, kNoBasis}}};
+  EXPECT_EQ(CountBasisLayout(none, std::span<const BasisView>{}).nao[1], 0U);
+  const std::array<BasisManifest, 0> manifests{};
+  constexpr std::array<CenterBasis, 1> no_basis{{{1, kNoBasis}}};
+  const auto layout = MakeStaticBasisLayout<0>(no_basis, manifests);
+  EXPECT_EQ(layout.atom_shell_offsets[1], 0U);
+}
+TEST(MoleInput, NoBasisVersionThreePayloadAndCorruption) {
+  BudgetAllocator tracked(SystemAllocator());
+  {
+    const auto mol = kIndependentNuclearDefinition.Build();
+    auto payload =
+        MoleInput::Payload::Pack(mol.View(), tracked.GetAllocator(), 1 << 20);
+    EXPECT_EQ(payload.header[1], 3U);
+    EXPECT_EQ(payload.words.Span()[10],
+              std::numeric_limits<std::uint64_t>::max());
+    const MoleInput restored(std::move(payload), tracked.GetAllocator(),
+                             1 << 20);
+    EXPECT_EQ(restored.View().state_hash, mol.View().state_hash);
+    EXPECT_FALSE(restored.View().assignments[0].HasBasis());
+    EXPECT_EQ(restored.View().layout.counts.nao[1], 2U);
+    for (int kind = 0; kind < 3; ++kind) {
+      auto bad =
+          MoleInput::Payload::Pack(mol.View(), tracked.GetAllocator(), 1 << 20);
+      if (kind == 0) {
+        bad.header[1] = 2;
+      }
+      if (kind == 1) {
+        bad.words.Span()[10] = std::numeric_limits<std::uint64_t>::max() - 1;
+      }
+      if (kind == 2) {
+        bad.header[1] = 4;
+      }
+      EXPECT_THROW((MoleInput(std::move(bad), tracked.GetAllocator(), 1 << 20)),
+                   ArrayError);
+    }
+    const auto bare = Mole::Create().Nucleus("He", 0, 0, 0).Build();
+    auto packed =
+        MoleInput::Payload::Pack(bare.View(), tracked.GetAllocator(), 1 << 20);
+    EXPECT_EQ(packed.header[3], 0U);
+    const MoleInput pure(std::move(packed), tracked.GetAllocator(), 1 << 20);
+    EXPECT_EQ(pure.View().electrons, 2U);
+    EXPECT_TRUE(pure.View().bases.empty());
+    auto limited =
+        MoleInput::Payload::Pack(mol.View(), tracked.GetAllocator(), 1 << 20);
+    EXPECT_THROW((MoleInput(std::move(limited), tracked.GetAllocator(), 1)),
+                 ArrayError);
+  }
+  EXPECT_EQ(tracked.Stats().live_bytes, 0U);
+}
+
+TEST(MoleSelection, TypedDomainsOrderGhostsAndAOAddresses) {
+  static_assert(!std::is_convertible_v<CenterId, AtomId>);
+  static_assert(!std::is_convertible_v<NuclearSourceId, CenterId>);
+  const auto mol = Mole::Create()
+                       .Atom("O", 0, 0, 0)
+                       .Atom("H", 0, -1.43, 1.1)
+                       .GhostAtom("H", 0, 1.43, 1.1)
+                       .Bohr()
+                       .Basis("cc-pvdz", 1)
+                       .BasisForAtom(1, "sto-3g")
+                       .Nucleus(0, NuclearModel::kGaussian, 1e6)
+                       .Charge(-1)
+                       .MaxMemory(32)
+                       .Build();
+  EXPECT_EQ(SelectCenters(mol, "H").Size(), 2U);
+  const auto atoms = SelectAtoms(mol, "H");
+  const auto nuclei = SelectNuclearSources(mol, "H");
+  ASSERT_EQ(atoms.Size(), 1U);
+  ASSERT_EQ(nuclei.Size(), 1U);
+  EXPECT_EQ(atoms.At(0), MakeAtomId(mol.View(), 1));
+  EXPECT_EQ(nuclei.At(0), MakeNuclearSourceId(mol.View(), 1));
+  const auto physical = SelectCenters(mol, atoms);
+  EXPECT_EQ(physical.At(0), MakeCenterId(mol.View(), 1));
+  EXPECT_THROW(MakeAtomId(mol.View(), 2), ArrayError);
+  EXPECT_THROW(MakeNuclearSourceId(mol.View(), 2), ArrayError);
+  const auto chosen = SelectCenters(
+      mol, {MakeCenterId(mol.View(), 2), MakeCenterId(mol.View(), 0)});
+  const auto shells = SelectShells(mol, chosen);
+  const std::array<std::size_t, 5> expected_shells{4, 5, 0, 1, 2};
+  EXPECT_TRUE(std::ranges::equal(shells.Indices(), expected_shells));
+  const auto aos = SelectAOs(mol, chosen);
+  const auto shell_aos = SelectAOs(mol, shells);
+  const std::array<std::size_t, 19> expected_aos{
+      15, 16, 17, 18, 19, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13};
+  EXPECT_TRUE(std::ranges::equal(aos.Indices(), expected_aos));
+  EXPECT_TRUE(std::ranges::equal(aos.Indices(), shell_aos.Indices()));
+  const auto label =
+      LabelAO(mol, MakeAOIndex(mol.View(), AoRepresentation::kSpherical, 17));
+  EXPECT_EQ(label.center, MakeCenterId(mol.View(), 2));
+  EXPECT_EQ(label.shell, MakeBasisShellId(mol.View(), 5));
+  EXPECT_EQ(label.l, 1U);
+  EXPECT_EQ(label.angular, 0U);
+  EXPECT_EQ(label.contraction, 0U);
+  EXPECT_EQ(
+      LabelAO(mol, MakeAOIndex(mol.View(), AoRepresentation::kSpherical, 16))
+          .contraction,
+      1U);
+  const auto atom = BuildAtomicProblem(mol, MakeAtomId(mol.View(), 0));
+  EXPECT_EQ(atom.View().electrons, 8U);
+  EXPECT_EQ(atom.View().centers[0].model, NuclearModel::kGaussian);
+  EXPECT_EQ(atom.View().centers[0].zeta, 1e6);
+  const auto ghost = BuildAtomicProblem(mol, MakeCenterId(mol.View(), 2));
+  EXPECT_EQ(ghost.View().electrons, 0U);
+  auto stale = chosen.At(0);
+  stale.molecule[0] ^= 1;
+  EXPECT_THROW(SelectCenters(mol, {stale}), ArrayError);
+  EXPECT_THROW(SelectCenters(mol, {chosen.At(0), chosen.At(0)}), ArrayError);
+  EXPECT_THROW(SelectCenters(mol, "invalid-element"), BasisError);
+  EXPECT_EQ(SelectCenters(mol, "Xe").Size(), 0U);
+}
+
+TEST(MoleSelection, GatherAndZeroEmbedUseExplicitDomainsAndNoAllocation) {
+  using C = std::complex<double>;
+  const auto mol = Mole::Create()
+                       .Atom("O", 0, 0, 0)
+                       .Atom("H", 0, -1.43, 1.1)
+                       .Atom("H", 0, 1.43, 1.1)
+                       .Bohr()
+                       .Basis("sto-3g")
+                       .MaxMemory(32)
+                       .Build();
+  const auto rep = AoRepresentation::kSpherical;
+  const std::array<std::size_t, 3> selected{4, 0, 2};
+  const auto map = SelectAOs(
+      mol, {MakeAOIndex(mol.View(), rep, 4), MakeAOIndex(mol.View(), rep, 0),
+            MakeAOIndex(mol.View(), rep, 2)});
+  std::array<C, 49> raw{}, parent{};
+  std::array<C, 9> local{};
+  for (std::size_t i = 0; i < raw.size(); ++i) {
+    raw[i] = C(double(i) - 5, double(i % 11) + .3);
+  }
+  const NDArray<const C, 2> source(raw, {7, 7}, {-7, 1}, 42, true);
+  const auto destination = NDArray<C, 2>(local, {3, 3}).TransposeView({1, 0});
+  const auto resources = AcquireDefaultResources();
+  const auto allocations = resources->Stats().allocations;
+  map.GatherMatrixInto(map.ParentFrame(), source, destination);
+  for (std::size_t i = 0; i < 3; ++i) {
+    for (std::size_t j = 0; j < 3; ++j) {
+      EXPECT_EQ(destination.At({i, j}),
+                std::conj(raw[7 * (6 - selected[i]) + selected[j]]));
+    }
+  }
+  map.EmbedMatrixInto(map.LocalFrame(), destination.AsConst(),
+                      NDArray<C, 2>(parent, {7, 7}));
+  for (std::size_t i = 0; i < 7; ++i) {
+    for (std::size_t j = 0; j < 7; ++j) {
+      C expected{};
+      for (std::size_t a = 0; a < 3; ++a) {
+        for (std::size_t b = 0; b < 3; ++b) {
+          if (i == selected[a] && j == selected[b]) {
+            expected = std::conj(raw[7 * (6 - i) + j]);
+          }
+        }
+      }
+      EXPECT_EQ(parent[7 * i + j], expected);
+    }
+  }
+  std::array<C, 6> rows{};
+  std::array<C, 14> embedded{};
+  const NDArray<const C, 2> row_source(std::span(raw).first(14), {7, 2},
+                                       {-2, 1}, 12, true);
+  map.GatherRowsInto(map.ParentFrame(), row_source,
+                     NDArray<C, 2>(rows, {3, 2}));
+  map.EmbedRowsInto(map.LocalFrame(), NDArray<const C, 2>(rows, {3, 2}),
+                    NDArray<C, 2>(embedded, {7, 2}));
+  for (std::size_t i = 0; i < 3; ++i) {
+    for (std::size_t j = 0; j < 2; ++j) {
+      EXPECT_EQ(rows[2 * i + j], std::conj(raw[2 * (6 - selected[i]) + j]));
+      EXPECT_EQ(embedded[2 * selected[i] + j], rows[2 * i + j]);
+    }
+  }
+  EXPECT_EQ(resources->Stats().allocations, allocations);
+  const auto before_rows = rows;
+  EXPECT_THROW(
+      map.GatherRowsInto(map.ParentFrame(), row_source,
+                         NDArray<C, 2>(std::span(rows).first(4), {2, 2})),
+      ArrayError);
+  EXPECT_EQ(rows, before_rows);
+  const auto before = local;
+  EXPECT_THROW(map.GatherMatrixInto(map.LocalFrame(), source, destination),
+               ArrayError);
+  EXPECT_EQ(local, before);
+  EXPECT_THROW(
+      map.GatherMatrixInto(map.ParentFrame(), source,
+                           NDArray<C, 2>(std::span(raw).first(9), {3, 3})),
+      ArrayError);
+  std::array<std::size_t, 7> integers{};
+  auto* metadata = const_cast<std::size_t*>(map.Indices().data());
+  EXPECT_THROW(
+      map.GatherRowsInto(
+          map.ParentFrame(), NDArray<const std::size_t, 2>(integers, {7, 1}),
+          NDArray<std::size_t, 2>(std::span(metadata, 3), {3, 1})),
+      ArrayError);
+  EXPECT_TRUE(std::ranges::equal(map.Indices(), selected));
+  const auto empty = SelectAOs(mol, std::span<const AOIndex>{});
+  parent.fill(C{7});
+  empty.EmbedMatrixInto(empty.LocalFrame(),
+                        NDArray<const C, 2>(std::span<const C>{}, {0, 0}),
+                        NDArray<C, 2>(parent, {7, 7}));
+  EXPECT_EQ(parent, (std::array<C, 49>{}));
+}
+
+TEST(MoleFragment, PreservesRequestedOrderAndExplicitElectronicState) {
+  const auto fragment = [] {
+    const auto mol = Mole::Create()
+                         .Atom("O", 0, 0, 0)
+                         .Atom("H", 0, -1.43, 1.1)
+                         .Atom("H", 0, 1.43, 1.1)
+                         .Bohr()
+                         .Basis("sto-3g")
+                         .Charge(-1)
+                         .MaxMemory(32)
+                         .Build();
+    const auto centers = SelectCenters(
+        mol, {MakeCenterId(mol.View(), 2), MakeCenterId(mol.View(), 0)});
+    const auto negative =
+        MakeFragment(mol, centers, {0, -1, FragmentNuclei::kSelectedOnly});
+    const auto positive =
+        MakeFragment(mol, centers, {0, 1, FragmentNuclei::kSelectedOnly});
+    EXPECT_EQ(negative.Molecule().View().state_hash,
+              positive.Molecule().View().state_hash);
+    EXPECT_NE(negative.Identity(), positive.Identity());
+    return MakeFragment(mol, centers, {0, -1, FragmentNuclei::kSelectedOnly});
+  }();
+  const auto& child = fragment.Molecule();
+  ASSERT_EQ(child.NumAtoms(), 2U);
+  EXPECT_EQ(child.View().assignments[0].element, 1U);
+  EXPECT_EQ(child.View().assignments[1].element, 8U);
+  EXPECT_EQ(child.View().charge, 0);
+  EXPECT_EQ(child.View().electrons, 9U);
+  EXPECT_EQ(fragment.Spin(), -1);
+  EXPECT_EQ(fragment.Electrons(), (std::array<std::uint64_t, 2>{4, 5}));
+  EXPECT_EQ(fragment.ParentCenters()[0], 2U);
+  EXPECT_EQ(fragment.ParentCenters()[1], 0U);
+  const auto map = fragment.AOs();
+  EXPECT_EQ(map.LocalFrame(),
+            MakeAOFrame(child.View(), AoRepresentation::kSpherical));
+  const std::array<std::size_t, 6> expected{6, 0, 1, 2, 3, 4};
+  EXPECT_TRUE(std::ranges::equal(map.Indices(), expected));
+  EXPECT_EQ(fragment.ParentCenter(MakeCenterId(child.View(), 0)).index, 2U);
+}
+
+TEST(MoleFragment, GhostPolicySpinBoundariesAndFailureCleanup) {
+  const auto mol = Mole::Create()
+                       .Atom("H", 0, 0, 0)
+                       .Atom("H", 0, 0, 1.4)
+                       .Bohr()
+                       .Basis("sto-3g")
+                       .MaxMemory(1)
+                       .Build();
+  const auto centers = SelectCenters(mol, {MakeCenterId(mol.View(), 0)});
+  const auto fragment =
+      MakeFragment(mol, centers, {0, 1, FragmentNuclei::kGhostEnvironment});
+  ASSERT_EQ(fragment.Molecule().NumAtoms(), 2U);
+  EXPECT_EQ(fragment.Molecule().View().centers[0].charge, 1U);
+  EXPECT_EQ(fragment.Molecule().View().centers[1].charge, 0U);
+  EXPECT_EQ(mol.View().centers[1].charge, 1U);
+  EXPECT_EQ(SelectAtoms(fragment.Molecule(), "H").Size(), 1U);
+  EXPECT_EQ(SelectCenters(fragment.Molecule(), "H").Size(), 2U);
+  EXPECT_EQ(fragment.AOs().LocalFrame(), fragment.AOs().ParentFrame());
+  EXPECT_THROW(
+      MakeFragment(mol, centers, {0, 0, FragmentNuclei::kSelectedOnly}),
+      ArrayError);
+  EXPECT_THROW(MakeFragment(mol, centers,
+                            {0, std::numeric_limits<int>::min(),
+                             FragmentNuclei::kSelectedOnly}),
+               ArrayError);
+  EXPECT_THROW(
+      MakeFragment(mol, centers, {0, 1, static_cast<FragmentNuclei>(255)}),
+      ArrayError);
+  const auto empty = SelectCenters(mol, std::span<const CenterId>{});
+  EXPECT_THROW(MakeFragment(mol, empty, {0, 0, FragmentNuclei::kSelectedOnly}),
+               ArrayError);
+  const auto basis_only =
+      MakeFragment(mol, empty, {0, 0, FragmentNuclei::kGhostEnvironment});
+  EXPECT_EQ(basis_only.Molecule().View().electrons, 0U);
+  EXPECT_EQ(basis_only.Electrons(), (std::array<std::uint64_t, 2>{0, 0}));
+  const auto huge = MakeFragment(mol, centers,
+                                 {std::numeric_limits<std::int64_t>::min(), 1,
+                                  FragmentNuclei::kSelectedOnly});
+  EXPECT_EQ(huge.Electrons(),
+            (std::array<std::uint64_t, 2>{(std::uint64_t{1} << 62) + 1,
+                                          std::uint64_t{1} << 62}));
+  const auto spin_min =
+      MakeFragment(mol, centers,
+                   {-2147483647LL, std::numeric_limits<int>::min(),
+                    FragmentNuclei::kSelectedOnly});
+  EXPECT_EQ(spin_min.Electrons(),
+            (std::array<std::uint64_t, 2>{0, std::uint64_t{1} << 31}));
+  const auto resources = AcquireDefaultResources();
+  {
+    const auto available = mol.ResourceOwner()->AvailableBytes();
+    ASSERT_GT(available, 64U);
+    auto reserve =
+        Buffer<std::byte>::Create(mol.GetAllocator(), available - 64);
+    ASSERT_TRUE(reserve);
+    const auto before = resources->Stats().live_bytes;
+    EXPECT_THROW(
+        MakeFragment(mol, centers, {0, 1, FragmentNuclei::kSelectedOnly}),
+        std::bad_alloc);
+    EXPECT_EQ(resources->Stats().live_bytes, before);
+  }
+  const auto retry =
+      MakeFragment(mol, centers, {0, 1, FragmentNuclei::kSelectedOnly});
+  EXPECT_EQ(retry.Molecule().View().electrons, 1U);
+}
+
+#if defined(AUTOQC_TEST_LIBCINT)
+template <class T>
+void CheckFragmentBasisMap(const Mole& parent, const MoleFragment& fragment,
+                           AoRepresentation representation) {
+  const auto& child = fragment.Molecule();
+  const auto n = parent.NumAOs(representation),
+             m = child.NumAOs(representation);
+  const auto map = fragment.AOs(representation);
+  GtoRequest request(GtoBackend::kLibcint, GtoOperator::kOverlap,
+                     representation);
+  request.memory_mode = GtoMemoryMode::kAllowExternal;
+  auto data = GtoAllocate<T>(parent.GetAllocator(), n * n + 2 * m * m);
+  const NDArray<T, 2> ps(data.Span().first(n * n), {n, n});
+  const NDArray<T, 2> cs(data.Span().subspan(n * n, m * m), {m, m});
+  const NDArray<T, 2> gathered(data.Span().last(m * m), {m, m});
+  CrossOverlapInto(parent.View(), parent.View(), request, ps,
+                   parent.GetAllocator());
+  CrossOverlapInto(child.View(), child.View(), request, cs,
+                   parent.GetAllocator());
+  map.GatherMatrixInto(map.ParentFrame(), ps.AsConst(), gathered);
+  for (std::size_t i = 0; i < m * m; ++i) {
+    EXPECT_LT(std::abs(cs.Storage()[i] - gathered.Storage()[i]), 1e-11);
+  }
+  request.op = GtoOperator::kNuclear;
+  Runtime runtime;
+  ExecutionContext context(runtime);
+  {
+    const GtoPlan plan(request, parent.View(), GtoSymmetry::kS1,
+                       parent.GetAllocator());
+    plan.Into(parent.View(), ps.AsDynamic(), parent.GetAllocator(), context);
+  }
+  {
+    const GtoPlan plan(request, child.View(), GtoSymmetry::kS1,
+                       parent.GetAllocator());
+    plan.Into(child.View(), cs.AsDynamic(), parent.GetAllocator(), context);
+  }
+  map.GatherMatrixInto(map.ParentFrame(), ps.AsConst(), gathered);
+  double difference = 0;
+  for (std::size_t i = 0; i < m * m; ++i) {
+    difference =
+        std::max(difference, std::abs(cs.Storage()[i] - gathered.Storage()[i]));
+  }
+  EXPECT_GT(difference,
+            1e-4);  // Removed H potential is not an AO-only selection.
+  context.Close();
+}
+TEST(MoleFragment, OverlapMapsExactlyAndNuclearPolicyChangesTheOperator) {
+  const auto parent = Mole::Create()
+                          .Atom("O", 0, 0, 0)
+                          .Atom("H", 0, -1.43, 1.1)
+                          .GhostAtom("H", 0, 1.43, 1.1)
+                          .Bohr()
+                          .Basis("cc-pvdz", 1)
+                          .BasisForAtom(1, "sto-3g")
+                          .Nucleus(0, NuclearModel::kGaussian, 1e6)
+                          .MaxMemory(32)
+                          .Build();
+  const auto centers = SelectCenters(
+      parent, {MakeCenterId(parent.View(), 2), MakeCenterId(parent.View(), 0)});
+  for (const auto policy :
+       {FragmentNuclei::kSelectedOnly, FragmentNuclei::kGhostEnvironment}) {
+    const auto fragment = MakeFragment(parent, centers, {0, 2, policy});
+    EXPECT_EQ(fragment.Molecule()
+                  .View()
+                  .centers[policy == FragmentNuclei::kSelectedOnly ? 1 : 0]
+                  .model,
+              NuclearModel::kGaussian);
+    for (const auto rep :
+         {AoRepresentation::kCartesian, AoRepresentation::kSpherical}) {
+      CheckFragmentBasisMap<double>(parent, fragment, rep);
+    }
+    CheckFragmentBasisMap<std::complex<double>>(parent, fragment,
+                                                AoRepresentation::kSpinor);
+  }
+}
+#endif
+
+TEST(MoleFluent, MemoryPolicyIsConstexprSharedAndNotScientificIdentity) {
+  const auto process = AcquireDefaultResources();
+  const auto before = process->Stats().live_bytes;
+  {
+    const auto small = kSmallMemory.Build();
+    const auto large = kSmallMemory.MaxMemory(2).Build();
+    EXPECT_EQ(small.MaxMemory(), 1U);
+    EXPECT_EQ(small.MaxMemoryBytes(), 1000000U);
+    EXPECT_EQ(small.View().max_memory, 1U);
+    EXPECT_EQ(small.View().state_hash, large.View().state_hash);
+    EXPECT_EQ(small.View().layout_hash, large.View().layout_hash);
+    EXPECT_FALSE(Buffer<std::byte>::Create(small.GetAllocator(), 1000000));
+    auto data = Buffer<std::byte>::Create(small.GetAllocator(), 900000);
+    ASSERT_TRUE(data);
+    EXPECT_FALSE(Buffer<std::byte>::Create(small.GetAllocator(), 200000));
+    auto independent = Buffer<std::byte>::Create(large.GetAllocator(), 1200000);
+    ASSERT_TRUE(independent);
+    const auto changed =
+        small.WithGeometry(small.View().centers, LengthUnit::kBohr);
+    EXPECT_EQ(changed.MaxMemory(), 1U);
+    EXPECT_EQ(changed.GetAllocator(), small.GetAllocator());
+    EXPECT_FALSE(Buffer<std::byte>::Create(changed.GetAllocator(), 200000));
+  }
+  EXPECT_EQ(process->Stats().live_bytes, before);
+  {
+    std::shared_ptr<const MoleOwner> owner;
+    auto data = [&] {
+      const auto temporary = kSmallMemory.Build();
+      owner = temporary.ResourceOwner();
+      return Buffer<std::byte>::Create(temporary.GetAllocator(), 10000);
+    }();
+    ASSERT_TRUE(data);
+    data.Value().Span()[0] = std::byte{42};
+    EXPECT_EQ(data.Value().Span()[0], std::byte{42});
+  }
+  EXPECT_EQ(process->Stats().live_bytes, before);
+  EXPECT_THROW(kSmallMemory.MaxMemory(0).Build(), ArrayError);
+  EXPECT_THROW(kSmallMemory.MaxMemory(std::numeric_limits<std::size_t>::max()),
+               ArrayError);
+  EXPECT_EQ(process->Stats().live_bytes, before);
+}
 
 TEST(MoleFluent, NamedVersionsAndMixedOverridesAreOrderIndependent) {
   const auto mol = kWaterDefinition.Build();
@@ -817,7 +1335,7 @@ static MoleInput DynamicInput(ExecutionContext& context, Allocator allocator) {
       NuclearCenter{{.1, .3, -.4}, 1, NuclearModel::kGaussian, 2.5},
       NuclearCenter{{-.7, .4, .2}, 0, NuclearModel::kPoint, 0}};
   const Mole molecule(assignments, bases, nuclei, -1, LengthUnit::kAngstrom,
-                      allocator);
+                      allocator, 17);
   const auto view = molecule.View();
   return MoleInput::Broadcast(context, &view, 0, allocator, 1 << 20);
 }
@@ -829,6 +1347,7 @@ TEST(MoleInput, OwnsDynamicMixedGhostGaussianData) {
     const auto input = DynamicInput(context, budget.GetAllocator());
     const auto view = input.View();
     EXPECT_EQ(view.bases.size(), 2);
+    EXPECT_EQ(view.max_memory, 17U);
     EXPECT_EQ(view.electrons, 2);
     EXPECT_EQ(view.charge, -1);
     EXPECT_EQ(view.centers[1].charge, 0);
@@ -868,6 +1387,24 @@ TEST(MoleInput, OwnsDynamicMixedGhostGaussianData) {
   context.Close();
   runtime.Shutdown();
 }
+TEST(MoleInput, EmbeddedPayloadRejectsMalformedStorageBeforeDecode) {
+  BudgetAllocator budget(SystemAllocator());
+  {
+    MoleInput::Payload payload;
+    payload.header = {0x4151434d, 2, 1, 1, 1, 1, 1, 0};
+    EXPECT_THROW(
+        (MoleInput(std::move(payload), budget.GetAllocator(), 1 << 20)),
+        ArrayError);
+    EXPECT_EQ(budget.Stats().allocations, 0U);
+    payload.header[2] = std::numeric_limits<std::uint64_t>::max();
+    EXPECT_THROW(
+        (MoleInput(std::move(payload), budget.GetAllocator(), 1 << 20)),
+        ArrayError);
+    EXPECT_EQ(budget.Stats().allocations, 0U);
+  }
+  EXPECT_EQ(budget.Stats().live_bytes, 0U);
+}
+
 #if defined(AUTOQC_USE_HDF5)
 class InputTestPath {
  public:
@@ -890,6 +1427,28 @@ class InputTestPath {
  private:
   std::array<char, 128> path_{};
 };
+#if defined(AUTOQC_TEST_SDK) && !defined(AUTOQC_TEST_MPI)
+TEST(MoleInput, NuclearOnlyAndFloatingBasisHdfRoundTrip) {
+  Runtime runtime;
+  ExecutionContext context(runtime);
+  for (bool bare : {false, true}) {
+    InputTestPath path;
+    const auto mol = bare ? Mole::Create().Nucleus("He", 0, 0, 0).Build()
+                          : kIndependentNuclearDefinition.Build();
+    HdfFile file(context, mol.GetAllocator(), path.Get(),
+                 HdfFileMode::kCreateExclusive);
+    MoleInput::Write(file, mol.View(), mol.GetAllocator(), 1 << 20, 32);
+    const auto restored =
+        MoleInput::Read(file, mol.GetAllocator(), 1 << 20, 32);
+    EXPECT_EQ(restored.View().state_hash, mol.View().state_hash);
+    EXPECT_FALSE(restored.View().assignments[0].HasBasis());
+    EXPECT_EQ(restored.View().layout.counts.nao[1], bare ? 0U : 2U);
+    file.Close();
+  }
+  context.Close();
+  runtime.Shutdown();
+}
+#endif
 TEST(MoleInput, CompleteInputHdfRoundTripAfterSourceDestruction) {
   Runtime runtime;
   ExecutionContext context(runtime);
@@ -919,6 +1478,7 @@ TEST(MoleInput, CompleteInputHdfRoundTripAfterSourceDestruction) {
         MoleInput::Read(file, budget.GetAllocator(), 1 << 20, 16);
     file.Close();
     EXPECT_EQ(restored.View().state_hash, state);
+    EXPECT_EQ(restored.View().max_memory, 17U);
     EXPECT_EQ(restored.View().layout_hash, layout);
     EXPECT_EQ(restored.View().bases[0].identity.source_hash,
               BasisSourceHash(kText));
@@ -930,6 +1490,64 @@ TEST(MoleInput, CompleteInputHdfRoundTripAfterSourceDestruction) {
   context.Close();
   runtime.Shutdown();
 }
+TEST(MoleInput, LegacyVersionOneUsesDefaultMemoryPolicy) {
+  Runtime runtime;
+  ExecutionContext context(runtime);
+  InputTestPath current_path, legacy_path;
+  const auto allocator = SystemAllocator();
+  const auto source = DynamicInput(context, allocator);
+  std::array<std::uint64_t, 8> header{};
+  Buffer<std::uint64_t> words;
+  Buffer<double> values;
+  {
+    HdfFile file(context, allocator, current_path.Get(),
+                 HdfFileMode::kCreateExclusive);
+    MoleInput::Write(file, source.View(), allocator, 1 << 20, 32);
+    IOPlan<std::uint64_t, 1> word_io(allocator, 32);
+    IOPlan<double, 1> value_io(allocator, 32);
+    ReadMoleInputField(file, "mole_header", std::span(header), word_io);
+    auto word_data = file.Open<std::uint64_t, 1>("mole_words");
+    auto value_data = file.Open<double, 1>("mole_values");
+    words = MoleInputBuffer<std::uint64_t>(allocator,
+                                           word_data.Describe().shape[0]);
+    values = MoleInputBuffer<double>(allocator, value_data.Describe().shape[0]);
+    word_data.ReadBlockInto(
+        {0}, NDArray<std::uint64_t, 1>(words.Span(), {words.Size()}), word_io);
+    value_data.ReadBlockInto(
+        {0}, NDArray<double, 1>(values.Span(), {values.Size()}), value_io);
+    word_data.Close();
+    value_data.Close();
+    file.Close();
+  }
+  ASSERT_EQ(header[1], 2U);
+  header[1] = 1;
+  for (std::size_t i = 8; i + 1 < words.Size(); ++i) {
+    words.Span()[i] = words.Span()[i + 1];
+  }
+  {
+    HdfFile file(context, allocator, legacy_path.Get(),
+                 HdfFileMode::kCreateExclusive);
+    IOPlan<std::uint64_t, 1> word_io(allocator, 32);
+    IOPlan<double, 1> value_io(allocator, 32);
+    WriteMoleInputField(file, "mole_header", std::span(header), word_io);
+    WriteMoleInputField(file, "mole_words",
+                        words.Span().first(words.Size() - 1), word_io);
+    WriteMoleInputField(file, "mole_values", values.Span(), value_io);
+    std::array<std::uint64_t, 1> complete{1};
+    WriteMoleInputField(file, "mole_complete", std::span(complete), word_io);
+    file.Close();
+  }
+  {
+    HdfFile file(context, allocator, legacy_path.Get(), HdfFileMode::kReadOnly);
+    const auto restored = MoleInput::Read(file, allocator, 1 << 20, 32);
+    EXPECT_EQ(restored.View().state_hash, source.View().state_hash);
+    EXPECT_EQ(restored.View().max_memory, kDefaultMoleMaxMemory);
+    file.Close();
+  }
+  context.Close();
+  runtime.Shutdown();
+}
+
 static void Corrupt(HdfFile& file, const char* name, std::size_t offset,
                     std::uint64_t value) {
   auto data = file.Open<std::uint64_t, 1>(name);
@@ -960,17 +1578,17 @@ TEST(MoleInput, RejectsOversizedCorruptAndIncompleteDataWithoutLeaks) {
         Corrupt(file, "mole_complete", 0, 0);
       }
       if (damage == 3) {
-        Corrupt(file, "mole_words", 8, 119);
+        Corrupt(file, "mole_words", 9, 119);
       }
       if (damage == 4) {
         Corrupt(file, "mole_words", 0, 0);
       }
       if (damage == 5) {
-        Corrupt(file, "mole_words", 16,
+        Corrupt(file, "mole_words", 17,
                 std::numeric_limits<std::uint64_t>::max());
       }
       if (damage == 6) {
-        Corrupt(file, "mole_words", 37,
+        Corrupt(file, "mole_words", 38,
                 std::numeric_limits<std::uint64_t>::max());
       }
       if (damage == 7) {
@@ -1008,6 +1626,10 @@ static_assert(SpinorAngularSize(3, 3) == 6);
 static_assert(SpinorAngularSize(3, -4) == 8);
 static_assert(LabelSpinor(1, 0).kappa == 1 && LabelSpinor(1, 0).two_mj == -1);
 static_assert(LabelSpinor(1, 2).kappa == -2 && LabelSpinor(1, 2).two_mj == -3);
+static_assert(TimeReverseSpinor(0, 0).index == 1 &&
+              TimeReverseSpinor(0, 0).phase == -1);
+static_assert(TimeReverseSpinor(1, 2).index == 5 &&
+              TimeReverseSpinor(1, 2).phase == 1);
 static_assert(CartesianPowers(2, 1) == std::array<std::uint32_t, 3>{1, 1, 0});
 
 TEST(GtoMath, AnalyticSPrimitiveAndContractedRadialNorm) {
@@ -1095,6 +1717,20 @@ TEST(GtoMath, SpinorUnitaryBranchesAndPhases) {
         std::span(data).first(2 * ns * n), {2 * ns, n});
     SphericalToSpinorInto(l, transform);
     for (std::size_t i = 0; i < n; ++i) {
+      const auto partner = TimeReverseSpinor(l, i);
+      const auto twice = TimeReverseSpinor(l, partner.index);
+      EXPECT_EQ(twice.index, i);
+      EXPECT_EQ(twice.phase * partner.phase, -1);
+      for (std::size_t r = 0; r < ns; ++r) {
+        EXPECT_NEAR(
+            std::abs(-std::conj(transform.At({ns + r, i})) -
+                     double(partner.phase) * transform.At({r, partner.index})),
+            0, 1e-14);
+        EXPECT_NEAR(std::abs(std::conj(transform.At({r, i})) -
+                             double(partner.phase) *
+                                 transform.At({ns + r, partner.index})),
+                    0, 1e-14);
+      }
       for (std::size_t j = 0; j < n; ++j) {
         std::complex<double> inner{};
         for (std::size_t r = 0; r < 2 * ns; ++r) {
@@ -1118,6 +1754,17 @@ TEST(GtoMath, SpinorUnitaryBranchesAndPhases) {
           EXPECT_EQ(partial.At({i, j}), transform.At({i, j}));
         }
       }
+      for (std::size_t j = 0; j < branch; ++j) {
+        EXPECT_EQ(TimeReverseSpinor(l, j, static_cast<int>(l)).index,
+                  TimeReverseSpinor(l, j).index);
+      }
+    }
+    const auto lower = 2 * static_cast<std::size_t>(l);
+    for (std::size_t j = lower; j < n; ++j) {
+      const auto selected =
+          TimeReverseSpinor(l, j - lower, -static_cast<int>(l) - 1);
+      EXPECT_EQ(selected.index + lower, TimeReverseSpinor(l, j).index);
+      EXPECT_EQ(selected.phase, TimeReverseSpinor(l, j).phase);
     }
   }
 }
@@ -1129,8 +1776,256 @@ TEST(GtoMath, RejectsZeroNormWrongShapeAndInvalidBranch) {
   EXPECT_THROW(NormalizeRadialCoefficientsInto(basis.Value().View(), 0, output),
                ArrayError);
   EXPECT_THROW(SpinorAngularSize(1, 2), ArrayError);
+  EXPECT_THROW(TimeReverseSpinor(1, 6), ArrayError);
+  EXPECT_THROW(TimeReverseSpinor(1, 0, 2), ArrayError);
   EXPECT_THROW(CartesianToSphericalInto(2, NDArray<double, 2>(output, {1, 2})),
                ArrayError);
+}
+
+TEST(GtoMath, SpinorKramersOrderAndPhysicalTimeEvenIntegrals) {
+  BudgetAllocator budget(SystemAllocator());
+  auto basis = BasisData::ParseNwchem(
+      "BASIS SPHERICAL\nHe S\n.5 1\nHe P\n.7 1 .2\n1.2 .3 1\nHe D\n.8 1\nEND",
+      "kramers", budget.GetAllocator());
+  ASSERT_TRUE(basis);
+  const std::array bases{basis.Value().View()};
+  const std::array assignments{CenterBasis{2, 0}, CenterBasis{2, 0}};
+  const std::array centers{
+      NuclearCenter{{.1, -.2, .3}, 2, NuclearModel::kPoint, 0},
+      NuclearCenter{{.8, .4, -.5}, 2, NuclearModel::kPoint, 0}};
+  const Mole molecule(assignments, bases, centers, 0, LengthUnit::kBohr,
+                      budget.GetAllocator());
+  std::array<std::size_t, 48> order{};
+  const auto allocations = budget.Stats().allocations;
+  SpinorKramersOrderInto(molecule.View(), order);
+  EXPECT_EQ(budget.Stats().allocations, allocations);
+  // Independent explicit enumeration of s, two p contractions, and d.
+  const std::array<std::size_t, 12> first{1,  2,  4,  6,  8,  10,
+                                          12, 15, 17, 19, 21, 23};
+  const std::array<std::size_t, 12> second{0,  3,  7,  5,  9,  13,
+                                           11, 16, 14, 22, 20, 18};
+  for (std::size_t atom = 0; atom < 2; ++atom) {
+    for (std::size_t i = 0; i < 12; ++i) {
+      EXPECT_EQ(order[atom * 12 + i], atom * 24 + first[i]);
+      EXPECT_EQ(order[24 + atom * 12 + i], atom * 24 + second[i]);
+    }
+  }
+  std::array<std::size_t, 96> rkb_order{};
+  SpinorKramersOrderInto(molecule.View(), rkb_order, AOFrameLayout::kRkb);
+  EXPECT_EQ(budget.Stats().allocations, allocations);
+  for (std::size_t atom = 0; atom < 2; ++atom) {
+    for (std::size_t i = 0; i < 12; ++i) {
+      const auto column = atom * 12 + i, offset = atom * 24;
+      EXPECT_EQ(rkb_order[column], offset + first[i]);
+      EXPECT_EQ(rkb_order[24 + column], 48 + offset + first[i]);
+      EXPECT_EQ(rkb_order[48 + column], offset + second[i]);
+      EXPECT_EQ(rkb_order[72 + column], 48 + offset + second[i]);
+    }
+  }
+  const auto saved_rkb = rkb_order;
+  EXPECT_THROW(SpinorKramersOrderInto(molecule.View(), rkb_order,
+                                      AOFrameLayout::kSpinStacked),
+               ArrayError);
+  EXPECT_THROW(
+      SpinorKramersOrderInto(molecule.View(), std::span(rkb_order).first(95),
+                             AOFrameLayout::kRkb),
+      ArrayError);
+  EXPECT_EQ(rkb_order, saved_rkb);
+  const auto saved = order;
+  EXPECT_THROW(
+      SpinorKramersOrderInto(molecule.View(), std::span(order).first(47)),
+      ArrayError);
+  auto malformed = molecule.View();
+  malformed.layout.counts.nao[2] += 2;
+  EXPECT_THROW(SpinorKramersOrderInto(malformed, order), ArrayError);
+  malformed = molecule.View();
+  malformed.layout.ao_loc[2] = std::span(order).first(7);
+  EXPECT_THROW(SpinorKramersOrderInto(malformed, order), ArrayError);
+  EXPECT_EQ(order, saved);
+#ifdef AUTOQC_TEST_LIBCINT
+  std::array<std::complex<double>, 48 * 48> native{}, paired{};
+  std::array<std::complex<double>, 96 * 96> rkb_h{}, rkb_s{}, rkb_paired{};
+  constexpr double kSmallScale = 1 / (2 * 137.035999084);
+
+#ifdef AUTOQC_USE_ZQUATEV
+  std::array<std::complex<double>, 48 * 48> native_s{}, paired_s{};
+#endif
+  const NDArray<std::complex<double>, 2> raw(native, {48, 48}),
+      transformed(paired, {48, 48});
+  Runtime runtime;
+  ExecutionContext serial(runtime);
+  double maximum_imaginary = 0;
+  for (auto op :
+       {GtoOperator::kOverlap, GtoOperator::kKinetic, GtoOperator::kNuclear,
+        GtoOperator::kSmallOverlap, GtoOperator::kSmallNuclear}) {
+    GtoRequest request{GtoBackend::kLibcint, op, AoRepresentation::kSpinor};
+    request.memory_mode = GtoMemoryMode::kAllowExternal;
+    const GtoPlan plan(request, molecule.View(), GtoSymmetry::kS1,
+                       budget.GetAllocator());
+    plan.Into(molecule.View(), raw.AsDynamic(), budget.GetAllocator(), serial);
+    for (std::size_t i = 0; i < 48; ++i) {
+      for (std::size_t j = 0; j < 48; ++j) {
+        const auto value = raw.At({i, j});
+        if (op == GtoOperator::kOverlap) {
+          rkb_s[i * 96 + j] = value;
+        } else if (op == GtoOperator::kSmallOverlap) {
+          rkb_s[(i + 48) * 96 + j + 48] = kSmallScale * kSmallScale * value;
+          rkb_h[i * 96 + j + 48] = .5 * value;
+          rkb_h[(i + 48) * 96 + j] = .5 * value;
+          rkb_h[(i + 48) * 96 + j + 48] = -.5 * value;
+        } else if (op == GtoOperator::kNuclear) {
+          rkb_h[i * 96 + j] = value;
+        } else if (op == GtoOperator::kSmallNuclear) {
+          rkb_h[(i + 48) * 96 + j + 48] += kSmallScale * kSmallScale * value;
+        }
+        transformed.At({i, j}) = raw.At({order[i], order[j]});
+        maximum_imaginary =
+            std::max(maximum_imaginary, std::abs(raw.At({i, j}).imag()));
+      }
+    }
+    EXPECT_NO_THROW(KramersCheckHermitian(
+        transformed.AsConst(), 512 * std::numeric_limits<double>::epsilon()));
+#ifdef AUTOQC_USE_ZQUATEV
+    if (op == GtoOperator::kOverlap) {
+      native_s = native;
+      paired_s = paired;
+    }
+#endif
+  }
+  EXPECT_GT(maximum_imaginary, 1e-5);
+  for (const auto& matrix : {std::span(rkb_s), std::span(rkb_h)}) {
+    for (std::size_t i = 0; i < 96; ++i) {
+      for (std::size_t j = 0; j < 96; ++j) {
+        rkb_paired[i * 96 + j] = matrix[rkb_order[i] * 96 + rkb_order[j]];
+      }
+    }
+    EXPECT_NO_THROW(KramersCheckHermitian(
+        {rkb_paired, {96, 96}}, 512 * std::numeric_limits<double>::epsilon()));
+  }
+
+#ifdef AUTOQC_USE_ZQUATEV
+  // Last operator is W=<sigma.p chi|V|sigma.p chi>, including complex SOC.
+  const auto needed = KramersGeneralizedEighWorkspace(48);
+  auto scratch = Buffer<std::complex<double>>::Create(budget.GetAllocator(),
+                                                      needed.controlled.scalar);
+  auto real =
+      Buffer<double>::Create(budget.GetAllocator(), needed.controlled.real);
+  ASSERT_TRUE(scratch);
+  ASSERT_TRUE(real);
+  std::array<std::complex<double>, 48 * 48> coefficients{}, native_c{}, sc{};
+  std::array<double, 24> eigen{};
+  const auto solved = KramersGeneralizedEighInto(
+      transformed.AsConst(), {paired_s, {48, 48}}, {eigen, {24}},
+      {coefficients, {48, 48}},
+      {scratch.Value().Span(), real.Value().Span(), {}}, 1e-12, needed.Bytes());
+  ASSERT_EQ(solved.info, 0);
+  ASSERT_EQ(solved.rank, 48U);
+  for (std::size_t i = 0; i < 48; ++i) {
+    for (std::size_t j = 0; j < 48; ++j) {
+      native_c[order[i] * 48 + j] = coefficients[i * 48 + j];
+    }
+  }
+  double residual = 0, metric_defect = 0;
+  for (std::size_t i = 0; i < 48; ++i) {
+    for (std::size_t j = 0; j < 48; ++j) {
+      std::complex<double> hc{};
+      for (std::size_t k = 0; k < 48; ++k) {
+        hc += native[i * 48 + k] * native_c[k * 48 + j];
+        sc[i * 48 + j] += native_s[i * 48 + k] * native_c[k * 48 + j];
+      }
+      residual =
+          std::max(residual, std::abs(hc - eigen[j % 24] * sc[i * 48 + j]));
+    }
+  }
+  for (std::size_t i = 0; i < 48; ++i) {
+    for (std::size_t j = 0; j < 48; ++j) {
+      std::complex<double> gram{};
+      for (std::size_t k = 0; k < 48; ++k) {
+        gram += std::conj(native_c[k * 48 + i]) * sc[k * 48 + j];
+      }
+      metric_defect = std::max(metric_defect, std::abs(gram - double(i == j)));
+    }
+  }
+  EXPECT_LT(residual, 1e-9);
+  EXPECT_LT(metric_defect, 1e-10);
+  msg::println("libcint Kramers AO solve rank={} residual={:.3e} metric={:.3e}",
+               solved.rank, residual, metric_defect);
+  // Independent PySCF 2.14/scipy full complex RKB generalized spectrum.
+  const std::array<double, 48> rkb_reference{
+      -37569.63851195031,    -37569.336294979745,   -37567.563573579238,
+      -37566.851541068012,   -37566.848823329499,   -37565.867521697372,
+      -37564.83634801751,    -37564.718849015895,   -37564.718363497559,
+      -37564.504822502138,   -37564.104808299431,   -37563.996995796282,
+      -37563.611009865912,   -37563.505663853648,   -37563.457406553112,
+      -37562.802562119359,   -37562.738652703265,   -37562.664135185361,
+      -37562.024007397165,   -37561.713991585711,   -37561.680813933679,
+      -37561.070677665513,   -37560.357703507136,   -37560.307483694982,
+      -3.578495974435699,    -2.1493406042926666,   -1.5124669253646148,
+      -1.5123770375242269,   -0.97052383408986809,  -0.56706156909850614,
+      -0.54842417334601734,  -0.54836841015094551,  -0.41766416487606856,
+      -0.093287934063905273, -0.093192695130362033, 0.47248930398573735,
+      0.51960845414415713,   0.51969697103595724,   0.87125104505781403,
+      0.87133112208160057,   1.2120281873828409,    1.2121841941308473,
+      1.3135606083547,       1.8200638218194418,    1.820183017903001,
+      2.045441299550018,     2.045581081755016,     3.3872264913690313};
+  std::array<std::complex<double>, 96 * 96> rkb_metric{}, rkb_c{}, rkb_sc{};
+  for (std::size_t i = 0; i < 96; ++i) {
+    for (std::size_t j = 0; j < 96; ++j) {
+      rkb_metric[i * 96 + j] = rkb_s[rkb_order[i] * 96 + rkb_order[j]];
+    }
+  }
+  const auto rkb_needed = KramersGeneralizedEighWorkspace(96);
+  auto rkb_scratch = Buffer<std::complex<double>>::Create(
+      budget.GetAllocator(), rkb_needed.controlled.scalar);
+  auto rkb_real =
+      Buffer<double>::Create(budget.GetAllocator(), rkb_needed.controlled.real);
+  ASSERT_TRUE(rkb_scratch);
+  ASSERT_TRUE(rkb_real);
+  std::array<double, 48> rkb_eigen{};
+  const auto rkb_solved = KramersGeneralizedEighInto(
+      {rkb_paired, {96, 96}}, {rkb_metric, {96, 96}}, {rkb_eigen, {48}},
+      {rkb_c, {96, 96}},
+      {rkb_scratch.Value().Span(), rkb_real.Value().Span(), {}});
+  ASSERT_EQ(rkb_solved.info, 0);
+  ASSERT_EQ(rkb_solved.rank, 96U);
+  double spectrum_error = 0, rkb_residual = 0, rkb_gram = 0;
+  for (std::size_t j = 0; j < 48; ++j) {
+    spectrum_error =
+        std::max(spectrum_error, std::abs(rkb_eigen[j] - rkb_reference[j]));
+  }
+  for (std::size_t i = 0; i < 96; ++i) {
+    for (std::size_t j = 0; j < 96; ++j) {
+      std::complex<double> hc{};
+      for (std::size_t k = 0; k < 96; ++k) {
+        hc += rkb_h[rkb_order[i] * 96 + rkb_order[k]] * rkb_c[k * 96 + j];
+        rkb_sc[i * 96 + j] +=
+            rkb_s[rkb_order[i] * 96 + rkb_order[k]] * rkb_c[k * 96 + j];
+      }
+      rkb_residual = std::max(
+          rkb_residual, std::abs(hc - rkb_eigen[j % 48] * rkb_sc[i * 96 + j]));
+    }
+  }
+  for (std::size_t i = 0; i < 96; ++i) {
+    for (std::size_t j = 0; j < 96; ++j) {
+      std::complex<double> gram{};
+      for (std::size_t k = 0; k < 96; ++k) {
+        gram += std::conj(rkb_c[k * 96 + i]) * rkb_sc[k * 96 + j];
+      }
+      rkb_gram = std::max(rkb_gram, std::abs(gram - double(i == j)));
+    }
+  }
+  EXPECT_LT(spectrum_error, 1e-8);
+  EXPECT_LT(rkb_residual, 1e-8);
+  EXPECT_LT(rkb_gram, 1e-9);
+  msg::println(
+      "libcint RKB Kramers rank={} spectrum={:.3e} residual={:.3e} "
+      "metric={:.3e}",
+      rkb_solved.rank, spectrum_error, rkb_residual, rkb_gram);
+
+#endif
+  serial.Close();
+  runtime.Shutdown();
+#endif
 }
 }  // namespace autoqc
 
@@ -1157,6 +2052,15 @@ TEST(GtoMath, NormalizationScaleAndAliasFailuresAreExplicit) {
 }  // namespace autoqc
 #endif
 
+#if !defined(AUTOQC_TEST_MPI) && \
+    (defined(AUTOQC_TEST_DEFAULT_GTO) || defined(AUTOQC_TEST_MD))
+namespace autoqc {
+static std::size_t Pair(std::size_t i, std::size_t j) {
+  return i >= j ? i * (i + 1) / 2 + j : j * (j + 1) / 2 + i;
+}
+}  // namespace autoqc
+#endif
+
 #if !defined(AUTOQC_TEST_MPI) && defined(AUTOQC_TEST_DEFAULT_GTO)
 // gto tensor
 namespace autoqc {
@@ -1165,9 +2069,6 @@ static GtoRequest TensorRequest(GtoOperator op,
   GtoRequest request{kGtoBackend, op, representation};
   request.memory_mode = GtoMemoryMode::kAllowExternal;
   return request;
-}
-static std::size_t Pair(std::size_t i, std::size_t j) {
-  return i >= j ? i * (i + 1) / 2 + j : j * (j + 1) / 2 + i;
 }
 TEST(GtoTensor, DensePackedParallelAndResourceLifetime) {
   BudgetAllocator budget(SystemAllocator());
@@ -1707,6 +2608,192 @@ namespace autoqc {
 static_assert(!std::is_default_constructible_v<GtoRequest>);
 static_assert(!std::is_constructible_v<GtoEngine, GtoPlan&&,
                                        std::span<const MoleView>, Allocator>);
+
+TEST(GtoIntegrals, WholePlanStreamsBoundedShellBatches) {
+  const auto allocator = SystemAllocator();
+  auto parsed = BasisData::ParseNwchem(
+      "BASIS SPHERICAL\nHe S\n.5 1 .2\n1.1 .3 1\nHe P\n.7 1\n"
+      "He D\n1.2 1\nEND",
+      "bounded shells", allocator);
+  ASSERT_TRUE(parsed);
+  const std::array bases{parsed.Value().View()};
+  const std::array assignments{CenterBasis{2, 0}};
+  const std::array centers{
+      NuclearCenter{{.1, -.2, .3}, 2, NuclearModel::kPoint, 0}};
+  const Mole molecule(assignments, bases, centers, 0, LengthUnit::kBohr,
+                      allocator);
+  const std::array inputs{molecule.View()};
+  for (auto op : {GtoOperator::kCoulomb, GtoOperator::kCoulombSSLL,
+                  GtoOperator::kCoulombSSSS, GtoOperator::kGauntLSSL,
+                  GtoOperator::kBreitSLLS}) {
+    for (auto representation :
+         {AoRepresentation::kSpherical, AoRepresentation::kSpinor}) {
+      if (representation != AoRepresentation::kSpinor &&
+          op != GtoOperator::kCoulomb) {
+        continue;
+      }
+      SCOPED_TRACE(static_cast<int>(op));
+      SCOPED_TRACE(static_cast<int>(representation));
+      GtoRequest request{GtoBackend::kLibcint, op, representation};
+      request.memory_mode = GtoMemoryMode::kAllowExternal;
+      std::array<GtoTask, 81> tasks{};
+      std::size_t count = 0;
+      // Independent ordered enumeration, without the production pair helpers.
+      for (std::size_t i = 0; i < 3; ++i) {
+        for (std::size_t j = 0; j < 3; ++j) {
+          for (std::size_t k = 0; k < 3; ++k) {
+            for (std::size_t l = 0; l < 3; ++l) {
+              if (representation != AoRepresentation::kSpinor &&
+                  (i < j || k < l || i < k || (i == k && j < l))) {
+                continue;
+              }
+              tasks[count++] = GtoTask{{GtoShell{0, i}, GtoShell{0, j},
+                                        GtoShell{0, k}, GtoShell{0, l}}};
+            }
+          }
+        }
+      }
+      BudgetAllocator planner(allocator);
+      const GtoPlan plan(request, molecule.View(), GtoSymmetry::kS1,
+                         planner.GetAllocator());
+      const GtoPlan reference(request, inputs, std::span(tasks).first(count),
+                              allocator);
+      ASSERT_EQ(plan.Size(), count);
+      EXPECT_EQ(plan.Memory().Bytes(), reference.Memory().Bytes());
+      EXPECT_LT(plan.MetadataBytes(), reference.MetadataBytes());
+      EXPECT_EQ(plan.MetadataBytes(), planner.Stats().live_bytes);
+      EXPECT_THROW(plan.ShellTask(count), ArrayError);
+      EXPECT_THROW(reference.ShellTask(0), ArrayError);
+      if (op == GtoOperator::kCoulomb &&
+          representation == AoRepresentation::kSpinor) {
+        auto limited = molecule.View();
+        limited.max_memory = 1;
+        auto bounded_request = request;
+        bounded_request.memory_mode = GtoMemoryMode::kControlled;
+        const GtoPlan bounded(bounded_request, limited, GtoSymmetry::kS1,
+                              allocator);
+        auto data = GtoAllocate<std::complex<double>>(
+            allocator, ArrayProduct(bounded.Shape()));
+        std::ranges::fill(data.Span(), std::complex<double>{17});
+        std::array<std::ptrdiff_t, 4> strides{};
+        ContiguousStrides(bounded.Shape(), strides, ArrayOrder::kRowMajor);
+        const NDArray<std::complex<double>> output(data.Span(), bounded.Shape(),
+                                                   strides);
+        BudgetAllocator denied(allocator, 0);
+        Runtime runtime;
+        ExecutionContext context(runtime);
+        // Individually feasible engine, but the complete result exceeds 1 MB.
+        EXPECT_THROW(
+            bounded.Into(limited, output, denied.GetAllocator(), context),
+            ArrayError);
+        EXPECT_EQ(denied.Stats().allocations, 0U);
+        EXPECT_TRUE(std::ranges::all_of(
+            data.Span(), [](auto value) { return value == 17.; }));
+        context.Close();
+        runtime.Shutdown();
+      }
+      for (std::size_t i = 0; i < count; ++i) {
+        const auto task = plan.ShellTask(i);
+        for (std::size_t axis = 0; axis < 4; ++axis) {
+          EXPECT_EQ(task.axes[axis].slot, 0U);
+          EXPECT_EQ(task.axes[axis].shell, tasks[i].axes[axis].shell);
+        }
+      }
+      const auto evaluate = [&]<class T>() {
+        constexpr auto kCapacity = GtoEngine::kBatchLimit;
+        std::size_t max_size = 0;
+        for (std::size_t i = 0; i < count; ++i) {
+          max_size = std::max(max_size, ArrayProduct(reference.Shape(i)));
+        }
+        auto actual = GtoAllocate<T>(allocator, kCapacity * max_size);
+        auto expected = GtoAllocate<T>(allocator, kCapacity * max_size);
+        BudgetAllocator workers(allocator);
+        GtoEngine engine(plan, inputs, workers.GetAllocator()),
+            oracle(reference, inputs, allocator);
+        const auto allocations = workers.Stats().allocations;
+        const auto planned_allocations = planner.Stats().allocations;
+        std::array<std::array<std::size_t, 4>, kCapacity> shapes{};
+        std::array<std::array<std::ptrdiff_t, 4>, kCapacity> strides{};
+        PmrResource descriptors(allocator);
+        std::pmr::vector<NDArray<T>> outputs(&descriptors),
+            references(&descriptors);
+        outputs.reserve(kCapacity + 1);
+        references.reserve(kCapacity);
+        const auto ao =
+            molecule.View()
+                .layout.ao_loc[static_cast<std::size_t>(representation)];
+        for (std::size_t first = 0; first < count; first += kCapacity) {
+          const auto size = std::min(kCapacity, count - first);
+          outputs.clear();
+          references.clear();
+          for (std::size_t b = 0; b < size; ++b) {
+            const auto task = plan.ShellTask(first + b);
+            for (std::size_t axis = 0; axis < 4; ++axis) {
+              const auto shell = task.axes[axis].shell;
+              shapes[b][axis] = ao[shell + 1] - ao[shell];
+            }
+            ContiguousStrides(shapes[b], strides[b], ArrayOrder::kRowMajor);
+            outputs.emplace_back(actual.Span().subspan(b * max_size), shapes[b],
+                                 strides[b]);
+            references.emplace_back(expected.Span().subspan(b * max_size),
+                                    shapes[b], strides[b]);
+          }
+          auto batch = std::span(outputs).first(size);
+          std::ranges::fill(actual.Span(), T{17});
+          // A bad final block must be rejected before writing the first block.
+          const auto saved = outputs[size - 1];
+          outputs[size - 1] = outputs[0];
+          if (size > 1) {
+            EXPECT_THROW(engine.ComputeBatch(inputs, first, batch), ArrayError);
+            EXPECT_TRUE(std::ranges::all_of(actual.Span(),
+                                            [](T x) { return x == T{17}; }));
+          }
+          outputs[size - 1] = saved;
+          engine.ComputeBatch(inputs, first, batch);
+          oracle.ComputeBatch(inputs, first, std::span(references).first(size));
+          for (std::size_t b = 0; b < size; ++b) {
+            for (std::size_t j = 0; j < outputs[b].Size(); ++j) {
+              EXPECT_NEAR(
+                  std::abs(outputs[b].data()[j] - references[b].data()[j]), 0.,
+                  2e-11);
+            }
+          }
+          engine.ComputeBatch(inputs, first, batch, GtoWrite::kAccumulate);
+          for (std::size_t b = 0; b < size; ++b) {
+            for (std::size_t j = 0; j < outputs[b].Size(); ++j) {
+              EXPECT_NEAR(std::abs(outputs[b].data()[j] -
+                                   T{2} * references[b].data()[j]),
+                          0., 4e-11);
+            }
+          }
+        }
+        EXPECT_NO_THROW(
+            engine.ComputeBatch(inputs, count, std::span<const NDArray<T>>{}));
+        EXPECT_THROW(
+            engine.ComputeBatch(inputs, count, std::span(outputs).first(1)),
+            ArrayError);
+        outputs.resize(kCapacity + 1, outputs[0]);
+        EXPECT_THROW(engine.ComputeBatch(inputs, 0, std::span(outputs)),
+                     ArrayError);
+        auto denied = inputs;
+        denied[0].max_memory = 0;
+        std::ranges::fill(actual.Span(), T{17});
+        EXPECT_THROW(
+            engine.ComputeBatch(denied, 0, std::span(outputs).first(1)),
+            ArrayError);
+        EXPECT_TRUE(std::ranges::all_of(
+            actual.Span(), [](T value) { return value == T{17}; }));
+        EXPECT_EQ(workers.Stats().allocations, allocations);
+        EXPECT_EQ(planner.Stats().allocations, planned_allocations);
+      };
+      if (representation == AoRepresentation::kSpinor) {
+        evaluate.template operator()<std::complex<double>>();
+      } else {
+        evaluate.template operator()<double>();
+      }
+    }
+  }
+}
 
 struct IntegralTestBasis {
   std::array<RadialShell, 1> shells{{{2, 0, 1, 1, 0, 0}}};
@@ -3522,7 +4609,7 @@ TEST(GtoMd, TightDiffuseAndHigherAngularOverlapNorms) {
     }
   }
 }
-TEST(GtoMd, UnsupportedNucleiAndRequestsDoNotFallback) {
+TEST(GtoMd, GaussianNucleiAndUnsupportedRequestsDoNotFallback) {
   auto parsed = BasisData::ParseNwchem("BASIS SPHERICAL\nHe S\n.5 1\nEND",
                                        "md-limit", SystemAllocator());
   ASSERT_TRUE(parsed);
@@ -3535,8 +4622,15 @@ TEST(GtoMd, UnsupportedNucleiAndRequestsDoNotFallback) {
   const std::array inputs{molecule.View()};
   const std::array tasks{kMdTask};
   auto request = MdRequest(GtoOperator::kNuclear, AoRepresentation::kSpherical);
-  EXPECT_EQ(QueryGto(request, inputs).support, GtoSupport::kUnsupported);
-  EXPECT_THROW(GtoPlan(request, inputs, tasks, SystemAllocator()), ArrayError);
+  EXPECT_EQ(QueryGto(request, inputs).support, GtoSupport::kNative);
+  const GtoPlan plan(request, inputs, tasks, SystemAllocator());
+  GtoEngine engine(plan, inputs, SystemAllocator());
+  std::array<double, 1> value{};
+  const NDArray<double, 2> view(value, {1, 1});
+  const std::array outputs{view.AsDynamic()};
+  engine.ComputeBatch(inputs, 0, outputs);
+  EXPECT_NEAR(value[0], -4 / std::sqrt(std::numbers::pi) * std::sqrt(2. / 3),
+              2e-13);
   request.op = GtoOperator::kOverlap;
   request.exponent_cutoff = 50;
   EXPECT_EQ(QueryGto(request, inputs).support, GtoSupport::kUnsupported);
@@ -3544,6 +4638,131 @@ TEST(GtoMd, UnsupportedNucleiAndRequestsDoNotFallback) {
   request.derivative_order = 1;
   EXPECT_EQ(QueryGto(request, inputs).support, GtoSupport::kUnsupported);
 }
+
+TEST(GtoMd, GaussianNuclearAnalyticSAndInvalidWidths) {
+  const mdgint::Shell s{{0, 0, 0}, 0, {.5}, {1.}};
+  for (auto arithmetic :
+       {mdgint::Arithmetic::FP64, mdgint::Arithmetic::Extended}) {
+    const mdgint::Accuracy accuracy{arithmetic, 1e-14};
+    for (double zeta : {1e-200, .2, 2., 2e8, 1e200}) {
+      const std::vector<mdgint::Nucleus> nuclei{{{0, 0, 0}, 2, zeta}};
+      // Independent radial integral: -Z*2pi/p*sqrt(zeta/(p+zeta)), p=1.
+      const double scale = zeta >= 1 ? 1 / std::sqrt(1 + 1 / zeta)
+                                     : std::sqrt(zeta) / std::sqrt(1 + zeta);
+      const auto cart = mdgint::ComputeCart(mdgint::Operator::Nuclear, s, s,
+                                            nuclei, accuracy);
+      EXPECT_NEAR(cart[0] / scale, -4 * std::numbers::pi, 2e-12);
+      const auto spinor = mdgint::ComputeSpinor(mdgint::Operator::Nuclear, s, s,
+                                                nuclei, accuracy);
+      const auto small = mdgint::ComputeSpinor(mdgint::Operator::NuclearSS, s,
+                                               s, nuclei, accuracy);
+      // <sigma.p s|V|sigma.p s> = -4abZ/(4pi) * (-d/dp)(2pi*scale/p).
+      const double expected_small = -(1 + .5 / (1 + zeta));
+      for (std::size_t i = 0; i < 4; ++i) {
+        EXPECT_NEAR(std::abs(spinor[i] / scale -
+                             std::complex<double>(i % 3 == 0 ? -1 : 0)),
+                    0, 2e-12);
+        EXPECT_NEAR(
+            std::abs(small[i] / scale -
+                     std::complex<double>(i % 3 == 0 ? expected_small : 0)),
+            0, 2e-12);
+      }
+    }
+  }
+  for (double zeta : {-1., std::numeric_limits<double>::infinity(),
+                      std::numeric_limits<double>::quiet_NaN()}) {
+    const std::vector<mdgint::Nucleus> nuclei{{{0, 0, 0}, 2, zeta}};
+    EXPECT_THROW(mdgint::ComputeCart(mdgint::Operator::Nuclear, s, s, nuclei),
+                 std::invalid_argument);
+    EXPECT_THROW(
+        mdgint::ComputeSpinor(mdgint::Operator::NuclearSS, s, s, nuclei),
+        std::invalid_argument);
+  }
+}
+
+#ifdef AUTOQC_TEST_LIBCINT
+TEST(GtoMd, GaussianNormalAndSmallNuclearMatchLibcintThroughIAngularMomentum) {
+  auto parsed = BasisData::ParseNwchem(
+      "BASIS SPHERICAL\nHe S\n1.3 .8 .2\n.35 -.1 .7\n"
+      "He P\n1.3 .8 .2\n.35 -.1 .7\nHe D\n1.3 .8 .2\n.35 -.1 .7\n"
+      "He F\n1.3 .8 .2\n.35 -.1 .7\nHe G\n1.3 .8 .2\n.35 -.1 .7\n"
+      "He H\n1.3 .8 .2\n.35 -.1 .7\nHe I\n1.3 .8 .2\n.35 -.1 .7\nEND",
+      "Gaussian nuclear oracle", SystemAllocator());
+  ASSERT_TRUE(parsed);
+  const std::array bases{parsed.Value().View()};
+  constexpr std::array assignments{CenterBasis{2, 0}, CenterBasis{2, 0},
+                                   CenterBasis{2, 0}, CenterBasis{2, 0},
+                                   CenterBasis{2, 0}};
+  constexpr std::array centers{
+      NuclearCenter{{.1, -.2, .3}, 2, NuclearModel::kGaussian, .2},
+      NuclearCenter{{.8, .3, -.4}, 2, NuclearModel::kPoint, 0},
+      NuclearCenter{{-.4, .7, .1}, 2, NuclearModel::kGaussian, 3.},
+      NuclearCenter{{.2, .1, -.6}, 2, NuclearModel::kGaussian, 2e8},
+      NuclearCenter{{.6, -.7, .8}, 0, NuclearModel::kGaussian, 1.}};
+  const Mole molecule(assignments, bases, centers, 0, LengthUnit::kBohr,
+                      SystemAllocator());
+  const std::array inputs{molecule.View()};
+  const auto check = [&]<class T>(GtoOperator op,
+                                  AoRepresentation representation) {
+    double largest_absolute = 0, largest_normalized = 0;
+    for (std::size_t a = 0; a < 7; ++a) {
+      for (std::size_t b = 0; b < 7; ++b) {
+        if (b > 1 && b != a) {
+          continue;
+        }
+        const std::array tasks{GtoTask{{GtoShell{0, a}, GtoShell{0, 7 + b},
+                                        GtoShell{0, a}, GtoShell{0, 7 + b}}}};
+        GtoRequest cint{GtoBackend::kLibcint, op, representation};
+        cint.memory_mode = GtoMemoryMode::kAllowExternal;
+        const GtoPlan reference_plan(cint, inputs, tasks, SystemAllocator());
+        const auto size = ArrayProduct(reference_plan.Shape(0));
+        auto expected = GtoAllocate<T>(SystemAllocator(), size);
+        auto actual = GtoAllocate<T>(SystemAllocator(), size);
+        const auto shape = reference_plan.Shape(0);
+        std::array<std::ptrdiff_t, 2> strides{};
+        ContiguousStrides(shape, strides, ArrayOrder::kRowMajor);
+        const std::array reference{NDArray<T>(expected.Span(), shape, strides)};
+        const std::array output{NDArray<T>(actual.Span(), shape, strides)};
+        GtoEngine reference_engine(reference_plan, inputs, SystemAllocator());
+        reference_engine.ComputeBatch(inputs, 0, reference);
+        for (auto precision :
+             {GtoPrecision::kBinary64, GtoPrecision::kExtended}) {
+          auto request = MdRequest(op, representation);
+          request.precision = precision;
+          const GtoPlan plan(request, inputs, tasks, SystemAllocator());
+          GtoEngine engine(plan, inputs, SystemAllocator());
+          engine.ComputeBatch(inputs, 0, output);
+          double maximum = 0, error = 0, norm = 0;
+          for (std::size_t i = 0; i < size; ++i) {
+            const auto difference =
+                std::abs(actual.Span()[i] - expected.Span()[i]);
+            maximum = std::max(maximum, difference);
+            error = std::hypot(error, difference);
+            norm = std::hypot(norm, std::abs(expected.Span()[i]));
+          }
+          EXPECT_LE(maximum, 2e-10) << "l=" << a << "," << b;
+          EXPECT_LE(error / std::max(norm, 1e-30), 2e-10);
+          largest_absolute = std::max(largest_absolute, maximum);
+          largest_normalized =
+              std::max(largest_normalized, error / std::max(norm, 1e-30));
+        }
+      }
+    }
+    msg::println(
+        "Gaussian MD op={} representation={} max_abs={:.9e} "
+        "normalized={:.9e}",
+        int(op), int(representation), largest_absolute, largest_normalized);
+  };
+  check.template operator()<double>(GtoOperator::kNuclear,
+                                    AoRepresentation::kCartesian);
+  check.template operator()<double>(GtoOperator::kNuclear,
+                                    AoRepresentation::kSpherical);
+  check.template operator()<std::complex<double>>(GtoOperator::kNuclear,
+                                                  AoRepresentation::kSpinor);
+  check.template operator()<std::complex<double>>(GtoOperator::kSmallNuclear,
+                                                  AoRepresentation::kSpinor);
+}
+#endif
 TEST(GtoMd, MixedBatchOrdersAcrossNarrowAndWideBoundaries) {
   constexpr std::array kShapes{std::array{0, 0, 1, 1}, std::array{0, 1, 1, 1},
                                std::array{0, 2, 1, 2}, std::array{1, 0, 2, 1},
@@ -4525,3 +5744,54 @@ TEST(MoleFluent, HeaderResourcesAreSharedAcrossTranslationUnits) {
 }
 }  // namespace autoqc
 #endif
+
+namespace autoqc {
+TEST(GtoMath, PreparedSpinorValuesOwnBasisAndExecuteWithoutAllocation) {
+  using C = std::complex<double>;
+  BudgetAllocator tracked(SystemAllocator());
+  auto plan = [&] {
+    auto basis = BasisData::ParseNwchem("BASIS SPHERICAL\nHe S\n.7 1\nEND",
+                                        "point", SystemAllocator());
+    EXPECT_TRUE(basis);
+    const auto before = tracked.Stats().allocations;
+    EXPECT_THROW(GtoSpinorShellValues(basis.Value().View(), 0,
+                                      tracked.GetAllocator(), 1),
+                 ArrayError);
+    EXPECT_EQ(tracked.Stats().allocations, before);
+    return GtoSpinorShellValues(basis.Value().View(), 0,
+                                tracked.GetAllocator());
+  }();
+  EXPECT_EQ(plan.Size(), 2);
+  std::array<C, 16> data{};
+  NDArray<C, 3> output(data, {4, 2, 2});
+  const auto calls = tracked.Stats().allocations;
+  const std::array r{.2, -.3, .4};
+  const auto value =
+      std::pow(1.4 / std::numbers::pi, .75) * std::exp(-.7 * .29);
+  plan.Into(r, output);
+  for (std::size_t spin = 0; spin < 2; ++spin) {
+    EXPECT_NEAR(std::abs(output.At({0, spin, 1 - spin}) - value), 0, 1e-14);
+    for (std::size_t d = 0; d < 3; ++d)
+      EXPECT_NEAR(
+          std::abs(output.At({d + 1, spin, 1 - spin}) + 1.4 * r[d] * value), 0,
+          1e-14);
+    for (std::size_t d = 0; d < 4; ++d)
+      EXPECT_EQ(output.At({d, spin, spin}), C{});
+  }
+  plan.Into({0, 0, 0}, output);
+  for (std::size_t d = 1; d < 4; ++d)
+    for (std::size_t spin = 0; spin < 2; ++spin)
+      EXPECT_EQ(output.At({d, spin, 1 - spin}), C{});
+  FillInto(output, C(7, 2));
+  EXPECT_THROW(
+      plan.Into({std::numeric_limits<double>::quiet_NaN(), 0, 0}, output),
+      ArrayError);
+  EXPECT_THROW(plan.Into({std::numeric_limits<double>::max(), 0, 0}, output),
+               ArrayError);
+  const NDArray<C, 3> wrong_shape(data, {4, 2, 1});
+  EXPECT_THROW(plan.Into(r, wrong_shape), ArrayError);
+  for (auto x : data)
+    EXPECT_EQ(x, C(7, 2));
+  EXPECT_EQ(tracked.Stats().allocations, calls);
+}
+}  // namespace autoqc

@@ -52,16 +52,16 @@ class DefaultResourceLease {
 
 // STL control-block adapter, not a pool. The lease protects origin through
 // deallocation, including after the managed object's destructor.
-template <class T>
+template <class T, class Lease = DefaultResourceLease>
 class ResourceAllocator {
  public:
   // The standard allocator_traits contract requires this spelling.
   // NOLINTNEXTLINE(readability-identifier-naming)
   using value_type = T;
-  explicit ResourceAllocator(Allocator origin, DefaultResourceLease lease = {})
+  explicit ResourceAllocator(Allocator origin, Lease lease = {})
       : origin_(origin), lease_(std::move(lease)) {}
   template <class U>
-  explicit ResourceAllocator(const ResourceAllocator<U>& other) noexcept
+  explicit ResourceAllocator(const ResourceAllocator<U, Lease>& other) noexcept
       : origin_(other.origin_), lease_(other.lease_) {}
   // NOLINTNEXTLINE(readability-identifier-naming)
   T* allocate(std::size_t count) {
@@ -81,15 +81,15 @@ class ResourceAllocator {
                       alignof(T));
   }
   template <class U>
-  bool operator==(const ResourceAllocator<U>& other) const noexcept {
+  bool operator==(const ResourceAllocator<U, Lease>& other) const noexcept {
     return origin_ == other.origin_ && lease_ == other.lease_;
   }
 
  private:
-  template <class>
+  template <class, class>
   friend class ResourceAllocator;
   Allocator origin_;
-  DefaultResourceLease lease_;
+  Lease lease_;
 };
 
 // Automatic facade resources. Kernels still receive explicit allocator and

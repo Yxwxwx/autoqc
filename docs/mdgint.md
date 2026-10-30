@@ -44,6 +44,20 @@ spinor 积分；`Compute` 是 `ComputeSph` 的内联默认入口。各组通过�
 `1/(2c)` 的 `sigma.p` 作用。`OverlapSS` 对应两小分量重叠，即大分量动能的两倍。
 不支持的算符与重载组合抛出 `std::invalid_argument`。
 
+`Nucleus{center, charge, zeta}` 使用 Bohr 坐标和 Bohr⁻² 的核指数：默认 `zeta=0`
+为点核；正有限值表示归一化电荷密度
+`rho(r)=charge*(zeta/pi)^(3/2)*exp(-zeta*|r-center|²)`。
+该约定与 PySCF `set_nuc_mod` / libcint 相同；核宽度由调用方明确指定，
+不隐含选择同位素或经验半径。普通核吸引及 `NuclearSS` 均支持混合点核、高斯核和零电荷源。
+负值、NaN、无穷核指数被拒绝。
+
+对于原函数对指数 `p`，有限核使用有效 Hermite 径向指数 `p*zeta/(p+zeta)`
+及权重 `sqrt(zeta/(p+zeta))`，原有 `2*pi/p` 前因子不变。
+有限核空间积分使用通用 Hermite 收缩，点核保留原有专用路径；小分量复用同一径向表，
+不以点核近似替代有限核。宽度换算本身不分配内存；通用收缩仍使用既有返回容器和临时数组，
+与模块缓存一起属于外部内存，不承诺零分配执行。
+`Nucleus` 新增成员改变了二进制布局，更新头文件时必须重新编译 mdgint，不能链接旧归档。
+
 `ShellBatch` 包含四个只读 `span`：a/b 为逐项配对的 bra 列表，c/d 为逐项配对的 ket
 列表。每个列表内的角动量和收缩数必须一致，原函数数可不同。批量输出顺序为
 `[ket pair][bra pair][a][b][c][d]`；任一侧为空时返回空结果。

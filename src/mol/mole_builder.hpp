@@ -1,6 +1,7 @@
 #ifndef AUTOQC_MOLE_BUILDER_HPP
 #define AUTOQC_MOLE_BUILDER_HPP
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -24,8 +25,9 @@ struct MoleBasisSelection {
   const BasisCatalogEntry* catalog = nullptr;
   std::string_view file;
   BasisView custom;
+  bool none = false;
   constexpr bool IsSet() const {
-    return catalog || !file.empty() || !custom.shells.empty();
+    return none || catalog || !file.empty() || !custom.shells.empty();
   }
 };
 struct MoleAtom {
@@ -41,7 +43,8 @@ struct AORange {
 // the returned Mole owns numerical data independently of these inputs.
 Mole BuildMole(std::span<const MoleAtom> atoms, MoleBasisSelection basis,
                std::int64_t charge, LengthUnit unit,
-               std::string_view expected_catalog);
+               std::string_view expected_catalog,
+               std::size_t max_memory = kDefaultMoleMaxMemory);
 
 template <std::size_t atoms>
 class MoleSpec {
@@ -68,12 +71,24 @@ class MoleSpec {
     next.basis_ = basis_;
     next.charge_ = charge_;
     next.unit_ = unit_;
+    next.max_memory_ = max_memory_;
     return next;
   }
   constexpr auto GhostAtom(std::string_view symbol, double x, double y,
                            double z) const {
     auto next = Atom(symbol, x, y, z);
     next.atoms_[atoms].nucleus.charge = 0;
+    return next;
+  }
+  // A physical nucleus at its own location, with no attached orbital basis.
+  constexpr auto Nucleus(std::string_view symbol, double x, double y,
+                         double z) const {
+    return Atom(symbol, x, y, z).NoBasis(atoms);
+  }
+  constexpr auto NoBasis(std::size_t index) const {
+    ArrayRequire(index < atoms, ArrayErrorCode::kBounds);
+    auto next = *this;
+    next.atoms_[index].basis = {nullptr, {}, {}, true};
     return next;
   }
   constexpr auto Basis(std::string_view name, int version = -1) const {
@@ -117,6 +132,18 @@ class MoleSpec {
     auto next = *this;
     next.charge_ = charge;
     return next;
+  }
+  constexpr auto MaxMemory(std::size_t max_memory) const {
+    (void)MoleMemoryBytes(max_memory);
+    auto next = *this;
+    next.max_memory_ = max_memory;
+    return next;
+  }
+  constexpr std::size_t MaxMemory() const {
+    return max_memory_;
+  }
+  constexpr std::size_t MaxMemoryBytes() const {
+    return MoleMemoryBytes(max_memory_);
   }
   constexpr auto Angstrom() const {
     auto next = *this;
@@ -167,7 +194,8 @@ class MoleSpec {
     throw ArrayError(ArrayErrorCode::kBounds);
   }
   Mole Build() const {
-    return BuildMole(atoms_, basis_, charge_, unit_, kBasisCatalogSnapshot);
+    return BuildMole(atoms_, basis_, charge_, unit_, kBasisCatalogSnapshot,
+                     max_memory_);
   }
 
  private:
@@ -176,6 +204,9 @@ class MoleSpec {
   friend class MoleSpec;
   constexpr CatalogShells StaticShells(const MoleAtom& atom) const {
     const auto& selection = atom.basis.IsSet() ? atom.basis : basis_;
+    if (selection.none) {
+      return {};
+    }
     if (!selection.catalog) {
       throw BasisError("Mole", 0, atom.element, 0,
                        "static layout requires an installed named basis");
@@ -186,6 +217,7 @@ class MoleSpec {
   MoleBasisSelection basis_;
   std::int64_t charge_ = 0;
   LengthUnit unit_ = LengthUnit::kAngstrom;
+  std::size_t max_memory_ = kDefaultMoleMaxMemory;
 };
 
 constexpr MoleSpec<0> Mole::Create() {
@@ -204,30 +236,49 @@ inline std::pmr::string MoleBasisDirectory(
 
 class MoleOwner {
  public:
-  explicit MoleOwner(DefaultResourceLease resources)
+  explicit MoleOwner(DefaultResourceLease resources, std::size_t max_memory)
       : resources_(std::move(resources)),
-        resource_(resources_->GetAllocator()),
+        budget_(resources_->GetAllocator(), MoleMemoryBytes(max_memory)),
+        max_memory_(max_memory),
+        resource_(budget_.GetAllocator()),
         payloads_(&resource_),
         selections_(&resource_),
         views_(&resource_) {}
   MoleOwner(const MoleOwner&) = delete;
   MoleOwner& operator=(const MoleOwner&) = delete;
   ~MoleOwner() = default;
-  static std::shared_ptr<MoleOwner> Create() {
+  Allocator GetAllocator() const {
+    return budget_.GetAllocator();
+  }
+  std::size_t AvailableBytes() const {
+    const auto used = budget_.Stats().live_bytes;
+    const auto limit = MoleMemoryBytes(max_memory_);
+    const auto process_used = resources_->Stats().live_bytes;
+    const auto process_limit = resources_->Limit();
+    return std::min(
+        used < limit ? limit - used : 0,
+        process_used < process_limit ? process_limit - process_used : 0);
+  }
+
+  static std::shared_ptr<MoleOwner> Create(std::size_t max_memory) {
+    // Bootstrap/control-block storage uses the process resource; all owned
+    // basis, metadata and subsequent numerical payloads share this budget.
+    ArrayRequire(MoleMemoryBytes(max_memory) >= sizeof(MoleOwner),
+                 ArrayErrorCode::kWorkspace);
     auto resources = AcquireDefaultResources();
     return std::allocate_shared<MoleOwner>(
         ResourceAllocator<MoleOwner>(resources->GetAllocator(), resources),
-        resources);
+        resources, max_memory);
   }
   static Mole Snapshot(MoleView input, std::span<const NuclearCenter> centers,
                        LengthUnit unit,
                        std::shared_ptr<const MoleOwner> owner) {
     if (!owner) {
-      auto owned = Create();
+      auto owned = Create(input.max_memory);
       owned->payloads_.reserve(input.bases.size());
       owned->views_.reserve(input.bases.size());
       for (const auto& basis : input.bases) {
-        auto clone = BasisData::Clone(basis, owned->resources_->GetAllocator());
+        auto clone = BasisData::Clone(basis, owned->GetAllocator());
         if (!clone) {
           throw std::bad_alloc{};
         }
@@ -237,12 +288,12 @@ class MoleOwner {
       owner = std::move(owned);
     }
     return Mole(input.assignments, owner->views_, centers, input.charge, unit,
-                owner, owner->resources_->GetAllocator());
+                owner, owner->GetAllocator(), input.max_memory);
   }
   Mole Build(std::span<const MoleAtom> atoms, MoleBasisSelection fallback,
              std::int64_t charge, LengthUnit unit,
              std::shared_ptr<const MoleOwner> owner) {
-    const auto allocator = resources_->GetAllocator();
+    const auto allocator = GetAllocator();
     std::pmr::vector<CenterBasis> assignments(&resource_);
     std::pmr::vector<NuclearCenter> centers(&resource_);
     assignments.reserve(atoms.size());
@@ -252,6 +303,11 @@ class MoleOwner {
     selections_.reserve(atoms.size());
     for (const auto& atom : atoms) {
       const auto selection = atom.basis.IsSet() ? atom.basis : fallback;
+      if (selection.none) {
+        assignments.push_back({atom.element, kNoBasis});
+        centers.push_back(atom.nucleus);
+        continue;
+      }
       if (!selection.IsSet()) {
         throw BasisError("Mole", 0, atom.element, 0,
                          "choose a basis before Build");
@@ -308,12 +364,12 @@ class MoleOwner {
     // Selection views may borrow builder memory and are only preparation data.
     selections_.clear();
     return Mole(assignments, views_, centers, charge, unit, std::move(owner),
-                allocator);
+                allocator, max_memory_);
   }
 
  private:
   MemoryResult<BasisData> Load(const MoleBasisSelection& selection) {
-    const auto allocator = resources_->GetAllocator();
+    const auto allocator = GetAllocator();
     if (!selection.catalog && selection.file.empty()) {
       return BasisData::Clone(selection.custom, allocator);
     }
@@ -324,7 +380,8 @@ class MoleOwner {
     } else {
       path.assign(selection.file);
     }
-    auto text = ReadBasisText(path.c_str(), allocator, resources_->Limit());
+    auto text =
+        ReadBasisText(path.c_str(), allocator, MoleMemoryBytes(max_memory_));
     if (!text) {
       throw std::bad_alloc{};
     }
@@ -332,6 +389,8 @@ class MoleOwner {
                                   path, allocator);
   }
   DefaultResourceLease resources_;
+  mutable BudgetAllocator<true> budget_;
+  std::size_t max_memory_;
   PmrResource resource_;
   std::pmr::vector<BasisData> payloads_;
   std::pmr::vector<MoleBasisSelection> selections_;
@@ -342,18 +401,21 @@ inline Mole::Mole(std::span<const CenterBasis> assignments,
                   std::span<const BasisView> bases,
                   std::span<const NuclearCenter> centers, std::int64_t charge,
                   LengthUnit unit, std::shared_ptr<const MoleOwner> owner,
-                  Allocator allocator)
-    : Mole(assignments, bases, centers, charge, unit, allocator) {
+                  Allocator allocator, std::size_t max_memory)
+    : Mole(assignments, bases, centers, charge, unit, allocator, max_memory) {
   owner_ = std::move(owner);
+  allocator_ =
+      allocator;  // Owner budget outlives this descriptor when retained.
 }
 
 inline Mole BuildMole(std::span<const MoleAtom> atoms, MoleBasisSelection basis,
                       std::int64_t charge, LengthUnit unit,
-                      std::string_view expected_catalog) {
+                      std::string_view expected_catalog,
+                      std::size_t max_memory) {
   if (expected_catalog != kBasisCatalogSnapshot) {
     throw BasisError("SDK", 0, 0, 0, "basis catalog snapshot mismatch");
   }
-  auto owner = MoleOwner::Create();
+  auto owner = MoleOwner::Create(max_memory);
   return owner->Build(atoms, basis, charge, unit, owner);
 }
 

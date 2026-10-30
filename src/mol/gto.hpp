@@ -50,6 +50,10 @@ inline void GtoPlan::Prepare(std::span<const MoleView> inputs,
                              Allocator planner_allocator,
                              std::size_t execution_limit) {
   const auto& request = request_;
+  for (const auto& input : inputs) {
+    execution_limit =
+        std::min(execution_limit, MoleMemoryBytes(input.max_memory));
+  }
   const auto capability = QueryGto(request, inputs);
   ArrayRequire(capability.support == GtoSupport::kNative ||
                    capability.support == GtoSupport::kAdapted,
@@ -173,7 +177,8 @@ inline void GtoPlan::Prepare(std::span<const MoleView> inputs,
                             ? sizeof(std::complex<double>)
                             : sizeof(double)));
     }
-    output = std::max(output, ArrayProduct(block.shape));
+    output = std::max(
+        output, ArrayMultiply(request.components, ArrayProduct(block.shape)));
   }
 #ifdef AUTOQC_USE_LIBCINT
   if (request.backend == GtoBackend::kLibcint) {
@@ -186,7 +191,11 @@ inline void GtoPlan::Prepare(std::span<const MoleView> inputs,
     PackCint(inputs, request, resources, normalized_.Span());
     auto* function = CintFunction(request);
     std::size_t cache = 0;
-    for (auto& block : blocks_.Span()) {
+    // Self-pair seeds bound output products, but not every backend cache term.
+    // Query the actual domain without retaining its quartets.
+    const auto count = whole_ && whole_->compact ? Size() : blocks_.Size();
+    for (std::size_t i = 0; i < count; ++i) {
+      auto block = whole_ && whole_->compact ? Quartet(i) : blocks_.Span()[i];
       const auto required = function(
           nullptr, nullptr, block.shells.data(), resources.Get<int>(0).data(),
           GtoInteger(counts[0] / ATM_SLOTS), resources.Get<int>(1).data(),
@@ -195,7 +204,8 @@ inline void GtoPlan::Prepare(std::span<const MoleView> inputs,
       ArrayRequire(required > 0, ArrayErrorCode::kBackend);
       cache = std::max(cache, static_cast<std::size_t>(required));
     }
-    if (request.op >= GtoOperator::kBreitLSLS) {
+    if (request.op >= GtoOperator::kBreitLSLS &&
+        request.op <= GtoOperator::kBreitSLSL) {
       external_.batch_payload_bytes =
           ArrayMultiply(2 * sizeof(std::complex<double>), output);
     }
@@ -292,6 +302,11 @@ inline void GtoPlan::RequireInputs(std::span<const MoleView> inputs) const {
   for (std::size_t slot = 0; slot < inputs.size(); ++slot) {
     ArrayRequire(inputs[slot].state_hash == states_.Span()[slot],
                  ArrayErrorCode::kLayout);
+    ArrayRequire(ArraySizeAdd(memory_->Bytes(),
+                              ArraySizeAdd(external_.packing_payload_bytes,
+                                           external_.batch_payload_bytes)) <=
+                     MoleMemoryBytes(inputs[slot].max_memory),
+                 ArrayErrorCode::kWorkspace);
   }
 }
 
@@ -474,9 +489,20 @@ inline void GtoEngine::Compute(std::span<const MoleView> current,
                                std::size_t first,
                                std::span<const NDArray<T>> outputs,
                                GtoWrite write) {
-  ArrayRequire(!plan_.whole_, ArrayErrorCode::kLayout);
   ArrayRequire(first <= plan_.Size() && outputs.size() <= plan_.Size() - first,
                ArrayErrorCode::kBounds);
+  if (plan_.whole_) {
+    ArrayRequire(outputs.size() <= kBatchLimit, ArrayErrorCode::kBounds);
+    if (plan_.whole_->compact) {
+      std::array<GtoPlan::Block, kBatchLimit> blocks{};
+      for (std::size_t i = 0; i < outputs.size(); ++i) {
+        blocks[i] = plan_.Quartet(first + i);
+      }
+      ComputeBlocks(current, first, outputs, write,
+                    std::span(blocks).first(outputs.size()));
+      return;
+    }
+  }
   ComputeBlocks(current, first, outputs, write,
                 plan_.blocks_.Span().subspan(first, outputs.size()));
 }
@@ -540,10 +566,13 @@ inline void GtoEngine::ComputeBlocks(std::span<const MoleView> current,
   // Validate the complete batch before writing any output.
   const auto validate_shape = [&](std::size_t i) {
     const auto& output = outputs[i];
-    ArrayRequire(!output.IsDistributed() && output.Rank() == plan_.Rank() &&
-                     std::equal(output.shape().begin(), output.shape().end(),
-                                blocks[i].shape.begin()),
-                 ArrayErrorCode::kShape);
+    const std::size_t leading = plan_.Request().components > 1 ? 1 : 0;
+    ArrayRequire(
+        !output.IsDistributed() && output.Rank() == plan_.Rank() + leading &&
+            (!leading || output.shape()[0] == plan_.Request().components) &&
+            std::equal(output.shape().begin() + leading, output.shape().end(),
+                       blocks[i].shape.begin()),
+        ArrayErrorCode::kShape);
     // The first immutable layout is checked before sharing its proof.
     const bool shared_layout =
         i != 0 && output.shape().data() == outputs[0].shape().data() &&
@@ -948,9 +977,24 @@ inline void GtoEngine::ComputeBlocks(std::span<const MoleView> current,
     } else if (plan_.Rank() == 2) {
       CopyIntegralOutput<T, 2, true>(raw, output, block.shape, block.factors,
                                      factors, write);
-    } else {
+    } else if (plan_.Request().components == 1) {
       CopyIntegralOutput<T, 4, true>(raw, output, block.shape, block.factors,
                                      factors, write);
+    } else {
+      const auto count = ArrayProduct(block.shape);
+      for (std::size_t component = 0; component < plan_.Request().components;
+           ++component) {
+        const auto origin = ArrayAdd(
+            static_cast<std::ptrdiff_t>(output.Origin()),
+            ArrayStrideProduct(output.strides()[0],
+                               static_cast<std::ptrdiff_t>(component)));
+        const NDArray<T> selected(output.Storage(), output.shape().subspan(1),
+                                  output.strides().subspan(1),
+                                  static_cast<std::size_t>(origin));
+        CopyIntegralOutput<T, 4, true>(raw.subspan(component * count, count),
+                                       selected, block.shape, block.factors,
+                                       factors, write);
+      }
     }
   }
 #endif
@@ -1091,8 +1135,13 @@ inline GtoPlan::GtoPlan(GtoRequest request, MoleView molecule,
                          : ArrayMultiply(ArrayMultiply(shells, shells),
                                          ArrayMultiply(shells, shells));
   whole.count = count;
-  whole.compact = symmetric && request.backend == GtoBackend::kMd;
-  auto tasks = GtoAllocate<GtoTask>(allocator, whole.compact ? pairs : count);
+  whole.compact =
+      (symmetric && request.backend == GtoBackend::kMd) ||
+      (GtoRank(request.op) == 4 && request.backend == GtoBackend::kLibcint);
+  auto tasks = GtoAllocate<GtoTask>(
+      allocator, whole.compact
+                     ? (symmetric ? pairs : ArrayMultiply(shells, shells))
+                     : count);
   std::size_t t = 0;
   for (std::size_t i = 0; i < shells; ++i) {
     for (std::size_t j = 0; j < shells; ++j) {
@@ -1118,8 +1167,11 @@ inline GtoPlan::GtoPlan(GtoRequest request, MoleView molecule,
     }
   }
   ArrayRequire(t == tasks.Size(), ArrayErrorCode::kLayout);
-  Prepare(inputs, tasks.Span(), allocator, execution_limit);
   if (whole.compact) {
+    whole_ = whole;
+  }
+  Prepare(inputs, tasks.Span(), allocator, execution_limit);
+  if (whole.compact && request.backend == GtoBackend::kMd) {
     for (const auto& block : blocks_.Span()) {
       external_.batch_payload_bytes =
           std::max(external_.batch_payload_bytes,
@@ -1185,7 +1237,7 @@ inline GtoPlan::GtoPlan(GtoRequest request, MoleView molecule,
   }
   whole_ = whole;
   BasisHash key;
-  key.Text("autoqc-gto-whole-v2");
+  key.Text("autoqc-gto-whole-v3");
   for (auto byte : key_) {
     key.Byte(byte);
   }
@@ -1198,6 +1250,10 @@ inline std::span<const std::size_t> GtoPlan::Shape() const& {
   return std::span(whole_->shape).first(whole_->rank);
 }
 inline GtoPlan::Block GtoPlan::Quartet(std::size_t index) const {
+  if (request_.op != GtoOperator::kCoulomb ||
+      request_.representation == AoRepresentation::kSpinor) {
+    return Quartet(index / blocks_.Size(), index % blocks_.Size());
+  }
   std::size_t low = 0, high = blocks_.Size();
   while (low + 1 < high) {
     const auto mid = low + (high - low) / 2;
@@ -1219,6 +1275,16 @@ inline GtoPlan::Block GtoPlan::Quartet(std::size_t bra,
     block.factors[axis + 2] = ket.factors[axis];
   }
   return block;
+}
+inline GtoTask GtoPlan::ShellTask(std::size_t index) const {
+  ArrayRequire(whole_.has_value(), ArrayErrorCode::kLayout);
+  ArrayRequire(index < Size(), ArrayErrorCode::kBounds);
+  const auto block = whole_->compact ? Quartet(index) : blocks_.Span()[index];
+  GtoTask task{};
+  for (std::size_t axis = 0; axis < Rank(); ++axis) {
+    task.axes[axis] = {0, static_cast<std::size_t>(block.shells[axis])};
+  }
+  return task;
 }
 inline GtoPlan::GtoPlan(const GtoPlan& source, Allocator allocator)
     : request_(source.request_),
@@ -1268,7 +1334,7 @@ inline void GtoPlan::Compute(MoleView molecule, NDArray<T> output,
       ArrayErrorCode::kThread);
   ArrayRequire((std::is_same_v<T, std::complex<double>> ==
                 (Request().representation == AoRepresentation::kSpinor)) &&
-                   output.Rank() == whole.rank &&
+                   Request().components == 1 && output.Rank() == whole.rank &&
                    std::ranges::equal(output.shape(), Shape()) &&
                    output.IsContiguous(ArrayOrder::kRowMajor) &&
                    !output.IsConjugated(),
@@ -1350,6 +1416,26 @@ inline void GtoPlan::Compute(MoleView molecule, NDArray<T> output,
     }
   }
 #endif
+  // Libcint's read-only optimizer is shared; Md packing belongs to each worker.
+  const bool shared_packing = Request().backend == GtoBackend::kLibcint;
+  const auto plan_bytes = ArraySizeAdd(
+      MetadataBytes(), shared_packing ? external_.packing_payload_bytes : 0);
+  auto worker_bytes = ArraySizeAdd(sizeof(Worker), memory_->Bytes());
+  worker_bytes = ArraySizeAdd(
+      worker_bytes,
+      ArraySizeAdd(shared_packing ? 0 : external_.packing_payload_bytes,
+                   external_.batch_payload_bytes));
+  if (packed.values.empty()) {
+    worker_bytes = ArraySizeAdd(
+        worker_bytes,
+        ArraySizeAdd(ArrayMultiply(worker_elements, sizeof(T)),
+                     ArrayMultiply(kBatchLimit, sizeof(NDArray<T>))));
+  }
+  ArrayRequire(
+      ArraySizeAdd(bytes, ArraySizeAdd(plan_bytes,
+                                       ArrayMultiply(count, worker_bytes))) <=
+          MoleMemoryBytes(molecule.max_memory),
+      ArrayErrorCode::kWorkspace);
   PmrResource resource(allocator);
   std::pmr::vector<Worker> workers(count, &resource);
   for (auto& worker : workers) {
@@ -1558,6 +1644,86 @@ inline void GtoPlan::Into(MoleView molecule,
                           Allocator allocator,
                           ExecutionContext& context) const {
   Compute(molecule, output, allocator, context);
+}
+
+// Preparation-time rectangular overlap, including different bases/geometry.
+// kSmallOverlap is unscaled <sigma.p bra|sigma.p ket> in spinor representation.
+// Owns only temporary plan/worker storage; raw inputs and output stay borrowed.
+template <class T>
+void CrossOverlapInto(MoleView bra, MoleView ket, GtoRequest request,
+                      NDArray<T, 2> output, Allocator allocator,
+                      std::size_t byte_limit = kMaxAllocation) {
+  static_assert(std::is_same_v<T, double> ||
+                std::is_same_v<T, std::complex<double>>);
+  const std::array inputs{bra, ket};
+  ValidateGtoInputs(inputs);
+  ArrayRequire((request.op == GtoOperator::kOverlap ||
+                (request.op == GtoOperator::kSmallOverlap &&
+                 request.representation == AoRepresentation::kSpinor)) &&
+                   request.derivative_order == 0 && request.components == 1 &&
+                   request.representation <= AoRepresentation::kSpinor &&
+                   (request.representation == AoRepresentation::kSpinor) ==
+                       std::is_same_v<T, std::complex<double>>,
+               ArrayErrorCode::kLayout);
+  const auto rep = static_cast<std::size_t>(request.representation);
+  ArrayRequire(!output.IsDistributed() && !output.IsConjugated() &&
+                   output.shape()[0] == bra.layout.counts.nao[rep] &&
+                   output.shape()[1] == ket.layout.counts.nao[rep],
+               ArrayErrorCode::kShape);
+  ArrayCheckOutput(output);
+  for (const auto& molecule : inputs) {
+    ArrayCheckScratch(molecule.assignments, output);
+    ArrayCheckScratch(molecule.centers, output);
+    ArrayCheckScratch(molecule.bases, output);
+    ArrayCheckScratch(molecule.layout.shells, output);
+    ArrayCheckScratch(molecule.layout.atom_shell_offsets, output);
+    ArrayCheckScratch(molecule.layout.center_basis_values, output);
+    for (auto offsets : molecule.layout.ao_loc) {
+      ArrayCheckScratch(offsets, output);
+    }
+    for (const auto& basis : molecule.bases) {
+      ArrayCheckScratch(basis.shells, output);
+      ArrayCheckScratch(basis.exponents, output);
+      ArrayCheckScratch(basis.coefficients, output);
+    }
+  }
+  const auto limit = std::min({byte_limit, MoleMemoryBytes(bra.max_memory),
+                               MoleMemoryBytes(ket.max_memory)});
+  const auto bytes = ArrayMultiply(output.Size(), sizeof(T));
+  ArrayRequire(bytes <= limit, ArrayErrorCode::kWorkspace);
+  BudgetAllocator budget(allocator, limit - bytes);
+  const auto rows = bra.layout.shells.size(), cols = ket.layout.shells.size();
+  auto tasks =
+      GtoAllocate<GtoTask>(budget.GetAllocator(), ArrayMultiply(rows, cols));
+  for (std::size_t i = 0; i < rows; ++i) {
+    for (std::size_t j = 0; j < cols; ++j) {
+      tasks.Span()[i * cols + j] = {{GtoShell{0, i}, GtoShell{1, j}, {}, {}}};
+    }
+  }
+  const GtoPlan plan(request, inputs, tasks.Span(), budget.GetAllocator(),
+                     limit - bytes - budget.Stats().live_bytes);
+  const auto external = plan.ExternalMemory();
+  const auto reserved = ArraySizeAdd(external.packing_payload_bytes,
+                                     external.batch_payload_bytes);
+  const auto live = ArraySizeAdd(bytes, budget.Stats().live_bytes);
+  ArrayRequire(live <= limit && reserved <= limit - live,
+               ArrayErrorCode::kWorkspace);
+  BudgetAllocator worker(budget.GetAllocator(), limit - live - reserved);
+  GtoEngine engine(plan, inputs, worker.GetAllocator());
+  const auto row_offsets = bra.layout.ao_loc[rep],
+             col_offsets = ket.layout.ao_loc[rep];
+  for (std::size_t i = 0; i < rows; ++i) {
+    for (std::size_t j = 0; j < cols; ++j) {
+      const auto block =
+          output
+              .SliceAxis(
+                  0, NDArraySlice::Range(row_offsets[i], row_offsets[i + 1]))
+              .SliceAxis(
+                  1, NDArraySlice::Range(col_offsets[j], col_offsets[j + 1]));
+      const std::array views{block.AsDynamic()};
+      engine.ComputeBatch(inputs, i * cols + j, views);
+    }
+  }
 }
 
 }  // namespace autoqc

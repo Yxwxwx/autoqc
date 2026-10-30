@@ -34,6 +34,13 @@ struct NuclearCenter {
   // Zero for point nuclei. A ghost has charge zero independently of basis Z.
   double zeta;
 };
+inline constexpr std::size_t kDefaultMoleMaxMemory = 4000;  // Decimal MB.
+constexpr std::size_t MoleMemoryBytes(std::size_t max_memory) {
+  const auto bytes = ArrayMultiply(max_memory, std::size_t{1000000});
+  ArrayRequire(bytes <= kMaxAllocation, ArrayErrorCode::kOverflow);
+  return bytes;
+}
+
 struct MoleMemory {
   BasisLayoutCounts layout;
   std::size_t payload_bytes;
@@ -46,6 +53,8 @@ struct MoleView {
   std::int64_t charge;
   std::uint64_t electrons;
   BasisDigest layout_hash, state_hash;
+  // Resource policy is deliberately excluded from scientific identity.
+  std::size_t max_memory = kDefaultMoleMaxMemory;
 };
 
 struct MoleIdentity {
@@ -53,6 +62,69 @@ struct MoleIdentity {
 };
 // Recompute from immutable fields, independently of the supplied cached hashes.
 MoleIdentity IdentifyMole(MoleView input);
+
+// Native AO coordinates and overlap metric; electronic charge and nuclear
+// potentials belong to the Hamiltonian. Transformed/RKB frames need new IDs.
+enum class AOFrameLayout : std::uint8_t { kNative, kSpinStacked, kRkb };
+struct AOFrame {
+  BasisDigest identity;
+  AoRepresentation representation;
+  std::size_t dimension;
+  AOFrameLayout layout = AOFrameLayout::kNative;
+  double small_component_scale = 1;
+  bool operator==(const AOFrame&) const = default;
+};
+inline AOFrame MakeAOFrame(MoleView molecule, AoRepresentation representation,
+                           AOFrameLayout layout = AOFrameLayout::kNative,
+                           double small_component_scale = 1) {
+  ArrayRequire(representation <= AoRepresentation::kSpinor,
+               ArrayErrorCode::kLayout);
+  ArrayRequire(layout == AOFrameLayout::kNative ||
+                   (layout == AOFrameLayout::kSpinStacked &&
+                    representation == AoRepresentation::kSpherical) ||
+                   (layout == AOFrameLayout::kRkb &&
+                    representation == AoRepresentation::kSpinor),
+               ArrayErrorCode::kLayout);
+  ArrayRequire(
+      std::isfinite(small_component_scale) && small_component_scale > 0 &&
+          (layout == AOFrameLayout::kRkb || small_component_scale == 1),
+      ArrayErrorCode::kLayout);
+  BasisHash hash;
+  hash.Text("autoqc-native-ao-frame-v1");
+  for (auto byte : molecule.layout_hash) {
+    hash.Byte(byte);
+  }
+  ArrayRequire(molecule.assignments.size() == molecule.centers.size(),
+               ArrayErrorCode::kLayout);
+  for (std::size_t i = 0; i < molecule.centers.size(); ++i) {
+    if (!molecule.assignments[i].HasBasis()) {
+      continue;
+    }
+    const auto slot = molecule.assignments[i].basis_slot;
+    ArrayRequire(slot < molecule.bases.size(), ArrayErrorCode::kBounds);
+    for (auto byte : molecule.bases[slot].identity.value_hash) {
+      hash.Byte(byte);
+    }
+    for (double position : molecule.centers[i].position) {
+      ArrayRequire(std::isfinite(position), ArrayErrorCode::kNumeric);
+      hash.Word(std::bit_cast<std::uint64_t>(position == 0 ? 0. : position));
+    }
+  }
+  hash.Word(static_cast<std::uint64_t>(representation));
+  auto dimension =
+      molecule.layout.counts.nao[static_cast<std::size_t>(representation)];
+  if (layout == AOFrameLayout::kSpinStacked) {
+    hash.Text("alpha-then-beta-v1");
+    dimension = ArrayMultiply(dimension, 2);
+  }
+  if (layout == AOFrameLayout::kRkb) {
+    hash.Text("restricted-kinetic-balance-v1");
+    hash.Word(std::bit_cast<std::uint64_t>(small_component_scale));
+    dimension = ArrayMultiply(dimension, 2);
+  }
+  return {hash.Finish(), representation, dimension, layout,
+          small_component_scale};
+}
 
 // Owns metadata and geometry. The explicit constructor borrows radial payloads
 // and its allocator; Create().Build() owns both through a resource lease.
@@ -64,7 +136,8 @@ class Mole {
                          std::span<const BasisView> bases);
   Mole(std::span<const CenterBasis> assignments,
        std::span<const BasisView> bases, std::span<const NuclearCenter> centers,
-       std::int64_t charge, LengthUnit unit, Allocator allocator);
+       std::int64_t charge, LengthUnit unit, Allocator allocator,
+       std::size_t max_memory = kDefaultMoleMaxMemory);
   Mole(const Mole&) = delete;
   Mole& operator=(const Mole&) = delete;
   ~Mole() = default;
@@ -80,6 +153,20 @@ class Mole {
     ArrayRequire(representation <= AoRepresentation::kSpinor);
     return counts_.nao[static_cast<std::size_t>(representation)];
   }
+  std::size_t MaxMemory() const {
+    return max_memory_;
+  }
+  std::size_t MaxMemoryBytes() const {
+    return MoleMemoryBytes(max_memory_);
+  }
+  // Use this origin for molecule-derived allocations. For a borrowed Mole,
+  // the Mole itself must outlive them; built Mole owners can be retained.
+  Allocator GetAllocator() const {
+    return allocator_;
+  }
+  std::shared_ptr<const MoleOwner> ResourceOwner() const {
+    return owner_;
+  }
   // Owning snapshot, including when the source uses the low-level borrowed API.
   Mole WithGeometry(std::span<const NuclearCenter> centers,
                     LengthUnit unit) const;
@@ -93,9 +180,13 @@ class Mole {
   Mole(std::span<const CenterBasis> assignments,
        std::span<const BasisView> bases, std::span<const NuclearCenter> centers,
        std::int64_t charge, LengthUnit unit,
-       std::shared_ptr<const MoleOwner> owner, Allocator allocator);
+       std::shared_ptr<const MoleOwner> owner, Allocator allocator,
+       std::size_t max_memory);
   // Declared first: vectors and PMR adapter must die before their owner.
   std::shared_ptr<const MoleOwner> owner_;
+  mutable BudgetAllocator<true> budget_;
+  Allocator allocator_;
+  std::size_t max_memory_;
   PmrResource resource_;
   std::pmr::vector<CenterBasis> assignments_;
   std::pmr::vector<BasisView> bases_;
@@ -133,8 +224,11 @@ inline MoleMemory Mole::Plan(std::span<const CenterBasis> assignments,
 inline Mole::Mole(std::span<const CenterBasis> assignments,
                   std::span<const BasisView> bases,
                   std::span<const NuclearCenter> centers, std::int64_t charge,
-                  LengthUnit unit, Allocator allocator)
-    : resource_(allocator),
+                  LengthUnit unit, Allocator allocator, std::size_t max_memory)
+    : budget_(allocator, MoleMemoryBytes(max_memory)),
+      allocator_(budget_.GetAllocator()),
+      max_memory_(max_memory),
+      resource_(allocator_),
       assignments_(&resource_),
       bases_(&resource_),
       centers_(&resource_),
@@ -204,7 +298,9 @@ inline Mole::Mole(std::span<const CenterBasis> assignments,
   center_basis_values_.resize(atoms);
   for (std::size_t i = 0; i < atoms; ++i) {
     center_basis_values_[i] =
-        bases[assignments[i].basis_slot].identity.value_hash;
+        assignments[i].HasBasis()
+            ? bases[assignments[i].basis_slot].identity.value_hash
+            : BasisDigest{};
   }
   const auto identity = IdentifyMole(View());
   layout_hash_ = identity.layout;
@@ -221,16 +317,20 @@ inline MoleIdentity IdentifyMole(MoleView input) {
   layout.Word(atoms);
   for (std::size_t i = 0; i < atoms; ++i) {
     const auto& assignment = input.assignments[i];
-    ArrayRequire(assignment.basis_slot < input.bases.size(),
-                 ArrayErrorCode::kBounds);
-    const auto& basis = input.bases[assignment.basis_slot];
     layout.Word(assignment.element);
-    layout.Word(assignment.basis_slot);
-    for (auto byte : basis.identity.layout_hash) {
-      layout.Byte(byte);
-    }
-    for (auto byte : basis.identity.value_hash) {
-      state.Byte(byte);
+    layout.Word(assignment.HasBasis()
+                    ? assignment.basis_slot
+                    : std::numeric_limits<std::uint64_t>::max());
+    if (assignment.HasBasis()) {
+      ArrayRequire(assignment.basis_slot < input.bases.size(),
+                   ArrayErrorCode::kBounds);
+      const auto& basis = input.bases[assignment.basis_slot];
+      for (auto byte : basis.identity.layout_hash) {
+        layout.Byte(byte);
+      }
+      for (auto byte : basis.identity.value_hash) {
+        state.Byte(byte);
+      }
     }
     const auto& center = input.centers[i];
     state.Word(center.charge);
@@ -260,12 +360,13 @@ inline MoleView Mole::View() const& {
        offsets.subspan(atoms + 1 + 2 * shell_offsets, shell_offsets)},
       counts_,
       center_basis_values_};
-  return {assignments_, centers_,   bases_,       layout,
-          charge_,      electrons_, layout_hash_, state_hash_};
+  return {assignments_, centers_,     bases_,      layout,     charge_,
+          electrons_,   layout_hash_, state_hash_, max_memory_};
 }
 inline Mole Mole::WithGeometry(std::span<const NuclearCenter> centers,
                                LengthUnit unit, Allocator allocator) const {
-  return Mole(assignments_, bases_, centers, charge_, unit, allocator);
+  return Mole(assignments_, bases_, centers, charge_, unit, allocator,
+              max_memory_);
 }
 inline void Mole::RequireLayout(BasisLayoutView expected) const {
   const auto actual = View().layout;

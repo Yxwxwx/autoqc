@@ -45,6 +45,17 @@ target_include_directories(autoqc_core INTERFACE
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/autoqc>)
 
+option(AUTOQC_ENABLE_OPENORBITALOPTIMIZER "Enable optional physical OOO fixed-point/DIIS adapter" OFF)
+option(AUTOQC_ENABLE_OPENTRUSTREGION "Enable explicit optional OTR stability adapter" OFF)
+option(AUTOQC_ENABLE_MIXING_LBFGS "Enable optional Lite/++ history-weight adapters" OFF)
+if(AUTOQC_ENABLE_MIXING_LBFGS)
+  include(cmake/AutoqcMixingLBFGS.cmake)
+  autoqc_enable_mixing_lbfgs()
+  if(NOT autoqc_mixing_lbfgs_FOUND)
+    message(FATAL_ERROR "${autoqc_NOT_FOUND_MESSAGE}")
+  endif()
+endif()
+
 option(AUTOQC_RUNTIME_SIMD "Select isolated baseline/AVX2/AVX512 kernels at runtime" OFF)
 if(AUTOQC_RUNTIME_SIMD)
   if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR
@@ -203,7 +214,7 @@ if(AUTOQC_BUILD_SDK)
     $<BUILD_INTERFACE:AUTOQC_BASIS_FROM_HEADER="../../basis/">
     $<INSTALL_INTERFACE:AUTOQC_BASIS_FROM_HEADER="${autoqc_basis_from_header}/">)
   install(TARGETS autoqc_sdk EXPORT autoqcCoreTargets)
-  install(FILES src/mol/mole_builder.hpp src/mol/basis_catalog.hpp "${autoqc_catalog_header}"
+  install(FILES src/mol/mole_builder.hpp src/mol/atomic.hpp src/mol/basis_catalog.hpp "${autoqc_catalog_header}"
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/mol)
   install(DIRECTORY basis/ DESTINATION ${CMAKE_INSTALL_DATADIR}/autoqc/basis)
   install(FILES "${autoqc_catalog_manifest}" DESTINATION ${CMAKE_INSTALL_DATADIR}/autoqc/basis)
@@ -327,6 +338,28 @@ if(AUTOQC_ENABLE_NUMERICS)
   unset(CMAKE_REQUIRED_DEFINITIONS)
   if(NOT AUTOQC_${AUTOQC_NUMERICS_BACKEND}_HAS_LP64_LINALG)
     message(FATAL_ERROR "${AUTOQC_NUMERICS_BACKEND} requires matching LP64 CBLAS and LAPACKE C interfaces")
+  endif()
+endif()
+
+if(AUTOQC_ENABLE_OPENORBITALOPTIMIZER)
+  if(NOT AUTOQC_ENABLE_NUMERICS)
+    message(FATAL_ERROR "OpenOrbitalOptimizer requires native numerics")
+  endif()
+  include(cmake/AutoqcOpenOrbitalOptimizer.cmake)
+  autoqc_enable_openorbitaloptimizer()
+  if(NOT autoqc_openorbitaloptimizer_FOUND)
+    message(FATAL_ERROR "${autoqc_NOT_FOUND_MESSAGE}")
+  endif()
+endif()
+
+if(AUTOQC_ENABLE_OPENTRUSTREGION)
+  if(NOT AUTOQC_ENABLE_NUMERICS)
+    message(FATAL_ERROR "OpenTrustRegion requires the LP64 native numerical component")
+  endif()
+  include(cmake/AutoqcOpenTrustRegion.cmake)
+  autoqc_enable_opentrustregion()
+  if(NOT autoqc_opentrustregion_FOUND)
+    message(FATAL_ERROR "${autoqc_NOT_FOUND_MESSAGE}")
   endif()
 endif()
 
@@ -484,6 +517,7 @@ add_library(autoqc::mole_io ALIAS autoqc_mole_io)
 set_target_properties(autoqc_mole_io PROPERTIES EXPORT_NAME mole_io)
 target_link_libraries(autoqc_mole_io INTERFACE autoqc::mole autoqc::native)
 
+include(cmake/AutoqcKramers.cmake)
 include(CMakePackageConfigHelpers)
 configure_package_config_file(cmake/autoqcConfig.cmake.in
   ${CMAKE_CURRENT_BINARY_DIR}/autoqcConfig.cmake
@@ -495,15 +529,26 @@ set(autoqc_utils_headers
   src/utils/symmetry.hpp src/utils/ndarray_distributed.hpp src/utils/blas.hpp src/utils/simd.hpp
   src/utils/timer.hpp src/utils/resources.hpp src/utils/solver.hpp
   src/utils/orthogonalization.hpp src/utils/linear_solver.hpp
-  src/utils/eigensolver.hpp src/utils/mixing.hpp
+  src/utils/eigensolver.hpp src/utils/kramers.hpp src/utils/mixing.hpp src/utils/mixing_lbfgs.hpp src/utils/newton.hpp
   src/utils/msg.hpp
   src/utils/autodiff.hpp
   src/utils/lapack.hpp src/utils/memory_plan.hpp src/utils/parallel.hpp
   src/utils/storage.hpp src/utils/scratch.hpp src/utils/checkpoint.hpp)
 set(autoqc_mol_headers
-  src/mol/basis.hpp src/mol/mole.hpp src/mol/mole_io.hpp src/mol/gto.hpp src/mol/gto_types.hpp src/mol/gto_backend.hpp)
+  src/mol/basis.hpp src/mol/mole.hpp src/mol/mole_io.hpp src/mol/potential.hpp src/mol/sap.hpp src/mol/gto.hpp src/mol/gto_types.hpp src/mol/gto_backend.hpp)
+if(AUTOQC_BUILD_SDK)
+  list(APPEND autoqc_mol_headers src/mol/selection.hpp)
+endif()
 install(FILES ${autoqc_utils_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/utils)
 install(FILES ${autoqc_mol_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/mol)
+set(autoqc_scf_headers src/scf/openorbitaloptimizer.hpp src/scf/opentrustregion.hpp src/scf/x2csap.hpp src/scf/x2csnso.hpp src/scf/kdiis.hpp src/scf/qed_integrals.hpp src/scf/qed.hpp src/scf/x2cmp.hpp src/scf/x2ccorr.hpp src/scf/x2cmmf.hpp src/scf/x2chf.hpp src/scf/x2camf.hpp src/scf/atomic.hpp src/scf/rkb.hpp src/scf/krhf.hpp src/scf/iteration.hpp src/scf/guess.hpp src/scf/newton.hpp src/scf/response.hpp src/scf/soscf.hpp src/scf/x2c.hpp src/scf/jk.hpp src/scf/dirac.hpp src/scf/dhf.hpp src/scf/driver.hpp src/scf/rhf.hpp src/scf/uhf.hpp src/scf/rohf.hpp src/scf/ghf.hpp src/scf/checkpoint.hpp)
+list(APPEND autoqc_scf_headers src/scf/smh.hpp)
+install(FILES ${autoqc_scf_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/scf)
+set(autoqc_orbitals_headers src/orbitals/uno.hpp src/orbitals/projection.hpp)
+if(AUTOQC_BUILD_SDK)
+  list(APPEND autoqc_orbitals_headers src/orbitals/atomic.hpp)
+endif()
+install(FILES ${autoqc_orbitals_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/orbitals)
 install(FILES docs/wick_qc.LICENSE docs/xsimd.LICENSE
   DESTINATION ${CMAKE_INSTALL_DATADIR}/autoqc/licenses)
 # Keep the header-only dependency with the relocatable, offline SDK.
@@ -527,18 +572,19 @@ install(EXPORT autoqcNativeTargets NAMESPACE autoqc:: DESTINATION ${CMAKE_INSTAL
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/autoqcConfig.cmake
   ${CMAKE_CURRENT_BINARY_DIR}/autoqcConfigVersion.cmake cmake/AutoqcNative.cmake
   cmake/AutoqcBasis.cmake cmake/FindLibcint.cmake cmake/FindLibintx.cmake cmake/AutoqcNumerics.cmake
+  cmake/AutoqcMixingLBFGS.cmake cmake/AutoqcOpenTrustRegion.cmake cmake/AutoqcOpenOrbitalOptimizer.cmake
   DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/autoqc)
 
 # Identifies source/configuration content; not an ABI compatibility claim.
 set(autoqc_header_hashes)
-set(autoqc_sdk_sources ${autoqc_utils_headers} ${autoqc_mol_headers}
+set(autoqc_sdk_sources ${autoqc_utils_headers} ${autoqc_mol_headers} ${autoqc_scf_headers} ${autoqc_orbitals_headers}
   tools/basis_codegen.cpp cmake/AutoqcBasis.cmake cmake/FindLibcint.cmake
-  cmake/FindLibintx.cmake cmake/AutoqcNumerics.cmake)
+  cmake/FindLibintx.cmake cmake/AutoqcNumerics.cmake cmake/AutoqcMixingLBFGS.cmake cmake/AutoqcOpenTrustRegion.cmake cmake/AutoqcOpenOrbitalOptimizer.cmake cmake/AutoqcKramers.cmake)
 if(AUTOQC_RUNTIME_SIMD)
   list(APPEND autoqc_sdk_sources cmake/IsolateSimd.cmake)
 endif()
 if(AUTOQC_BUILD_SDK)
-  list(APPEND autoqc_sdk_sources src/mol/mole_builder.hpp
+  list(APPEND autoqc_sdk_sources src/mol/mole_builder.hpp src/mol/atomic.hpp
     src/mol/basis_catalog.hpp src/main.cpp cmake/autoqc-driver.conf.in)
 endif()
 foreach(header IN LISTS autoqc_sdk_sources)
@@ -547,9 +593,9 @@ foreach(header IN LISTS autoqc_sdk_sources)
   list(APPEND autoqc_header_hashes ${autoqc_header_sha256})
 endforeach()
 string(SHA256 autoqc_sdk_fingerprint
-  "${PROJECT_VERSION};xsimd-${xsimd_VERSION};runtime-simd-${AUTOQC_RUNTIME_SIMD};autodiff-${AUTOQC_ENABLE_AUTODIFF}-${autoqc_enzyme_hash};${autoqc_header_hashes};${CMAKE_CXX_COMPILER};${CMAKE_CXX_COMPILER_VERSION};${CMAKE_CXX_COMPILER_TARGET};${CMAKE_CXX_STANDARD};${CMAKE_CXX_FLAGS};${CMAKE_CXX_FLAGS_DEBUG};${CMAKE_CXX_FLAGS_RELEASE};${CMAKE_CXX_FLAGS_RELWITHDEBINFO};${CMAKE_SHARED_LINKER_FLAGS};${CMAKE_EXE_LINKER_FLAGS};${CMAKE_SYSTEM_NAME};${CMAKE_SYSTEM_PROCESSOR};${AUTOQC_BUILD_SDK};${AUTOQC_BUILD_CLI};${CMAKE_BUILD_TYPE};${AUTOQC_THREAD_BACKEND};${AUTOQC_ENABLE_MPI};${AUTOQC_ENABLE_STORAGE};${AUTOQC_REQUIRE_PARALLEL_HDF5};${HDF5_IS_PARALLEL};${AUTOQC_ENABLE_NUMERICS};${AUTOQC_NUMERICS_BACKEND};${autoqc_numerics_version};${AUTOQC_ENABLE_LIBCINT};${autoqc_libcint_hash};${AUTOQC_ENABLE_MD};${autoqc_md_hash};${AUTOQC_MD_ISA};${AUTOQC_ENABLE_LIBINTX};${Libintx_FINGERPRINT};${AUTOQC_LIBINTX_ISA};${AUTOQC_GTO_BACKEND};${AUTOQC_ENABLE_LIBINT2};${autoqc_libint2_hash};${AUTOQC_OPENBLAS_HAS_CONCURRENT_CALLS};${HDF5_VERSION};${MPI_CXX_VERSION}")
+  "${PROJECT_VERSION};xsimd-${xsimd_VERSION};runtime-simd-${AUTOQC_RUNTIME_SIMD};zquatev-${AUTOQC_ENABLE_ZQUATEV}-1c9249f554fc749e27ed510bf54e168db6d0277b;autodiff-${AUTOQC_ENABLE_AUTODIFF}-${autoqc_enzyme_hash};${autoqc_header_hashes};${CMAKE_CXX_COMPILER};${CMAKE_CXX_COMPILER_VERSION};${CMAKE_CXX_COMPILER_TARGET};${CMAKE_CXX_STANDARD};${CMAKE_CXX_FLAGS};${CMAKE_CXX_FLAGS_DEBUG};${CMAKE_CXX_FLAGS_RELEASE};${CMAKE_CXX_FLAGS_RELWITHDEBINFO};${CMAKE_SHARED_LINKER_FLAGS};${CMAKE_EXE_LINKER_FLAGS};${CMAKE_SYSTEM_NAME};${CMAKE_SYSTEM_PROCESSOR};${AUTOQC_BUILD_SDK};${AUTOQC_BUILD_CLI};${CMAKE_BUILD_TYPE};${AUTOQC_THREAD_BACKEND};${AUTOQC_ENABLE_MPI};${AUTOQC_ENABLE_STORAGE};${AUTOQC_REQUIRE_PARALLEL_HDF5};${HDF5_IS_PARALLEL};${AUTOQC_ENABLE_NUMERICS};${AUTOQC_NUMERICS_BACKEND};${autoqc_numerics_version};${AUTOQC_ENABLE_LIBCINT};${autoqc_libcint_hash};${AUTOQC_ENABLE_MD};${autoqc_md_hash};${AUTOQC_MD_ISA};${AUTOQC_ENABLE_LIBINTX};${Libintx_FINGERPRINT};${AUTOQC_LIBINTX_ISA};${AUTOQC_GTO_BACKEND};${AUTOQC_ENABLE_LIBINT2};${autoqc_libint2_hash};${AUTOQC_OPENBLAS_HAS_CONCURRENT_CALLS};${HDF5_VERSION};${MPI_CXX_VERSION}")
 file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/autoqc-build-info.txt
-  "autoqc=${PROJECT_VERSION}\nfingerprint=${autoqc_sdk_fingerprint}\nsimd=xsimd\nxsimd_version=${xsimd_VERSION}\nruntime_simd=${AUTOQC_RUNTIME_SIMD}\nautodiff=${AUTOQC_ENABLE_AUTODIFF}\nenzyme_plugin_sha256=${autoqc_enzyme_hash}\nallocator=System, explicit Allocator value API\ncompiler=${CMAKE_CXX_COMPILER}\ncompiler_version=${CMAKE_CXX_COMPILER_VERSION}\nbuild_type=${CMAKE_BUILD_TYPE}\nthread_backend=${AUTOQC_THREAD_BACKEND}\nmpi=${AUTOQC_ENABLE_MPI}\nhdf5=${AUTOQC_ENABLE_STORAGE}\nnumerics=${AUTOQC_ENABLE_NUMERICS}\nnumerics_backend=${AUTOQC_NUMERICS_BACKEND}\nnumerics_version=${autoqc_numerics_version}\nopenblas_concurrent_query=${AUTOQC_OPENBLAS_HAS_CONCURRENT_CALLS}\nhdf5_version=${HDF5_VERSION}\nhdf5_parallel=${HDF5_IS_PARALLEL}\nrequire_parallel_hdf5=${AUTOQC_REQUIRE_PARALLEL_HDF5}\nmpi_standard_version=${MPI_CXX_VERSION}\n")
+  "autoqc=${PROJECT_VERSION}\nfingerprint=${autoqc_sdk_fingerprint}\nsimd=xsimd\nxsimd_version=${xsimd_VERSION}\nruntime_simd=${AUTOQC_RUNTIME_SIMD}\nzquatev=${AUTOQC_ENABLE_ZQUATEV}\nzquatev_revision=1c9249f554fc749e27ed510bf54e168db6d0277b\nautodiff=${AUTOQC_ENABLE_AUTODIFF}\nenzyme_plugin_sha256=${autoqc_enzyme_hash}\nallocator=System, explicit Allocator value API\ncompiler=${CMAKE_CXX_COMPILER}\ncompiler_version=${CMAKE_CXX_COMPILER_VERSION}\nbuild_type=${CMAKE_BUILD_TYPE}\nthread_backend=${AUTOQC_THREAD_BACKEND}\nmpi=${AUTOQC_ENABLE_MPI}\nhdf5=${AUTOQC_ENABLE_STORAGE}\nnumerics=${AUTOQC_ENABLE_NUMERICS}\nnumerics_backend=${AUTOQC_NUMERICS_BACKEND}\nnumerics_version=${autoqc_numerics_version}\nopenblas_concurrent_query=${AUTOQC_OPENBLAS_HAS_CONCURRENT_CALLS}\nhdf5_version=${HDF5_VERSION}\nhdf5_parallel=${HDF5_IS_PARALLEL}\nrequire_parallel_hdf5=${AUTOQC_REQUIRE_PARALLEL_HDF5}\nmpi_standard_version=${MPI_CXX_VERSION}\n")
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/autoqc-build-info.txt DESTINATION ${CMAKE_INSTALL_DATADIR}/autoqc)
 
 include(CTest)

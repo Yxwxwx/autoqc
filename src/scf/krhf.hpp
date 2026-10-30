@@ -1,0 +1,470 @@
+#ifndef AUTOQC_SCF_KRHF_HPP
+#define AUTOQC_SCF_KRHF_HPP
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <complex>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <span>
+#include <type_traits>
+
+#include "mol/gto_types.hpp"
+#include "scf/driver.hpp"
+#include "scf/iteration.hpp"
+#include "utils/allocator.hpp"
+#include "utils/kramers.hpp"
+
+namespace autoqc {
+
+// Expert conventional-SCF policy for native 2C spinors. Caller owns order and
+// scratch for the synchronous Run; the driver owns the cached metric transform.
+template <class Physical = SCFIndependentOrbitals>
+class SCFKramersOrbitalsFor : public Physical {
+ public:
+  using Scalar = std::complex<double>;
+  using OrbitalChart = SCFKramersOrbitalChart;
+  SCFKramersOrbitalsFor(
+      AOFrame frame, std::span<const std::size_t> order,
+      LapackWorkspace<Scalar> workspace,
+      std::size_t byte_limit = kMaxAllocation,
+      double relative_tolerance = 512 * std::numeric_limits<double>::epsilon())
+      : frame_(frame),
+        order_(order),
+        workspace_(workspace),
+        relative_tolerance_(relative_tolerance) {
+    ArrayRequire(std::isfinite(relative_tolerance) && relative_tolerance >= 0,
+                 ArrayErrorCode::kNumeric);
+    if constexpr (requires { Physical::ValidateFrame(frame); }) {
+      Physical::ValidateFrame(frame);
+    } else {
+      ArrayRequire(frame.representation == AoRepresentation::kSpinor &&
+                       frame.layout == AOFrameLayout::kNative,
+                   ArrayErrorCode::kLayout);
+    }
+    const auto n = frame.dimension;
+    ArrayRequire(n > 0 && order.size() == n, ArrayErrorCode::kShape);
+    const auto size = KramersGeneralizedEighWorkspace(n, byte_limit);
+    ArrayLapackSpace(workspace_, size.controlled);
+    for (std::size_t i = 0; i < n; ++i) {
+      ArrayRequire(order[i] < n, ArrayErrorCode::kBounds);
+      for (std::size_t j = 0; j < i; ++j) {
+        ArrayRequire(order[i] != order[j], ArrayErrorCode::kLayout);
+      }
+    }
+    ArrayRequire(!ArrayRangesOverlap(order.data(), order.size_bytes(),
+                                     workspace.scalar.data(),
+                                     workspace.scalar.size_bytes()) &&
+                     !ArrayRangesOverlap(order.data(), order.size_bytes(),
+                                         workspace.real.data(),
+                                         workspace.real.size_bytes()),
+                 ArrayErrorCode::kAliasing);
+  }
+  static void ValidateOptions(const SCFOptions& options) {
+    Physical::ValidateOptions(options);
+  }
+  static void ValidateOptimizer(bool enabled) {
+    // Untyped independent orbital steps remain unsupported.
+    ArrayRequire(!enabled, ArrayErrorCode::kLayout);
+  }
+  std::span<const std::size_t> KramersOrder() const& {
+    return order_;
+  }
+  std::span<const std::size_t> KramersOrder() const&& = delete;
+  template <class Steps>
+  static void ValidateOptimizer(const Steps* steps) {
+    if constexpr (std::same_as<SCFOrbitalChartFor<Steps>,
+                               SCFKramersOrbitalChart>) {
+      return;
+    } else {
+      ArrayRequire(steps == nullptr, ArrayErrorCode::kLayout);
+    }
+  }
+  void ValidateInitial(const SCFProblemView<Scalar>& problem,
+                       std::span<const SCFOccupation> filling,
+                       SCFStateView<Scalar> state, bool supplied,
+                       NDArray<Scalar, 2>, NDArray<Scalar, 2>) const {
+    ArrayRequire(problem.frame == frame_ && state.frame == frame_ &&
+                     state.channels == 1 && filling.size() == 1,
+                 ArrayErrorCode::kLayout);
+    CheckFilling(filling[0], frame_.dimension);
+    const auto n = frame_.dimension;
+    CheckWorkspace(problem.overlap, problem.hcore, state.Density(0),
+                   state.Fock(0), state.Coefficients(0),
+                   NDArray<double, 1>(state.energies, {n}),
+                   NDArray<double, 1>(state.occupations, {n}));
+
+    if (supplied) {
+      PackPaired(state.Density(0).AsConst());
+    }
+  }
+  std::size_t Orthogonalize(const SCFProblemView<Scalar>& problem,
+                            NDArray<Scalar, 2> transform, double cutoff) const {
+    ArrayRequire(problem.frame == frame_, ArrayErrorCode::kLayout);
+    ArrayRequire(!transform.IsConjugated() &&
+                     transform.shape()[0] == frame_.dimension &&
+                     transform.shape()[1] == frame_.dimension,
+                 ArrayErrorCode::kLayout);
+    CheckWorkspace(problem.overlap, transform);
+    ArrayCheckOutput(transform, problem.overlap);
+    const auto prepared_metric = Physical::PrepareMetric(
+        problem, Matrix(1, frame_.dimension, frame_.dimension));
+    PackPaired(prepared_metric);
+    const auto n = frame_.dimension, square = n * n;
+    const auto report =
+        KramersMetricInto(Matrix(0, n, n).AsConst(), Matrix(1, n, n),
+                          {workspace_.scalar.subspan(2 * square, 2 * square),
+                           workspace_.real,
+                           {}},
+                          cutoff, kMaxAllocation, relative_tolerance_);
+    ArrayRequire(report.info == 0, ArrayErrorCode::kBackend);
+    if constexpr (requires { Physical::ValidateRank(frame_, report.rank); }) {
+      Physical::ValidateRank(frame_, report.rank);
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+      for (std::size_t j = 0; j < n; ++j) {
+        transform.At({order_[i], j}) = Matrix(1, n, n).At({i, j});
+      }
+    }
+    Physical::FinishMetric(
+        problem,
+        NDArray<Scalar, 2>(transform.Storage(), {n, report.rank},
+                           {transform.strides()[0], transform.strides()[1]},
+                           transform.Origin()));
+    return report.rank;
+  }
+  void Diagonalize(NDArray<const Scalar, 2> fock, SCFStateView<Scalar> state,
+                   std::size_t channel, SCFOccupation filling,
+                   NDArray<const Scalar, 2> transform) const {
+    const auto n = frame_.dimension, rank = transform.shape()[1],
+               half = rank / 2;
+    ArrayRequire(state.frame == frame_ && state.channels == 1 && channel == 0 &&
+                     transform.shape()[0] == n && rank > 0 && rank <= n &&
+                     rank % 2 == 0,
+                 ArrayErrorCode::kLayout);
+    CheckFilling(filling, rank);
+    auto c = state.Coefficients(0);
+    const NDArray<double, 1> energies(state.energies, {n}),
+        occupations(state.occupations, {n});
+    CheckWorkspace(fock, transform, c, energies, occupations);
+    ArrayCheckOutput(c, fock, transform, energies, occupations);
+    ArrayCheckOutput(energies, fock, transform, occupations);
+    ArrayCheckOutput(occupations, fock, transform);
+    PackPaired(fock);  // Reject a time-odd operator, never silently project it.
+    CopyInto(fock, Matrix(0, n, n));
+    MatmulInto(Matrix(0, n, n), transform, Matrix(1, n, rank));
+    MatmulInto(transform.Adjoint(), Matrix(1, n, rank), Matrix(2, rank, rank));
+    const auto square = n * n;
+    const NDArray<double, 1> eigen(workspace_.real.first(half), {half});
+    const int info = KramersEighInto(
+        Matrix(2, rank, rank).AsConst(), eigen, Matrix(0, rank, rank),
+        {workspace_.scalar.subspan(3 * square, square),
+         workspace_.real.subspan(n / 2),
+         {}},
+        kMaxAllocation, relative_tolerance_);
+    ArrayRequire(info == 0, ArrayErrorCode::kBackend);
+    MatmulInto(transform, Matrix(0, rank, rank), Matrix(1, n, rank));
+    for (auto value : Matrix(1, n, rank).Storage()) {
+      ArrayRequire(std::isfinite(value.real()) && std::isfinite(value.imag()),
+                   ArrayErrorCode::kNumeric);
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+      for (std::size_t j = 0; j < n; ++j) {
+        c.At({i, j}) = j < rank
+                           ? Matrix(1, n, rank).At({i, j / 2 + (j % 2) * half})
+                           : Scalar{};
+      }
+    }
+    for (std::size_t j = 0; j < n; ++j) {
+      energies.At({j}) = j < rank ? eigen.At({j / 2})
+                                  : std::numeric_limits<double>::infinity();
+      occupations.At({j}) =
+          j >= filling.first && j - filling.first < filling.count ? 1. : 0.;
+    }
+  }
+
+ private:
+  static void CheckFilling(SCFOccupation filling, std::size_t rank) {
+    ArrayRequire(filling.weight == 1 && filling.first % 2 == 0 &&
+                     filling.count % 2 == 0 && filling.first <= rank &&
+                     filling.count <= rank - filling.first,
+                 ArrayErrorCode::kShape);
+  }
+  template <class T, std::size_t rank>
+  void CheckOrder(NDArray<T, rank> array) const {
+    ArrayRequire(!array.IsDistributed(), ArrayErrorCode::kLayout);
+    ArrayRequire(!ArrayRangesOverlap(order_.data(), order_.size_bytes(),
+                                     array.Storage().data(),
+                                     array.Storage().size_bytes()),
+                 ArrayErrorCode::kAliasing);
+  }
+  template <class... Arrays>
+  void CheckWorkspace(const Arrays&... arrays) const {
+    (CheckOrder(arrays), ...);
+    ArrayLapackSpace(
+        workspace_,
+        KramersGeneralizedEighWorkspace(frame_.dimension).controlled,
+        arrays...);
+  }
+  NDArray<Scalar, 2> Matrix(std::size_t slot, std::size_t rows,
+                            std::size_t cols) const {
+    const auto square = frame_.dimension * frame_.dimension;
+    return {workspace_.scalar.subspan(slot * square, rows * cols),
+            {rows, cols}};
+  }
+  void PackPaired(NDArray<const Scalar, 2> input) const {
+    const auto n = frame_.dimension;
+    ArrayRequire(input.shape()[0] == n && input.shape()[1] == n);
+    auto packed = Matrix(0, n, n);
+    for (std::size_t i = 0; i < n; ++i) {
+      for (std::size_t j = 0; j < n; ++j) {
+        packed.At({i, j}) = input.At({order_[i], order_[j]});
+      }
+    }
+    KramersCheckHermitian(packed.AsConst(), relative_tolerance_);
+  }
+  AOFrame frame_;
+  std::span<const std::size_t> order_;
+  LapackWorkspace<Scalar> workspace_;
+  double relative_tolerance_;
+};
+
+using SCFKramersOrbitals = SCFKramersOrbitalsFor<>;
+
+// Kramers closed shell; representation and physical orbitals come from the
+// Hamiltonian. Choose it explicitly so its type determines the 2C/4C frame.
+class KRHF final : public HartreeFock<KRHF, std::complex<double>> {
+ public:
+  using OrbitalChart = SCFKramersOrbitalChart;
+  using IntegralScalar = std::complex<double>;
+  static constexpr std::size_t kChannels = 1, kJKChannels = 1, kIdentity = 5;
+  explicit KRHF(const Mole& molecule) : HartreeFock(molecule) {}
+  using HartreeFock::Frame;
+  static AOFrame MakeFrame(MoleView) = delete;
+  AOFrame ConfiguredFrame() const {
+    return LatestResult().Frame();
+  }
+  template <class OneBody>
+  AOFrame Frame(const OneBody& hamiltonian) const {
+    return hamiltonian.MakeFrame(Molecule().View());
+  }
+  BasisDigest MakeIdentity() const {
+    BasisHash hash;
+    hash.Text("autoqc-kramers-restricted-hf-v1");
+    for (auto byte : Molecule().View().state_hash)
+      hash.Byte(byte);
+    return hash.Finish();
+  }
+  static constexpr GtoSymmetry IntegralStorage() {
+    return GtoSymmetry::kS1;
+  }
+  static std::array<SCFOccupation, 1> Filling(std::int64_t electrons,
+                                              std::int64_t spin) {
+    ArrayRequire(electrons >= 0 && electrons % 2 == 0 && spin == 0,
+                 ArrayErrorCode::kShape);
+    return {SCFOccupation{static_cast<std::size_t>(electrons), 0, 1}};
+  }
+  static void ValidateOptions(const SCFOptions& options) {
+    SCFKramersOrbitals::ValidateOptions(options);
+  }
+  template <class OneBody>
+  AtomicPreparationReport PrepareOneBody(const Mole& owned, GtoRequest request,
+                                         const OneBody& hamiltonian,
+                                         NDArray<Scalar, 2> overlap,
+                                         NDArray<Scalar, 2> hcore,
+                                         NDArray<Scalar, 2> scratch,
+                                         ExecutionContext& context) const {
+    return HartreeFock::CollectPreparation([&] {
+      return hamiltonian.Into(owned.View(), request, overlap, hcore, scratch,
+                              owned.GetAllocator(), context,
+                              owned.MaxMemoryBytes());
+    });
+  }
+  template <class OneBody, class Consume>
+  decltype(auto) WithOrbitals(const Mole& owned, const OneBody& hamiltonian,
+                              std::size_t other_external,
+                              Consume&& consume) const {
+    const auto owner = owned.ResourceOwner();
+    ArrayRequire(bool(owner), ArrayErrorCode::kLayout);
+    const auto available = owner->AvailableBytes();
+    const auto physical = [&] {
+      if constexpr (requires { hamiltonian.Orbitals(); })
+        return hamiltonian.Orbitals();
+      else
+        return SCFIndependentOrbitals{};
+    }();
+    using Orbitals = SCFKramersOrbitalsFor<std::decay_t<decltype(physical)>>;
+    const auto frame = hamiltonian.MakeFrame(owned.View());
+    const auto n = frame.dimension;
+    auto fixed = ArraySizeAdd(sizeof(Orbitals),
+                              sizeof(Buffer<Scalar>) + sizeof(Buffer<double>) +
+                                  sizeof(Buffer<std::size_t>));
+    fixed = ArraySizeAdd(fixed, ArrayMultiply(n, sizeof(std::size_t)));
+    fixed = ArraySizeAdd(fixed, other_external);
+    ArrayRequire(fixed <= available, ArrayErrorCode::kWorkspace);
+    const auto needed = KramersGeneralizedEighWorkspace(n, available - fixed);
+    auto order = GtoAllocate<std::size_t>(owned.GetAllocator(), n);
+    auto scalar =
+        GtoAllocate<Scalar>(owned.GetAllocator(), needed.controlled.scalar);
+    auto real =
+        GtoAllocate<double>(owned.GetAllocator(), needed.controlled.real);
+    SpinorKramersOrderInto(owned.View(), order.Span(), frame.layout);
+    const Orbitals orbitals(frame, order.Span(),
+                            {scalar.Span(), real.Span(), {}}, needed.Bytes(),
+                            1e-11);
+    if constexpr (std::is_invocable_v<Consume, const Orbitals&>) {
+      return consume(orbitals);
+    } else {
+      return consume(orbitals,
+                     ArraySizeAdd(fixed - other_external, needed.Bytes()));
+    }
+  }
+  SCFResult<Scalar> Run() const = delete;
+  template <class OneBody>
+  SCFResult<Scalar> Run(const OneBody& hamiltonian) const {
+    return RunWithWeights(hamiltonian, nullptr);
+  }
+  template <class OneBody>
+  SCFResult<Scalar> RunWithSMH(SMHMicroOptions options,
+                               const OneBody& hamiltonian,
+                               std::size_t start_cycle = 3) const {
+    const auto frame = Frame(hamiltonian);
+    ArrayRequire(frame.representation == AoRepresentation::kSpinor &&
+                     (frame.layout == AOFrameLayout::kNative ||
+                      frame.layout == AOFrameLayout::kRkb),
+                 ArrayErrorCode::kLayout);
+    const auto prepare = [&](const Mole& owned, GtoRequest request,
+                             JKAlgorithm algorithm, ExecutionContext& context,
+                             std::size_t rhs, auto&& consume) {
+      return WithHamiltonianJK(owned, request, algorithm, context, rhs,
+                               hamiltonian, consume);
+    };
+    return HartreeFock::RunWithSMH(options, hamiltonian, start_cycle, prepare);
+  }
+  template <class WeightOptimizer, class OneBody>
+  SCFResult<Scalar> RunWithMixingOptimizer(WeightOptimizer& weights,
+                                           const OneBody& hamiltonian) const {
+    return RunWithWeights(hamiltonian, weights);
+  }
+
+ private:
+  template <class OneBody, class Consume>
+  static decltype(auto) WithHamiltonianJK(
+      const Mole& owned, GtoRequest request, JKAlgorithm algorithm,
+      ExecutionContext& context, std::size_t rhs, const OneBody& hamiltonian,
+      Consume&& consume, std::size_t limit = kMaxAllocation) {
+    if constexpr (requires {
+                    hamiltonian.WithJK(owned, request, algorithm, context, rhs,
+                                       consume, limit);
+                  }) {
+      return hamiltonian.WithJK(owned, request, algorithm, context, rhs,
+                                consume, limit);
+    } else if constexpr (requires {
+                           hamiltonian.WithJK(owned, request, algorithm,
+                                              context, rhs, consume);
+                         }) {
+      return hamiltonian.WithJK(owned, request, algorithm, context, rhs,
+                                consume);
+    } else {
+      ArrayRequire(
+          hamiltonian.MakeFrame(owned.View()).layout == AOFrameLayout::kNative,
+          ArrayErrorCode::kLayout);
+      const JKPlan<Scalar> plan(owned.View(), request, algorithm,
+                                GtoSymmetry::kS1, owned.GetAllocator(), context,
+                                limit);
+      JKWorkspace<Scalar> workspace(plan, rhs, owned.GetAllocator());
+      return consume(plan.Frame(), workspace);
+    }
+  }
+  template <class Optimizer, class OneBody, class WeightOptimizer>
+  SCFResult<Scalar> RunPrepared(const Optimizer& optimizer,
+                                const OneBody& hamiltonian,
+                                WeightOptimizer&& weights) const {
+    const auto prepare = [&](const Mole& owned, GtoRequest request,
+                             JKAlgorithm algorithm, ExecutionContext& context,
+                             std::size_t rhs, auto&& consume) {
+      return WithHamiltonianJK(owned, request, algorithm, context, rhs,
+                               hamiltonian, consume);
+    };
+    return HartreeFock::RunWithOptimizer(optimizer, hamiltonian, prepare,
+                                         weights);
+  }
+  template <class OneBody, class WeightOptimizer>
+  SCFResult<Scalar> RunWithWeights(const OneBody& hamiltonian,
+                                   WeightOptimizer&& weights) const {
+    return RunPrepared(nullptr, hamiltonian, weights);
+  }
+
+ public:
+  template <class Prepare, class OneBody>
+  SCFResult<Scalar> RunWithJK(const Prepare& prepare,
+                              const OneBody& hamiltonian) const {
+    return HartreeFock::RunWithJK(prepare, hamiltonian);
+  }
+  template <class OneBody>
+  KRHF& WithInitialDensity(std::span<const DensityView<Scalar>> densities,
+                           const OneBody& hamiltonian) {
+    return SetInitialDensity(densities, Frame(hamiltonian));
+  }
+  template <class Restart, class OneBody>
+  KRHF& WithRestart(const Restart& restart, const OneBody& hamiltonian) {
+    return HartreeFock::WithRestart(restart, hamiltonian);
+  }
+  template <class Optimizer, class OneBody>
+  SCFResult<Scalar> RunWithOptimizer(const Optimizer& optimizer,
+                                     const OneBody& hamiltonian) const {
+    return RunPrepared(optimizer, hamiltonian, nullptr);
+  }
+  template <class Consume, class OneBody>
+  auto WithResponse(const SCFResult<Scalar>& reference, Consume&& consume,
+                    std::size_t byte_limit, const OneBody& hamiltonian) const {
+    ArrayRequire(reference.Report().converged, ArrayErrorCode::kNumeric);
+    ArrayRequire(reference.Frame() == Frame(hamiltonian) &&
+                     reference.Channels() == 1 &&
+                     reference.Identity() == hamiltonian.Identity(Identity()),
+                 ArrayErrorCode::kLayout);
+    const auto& owned = reference.Molecule();
+    const auto limit = std::min(
+        {byte_limit, owned.MaxMemoryBytes(), Molecule().MaxMemoryBytes()});
+    ArrayRequire(reference.Bytes() <= limit, ArrayErrorCode::kWorkspace);
+    const auto available = limit - reference.Bytes();
+    Runtime runtime;
+    ExecutionContext context(runtime);
+    GtoRequest request(backend_, GtoOperator::kCoulomb,
+                       AoRepresentation::kSpinor);
+    request.memory_mode = GtoMemoryMode::kAllowExternal;
+    std::size_t consumed = 0;
+    bool completed = false;
+    const auto execute = [&](const AOFrame& integral_frame, auto& jk) {
+      ArrayRequire(++consumed == 1 && integral_frame == reference.Frame(),
+                   ArrayErrorCode::kLayout);
+      const auto elements = ArrayMultiply(
+          2, ArrayMultiply(integral_frame.dimension, integral_frame.dimension));
+      const auto bindings =
+          sizeof(DensityView<Scalar>) + sizeof(JKOutput<Scalar>);
+      const auto used = ArraySizeAdd(
+          jk.PreparedBytes(),
+          ArraySizeAdd(ArrayMultiply(elements, sizeof(Scalar)), bindings));
+      ArrayRequire(used <= available, ArrayErrorCode::kWorkspace);
+      auto values = GtoAllocate<Scalar>(owned.GetAllocator(), elements);
+      auto result =
+          ConsumeResponse(reference.Frame(), integral_frame, jk, values.Span(),
+                          available - used, std::forward<Consume>(consume));
+      completed = true;
+      return result;
+    };
+    auto result = WithHamiltonianJK(owned, request, algorithm_, context, 1,
+                                    hamiltonian, execute, available);
+    ArrayRequire(consumed == 1 && completed, ArrayErrorCode::kLayout);
+    context.Close();
+    runtime.Shutdown();
+    return result;
+  }
+  using HartreeFock::Stability;
+  using HartreeFock::StableOPT;
+};
+
+}  // namespace autoqc
+#endif  // AUTOQC_SCF_KRHF_HPP

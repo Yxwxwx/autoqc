@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -123,9 +124,14 @@ struct BasisManifest {
   BasisIdentity identity;
   AoRepresentation representation = AoRepresentation::kSpherical;
 };
+inline constexpr std::size_t kNoBasis = std::numeric_limits<std::size_t>::max();
+
 struct CenterBasis {
   std::uint32_t element;
   std::size_t basis_slot;
+  constexpr bool HasBasis() const {
+    return basis_slot != kNoBasis;
+  }
 };
 struct BasisShellInstance {
   std::size_t center, basis_slot, radial_shell;
@@ -159,9 +165,12 @@ constexpr BasisLayoutCounts CountBasisLayout(
     std::span<const CenterBasis> centers, const Bases& bases) {
   BasisLayoutCounts count;
   for (const auto& center : centers) {
-    ArrayRequire(center.element > 0 && center.element <= 118 &&
-                     center.basis_slot < bases.size(),
+    ArrayRequire(center.element > 0 && center.element <= 118,
                  ArrayErrorCode::kBounds);
+    if (!center.HasBasis()) {
+      continue;
+    }
+    ArrayRequire(center.basis_slot < bases.size(), ArrayErrorCode::kBounds);
     bool found = false;
     for (const auto& shell : bases[center.basis_slot].shells) {
       if (shell.element != center.element) {
@@ -201,6 +210,9 @@ constexpr void FillBasisLayout(std::span<const CenterBasis> centers,
   for (std::size_t atom = 0; atom < centers.size(); ++atom) {
     atom_offsets[atom] = index;
     const auto& center = centers[atom];
+    if (!center.HasBasis()) {
+      continue;
+    }
     const auto radial = bases[center.basis_slot].shells;
     for (std::size_t s = 0; s < radial.size(); ++s) {
       const auto& shell = radial[s];
@@ -246,7 +258,8 @@ constexpr auto MakeStaticBasisLayout(
   result.counts = CountBasisLayout(atoms, manifests);
   for (std::size_t i = 0; i < centers; ++i) {
     result.center_basis_values[i] =
-        manifests[atoms[i].basis_slot].identity.value_hash;
+        atoms[i].HasBasis() ? manifests[atoms[i].basis_slot].identity.value_hash
+                            : BasisDigest{};
   }
   FillBasisLayout(atoms, manifests, result.instances, result.atom_shell_offsets,
                   {result.ao_loc[0], result.ao_loc[1], result.ao_loc[2]});

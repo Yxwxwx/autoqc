@@ -5,6 +5,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <span>
 #include <type_traits>
@@ -215,7 +216,7 @@ class MixingWorkspace {
 };
 
 template <LapackScalar Coefficient = double, class StateSpace, class ErrorSpace>
-auto DiisWorkspace(const StateSpace& states, const ErrorSpace& errors,
+auto DIISWorkspace(const StateSpace& states, const ErrorSpace& errors,
                    const MixingOptions& options = {},
                    std::size_t limit = kMaxAllocation) {
   options.Validate();
@@ -355,7 +356,7 @@ MixingReport FitMixingDifferencesInto(MixingWorkspace<S, E>& workspace,
 }
 
 template <class S, class E, class Output>
-MixingReport DiisInto(MixingWorkspace<S, E>& workspace, MixingHistory history,
+MixingReport DIISInto(MixingWorkspace<S, E>& workspace, MixingHistory history,
                       Output output, const MixingOptions& options = {}) {
   using Scalar = typename E::Scalar;
   options.Validate();
@@ -418,6 +419,32 @@ MixingReport DiisInto(MixingWorkspace<S, E>& workspace, MixingHistory history,
   }
   states.Copy(candidate, output);
   report.extrapolated = true;
+  return report;
+}
+
+// Kollmar (1997), Eqs. (89), (95), (99): snapshots are accumulated orbital
+// angles theta and method-supplied perturbative steps Q=-g/H1_diag. Minimize
+// ||sum(c_i Q_i)||, then return sum(c_i(theta_i+Q_i)). The caller applies the
+// incremental rotation theta_next-theta_current, not theta_next itself.
+template <class Space, class Output>
+MixingReport KDIISInto(MixingWorkspace<Space, Space>& workspace,
+                       MixingHistory history, Output output,
+                       const MixingOptions& options = {}) {
+  using Scalar = typename Space::Scalar;
+  ArrayRequire(&workspace.States() == &workspace.Errors(),
+               ArrayErrorCode::kLayout);
+  auto report = DIISInto(workspace, history, output, options);
+  const auto& space = workspace.States();
+  const auto step =
+      report.extrapolated
+          ? space.Column(workspace.FitStorage(), workspace.Plan().Capacity())
+          : space.Column(workspace.ErrorStorage(),
+                         workspace.Position(history, history.size - 1));
+  space.Axpy(Scalar(options.damping), step, output);
+  report.output_valid = std::isfinite(space.Norm(output));
+  if (!report.output_valid) {
+    report.status = SolverStatus::kNonfinite;
+  }
   return report;
 }
 
@@ -490,13 +517,13 @@ MixingReport AndersonInto(MixingWorkspace<Space, Space>& workspace,
 // Scoped automatic resources: history and output remain explicit, and no
 // workspace view may escape the continuation. This also supports opaque Space.
 template <LapackScalar Coefficient = double, class S, class E, class Function>
-decltype(auto) WithDiisWorkspace(const S& states, const E& errors,
+decltype(auto) WithDIISWorkspace(const S& states, const E& errors,
                                  const MixingOptions& options,
                                  Function&& function) {
   using Return = std::invoke_result_t<Function, MixingWorkspace<S, E>&>;
   static_assert(std::is_void_v<Return> || std::same_as<Return, MixingReport>,
                 "Only a value report may escape the scoped workspace");
-  const auto plan = DiisWorkspace<Coefficient>(states, errors, options);
+  const auto plan = DIISWorkspace<Coefficient>(states, errors, options);
   auto lease = AcquireDefaultResources();
   auto backing = plan.Allocate(lease->GetAllocator());
   if (!backing) {
@@ -520,6 +547,413 @@ decltype(auto) WithAndersonWorkspace(const Space& space,
   }
   MixingWorkspace workspace(plan, space, space, backing.Value().Span());
   return std::forward<Function>(function)(workspace);
+}
+
+// These optimize history coefficients, never electronic orbital rotations.
+enum class DIISKind : std::uint8_t { kCDIIS, kEDIIS, kADIIS };
+struct SimplexOptions {
+  std::size_t max_iterations = 4096;
+  double gradient_tolerance = 1e-10;
+  void Validate() const {
+    ArrayRequire(max_iterations > 0 && std::isfinite(gradient_tolerance) &&
+                     gradient_tolerance > 0,
+                 ArrayErrorCode::kNumeric);
+  }
+};
+struct SimplexReport {
+  SolverStatus status = SolverStatus::kPartial;
+  std::size_t iterations = 0;
+  double value = 0, kkt_gap = 0;
+  bool used_fallback = false;
+};
+
+// Finite symmetric Q; objective b.c + .5 c.Q.c. Scratch holds three n-vectors.
+// Multi-start pair minimization gives a feasible stationary candidate, not a
+// proof of the global minimum for an indefinite Q. Outputs publish last.
+inline SimplexReport NativeSimplexInto(NDArray<const double, 1> linear,
+                                       NDArray<const double, 2> quadratic,
+                                       NDArray<double, 1> coefficients,
+                                       std::span<double> scratch,
+                                       SimplexOptions options = {}) {
+  options.Validate();
+  const auto n = linear.Size();
+  (void)ArrayMultiply(ArraySizeAdd(n, 1), options.max_iterations);
+  ArrayRequire(n > 0 && quadratic.shape()[0] == n &&
+                   quadratic.shape()[1] == n && coefficients.Size() == n,
+               ArrayErrorCode::kShape);
+  ArrayRequire(!linear.IsDistributed() && !quadratic.IsDistributed() &&
+                   !coefficients.IsDistributed() &&
+                   !coefficients.IsConjugated(),
+               ArrayErrorCode::kLayout);
+  ArrayRequire(scratch.size() >= ArrayMultiply(3, n),
+               ArrayErrorCode::kWorkspace);
+  ArrayCheckOutput(coefficients, linear, quadratic);
+  ArrayCheckScratch(scratch, linear, quadratic, coefficients);
+  for (std::size_t i = 0; i < n; ++i) {
+    ArrayRequire(std::isfinite(linear.At({i})), ArrayErrorCode::kNumeric);
+    for (std::size_t j = 0; j < n; ++j) {
+      const auto a = quadratic.At({i, j}), b = quadratic.At({j, i});
+      ArrayRequire(std::isfinite(a) && std::isfinite(b) &&
+                       std::abs(a - b) <=
+                           1e-12 * std::max({1., std::abs(a), std::abs(b)}),
+                   ArrayErrorCode::kNumeric);
+    }
+  }
+  // Subtracting shift * 11^T is constant on the simplex. Strict diagonal
+  // dominance of the shifted symmetric Hessian certifies convexity there.
+  const long double shift =
+      n > 1 ? .5L * quadratic.At({0, 1}) + .5L * quadratic.At({1, 0}) : 0;
+  bool convex = true;
+  for (std::size_t i = 0; i < n && convex; ++i) {
+    long double radius = 0, scale = std::abs(shift);
+    for (std::size_t j = 0; j < n; ++j) {
+      const long double value =
+          .5L * quadratic.At({i, j}) + .5L * quadratic.At({j, i});
+      scale += std::abs(value) + std::abs(shift);
+      if (i != j) {
+        radius += std::abs(value - shift);
+      }
+    }
+    const auto margin = 64 * std::numeric_limits<double>::epsilon() *
+                        static_cast<long double>(n) * scale;
+    convex =
+        std::isfinite(scale) && quadratic.At({i, i}) - shift - radius > margin;
+  }
+  auto current = scratch.first(n), best = scratch.subspan(n, n),
+       gradient = scratch.subspan(2 * n, n);
+  const auto evaluate = [&](std::span<const double> c) {
+    long double value = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+      const long double shifted =
+          static_cast<long double>(linear.At({i})) - linear.At({0});
+      long double g = shifted;
+      for (std::size_t j = 0; j < n; ++j) {
+        g += (.5L * quadratic.At({i, j}) + .5L * quadratic.At({j, i})) * c[j];
+      }
+      gradient[i] = static_cast<double>(g);
+      value += .5L * c[i] * (g + shifted);
+      ArrayRequire(std::isfinite(gradient[i]), ArrayErrorCode::kNumeric);
+    }
+    const auto result = static_cast<double>(value);
+    ArrayRequire(std::isfinite(result), ArrayErrorCode::kNumeric);
+    return result;
+  };
+  SimplexReport report;
+  // A common energy offset is irrelevant on the simplex; remove it before
+  // comparing models or gradients, and restore it only in the final report.
+  double vertex_value = std::numeric_limits<double>::infinity();
+  std::size_t vertex = 0;
+  for (std::size_t i = 0; i < n; ++i) {
+    const long double shifted =
+        static_cast<long double>(linear.At({i})) - linear.At({0});
+    const auto value =
+        static_cast<double>(.5L * ((shifted + quadratic.At({i, i})) + shifted));
+    ArrayRequire(std::isfinite(value), ArrayErrorCode::kNumeric);
+    if (value < vertex_value) {
+      vertex_value = value;
+      vertex = i;
+    }
+  }
+  report.value = std::numeric_limits<double>::infinity();
+  for (std::size_t start = 0; start <= n; ++start) {
+    std::ranges::fill(current, start == n ? 1. / static_cast<double>(n) : 0.);
+    if (start < n) {
+      current[start] = 1.;
+    }
+    const auto initial = evaluate(current);
+    if (initial < report.value) {
+      report.value = initial;
+      std::ranges::copy(current, best.begin());
+    }
+    for (std::size_t iteration = 0; iteration < options.max_iterations;
+         ++iteration) {
+      const auto value = evaluate(current);
+      double gap = 0;
+      const auto least = *std::ranges::min_element(gradient);
+      for (std::size_t i = 0; i < n; ++i) {
+        if (current[i] > 0) {
+          gap = std::max(gap, gradient[i] - least);
+        }
+      }
+      double change = 0, step = 0;
+      std::size_t from = 0, to = 0;
+      for (std::size_t i = 0; i < n; ++i) {
+        if (current[i] == 0) {
+          continue;
+        }
+        for (std::size_t j = 0; j < n; ++j) {
+          if (i == j) {
+            continue;
+          }
+          const auto slope = gradient[j] - gradient[i];
+          const auto curvature = quadratic.At({i, i}) + quadratic.At({j, j}) -
+                                 quadratic.At({i, j}) - quadratic.At({j, i});
+          ArrayRequire(std::isfinite(slope) && std::isfinite(curvature),
+                       ArrayErrorCode::kNumeric);
+          const auto trial =
+              curvature > 0 ? std::clamp(-slope / curvature, 0., current[i])
+                            : current[i];
+          const auto delta = trial * (slope + .5 * trial * curvature);
+          ArrayRequire(std::isfinite(delta), ArrayErrorCode::kNumeric);
+          if (delta < change) {
+            change = delta;
+            step = trial;
+            from = i;
+            to = j;
+          }
+        }
+      }
+      ++report.iterations;
+      if (step == 0 || (gap <= options.gradient_tolerance &&
+                        -change <= 32 * std::numeric_limits<double>::epsilon() *
+                                       std::max(1., std::abs(value)))) {
+        break;
+      }
+      current[from] -= step;
+      current[to] += step;
+    }
+    if (convex) {
+      double sum = 0;
+      for (auto c : current) {
+        sum += c;
+      }
+      ArrayRequire(std::isfinite(sum) && sum > 0, ArrayErrorCode::kNumeric);
+      for (auto& c : current) {
+        c /= sum;
+      }
+    }
+    const auto value = evaluate(current);
+    if (convex && value <= vertex_value) {
+      double gap = 0;
+      const auto least = *std::ranges::min_element(gradient);
+      for (std::size_t i = 0; i < n; ++i) {
+        if (current[i] > 0) {
+          gap = std::max(gap, gradient[i] - least);
+        }
+      }
+      if (gap <= options.gradient_tolerance) {
+        std::ranges::copy(current, best.begin());
+        break;
+      }
+    }
+    if (value < report.value) {
+      report.value = value;
+      std::ranges::copy(current, best.begin());
+    }
+  }
+  double sum = 0;
+  for (auto c : best) {
+    sum += c;
+  }
+  ArrayRequire(std::isfinite(sum) && sum > 0, ArrayErrorCode::kNumeric);
+  for (auto& c : best) {
+    c /= sum;
+  }
+  report.value = evaluate(best);
+  if (report.value > vertex_value) {
+    std::ranges::fill(best, 0.);
+    best[vertex] = 1.;
+    report.value = evaluate(best);
+  }
+  const auto minimum = *std::ranges::min_element(gradient);
+  for (std::size_t i = 0; i < n; ++i) {
+    if (best[i] > 0) {
+      report.kkt_gap = std::max(report.kkt_gap, gradient[i] - minimum);
+    }
+  }
+  report.status = report.kkt_gap <= options.gradient_tolerance
+                      ? SolverStatus::kConverged
+                      : SolverStatus::kPartial;
+  report.value += linear.At({0});
+  ArrayRequire(std::isfinite(report.value), ArrayErrorCode::kNumeric);
+  for (std::size_t i = 0; i < n; ++i) {
+    coefficients.At({i}) = best[i];
+  }
+  return report;
+}
+
+// Cross(i,j) is the real dual pairing of physical density i and derivative j.
+// The caller freezes its Hamiltonian and pairing convention for this history.
+template <class Cross, class Energy>
+void EnergyDIISModelInto(DIISKind kind, std::size_t newest, Cross&& cross,
+                         Energy&& energy, NDArray<double, 1> linear,
+                         NDArray<double, 2> quadratic,
+                         std::span<double> scratch) {
+  const auto n = linear.Size();
+  ArrayRequire((kind == DIISKind::kEDIIS || kind == DIISKind::kADIIS) &&
+                   newest < n && quadratic.shape()[0] == n &&
+                   quadratic.shape()[1] == n,
+               ArrayErrorCode::kShape);
+  ArrayRequire(!linear.IsDistributed() && !quadratic.IsDistributed() &&
+                   !linear.IsConjugated() && !quadratic.IsConjugated(),
+               ArrayErrorCode::kLayout);
+  ArrayCheckOutput(linear, quadratic);
+  ArrayCheckOutput(quadratic);
+  ArrayRequire(scratch.size() >= ArrayMultiply(3, n),
+               ArrayErrorCode::kWorkspace);
+  ArrayCheckScratch(scratch, linear, quadratic);
+  // Validate callback values before modifying model buffers.
+  for (std::size_t i = 0; i < n; ++i) {
+    ArrayRequire(std::isfinite(energy(i)), ArrayErrorCode::kNumeric);
+    for (std::size_t j = 0; j < n; ++j) {
+      ArrayRequire(std::isfinite(cross(i, j)), ArrayErrorCode::kNumeric);
+    }
+  }
+  for (std::size_t i = 0; i < n; ++i) {
+    for (std::size_t j = 0; j < n; ++j) {
+      quadratic.At({i, j}) = cross(i, j);
+    }
+  }
+  for (std::size_t i = 0; i < n; ++i) {
+    scratch[i] = quadratic.At({i, i});
+    scratch[n + i] = quadratic.At({i, newest});
+    scratch[2 * n + i] = quadratic.At({newest, i});
+  }
+  for (std::size_t i = 0; i < n; ++i) {
+    linear.At({i}) = kind == DIISKind::kEDIIS
+                         ? energy(i)
+                         : 2 * (scratch[n + i] - scratch[newest]);
+    ArrayRequire(std::isfinite(linear.At({i})), ArrayErrorCode::kNumeric);
+    for (std::size_t j = 0; j <= i; ++j) {
+      const auto sum = quadratic.At({i, j}) + quadratic.At({j, i});
+      const auto q = kind == DIISKind::kEDIIS
+                         ? -.5 * (scratch[i] + scratch[j] - sum)
+                         : sum - scratch[n + i] - scratch[2 * n + j] -
+                               scratch[n + j] - scratch[2 * n + i] +
+                               2 * scratch[newest];
+      ArrayRequire(std::isfinite(q), ArrayErrorCode::kNumeric);
+      quadratic.At({i, j}) = quadratic.At({j, i}) = q;
+    }
+  }
+}
+
+template <class S, class E, class State, class Density, class Derivative>
+MixingHistory PushEnergyDIISHistoryInto(MixingWorkspace<S, E>& workspace,
+                                        MixingHistory history, State state,
+                                        Density density, Derivative derivative,
+                                        double energy) {
+  static_assert(std::same_as<typename E::Scalar, double>);
+  workspace.Validate(history);
+  workspace.CheckError(derivative);
+  ArrayRequire(std::isfinite(energy) &&
+                   std::isfinite(workspace.Errors().Norm(derivative)),
+               ArrayErrorCode::kNumeric);
+  const auto index =
+      (history.first + history.size) % workspace.Plan().Capacity();
+  const auto result = PushMixingHistoryInto(workspace, history, state, density);
+  workspace.Errors().Copy(
+      derivative, workspace.Errors().Column(workspace.FitStorage(), index));
+  workspace.SingularValues()[index] = energy;
+  // Energy mixing does not use the prepared least-squares kernel. Reuse its
+  // scalar buffer for the physical cross traces; only the new row/column
+  // changes.
+  const auto h = workspace.Plan().Capacity();
+  auto cross = workspace.Lapack().scalar.first(h * h);
+  const auto& space = workspace.Errors();
+  const auto pair = [&](std::size_t i, std::size_t j) {
+    const auto value = space.Dotc(space.Column(workspace.ErrorStorage(), i),
+                                  space.Column(workspace.FitStorage(), j));
+    ArrayRequire(std::isfinite(value), ArrayErrorCode::kNumeric);
+    return value;
+  };
+  for (std::size_t i = 0; i < result.size; ++i) {
+    const auto slot = workspace.Position(result, i);
+    cross[index * h + slot] = pair(index, slot);
+    cross[slot * h + index] =
+        slot == index ? cross[index * h + slot] : pair(slot, index);
+  }
+  return result;
+}
+
+// Uses the same ring buffers as CDIIS with a different semantic role. Reset
+// history before switching modes. Coefficients remain in Small()[h*h+h:...].
+template <class S, class E, class Output,
+          class WeightOptimizer = std::nullptr_t>
+SimplexReport EnergyDIISInto(MixingWorkspace<S, E>& workspace,
+                             MixingHistory history, Output output,
+                             DIISKind kind, SimplexOptions options = {},
+                             WeightOptimizer&& optimize = nullptr) {
+  static_assert(std::same_as<typename E::Scalar, double>);
+  options.Validate();
+  workspace.Validate(history);
+  workspace.CheckState(output);
+  const auto n = history.size, h = workspace.Plan().Capacity();
+  ArrayRequire(n > 0, ArrayErrorCode::kShape);
+  auto small = workspace.Small();
+  NDArray<double, 2> quadratic(small.first(n * n), {n, n});
+  NDArray<double, 1> linear(small.subspan(h * h, h).first(n), {n});
+  NDArray<double, 1> coefficients(small.subspan(h * h + h, h).first(n), {n});
+  const auto cross = [&](std::size_t i, std::size_t j) {
+    return workspace.Lapack().scalar[workspace.Position(history, i) * h +
+                                     workspace.Position(history, j)];
+  };
+  EnergyDIISModelInto(
+      kind, n - 1, cross,
+      [&](std::size_t i) {
+        return workspace.SingularValues()[workspace.Position(history, i)];
+      },
+      linear, quadratic, small.subspan(h * h + 2 * h, 3 * h));
+  SimplexReport report;
+  bool accepted = false;
+  if constexpr (!std::same_as<std::remove_cvref_t<WeightOptimizer>,
+                              std::nullptr_t>) {
+    // The external solver only sees the frozen coefficient model, never JK.
+    FillInto(coefficients, std::numeric_limits<double>::quiet_NaN());
+    if (optimize(linear.AsConst(), quadratic.AsConst(), coefficients,
+                 options)) {
+      auto gradient = small.subspan(h * h + 2 * h, n);
+      long double sum = 0, value = 0;
+      long double vertex = std::numeric_limits<long double>::infinity();
+      bool feasible = true;
+      for (std::size_t i = 0; i < n; ++i) {
+        const double c = coefficients.At({i});
+        feasible = feasible && std::isfinite(c) && c >= 0 && c <= 1;
+        sum += c;
+        const long double shifted =
+            static_cast<long double>(linear.At({i})) - linear.At({0});
+        long double g = shifted;
+        for (std::size_t j = 0; j < n; ++j)
+          g += (.5L * quadratic.At({i, j}) + .5L * quadratic.At({j, i})) *
+               coefficients.At({j});
+        gradient[i] = static_cast<double>(g);
+        feasible = feasible && std::isfinite(gradient[i]);
+        value += .5L * c * (g + shifted);
+        vertex = std::min(vertex, shifted + .5L * quadratic.At({i, i}));
+      }
+      const double least = *std::ranges::min_element(gradient);
+      for (std::size_t i = 0; i < n; ++i)
+        if (coefficients.At({i}) > 0)
+          report.kkt_gap = std::max(report.kkt_gap, gradient[i] - least);
+      report.value = static_cast<double>(value + linear.At({0}));
+      accepted = feasible && std::abs(sum - 1) <= 1e-12L &&
+                 std::isfinite(report.value) && value <= vertex &&
+                 report.kkt_gap <= options.gradient_tolerance;
+      if (accepted)
+        report.status = SolverStatus::kConverged;
+    }
+  }
+  if (!accepted) {
+    report =
+        NativeSimplexInto(linear.AsConst(), quadratic.AsConst(), coefficients,
+                          small.subspan(h * h + 2 * h, 3 * h), options);
+    report.used_fallback =
+        !std::same_as<std::remove_cvref_t<WeightOptimizer>, std::nullptr_t>;
+  }
+  const auto& space = workspace.States();
+  auto candidate = workspace.Candidate();
+  space.Copy(
+      space.Column(workspace.StateStorage(), workspace.Position(history, 0)),
+      candidate);
+  space.Scale(coefficients.At({0}), candidate);
+  for (std::size_t i = 1; i < n; ++i) {
+    space.Axpy(
+        coefficients.At({i}),
+        space.Column(workspace.StateStorage(), workspace.Position(history, i)),
+        candidate);
+  }
+  ArrayRequire(std::isfinite(space.Norm(candidate)), ArrayErrorCode::kNumeric);
+  space.Copy(candidate, output);
+  return report;
 }
 
 }  // namespace autoqc

@@ -48,6 +48,7 @@ Serial 要求单 rank。RankLocal 使用独立的 rank run 名及 `rank-N/module
 run key 最长 96 字节，module/file key 最长 128 字节，采用 storage 的 ASCII 逻辑
 名称规则。直接原子 mkdir 创建 run；碰撞追加数字后缀，最多尝试 4096 个候选，不
 打开或收养已存在的目录。路径含终止零最多 4096 字节，超限明确拒绝。
+文件 key 默认追加 `.h5`；显式以 `.chk` 结尾的 key 保留原名，仍存储 HDF5。
 
 POSIX 后端逐段用 O_NOFOLLOW/O_DIRECTORY 打开 root，拒绝 `..` 和 symlink。
 目录祖先仅信任 root 或当前用户拥有且不可被组/其他用户写入的目录；sticky 目录

@@ -9,10 +9,12 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <new>
 #include <numbers>
 #include <optional>
 #include <span>
 #include <string_view>
+#include <utility>
 
 #include "mol/basis.hpp"
 #include "mol/mole.hpp"
@@ -51,6 +53,88 @@ constexpr SpinorLabel LabelSpinor(std::uint32_t l, std::size_t index,
       kappa > 0 ? 2 * static_cast<int>(l) - 1 : 2 * static_cast<int>(l) + 1;
   return {kappa, two_j, -two_j + 2 * static_cast<int>(index)};
 }
+
+struct SpinorPartner {
+  std::size_t index;
+  int phase;
+};
+// Libcint/Condon–Shortley convention: Theta=-i sigma_y K, Theta²=-1.
+// The partner has the same j and opposite mj; each j block has even size.
+constexpr SpinorPartner TimeReverseSpinor(std::uint32_t l, std::size_t index,
+                                          int kappa = 0) {
+  const auto label = LabelSpinor(l, index, kappa);
+  return {label.two_mj < 0 ? index + static_cast<std::size_t>(-label.two_mj)
+                           : index - static_cast<std::size_t>(label.two_mj),
+          (l + index) % 2 == 0 ? -1 : 1};
+}
+
+// Caller-owned permutation: paired column j is native spinor AO order[j].
+// Choose Theta-positive representatives, so [u,Theta u] needs no phase factors.
+// RKB groups [large u,small u,large Theta u,small Theta u].
+inline void SpinorKramersOrderInto(
+    MoleView molecule, std::span<std::size_t> order,
+    AOFrameLayout layout = AOFrameLayout::kNative) {
+  ArrayRequire(
+      layout == AOFrameLayout::kNative || layout == AOFrameLayout::kRkb,
+      ArrayErrorCode::kLayout);
+  const bool rkb = layout == AOFrameLayout::kRkb;
+  const auto shells = molecule.layout.shells;
+  const auto offsets = molecule.layout.ao_loc[2];
+  ArrayRequire(shells.size() == molecule.layout.counts.shells &&
+                   offsets.size() == ArraySizeAdd(shells.size(), 1),
+               ArrayErrorCode::kLayout);
+  const auto check_alias = [&](auto source) {
+    ArrayRequire(!ArrayRangesOverlap(order.data(), order.size_bytes(),
+                                     source.data(), source.size_bytes()),
+                 ArrayErrorCode::kAliasing);
+  };
+  check_alias(shells);
+  check_alias(offsets);
+  check_alias(molecule.bases);
+  std::size_t count = 0;
+  for (std::size_t i = 0; i < shells.size(); ++i) {
+    const auto instance = shells[i];
+    ArrayRequire(instance.basis_slot < molecule.bases.size(),
+                 ArrayErrorCode::kBounds);
+    const auto radial = molecule.bases[instance.basis_slot].shells;
+    check_alias(radial);
+    ArrayRequire(instance.radial_shell < radial.size(),
+                 ArrayErrorCode::kBounds);
+    const auto shell = radial[instance.radial_shell];
+    ArrayRequire(shell.nctr > 0 && offsets[i] == count,
+                 ArrayErrorCode::kLayout);
+    count = ArraySizeAdd(count,
+                         ArrayMultiply(shell.nctr, SpinorAngularSize(shell.l)));
+  }
+  ArrayRequire(offsets.back() == count &&
+                   molecule.layout.counts.nao[2] == count &&
+                   order.size() == ArrayMultiply(count, rkb ? 2 : 1),
+               ArrayErrorCode::kLayout);
+  const auto partner_offset = rkb ? count : count / 2;
+  std::size_t pair = 0;
+  for (std::size_t i = 0; i < shells.size(); ++i) {
+    const auto instance = shells[i];
+    const auto shell =
+        molecule.bases[instance.basis_slot].shells[instance.radial_shell];
+    const auto angular = SpinorAngularSize(shell.l);
+    for (std::size_t contraction = 0; contraction < shell.nctr; ++contraction) {
+      const auto offset = offsets[i] + contraction * angular;
+      for (std::size_t j = 0; j < angular; ++j) {
+        const auto reversed = TimeReverseSpinor(shell.l, j);
+        if (reversed.phase > 0) {
+          order[pair] = offset + j;
+          order[partner_offset + pair] = offset + reversed.index;
+          if (rkb) {
+            order[count / 2 + pair] = count + offset + j;
+            order[count + count / 2 + pair] = count + offset + reversed.index;
+          }
+          ++pair;
+        }
+      }
+    }
+  }
+}
+
 constexpr std::array<std::uint32_t, 3> CartesianPowers(std::uint32_t l,
                                                        std::size_t index) {
   ArrayRequire(l <= 24 && index < AngularSize(l, AoRepresentation::kCartesian),
@@ -108,10 +192,21 @@ enum class GtoOperator : std::uint8_t {
   kBreitLSLS,
   kBreitLSSL,
   kBreitSLLS,
-  kBreitSLSL
+  kBreitSLSL,
+  kScalarPNuclearP,  // Unscaled real p V p, for spin-free X2C.
+  // Spin-free p.p derivative kernels; still omit (1/2c) per S axis.
+  kScalarCoulombSSLL,
+  kScalarCoulombSSSS,
+  kP1VXP1  // Real three-component (p* cross p | ,), libcint int2e_p1vxp1.
 };
 constexpr std::size_t GtoRank(GtoOperator op) {
-  return op == GtoOperator::kCoulomb || op >= GtoOperator::kCoulombSSLL ? 4 : 2;
+  return op == GtoOperator::kCoulomb || op == GtoOperator::kP1VXP1 ||
+                 (op >= GtoOperator::kCoulombSSLL &&
+                  op <= GtoOperator::kBreitSLSL) ||
+                 (op >= GtoOperator::kScalarCoulombSSLL &&
+                  op <= GtoOperator::kScalarCoulombSSSS)
+             ? 4
+             : 2;
 }
 #ifdef AUTOQC_GTO_BACKEND
 inline constexpr GtoBackend kGtoBackend =
@@ -189,8 +284,8 @@ class GtoPlan {
           std::span<const GtoTask> tasks, Allocator planner_allocator,
           std::size_t execution_limit = kMaxAllocation);
   // Whole-molecule output, or explicit shell tasks via the constructor above.
-  // Real Md Coulomb stores shell pairs; quartets are generated in bounded
-  // batches.
+  // Libcint two-electron and real Md Coulomb plans store shell pairs;
+  // quartets are generated in bounded batches.
   GtoPlan(GtoRequest request, MoleView molecule, GtoSymmetry symmetry,
           Allocator planner_allocator,
           std::size_t execution_limit = kMaxAllocation);
@@ -212,11 +307,17 @@ class GtoPlan {
     return whole_ ? whole_->count : blocks_.Size();
   }
   // Shape() describes whole output; Shape(block) describes explicit task
-  // output.
+  // output. Components are separate: multicomponent ComputeBatch outputs
+  // prepend request.components to this orbital shape. Whole Into is
+  // scalar-only.
   std::span<const std::size_t> Shape() const&;
   std::span<const std::size_t> Shape() const&& = delete;
   std::span<const std::size_t> Shape(std::size_t block) const&;
   std::span<const std::size_t> Shape(std::size_t block) const&& = delete;
+  // Whole-molecule shell indices, in ComputeBatch order (all slots are zero).
+  // Real Coulomb enumerates unique s8 quartets, regardless of output layout;
+  // spinor and other operators enumerate the full ordered domain.
+  GtoTask ShellTask(std::size_t block) const;
   // Explicit O(nshell^4) expansion, with independent allocator-owned metadata.
   GtoPlan MaterializeShellPlan(Allocator allocator) const;
   // Overwrites caller-owned local contiguous row-major output; no MPI or I/O.
@@ -315,6 +416,9 @@ class GtoEngine {
   // query and internal caches are omitted. ExternalMemory reports known
   // payload.
   std::size_t ExternalBindingBytes() const;
+  // Whole-molecule plans accept at most this many caller-owned shell outputs.
+  // Binding is reused; execution allocates no AutoQC metadata or payload.
+  static constexpr std::size_t kBatchLimit = 64;
   void ComputeBatch(std::span<const MoleView> current, std::size_t first,
                     std::span<const NDArray<double>> outputs,
                     GtoWrite write = GtoWrite::kAssign);
@@ -538,6 +642,154 @@ inline void SphericalToSpinorInto(std::uint32_t l,
     }
   }
 }
+
+// Prepared shell-local spinor values and Cartesian derivatives. Owns normalized
+// coefficients and angular transforms; the supplied allocator must outlive it.
+// No borrowed BasisView survives construction. Coordinates are relative to the
+// shell center, in bohr. Output [value/dx/dy/dz,alpha/beta,contraction*spinor].
+class GtoSpinorShellValues {
+ public:
+  using Complex = std::complex<double>;
+  GtoSpinorShellValues(BasisView basis, std::size_t shell_index,
+                       Allocator allocator,
+                       std::size_t byte_limit = kMaxAllocation) {
+    ArrayRequire(shell_index < basis.shells.size(), ArrayErrorCode::kBounds);
+    auto selected = basis;
+    selected.shells = basis.shells.subspan(shell_index, 1);
+    ValidateBasis(selected);
+    const auto shell = selected.shells[0];
+    angular_ = shell.l;
+    ArrayRequire(angular_ <= 24, ArrayErrorCode::kLayout);
+    nprim_ = shell.nprim;
+    nctr_ = shell.nctr;
+    cart_ = AngularSize(angular_, AoRepresentation::kCartesian);
+    const auto sph = AngularSize(angular_, AoRepresentation::kSpherical);
+    spinor_ = SpinorAngularSize(angular_);
+    size_ = ArrayMultiply(nctr_, spinor_);
+    const auto real_count = ArraySizeAdd(nprim_, ArrayMultiply(nprim_, nctr_));
+    const auto transform_count =
+        ArrayMultiply(ArrayMultiply(2, cart_), spinor_);
+    const auto cs_count = ArrayMultiply(cart_, sph);
+    const auto ss_count = ArrayMultiply(ArrayMultiply(2, sph), spinor_);
+    const auto bytes = ArraySizeAdd(
+        sizeof(*this) + sizeof(Buffer<double>) + sizeof(Buffer<Complex>),
+        ArraySizeAdd(
+            ArrayMultiply(ArraySizeAdd(real_count, cs_count), sizeof(double)),
+            ArraySizeAdd(ArrayMultiply(ArraySizeAdd(transform_count, ss_count),
+                                       sizeof(Complex)),
+                         ArrayMultiply(cart_, sizeof(Powers)))));
+    ArrayRequire(bytes <= byte_limit, ArrayErrorCode::kWorkspace);
+    real_ = Allocate<double>(allocator, real_count);
+    transform_ = Allocate<Complex>(allocator, transform_count);
+    powers_ = Allocate<Powers>(allocator, cart_);
+    std::ranges::copy(basis.exponents.subspan(shell.exponent_offset, nprim_),
+                      real_.Span().begin());
+    NormalizeRadialCoefficientsInto(basis, shell_index,
+                                    real_.Span().subspan(nprim_));
+    auto cart_sph = Allocate<double>(allocator, cs_count);
+    auto sph_spin = Allocate<Complex>(allocator, ss_count);
+    NDArray<double, 2> cs(cart_sph.Span(), {cart_, sph});
+    NDArray<Complex, 2> ss(sph_spin.Span(), {2 * sph, spinor_});
+    CartesianToSphericalInto(angular_, cs);
+    SphericalToSpinorInto(angular_, ss);
+    for (std::size_t a = 0; a < cart_; ++a) {
+      const auto p = CartesianPowers(angular_, a);
+      powers_.Span()[a] = p;
+      const auto norm = CartesianAngularNormalization(p);
+      for (std::size_t spin = 0; spin < 2; ++spin)
+        for (std::size_t j = 0; j < spinor_; ++j) {
+          Complex value{};
+          for (std::size_t m = 0; m < sph; ++m)
+            value += cs.At({a, m}) * ss.At({spin * sph + m, j});
+          transform_.Span()[(a * 2 + spin) * spinor_ + j] = norm * value;
+        }
+    }
+  }
+  std::size_t Size() const {
+    return size_;
+  }
+  // Synchronous, allocation-free overwrite; independent outputs allow
+  // concurrent calls. Preflight errors preserve output; numerical overflow
+  // invalidates it.
+  void Into(std::array<double, 3> displacement,
+            NDArray<Complex, 3> output) const {
+    ArrayRequire(!output.IsDistributed() && !output.IsConjugated() &&
+                     std::ranges::equal(
+                         output.shape(),
+                         std::array{std::size_t{4}, std::size_t{2}, size_}),
+                 ArrayErrorCode::kShape);
+    ArrayCheckOutput(output);
+    ArrayCheckScratch(real_.Span(), output);
+    ArrayCheckScratch(transform_.Span(), output);
+    ArrayCheckScratch(powers_.Span(), output);
+    ArrayCheckScratch(std::span(this, 1), output);
+    std::array<std::array<double, 25>, 3> powers{};
+    double radius2 = 0;
+    for (std::size_t d = 0; d < 3; ++d) {
+      const auto x = displacement[d];
+      ArrayRequire(std::isfinite(x), ArrayErrorCode::kNumeric);
+      radius2 += x * x;
+      powers[d][0] = 1;
+      for (std::size_t k = 1; k <= angular_; ++k) {
+        powers[d][k] = powers[d][k - 1] * x;
+        ArrayRequire(std::isfinite(powers[d][k]), ArrayErrorCode::kNumeric);
+      }
+    }
+    ArrayRequire(std::isfinite(radius2), ArrayErrorCode::kNumeric);
+    FillInto(output, Complex{});
+    for (std::size_t ctr = 0; ctr < nctr_; ++ctr) {
+      double radial = 0, gradient = 0;
+      for (std::size_t p = 0; p < nprim_; ++p) {
+        const auto exponent = real_.Span()[p];
+        const auto v = real_.Span()[nprim_ + ctr * nprim_ + p] *
+                       std::exp(-exponent * radius2);
+        radial += v;
+        gradient -= 2 * exponent * v;
+      }
+      ArrayRequire(std::isfinite(radial) && std::isfinite(gradient),
+                   ArrayErrorCode::kNumeric);
+      for (std::size_t a = 0; a < cart_; ++a) {
+        const auto p = powers_.Span()[a];
+        const auto poly = powers[0][p[0]] * powers[1][p[1]] * powers[2][p[2]];
+        std::array<double, 4> values{poly * radial, 0, 0, 0};
+        for (std::size_t d = 0; d < 3; ++d) {
+          double derivative = 0;
+          if (p[d]) {
+            derivative = p[d];
+            for (std::size_t k = 0; k < 3; ++k)
+              derivative *= powers[k][p[k] - (k == d)];
+          }
+          values[d + 1] =
+              derivative * radial + poly * displacement[d] * gradient;
+        }
+        for (auto value : values)
+          ArrayRequire(std::isfinite(value), ArrayErrorCode::kNumeric);
+        for (std::size_t spin = 0; spin < 2; ++spin)
+          for (std::size_t j = 0; j < spinor_; ++j) {
+            const auto transform =
+                transform_.Span()[(a * 2 + spin) * spinor_ + j];
+            for (std::size_t d = 0; d < 4; ++d)
+              output.At({d, spin, ctr * spinor_ + j}) += values[d] * transform;
+          }
+      }
+    }
+  }
+
+ private:
+  using Powers = std::array<std::uint32_t, 3>;
+  template <class T>
+  static Buffer<T> Allocate(Allocator allocator, std::size_t n) {
+    auto result = Buffer<T>::Create(allocator, n);
+    if (!result)
+      throw std::bad_alloc();
+    return std::move(result).Value();
+  }
+  std::uint32_t angular_;
+  std::size_t nprim_, nctr_, cart_, spinor_, size_;
+  Buffer<double> real_;
+  Buffer<Complex> transform_;
+  Buffer<Powers> powers_;
+};
 
 }  // namespace autoqc
 #endif

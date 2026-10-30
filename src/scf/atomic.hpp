@@ -1,0 +1,668 @@
+#ifndef AUTOQC_SCF_ATOMIC_HPP
+#define AUTOQC_SCF_ATOMIC_HPP
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <complex>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include <span>
+#include <type_traits>
+
+#include "mol/atomic.hpp"
+#include "scf/dirac.hpp"
+#include "scf/iteration.hpp"
+
+namespace autoqc {
+
+// One radial engine for spherical NR-HF (l,m_l) and RKB-DHF (l,j,m_j).
+// The physical atomic metric is borrowed and immutable. Numerical failure
+// during Diagonalize invalidates its output state; preflight never writes it.
+template <class Physical>
+  requires(std::is_same_v<Physical, SCFIndependentOrbitals> ||
+           std::is_same_v<Physical, RkbSCFOrbitals>)
+class AtomicHFOrbitals : public Physical {
+ public:
+  static constexpr bool kDirac = std::is_same_v<Physical, RkbSCFOrbitals>;
+  using Scalar = std::conditional_t<kDirac, std::complex<double>, double>;
+  static constexpr std::size_t kComponents = kDirac ? 2 : 1;
+  static constexpr std::size_t kSectors = kDirac ? 49 : 25;
+  static constexpr AoRepresentation kRepresentation =
+      kDirac ? AoRepresentation::kSpinor : AoRepresentation::kSpherical;
+  static AOFrame MakeFrame(MoleView atom, DiracOptions dirac = {}) {
+    if constexpr (kDirac) {
+      return MakeAOFrame(atom, kRepresentation, AOFrameLayout::kRkb,
+                         dirac.SmallScale());
+    } else {
+      return MakeAOFrame(atom, kRepresentation);
+    }
+  }
+  static void ValidateOptions(const SCFOptions& options) {
+    Physical::ValidateOptions(options);
+    ArrayRequire(!options.soscf && options.level_shift == 0,
+                 ArrayErrorCode::kLayout);
+  }
+  static void ValidateOptimizer(bool present) {
+    ArrayRequire(!present, ArrayErrorCode::kLayout);
+  }
+  AtomicHFOrbitals(MoleView atom, NDArray<const Scalar, 2> metric,
+                   Allocator allocator, double cutoff,
+                   std::size_t byte_limit = kMaxAllocation)
+    requires(!kDirac)
+      : frame_(MakeFrame(atom)), metric_(metric), cutoff_(cutoff) {
+    Prepare<true>(atom, {}, allocator, byte_limit);
+  }
+  // Sector populations: s1/2,p1/2,p3/2,d3/2,d5/2,... . Omitted sectors
+  // are empty; each radial orbital fills uniformly over m_j. This is not AOC.
+  template <DiracOptions physical = DiracOptions{}>
+  AtomicHFOrbitals(MoleView atom, NDArray<const Scalar, 2> metric,
+                   std::span<const double> populations,
+                   RkbHamiltonian<physical>, Allocator allocator, double cutoff,
+                   std::size_t byte_limit = kMaxAllocation)
+    requires(kDirac)
+      : frame_(MakeFrame(atom, physical)), metric_(metric), cutoff_(cutoff) {
+    Prepare<true>(atom, populations, allocator, byte_limit);
+  }
+  std::size_t Bytes() const {
+    return ArraySizeAdd(
+        ArraySizeAdd(sizeof(*this), plan_.Bytes()),
+        ArraySizeAdd(ArrayMultiply(real_count_, sizeof(double)),
+                     ArrayMultiply(index_count_, sizeof(std::size_t))));
+  }
+  std::size_t Orthogonalize(const SCFProblemView<Scalar>& problem,
+                            NDArray<Scalar, 2> output, double cutoff) const {
+    const auto n = frame_.dimension;
+    ArrayRequire(
+        problem.frame == frame_ && cutoff == cutoff_ &&
+            problem.overlap.data() == metric_.data() &&
+            problem.overlap.IsConjugated() == metric_.IsConjugated() &&
+            std::ranges::equal(problem.overlap.strides(), metric_.strides()) &&
+            !output.IsDistributed() && !output.IsConjugated() &&
+            std::ranges::equal(output.shape(), std::array{n, n}),
+        ArrayErrorCode::kLayout);
+    ArrayCheckOutput(output, metric_, problem.hcore);
+    CheckScratch(output);
+    FillInto(output, Scalar{});
+    std::size_t first = 0;
+    for (std::size_t k = 0; k < kSectors; ++k) {
+      if (ranks_[k]) {
+        Scatter(Transform(k).AsConst(), k, first, output);
+        first += ranks_[k] * Degeneracy(k);
+      }
+    }
+    return rank_;
+  }
+  template <class Diagonalize>
+  void UpdateOrbitals(SCFStateView<Scalar>,
+                      std::span<const SCFOccupation> filling, std::size_t rank,
+                      bool, NDArray<Scalar, 2>,
+                      Diagonalize&& diagonalize) const {
+    ArrayRequire(filling.size() == 1 && rank == rank_, ArrayErrorCode::kShape);
+    diagonalize(0);
+  }
+  void Diagonalize(NDArray<const Scalar, 2> fock, SCFStateView<Scalar> state,
+                   std::size_t channel, std::size_t rank) const {
+    const auto n = frame_.dimension;
+    ArrayRequire(channel == 0 && state.channels == 1 && state.frame == frame_ &&
+                     rank == rank_ && !fock.IsDistributed() &&
+                     std::ranges::equal(fock.shape(), std::array{n, n}) &&
+                     state.coefficients.size() == ArrayMultiply(n, n) &&
+                     state.energies.size() == n &&
+                     state.occupations.size() == n,
+                 ArrayErrorCode::kShape);
+    SCFCheckHermitian(fock);
+    const auto c = state.Coefficients(0);
+    const NDArray<double, 1> energies(state.energies, {n}),
+        occupations(state.occupations, {n});
+    ArrayCheckOutput(c, fock, metric_, energies, occupations);
+    ArrayCheckOutput(energies, fock, metric_, occupations);
+    ArrayCheckOutput(occupations, fock, metric_);
+    CheckScratch(fock, c, energies, occupations);
+    FillInto(c, Scalar{});
+    std::ranges::fill(state.occupations, 0.);
+    std::ranges::fill(state.energies, std::numeric_limits<double>::infinity());
+    std::size_t first = 0;
+    for (std::size_t k = 0; k < kSectors; ++k) {
+      const auto r = kComponents * counts_[k], s = kComponents * ranks_[k];
+      if (!s) {
+        continue;
+      }
+      auto a = Matrix(1, r, r), b = Matrix(2, r, s), h = Matrix(3, s, s);
+      const auto x = Transform(k);
+      Average(fock, k, a);
+      MatmulInto(a, x, b);
+      MatmulInto(x.Adjoint(), b, h);
+      const auto vectors = Matrix(1, s, s);
+      const auto values = Eigenvalues(k).first(s);
+      ArrayRequire(
+          EighInto(h, NDArray<double, 1>(values, {s}), vectors, Lapack()) == 0,
+          ArrayErrorCode::kBackend);
+      if constexpr (kDirac) {
+        (void)RkbSCFOrbitals::ElectronicFirst(
+            values, .5 / frame_.small_component_scale);
+      }
+      MatmulInto(x, vectors, b);
+      Scatter(b.AsConst(), k, first, c);
+      for (std::size_t j = 0; j < s; ++j) {
+        const auto occupation =
+            kDirac && j < ranks_[k] ? 0. : Occupation(k, j % ranks_[k]);
+        for (std::size_t mu = 0; mu < Degeneracy(k); ++mu) {
+          const auto column = Column(k, first, j, mu);
+          state.energies[column] = values[j];
+          state.occupations[column] = occupation;
+        }
+      }
+      first += ranks_[k] * Degeneracy(k);
+    }
+  }
+
+ private:
+  template <class P, class Model>
+  friend SCFReport RunAtomicHFReference(
+      const Mole&, GtoRequest, SCFOptions, Model, std::span<const double>,
+      JKAlgorithm, NDArray<typename AtomicHFOrbitals<P>::Scalar, 2>,
+      NDArray<typename AtomicHFOrbitals<P>::Scalar, 2>,
+      SCFStateView<typename AtomicHFOrbitals<P>::Scalar>, Allocator,
+      ExecutionContext&, std::size_t);
+  struct ValidatedMole {};
+  // The shared driver has just validated this immutable owning Mole while
+  // preparing S/H. Reuse that proof instead of hashing every basis value twice.
+  AtomicHFOrbitals(ValidatedMole, MoleView atom,
+                   NDArray<const Scalar, 2> metric,
+                   std::span<const double> populations, DiracOptions dirac,
+                   Allocator allocator, double cutoff, std::size_t byte_limit)
+      : frame_(MakeFrame(atom, dirac)), metric_(metric), cutoff_(cutoff) {
+    Prepare<false>(atom, populations, allocator, byte_limit);
+  }
+  static constexpr std::size_t FirstSector(std::size_t l) {
+    return kDirac ? (l ? 2 * l - 1 : 0) : l;
+  }
+  static constexpr std::size_t LastSector(std::size_t l) {
+    return kDirac ? 2 * l : l;
+  }
+  static constexpr std::size_t Degeneracy(std::size_t k) {
+    return kDirac ? 2 * (k / 2 + 1) : 2 * k + 1;
+  }
+  double Scale(std::size_t k, std::size_t row) const {
+    if constexpr (kDirac) {
+      return RkbSCFOrbitals::MetricScale(metric_, Row(k, row));
+    } else {
+      return 1.;
+    }
+  }
+  double Occupation(std::size_t k, std::size_t radial) const {
+    if constexpr (kDirac) {
+      return std::clamp(
+          populations_[k] / double(Degeneracy(k)) - double(radial), 0., 1.);
+    } else {
+      return AtomicSphericalOccupation(element_, k, radial);
+    }
+  }
+  template <bool validate>
+  void Prepare(MoleView atom, std::span<const double> populations,
+               Allocator allocator, std::size_t byte_limit) {
+    if constexpr (validate) {
+      const std::array inputs{atom};
+      ValidateGtoInputs(inputs);
+    }
+    const auto n = frame_.dimension, m = n / kComponents;
+    ArrayRequire(atom.centers.size() == 1 && atom.assignments.size() == 1 &&
+                     n > 0 && !metric_.IsDistributed() &&
+                     std::ranges::equal(metric_.shape(), std::array{n, n}) &&
+                     populations.size() <= kSectors,
+                 ArrayErrorCode::kLayout);
+    ArrayRequire(std::isfinite(cutoff_) && cutoff_ > 0 && cutoff_ < 1,
+                 ArrayErrorCode::kNumeric);
+    element_ = atom.assignments[0].element;
+    if constexpr (!kDirac) {
+      ArrayRequire(element_ < kAtomicReferences.size(),
+                   ArrayErrorCode::kBackend);
+    }
+    SCFCheckHermitian(metric_);
+    const auto locations = atom.layout.ao_loc[kDirac ? 2 : 1];
+    ArrayRequire(locations.size() == atom.layout.shells.size() + 1 &&
+                     locations.front() == 0 && locations.back() == m,
+                 ArrayErrorCode::kLayout);
+    for (std::size_t s = 0; s < atom.layout.shells.size(); ++s) {
+      const auto instance = atom.layout.shells[s];
+      const auto shell =
+          atom.bases[instance.basis_slot].shells[instance.radial_shell];
+      ArrayRequire(LastSector(shell.l) < kSectors &&
+                       locations[s + 1] >= locations[s] &&
+                       locations[s + 1] <= m &&
+                       locations[s + 1] - locations[s] ==
+                           ArrayMultiply(shell.nctr,
+                                         AngularSize(shell.l, kRepresentation)),
+                   ArrayErrorCode::kLayout);
+      for (auto k = FirstSector(shell.l); k <= LastSector(shell.l); ++k) {
+        counts_[k] = ArraySizeAdd(counts_[k], shell.nctr);
+      }
+    }
+    std::size_t radial = 0, transforms = 0, largest = 0;
+    double electrons = 0;
+    for (std::size_t k = 0; k < kSectors; ++k) {
+      const double population = [&] {
+        if constexpr (kDirac) {
+          return k < populations.size() ? populations[k] : 0.;
+        } else {
+          return k < 4 ? double(kAtomicReferences[element_].electrons[k]) : 0.;
+        }
+      }();
+      const auto weight = kDirac ? 1. : 2.;
+      ArrayRequire(std::isfinite(population) && population >= 0 &&
+                       population <= weight * double(ArrayMultiply(
+                                                  counts_[k], Degeneracy(k))),
+                   ArrayErrorCode::kShape);
+      populations_[k] = population;
+      electrons += population;
+      offsets_[k] = radial;
+      transforms_[k] = transforms;
+      radial = ArraySizeAdd(radial, counts_[k]);
+      const auto size = ArrayMultiply(kComponents, counts_[k]);
+      largest = std::max(largest, size);
+      transforms = ArraySizeAdd(transforms, ArrayMultiply(size, size));
+    }
+    ArrayRequire(std::abs(electrons - double(atom.electrons)) <=
+                     1e-12 * std::max(1., electrons),
+                 ArrayErrorCode::kShape);
+    const auto work = EighWorkspace<Scalar>(largest);
+    ArrayRequire(work.integer == 0, ArrayErrorCode::kBackend);
+    plan_.Add(std::array{transforms});
+    for (int i = 0; i < 3; ++i) {
+      plan_.Add(std::array{largest, largest});
+    }
+    plan_.Add(std::array{work.scalar});
+    real_work_count_ = work.real;
+    real_count_ = ArraySizeAdd(ArrayMultiply(kComponents, radial), work.real);
+    index_count_ = radial;
+    ArrayRequire(Bytes() <= byte_limit, ArrayErrorCode::kWorkspace);
+    indices_ = GtoAllocate<std::size_t>(allocator, radial);
+    values_ = GtoAllocate<Scalar>(allocator, plan_.elements);
+    real_ = GtoAllocate<double>(allocator, real_count_);
+    auto next = offsets_;
+    for (std::size_t s = 0; s < atom.layout.shells.size(); ++s) {
+      const auto instance = atom.layout.shells[s];
+      const auto shell =
+          atom.bases[instance.basis_slot].shells[instance.radial_shell];
+      for (std::size_t c = 0; c < shell.nctr; ++c) {
+        for (auto k = FirstSector(shell.l); k <= LastSector(shell.l); ++k) {
+          const auto offset =
+              kDirac && k == LastSector(shell.l) ? 2 * shell.l : 0;
+          indices_.Span()[next[k]++] =
+              locations[s] + c * AngularSize(shell.l, kRepresentation) + offset;
+        }
+      }
+    }
+    double maximum = 0;
+    for (std::size_t k = 0; k < kSectors; ++k) {
+      const auto size = kComponents * counts_[k];
+      if (!size) {
+        continue;
+      }
+      const auto a = Matrix(1, size, size);
+      Average(metric_, k, a);
+      for (std::size_t i = 0; i < size; ++i) {
+        for (std::size_t j = 0; j < size; ++j) {
+          a.At({i, j}) = a.At({i, j}) * Scale(k, i) * Scale(k, j);
+        }
+      }
+      const auto eigenvalues = Eigenvalues(k);
+      ArrayRequire(EighInto(a, NDArray<double, 1>(eigenvalues, {size}),
+                            FullTransform(k), Lapack()) == 0,
+                   ArrayErrorCode::kBackend);
+      ArrayRequire(std::isfinite(eigenvalues.back()), ArrayErrorCode::kNumeric);
+      maximum = std::max(maximum, eigenvalues.back());
+    }
+    ArrayRequire(maximum > 0, ArrayErrorCode::kNumeric);
+    for (std::size_t k = 0; k < kSectors; ++k) {
+      const auto size = kComponents * counts_[k];
+      if (!size) {
+        continue;
+      }
+      const auto eigenvalues = Eigenvalues(k);
+      const double threshold =
+          cutoff_ * (kDirac ? eigenvalues.back() : maximum);
+      ArrayRequire(eigenvalues.front() >= -threshold, ArrayErrorCode::kNumeric);
+      const auto first = std::size_t(
+          std::upper_bound(eigenvalues.begin(), eigenvalues.end(), threshold) -
+          eigenvalues.begin());
+      if constexpr (kDirac) {
+        // shortcut: full radial rank only, pending a projected AO/JK map.
+        ArrayRequire(first == 0, ArrayErrorCode::kNumeric);
+      }
+      ranks_[k] = (size - first) / kComponents;
+      ArrayRequire(Occupation(k, ranks_[k]) == 0, ArrayErrorCode::kShape);
+      auto x = FullTransform(k);
+      for (std::size_t i = 0; i < size; ++i) {
+        for (std::size_t j = 0; j < size - first; ++j) {
+          x.At({i, j}) = x.At({i, first + j}) /
+                         std::sqrt(eigenvalues[first + j]) * Scale(k, i);
+        }
+      }
+      rank_ = ArraySizeAdd(
+          rank_, ArrayMultiply(kComponents * ranks_[k], Degeneracy(k)));
+    }
+  }
+  std::span<Scalar> Part(std::size_t slot) const {
+    return plan_.Bind(values_.Span(), slot);
+  }
+  NDArray<Scalar, 2> Matrix(std::size_t slot, std::size_t rows,
+                            std::size_t cols) const {
+    return {Part(slot).first(rows * cols), {rows, cols}};
+  }
+  NDArray<Scalar, 2> FullTransform(std::size_t k) const {
+    const auto n = kComponents * counts_[k];
+    return {Part(0).subspan(transforms_[k], n * n), {n, n}};
+  }
+  NDArray<Scalar, 2> Transform(std::size_t k) const {
+    const auto n = kComponents * counts_[k], r = kComponents * ranks_[k];
+    return {Part(0).subspan(transforms_[k], n * n),
+            {n, r},
+            {static_cast<std::ptrdiff_t>(n), 1}};
+  }
+  std::span<double> Eigenvalues(std::size_t k) const {
+    return real_.Span().subspan(real_work_count_ + kComponents * offsets_[k],
+                                kComponents * counts_[k]);
+  }
+  LapackWorkspace<Scalar> Lapack() const {
+    return {Part(4), real_.Span().first(real_work_count_), {}};
+  }
+  template <class... Arrays>
+  void CheckScratch(const Arrays&... arrays) const {
+    ArrayCheckScratch(values_.Span(), arrays...);
+    ArrayCheckScratch(real_.Span(), arrays...);
+    ArrayCheckScratch(indices_.Span(), arrays...);
+    ArrayCheckScratch(std::span(this, 1), arrays...);
+  }
+  std::size_t Row(std::size_t k, std::size_t radial) const {
+    if constexpr (kDirac) {
+      const auto r = counts_[k];
+      return indices_.Span()[offsets_[k] + (radial < r ? radial : radial - r)] +
+             (radial < r ? 0 : frame_.dimension / 2);
+    } else {
+      return indices_.Span()[offsets_[k] + radial];
+    }
+  }
+  std::size_t Column(std::size_t k, std::size_t first, std::size_t j,
+                     std::size_t mu) const {
+    if constexpr (kDirac) {
+      const auto r = ranks_[k];
+      return first + (j < r ? j : j - r) * Degeneracy(k) + mu +
+             (j < r ? 0 : rank_ / 2);
+    } else {
+      return first + j * Degeneracy(k) + mu;
+    }
+  }
+  void Average(NDArray<const Scalar, 2> input, std::size_t k,
+               NDArray<Scalar, 2> output) const {
+    const auto n = kComponents * counts_[k], degeneracy = Degeneracy(k);
+    for (std::size_t i = 0; i < n; ++i) {
+      for (std::size_t j = 0; j < n; ++j) {
+        Scalar value{};
+        for (std::size_t mu = 0; mu < degeneracy; ++mu) {
+          value += input.At({Row(k, i) + mu, Row(k, j) + mu});
+        }
+        output.At({i, j}) = value / double(degeneracy);
+      }
+    }
+  }
+  void Scatter(NDArray<const Scalar, 2> input, std::size_t k, std::size_t first,
+               NDArray<Scalar, 2> output) const {
+    for (std::size_t i = 0; i < input.shape()[0]; ++i) {
+      for (std::size_t j = 0; j < input.shape()[1]; ++j) {
+        for (std::size_t mu = 0; mu < Degeneracy(k); ++mu) {
+          output.At({Row(k, i) + mu, Column(k, first, j, mu)}) =
+              input.At({i, j});
+        }
+      }
+    }
+  }
+  AOFrame frame_;
+  NDArray<const Scalar, 2> metric_;
+  double cutoff_;
+  std::uint32_t element_ = 0;
+  std::size_t rank_ = 0, real_count_ = 0, real_work_count_ = 0,
+              index_count_ = 0;
+  std::array<std::size_t, kSectors> counts_{}, offsets_{}, transforms_{},
+      ranks_{};
+  std::array<double, kSectors> populations_{};
+  TensorMemoryPlan<Scalar, 5> plan_;
+  Buffer<std::size_t> indices_;
+  mutable Buffer<Scalar> values_;
+  mutable Buffer<double> real_;
+};
+
+using AtomicRHFOrbitals = AtomicHFOrbitals<SCFIndependentOrbitals>;
+using AtomicRkbOrbitals = AtomicHFOrbitals<RkbSCFOrbitals>;
+
+// Internal common validation/identity for owning and scoped atomic results.
+template <class Physical>
+BasisDigest AtomicHFReferenceIdentity(MoleView mol, GtoRequest& request,
+                                      const SCFOptions& options,
+                                      DiracOptions dirac,
+                                      std::span<const double> populations,
+                                      JKAlgorithm algorithm) {
+  using Orbitals = AtomicHFOrbitals<Physical>;
+  constexpr bool kDirac = Orbitals::kDirac;
+  ArrayRequire(mol.centers.size() == 1 && mol.assignments.size() == 1 &&
+                   mol.centers[0].charge == mol.assignments[0].element &&
+                   mol.electrons > 0 && algorithm <= JKAlgorithm::kDirect,
+               ArrayErrorCode::kLayout);
+  Orbitals::ValidateOptions(options);
+  if constexpr (kDirac) {
+    ArrayRequire(request.representation == AoRepresentation::kSpinor &&
+                     populations.size() <= 49,
+                 ArrayErrorCode::kLayout);
+  } else {
+    ArrayRequire(mol.charge == 0 && mol.electrons < kAtomicReferences.size(),
+                 ArrayErrorCode::kLayout);
+    request.representation = AoRepresentation::kSpherical;
+  }
+  BasisHash hash;
+  if constexpr (kDirac) {
+    hash.Text("autoqc-spherical-fractional-dirac-atom-v1");
+    for (auto byte : DiracHamiltonianIdentity(dirac, mol.state_hash)) {
+      hash.Byte(byte);
+    }
+    for (std::size_t k = 0; k < 49; ++k) {
+      const double p = k < populations.size() ? populations[k] : 0.;
+      ArrayRequire(std::isfinite(p) && p >= 0, ArrayErrorCode::kNumeric);
+      hash.Word(std::bit_cast<std::uint64_t>(p == 0 ? 0. : p));
+    }
+  } else {
+    hash.Text("autoqc-neutral-spherical-fractional-atomic-rhf-v1");
+    for (auto byte : mol.state_hash) {
+      hash.Byte(byte);
+    }
+  }
+  return hash.Finish();
+}
+
+// Internal driver; callers below own and bind disjoint S/H/state buffers.
+// byte_limit covers scratch and known external payload, excluding those
+// buffers.
+template <class Physical, class Model>
+SCFReport RunAtomicHFReference(
+    const Mole& atom, GtoRequest request, SCFOptions options, Model model,
+    std::span<const double> populations, JKAlgorithm algorithm,
+    NDArray<typename AtomicHFOrbitals<Physical>::Scalar, 2> overlap,
+    NDArray<typename AtomicHFOrbitals<Physical>::Scalar, 2> hcore,
+    SCFStateView<typename AtomicHFOrbitals<Physical>::Scalar> state,
+    Allocator upstream, ExecutionContext& context, std::size_t byte_limit) {
+  constexpr auto dirac = Model::kOptions;
+  using Orbitals = AtomicHFOrbitals<Physical>;
+  using T = typename Orbitals::Scalar;
+  constexpr bool kDirac = Orbitals::kDirac;
+  const auto mol = atom.View();
+  const auto frame = state.frame;
+  BudgetAllocator budget(upstream, byte_limit);
+  const auto allocator = budget.GetAllocator();
+  request.op = GtoOperator::kOverlap;
+  if constexpr (kDirac) {
+    RkbOneBodyInto(
+        mol, request, dirac, overlap, hcore, allocator, context,
+        ArraySizeAdd(byte_limit, ArrayMultiply(ArrayMultiply(frame.dimension,
+                                                             frame.dimension),
+                                               2 * sizeof(T))));
+  } else {
+    NonrelativisticOneBody{}.Into(mol, request, overlap, hcore, state.Fock(0),
+                                  allocator, context, byte_limit);
+  }
+  const Orbitals orbitals(typename Orbitals::ValidatedMole{}, mol,
+                          overlap.AsConst(), populations, dirac, allocator,
+                          options.overlap_cutoff,
+                          byte_limit - budget.Stats().live_bytes);
+  using Plan = std::conditional_t<kDirac, RkbJKPlan, JKPlan<double>>;
+  using Work =
+      std::conditional_t<kDirac, RkbJKWorkspace, JKWorkspace<double, double>>;
+  std::optional<Plan> plan;
+  std::optional<Work> jk;
+  Buffer<T> data;
+  const auto n = frame.dimension, square = ArrayMultiply(n, n);
+  request.op = GtoOperator::kCoulomb;
+  if (mol.electrons > 1) {
+    if constexpr (kDirac) {
+      plan.emplace(mol, request, algorithm, model, allocator, context,
+                   byte_limit);
+    } else {
+      plan.emplace(mol, request, algorithm, GtoSymmetry::kS8, allocator,
+                   context, byte_limit);
+    }
+    jk.emplace(*plan, 1, allocator);
+    data = GtoAllocate<T>(allocator, ArrayMultiply(2, square));
+  }
+  SCFWorkspace<T> workspace(n, 1, allocator, options, byte_limit);
+  const auto external = jk ? jk->ExternalPayloadBytes() : 0;
+  const auto objects = sizeof(orbitals) + sizeof(plan) + sizeof(jk) +
+                       sizeof(data) + sizeof(workspace) + sizeof(budget);
+  ArrayRequire(
+      ArraySizeAdd(external, objects) <= byte_limit - budget.Stats().live_bytes,
+      ArrayErrorCode::kWorkspace);
+  const auto build = [&](SCFStateView<T> current, std::span<T> effective) {
+    CopyInto(hcore, current.Fock(0));
+    if (jk) {
+      const std::array densities{DensityView<T>{
+          frame, current.Density(0).AsConst(), DensitySymmetry::kHermitian}};
+      const std::array outputs{
+          JKOutput<T>{NDArray<T, 2>(data.Span().first(square), {n, n}),
+                      NDArray<T, 2>(data.Span().subspan(square), {n, n})}};
+      GetJKInto(*jk, densities, outputs);
+      CopyInto(outputs[0].j, current.Fock(0), T{1}, T{1});
+      CopyInto(outputs[0].k, current.Fock(0), T{kDirac ? -1. : -.5}, T{1});
+    }
+    std::ranges::copy(current.fock, effective.begin());
+  };
+  const auto count = kDirac ? mol.electrons : (mol.electrons + 1) / 2;
+  const std::array filling{
+      SCFOccupation{static_cast<std::size_t>(count), 0,
+                    double(mol.electrons) / double(count)}};
+  const SCFProblemView<T> problem{frame, overlap.AsConst(), hcore.AsConst(), 0};
+  const auto report =
+      workspace.Run(problem, filling, state, build, false, orbitals);
+  ArrayRequire(report.converged, ArrayErrorCode::kNumeric);
+  return report;
+}
+
+template <class Physical, class Model>
+SCFResult<typename AtomicHFOrbitals<Physical>::Scalar> MakeAtomicHFReference(
+    const Mole& atom, GtoRequest request, SCFOptions options, Model model,
+    std::span<const double> populations, JKAlgorithm algorithm) {
+  using Orbitals = AtomicHFOrbitals<Physical>;
+  using T = typename Orbitals::Scalar;
+  constexpr auto dirac = Model::kOptions;
+  const auto identity = AtomicHFReferenceIdentity<Physical>(
+      atom.View(), request, options, dirac, populations, algorithm);
+  const auto frame = Orbitals::MakeFrame(atom.View(), dirac);
+  return SCFResult<T>(
+      atom, 1, frame, identity,
+      [&](const Mole& owned, NDArray<T, 2> overlap, NDArray<T, 2> hcore,
+          SCFStateView<T> state) {
+        Runtime runtime;
+        ExecutionContext context(runtime);
+        const auto available = owned.ResourceOwner()->AvailableBytes();
+        const auto fixed = sizeof(runtime) + sizeof(context);
+        ArrayRequire(fixed <= available, ArrayErrorCode::kWorkspace);
+        const auto report = RunAtomicHFReference<Physical>(
+            owned, request, options, model, populations, algorithm, overlap,
+            hcore, state, owned.GetAllocator(), context, available - fixed);
+        context.Close();
+        runtime.Shutdown();
+        return report;
+      });
+}
+
+// Synchronous scoped reference for composition into molecular preparation.
+// All temporary data use upstream; no owning snapshot or default resource is
+// acquired. Borrowed atom/basis must stay immutable through consume. Its views
+// and supplied allocator must not escape consume; copy/transform retained data.
+template <DiracOptions physical = DiracOptions{}, class Consume>
+SCFReport WithAtomicDiracReference(
+    const Mole& atom, std::span<const double> populations, GtoRequest request,
+    RkbHamiltonian<physical> model, SCFOptions options, JKAlgorithm algorithm,
+    Allocator upstream, ExecutionContext& context, std::size_t byte_limit,
+    Consume&& consume) {
+  constexpr auto dirac = physical;
+  using T = std::complex<double>;
+  (void)AtomicHFReferenceIdentity<RkbSCFOrbitals>(
+      atom.View(), request, options, dirac, populations, algorithm);
+  const auto frame = AtomicRkbOrbitals::MakeFrame(atom.View(), dirac);
+  const auto n = frame.dimension, square = ArrayMultiply(n, n);
+  const auto limit = std::min(byte_limit, atom.MaxMemoryBytes());
+  const auto fixed = sizeof(BudgetAllocator<false>) + sizeof(Buffer<T>) +
+                     sizeof(Buffer<double>) + sizeof(SCFStateView<T>);
+  ArrayRequire(fixed <= limit, ArrayErrorCode::kWorkspace);
+  BudgetAllocator budget(upstream, limit - fixed);
+  auto data = GtoAllocate<T>(budget.GetAllocator(), ArrayMultiply(5, square));
+  auto real = GtoAllocate<double>(budget.GetAllocator(), ArrayMultiply(2, n));
+  const NDArray<T, 2> overlap(data.Span().first(square), {n, n}),
+      hcore(data.Span().subspan(square, square), {n, n});
+  const SCFStateView<T> state{frame,
+                              1,
+                              data.Span().subspan(2 * square, square),
+                              data.Span().subspan(3 * square, square),
+                              data.Span().subspan(4 * square, square),
+                              real.Span().first(n),
+                              real.Span().subspan(n)};
+  const auto available = limit - fixed - budget.Stats().live_bytes;
+  const auto report = RunAtomicHFReference<RkbSCFOrbitals>(
+      atom, request, options, model, populations, algorithm, overlap, hcore,
+      state, budget.GetAllocator(), context, available);
+  consume(SCFProblemView<T>{frame, overlap.AsConst(), hcore.AsConst(), 0},
+          state, budget.GetAllocator(), available);
+  return report;
+}
+
+inline SCFResult<double> MakeAtomicReference(const Mole& atom,
+                                             GtoRequest request,
+                                             SCFOptions options = {}) {
+  return MakeAtomicHFReference<SCFIndependentOrbitals>(
+      atom, request, options, RkbHamiltonian<>{}, {}, JKAlgorithm::kInCore);
+}
+template <DiracOptions physical = DiracOptions{}>
+SCFResult<std::complex<double>> MakeAtomicDiracReference(
+    const Mole& atom, std::span<const double> populations, GtoRequest request,
+    RkbHamiltonian<physical> model = {}, SCFOptions options = {},
+    JKAlgorithm algorithm = JKAlgorithm::kInCore) {
+  return MakeAtomicHFReference<RkbSCFOrbitals>(atom, request, options, model,
+                                               populations, algorithm);
+}
+
+// Default neutral configuration; ions use the explicit-population overload.
+template <DiracOptions physical = DiracOptions{}>
+SCFResult<std::complex<double>> MakeAtomicDiracReference(
+    const Mole& atom, GtoRequest request, RkbHamiltonian<physical> model = {},
+    SCFOptions options = {}, JKAlgorithm algorithm = JKAlgorithm::kInCore) {
+  const auto input = atom.View();
+  ArrayRequire(input.assignments.size() == 1 && input.charge == 0,
+               ArrayErrorCode::kLayout);
+  const auto populations = AtomicDiracPopulations(input.assignments[0].element);
+  return MakeAtomicDiracReference(atom, populations, request, model, options,
+                                  algorithm);
+}
+
+}  // namespace autoqc
+#endif

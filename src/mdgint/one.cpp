@@ -1047,9 +1047,13 @@ std::vector<Real> OneImpl(Operator op, const Shell& a, const Shell& b,
                           const std::vector<Nucleus>& nuclei,
                           Representation representation,
                           const Accuracy& accuracy) {
+  const bool gaussian_nuclei =
+      op == Operator::Nuclear &&
+      std::any_of(nuclei.begin(), nuclei.end(),
+                  [](const Nucleus& n) { return n.zeta != 0; });
   if constexpr (std::is_same_v<Real, double>) {
     if (op == Operator::Overlap || op == Operator::Kinetic ||
-        op == Operator::Nuclear) {
+        (op == Operator::Nuclear && !gaussian_nuclei)) {
       return NativeOne(op, a, b, nuclei, representation, accuracy);
     }
   }
@@ -1074,7 +1078,7 @@ std::vector<Real> OneImpl(Operator op, const Shell& a, const Shell& b,
     return kMetrics[a.angular + b.angular](op, a, b);
   }
   if constexpr (!std::is_same_v<Real, double>) {
-    if (op == Operator::Nuclear &&
+    if (op == Operator::Nuclear && !gaussian_nuclei &&
         representation == Representation::Spherical &&
         ((a.angular >= 4 && b.angular <= 1) ||
          (b.angular >= 4 && a.angular <= 1))) {

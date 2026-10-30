@@ -1281,10 +1281,12 @@ class SymmetryEinsumPlan {
     };
     // Dispatch once per panel. Hot pair reads need neither a group interpreter
     // nor repeated checked triangular arithmetic after descriptor validation.
-    if (view.Layout() == SymmetryLayout::kPairs && view.Rank() == 4) {
+    if ((view.Layout() == SymmetryLayout::kPairs ||
+         view.Layout() == SymmetryLayout::kPairTriangle) &&
+        view.Rank() == 4) {
       const auto payload = view.Payload();
       const auto& axes = labels_[operand];
-      const auto pairs = [&]<bool antisymmetric>() {
+      const auto pairs = [&]<bool antisymmetric, bool triangle>() {
         fill([&](const Coordinates& indices) {
           auto i = indices[axes[0]], j = indices[axes[1]], a = indices[axes[2]],
                b = indices[axes[3]];
@@ -1302,16 +1304,27 @@ class SymmetryEinsumPlan {
           }
           const auto p = i * (antisymmetric ? i - 1 : i + 1) / 2 + j;
           const auto q = a * (antisymmetric ? a - 1 : a + 1) / 2 + b;
-          T value = static_cast<T>(payload.Read(
-              static_cast<std::ptrdiff_t>(p) * payload.strides()[0] +
-              static_cast<std::ptrdiff_t>(q) * payload.strides()[1]));
+          std::ptrdiff_t offset;
+          if constexpr (triangle) {
+            const auto row = std::max(p, q), column = std::min(p, q);
+            const auto base =
+                row % 2 ? row * ((row + 1) / 2) : (row / 2) * (row + 1);
+            offset = static_cast<std::ptrdiff_t>(base + column) *
+                     payload.strides()[0];
+          } else {
+            offset = static_cast<std::ptrdiff_t>(p) * payload.strides()[0] +
+                     static_cast<std::ptrdiff_t>(q) * payload.strides()[1];
+          }
+          T value = static_cast<T>(payload.Read(offset));
           return antisymmetric && negative ? -value : value;
         });
       };
-      if (view.Kind() == PairKind::kAntisymmetric) {
-        pairs.template operator()<true>();
+      if (view.Layout() == SymmetryLayout::kPairTriangle) {
+        pairs.template operator()<false, true>();
+      } else if (view.Kind() == PairKind::kAntisymmetric) {
+        pairs.template operator()<true, false>();
       } else {
-        pairs.template operator()<false>();
+        pairs.template operator()<false, false>();
       }
     } else {
       fill([&](const Coordinates& indices) {

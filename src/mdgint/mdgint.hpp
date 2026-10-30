@@ -14,6 +14,9 @@ using Vec3 = std::array<double, 3>;
 struct Nucleus {
   Vec3 center{};
   double charge = 0;
+  // Zero is a point charge; positive zeta uses the normalized density
+  // charge*(zeta/pi)^(3/2)*exp(-zeta*|r-center|^2), in Bohr^-2.
+  double zeta = 0;
 };
 struct Shell {
   Vec3 center{};

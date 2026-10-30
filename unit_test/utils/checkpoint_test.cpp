@@ -273,7 +273,7 @@ TEST(Checkpoint, MultiarrayCommitRetilingAndRepeatedBoundedGenerations) {
   runtime.Shutdown();
 }
 
-TEST(Checkpoint, WriteCloseAndPrerenameFailuresPreserveEntireOldGeneration) {
+static void CheckCheckpointFailureRecovery(std::string_view publication) {
   Runtime runtime(kCheckpointTestMpi);
   ExecutionContext context(runtime, CheckpointTestExecution());
   {
@@ -284,8 +284,10 @@ TEST(Checkpoint, WriteCloseAndPrerenameFailuresPreserveEntireOldGeneration) {
                            &scratch_faults);
     {
       const auto specs = CheckpointTestSpecs();
-      CheckpointPlan plan(session, SystemAllocator(), "snapshot", specs,
+      CheckpointPlan plan(session, SystemAllocator(), publication, specs,
                           CheckpointTestStoragePolicy(context).backend);
+      EXPECT_TRUE(plan.Path().ends_with(publication.ends_with(".chk") ? ".chk"
+                                                                      : ".h5"));
       root.Remember(session, plan.Path());
       NDArrayStorage<double, 2> real(context, SystemAllocator(),
                                      {{5, 7}, {3, 4}});
@@ -327,7 +329,10 @@ TEST(Checkpoint, WriteCloseAndPrerenameFailuresPreserveEntireOldGeneration) {
           }
           writer.Abort();
         }
-        const auto staging = session.Register("snapshot--staging");
+        ScratchPath staging_name;
+        staging_name.Assign(publication);
+        staging_name.Append("--staging");
+        const auto staging = session.Register(staging_name.View());
         EXPECT_THROW(
             (CheckpointReader(context, SystemAllocator(), session.Path(staging),
                               specs, CheckpointTestStoragePolicy(context))),
@@ -348,6 +353,13 @@ TEST(Checkpoint, WriteCloseAndPrerenameFailuresPreserveEntireOldGeneration) {
   }
   context.Close();
   runtime.Shutdown();
+}
+
+TEST(Checkpoint, WriteCloseAndPrerenameFailuresPreserveEntireOldGeneration) {
+  CheckCheckpointFailureRecovery("snapshot");
+}
+TEST(Checkpoint, ChkFileRestoresRealAndComplexStateAfterFailedUpdate) {
+  CheckCheckpointFailureRecovery("scf.chk");
 }
 
 template <StorageScalar T>
@@ -460,6 +472,36 @@ TEST(Checkpoint, ReaderRejectsWrongGenerationSchemaAndIncompleteContent) {
           (CheckpointReader(context, SystemAllocator(), plan.Path(), wrong,
                             CheckpointTestStoragePolicy(context))),
           ArrayError);
+      if (context.Size() == 1) {
+        const std::array prototypes{
+            CheckpointArray<double, 2>("real", {0, 0}),
+            CheckpointArray<std::complex<double>, 2>("spinor", {0, 0}),
+            CheckpointArray<double, 1>("optional", {0})};
+        {
+          CheckpointReader discovered(context, SystemAllocator(), plan.Path(),
+                                      prototypes, {}, 1, {}, nullptr,
+                                      CheckpointReadMode::kDiscoverShapes);
+          ASSERT_EQ(discovered.Entries().size(), 2U);
+          EXPECT_EQ(discovered.Entries()[0].shape[0], 5U);
+          EXPECT_EQ(discovered.Entries()[0].shape[1], 7U);
+          std::array<double, 35> data{};
+          IOPlan<double, 2> io(SystemAllocator(), 16);
+          discovered.ReadBlockInto("real", {0, 0},
+                                   NDArray<double, 2>(data, {5, 7}), io);
+          discovered.Close();
+        }
+        auto incompatible = prototypes;
+        incompatible[0].dtype = StorageDtype::kUint64;
+        EXPECT_THROW((CheckpointReader(context, SystemAllocator(), plan.Path(),
+                                       incompatible, {}, 1, {}, nullptr,
+                                       CheckpointReadMode::kDiscoverShapes)),
+                     ArrayError);
+        EXPECT_THROW(
+            (CheckpointReader(context, SystemAllocator(), plan.Path(),
+                              std::span(prototypes).first(1), {}, 1, {},
+                              nullptr, CheckpointReadMode::kDiscoverShapes)),
+            ArrayError);
+      }
       EXPECT_THROW((CheckpointReader(context, SystemAllocator(), plan.Path(),
                                      std::span(specs).first(1),
                                      CheckpointTestStoragePolicy(context))),
@@ -495,6 +537,12 @@ TEST(Checkpoint, ReaderRejectsWrongGenerationSchemaAndIncompleteContent) {
             (CheckpointReader(context, SystemAllocator(), plan.Path(), specs,
                               CheckpointTestStoragePolicy(context))),
             ArrayError);
+        if (context.Size() == 1) {
+          EXPECT_THROW((CheckpointReader(context, SystemAllocator(),
+                                         plan.Path(), specs, {}, 0, {}, nullptr,
+                                         CheckpointReadMode::kDiscoverShapes)),
+                       ArrayError);
+        }
         context.Validate([&] {
           if (context.Rank() == 0) {
             ScratchPath path;

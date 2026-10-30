@@ -596,28 +596,49 @@ inline void SumNuclearHermite(const Pair<Real>& pair, const Shell& a,
 #if MDGINT_SIMD_WIDTH > 1
   if constexpr (std::is_same_v<Real, double>) {
     if (nuclei.size() >= MDGINT_SIMD_WIDTH) {
-      SumNuclearR(pair.left + pair.right, pair.exponent, a.center, shift,
-                  nuclei, tolerance, output);
-      return;
+      if (std::none_of(nuclei.begin(), nuclei.end(),
+                       [](const Nucleus& n) { return n.zeta != 0; })) {
+        SumNuclearR(pair.left + pair.right, pair.exponent, a.center, shift,
+                    nuclei, tolerance, output);
+        return;
+      }
     }
   }
 #endif
   const auto hermite = PowersFor(pair.left + pair.right, false);
   for (const auto& nucleus : nuclei) {
+    if (nucleus.charge == 0) {
+      continue;
+    }
     std::array<Real, 3> delta;
     for (int d = 0; d < 3; ++d) {
       delta[d] = (Real(a.center[d]) - Real(nucleus.center[d])) + shift[d];
     }
-    table.Reset(pair.exponent, delta, tolerance);
+    Real exponent = pair.exponent, normalization = 1;
+    if (nucleus.zeta > 0) {
+      const Real zeta = Real(nucleus.zeta);
+      if (zeta >= exponent) {
+        const Real ratio = exponent / zeta;
+        exponent /= 1 + ratio;
+        normalization = 1 / std::sqrt(1 + ratio);
+      } else {
+        const Real ratio = zeta / exponent;
+        normalization =
+            std::sqrt(zeta) / std::sqrt(exponent) / std::sqrt(1 + ratio);
+        exponent = zeta / (1 + ratio);
+      }
+    }
+    table.Reset(exponent, delta, tolerance);
+    const Real charge = Real(nucleus.charge) * normalization;
     if constexpr (std::is_same_v<Real, double>) {
       const auto compact = table.Compact();
       for (std::size_t p = 0; p < output.size(); ++p) {
-        output[p] -= nucleus.charge * compact[p];
+        output[p] -= charge * compact[p];
       }
     } else {
       for (std::size_t p = 0; p < hermite.size(); ++p) {
         const auto& h = hermite[p];
-        output[p] -= Real(nucleus.charge) * table.Get(h[0], h[1], h[2]);
+        output[p] -= charge * table.Get(h[0], h[1], h[2]);
       }
     }
   }
@@ -1291,9 +1312,11 @@ inline void Validate(const Accuracy& accuracy) {
 
 inline void Validate(const std::vector<Nucleus>& nuclei) {
   for (const auto& nucleus : nuclei) {
-    if (!std::isfinite(nucleus.charge) ||
-        !std::all_of(nucleus.center.begin(), nucleus.center.end(),
-                     [](double value) { return std::isfinite(value); })) {
+    if (!std::isfinite(nucleus.charge) || !std::isfinite(nucleus.zeta) ||
+        nucleus.zeta < 0 ||
+        !std::all_of(
+            nucleus.center.begin(), nucleus.center.end(),
+            [](double value) { return std::isfinite(value); })) {
       throw std::invalid_argument("Nucleus values must be finite");
     }
   }

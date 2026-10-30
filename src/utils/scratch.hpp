@@ -398,8 +398,7 @@ class ScratchSession {
       entry = Entry{};
       std::copy(name.begin(), name.end(), entry.name.begin());
       entry.path = directory_path_;
-      entry.path.Component(name);
-      entry.path.Append(".h5");
+      entry.path.Component(FileName(entry).View());
       entry.use = use;
     });
     Native([&] { CheckAbsent(entry); });
@@ -549,7 +548,9 @@ class ScratchSession {
   static ScratchPath FileName(const Entry& entry) {
     ScratchPath name;
     name.Assign(EntryName(entry));
-    name.Append(".h5");
+    if (!name.View().ends_with(".chk")) {
+      name.Append(".h5");
+    }
     return name;
   }
   void CheckActive() const {
