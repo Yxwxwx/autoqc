@@ -21,10 +21,8 @@
 #include "mol/basis.hpp"
 #include "mol/mole.hpp"
 #include "utils/allocator.hpp"
-#include "utils/blas.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
-#include "utils/simd.hpp"
 
 #ifdef AUTOQC_USE_LIBCINT
 #include "utils/memory_plan.hpp"

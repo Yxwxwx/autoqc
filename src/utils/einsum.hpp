@@ -3,7 +3,6 @@
 
 #include <algorithm>
 #include <array>
-#include <complex>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -17,7 +16,6 @@
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
 #include "utils/ndarray.hpp"
-#include "utils/simd.hpp"
 
 #if defined(_OPENMP)
 #include <omp.h>

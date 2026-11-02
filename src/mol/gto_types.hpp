@@ -24,6 +24,25 @@
 
 namespace autoqc {
 
+template <class T, std::size_t rank>
+void CheckGtoMoleculeOutput(MoleView molecule, NDArray<T, rank> output) {
+  const auto disjoint = [&](auto range) { ArrayCheckScratch(range, output); };
+  disjoint(molecule.assignments);
+  disjoint(molecule.centers);
+  disjoint(molecule.bases);
+  disjoint(molecule.layout.shells);
+  disjoint(molecule.layout.atom_shell_offsets);
+  disjoint(molecule.layout.center_basis_values);
+  for (auto offsets : molecule.layout.ao_loc) {
+    disjoint(offsets);
+  }
+  for (const auto& basis : molecule.bases) {
+    disjoint(basis.shells);
+    disjoint(basis.exponents);
+    disjoint(basis.coefficients);
+  }
+}
+
 struct SpinorLabel {
   int kappa, two_j, two_mj;
 };
@@ -317,7 +336,7 @@ class GtoPlan {
   // Whole-molecule shell indices, in ComputeBatch order (all slots are zero).
   // Real Coulomb enumerates unique s8 quartets, regardless of output layout;
   // spinor and other operators enumerate the full ordered domain.
-  GtoTask ShellTask(std::size_t block) const;
+  GtoTask ShellTask(std::size_t index) const;
   // Explicit O(nshell^4) expansion, with independent allocator-owned metadata.
   GtoPlan MaterializeShellPlan(Allocator allocator) const;
   // Overwrites caller-owned local contiguous row-major output; no MPI or I/O.
@@ -696,13 +715,15 @@ class GtoSpinorShellValues {
       const auto p = CartesianPowers(angular_, a);
       powers_.Span()[a] = p;
       const auto norm = CartesianAngularNormalization(p);
-      for (std::size_t spin = 0; spin < 2; ++spin)
+      for (std::size_t spin = 0; spin < 2; ++spin) {
         for (std::size_t j = 0; j < spinor_; ++j) {
           Complex value{};
-          for (std::size_t m = 0; m < sph; ++m)
+          for (std::size_t m = 0; m < sph; ++m) {
             value += cs.At({a, m}) * ss.At({spin * sph + m, j});
+          }
           transform_.Span()[(a * 2 + spin) * spinor_ + j] = norm * value;
         }
+      }
     }
   }
   std::size_t Size() const {
@@ -756,21 +777,25 @@ class GtoSpinorShellValues {
           double derivative = 0;
           if (p[d]) {
             derivative = p[d];
-            for (std::size_t k = 0; k < 3; ++k)
+            for (std::size_t k = 0; k < 3; ++k) {
               derivative *= powers[k][p[k] - (k == d)];
+            }
           }
           values[d + 1] =
               derivative * radial + poly * displacement[d] * gradient;
         }
-        for (auto value : values)
+        for (auto value : values) {
           ArrayRequire(std::isfinite(value), ArrayErrorCode::kNumeric);
-        for (std::size_t spin = 0; spin < 2; ++spin)
+        }
+        for (std::size_t spin = 0; spin < 2; ++spin) {
           for (std::size_t j = 0; j < spinor_; ++j) {
             const auto transform =
                 transform_.Span()[(a * 2 + spin) * spinor_ + j];
-            for (std::size_t d = 0; d < 4; ++d)
+            for (std::size_t d = 0; d < 4; ++d) {
               output.At({d, spin, ctr * spinor_ + j}) += values[d] * transform;
+            }
           }
+        }
       }
     }
   }
@@ -780,8 +805,9 @@ class GtoSpinorShellValues {
   template <class T>
   static Buffer<T> Allocate(Allocator allocator, std::size_t n) {
     auto result = Buffer<T>::Create(allocator, n);
-    if (!result)
+    if (!result) {
       throw std::bad_alloc();
+    }
     return std::move(result).Value();
   }
   std::uint32_t angular_;

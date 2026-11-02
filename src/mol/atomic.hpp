@@ -5,7 +5,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <memory_resource>
 #include <new>
 #include <span>
 #include <string_view>
@@ -131,12 +130,14 @@ constexpr double AtomicSphericalOccupation(std::uint32_t element, std::size_t l,
     return 0;
   }
   const auto degeneracy = 2 * l + 1;
-  const auto electrons = std::size_t(kAtomicReferences[element].electrons[l]);
+  const auto electrons =
+      static_cast<std::size_t>(kAtomicReferences[element].electrons[l]);
   const auto filled = electrons / (2 * degeneracy);
   return radial < filled
              ? 2.
              : (radial == filled
-                    ? double(electrons % (2 * degeneracy)) / double(degeneracy)
+                    ? static_cast<double>(electrons % (2 * degeneracy)) /
+                          static_cast<double>(degeneracy)
                     : 0.);
 }
 
@@ -269,9 +270,11 @@ constexpr std::array<double, 7> AtomicDiracPopulations(std::uint32_t element) {
   std::array<double, 7> populations{};
   populations[0] = configurations[element][0];
   for (std::size_t l = 1; l < 4; ++l) {
-    const auto electrons = double(configurations[element][l]);
-    populations[2 * l - 1] = electrons * double(l) / double(2 * l + 1);
-    populations[2 * l] = electrons * double(l + 1) / double(2 * l + 1);
+    const auto electrons = static_cast<double>(configurations[element][l]);
+    populations[2 * l - 1] =
+        electrons * static_cast<double>(l) / static_cast<double>(2 * l + 1);
+    populations[2 * l] =
+        electrons * static_cast<double>(l + 1) / static_cast<double>(2 * l + 1);
   }
   return populations;
 }
@@ -347,8 +350,8 @@ decltype(auto) WithMinimalAtomicReference(
     out.nctr = map.size();
     out.coefficient_offset = ci;
     for (char digit : map) {
-      const auto column =
-          std::size_t(digit <= '9' ? digit - '0' : digit - 'a' + 10);
+      const auto column = static_cast<std::size_t>(
+          digit <= '9' ? digit - '0' : digit - 'a' + 10);
       ArrayRequire(column < shell.nctr, ArrayErrorCode::kLayout);
       for (std::size_t p = 0; p < shell.nprim; ++p) {
         coefficients[ci++] = full.coefficients[shell.coefficient_offset +

@@ -1,6 +1,7 @@
 #ifndef AUTOQC_SCF_CHECKPOINT_HPP
 #define AUTOQC_SCF_CHECKPOINT_HPP
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -9,18 +10,48 @@
 #include <span>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 
+#include "mol/basis.hpp"
+#include "mol/gto_backend.hpp"
+#include "mol/mole.hpp"
 #include "mol/mole_io.hpp"
 #include "scf/driver.hpp"
+#include "scf/iteration.hpp"
+#include "scf/jk.hpp"
+#include "scf/symmetry_state.hpp"
+#include "utils/allocator.hpp"
 #include "utils/checkpoint.hpp"
+#include "utils/lapack.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/parallel.hpp"
+#include "utils/resources.hpp"
+#include "utils/scratch.hpp"
+#include "utils/storage.hpp"
 
 namespace autoqc {
 
+template <class, class, class, class>
+class BoundElectronicSCF;
+
 #if defined(AUTOQC_USE_HDF5)
+
+// v1..4: legacy; v5: ordinary point group; v6: spinor double-group snapshot.
+inline std::uint64_t SCFCheckpointSchema(const AOFrame& frame, bool corrected,
+                                         bool point_group = false,
+                                         bool double_group = false) {
+  ArrayRequire(!double_group || point_group, ArrayErrorCode::kLayout);
+  if (point_group) {
+    return double_group ? 6 : 5;
+  }
+  const bool rkb = frame.layout == AOFrameLayout::kRkb;
+  return corrected ? (rkb ? 3U : 4U) : (rkb ? 2U : 1U);
+}
 
 template <class T>
 auto SCFCheckpointArrays(std::size_t n, std::size_t channels,
-                         const MoleInput::Payload& molecule) {
+                         const MoleInput::Payload& molecule,
+                         std::size_t point_words = 0) {
   const std::array shape{channels, n, n};
   return std::array{
       CheckpointArray<std::uint64_t, 1>("scf_header", {24}),
@@ -36,7 +67,8 @@ auto SCFCheckpointArrays(std::size_t n, std::size_t channels,
       CheckpointArray<double, 2>("energies", {channels, n}),
       CheckpointArray<double, 2>("occupations", {channels, n}),
       CheckpointArray<double, 1>("scf_frame", {3}),
-      CheckpointArray<double, 1>("scf_energy_correction", {2})};
+      CheckpointArray<double, 1>("scf_energy_correction", {2}),
+      CheckpointArray<std::uint64_t, 1>("scf_point_group", {point_words})};
 }
 
 // Explicit serial I/O. The session controls the directory and retention;
@@ -56,19 +88,30 @@ ScratchPath SaveSCFCheckpoint(ScratchSession& session,
   ArrayRequire(channels > 0 && channels <= 2 && result.Report().rank > 0 &&
                    result.Report().rank <= n,
                ArrayErrorCode::kLayout);
-  const auto specs = SCFCheckpointArrays<T>(n, channels, molecule);
+  const auto point_state = result.PointGroupState();
+  const bool point_group = !point_state.Empty();
+  if (point_state.IsDoubleGroup()) {
+    point_state.ValidateOrbitals(
+        result.Molecule(),
+        [&](std::size_t h) { return result.Coefficients(h); },
+        [&](std::size_t h, std::size_t j) { return result.Occupations(h)[j]; },
+        allocator, result.Molecule().ResourceOwner()->AvailableBytes());
+    point_state.ValidateEnergies(result.Energies());
+  }
+  const auto specs =
+      SCFCheckpointArrays<T>(n, channels, molecule, point_state.Words().size());
   const bool rkb = result.Frame().layout == AOFrameLayout::kRkb;
   const auto& report = result.Report();
   ArrayRequire(std::isfinite(report.energy_correction) &&
-                   (report.energy_corrected || report.energy_correction == 0) &&
-                   (!report.energy_corrected || rkb),
+                   (report.energy_corrected || report.energy_correction == 0),
                ArrayErrorCode::kLayout);
-  const auto active =
-      std::span(specs).first(report.energy_corrected ? 14 : (rkb ? 13 : 12));
+  const auto active = std::span(specs).first(
+      point_group ? 15 : (report.energy_corrected ? 14 : (rkb ? 13 : 12)));
   CheckpointPlan plan(session, allocator, name, active);
   std::array<std::uint64_t, 24> header{
       0x415143534346,
-      report.energy_corrected ? 3U : (rkb ? 2U : 1U),
+      SCFCheckpointSchema(result.Frame(), report.energy_corrected, point_group,
+                          point_state.IsDoubleGroup()),
       channels,
       n,
       report.rank,
@@ -98,12 +141,12 @@ ScratchPath SaveSCFCheckpoint(ScratchSession& session,
     };
     write("scf_header", NDArray<std::uint64_t, 1>(header, {header.size()}));
     write("scf_report", NDArray<double, 1>(diagnostics, {diagnostics.size()}));
-    if (report.energy_corrected) {
+    if (report.energy_corrected || point_group) {
       const std::array correction{report.energy_correction,
                                   report.VariationalEnergy()};
       write("scf_energy_correction", NDArray<const double, 1>(correction, {2}));
     }
-    if (rkb) {
+    if (rkb || report.energy_corrected || point_group) {
       std::array<double, 3> frame_definition{
           static_cast<double>(result.Frame().representation),
           static_cast<double>(result.Frame().layout),
@@ -133,6 +176,11 @@ ScratchPath SaveSCFCheckpoint(ScratchSession& session,
           NDArray<const double, 2>(std::span(result.Occupations().data(),
                                              ArrayMultiply(channels, n)),
                                    {channels, n}));
+    if (point_group) {
+      write("scf_point_group",
+            NDArray<const std::uint64_t, 1>(point_state.Words(),
+                                            {point_state.Words().size()}));
+    }
     writer.Commit();
   } catch (...) {
     writer.Abort();
@@ -184,11 +232,17 @@ class SCFRestart {
   SCFRestart(const Mole& molecule, AOFrame frame, BasisDigest identity,
              std::size_t channels, std::string_view path,
              std::size_t io_bytes = 4096, bool energy_corrected = false,
-             bool with_orbitals = false)
+             bool with_orbitals = false,
+             std::span<const std::uint64_t> point_definition = {})
       : molecule_(
             molecule.WithGeometry(molecule.View().centers, LengthUnit::kBohr)),
         identity_(identity),
         channels_(channels) {
+    ArrayRequire(
+        point_definition.empty() ||
+            (point_definition.size() == SCFPointGroupStorage::kHeaderWords &&
+             SCFPointGroupStorage::ValidMagic(point_definition[0])),
+        ArrayErrorCode::kLayout);
     ArrayRequire(channels > 0 && channels <= densities_.size(),
                  ArrayErrorCode::kShape);
     ArrayRequire(
@@ -199,24 +253,45 @@ class SCFRestart {
     const auto n = frame.dimension;
     const auto payload = MoleInput::Payload::Pack(molecule_.View(), allocator,
                                                   molecule_.MaxMemoryBytes());
-    const auto specs = SCFCheckpointArrays<T>(n, channels, payload);
+    const bool expected_point = !point_definition.empty();
+    const auto specs = SCFCheckpointArrays<T>(
+        n, channels, payload,
+        expected_point ? SCFPointGroupStorage::Words(n, channels) : 0);
     const bool rkb = frame.layout == AOFrameLayout::kRkb;
-    ArrayRequire(!energy_corrected || rkb, ArrayErrorCode::kLayout);
-    const auto active =
-        std::span(specs).first(energy_corrected ? 14 : (rkb ? 13 : 12));
+    const auto active = std::span(specs).first(
+        expected_point ? 15 : (energy_corrected ? 14 : (rkb ? 13 : 12)));
     Runtime runtime;
     ExecutionContext context(runtime);
     {
-      CheckpointReader reader(context, allocator, path, active);
+      CheckpointReader reader(
+          context, allocator, path, active, {}, 0, {}, nullptr,
+          expected_point ? CheckpointReadMode::kDiscoverShapes
+                         : CheckpointReadMode::kExact);
       try {
         std::array<std::uint64_t, 24> header{};
         IOPlan<std::uint64_t, 1> metadata_io(allocator, io_bytes);
         reader.ReadBlockInto("scf_header", {0},
                              NDArray<std::uint64_t, 1>(header, {24}),
                              metadata_io);
+        const bool point_group = header[1] == 5 || header[1] == 6;
+        const auto entries = reader.Entries();
+        ArrayRequire(
+            entries.size() ==
+                (point_group ? 15U
+                             : (energy_corrected ? 14U : (rkb ? 13U : 12U))),
+            ArrayErrorCode::kLayout);
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+          ArrayRequire(entries[i].shape == specs[i].shape,
+                       ArrayErrorCode::kShape);
+        }
         ArrayRequire(
             header[0] == 0x415143534346 &&
-                header[1] == (energy_corrected ? 3U : (rkb ? 2U : 1U)) &&
+                ((point_group && expected_point &&
+                  header[1] ==
+                      (point_definition[0] == SCFPointGroupStorage::kDoubleMagic
+                           ? 6U
+                           : 5U)) ||
+                 header[1] == SCFCheckpointSchema(frame, energy_corrected)) &&
                 header[2] == channels && header[3] == n && header[4] > 0 &&
                 header[4] <= n && header[7] <= 1 &&
                 DecodeMoleDigest(std::span(header).subspan(8, 4)) == identity &&
@@ -228,7 +303,7 @@ class SCFRestart {
                     molecule_.View().state_hash,
             ArrayErrorCode::kLayout);
         rank_ = static_cast<std::size_t>(header[4]);
-        if (energy_corrected) {
+        if (energy_corrected || point_group) {
           std::array<double, 2> correction{};
           IOPlan<double, 1> correction_io(allocator, io_bytes);
           reader.ReadBlockInto("scf_energy_correction", {0},
@@ -237,8 +312,10 @@ class SCFRestart {
           ArrayRequire(
               std::isfinite(correction[0]) && std::isfinite(correction[1]),
               ArrayErrorCode::kNumeric);
+          ArrayRequire(energy_corrected || correction[0] == 0,
+                       ArrayErrorCode::kLayout);
         }
-        if (rkb) {
+        if (rkb || energy_corrected || point_group) {
           std::array<double, 3> definition{};
           IOPlan<double, 1> frame_io(allocator, io_bytes);
           reader.ReadBlockInto("scf_frame", {0},
@@ -283,6 +360,30 @@ class SCFRestart {
               DensitySymmetry::kHermitian};
           SCFCheckHermitian(densities_[h].matrix);
         }
+        if (point_group) {
+          point_group_ = GtoAllocate<std::uint64_t>(
+              allocator, SCFPointGroupStorage::Words(n, channels));
+          reader.ReadBlockInto("scf_point_group", {0},
+                               NDArray<std::uint64_t, 1>(point_group_.Span(),
+                                                         {point_group_.Size()}),
+                               metadata_io);
+          const auto point = PointGroupState();
+          point.RequireDefinition(point_definition);
+          if (point.IsDoubleGroup()) {
+            auto values = GtoAllocate<double>(allocator, n);
+            IOPlan<double, 2> energy_io(allocator, io_bytes);
+            reader.ReadBlockInto("energies", {0, 0},
+                                 NDArray<double, 2>(values.Span(), {1, n}),
+                                 energy_io);
+            point.ValidateEnergies(values.Span().first(rank_));
+          }
+          if (with_orbitals) {
+            point.ValidateOrbitals(
+                molecule_, [&](std::size_t h) { return Coefficients(h); },
+                [&](std::size_t h, std::size_t j) { return Occupations(h)[j]; },
+                allocator, molecule_.ResourceOwner()->AvailableBytes());
+          }
+        }
         reader.Close();
       } catch (...) {
         reader.Close();
@@ -298,6 +399,11 @@ class SCFRestart {
   const BasisDigest& Identity() const {
     return identity_;
   }
+  SCFPointGroupStateView PointGroupState() const& {
+    return {point_group_.Span(),         Frame(),   Identity(),
+            molecule_.View().state_hash, channels_, rank_};
+  }
+  SCFPointGroupStateView PointGroupState() const&& = delete;
   std::span<const DensityView<T>> Densities() const& {
     return std::span(densities_).first(channels_);
   }
@@ -332,6 +438,7 @@ class SCFRestart {
   std::size_t channels_, rank_ = 0;
   Buffer<T> values_, coefficients_;
   Buffer<double> occupations_;
+  Buffer<std::uint64_t> point_group_;
   std::array<DensityView<T>, 2> densities_;
 };
 
@@ -342,13 +449,8 @@ SCFRestart<T> LoadSCFCheckpoint(const HartreeFock<Derived, T>& method,
                                 const OneBody& one_body = {},
                                 bool with_orbitals = false) {
   const auto& derived = static_cast<const Derived&>(method);
-  const bool corrected = [&] {
-    if constexpr (requires { derived.HasVisscherCorrection(); }) {
-      return derived.HasVisscherCorrection();
-    } else {
-      return false;
-    }
-  }();
+  const bool corrected = SCFHasEnergyCorrection(derived, one_body);
+  const auto definition = SCFPointGroupDefinition(one_body);
   return {method.Molecule(),
           method.FrameFor(one_body),
           one_body.Identity(method.Identity()),
@@ -356,7 +458,25 @@ SCFRestart<T> LoadSCFCheckpoint(const HartreeFock<Derived, T>& method,
           path,
           io_bytes,
           corrected,
-          with_orbitals};
+          with_orbitals,
+          std::span<const std::uint64_t>(definition)};
+}
+
+template <class H, class W, class Backend, class Model>
+SCFRestart<typename Backend::Scalar> LoadSCFCheckpoint(
+    const BoundElectronicSCF<H, W, Backend, Model>& method,
+    std::string_view path, std::size_t io_bytes = 4096,
+    bool with_orbitals = false) {
+  const auto definition = SCFPointGroupDefinition(method.HamiltonianModel());
+  return {method.Molecule(),
+          method.Frame(),
+          method.Identity(),
+          method.Channels(),
+          path,
+          io_bytes,
+          method.HasEnergyCorrection(),
+          with_orbitals,
+          std::span<const std::uint64_t>(definition)};
 }
 
 // Orbital-only snapshot discovered from one complete checkpoint generation.
@@ -380,7 +500,7 @@ class SCFCheckpointOrbitals {
                               nullptr, CheckpointReadMode::kDiscoverShapes);
       try {
         const auto entries = reader.Entries();
-        ArrayRequire(entries.size() >= 12 && entries.size() <= 14 &&
+        ArrayRequire(entries.size() >= 12 && entries.size() <= 15 &&
                          entries[0].shape[0] == 24 &&
                          entries[1].shape[0] == 7 && entries[2].shape[0] == 8,
                      ArrayErrorCode::kLayout);
@@ -395,17 +515,20 @@ class SCFCheckpointOrbitals {
         reader.ReadBlockInto("mole_header", {0},
                              NDArray<std::uint64_t, 1>(payload.header, {8}),
                              words);
-        ArrayRequire(header[0] == 0x415143534346 && header[1] >= 1 &&
-                         header[1] <= 3 && header[2] > 0 && header[2] <= 2 &&
-                         header[3] > 0 && header[4] > 0 &&
-                         header[4] <= header[3] && header[7] <= 1 &&
-                         entries.size() == 11 + header[1],
-                     ArrayErrorCode::kLayout);
+        ArrayRequire(
+            header[0] == 0x415143534346 && header[1] >= 1 && header[1] <= 6 &&
+                header[2] > 0 && header[2] <= 2 && header[3] > 0 &&
+                header[4] > 0 && header[4] <= header[3] && header[7] <= 1 &&
+                entries.size() == (header[1] < 3 ? 11 + header[1]
+                                                 : (header[1] >= 5 ? 15 : 14)),
+            ArrayErrorCode::kLayout);
         channels_ = MoleInputSize(header[2]);
         const auto n = MoleInputSize(header[3]);
         rank_ = MoleInputSize(header[4]);
         identity_ = DecodeMoleDigest(std::span(header).subspan(8, 4));
-        const auto expected = SCFCheckpointArrays<T>(n, channels_, payload);
+        const auto expected = SCFCheckpointArrays<T>(
+            n, channels_, payload,
+            header[1] >= 5 ? SCFPointGroupStorage::Words(n, channels_) : 0);
         for (std::size_t i = 0; i < entries.size(); ++i) {
           ArrayRequire(entries[i].shape == expected[i].shape,
                        ArrayErrorCode::kShape);
@@ -424,7 +547,7 @@ class SCFCheckpointOrbitals {
             real);
         const auto decode_limit = ArraySizeAdd(available(), payload.Bytes());
         molecule_.emplace(std::move(payload), allocator, decode_limit);
-        payload.words = {};
+        payload = {};
         const auto mol = molecule_->View();
         ArrayRequire(mol.layout_hash == DecodeMoleDigest(
                                             std::span(header).subspan(16, 4)) &&
@@ -441,12 +564,24 @@ class SCFCheckpointOrbitals {
           std::array<double, 3> definition{};
           reader.ReadBlockInto("scf_frame", {0},
                                NDArray<double, 1>(definition, {3}), real);
-          ArrayRequire(
-              definition[0] == report[6] &&
-                  definition[1] == static_cast<double>(AOFrameLayout::kRkb) &&
-                  std::isfinite(definition[2]) && definition[2] > 0,
-              ArrayErrorCode::kLayout);
-          layout = AOFrameLayout::kRkb;
+          const bool native = header[1] >= 4 && header[1] != 6;
+          const auto native_layout =
+              static_cast<double>(AOFrameLayout::kNative);
+          const auto rkb_layout = static_cast<double>(AOFrameLayout::kRkb);
+          const bool valid_layout =
+              header[1] == 6
+                  ? (definition[1] == native_layout ||
+                     definition[1] == rkb_layout)
+                  : (native
+                         ? (definition[1] == native_layout ||
+                            definition[1] == static_cast<double>(
+                                                 AOFrameLayout::kSpinStacked))
+                         : definition[1] == rkb_layout);
+          ArrayRequire(definition[0] == report[6] && valid_layout &&
+                           std::isfinite(definition[2]) && definition[2] > 0 &&
+                           (definition[1] == rkb_layout || definition[2] == 1),
+                       ArrayErrorCode::kLayout);
+          layout = static_cast<AOFrameLayout>(definition[1]);
           scale = definition[2];
         } else if (representation == AoRepresentation::kSpherical &&
                    n == ArrayMultiply(2, mol.layout.counts.nao[1])) {
@@ -480,9 +615,32 @@ class SCFCheckpointOrbitals {
                        ArrayErrorCode::kNumeric);
           electrons += value;
         }
-        ArrayRequire(std::abs(electrons - double(mol.electrons)) <=
+        ArrayRequire(std::abs(electrons - static_cast<double>(mol.electrons)) <=
                          1e-10 * std::max(1., electrons),
                      ArrayErrorCode::kNumeric);
+        if (header[1] >= 5) {
+          point_group_ = GtoAllocate<std::uint64_t>(
+              allocator, SCFPointGroupStorage::Words(n, channels_));
+          reader.ReadBlockInto("scf_point_group", {0},
+                               NDArray<std::uint64_t, 1>(point_group_.Span(),
+                                                         {point_group_.Size()}),
+                               words);
+          const auto point = PointGroupState();
+          ArrayRequire(point.IsDoubleGroup() == (header[1] == 6),
+                       ArrayErrorCode::kLayout);
+          if (point.IsDoubleGroup()) {
+            auto values = GtoAllocate<double>(allocator, n);
+            IOPlan<double, 2> energy_io(allocator, io_bytes);
+            reader.ReadBlockInto("energies", {0, 0},
+                                 NDArray<double, 2>(values.Span(), {1, n}),
+                                 energy_io);
+            point.ValidateEnergies(values.Span().first(rank_));
+          }
+          point.ValidateOrbitals(
+              Molecule(), [&](std::size_t h) { return Coefficients(h); },
+              [&](std::size_t h, std::size_t j) { return Occupations(h)[j]; },
+              allocator, available());
+        }
         reader.Close();
       } catch (...) {
         reader.Close();
@@ -505,6 +663,11 @@ class SCFCheckpointOrbitals {
   const BasisDigest& Identity() const {
     return identity_;
   }
+  SCFPointGroupStateView PointGroupState() const& {
+    return {point_group_.Span(),          Frame(),   Identity(),
+            Molecule().View().state_hash, channels_, rank_};
+  }
+  SCFPointGroupStateView PointGroupState() const&& = delete;
   std::size_t Channels() const {
     return channels_;
   }
@@ -532,6 +695,7 @@ class SCFCheckpointOrbitals {
   std::size_t channels_ = 0, rank_ = 0;
   Buffer<T> coefficients_;
   Buffer<double> occupations_;
+  Buffer<std::uint64_t> point_group_;
 };
 
 template <LapackScalar T = double>
@@ -547,6 +711,13 @@ SCFRestart<T> LoadSCFOrbitals(const HartreeFock<Derived, T>& source,
                               std::size_t io_bytes = 4096,
                               const OneBody& one_body = {}) {
   return LoadSCFCheckpoint(source, path, io_bytes, one_body, true);
+}
+
+template <class H, class W, class Backend, class Model>
+SCFRestart<typename Backend::Scalar> LoadSCFOrbitals(
+    const BoundElectronicSCF<H, W, Backend, Model>& source,
+    std::string_view path, std::size_t io_bytes = 4096) {
+  return LoadSCFCheckpoint(source, path, io_bytes, true);
 }
 
 #endif

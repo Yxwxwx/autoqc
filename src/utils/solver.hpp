@@ -17,8 +17,10 @@
 #include <utility>
 
 #include "utils/allocator.hpp"
+#include "utils/blas.hpp"
 #include "utils/lapack.hpp"
 #include "utils/memory_plan.hpp"
+#include "utils/ndarray.hpp"
 #include "utils/resources.hpp"
 #include "utils/timer.hpp"
 
@@ -225,6 +227,8 @@ bool SolverApply(const Space& space, Operator& op, X x, Y y,
       return true;
     }
   } catch (...) {
+    report.status = SolverStatus::kOperatorFailure;
+    return false;
   }
   report.status = SolverStatus::kOperatorFailure;
   return false;
@@ -254,6 +258,8 @@ bool SolverPrecondition(const Space& space, P& preconditioner, X x, Y y,
       return true;
     }
   } catch (...) {
+    report.status = SolverStatus::kPreconditionerFailure;
+    return false;
   }
   report.status = SolverStatus::kPreconditionerFailure;
   return false;
@@ -445,6 +451,9 @@ class LinearSolverResult {
   LinearSolverResult(DefaultResourceLease lease, std::size_t n)
       : lease_(std::move(lease)),
         values_(AllocateSolverBuffer<T>(lease_->GetAllocator(), n)) {}
+  ~LinearSolverResult() = default;
+  LinearSolverResult(const LinearSolverResult&) = delete;
+  LinearSolverResult& operator=(const LinearSolverResult&) = delete;
   LinearSolverResult(LinearSolverResult&&) noexcept = default;
   // Default memberwise assignment would release the old lease before buffers.
   LinearSolverResult& operator=(LinearSolverResult&&) = delete;

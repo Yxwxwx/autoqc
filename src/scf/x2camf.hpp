@@ -6,9 +6,23 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <tuple>
 
+#include "hamiltonian.hpp"
+#include "mol/atomic.hpp"
+#include "mol/basis.hpp"
+#include "mol/gto_types.hpp"
+#include "mol/mole.hpp"
 #include "scf/atomic.hpp"
+#include "scf/iteration.hpp"
+#include "scf/jk.hpp"
+#include "scf/mean_field.hpp"
+#include "scf/rkb.hpp"
 #include "scf/x2c.hpp"
+#include "utils/allocator.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/parallel.hpp"
+#include "wavefunction.hpp"
 
 namespace autoqc {
 
@@ -22,9 +36,9 @@ struct X2CAMF
     : private X2C1e<X2COneBodyOptions{physical.light_speed, uncontract_basis}> {
   using Base = X2C1e<X2COneBodyOptions{physical.light_speed, uncontract_basis}>;
   static constexpr auto kOptions = physical;
+  using Base::kUncontract;
   using Base::MakeFrame;
   using Base::metric_cutoff;
-  using Base::uncontract;
   X2CAMF() {
     (void)RkbHamiltonian<physical>::kTerms;
   }
@@ -43,8 +57,9 @@ struct X2CAMF
       hash.Byte(byte);
     }
     hash.Word(static_cast<std::uint64_t>(physical.interaction));
-    if constexpr (!physical.with_ssss)
+    if constexpr (!physical.with_ssss) {
       hash.Text("omit-ssss");
+    }
     return hash.Finish();
   }
 
@@ -127,8 +142,9 @@ struct X2CAMF
                   const auto accumulate = [&]<bool scalar>() {
                     constexpr auto selected = [] {
                       auto options = physical;
-                      if constexpr (scalar)
+                      if constexpr (scalar) {
                         options.interaction = DiracInteraction::kCoulomb;
+                      }
                       return options;
                     }();
                     const RkbJKPlan plan(
@@ -165,6 +181,15 @@ struct X2CAMF
         });
     return preparation;
   }
+};
+
+template <DiracOptions physical, bool uncontract_basis>
+struct TermTraits<
+    OneBody<ElectronSpecies, X2CAMF<physical, uncontract_basis>>> {
+  static constexpr bool kValid = true;
+  static constexpr bool kPointGroupScalar = true;
+  using Species = std::tuple<ElectronSpecies>;
+  using Representation = Spinor2C;
 };
 
 }  // namespace autoqc

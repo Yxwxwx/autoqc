@@ -4,14 +4,22 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <new>
 #include <span>
 #include <type_traits>
 #include <utility>
 
+#include "utils/allocator.hpp"
+#include "utils/blas.hpp"
+#include "utils/lapack.hpp"
+#include "utils/memory_plan.hpp"
+#include "utils/ndarray.hpp"
 #include "utils/orthogonalization.hpp"
+#include "utils/resources.hpp"
 #include "utils/solver.hpp"
 
 namespace autoqc {
@@ -317,7 +325,7 @@ MixingReport FitMixingDifferencesInto(MixingWorkspace<S, E>& workspace,
                    space.Dotc(space.Column(fit, i), latest);
   }
   auto active_r = NDArray<Scalar, 2>(r.Storage(), {qr.rank, columns},
-                                     {1, std::ptrdiff_t(columns)});
+                                     {1, static_cast<std::ptrdiff_t>(columns)});
   const auto ls = [&] {
     const SolverTimingScope timing(
         options.profile ? &report.timings.small_matrix : nullptr);
@@ -912,24 +920,28 @@ SimplexReport EnergyDIISInto(MixingWorkspace<S, E>& workspace,
         const long double shifted =
             static_cast<long double>(linear.At({i})) - linear.At({0});
         long double g = shifted;
-        for (std::size_t j = 0; j < n; ++j)
+        for (std::size_t j = 0; j < n; ++j) {
           g += (.5L * quadratic.At({i, j}) + .5L * quadratic.At({j, i})) *
                coefficients.At({j});
+        }
         gradient[i] = static_cast<double>(g);
         feasible = feasible && std::isfinite(gradient[i]);
         value += .5L * c * (g + shifted);
         vertex = std::min(vertex, shifted + .5L * quadratic.At({i, i}));
       }
       const double least = *std::ranges::min_element(gradient);
-      for (std::size_t i = 0; i < n; ++i)
-        if (coefficients.At({i}) > 0)
+      for (std::size_t i = 0; i < n; ++i) {
+        if (coefficients.At({i}) > 0) {
           report.kkt_gap = std::max(report.kkt_gap, gradient[i] - least);
+        }
+      }
       report.value = static_cast<double>(value + linear.At({0}));
       accepted = feasible && std::abs(sum - 1) <= 1e-12L &&
                  std::isfinite(report.value) && value <= vertex &&
                  report.kkt_gap <= options.gradient_tolerance;
-      if (accepted)
+      if (accepted) {
         report.status = SolverStatus::kConverged;
+      }
     }
   }
   if (!accepted) {

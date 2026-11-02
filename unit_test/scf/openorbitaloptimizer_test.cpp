@@ -1,17 +1,38 @@
 #include "scf/openorbitaloptimizer.hpp"
 
+#include <algorithm>
 #include <array>
-#include <complex>
+#include <cstddef>
 #include <limits>
+#include <span>
 
 #include <gtest/gtest.h>
 
+#include "hamiltonian.hpp"
+#include "method.hpp"
+#include "mol/gto_types.hpp"
+#include "mol/mole.hpp"
+#include "scf/composition.hpp"
 #include "scf/dhf.hpp"
 #include "scf/ghf.hpp"
+#include "scf/iteration.hpp"
+#include "scf/jk.hpp"
+#include "scf/mean_field.hpp"
 #include "scf/rhf.hpp"
+#include "scf/rkb.hpp"
 #include "scf/rohf.hpp"
+#include "scf/soscf.hpp"
+// Supplies the point-group Method binding specialization.
+#include "scf/symmetry.hpp"  // IWYU pragma: keep
 #include "scf/uhf.hpp"
+#include "scf/x2c.hpp"
 #include "scf/x2chf.hpp"
+#include "utils/allocator.hpp"
+#include "utils/double_group.hpp"
+#include "utils/msg.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/point_group.hpp"
+#include "wavefunction.hpp"
 #if defined(AUTOQC_USE_ZQUATEV)
 #include "scf/krhf.hpp"
 #endif
@@ -346,4 +367,137 @@ TEST(OpenOrbitalOptimizer, CallbacksRestoreAndControlledWorkspaceReplay) {
   });
 }
 
+TEST(OpenOrbitalOptimizer,
+     HamiltonianBindingsUsePhysicalModelsAndPreserveCapabilities) {
+  const auto mol = Mole::Create()
+                       .Atom("He", 0, 0, 0)
+                       .Atom("H", 0, 0, 1.4)
+                       .Bohr()
+                       .Charge(1)
+                       .Basis("sto-3g", 1)
+                       .MaxMemory(128)
+                       .Build();
+  const auto check = [&]<class Backend>(auto h) {
+    Backend backend(mol);
+    SCFOptions controls;
+    controls.energy_tolerance = 1e-12;
+    controls.gradient_tolerance = controls.density_tolerance = 1e-9;
+    backend.WithOptions(controls).WithInitialGuess(InitialGuessKind::kCore);
+    const auto bound =
+        Method<decltype(h), typename Backend::WaveFunctionType>::Bind(h,
+                                                                      backend);
+    const auto reference = bound.Run();
+    ASSERT_TRUE(reference.Report().converged);
+    for (auto algorithm : {JKAlgorithm::kInCore, JKAlgorithm::kDirect}) {
+      backend.WithJK(algorithm);
+      const auto result = bound.RunWithOptimizer(SCFOpenOrbitalOptimizer(mol));
+      ASSERT_TRUE(result.Report().converged);
+      EXPECT_GT(result.Report().ooo_calls, 0U);
+      EXPECT_GT(result.Report().ooo_steps, 0U);
+      EXPECT_EQ(result.Identity(), reference.Identity());
+      EXPECT_EQ(result.Frame(), reference.Frame());
+      EXPECT_NEAR(result.Report().energy, reference.Report().energy, 1e-10);
+      EXPECT_LT(result.Report().gradient_norm, 1e-7);
+      EXPECT_EQ(backend.LatestResult().Density().StorageBegin(),
+                result.Density().StorageBegin());
+    }
+    const auto retained = backend.LatestResult();
+    const auto other = Mole::Create()
+                           .Atom("He", 0, 0, 0)
+                           .Atom("H", 0, 0, 1.4)
+                           .Bohr()
+                           .Charge(1)
+                           .Basis("sto-3g", 1)
+                           .MaxMemory(128)
+                           .Build();
+    const auto available = mol.ResourceOwner()->AvailableBytes();
+    EXPECT_THROW(bound.RunWithOptimizer(SCFOpenOrbitalOptimizer(other)),
+                 ArrayError);
+    EXPECT_EQ(backend.LatestResult().Density().StorageBegin(),
+              retained.Density().StorageBegin());
+    EXPECT_EQ(mol.ResourceOwner()->AvailableBytes(), available);
+  };
+  const auto nr =
+      Hamiltonian{OneBody<ElectronSpecies, NonrelativisticModel>{.7},
+                  SameSpeciesCoulomb<ElectronSpecies>{.8}, ScalarEnergy{.125}};
+  check.template operator()<RHF>(nr);
+  check.template operator()<ComplexRHF>(nr);
+  check.template operator()<UHF>(nr);
+
+  check.template operator()<GHF>(nr);
+  const auto two = Hamiltonian{
+      OneBody<ElectronSpecies, X2C1e<X2COneBodyOptions{.uncontract = false}>>{
+          .7},
+      SameSpeciesCoulomb<ElectronSpecies>{.8}, ScalarEnergy{.125}};
+  check.template operator()<X2CHF>(two);
+
+  const auto four = [&]<DiracInteraction interaction>() {
+    constexpr DiracOptions physical{.interaction = interaction};
+    const auto h = [&] {
+      const OneBody<ElectronSpecies, DiracModel<>> core{.7};
+      const SameSpeciesCoulomb<ElectronSpecies> coulomb{.8};
+      if constexpr (interaction == DiracInteraction::kCoulomb) {
+        return Hamiltonian{core, coulomb, ScalarEnergy{.125}};
+      } else if constexpr (interaction == DiracInteraction::kGaunt) {
+        return Hamiltonian{core, coulomb, GauntInteraction{.35},
+                           ScalarEnergy{.125}};
+      } else {
+        return Hamiltonian{core, coulomb, BreitInteraction{.35},
+                           ScalarEnergy{.125}};
+      }
+    }();
+    check.template operator()<DHF<physical>>(h);
+  };
+  four.template operator()<DiracInteraction::kCoulomb>();
+  four.template operator()<DiracInteraction::kGaunt>();
+  four.template operator()<DiracInteraction::kBreit>();
+  ROHF shared(mol);
+  const auto shared_bound =
+      Method<decltype(nr), RohfWaveFunction>::Bind(nr, shared);
+  EXPECT_THROW(shared_bound.RunWithOptimizer(SCFOpenOrbitalOptimizer(mol)),
+               ArrayError);
+#ifdef AUTOQC_USE_ZQUATEV
+  KRHF paired(mol);
+  const auto paired_bound =
+      Method<decltype(two), KrWaveFunction>::Bind(two, paired);
+  EXPECT_THROW(paired_bound.RunWithOptimizer(SCFOpenOrbitalOptimizer(mol)),
+               ArrayError);
+#endif
+}
+
 }  // namespace autoqc
+
+#if defined(AUTOQC_USE_ZQUATEV)
+namespace autoqc {
+TEST(OpenOrbitalOptimizer, DoubleGroupRejectsUnconstrainedForeignRotations) {
+  const auto mol = Mole::Create()
+                       .Atom("H", 0, 0, -.7)
+                       .Atom("H", 0, 0, .7)
+                       .Bohr()
+                       .Basis("sto-3g", 1)
+                       .MaxMemory(96)
+                       .Build();
+  const Hamiltonian h{OneBody<ElectronSpecies, X2C1e<>>{},
+                      SameSpeciesCoulomb<ElectronSpecies>{},
+                      ClampedNucleiEnergy{}};
+  X2CHF backend(mol);
+  backend.WithInitialGuess(InitialGuessKind::kCore);
+  const auto check = [&]<class TR>() {
+    using S = SymmetrySpec<DoublePointGroupTable<PointGroup::kC2v>,
+                           NoSpinRestriction, TR>;
+    const auto bound =
+        Method<decltype(h), GhfWaveFunction, S>::Bind(h, backend);
+    const auto reference = bound.Run();
+    ASSERT_TRUE(reference.Report().converged);
+    const auto available = mol.ResourceOwner()->AvailableBytes();
+    EXPECT_THROW(bound.RunWithOptimizer(SCFOpenOrbitalOptimizer(mol)),
+                 ArrayError);
+    EXPECT_EQ(backend.LatestResult().Density().StorageBegin(),
+              reference.Density().StorageBegin());
+    EXPECT_EQ(mol.ResourceOwner()->AvailableBytes(), available);
+  };
+  check.template operator()<NoTimeReversalReduction>();
+  check.template operator()<RequireTimeReversal>();
+}
+}  // namespace autoqc
+#endif

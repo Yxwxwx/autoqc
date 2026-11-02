@@ -14,9 +14,18 @@
 #include <type_traits>
 
 #include "mol/atomic.hpp"
+#include "mol/basis.hpp"
 #include "mol/gto.hpp"
+#include "mol/gto_backend.hpp"
+#include "mol/mole.hpp"
+#include "mol/selection.hpp"
 #include "orbitals/projection.hpp"
+#include "utils/allocator.hpp"
 #include "utils/kramers.hpp"
+#include "utils/lapack.hpp"
+#include "utils/memory_plan.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/orthogonalization.hpp"
 
 namespace autoqc {
 
@@ -98,6 +107,7 @@ class AtomicValenceSelector;
 template <LapackScalar T>
 class AtomicSubspace {
  public:
+  ~AtomicSubspace() = default;
   AtomicSubspace(const AtomicSubspace&) = delete;
   AtomicSubspace& operator=(const AtomicSubspace&) = delete;
   AOFrame Frame() const {
@@ -286,10 +296,10 @@ class AtomicSubspace {
           const auto offset = input.layout.ao_loc[2][s] + c * angular;
           for (std::size_t k = 0; k < angular; ++k) {
             const auto tr = TimeReverseSpinor(shell.l, k);
-            const auto error =
-                double(tr.phase) * std::conj(a.At({offset + k, j})) / scale -
-                double(reversed.phase) * a.At({offset + tr.index, partner}) /
-                    scale;
+            const auto error = static_cast<double>(tr.phase) *
+                                   std::conj(a.At({offset + k, j})) / scale -
+                               static_cast<double>(reversed.phase) *
+                                   a.At({offset + tr.index, partner}) / scale;
             ArrayRequire(std::abs(error) <= 1e-9, ArrayErrorCode::kNumeric);
           }
         }
@@ -402,11 +412,12 @@ class AtomicValenceSelector {
       const auto angular = AngularSize(target.l, request_.representation);
       ArrayRequire(!target.angular || *target.angular < angular,
                    ArrayErrorCode::kBounds);
-      ArrayRequire(target.kappa == 0 ||
-                       (request_.representation == AoRepresentation::kSpinor &&
-                        (target.kappa == -int(target.l) - 1 ||
-                         (target.l > 0 && target.kappa == int(target.l)))),
-                   ArrayErrorCode::kLayout);
+      ArrayRequire(
+          target.kappa == 0 ||
+              (request_.representation == AoRepresentation::kSpinor &&
+               (target.kappa == -static_cast<int>(target.l) - 1 ||
+                (target.l > 0 && target.kappa == static_cast<int>(target.l)))),
+          ArrayErrorCode::kLayout);
       if (target.angular && target.kappa != 0) {
         ArrayRequire(
             LabelSpinor(static_cast<std::uint32_t>(target.l), *target.angular)

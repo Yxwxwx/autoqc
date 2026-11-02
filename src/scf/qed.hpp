@@ -47,8 +47,9 @@ class QEDRadialPotential {
         ArrayErrorCode::kNumeric);
     const auto low = GaussianValues<64>(radius, zeta);
     const auto high = GaussianValues<128>(radius, zeta);
-    if (Converged(low, high))
+    if (Converged(low, high)) {
       return Checked(high);
+    }
     const auto refined = GaussianValues<256>(radius, zeta);
     ArrayRequire(Converged(high, refined), ArrayErrorCode::kNumeric);
     return Checked(refined);
@@ -59,16 +60,18 @@ class QEDRadialPotential {
                         const std::array<long double, 4>& b) {
     for (std::size_t i = 0; i < 4; ++i) {
       if (!std::isfinite(a[i]) || !std::isfinite(b[i]) ||
-          std::abs(a[i] - b[i]) > 1e-8L * std::max(1.L, std::abs(b[i])))
+          std::abs(a[i] - b[i]) > 1e-8L * std::max(1.L, std::abs(b[i]))) {
         return false;
+      }
     }
     return true;
   }
   static QEDRadialValues Checked(const std::array<long double, 4>& a) {
-    for (auto value : a)
+    for (auto value : a) {
       ArrayRequire(std::isfinite(value) &&
                        std::abs(value) <= std::numeric_limits<double>::max(),
                    ArrayErrorCode::kNumeric);
+    }
     return {static_cast<double>(a[0]), static_cast<double>(a[1]),
             static_cast<double>(a[2]), static_cast<double>(a[3])};
   }
@@ -88,8 +91,9 @@ class QEDRadialPotential {
       const auto delta = left + right - whole;
       if (std::abs(delta) <= 15 * tolerance ||
           std::abs(delta) <= 128 * std::numeric_limits<long double>::epsilon() *
-                                 (std::abs(left) + std::abs(right)))
+                                 (std::abs(left) + std::abs(right))) {
         return left + right + delta / 15;
+      }
       ArrayRequire(depth > 0, ArrayErrorCode::kNumeric);
       return self(self, l, mid, fl, f1, fm, left, tolerance / 2, depth - 1) +
              self(self, mid, r, fm, f2, fr, right, tolerance / 2, depth - 1);
@@ -114,8 +118,9 @@ class QEDRadialPotential {
     // u=v^4 smooths the logarithmic endpoint singularity of Eq. (10).
     const auto high = Integrate(
         [&](auto v) {
-          if (v == 0)
+          if (v == 0) {
             return 0.L;
+          }
           const auto u = v * v * v * v, t = std::cosh(u), s2 = 1 / (t * t);
           return 4 * v * v * v *
                  ((1 - s2 / 2) *
@@ -199,8 +204,9 @@ class QEDRadialPotential {
               : 1 / std::tanh(a) - 1 / a;
       weight *= (end - begin) / ((1 - x * x) * derivative * derivative) * 2 * v;
       const auto value = PointValues(t / root);
-      for (std::size_t term = 0; term < 4; ++term)
+      for (std::size_t term = 0; term < 4; ++term) {
         result[term] += weight * value[term] * (term == 3 ? projection : 1);
+      }
     }
     return result;
   }

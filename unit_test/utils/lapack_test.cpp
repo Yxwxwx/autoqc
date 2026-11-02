@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <complex>
 #include <cstddef>
+#include <cstdlib>
 #include <limits>
 #include <new>
 #include <span>
@@ -339,7 +341,7 @@ TEST(Lapack, KramersPackedStridesSpectrumAndTimeReversal) {
   using Complex = std::complex<double>;
   for (const std::size_t dimension : {2U, 4U, 8U, 44U}) {
     const auto half = dimension / 2;
-    std::array<Complex, 46 * 44> raw{}, result{}, reference{};
+    std::array<Complex, 46UZ * 44> raw{}, result{}, reference{};
     std::array<double, 44> eigen{}, expected{};
     const auto ld = static_cast<std::ptrdiff_t>(dimension + 2);
     NDArray<Complex, 2> input(raw, {dimension, dimension}, {1, ld});
@@ -348,10 +350,12 @@ TEST(Lapack, KramersPackedStridesSpectrumAndTimeReversal) {
     NDArray<Complex, 2> oracle(reference, {dimension, dimension});
     for (std::size_t i = 0; i < half; ++i) {
       for (std::size_t j = i; j < half; ++j) {
-        const Complex a = i == j ? Complex(double(i + 1))
-                                 : Complex(std::sin(double(i + j)),
-                                           .3 * std::cos(double(i + 2 * j)));
-        const Complex b = i == j ? Complex{} : Complex(.1 * double(i + j), .2);
+        const Complex a =
+            i == j ? Complex(static_cast<double>(i + 1))
+                   : Complex(std::sin(static_cast<double>(i + j)),
+                             .3 * std::cos(static_cast<double>(i + 2 * j)));
+        const Complex b =
+            i == j ? Complex{} : Complex(.1 * static_cast<double>(i + j), .2);
         input.At({i, j}) = a;
         input.At({j, i}) = std::conj(a);
         input.At({i + half, j}) = b;
@@ -389,7 +393,8 @@ TEST(Lapack, KramersPackedStridesSpectrumAndTimeReversal) {
           residual = std::max(
               residual,
               std::abs(product - eigen[j % half] * vectors.At({i, j})));
-          gram_defect = std::max(gram_defect, std::abs(gram - double(i == j)));
+          gram_defect = std::max(gram_defect,
+                                 std::abs(gram - static_cast<double>(i == j)));
         }
       }
       EXPECT_LT(residual, 1e-10);
@@ -417,7 +422,7 @@ TEST(Lapack, KramersRejectsBeforePublishing) {
   std::array<double, 2> values{7, 8};
   NDArray<Complex, 2> a(input, {4, 4}), q(output, {4, 4});
   for (std::size_t i = 0; i < 4; ++i) {
-    a.At({i, i}) = double(i % 2 + 1);
+    a.At({i, i}) = static_cast<double>(i % 2 + 1);
   }
   output.fill(Complex(19, 3));
   const auto saved = output;
@@ -458,9 +463,11 @@ TEST(Lapack, KramersGeneralizedComplexMetricAndKnownSpectrum) {
   // General, nonunitary self-dual L; S=L†L, H=L† diag(e,e) L.
   for (std::size_t i = 0; i < kHalf; ++i) {
     for (std::size_t j = 0; j < kHalf; ++j) {
-      const Complex a(2 * double(i == j) + .05 * double(i + j),
-                      .02 * double(i + j + 1));
-      const Complex b(.03 * double(i + 1), -.04 * double(j + 1));
+      const Complex a(
+          2 * static_cast<double>(i == j) + .05 * static_cast<double>(i + j),
+          .02 * static_cast<double>(i + j + 1));
+      const Complex b(.03 * static_cast<double>(i + 1),
+                      -.04 * static_cast<double>(j + 1));
       transform[i * 6 + j] = a;
       transform[(i + 3) * 6 + j + 3] = std::conj(a);
       transform[(i + 3) * 6 + j] = b;
@@ -494,8 +501,8 @@ TEST(Lapack, KramersGeneralizedComplexMetricAndKnownSpectrum) {
           gram += std::conj(x.At({p, i})) * s[p * 6 + q] * x.At({q, j});
         }
       }
-      whitening_defect =
-          std::max(whitening_defect, std::abs(gram - double(i == j)));
+      whitening_defect = std::max(whitening_defect,
+                                  std::abs(gram - static_cast<double>(i == j)));
     }
   }
   EXPECT_LT(whitening_defect, 1e-12);
@@ -561,8 +568,8 @@ TEST(Lapack, KramersGeneralizedComplexMetricAndKnownSpectrum) {
           }
         }
         residual = std::max(residual, std::abs(hc - eigen[j % 3] * sc));
-        metric_defect =
-            std::max(metric_defect, std::abs(gram - double(i == j)));
+        metric_defect = std::max(metric_defect,
+                                 std::abs(gram - static_cast<double>(i == j)));
       }
     }
     for (std::size_t i = 0; i < 3; ++i) {
@@ -596,7 +603,7 @@ TEST(Lapack, KramersGeneralizedDropsWholePairsAndRejectsInvalidMetrics) {
     for (std::size_t j = 0; j < 3; ++j) {
       h[i * 6 + j] = h[(i + 3) * 6 + j + 3] = a[i * 3 + j];
     }
-    s[i * 6 + i] = s[(i + 3) * 6 + i + 3] = double(i);
+    s[i * 6 + i] = s[(i + 3) * 6 + i + 3] = static_cast<double>(i);
   }
   const auto size = KramersGeneralizedEighWorkspace(6);
   LapackTestSpace<Complex> space(size.controlled);
@@ -632,7 +639,7 @@ TEST(Lapack, KramersGeneralizedDropsWholePairsAndRejectsInvalidMetrics) {
         gram +=
             std::conj(vectors.At({k, i})) * s[k * 6 + k] * vectors.At({k, j});
       }
-      metric = std::max(metric, std::abs(gram - double(i == j)));
+      metric = std::max(metric, std::abs(gram - static_cast<double>(i == j)));
     }
   }
   EXPECT_LT(projected, 1e-12);

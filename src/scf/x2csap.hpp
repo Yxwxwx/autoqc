@@ -6,10 +6,21 @@
 #include <complex>
 #include <cstddef>
 #include <span>
+#include <tuple>
 #include <type_traits>
 
+#include "hamiltonian.hpp"
+#include "mol/basis.hpp"
+#include "mol/basis_catalog.hpp"
+#include "mol/gto_backend.hpp"
+#include "mol/gto_types.hpp"
+#include "mol/mole.hpp"
 #include "mol/sap.hpp"
 #include "scf/x2c.hpp"
+#include "utils/allocator.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/parallel.hpp"
+#include "wavefunction.hpp"
 
 namespace autoqc {
 
@@ -21,10 +32,10 @@ struct SAPX2C
     : std::conditional_t<spin_orbit, X2C1e<options>, SFX2C1e<options>> {
   using Base = std::conditional_t<spin_orbit, X2C1e<options>, SFX2C1e<options>>;
   using Scalar = std::conditional_t<spin_orbit, std::complex<double>, double>;
+  using Base::kLightSpeed;
   using Base::kOptions;
-  using Base::light_speed;
+  using Base::kUncontract;
   using Base::metric_cutoff;
-  using Base::uncontract;
 
   BasisDigest Identity(const BasisDigest& method) const {
     BasisHash hash;
@@ -78,6 +89,14 @@ template <X2COneBodyOptions options = X2COneBodyOptions{}>
 using X2CSAP = SAPX2C<true, options>;
 template <X2COneBodyOptions options = X2COneBodyOptions{}>
 using SFX2CSAP = SAPX2C<false, options>;
+
+template <bool spin_orbit, X2COneBodyOptions options>
+struct TermTraits<OneBody<ElectronSpecies, SAPX2C<spin_orbit, options>>> {
+  static constexpr bool kValid = true;
+  static constexpr bool kPointGroupScalar = true;
+  using Species = std::tuple<ElectronSpecies>;
+  using Representation = std::conditional_t<spin_orbit, Spinor2C, SpatialAo>;
+};
 
 }  // namespace autoqc
 #endif  // AUTOQC_SCF_X2CSAP_HPP

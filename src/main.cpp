@@ -438,9 +438,11 @@ static int Cli(std::span<const char* const> arguments) {
   std::pmr::string data(directory, &resource);
   data += line();
   data = Absolute(data.c_str(), &resource);
+  const auto configured_compiler = line();
   if (compiler.empty()) {
-    compiler = line();
+    compiler = configured_compiler;
   }
+  const auto configured_cxx_flags = line();
   compiler = ResolveTool(compiler, &resource);
   const auto cmake = ResolveTool("cmake", &resource);
   std::pmr::string generator(Environment("CMAKE_GENERATOR"), &resource);
@@ -511,6 +513,11 @@ static int Cli(std::span<const char* const> arguments) {
   content += " NO_DEFAULT_PATH)\nadd_executable(program ";
   content += CmakeString(source, &resource);
   content += ")\ntarget_link_libraries(program PRIVATE autoqc::sdk)\n";
+  content +=
+      "if(autoqc_WITH_NUMERICS)\n"
+      "  find_package(autoqc CONFIG REQUIRED COMPONENTS native gto)\n"
+      "  target_link_libraries(program PRIVATE autoqc::native autoqc::gto)\n"
+      "endif()\n";
   for (const char* property :
        {"RUNTIME_OUTPUT_DIRECTORY", "RUNTIME_OUTPUT_DIRECTORY_DEBUG",
         "RUNTIME_OUTPUT_DIRECTORY_RELEASE",
@@ -548,6 +555,8 @@ static int Cli(std::span<const char* const> arguments) {
   configure.back() += compiler;
   configure.emplace_back("-DCMAKE_BUILD_TYPE=");
   configure.back() += build_type;
+  configure.emplace_back("-DCMAKE_CXX_FLAGS=");
+  configure.back() += configured_cxx_flags;
   if (!generator.empty()) {
     configure.emplace_back("-G");
     configure.push_back(generator);

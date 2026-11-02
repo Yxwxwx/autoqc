@@ -8,7 +8,6 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <new>
 #include <optional>
 #include <span>
@@ -16,6 +15,8 @@
 #include <utility>
 
 #include "utils/allocator.hpp"
+#include "utils/blas.hpp"
+#include "utils/lapack.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/newton.hpp"
@@ -51,6 +52,8 @@ void SCFCheckHermitian(NDArray<const T, 2> matrix) {
 // separate charts but a single coupled real-coordinate optimizer.
 class SCFOrbitalChart {
   friend class SCFKramersOrbitalChart;
+  template <class Group, class Antiunitary>
+  friend class SCFMultipletOrbitalChart;
 
  public:
   // Select must return the same decision in the count and fill passes.
@@ -98,6 +101,12 @@ class SCFOrbitalChart {
   std::size_t MetadataBytes() const {
     return occupations_.Span().size_bytes() + pairs_.Span().size_bytes();
   }
+  auto Storage() const& {
+    return std::array<std::span<const std::byte>, 3>{
+        std::as_bytes(occupations_.Span()), std::as_bytes(pairs_.Span()),
+        std::as_bytes(std::span(this, 1))};
+  }
+  auto Storage() const&& = delete;
   std::size_t GradientWorkspaceElements() const {
     return ArraySizeAdd(ArrayMultiply(2, ArrayMultiply(orbitals_, orbitals_)),
                         Coordinates());
@@ -367,8 +376,9 @@ class SCFOrbitalChart {
     }
     const auto selected = [&](std::size_t p, std::size_t q) {
       if constexpr (!std::same_as<Select, std::nullptr_t>) {
-        if (!select(p, q))
+        if (!select(p, q)) {
           return false;
+        }
       }
       if (!active.empty() && (!active[p] || !active[q])) {
         return false;
@@ -548,6 +558,7 @@ class SCFKramersOrbitalChart {
   static Scalar PartnerCoordinate(std::size_t coordinate, Scalar value) {
     return Sign(coordinate) * std::conj(value);
   }
+  ~SCFKramersOrbitalChart() = default;
   SCFKramersOrbitalChart(const SCFKramersOrbitalChart&) = delete;
   SCFKramersOrbitalChart& operator=(const SCFKramersOrbitalChart&) = delete;
   std::size_t Orbitals() const {
@@ -571,6 +582,13 @@ class SCFKramersOrbitalChart {
         full_.MetadataBytes(),
         ArraySizeAdd(pairs_.Span().size_bytes(), order_.Span().size_bytes()));
   }
+  auto Storage() const& {
+    const auto full = full_.Storage();
+    return std::array<std::span<const std::byte>, 5>{
+        full[0], full[1], std::as_bytes(pairs_.Span()),
+        std::as_bytes(order_.Span()), std::as_bytes(std::span(this, 1))};
+  }
+  auto Storage() const&& = delete;
   std::size_t Bytes() const {
     return ArraySizeAdd(sizeof(*this), MetadataBytes());
   }
@@ -894,6 +912,38 @@ class SCFKramersOrbitalChart {
   Buffer<std::size_t> order_;
 };
 
+template <class Chart>
+inline constexpr bool kSCFRealCoordinates = [] {
+  if constexpr (requires { Chart::kRealCoordinates; }) {
+    return Chart::kRealCoordinates;
+  } else {
+    return false;
+  }
+}();
+
+// Real tangent coordinates may still travel in complex spinor buffers.
+// Dimension and solver-seed projection must not add imaginary zero modes.
+template <class T>
+class SCFRealCoordinateSpace : public NDArraySpace<T, double> {
+ public:
+  using NDArraySpace<T, double>::NDArraySpace;
+  std::size_t Dimension() const {
+    return this->StorageElements(1);
+  }
+  void Project(NDArray<T, 1> vector) const {
+    this->ValidateVector(vector);
+    for (std::size_t i = 0; i < vector.Size(); ++i) {
+      ArrayRequire(SolverFinite(vector.At({i})), ArrayErrorCode::kNumeric);
+      vector.At({i}) = T(std::real(vector.At({i})));
+    }
+  }
+};
+
+template <class T, class Chart>
+using SCFCoordinateSpace =
+    std::conditional_t<kSCFRealCoordinates<Chart>, SCFRealCoordinateSpace<T>,
+                       NDArraySpace<T, double>>;
+
 // Ordinary function-based orbital policies need not declare a chart type.
 template <class Orbitals, class = void>
 struct SCFOrbitalChartType {
@@ -948,10 +998,17 @@ class SCFSOSCFWorkspace {
     numeric_plan_.Add(std::array{ArrayMultiply(4, count)});
     numeric_plan_.Add(std::array{count});
     numeric_plan_.Add(std::array{square});
-    numeric_plan_.Add(std::array{ArraySizeAdd(
-        ArrayMultiply(2, square),
-        ArrayMultiply(std::same_as<Chart, SCFKramersOrbitalChart> ? 6 : 1,
-                      pairs_))});
+    const auto chart_scratch = [&] {
+      if constexpr (requires { Chart::MaxGradientWorkspaceElements(n); }) {
+        return Chart::MaxGradientWorkspaceElements(n);
+      } else {
+        return ArraySizeAdd(
+            ArrayMultiply(2, square),
+            ArrayMultiply(std::same_as<Chart, SCFKramersOrbitalChart> ? 6 : 1,
+                          pairs_));
+      }
+    }();
+    numeric_plan_.Add(std::array{chart_scratch});
     numeric_plan_.Add(std::array{ArrayMultiply(6, capacity_)});
     ArrayRequire(Bytes() <= limit, ArrayErrorCode::kWorkspace);
     numeric_ = Take(numeric_plan_.Allocate(allocator));
@@ -968,12 +1025,18 @@ class SCFSOSCFWorkspace {
       }
     }
   }
+  ~SCFSOSCFWorkspace() = default;
   SCFSOSCFWorkspace(const SCFSOSCFWorkspace&) = delete;
   SCFSOSCFWorkspace& operator=(const SCFSOSCFWorkspace&) = delete;
   std::size_t Bytes() const {
     const auto metadata = [&] {
       if constexpr (std::same_as<Chart, SCFKramersOrbitalChart>) {
         return Chart::ReservedMetadataBytes(n_, n_);
+      } else if constexpr (requires {
+                             Chart::ReservedMetadataBytes(n_, channels_);
+                           }) {
+        return ArrayMultiply(groups_, Chart::ReservedMetadataBytes(
+                                          n_, groups_ == 1 ? channels_ : 1));
       } else {
         return ArraySizeAdd(
             ArrayMultiply(ArrayMultiply(n_, channels_), sizeof(double)),
@@ -1216,9 +1279,20 @@ class SCFSOSCFWorkspace {
       const auto rows = groups_ == 1 ? channels_ : 1;
       const NDArray<const double, 2> occupations(
           state.occupations.subspan(group * n_, rows * n_), {rows, n_});
-      if constexpr (requires {
-                      orbitals.SOSCFPair(group, std::size_t{}, std::size_t{});
-                    }) {
+      if constexpr (requires { orbitals.SymmetryLabels(group); }) {
+        charts_[group]->Reset(
+            occupations, orbitals.SymmetryLabels(group), active_columns_.Span(),
+            [&](std::size_t p, std::size_t q) {
+              if constexpr (requires { orbitals.SOSCFPair(group, p, q); }) {
+                return orbitals.SOSCFPair(group, p, q);
+              } else {
+                return true;
+              }
+            });
+      } else if constexpr (requires {
+                             orbitals.SOSCFPair(group, std::size_t{},
+                                                std::size_t{});
+                           }) {
         charts_[group]->Reset(occupations, active_columns_.Span(),
                               [&](std::size_t p, std::size_t q) {
                                 return orbitals.SOSCFPair(group, p, q);
@@ -1252,6 +1326,19 @@ class SCFSOSCFWorkspace {
                  std::real(Matrix(2, group).At({other[1], other[1]}) -
                            Matrix(2, group).At({other[0], other[0]}));
         }
+        if constexpr (requires {
+                        charts_[group]->OrbitalCurvature(
+                            NDArray<const T, 3>(Part(2).subspan(group * n_ * n_,
+                                                                rows * n_ * n_),
+                                                {rows, n_, n_}),
+                            index - group * pairs_);
+                      }) {
+          gap = charts_[group]->OrbitalCurvature(
+              NDArray<const T, 3>(
+                  Part(2).subspan(group * n_ * n_, rows * n_ * n_),
+                  {rows, n_, n_}),
+              index - group * pairs_);
+        }
         ArrayRequire(std::isfinite(gap), ArrayErrorCode::kNumeric);
         report.soscf_gap_corrections += gap < options_.minimum_gap;
         gaps_.Span()[index++] = std::max(gap, options_.minimum_gap);
@@ -1261,14 +1348,14 @@ class SCFSOSCFWorkspace {
   }
   std::size_t n_, channels_, groups_, pairs_, capacity_, steps_ = 0;
   SOSCFOptions options_;
-  NDArraySpace<T, double> space_;
-  SolverWorkspacePlan<NDArraySpace<T, double>> bfgs_plan_;
+  SCFCoordinateSpace<T, Chart> space_;
+  SolverWorkspacePlan<SCFCoordinateSpace<T, Chart>> bfgs_plan_;
   TensorMemoryPlan<T, 6> numeric_plan_;
   Buffer<T> numeric_;
   Buffer<double> gaps_;
   Buffer<std::uint8_t> active_columns_;
   Buffer<std::byte> bfgs_storage_;
-  std::optional<SolverWorkspace<NDArraySpace<T, double>>> bfgs_;
+  std::optional<SolverWorkspace<SCFCoordinateSpace<T, Chart>>> bfgs_;
   std::array<std::optional<Chart>, 2> charts_;
   BFGSHistory history_;
   bool started_ = false, disabled_ = false;

@@ -10,6 +10,8 @@
 
 #include <gtest/gtest.h>
 
+#include "utils/allocator.hpp"
+
 namespace autoqc {
 
 template <class T>
@@ -202,11 +204,11 @@ TEST(Autodiff, WorkersUsePrivateReverseBuffers) {
   y.fill(.4);
   std::array<std::array<double, count>, workers> gx{}, gy{};
   std::array<std::array<double, 2>, workers> scale_adjoint{};
-  std::array<std::array<double, 2 * count>, workers> workspace{};
+  std::array<std::array<double, 2UZ * count>, workers> workspace{};
 #pragma omp parallel for num_threads(4)
   for (std::size_t worker = 0; worker < workers; ++worker) {
     std::array<double, count> seed;
-    seed.fill(double(worker + 1));
+    seed.fill(static_cast<double>(worker + 1));
     AffineVjpInto<double>(x, y, {.7, -.2}, seed, gx[worker], gy[worker],
                           scale_adjoint[worker], workspace[worker]);
   }

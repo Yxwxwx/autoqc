@@ -9,7 +9,11 @@
 #include <limits>
 #include <span>
 
+#include "utils/allocator.hpp"
+#include "utils/blas.hpp"
+#include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
+#include "utils/resources.hpp"
 #include "utils/solver.hpp"
 
 namespace autoqc {

@@ -8,14 +8,22 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <memory_resource>
 #include <optional>
 #include <span>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
+#include "mol/basis.hpp"
+#include "mol/gto_backend.hpp"
+#include "mol/gto_types.hpp"
+#include "mol/mole.hpp"
 #include "scf/jk.hpp"
+#include "utils/allocator.hpp"
+#include "utils/einsum.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/parallel.hpp"
+#include "utils/timer.hpp"
 
 namespace autoqc {
 
@@ -29,6 +37,7 @@ struct DiracOptions {
   DiracInteraction interaction = DiracInteraction::kCoulomb;
   // Omission changes the Hamiltonian; no energy-only correction is implicit.
   bool with_ssss = true;
+  bool operator==(const DiracOptions&) const = default;
   double SmallScale() const {
     ArrayRequire(interaction <= DiracInteraction::kBreit &&
                      std::isfinite(light_speed) && light_speed > 0,
@@ -210,12 +219,28 @@ class RkbJKPlan {
   template <DiracOptions options, RkbCoulomb coulomb>
   RkbJKPlan(MoleView molecule, GtoRequest request, JKAlgorithm algorithm,
             RkbHamiltonian<options, coulomb>, Allocator allocator,
-            ExecutionContext& context, std::size_t byte_limit = kMaxAllocation)
-      : RkbJKPlan(molecule, request, algorithm, options, allocator, context,
-                  byte_limit, coulomb,
-                  RkbHamiltonian<options, coulomb>::kTerms) {}
+            ExecutionContext& context, std::size_t byte_limit = kMaxAllocation,
+            double coulomb_scale = 1, double magnetic_scale = 1)
+      : RkbJKPlan(
+            molecule, request, algorithm, options, allocator, context,
+            byte_limit, coulomb,
+            ScaledTerms(RkbHamiltonian<options, coulomb>::kTerms,
+                        options.with_ssss, coulomb_scale, magnetic_scale)) {}
 
  private:
+  static RkbTermTable ScaledTerms(RkbTermTable table, bool with_ssss,
+                                  double coulomb_scale, double magnetic_scale) {
+    ArrayRequire(std::isfinite(coulomb_scale) && std::isfinite(magnetic_scale),
+                 ArrayErrorCode::kNumeric);
+    const std::size_t coulomb_terms = with_ssss ? 4 : 3;
+    for (std::size_t i = 0; i < table.count; ++i) {
+      table.terms[i].factor *=
+          i < coulomb_terms ? coulomb_scale : magnetic_scale;
+      ArrayRequire(std::isfinite(table.terms[i].factor),
+                   ArrayErrorCode::kNumeric);
+    }
+    return table;
+  }
   RkbJKPlan(MoleView molecule, GtoRequest request, JKAlgorithm algorithm,
             DiracOptions options, Allocator allocator,
             ExecutionContext& context, std::size_t byte_limit,
@@ -740,9 +765,9 @@ class SpinorMOIntegralWorkspace {
                                   const RkbContraction& term, const auto& axes,
                                   std::size_t base) {
           const auto shape = block.shape();
-          for (std::size_t i = 0; i < shape[0]; ++i)
-            for (std::size_t j = 0; j < shape[1]; ++j)
-              for (std::size_t k = 0; k < shape[2]; ++k)
+          for (std::size_t i = 0; i < shape[0]; ++i) {
+            for (std::size_t j = 0; j < shape[1]; ++j) {
+              for (std::size_t k = 0; k < shape[2]; ++k) {
                 for (std::size_t l = 0; l < shape[3]; ++l) {
                   const std::array index{i, j, k, l};
                   const auto ao = [&](std::size_t leg) {
@@ -754,17 +779,23 @@ class SpinorMOIntegralWorkspace {
                   potential.At({p, q}) += value * density.At({t, r});
                   potential.At({p, t}) -= value * density.At({q, r});
                 }
+              }
+            }
+          }
         });
     double energy = nuclear_energy;
-    for (std::size_t i = 0; i < n; ++i)
-      for (std::size_t j = 0; j < n; ++j)
+    for (std::size_t i = 0; i < n; ++i) {
+      for (std::size_t j = 0; j < n; ++j) {
         energy += .5 * std::real(density.At({i, j}) *
                                  (hcore.At({j, i}) + potential.At({j, i})));
+      }
+    }
     ArrayRequire(std::isfinite(energy), ArrayErrorCode::kNumeric);
     MatmulInto(potential, coeff_, temporary_);
     MatmulInto(coeff_.Adjoint(), temporary_, projected_);
-    for (auto value : projected_.Storage())
+    for (auto value : projected_.Storage()) {
       ArrayRequire(std::isfinite(std::abs(value)), ArrayErrorCode::kNumeric);
+    }
     CopyInto(projected_, hactive);
     return {energy, report};
   }
@@ -903,6 +934,7 @@ class SpinorMOIntegralWorkspace {
       return plan;
     }
   }
+  static const JKPlan<Scalar>& Kernel(const Plan&&, std::size_t) = delete;
   template <std::size_t rank>
   void CheckBindings(NDArray<const Scalar, 2> coefficients,
                      NDArray<Scalar, rank> output) const {

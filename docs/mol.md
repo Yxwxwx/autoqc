@@ -56,6 +56,10 @@ const auto mol = spec.Build();
 默认 4000 MB，与 PySCF 的默认单位和数值相同；溢出拒绝，零预算不能 Build。
 它随 Atom/Basis/WithGeometry 保留，但不进入几何、基组或积分科学身份。
 `mol.MaxMemory()` / `MaxMemoryBytes()` 和 `mol.View().max_memory` 可供准备期查询。
+`mol.LocalResourceBytes()` 查询 descriptor-local 资源中的实时 payload；
+对于 owning Mole，这是该描述符的元数据。其数值派生分配通过共享
+ResourceOwner 计费，不包含在此数值内；低层 borrowed Mole 的 allocator
+仍指向本地资源。这个查询不表示共享基组、allocator backing 或进程 RSS。
 
 Build 的基组解析、数值 payload 和元数据使用同一个分子预算；后续方法必须使用
 `mol.GetAllocator()`，准备期还须将已存活输入/输出、全部 worker、scratch 和已知

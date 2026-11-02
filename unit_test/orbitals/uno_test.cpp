@@ -10,8 +10,19 @@
 
 #include <gtest/gtest.h>
 
+#include "mol/basis.hpp"
+#include "mol/gto.hpp"
+#include "mol/gto_types.hpp"
+#include "mol/mole.hpp"
+#include "mol/selection.hpp"
 #include "orbitals/projection.hpp"
+#include "scf/guess.hpp"
+#include "scf/iteration.hpp"
+#include "scf/jk.hpp"
 #include "utils/kramers.hpp"
+#include "utils/lapack.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/solver.hpp"
 
 #if defined(AUTOQC_TEST_SDK)
 #include "orbitals/atomic.hpp"

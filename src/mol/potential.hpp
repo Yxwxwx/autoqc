@@ -9,7 +9,14 @@
 #include <span>
 #include <type_traits>
 
+#include "mol/basis.hpp"
 #include "mol/gto.hpp"
+#include "mol/gto_backend.hpp"
+#include "mol/mole.hpp"
+#include "utils/allocator.hpp"
+#include "utils/lapack.hpp"
+#include "utils/memory_plan.hpp"
+#include "utils/ndarray.hpp"
 
 namespace autoqc {
 

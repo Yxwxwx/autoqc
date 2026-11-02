@@ -2,20 +2,30 @@
 #define AUTOQC_SCF_KRHF_HPP
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <complex>
+#include <concepts>
 #include <cstddef>
-#include <cstdint>
 #include <limits>
 #include <span>
 #include <type_traits>
 
+#include "mol/basis.hpp"
 #include "mol/gto_types.hpp"
+#include "mol/mole.hpp"
 #include "scf/driver.hpp"
+#include "scf/functional.hpp"
 #include "scf/iteration.hpp"
+#include "scf/jk.hpp"
+#include "scf/mean_field.hpp"
+#include "scf/smh.hpp"
+#include "scf/soscf.hpp"
 #include "utils/allocator.hpp"
 #include "utils/kramers.hpp"
+#include "utils/lapack.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/parallel.hpp"
+#include "wavefunction.hpp"
 
 namespace autoqc {
 
@@ -235,13 +245,22 @@ using SCFKramersOrbitals = SCFKramersOrbitalsFor<>;
 
 // Kramers closed shell; representation and physical orbitals come from the
 // Hamiltonian. Choose it explicitly so its type determines the 2C/4C frame.
-class KRHF final : public HartreeFock<KRHF, std::complex<double>> {
+template <class Derived, class W = KrWaveFunction>
+  requires(SCFReferenceCompatible<W, Spinor2C, std::complex<double>> &&
+           std::same_as<typename ReferenceTraits<W>::Constraint, KramersPaired>)
+class KramersReferenceDriver
+    : public SCFReferenceDriver<Derived, W, Spinor2C, std::complex<double>> {
+  using Base = SCFReferenceDriver<Derived, W, Spinor2C, std::complex<double>>;
+  using Core = HartreeFock<Derived, std::complex<double>>;
+
  public:
+  using Scalar = typename Base::Scalar;
+  using Base::Identity;
+  using Base::LatestResult;
+  using Base::Molecule;
   using OrbitalChart = SCFKramersOrbitalChart;
-  using IntegralScalar = std::complex<double>;
-  static constexpr std::size_t kChannels = 1, kJKChannels = 1, kIdentity = 5;
-  explicit KRHF(const Mole& molecule) : HartreeFock(molecule) {}
-  using HartreeFock::Frame;
+  static constexpr std::size_t kIdentity = 5;
+  using Core::Frame;
   static AOFrame MakeFrame(MoleView) = delete;
   AOFrame ConfiguredFrame() const {
     return LatestResult().Frame();
@@ -253,72 +272,60 @@ class KRHF final : public HartreeFock<KRHF, std::complex<double>> {
   BasisDigest MakeIdentity() const {
     BasisHash hash;
     hash.Text("autoqc-kramers-restricted-hf-v1");
-    for (auto byte : Molecule().View().state_hash)
+    for (auto byte : Molecule().View().state_hash) {
       hash.Byte(byte);
+    }
     return hash.Finish();
-  }
-  static constexpr GtoSymmetry IntegralStorage() {
-    return GtoSymmetry::kS1;
-  }
-  static std::array<SCFOccupation, 1> Filling(std::int64_t electrons,
-                                              std::int64_t spin) {
-    ArrayRequire(electrons >= 0 && electrons % 2 == 0 && spin == 0,
-                 ArrayErrorCode::kShape);
-    return {SCFOccupation{static_cast<std::size_t>(electrons), 0, 1}};
   }
   static void ValidateOptions(const SCFOptions& options) {
     SCFKramersOrbitals::ValidateOptions(options);
-  }
-  template <class OneBody>
-  AtomicPreparationReport PrepareOneBody(const Mole& owned, GtoRequest request,
-                                         const OneBody& hamiltonian,
-                                         NDArray<Scalar, 2> overlap,
-                                         NDArray<Scalar, 2> hcore,
-                                         NDArray<Scalar, 2> scratch,
-                                         ExecutionContext& context) const {
-    return HartreeFock::CollectPreparation([&] {
-      return hamiltonian.Into(owned.View(), request, overlap, hcore, scratch,
-                              owned.GetAllocator(), context,
-                              owned.MaxMemoryBytes());
-    });
   }
   template <class OneBody, class Consume>
   decltype(auto) WithOrbitals(const Mole& owned, const OneBody& hamiltonian,
                               std::size_t other_external,
                               Consume&& consume) const {
-    const auto owner = owned.ResourceOwner();
-    ArrayRequire(bool(owner), ArrayErrorCode::kLayout);
-    const auto available = owner->AvailableBytes();
-    const auto physical = [&] {
-      if constexpr (requires { hamiltonian.Orbitals(); })
-        return hamiltonian.Orbitals();
-      else
-        return SCFIndependentOrbitals{};
-    }();
-    using Orbitals = SCFKramersOrbitalsFor<std::decay_t<decltype(physical)>>;
-    const auto frame = hamiltonian.MakeFrame(owned.View());
-    const auto n = frame.dimension;
-    auto fixed = ArraySizeAdd(sizeof(Orbitals),
-                              sizeof(Buffer<Scalar>) + sizeof(Buffer<double>) +
-                                  sizeof(Buffer<std::size_t>));
-    fixed = ArraySizeAdd(fixed, ArrayMultiply(n, sizeof(std::size_t)));
-    fixed = ArraySizeAdd(fixed, other_external);
-    ArrayRequire(fixed <= available, ArrayErrorCode::kWorkspace);
-    const auto needed = KramersGeneralizedEighWorkspace(n, available - fixed);
-    auto order = GtoAllocate<std::size_t>(owned.GetAllocator(), n);
-    auto scalar =
-        GtoAllocate<Scalar>(owned.GetAllocator(), needed.controlled.scalar);
-    auto real =
-        GtoAllocate<double>(owned.GetAllocator(), needed.controlled.real);
-    SpinorKramersOrderInto(owned.View(), order.Span(), frame.layout);
-    const Orbitals orbitals(frame, order.Span(),
-                            {scalar.Span(), real.Span(), {}}, needed.Bytes(),
-                            1e-11);
-    if constexpr (std::is_invocable_v<Consume, const Orbitals&>) {
-      return consume(orbitals);
+    if constexpr (requires {
+                    hamiltonian.WithOrbitals(owned, *this, other_external,
+                                             std::forward<Consume>(consume));
+                  }) {
+      return hamiltonian.WithOrbitals(owned, *this, other_external,
+                                      std::forward<Consume>(consume));
     } else {
-      return consume(orbitals,
-                     ArraySizeAdd(fixed - other_external, needed.Bytes()));
+      const auto owner = owned.ResourceOwner();
+      ArrayRequire(static_cast<bool>(owner), ArrayErrorCode::kLayout);
+      const auto available = owner->AvailableBytes();
+      const auto physical = [&] {
+        if constexpr (requires { hamiltonian.Orbitals(); }) {
+          return hamiltonian.Orbitals();
+        } else {
+          return SCFIndependentOrbitals{};
+        }
+      }();
+      using Orbitals = SCFKramersOrbitalsFor<std::decay_t<decltype(physical)>>;
+      const auto frame = hamiltonian.MakeFrame(owned.View());
+      const auto n = frame.dimension;
+      auto fixed = ArraySizeAdd(
+          sizeof(Orbitals), sizeof(Buffer<Scalar>) + sizeof(Buffer<double>) +
+                                sizeof(Buffer<std::size_t>));
+      fixed = ArraySizeAdd(fixed, ArrayMultiply(n, sizeof(std::size_t)));
+      fixed = ArraySizeAdd(fixed, other_external);
+      ArrayRequire(fixed <= available, ArrayErrorCode::kWorkspace);
+      const auto needed = KramersGeneralizedEighWorkspace(n, available - fixed);
+      auto order = GtoAllocate<std::size_t>(owned.GetAllocator(), n);
+      auto scalar =
+          GtoAllocate<Scalar>(owned.GetAllocator(), needed.controlled.scalar);
+      auto real =
+          GtoAllocate<double>(owned.GetAllocator(), needed.controlled.real);
+      SpinorKramersOrderInto(owned.View(), order.Span(), frame.layout);
+      const Orbitals orbitals(frame, order.Span(),
+                              {scalar.Span(), real.Span(), {}}, needed.Bytes(),
+                              1e-11);
+      if constexpr (std::is_invocable_v<Consume, const Orbitals&>) {
+        return consume(orbitals);
+      } else {
+        return consume(orbitals,
+                       ArraySizeAdd(fixed - other_external, needed.Bytes()));
+      }
     }
   }
   SCFResult<Scalar> Run() const = delete;
@@ -341,7 +348,7 @@ class KRHF final : public HartreeFock<KRHF, std::complex<double>> {
       return WithHamiltonianJK(owned, request, algorithm, context, rhs,
                                hamiltonian, consume);
     };
-    return HartreeFock::RunWithSMH(options, hamiltonian, start_cycle, prepare);
+    return Core::RunWithSMH(options, hamiltonian, start_cycle, prepare);
   }
   template <class WeightOptimizer, class OneBody>
   SCFResult<Scalar> RunWithMixingOptimizer(WeightOptimizer& weights,
@@ -388,8 +395,7 @@ class KRHF final : public HartreeFock<KRHF, std::complex<double>> {
       return WithHamiltonianJK(owned, request, algorithm, context, rhs,
                                hamiltonian, consume);
     };
-    return HartreeFock::RunWithOptimizer(optimizer, hamiltonian, prepare,
-                                         weights);
+    return Core::RunWithOptimizer(optimizer, hamiltonian, prepare, weights);
   }
   template <class OneBody, class WeightOptimizer>
   SCFResult<Scalar> RunWithWeights(const OneBody& hamiltonian,
@@ -401,21 +407,27 @@ class KRHF final : public HartreeFock<KRHF, std::complex<double>> {
   template <class Prepare, class OneBody>
   SCFResult<Scalar> RunWithJK(const Prepare& prepare,
                               const OneBody& hamiltonian) const {
-    return HartreeFock::RunWithJK(prepare, hamiltonian);
+    return Core::RunWithJK(prepare, hamiltonian);
   }
   template <class OneBody>
-  KRHF& WithInitialDensity(std::span<const DensityView<Scalar>> densities,
-                           const OneBody& hamiltonian) {
+  Derived& WithInitialDensity(std::span<const DensityView<Scalar>> densities,
+                              const OneBody& hamiltonian) {
     return SetInitialDensity(densities, Frame(hamiltonian));
   }
   template <class Restart, class OneBody>
-  KRHF& WithRestart(const Restart& restart, const OneBody& hamiltonian) {
-    return HartreeFock::WithRestart(restart, hamiltonian);
+  Derived& WithRestart(const Restart& restart, const OneBody& hamiltonian) {
+    return Core::WithRestart(restart, hamiltonian);
   }
   template <class Optimizer, class OneBody>
   SCFResult<Scalar> RunWithOptimizer(const Optimizer& optimizer,
                                      const OneBody& hamiltonian) const {
     return RunPrepared(optimizer, hamiltonian, nullptr);
+  }
+  template <class Optimizer, class OneBody, class Prepare>
+  SCFResult<Scalar> RunWithOptimizer(const Optimizer& optimizer,
+                                     const OneBody& hamiltonian,
+                                     const Prepare& prepare) const {
+    return Core::RunWithOptimizer(optimizer, hamiltonian, prepare);
   }
   template <class Consume, class OneBody>
   auto WithResponse(const SCFResult<Scalar>& reference, Consume&& consume,
@@ -449,21 +461,85 @@ class KRHF final : public HartreeFock<KRHF, std::complex<double>> {
           ArraySizeAdd(ArrayMultiply(elements, sizeof(Scalar)), bindings));
       ArrayRequire(used <= available, ArrayErrorCode::kWorkspace);
       auto values = GtoAllocate<Scalar>(owned.GetAllocator(), elements);
-      auto result =
-          ConsumeResponse(reference.Frame(), integral_frame, jk, values.Span(),
-                          available - used, std::forward<Consume>(consume));
-      completed = true;
-      return result;
+      const auto run_response = [&]() {
+        if constexpr (requires { hamiltonian.CoulombScale(); }) {
+          const auto scale = hamiltonian.CoulombScale();
+          const auto scaled_consume = [&](const auto& response,
+                                          std::size_t remaining) {
+            return consume(ScaledCoulombResponse{response, scale}, remaining);
+          };
+          return this->template ConsumeResponse<
+              SCFStabilityChannel::kInternal, SCFModelSpace<Derived, OneBody>>(
+              owned.View(), reference.Identity(), reference.Frame(),
+              integral_frame, jk, values.Span(), available - used,
+              scaled_consume);
+        } else {
+          return this->template ConsumeResponse<
+              SCFStabilityChannel::kInternal, SCFModelSpace<Derived, OneBody>>(
+              owned.View(), reference.Identity(), reference.Frame(),
+              integral_frame, jk, values.Span(), available - used,
+              std::forward<Consume>(consume));
+        }
+      };
+      if constexpr (std::is_void_v<decltype(run_response())>) {
+        run_response();
+        completed = true;
+      } else {
+        auto result = run_response();
+        completed = true;
+        return result;
+      }
     };
-    auto result = WithHamiltonianJK(owned, request, algorithm_, context, 1,
-                                    hamiltonian, execute, available);
-    ArrayRequire(consumed == 1 && completed, ArrayErrorCode::kLayout);
-    context.Close();
-    runtime.Shutdown();
-    return result;
+    const auto run = [&] {
+      return WithHamiltonianJK(owned, request, algorithm_, context, 1,
+                               hamiltonian, execute, available);
+    };
+    if constexpr (std::is_void_v<decltype(run())>) {
+      run();
+      ArrayRequire(consumed == 1 && completed, ArrayErrorCode::kLayout);
+      context.Close();
+      runtime.Shutdown();
+    } else {
+      auto result = run();
+      ArrayRequire(consumed == 1 && completed, ArrayErrorCode::kLayout);
+      context.Close();
+      runtime.Shutdown();
+      return result;
+    }
   }
-  using HartreeFock::Stability;
-  using HartreeFock::StableOPT;
+  using Core::Stability;
+  using Core::StableOPT;
+
+ private:
+  friend Derived;
+  KramersReferenceDriver(const KramersReferenceDriver&) = delete;
+  KramersReferenceDriver& operator=(const KramersReferenceDriver&) = delete;
+  explicit KramersReferenceDriver(const Mole& molecule) : Base(molecule) {}
+
+ protected:
+  ~KramersReferenceDriver() = default;
+
+ private:
+  using Base::algorithm_;
+  using Base::backend_;
+  using Base::ConsumeResponse;
+  using Base::SetInitialDensity;
+};
+
+class KRHF final : public KramersReferenceDriver<KRHF> {
+  using Base = KramersReferenceDriver<KRHF>;
+
+ public:
+  explicit KRHF(const Mole& molecule) : Base(molecule) {}
+  template <class OneBody>
+  KRHF& WithInitialDensity(std::span<const DensityView<Scalar>> densities,
+                           const OneBody& hamiltonian) {
+    return Base::WithInitialDensity(densities, hamiltonian);
+  }
+  template <class Restart, class OneBody>
+  KRHF& WithRestart(const Restart& restart, const OneBody& hamiltonian) {
+    return Base::WithRestart(restart, hamiltonian);
+  }
 };
 
 }  // namespace autoqc

@@ -9,7 +9,12 @@
 #include <span>
 #include <utility>
 
+#include "utils/allocator.hpp"
+#include "utils/blas.hpp"
+#include "utils/lapack.hpp"
+#include "utils/ndarray.hpp"
 #include "utils/orthogonalization.hpp"
+#include "utils/resources.hpp"
 #include "utils/solver.hpp"
 
 namespace autoqc {
@@ -480,6 +485,9 @@ class EigenSolverResult {
                                          ArrayMultiply(n, roots))),
         roots_(AllocateSolverBuffer<EigenRootReport>(lease_->GetAllocator(),
                                                      roots)) {}
+  ~EigenSolverResult() = default;
+  EigenSolverResult(const EigenSolverResult&) = delete;
+  EigenSolverResult& operator=(const EigenSolverResult&) = delete;
   EigenSolverResult(EigenSolverResult&&) noexcept = default;
   EigenSolverResult& operator=(EigenSolverResult&&) = delete;
   std::span<double> Values() {

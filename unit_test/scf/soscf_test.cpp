@@ -1,18 +1,28 @@
 #include "scf/soscf.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <complex>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <new>
 #include <span>
 #include <type_traits>
 
 #include <gtest/gtest.h>
 
+#include "scf/symmetry_orbitals.hpp"
+#include "utils/allocator.hpp"
+#include "utils/double_group.hpp"
 #include "utils/eigensolver.hpp"
 #include "utils/msg.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/point_group.hpp"
+#include "utils/solver.hpp"
+#include "utils/symmetry_basis.hpp"
 
 namespace autoqc {
 
@@ -41,7 +51,7 @@ void CheckOrbitalChart(std::array<double, channels * 4> occupations,
   std::array<T, 6> coordinates{}, gradient{};
   std::array<T, 16> base{}, rotated{};
   for (std::size_t i = 0; i < kN; ++i) {
-    base[i * kN + i] = 1 / std::sqrt(1. + double(i));
+    base[i * kN + i] = 1 / std::sqrt(1. + static_cast<double>(i));
   }
   const auto oracle_rotate = [&](const auto& x) {
     auto c = base;
@@ -78,9 +88,11 @@ void CheckOrbitalChart(std::array<double, channels * 4> occupations,
             d[ij] += c[i * kN + k] * occupations[h * kN + k] *
                      ArrayConjugate(c[j * kN + k]);
           }
-          hcore[ij] = (i == j ? double(i) - 2 : .2 * double(i + j + h + 1));
+          hcore[ij] = (i == j ? static_cast<double>(i) - 2
+                              : .2 * static_cast<double>(i + j + h + 1));
           if constexpr (!std::is_same_v<T, double>) {
-            hcore[ij] += T(0, .1 * (double(i) - double(j)));
+            hcore[ij] +=
+                T(0, .1 * (static_cast<double>(i) - static_cast<double>(j)));
           }
         }
       }
@@ -90,7 +102,7 @@ void CheckOrbitalChart(std::array<double, channels * 4> occupations,
       for (std::size_t i = 0; i < kN; ++i) {
         for (std::size_t j = 0; j < kN; ++j) {
           const auto ij = h * 16 + i * kN + j;
-          const double factor = .07 * double((i + 1) * (j + 1));
+          const double factor = .07 * static_cast<double>((i + 1) * (j + 1));
           f[ij] = hcore[ij] + factor * d[ij];
           if constexpr (channels == 2) {
             f[ij] += .3 * factor * d[(1 - h) * 16 + i * kN + j];
@@ -122,9 +134,10 @@ void CheckOrbitalChart(std::array<double, channels * 4> occupations,
   const auto allocations = budget.Stats().allocations;
   for (double amplitude : {0., 1e-10, .31}) {
     for (std::size_t k = 0; k < count; ++k) {
-      coordinates[k] = amplitude * std::sin(double(k + 1));
+      coordinates[k] = amplitude * std::sin(static_cast<double>(k + 1));
       if constexpr (!std::is_same_v<T, double>) {
-        coordinates[k] += T(0, amplitude * std::cos(double(k + 2)));
+        coordinates[k] +=
+            T(0, amplitude * std::cos(static_cast<double>(k + 2)));
       }
     }
     const NDArray<const T, 1> x(std::span(coordinates).first(count), {count});
@@ -143,8 +156,8 @@ void CheckOrbitalChart(std::array<double, channels * 4> occupations,
       for (std::size_t q = 0; q < kN; ++q) {
         T metric{};
         for (std::size_t i = 0; i < kN; ++i) {
-          metric += ArrayConjugate(rotated[i * kN + p]) * (1 + double(i)) *
-                    rotated[i * kN + q];
+          metric += ArrayConjugate(rotated[i * kN + p]) *
+                    (1 + static_cast<double>(i)) * rotated[i * kN + q];
         }
         EXPECT_NEAR(std::abs(metric - T(p == q ? 1 : 0)), 0, 2e-12);
       }
@@ -223,7 +236,7 @@ void CheckOrbitalChart(std::array<double, channels * 4> occupations,
               }
               mo_response[h * 16 + p * kN + q] +=
                   ArrayConjugate(base[i * kN + p]) *
-                  (.07 * double((i + 1) * (j + 1))) * response *
+                  (.07 * static_cast<double>((i + 1) * (j + 1))) * response *
                   base[j * kN + q];
             }
           }
@@ -245,11 +258,11 @@ void CheckOrbitalChart(std::array<double, channels * 4> occupations,
   };
   std::array<T, 6> v{}, hv{}, u{}, hu{};
   for (std::size_t k = 0; k < count; ++k) {
-    v[k] = .3 * std::sin(double(k + 1));
-    u[k] = .4 * std::cos(double(k + 1));
+    v[k] = .3 * std::sin(static_cast<double>(k + 1));
+    u[k] = .4 * std::cos(static_cast<double>(k + 1));
     if constexpr (!std::is_same_v<T, double>) {
-      v[k] += T(0, .2 * std::cos(double(k + 2)));
-      u[k] += T(0, .3 * std::sin(double(k + 2)));
+      v[k] += T(0, .2 * std::cos(static_cast<double>(k + 2)));
+      u[k] += T(0, .3 * std::sin(static_cast<double>(k + 2)));
     }
   }
   const auto run = [&](const auto& x, auto& y) {
@@ -517,7 +530,8 @@ TEST(SOSCF, ComplexStridedViewsAndFrozenOrbitalsKeepTheirMeaning) {
       if (j < 2) {
         EXPECT_EQ(ordinary[4 * i + j], base[4 * i + j]);
       }
-      f[4 * i + j] = C(.1 * double(i + j), .2 * (double(i) - double(j)));
+      f[4 * i + j] = C(.1 * static_cast<double>(i + j),
+                       .2 * (static_cast<double>(i) - static_cast<double>(j)));
     }
   }
   std::array<C, 33> scratch{};
@@ -647,14 +661,15 @@ TEST(SOSCF, IndependentUHFChartsRetainPhysicalSpinCoupling) {
         occupied[0][0] * occupied[1][0] + 2 * occupied[0][1] * occupied[1][1];
     double energy = .3 * overlap * overlap;
     for (std::size_t h = 0; h < 2; ++h) {
-      const std::array<double, 4> core{-1., .1 + .1 * double(h),
-                                       .1 + .1 * double(h), .5};
+      const std::array<double, 4> core{-1., .1 + .1 * static_cast<double>(h),
+                                       .1 + .1 * static_cast<double>(h), .5};
       std::array<double, 4> fock{}, mo{};
       const auto& v = occupied[1 - h];
       for (std::size_t i = 0; i < 2; ++i) {
         for (std::size_t j = 0; j < 2; ++j) {
           fock[2 * i + j] =
-              core[2 * i + j] + .3 * double((i + 1) * (j + 1)) * v[i] * v[j];
+              core[2 * i + j] +
+              .3 * static_cast<double>((i + 1) * (j + 1)) * v[i] * v[j];
           energy += occupied[h][i] * core[2 * i + j] * occupied[h][j];
         }
       }
@@ -702,7 +717,8 @@ TEST(SOSCF, IndependentUHFChartsRetainPhysicalSpinCoupling) {
   for (std::size_t h = 0; h < 2; ++h) {
     plus[h] = kStep * direction[h];
     minus[h] = -plus[h];
-    std::array<double, 4> f{-.7, .1 + .1 * double(h), .1 + .1 * double(h), .5};
+    std::array<double, 4> f{-.7, .1 + .1 * static_cast<double>(h),
+                            .1 + .1 * static_cast<double>(h), .5};
     std::array<double, 4> response{0, .6 * direction[1 - h],
                                    .6 * direction[1 - h], 0};
     std::array<double, 13> scratch{};
@@ -840,8 +856,8 @@ void CheckKramersChart(std::array<double, n> occupations,
   for (std::size_t i = 0; i < n / 2; ++i) {
     order[i] = 2 * i + 1;
     order[n / 2 + i] = 2 * i;
-    base[(2 * i + 1) * n + 2 * i] = 1 / std::sqrt(1. + double(i));
-    base[(2 * i) * n + 2 * i + 1] = 1 / std::sqrt(1. + double(i));
+    base[(2 * i + 1) * n + 2 * i] = 1 / std::sqrt(1. + static_cast<double>(i));
+    base[(2 * i) * n + 2 * i + 1] = 1 / std::sqrt(1. + static_cast<double>(i));
   }
   const auto multiply = [](const Matrix& a, const Matrix& b) {
     Matrix c{};
@@ -887,8 +903,8 @@ void CheckKramersChart(std::array<double, n> occupations,
           const auto z = x[k];
           const auto r = std::abs(z);
           const auto b = (r == 0 ? 1. : std::sin(r) / r) * z;
-          const auto first_q = q + std::size_t(kind);
-          const auto second_q = q + 1 - std::size_t(kind);
+          const auto first_q = q + static_cast<std::size_t>(kind);
+          const auto second_q = q + 1 - static_cast<std::size_t>(kind);
           u[p * n + p] = u[(p + 1) * n + p + 1] = std::cos(r);
           u[q * n + q] = u[(q + 1) * n + q + 1] = std::cos(r);
           u[first_q * n + p] = b;
@@ -916,8 +932,9 @@ void CheckKramersChart(std::array<double, n> occupations,
     double value = 0;
     for (std::size_t i = 0; i < n; ++i) {
       for (std::size_t j = 0; j < n; ++j) {
-        const C h(i == j ? double(i) - 2 : .13 * double(i + j + 1),
-                  .07 * (double(i) - double(j)));
+        const C h(i == j ? static_cast<double>(i) - 2
+                         : .13 * static_cast<double>(i + j + 1),
+                  .07 * (static_cast<double>(i) - static_cast<double>(j)));
         f[i * n + j] = h + .37 * d[i * n + j];
         value += std::real((h + .185 * d[i * n + j]) * d[j * n + i]);
       }
@@ -952,7 +969,8 @@ void CheckKramersChart(std::array<double, n> occupations,
   double gradient_abs = 0, gradient_err = 0, gradient_norm = 0;
   for (double amplitude : {0., 1e-10, .16}) {
     for (std::size_t k = 0; k < count; ++k) {
-      x[k] = amplitude * C(std::sin(double(k + 1)), std::cos(double(k + 2)));
+      x[k] = amplitude * C(std::sin(static_cast<double>(k + 1)),
+                           std::cos(static_cast<double>(k + 2)));
     }
     Matrix rotated{};
     chart.RotateInto(NDArray<const C, 2>(base, {n, n}), input(x),
@@ -965,8 +983,9 @@ void CheckKramersChart(std::array<double, n> occupations,
       for (std::size_t q = 0; q < n; ++q) {
         C metric{};
         for (std::size_t i = 0; i < n; ++i) {
-          metric += std::conj(rotated[i * n + p]) * (1 + double(i / 2)) *
-                    rotated[i * n + q];
+          const auto pair = i / 2;
+          metric += std::conj(rotated[i * n + p]) *
+                    (1 + static_cast<double>(pair)) * rotated[i * n + q];
         }
         EXPECT_NEAR(std::abs(metric - C(p == q ? 1 : 0)), 0, 1e-12);
       }
@@ -1005,8 +1024,10 @@ void CheckKramersChart(std::array<double, n> occupations,
   Matrix f0{};
   (void)energy(x, &f0);
   for (std::size_t k = 0; k < count; ++k) {
-    v[k] = C(.31 * std::sin(double(k + 1)), .23 * std::cos(double(k + 2)));
-    u[k] = C(.19 * std::cos(double(k + 1)), .41 * std::sin(double(k + 2)));
+    v[k] = C(.31 * std::sin(static_cast<double>(k + 1)),
+             .23 * std::cos(static_cast<double>(k + 2)));
+    u[k] = C(.19 * std::cos(static_cast<double>(k + 1)),
+             .41 * std::sin(static_cast<double>(k + 2)));
   }
   const auto apply = [&](const auto& direction, auto& result) {
     Matrix dm{}, generator{};
@@ -1151,7 +1172,7 @@ TEST(SOSCF, KramersChartPreflightsResourcesPairingAndAliases) {
   std::array<C, 2> x{C(.13, -.17), C(.21, .08)}, result{C(42), C(42)};
   std::array<C, 16> f{}, response{}, dm{};
   for (std::size_t i = 0; i < 4; ++i) {
-    f[5 * i] = double(i);
+    f[5 * i] = static_cast<double>(i);
   }
   auto scratch = AllocateSolverBuffer<C>(budget.GetAllocator(),
                                          chart.HessianWorkspaceElements());
@@ -1332,11 +1353,13 @@ TEST(SOSCF, ReservedKramersChartRebindsWithoutAllocationOrMetadataGrowth) {
         base[k * n + k] = 1;
         for (std::size_t j = 0; j < n; ++j) {
           f[k * n + j] =
-              C(.1 * double(k + j + 1), .03 * (double(k) - double(j)));
+              C(.1 * static_cast<double>(k + j + 1),
+                .03 * (static_cast<double>(k) - static_cast<double>(j)));
         }
       }
       for (std::size_t k = 0; k < count; ++k) {
-        x[k] = C(.07 * std::sin(double(k + 1)), .05 * std::cos(double(k + 2)));
+        x[k] = C(.07 * std::sin(static_cast<double>(k + 1)),
+                 .05 * std::cos(static_cast<double>(k + 2)));
       }
       const NDArray<const C, 1> coordinates(std::span(x).first(count), {count});
       chart.RotateInto(NDArray<const C, 2>(base, {n, n}), coordinates,
@@ -1379,6 +1402,410 @@ TEST(SOSCF, ExactKramersChartRejectsOversizedResetBeforeChangingBinding) {
   EXPECT_THROW(chart.Reset(NDArray<const double, 2>(first, {1, 8}), wrong),
                ArrayError);
   EXPECT_EQ(chart.Coordinates(), 6U);
+}
+
+template <class G, std::uint16_t irrep, class T, std::size_t channels>
+void CheckMultipletChart() {
+  constexpr auto d = G::Dimension(irrep), n = 3 * d;
+  constexpr std::size_t coordinates = channels == 1 ? 2 : 3;
+  using Chart = SCFMultipletOrbitalChart<G>;
+  std::array<SymmetryBasisLabel, n> labels{};
+  std::array<double, channels * n> occupation{};
+  for (std::size_t copy = 0; copy < 3; ++copy) {
+    for (unsigned row = 0; row < d; ++row) {
+      labels[copy * d + row] = {G::kConvention, copy, irrep,
+                                static_cast<std::uint16_t>(row)};
+      occupation[copy * d + row] = copy == 0;
+      if constexpr (channels == 2) {
+        occupation[n + copy * d + row] = copy == 1;
+      }
+    }
+  }
+  BudgetAllocator budget(SystemAllocator());
+  const NDArray<const double, 2> filling(occupation, {channels, n});
+  const Chart chart(filling, labels, budget.GetAllocator());
+  ASSERT_EQ(chart.Coordinates(), coordinates);
+  EXPECT_EQ(chart.MetadataBytes(), budget.Stats().live_bytes);
+  auto scratch = AllocateSolverBuffer<T>(budget.GetAllocator(),
+                                         chart.HessianWorkspaceElements());
+  constexpr std::array<std::array<std::size_t, 2>, 3> copy_pairs{
+      {{0, 1}, {0, 2}, {1, 2}}};
+  std::array<T, n * n> base{}, rotated{};
+  std::array<T, channels * n * n> core{};
+  for (std::size_t i = 0; i < n; ++i) {
+    base[i * n + i] = 1 / std::sqrt(1. + static_cast<double>(labels[i].copy));
+  }
+  for (std::size_t h = 0; h < channels; ++h) {
+    for (std::size_t i = 0; i < 3; ++i) {
+      for (std::size_t j = 0; j <= i; ++j) {
+        T value =
+            i == j ? static_cast<double>(i) - 1. + .1 * static_cast<double>(h)
+                   : .11 * static_cast<double>(i + j + 1);
+        if constexpr (!std::same_as<T, double>) {
+          if (i != j) {
+            value += T(0, .04 * static_cast<double>(i - j));
+          }
+        }
+        for (unsigned row = 0; row < d; ++row) {
+          core[h * n * n + (i * d + row) * n + j * d + row] = value;
+          core[h * n * n + (j * d + row) * n + i * d + row] =
+              ArrayConjugate(value);
+        }
+      }
+    }
+  }
+  // Independent full n*n products. No production pair map or rotation helper.
+  const auto rotate = [&](const auto& x) {
+    auto c = base;
+    for (std::size_t k = 0; k < coordinates; ++k) {
+      const auto z = x[k] / std::sqrt(double(d));
+      const double radius = std::abs(z);
+      const auto off = (radius == 0 ? 1. : std::sin(radius) / radius) * z;
+      std::array<T, n * n> u{}, next{};
+      for (std::size_t i = 0; i < n; ++i) {
+        u[i * n + i] = 1;
+      }
+      for (unsigned row = 0; row < d; ++row) {
+        const auto p = copy_pairs[k][0] * d + row,
+                   q = copy_pairs[k][1] * d + row;
+        u[p * n + p] = u[q * n + q] = std::cos(radius);
+        u[q * n + p] = off;
+        u[p * n + q] = -ArrayConjugate(off);
+      }
+      for (std::size_t i = 0; i < n; ++i) {
+        for (std::size_t j = 0; j < n; ++j) {
+          for (std::size_t k2 = 0; k2 < n; ++k2) {
+            next[i * n + j] += c[i * n + k2] * u[k2 * n + j];
+          }
+        }
+      }
+      c = next;
+    }
+    return c;
+  };
+  const auto energy = [&](const auto& x, auto* mo_fock) {
+    const auto c = rotate(x);
+    std::array<T, channels * n * n> density{}, fock{};
+    for (std::size_t h = 0; h < channels; ++h) {
+      for (std::size_t i = 0; i < n; ++i) {
+        for (std::size_t j = 0; j < n; ++j) {
+          for (std::size_t k = 0; k < n; ++k) {
+            density[h * n * n + i * n + j] += c[i * n + k] *
+                                              occupation[h * n + k] *
+                                              ArrayConjugate(c[j * n + k]);
+          }
+        }
+      }
+    }
+    double value = 0;
+    for (std::size_t h = 0; h < channels; ++h) {
+      for (std::size_t i = 0; i < n; ++i) {
+        for (std::size_t j = 0; j < n; ++j) {
+          const auto offset = h * n * n + i * n + j;
+          T interaction = .07 * density[offset];
+          if constexpr (channels == 2) {
+            interaction += .025 * density[(1 - h) * n * n + i * n + j];
+          }
+          interaction *= (1 + .1 * static_cast<double>(labels[i].copy)) *
+                         (1 + .1 * static_cast<double>(labels[j].copy));
+          fock[offset] = core[offset] + interaction;
+          value += std::real((core[offset] + .5 * interaction) *
+                             ArrayConjugate(density[offset]));
+        }
+      }
+    }
+    if (mo_fock) {
+      mo_fock->fill(T{});
+      for (std::size_t h = 0; h < channels; ++h) {
+        for (std::size_t p = 0; p < n; ++p) {
+          for (std::size_t q = 0; q < n; ++q) {
+            for (std::size_t i = 0; i < n; ++i) {
+              for (std::size_t j = 0; j < n; ++j) {
+                (*mo_fock)[h * n * n + p * n + q] +=
+                    ArrayConjugate(c[i * n + p]) * fock[h * n * n + i * n + j] *
+                    c[j * n + q];
+              }
+            }
+          }
+        }
+      }
+    }
+    return value;
+  };
+  std::array<T, coordinates> x{}, gradient{}, direction{}, hv{};
+  std::array<T, channels * n * n> mo{}, response{}, density_response{};
+  const auto allocations = budget.Stats().allocations;
+  double max_gradient = 0, max_hessian = 0, squared = 0, norm = 0;
+  for (double amplitude : {0., 1e-10, .27}) {
+    for (std::size_t k = 0; k < coordinates; ++k) {
+      x[k] = amplitude * std::sin(static_cast<double>(k + 1));
+      if constexpr (!std::same_as<T, double>) {
+        x[k] += T(0, amplitude * std::cos(static_cast<double>(k + 2)));
+      }
+    }
+    (void)energy(x, &mo);
+    chart.RotateInto(NDArray<const T, 2>(base, {n, n}),
+                     NDArray<const T, 1>(x, {coordinates}),
+                     NDArray<T, 2>(rotated, {n, n}));
+    const auto oracle = rotate(x);
+    for (std::size_t i = 0; i < n * n; ++i) {
+      EXPECT_NEAR(std::abs(rotated[i] - oracle[i]), 0., 1e-12);
+    }
+    chart.GradientInto(NDArray<const T, 3>(mo, {channels, n, n}),
+                       NDArray<const T, 1>(x, {coordinates}),
+                       NDArray<T, 1>(gradient, {coordinates}), scratch.Span());
+    for (std::size_t k = 0; k < coordinates; ++k) {
+      for (unsigned part = 0; part < (std::same_as<T, double> ? 1 : 2);
+           ++part) {
+        constexpr double step = 1e-5;
+        T delta = step;
+        if constexpr (!std::same_as<T, double>) {
+          if (part) {
+            delta = T(0, step);
+          }
+        }
+        auto plus = x, minus = x;
+        plus[k] += delta;
+        minus[k] -= delta;
+        const auto finite =
+            (energy(plus, static_cast<decltype(&mo)>(nullptr)) -
+             energy(minus, static_cast<decltype(&mo)>(nullptr))) /
+            (2 * step);
+        const auto analytic =
+            part ? std::imag(gradient[k]) : std::real(gradient[k]);
+        max_gradient = std::max(max_gradient, std::abs(finite - analytic));
+        EXPECT_NEAR(finite, analytic, 2e-7);
+      }
+    }
+  }
+  base =
+      rotate(x);  // Noncanonical physical point; fixes a fresh product chart.
+  x.fill(T{});
+  (void)energy(x, &mo);
+  for (std::size_t k = 0; k < coordinates; ++k) {
+    direction[k] = .2 * static_cast<double>(k + 1);
+    if constexpr (!std::same_as<T, double>) {
+      direction[k] += T(0, -.09 * static_cast<double>(k + 2));
+    }
+  }
+  std::array<T, n * n> dc{};
+  for (std::size_t k = 0; k < coordinates; ++k) {
+    for (unsigned row = 0; row < d; ++row) {
+      const auto p = copy_pairs[k][0] * d + row, q = copy_pairs[k][1] * d + row;
+      const auto z = direction[k] / std::sqrt(double(d));
+      for (std::size_t i = 0; i < n; ++i) {
+        dc[i * n + p] += base[i * n + q] * z;
+        dc[i * n + q] -= base[i * n + p] * ArrayConjugate(z);
+      }
+    }
+  }
+  std::array<T, channels * n * n> dd{}, df{};
+  for (std::size_t h = 0; h < channels; ++h) {
+    for (std::size_t i = 0; i < n; ++i) {
+      for (std::size_t j = 0; j < n; ++j) {
+        for (std::size_t k = 0; k < n; ++k) {
+          dd[h * n * n + i * n + j] +=
+              occupation[h * n + k] *
+              (dc[i * n + k] * ArrayConjugate(base[j * n + k]) +
+               base[i * n + k] * ArrayConjugate(dc[j * n + k]));
+        }
+      }
+    }
+  }
+  chart.DensityResponseAtOriginInto(
+      NDArray<const T, 1>(direction, {coordinates}),
+      NDArray<T, 3>(density_response, {channels, n, n}));
+  for (std::size_t h = 0; h < channels; ++h) {
+    for (std::size_t i = 0; i < n; ++i) {
+      for (std::size_t j = 0; j < n; ++j) {
+        const auto offset = h * n * n + i * n + j;
+        df[offset] = .07 * dd[offset];
+        if constexpr (channels == 2) {
+          df[offset] += .025 * dd[(1 - h) * n * n + i * n + j];
+        }
+        df[offset] *= (1 + .1 * static_cast<double>(labels[i].copy)) *
+                      (1 + .1 * static_cast<double>(labels[j].copy));
+        T restored{};
+        for (std::size_t p = 0; p < n; ++p) {
+          for (std::size_t q = 0; q < n; ++q) {
+            restored += base[i * n + p] *
+                        density_response[h * n * n + p * n + q] *
+                        ArrayConjugate(base[j * n + q]);
+          }
+        }
+        EXPECT_NEAR(std::abs(restored - dd[offset]), 0., 1e-12);
+      }
+    }
+  }
+  for (std::size_t h = 0; h < channels; ++h) {
+    for (std::size_t p = 0; p < n; ++p) {
+      for (std::size_t q = 0; q < n; ++q) {
+        for (std::size_t i = 0; i < n; ++i) {
+          for (std::size_t j = 0; j < n; ++j) {
+            response[h * n * n + p * n + q] += ArrayConjugate(base[i * n + p]) *
+                                               df[h * n * n + i * n + j] *
+                                               base[j * n + q];
+          }
+        }
+      }
+    }
+  }
+  chart.HessianAtOriginInto(NDArray<const T, 3>(mo, {channels, n, n}),
+                            NDArray<const T, 3>(response, {channels, n, n}),
+                            NDArray<const T, 1>(direction, {coordinates}),
+                            NDArray<T, 1>(hv, {coordinates}), scratch.Span());
+  for (std::size_t k = 0; k < coordinates; ++k) {
+    for (unsigned part = 0; part < (std::same_as<T, double> ? 1 : 2); ++part) {
+      constexpr double step = 2e-4;
+      auto pp = x, pm = x, mp = x, mm = x;
+      for (std::size_t j = 0; j < coordinates; ++j) {
+        pp[j] = pm[j] = step * direction[j];
+        mp[j] = mm[j] = -step * direction[j];
+      }
+      T delta = step;
+      if constexpr (!std::same_as<T, double>) {
+        if (part) {
+          delta = T(0, step);
+        }
+      }
+      pp[k] += delta;
+      pm[k] -= delta;
+      mp[k] += delta;
+      mm[k] -= delta;
+      const auto e = [&](const auto& y) {
+        return energy(y, static_cast<decltype(&mo)>(nullptr));
+      };
+      const auto finite = (e(pp) - e(pm) - e(mp) + e(mm)) / (4 * step * step);
+      const auto analytic = part ? std::imag(hv[k]) : std::real(hv[k]);
+      max_hessian = std::max(max_hessian, std::abs(finite - analytic));
+      squared += (finite - analytic) * (finite - analytic);
+      norm += finite * finite;
+      EXPECT_NEAR(finite, analytic, 5e-6);
+    }
+  }
+  EXPECT_EQ(budget.Stats().allocations, allocations);
+  msg::println(
+      "multiplet d={} channels={} gradient_abs={:.12e} Hessian_abs={:.12e} "
+      "Hessian_normalized={:.12e}",
+      d, channels, max_gradient, max_hessian, std::sqrt(squared / norm));
+}
+
+TEST(SOSCF, MultipletCopyCoordinatesMatchIndependentEnergyDerivatives) {
+  CheckMultipletChart<PointGroupTable<PointGroup::kD2h>, 1, double, 1>();
+  CheckMultipletChart<DoublePointGroupTable<PointGroup::kC2>, 2,
+                      std::complex<double>, 2>();
+  CheckMultipletChart<DoublePointGroupTable<PointGroup::kD2>, 4,
+                      std::complex<double>, 2>();
+}
+
+TEST(SOSCF, MultipletChartPreflightsFullRowsResourcesAndBindings) {
+  using C = std::complex<double>;
+  using G = DoublePointGroupTable<PointGroup::kD2>;
+  using Chart = SCFMultipletOrbitalChart<G>;
+  constexpr std::size_t n = 6;
+  std::array<SymmetryBasisLabel, n> labels{};
+  for (std::size_t p = 0; p < n; ++p) {
+    labels[p] = {G::kConvention, p / 2, 4, static_cast<std::uint16_t>(p % 2)};
+  }
+  std::array<double, n> occ{1, 1, 0, 0, 0, 0};
+  const NDArray<const double, 2> filling(occ, {1, n});
+  BudgetAllocator budget(SystemAllocator());
+  const Chart chart(filling, labels, budget.GetAllocator());
+  EXPECT_EQ(chart.Coordinates(), 2U);
+  EXPECT_EQ(chart.MetadataBytes(), budget.Stats().live_bytes);
+  const auto allocations = budget.Stats().allocations;
+  EXPECT_THROW(
+      Chart(filling, labels, budget.GetAllocator(), {}, chart.Bytes() - 1),
+      ArrayError);
+  EXPECT_EQ(budget.Stats().allocations, allocations);
+  {
+    const Chart exact(filling, labels, budget.GetAllocator(), {},
+                      chart.Bytes());
+    EXPECT_EQ(exact.Bytes(), chart.Bytes());
+  }
+  EXPECT_EQ(chart.MetadataBytes(), budget.Stats().live_bytes);
+  auto broken = occ;
+  broken[1] = 0;
+  EXPECT_THROW(Chart(NDArray<const double, 2>(broken, {1, n}), labels,
+                     budget.GetAllocator()),
+               ArrayError);
+  const std::array<std::uint8_t, n> partial{1, 0, 1, 1, 1, 1};
+  EXPECT_THROW(Chart(filling, labels, budget.GetAllocator(), partial),
+               ArrayError);
+  EXPECT_THROW(Chart(filling, labels, budget.GetAllocator(), {}, kMaxAllocation,
+                     [](std::size_t p, std::size_t) { return p % 2 == 0; }),
+               ArrayError);
+  EXPECT_THROW(
+      Chart(filling, std::span(labels).first(5), budget.GetAllocator()),
+      ArrayError);
+  std::array<C, 2> x{{{.2, .1}, {-.3, .2}}}, gradient{C(19), C(19)};
+  std::array<C, n * n> base{}, rotated{}, fock{};
+  for (std::size_t i = 0; i < n; ++i) {
+    base[i * n + i] = 1.;
+    const auto pair = i / 2;
+    fock[i * n + i] = static_cast<double>(pair);
+  }
+  std::array<C, 1> short_scratch{};
+  const auto g = NDArray<C, 1>(gradient, {2});
+  const auto fm = NDArray<const C, 3>(fock, {1, n, n});
+  const auto point = NDArray<const C, 1>(x, {2});
+  EXPECT_THROW(chart.GradientInto(fm, point, g, short_scratch), ArrayError);
+  EXPECT_EQ(gradient[0], C(19));
+  EXPECT_THROW(chart.RotateInto(NDArray<const C, 2>(base, {n, n}), point,
+                                NDArray<C, 2>(base, {n, n})),
+               ArrayError);
+  x[0] = std::numeric_limits<double>::infinity();
+  std::fill(rotated.begin(), rotated.end(), C(19));
+  EXPECT_THROW(chart.RotateInto(NDArray<const C, 2>(base, {n, n}), point,
+                                NDArray<C, 2>(rotated, {n, n})),
+               ArrayError);
+  EXPECT_EQ(rotated[0], C(19));
+  auto reserved = Chart::Reserve(n, 1, budget.GetAllocator());
+  const auto reserve_allocations = budget.Stats().allocations;
+  const std::array<double, n> larger{2, 2, 1, 1, 0, 0};
+  reserved.Reset(NDArray<const double, 2>(larger, {1, n}), labels);
+  EXPECT_EQ(reserved.Coordinates(), 3U);
+  reserved.Reset(filling, labels);
+  EXPECT_EQ(reserved.Coordinates(), 2U);
+  EXPECT_EQ(budget.Stats().allocations, reserve_allocations);
+  Chart compact(filling, labels, budget.GetAllocator());
+  EXPECT_THROW(compact.Reset(NDArray<const double, 2>(larger, {1, n}), labels),
+               ArrayError);
+  EXPECT_EQ(compact.Coordinates(), 2U);
+  EXPECT_EQ(compact.Occupation(0, 0), 1.);
+  auto work = AllocateSolverBuffer<C>(budget.GetAllocator(),
+                                      chart.GradientWorkspaceElements());
+  x[0] = C(.2, .1);
+  EXPECT_THROW(
+      chart.GradientInto(fm, point, NDArray<C, 1>(x, {2}), work.Span()),
+      ArrayError);
+  EXPECT_THROW(
+      chart.GradientInto(fm, point, NDArray<C, 1>(work.Span().first(2), {2}),
+                         work.Span()),
+      ArrayError);
+  const std::array<double, n> zero{};
+  const Chart empty(NDArray<const double, 2>(zero, {1, n}), labels,
+                    budget.GetAllocator());
+  std::array<C, 3UZ * n * n> empty_scratch{};
+  empty.GradientInto(fm, NDArray<const C, 1>({}, {0}), NDArray<C, 1>({}, {0}),
+                     empty_scratch);
+  EXPECT_EQ(empty.Coordinates(), 0U);
+}
+
+TEST(SOSCF, MultipletChartsKeepConjugateIrrepsSeparateAndRankTailInactive) {
+  using G = DoublePointGroupTable<PointGroup::kC2>;
+  using Chart = SCFMultipletOrbitalChart<G>;
+  const std::array<SymmetryBasisLabel, 4> labels{{{G::kConvention, 0, 2, 0},
+                                                  {G::kConvention, 1, 2, 0},
+                                                  {G::kConvention, 0, 3, 0},
+                                                  {G::kConvention, 1, 3, 0}}};
+  const std::array<double, 6> occ{1, 0, 1, 0, 0, 0};
+  const Chart chart(NDArray<const double, 2>(occ, {1, 6}), labels,
+                    SystemAllocator());
+  ASSERT_EQ(chart.Coordinates(), 2U);
+  EXPECT_EQ(chart.Pairs()[0], (Chart::Pair{0, 1}));
+  EXPECT_EQ(chart.Pairs()[1], (Chart::Pair{2, 3}));
+  EXPECT_EQ(chart.Orbitals(), 6U);
 }
 
 }  // namespace autoqc

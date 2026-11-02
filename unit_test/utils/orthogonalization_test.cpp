@@ -1,10 +1,13 @@
 #include "utils/orthogonalization.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <complex>
+#include <concepts>
 #include <cstddef>
 #include <limits>
+#include <new>
 #include <span>
 #include <utility>
 
@@ -12,6 +15,7 @@
 
 #include "solver_test.hpp"
 #include "utils/allocator.hpp"
+#include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/solver.hpp"
 
@@ -296,9 +300,9 @@ void CheckHouseholderQr() {
     NDArray<T, 2> input(a, shape);
     for (std::size_t i = 0; i < m; ++i) {
       for (std::size_t j = 0; j < n; ++j) {
-        input.At({i, j}) = T(std::sin(double(i + 2 * j)));
+        input.At({i, j}) = T(std::sin(static_cast<double>(i + 2 * j)));
         if constexpr (!std::is_same_v<T, double>) {
-          input.At({i, j}) += T{0, std::cos(double(2 * i + j))};
+          input.At({i, j}) += T{0, std::cos(static_cast<double>(2 * i + j))};
         }
       }
     }
@@ -343,9 +347,9 @@ void CheckWhitening() {
   // S=B^H B+I. Nonzero imaginary off-diagonals exercise true Hermitian data.
   std::array<T, 9> b{};
   for (std::size_t i = 0; i < 9; ++i) {
-    b[i] = T(std::sin(double(i + 1)));
+    b[i] = T(std::sin(static_cast<double>(i + 1)));
     if constexpr (!std::same_as<T, double>) {
-      b[i] += T{0, std::cos(double(2 * i))};
+      b[i] += T{0, std::cos(static_cast<double>(2 * i))};
     }
   }
   for (std::size_t i = 0; i < 3; ++i) {

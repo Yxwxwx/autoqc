@@ -223,6 +223,7 @@ if(AUTOQC_BUILD_SDK)
   file(RELATIVE_PATH autoqc_driver_data "/${CMAKE_INSTALL_BINDIR}"
     "/${CMAKE_INSTALL_DATADIR}/autoqc")
   string(REPLACE "\\" "/" autoqc_driver_compiler "${CMAKE_CXX_COMPILER}")
+  set(autoqc_driver_cxx_flags "${CMAKE_CXX_FLAGS}")
   configure_file(cmake/autoqc-driver.conf.in autoqc-driver.conf @ONLY)
   option(AUTOQC_BUILD_CLI "Build the native POSIX single-file compiler command" ${UNIX})
   if(AUTOQC_BUILD_CLI)
@@ -526,7 +527,7 @@ write_basic_package_version_file(${CMAKE_CURRENT_BINARY_DIR}/autoqcConfigVersion
   COMPATIBILITY SameMajorVersion)
 set(autoqc_utils_headers
   src/utils/allocator.hpp src/utils/ndarray.hpp src/utils/einsum.hpp
-  src/utils/symmetry.hpp src/utils/ndarray_distributed.hpp src/utils/blas.hpp src/utils/simd.hpp
+  src/utils/symmetry.hpp src/utils/point_group.hpp src/utils/double_group.hpp src/utils/group_action.hpp src/utils/symmetry_basis.hpp src/utils/ndarray_distributed.hpp src/utils/blas.hpp src/utils/simd.hpp
   src/utils/timer.hpp src/utils/resources.hpp src/utils/solver.hpp
   src/utils/orthogonalization.hpp src/utils/linear_solver.hpp
   src/utils/eigensolver.hpp src/utils/kramers.hpp src/utils/mixing.hpp src/utils/mixing_lbfgs.hpp src/utils/newton.hpp
@@ -535,14 +536,20 @@ set(autoqc_utils_headers
   src/utils/lapack.hpp src/utils/memory_plan.hpp src/utils/parallel.hpp
   src/utils/storage.hpp src/utils/scratch.hpp src/utils/checkpoint.hpp)
 set(autoqc_mol_headers
-  src/mol/basis.hpp src/mol/mole.hpp src/mol/mole_io.hpp src/mol/potential.hpp src/mol/sap.hpp src/mol/gto.hpp src/mol/gto_types.hpp src/mol/gto_backend.hpp)
+  src/mol/basis.hpp src/mol/mole.hpp src/mol/system.hpp src/mol/symmetry.hpp src/mol/mole_io.hpp src/mol/potential.hpp src/mol/sap.hpp src/mol/gto.hpp src/mol/gto_types.hpp src/mol/gto_backend.hpp)
 if(AUTOQC_BUILD_SDK)
   list(APPEND autoqc_mol_headers src/mol/selection.hpp)
 endif()
 install(FILES ${autoqc_utils_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/utils)
+install(FILES src/hamiltonian.hpp src/wavefunction.hpp src/spaces.hpp src/method.hpp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc)
+install(FILES examples/scf_composition.cpp examples/custom_one_body.cpp
+  examples/x2c_composition.cpp
+  examples/dirac_composition.cpp
+  examples/frozen_x2c_composition.cpp
+  DESTINATION ${CMAKE_INSTALL_DATADIR}/autoqc/examples)
 install(FILES ${autoqc_mol_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/mol)
 set(autoqc_scf_headers src/scf/openorbitaloptimizer.hpp src/scf/opentrustregion.hpp src/scf/x2csap.hpp src/scf/x2csnso.hpp src/scf/kdiis.hpp src/scf/qed_integrals.hpp src/scf/qed.hpp src/scf/x2cmp.hpp src/scf/x2ccorr.hpp src/scf/x2cmmf.hpp src/scf/x2chf.hpp src/scf/x2camf.hpp src/scf/atomic.hpp src/scf/rkb.hpp src/scf/krhf.hpp src/scf/iteration.hpp src/scf/guess.hpp src/scf/newton.hpp src/scf/response.hpp src/scf/soscf.hpp src/scf/x2c.hpp src/scf/jk.hpp src/scf/dirac.hpp src/scf/dhf.hpp src/scf/driver.hpp src/scf/rhf.hpp src/scf/uhf.hpp src/scf/rohf.hpp src/scf/ghf.hpp src/scf/checkpoint.hpp)
-list(APPEND autoqc_scf_headers src/scf/smh.hpp)
+list(APPEND autoqc_scf_headers src/scf/product.hpp src/scf/functional.hpp src/scf/smh.hpp src/scf/reference.hpp src/scf/mean_field.hpp src/scf/composition.hpp src/scf/dirac_composition.hpp src/scf/symmetry.hpp src/scf/symmetry_state.hpp src/scf/symmetry_orbitals.hpp)
 install(FILES ${autoqc_scf_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/scf)
 set(autoqc_orbitals_headers src/orbitals/uno.hpp src/orbitals/projection.hpp)
 if(AUTOQC_BUILD_SDK)
@@ -578,6 +585,7 @@ install(FILES ${CMAKE_CURRENT_BINARY_DIR}/autoqcConfig.cmake
 # Identifies source/configuration content; not an ABI compatibility claim.
 set(autoqc_header_hashes)
 set(autoqc_sdk_sources ${autoqc_utils_headers} ${autoqc_mol_headers} ${autoqc_scf_headers} ${autoqc_orbitals_headers}
+  src/hamiltonian.hpp src/wavefunction.hpp src/spaces.hpp src/method.hpp
   tools/basis_codegen.cpp cmake/AutoqcBasis.cmake cmake/FindLibcint.cmake
   cmake/FindLibintx.cmake cmake/AutoqcNumerics.cmake cmake/AutoqcMixingLBFGS.cmake cmake/AutoqcOpenTrustRegion.cmake cmake/AutoqcOpenOrbitalOptimizer.cmake cmake/AutoqcKramers.cmake)
 if(AUTOQC_RUNTIME_SIMD)

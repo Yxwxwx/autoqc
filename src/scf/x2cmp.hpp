@@ -9,9 +9,26 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <tuple>
 
+#include "hamiltonian.hpp"
+#include "mol/atomic.hpp"
+#include "mol/basis.hpp"
+#include "mol/gto_backend.hpp"
+#include "mol/gto_types.hpp"
+#include "mol/mole.hpp"
+#include "mol/mole_builder.hpp"
 #include "scf/atomic.hpp"
+#include "scf/iteration.hpp"
+#include "scf/jk.hpp"
+#include "scf/mean_field.hpp"
+#include "scf/rkb.hpp"
 #include "scf/x2c.hpp"
+#include "utils/allocator.hpp"
+#include "utils/memory_plan.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/parallel.hpp"
+#include "wavefunction.hpp"
 
 namespace autoqc {
 
@@ -337,8 +354,9 @@ class X2CMP {
     runtime.Shutdown();
     BasisHash hash;
     hash.Text("autoqc-molecular-model-potential-x2c-v1");
-    for (auto byte : molecule_identity_)
+    for (auto byte : molecule_identity_) {
       hash.Byte(byte);
+    }
     hash.Word(std::bit_cast<std::uint64_t>(physical.light_speed));
     hash.Word(static_cast<std::uint64_t>(physical.interaction));
     hash.Word(physical.with_ssss);
@@ -355,16 +373,24 @@ class X2CMP {
   }
   BasisDigest Identity(const BasisDigest& method) const {
     BasisHash hash;
-    for (auto byte : identity_)
+    for (auto byte : identity_) {
       hash.Byte(byte);
-    for (auto byte : method)
+    }
+    for (auto byte : method) {
       hash.Byte(byte);
+    }
     return hash.Finish();
   }
   NDArray<const Scalar, 2> Decoupling() const& {
     return Lift();
   }
   NDArray<const Scalar, 2> Decoupling() const&& = delete;
+  template <class Consume>
+  void VisitSymmetrySources(Consume&& consume) const {
+    const auto n = frame_.dimension;
+    consume(Decoupling().SliceAxis(0, NDArraySlice::Range(0, n)));
+    consume(Decoupling().SliceAxis(0, NDArraySlice::Range(n, 2 * n)));
+  }
   AtomicPreparationReport PreparationReport() const {
     return preparation_;
   }
@@ -399,7 +425,7 @@ class X2CMP {
     (void)MakeFrame(reference.Molecule().View());
     ArrayRequire(reference.Report().converged && reference.Channels() == 1 &&
                      reference.Frame() == frame_ &&
-                     reference.Identity() == Identity(method.Identity()),
+                     reference.Identity() == SCFModelIdentity(method, *this),
                  ArrayErrorCode::kLayout);
     ArrayCheckScratch(data_.Span(), coefficients4);
     ArrayCheckScratch(std::span(this, 1), coefficients4);
@@ -449,12 +475,11 @@ class X2CCorrActiveSpace {
         ncore_(inactive.size()),
         nactive_(active.size()) {
     const auto& molecule = reference.Molecule();
-    ArrayRequire(
-        reference.Report().converged && reference.Channels() == 1 &&
-            model.MakeFrame(molecule.View()) == frame_ &&
-            reference.Identity() == model.Identity(method.Identity()) &&
-            algorithm <= JKAlgorithm::kDirect,
-        ArrayErrorCode::kLayout);
+    ArrayRequire(reference.Report().converged && reference.Channels() == 1 &&
+                     model.MakeFrame(molecule.View()) == frame_ &&
+                     reference.Identity() == SCFModelIdentity(method, model) &&
+                     algorithm <= JKAlgorithm::kDirect,
+                 ArrayErrorCode::kLayout);
     for (auto selected : {inactive, active}) {
       for (std::size_t i = 0; i < selected.size(); ++i) {
         ArrayRequire(selected[i] < reference.Report().rank,
@@ -506,8 +531,9 @@ class X2CCorrActiveSpace {
     TensorMemoryPlan<Scalar, 5> memory;
     memory.Add(std::array{m, n});
     memory.Add(std::array{m, selected});
-    for (int i = 0; i < 3; ++i)
+    for (int i = 0; i < 3; ++i) {
       memory.Add(std::array{m, m});
+    }
     auto scratch = GtoAllocate<Scalar>(resource, memory.elements);
     const NDArray<Scalar, 2> c4(memory.Bind(scratch.Span(), 0), {m, n}),
         chosen(memory.Bind(scratch.Span(), 1), {m, selected}),
@@ -558,12 +584,14 @@ class X2CCorrActiveSpace {
     runtime.Shutdown();
     BasisHash hash;
     hash.Text("autoqc-x2ccorr-inactive-reference-active-hamiltonian-v1");
-    for (auto byte : reference.Identity())
+    for (auto byte : reference.Identity()) {
       hash.Byte(byte);
+    }
     hash.Word(ncore_);
     hash.Word(nactive_);
-    for (auto i : indices_.Span())
+    for (auto i : indices_.Span()) {
       hash.Word(i);
+    }
     for (auto value : chosen.Storage()) {
       hash.Word(std::bit_cast<std::uint64_t>(value.real()));
       hash.Word(std::bit_cast<std::uint64_t>(value.imag()));
@@ -612,6 +640,14 @@ class X2CCorrActiveSpace {
   BasisDigest identity_{};
   double energy_ = 0;
   JKReport report_{};
+};
+
+template <DiracOptions physical>
+struct TermTraits<OneBody<ElectronSpecies, X2CMP<physical>>> {
+  static constexpr bool kValid = true;
+  static constexpr bool kPointGroupScalar = true;
+  using Species = std::tuple<ElectronSpecies>;
+  using Representation = Spinor2C;
 };
 
 }  // namespace autoqc

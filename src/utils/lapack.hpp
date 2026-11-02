@@ -180,7 +180,8 @@ LapackWorkspaceSize LapackQrWorkspace(std::size_t m, std::size_t n,
   if (optimal) {
     for (bool generate : {false, true}) {
       T a{}, tau{}, work{};
-      size.info = LapackQr(int(m), int(n), &a, &tau, &work, -1, generate);
+      size.info = LapackQr(static_cast<int>(m), static_cast<int>(n), &a, &tau,
+                           &work, -1, generate);
       if (size.info) {
         return size;
       }

@@ -9,16 +9,28 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <memory_resource>
 #include <new>
 #include <optional>
 #include <span>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
+#include "hamiltonian.hpp"
+#include "mol/basis.hpp"
+#include "mol/gto_backend.hpp"
+#include "mol/gto_types.hpp"
+#include "mol/mole.hpp"
 #include "scf/jk.hpp"
+#include "spaces.hpp"
+#include "utils/allocator.hpp"
+#include "utils/blas.hpp"
+#include "utils/lapack.hpp"
 #include "utils/memory_plan.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/parallel.hpp"
+#include "wavefunction.hpp"
 
 namespace autoqc {
 
@@ -49,6 +61,7 @@ class X2CWorkspace {
     data_ = GtoAllocate<T>(allocator, memory_.elements);
     real_ = GtoAllocate<double>(allocator, real_count_);
   }
+  ~X2CWorkspace() = default;
   X2CWorkspace(const X2CWorkspace&) = delete;
   X2CWorkspace& operator=(const X2CWorkspace&) = delete;
   std::size_t Bytes() const {
@@ -335,37 +348,43 @@ class X2CWorkspace {
       ArrayCheckScratch(real_.Span(), target);
       ArrayCheckScratch(std::span(this, 1), target);
     }
-    if (!n_)
+    if (!n_) {
       return;
+    }
     BlasThreadScope scope(1);
     auto a = Matrix(0, m), vectors = Matrix(1, m);
     auto transform = Matrix(2, m), product = Matrix(3, m);
     const auto real_work = real_.Size() - m;
     const LapackWorkspace<T> lapack{Part(4), real_.Span().first(real_work), {}};
     const NDArray<double, 1> values(real_.Span().subspan(real_work, m), {m});
-    for (std::size_t i = 0; i < m; ++i)
-      for (std::size_t j = 0; j < m; ++j)
+    for (std::size_t i = 0; i < m; ++i) {
+      for (std::size_t j = 0; j < m; ++j) {
         a.At({i, j}) = metric.At({i, j}) * (i < n_ ? 1. : 2 * light_speed) *
                        (j < n_ ? 1. : 2 * light_speed);
+      }
+    }
     ArrayRequire(EighInto(a, values, vectors, lapack) == 0,
                  ArrayErrorCode::kNumeric);
     RequirePositive(values, metric_cutoff);
-    for (std::size_t i = 0; i < m; ++i)
-      for (std::size_t j = 0; j < m; ++j)
+    for (std::size_t i = 0; i < m; ++i) {
+      for (std::size_t j = 0; j < m; ++j) {
         transform.At({i, j}) = vectors.At({i, j}) *
                                (i < n_ ? 1. : 2 * light_speed) /
                                std::sqrt(values.At({j}));
+      }
+    }
     MatmulInto(fock, transform, product);
     MatmulInto(transform.Adjoint(), product, a);
     ArrayRequire(EighInto(a, values, vectors, lapack) == 0,
                  ArrayErrorCode::kNumeric);
     const auto boundary = -light_speed * light_speed;
     ArrayRequire(std::isfinite(boundary), ArrayErrorCode::kNumeric);
-    for (std::size_t i = 0; i < m; ++i)
+    for (std::size_t i = 0; i < m; ++i) {
       ArrayRequire(
           std::isfinite(values.At({i})) &&
               (i < n_ ? values.At({i}) < boundary : values.At({i}) > boundary),
           ArrayErrorCode::kNumeric);
+    }
     MatmulInto(transform, vectors, product);
     CopyInto(product.SliceAxis(1, NDArraySlice::Range(n_, m)), View(0, m, n_));
     CopyInto(metric, Matrix(1, m));
@@ -486,8 +505,8 @@ struct SFX2C1e : SFX2C1ePolicy {
                 options.light_speed <= std::numeric_limits<double>::max() / 4 /
                                            options.light_speed);
   static constexpr auto kOptions = options;
-  static constexpr auto light_speed = options.light_speed;
-  static constexpr auto uncontract = options.uncontract;
+  static constexpr auto kLightSpeed = options.light_speed;
+  static constexpr auto kUncontract = options.uncontract;
   double metric_cutoff = 1e-13;
   BasisDigest Identity(const BasisDigest& method) const {
     BasisHash hash;
@@ -495,9 +514,9 @@ struct SFX2C1e : SFX2C1ePolicy {
     for (auto byte : method) {
       hash.Byte(byte);
     }
-    hash.Word(std::bit_cast<std::uint64_t>(light_speed));
+    hash.Word(std::bit_cast<std::uint64_t>(kLightSpeed));
     hash.Word(std::bit_cast<std::uint64_t>(metric_cutoff));
-    hash.Word(uncontract);
+    hash.Word(kUncontract);
     return hash.Finish();
   }
   // One-time integral preparation; allocator controls metadata and payloads.
@@ -523,8 +542,8 @@ struct SFX2C1e : SFX2C1ePolicy {
     const auto n = MakeAOFrame(molecule, kRepresentation).dimension;
     const std::array shape{n, n};
     ArrayRequire(request.representation == kRepresentation &&
-                     std::isfinite(light_speed) && light_speed > 0 &&
-                     std::isfinite(4 * light_speed * light_speed) &&
+                     std::isfinite(kLightSpeed) && kLightSpeed > 0 &&
+                     std::isfinite(4 * kLightSpeed * kLightSpeed) &&
                      std::isfinite(metric_cutoff) && metric_cutoff > 0 &&
                      metric_cutoff < 1,
                  ArrayErrorCode::kLayout);
@@ -546,7 +565,7 @@ struct SFX2C1e : SFX2C1ePolicy {
     std::pmr::vector<BasisData> payloads(&resource);
     std::pmr::vector<BasisView> bases(&resource);
     std::optional<Mole> primitive;
-    if constexpr (uncontract) {
+    if constexpr (kUncontract) {
       payloads.reserve(molecule.bases.size());
       bases.reserve(molecule.bases.size());
       for (auto basis : molecule.bases) {
@@ -562,10 +581,11 @@ struct SFX2C1e : SFX2C1ePolicy {
                         budget.GetAllocator(), molecule.max_memory);
     }
     const auto source = [&] {
-      if constexpr (uncontract)
+      if constexpr (kUncontract) {
         return primitive->View();
-      else
+      } else {
         return molecule;
+      }
     }();
     const auto m = MakeAOFrame(source, kRepresentation).dimension;
     constexpr bool kScreened = !std::is_same_v<Screening, std::nullptr_t>;
@@ -613,10 +633,10 @@ struct SFX2C1e : SFX2C1ePolicy {
       const auto report =
           workspace.Compute(matrix(0).AsConst(), matrix(1).AsConst(),
                             matrix(2).AsConst(), matrix(3).AsConst(), matrix(4),
-                            light_speed, metric_cutoff, matrix(0));
+                            kLightSpeed, metric_cutoff, matrix(0));
       // shortcut: primitive large-space rank loss needs a matching projected
       // JK AO map; reject until that map is explicit.
-      ArrayRequire(!uncontract || report.large_rank == m,
+      ArrayRequire(!kUncontract || report.large_rank == m,
                    ArrayErrorCode::kLayout);
     }
     if constexpr (kScreened) {
@@ -626,7 +646,7 @@ struct SFX2C1e : SFX2C1ePolicy {
     if constexpr (!std::is_same_v<Correction, std::nullptr_t>) {
       correction(source, matrix(4), matrix(1), budget, limit - fixed);
     }
-    if constexpr (!uncontract) {
+    if constexpr (!kUncontract) {
       CopyInto(matrix(0), overlap);
       CopyInto(matrix(4), hcore);
       return;
@@ -698,12 +718,14 @@ struct SFX2C1e : SFX2C1ePolicy {
 template <X2COneBodyOptions options = X2COneBodyOptions{}>
 struct X2C1e : private SFX2C1e<options> {
   using Base = SFX2C1e<options>;
+  using Base::kLightSpeed;
   using Base::kOptions;
-  using Base::light_speed;
+  using Base::kUncontract;
   using Base::metric_cutoff;
-  using Base::uncontract;
   AOFrame MakeFrame(MoleView molecule) const {
-    return MakeAOFrame(molecule, AoRepresentation::kSpinor);
+    return AoSpace<ElectronSpecies, Spinor2C,
+                   std::complex<double>>::FromMolecule(molecule)
+        .Frame();
   }
 
   BasisDigest Identity(const BasisDigest& method) const {
@@ -725,6 +747,21 @@ struct X2C1e : private SFX2C1e<options> {
 
  protected:
   using Base::PrepareInto;
+};
+
+template <X2COneBodyOptions options>
+struct TermTraits<OneBody<ElectronSpecies, SFX2C1e<options>>> {
+  static constexpr bool kValid = true;
+  static constexpr bool kPointGroupScalar = true;
+  using Species = std::tuple<ElectronSpecies>;
+  using Representation = SpatialAo;
+};
+template <X2COneBodyOptions options>
+struct TermTraits<OneBody<ElectronSpecies, X2C1e<options>>> {
+  static constexpr bool kValid = true;
+  static constexpr bool kPointGroupScalar = true;
+  using Species = std::tuple<ElectronSpecies>;
+  using Representation = Spinor2C;
 };
 
 }  // namespace autoqc

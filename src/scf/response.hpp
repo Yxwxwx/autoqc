@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <complex>
 #include <concepts>
@@ -14,19 +15,114 @@
 #include <span>
 #include <utility>
 
-#include "scf/driver.hpp"
+#include "mol/basis.hpp"
+#include "mol/mole.hpp"
+#include "scf/iteration.hpp"
+#include "scf/mean_field.hpp"
+#include "scf/soscf.hpp"
+#include "utils/allocator.hpp"
+#include "utils/lapack.hpp"
+#include "utils/memory_plan.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/solver.hpp"
 
 namespace autoqc {
+
+enum class SCFOrbitalDomain : std::uint8_t {
+  kReference,
+  kFrozenElectronic,
+  kDiracStationarity
+};
+
+enum class SCFStationarityClass : std::uint8_t {
+  kCallerDefined,
+  kEnergyMinimum,
+  kDiracMinimax
+};
+
+template <class Chart>
+inline constexpr bool kSCFTimeReversalCoordinates = [] {
+  if constexpr (requires { Chart::kTimeReversal; }) {
+    return Chart::kTimeReversal;
+  } else {
+    return std::same_as<Chart, SCFKramersOrbitalChart>;
+  }
+}();
 
 // Frozen physical base point. The response callback supplies dF[dD] for the
 // same Hamiltonian, including all spin channels, without hcore or damping.
 // One workspace is exclusive to one call; no borrowed SCFResult survives here.
-template <LapackScalar T, class OrbitalChart = SCFOrbitalChart>
+template <LapackScalar T, class CoordinateChart = SCFOrbitalChart>
 class SCFResponseWorkspace {
  public:
+  using Scalar = T;
+  using OrbitalChart = CoordinateChart;
+  // Exclusive synchronous borrow of the existing C/F/chart point. The workspace
+  // and callback must outlive the scope; neither owns a second numerical copy.
+  template <class Response>
+  class Linearization {
+   public:
+    Linearization(const Linearization&) = delete;
+    Linearization& operator=(const Linearization&) = delete;
+    Linearization(Linearization&& other) noexcept
+        : point_(std::exchange(other.point_, nullptr)),
+          response_(other.response_),
+          generation_(other.generation_),
+          kind_(other.kind_) {}
+    Linearization& operator=(Linearization&&) = delete;
+    ~Linearization() {
+      if (point_) {
+        point_->linearized_ = false;
+      }
+    }
+    void operator()(NDArray<const T, 1> direction, NDArray<T, 1> output) const {
+      ArrayRequire(point_ && point_->generation_ == generation_,
+                   ArrayErrorCode::kLayout);
+      ArrayRequire(SCFResponseKindOf(*response_) == kind_,
+                   ArrayErrorCode::kLayout);
+      point_->ApplyIntoImpl(direction, output, *response_);
+    }
+
+    SCFResponseKind ResponseKind() const {
+      return kind_;
+    }
+    SCFOrbitalDomain OrbitalDomain() const {
+      ArrayRequire(point_ && point_->generation_ == generation_,
+                   ArrayErrorCode::kLayout);
+      return point_->OrbitalDomain();
+    }
+
+   private:
+    friend class SCFResponseWorkspace;
+    Linearization(SCFResponseWorkspace& point, Response& response)
+        : point_(&point),
+          response_(&response),
+          generation_(point.generation_),
+          kind_(SCFResponseKindOf(response)) {
+      ArrayRequire(point.ready_ && !point.busy_ && !point.linearized_,
+                   ArrayErrorCode::kLayout);
+      const BusyScope scope(point.busy_);
+      point.CheckResponse(response);
+      point.linearized_ = true;
+    }
+    SCFResponseWorkspace* point_;
+    Response* response_;
+    std::uint64_t generation_;
+    SCFResponseKind kind_;
+  };
+  template <class Response>
+  auto Linearize(Response& response) & {
+    return Linearization<Response>(*this, response);
+  }
   template <class Orbitals>
   SCFResponseWorkspace(const SCFResult<T>& reference, const Orbitals& orbitals,
                        Allocator allocator, std::size_t limit = kMaxAllocation)
+      : SCFResponseWorkspace(reference, orbitals, SCFOrbitalDomain::kReference,
+                             allocator, limit) {}
+  template <class Orbitals>
+  SCFResponseWorkspace(const SCFResult<T>& reference, const Orbitals& orbitals,
+                       SCFOrbitalDomain domain, Allocator allocator,
+                       std::size_t limit = kMaxAllocation)
       : SCFResponseWorkspace(
             reference.Frame(), reference.Identity(), reference.Report().rank,
             reference.Channels(),
@@ -34,7 +130,7 @@ class SCFResponseWorkspace {
               return i < reference.Report().rank ? reference.Occupations(h)[i]
                                                  : 0.;
             },
-            orbitals, allocator,
+            orbitals, domain, allocator,
             std::min(limit, reference.Molecule().MaxMemoryBytes())) {
     Rebase(reference);
   }
@@ -45,18 +141,35 @@ class SCFResponseWorkspace {
                        std::size_t rank, std::size_t channels,
                        Occupation&& occupation, const Orbitals& orbitals,
                        Allocator allocator, std::size_t limit = kMaxAllocation)
+      : SCFResponseWorkspace(frame, identity, rank, channels,
+                             std::forward<Occupation>(occupation), orbitals,
+                             SCFOrbitalDomain::kReference, allocator, limit) {}
+  template <class Occupation, class Orbitals>
+  SCFResponseWorkspace(const AOFrame& frame, const BasisDigest& identity,
+                       std::size_t rank, std::size_t channels,
+                       Occupation&& occupation, const Orbitals& orbitals,
+                       SCFOrbitalDomain domain, Allocator allocator,
+                       std::size_t limit = kMaxAllocation)
       : frame_(frame),
         identity_(identity),
         rank_(rank),
         n_(frame.dimension),
         channels_(channels),
         groups_(ArraySizeAdd(orbitals.OrbitalGroup(channels ? channels - 1 : 0),
-                             1)) {
-    static_assert(std::same_as<OrbitalChart, SCFOrbitalChartFor<Orbitals>>,
+                             1)),
+        domain_(domain) {
+    static_assert(std::same_as<CoordinateChart, SCFOrbitalChartFor<Orbitals>>,
                   "Response chart must match the orbital policy");
     ArrayRequire(n_ > 0 && rank <= n_ && channels_ > 0 && channels_ <= 2 &&
                      (groups_ == 1 || groups_ == channels_),
                  ArrayErrorCode::kShape);
+    ArrayRequire(domain_ <= SCFOrbitalDomain::kDiracStationarity &&
+                     (domain_ == SCFOrbitalDomain::kReference ||
+                      (std::same_as<T, std::complex<double>> &&
+                       channels_ == 1 && frame_.layout == AOFrameLayout::kRkb &&
+                       frame_.representation == AoRepresentation::kSpinor &&
+                       rank_ == n_ && rank_ % 4 == 0)),
+                 ArrayErrorCode::kLayout);
     const auto square = ArrayMultiply(n_, n_),
                count = ArrayMultiply(channels_, square);
     for (std::size_t h = 0; h < channels_; ++h) {
@@ -74,15 +187,31 @@ class SCFResponseWorkspace {
       auto occupations =
           AllocateSolverBuffer<double>(allocator, channels_ * n_);
       std::ranges::fill(occupations.Span(), 0.);
+      std::size_t electronic = 0;
       for (std::size_t i = 0; i < n_; ++i) {
-        active.Span()[i] = orbitals.SOSCFActive(rank, i);
+        const bool enabled = orbitals.SOSCFActive(rank, i);
+        electronic += enabled;
+        active.Span()[i] = domain_ == SCFOrbitalDomain::kDiracStationarity
+                               ? i < rank_
+                               : enabled;
+      }
+      if (frame_.layout == AOFrameLayout::kRkb) {
+        if (domain_ == SCFOrbitalDomain::kReference &&
+            electronic == rank_ / 2) {
+          domain_ = SCFOrbitalDomain::kFrozenElectronic;
+        }
+        ArrayRequire(
+            domain_ == SCFOrbitalDomain::kReference || electronic == rank_ / 2,
+            ArrayErrorCode::kLayout);
       }
       for (std::size_t h = 0; h < channels_; ++h) {
         for (std::size_t i = 0; i < n_; ++i) {
           const double value = occupation(h, i);
-          ArrayRequire(
-              std::isfinite(value) && value >= 0 && (i < rank || value == 0),
-              ArrayErrorCode::kNumeric);
+          ArrayRequire(std::isfinite(value) && value >= 0 &&
+                           (i < rank || value == 0) &&
+                           (domain_ == SCFOrbitalDomain::kReference ||
+                            orbitals.SOSCFActive(rank, i) || value == 0),
+                       ArrayErrorCode::kNumeric);
           occupations.Span()[h * n_ + i] = value;
         }
       }
@@ -98,20 +227,29 @@ class SCFResponseWorkspace {
           }
         };
         const auto remaining = limit - sizeof(*this) - temp_bytes - metadata_;
-        if constexpr (std::same_as<OrbitalChart, SCFKramersOrbitalChart>) {
+        if constexpr (std::same_as<CoordinateChart, SCFKramersOrbitalChart>) {
           static_assert(std::same_as<T, std::complex<double>>);
           ArrayRequire(channels_ == 1 && rank_ % 2 == 0 &&
                            frame_.representation == AoRepresentation::kSpinor,
                        ArrayErrorCode::kLayout);
           charts_[g].emplace(
               filling, orbitals.KramersOrder(), allocator, active.Span(),
-              ArraySizeAdd(remaining, sizeof(OrbitalChart)), select);
+              ArraySizeAdd(remaining, sizeof(CoordinateChart)), select);
+        } else if constexpr (requires { orbitals.SymmetryLabels(g); }) {
+          charts_[g].emplace(
+              filling, orbitals.SymmetryLabels(g), allocator, active.Span(),
+              ArraySizeAdd(remaining, sizeof(CoordinateChart)), select);
         } else {
           charts_[g].emplace(filling, allocator, active.Span(), remaining,
                              select);
         }
         metadata_ = ArraySizeAdd(metadata_, charts_[g]->MetadataBytes());
         offsets_[g + 1] = ArraySizeAdd(offsets_[g], charts_[g]->Coordinates());
+      }
+      if (domain_ == SCFOrbitalDomain::kDiracStationarity) {
+        for (std::size_t i = 0; i < n_; ++i) {
+          active.Span()[i] = orbitals.SOSCFActive(rank, i);
+        }
       }
       active_ = std::move(active);
     }
@@ -140,6 +278,7 @@ class SCFResponseWorkspace {
   // changes the physical point; failed validation leaves the old point usable.
   template <class Reference>
   void Rebase(const Reference& reference) {
+    ArrayRequire(!linearized_ && !busy_, ArrayErrorCode::kLayout);
     Rebase(
         reference.Frame(), reference.Identity(), reference.Report().rank,
         [&](std::size_t h) { return reference.Coefficients(h); },
@@ -153,6 +292,10 @@ class SCFResponseWorkspace {
   void Rebase(const AOFrame& frame, const BasisDigest& identity,
               std::size_t rank, Coefficients&& coefficients, Density&& density,
               Fock&& fock, Occupation&& occupation) {
+    ArrayRequire(!linearized_ && !busy_, ArrayErrorCode::kLayout);
+    ArrayRequire(generation_ != std::numeric_limits<std::uint64_t>::max(),
+                 ArrayErrorCode::kOverflow);
+    const BusyScope scope(busy_);
     ArrayRequire(frame == frame_ && identity == identity_ && rank == rank_,
                  ArrayErrorCode::kLayout);
     // Read callbacks must be stable, non-mutating borrowed views throughout
@@ -163,12 +306,7 @@ class SCFResponseWorkspace {
         ArrayRequire(!x.IsDistributed() &&
                          std::ranges::equal(x.shape(), std::array{n_, n_}),
                      ArrayErrorCode::kShape);
-        ArrayCheckScratch(storage_.Span(), x);
-        ArrayCheckScratch(active_.Span(), x);
-        ArrayCheckScratch(std::span(this, 1), x);
-        for (std::size_t g = 0; g < groups_; ++g) {
-          ArrayCheckScratch(charts_[g]->Pairs(), x);
-        }
+        ValidateStorage(x);
       }
       SCFCheckHermitian(f);
       const auto group = groups_ == 1 ? 0 : h, row = groups_ == 1 ? h : 0;
@@ -207,7 +345,45 @@ class SCFResponseWorkspace {
       CopyInto(coefficients(h), Matrix(0, h));
       CopyInto(Matrix(3, h), Matrix(1, h));
     }
+    if (frame_.layout == AOFrameLayout::kRkb) {
+      BasisHash hash;
+      hash.Text("autoqc-rkb-response-electronic-frame-v1");
+      for (auto byte : identity_) {
+        hash.Byte(byte);
+      }
+      hash.Word(rank_);
+      for (std::size_t j = 0; j < rank_; ++j) {
+        if (!active_.Span()[j]) {
+          continue;
+        }
+        hash.Word(j);
+        for (std::size_t i = 0; i < n_; ++i) {
+          const auto value = Matrix(0, 0).At({i, j});
+          hash.Word(std::bit_cast<std::uint64_t>(double(std::real(value))));
+          hash.Word(std::bit_cast<std::uint64_t>(double(std::imag(value))));
+        }
+      }
+      electronic_frame_ = hash.Finish();
+    }
     ready_ = true;
+    ++generation_;
+  }
+  // Includes full hidden chart maps when available,not only representative
+  // pairs.
+  template <class... Arrays>
+  void ValidateStorage(const Arrays&... arrays) const {
+    ArrayCheckScratch(storage_.Span(), arrays...);
+    ArrayCheckScratch(active_.Span(), arrays...);
+    ArrayCheckScratch(std::span(this, 1), arrays...);
+    for (std::size_t g = 0; g < groups_; ++g) {
+      if constexpr (requires { charts_[g]->Storage(); }) {
+        for (auto region : charts_[g]->Storage()) {
+          ArrayCheckScratch(region, arrays...);
+        }
+      } else {
+        ArrayCheckScratch(charts_[g]->Pairs(), arrays...);
+      }
+    }
   }
   // Check caller-owned vectors before a numerical backend touches its buffers.
   template <class U>
@@ -216,7 +392,7 @@ class SCFResponseWorkspace {
   }
   void ValidateRotation(NDArray<const T, 1> step,
                         NDArray<T, 3> coefficients) const {
-    ArrayRequire(ready_, ArrayErrorCode::kLayout);
+    ArrayRequire(ready_ && !busy_, ArrayErrorCode::kLayout);
     ArrayRequire(step.Size() == Coordinates() && !step.IsDistributed() &&
                      !coefficients.IsDistributed() &&
                      std::ranges::equal(coefficients.shape(),
@@ -225,13 +401,8 @@ class SCFResponseWorkspace {
     ArrayRequire(
         !coefficients.IsConjugated() && coefficients.IsNonOverlapping(),
         ArrayErrorCode::kLayout);
-    ArrayCheckScratch(storage_.Span(), step, coefficients);
-    ArrayCheckScratch(active_.Span(), step, coefficients);
+    ValidateStorage(step, coefficients);
     ArrayCheckOutput(coefficients, step);
-    ArrayCheckScratch(std::span(this, 1), step, coefficients);
-    for (std::size_t g = 0; g < groups_; ++g) {
-      ArrayCheckScratch(charts_[g]->Pairs(), step, coefficients);
-    }
     for (std::size_t i = 0; i < Coordinates(); ++i) {
       ArrayRequire(
           SolverFinite(step.At({i})) && std::isfinite(std::abs(step.At({i}))),
@@ -253,6 +424,7 @@ class SCFResponseWorkspace {
     }
   }
 
+  ~SCFResponseWorkspace() = default;
   SCFResponseWorkspace(const SCFResponseWorkspace&) = delete;
   SCFResponseWorkspace& operator=(const SCFResponseWorkspace&) = delete;
   std::size_t Rank() const {
@@ -260,7 +432,52 @@ class SCFResponseWorkspace {
   }
   bool Active(std::size_t column) const {
     ArrayRequire(column < n_, ArrayErrorCode::kBounds);
-    return active_.Span()[column] != 0;
+    return domain_ == SCFOrbitalDomain::kDiracStationarity
+               ? column < rank_
+               : active_.Span()[column] != 0;
+  }
+  SCFOrbitalDomain OrbitalDomain() const {
+    return domain_;
+  }
+  const BasisDigest& ElectronicFrameIdentity() const {
+    return electronic_frame_;
+  }
+  SCFStationarityClass StationarityClass() const {
+    if (domain_ == SCFOrbitalDomain::kDiracStationarity) {
+      return SCFStationarityClass::kDiracMinimax;
+    }
+    return frame_.layout != AOFrameLayout::kRkb ||
+                   domain_ == SCFOrbitalDomain::kFrozenElectronic
+               ? SCFStationarityClass::kEnergyMinimum
+               : SCFStationarityClass::kCallerDefined;
+  }
+  bool AllowsMinimumSearch() const {
+    return domain_ != SCFOrbitalDomain::kDiracStationarity &&
+           (frame_.layout != AOFrameLayout::kRkb ||
+            domain_ == SCFOrbitalDomain::kFrozenElectronic);
+  }
+  // Real-coordinate norm fraction involving an electronic/sea pair. Multiplet
+  // and Kramers members have the same branch membership by preparation.
+  double DiracSeaWeight(NDArray<const T, 1> direction) const {
+    ArrayRequire(domain_ == SCFOrbitalDomain::kDiracStationarity &&
+                     !direction.IsDistributed() &&
+                     direction.Size() == Coordinates(),
+                 ArrayErrorCode::kLayout);
+    double total = 0, sea = 0;
+    for (std::size_t g = 0; g < groups_; ++g) {
+      std::size_t k = offsets_[g];
+      for (const auto& pair : charts_[g]->Pairs()) {
+        const auto value = std::norm(direction.At({k++}));
+        ArrayRequire(std::isfinite(value), ArrayErrorCode::kNumeric);
+        total += value;
+        if (active_.Span()[pair[0]] != active_.Span()[pair[1]]) {
+          sea += value;
+        }
+      }
+    }
+    ArrayRequire(std::isfinite(total) && std::isfinite(sea),
+                 ArrayErrorCode::kNumeric);
+    return total > 0 ? sea / total : 0.;
   }
   std::size_t Coordinates() const {
     return offsets_[groups_];
@@ -272,11 +489,11 @@ class SCFResponseWorkspace {
     ArrayRequire(group <= groups_, ArrayErrorCode::kBounds);
     return offsets_[group];
   }
-  const OrbitalChart& Chart(std::size_t group) const& {
+  const CoordinateChart& Chart(std::size_t group) const& {
     ArrayRequire(group < groups_, ArrayErrorCode::kBounds);
     return *charts_[group];
   }
-  const OrbitalChart& Chart(std::size_t) const&& = delete;
+  const CoordinateChart& Chart(std::size_t) const&& = delete;
   const AOFrame& Frame() const {
     return frame_;
   }
@@ -286,6 +503,7 @@ class SCFResponseWorkspace {
   std::size_t Bytes() const {
     return ArraySizeAdd(sizeof(*this), ArraySizeAdd(metadata_, plan_.Bytes()));
   }
+
   // Diagonal of the independent-particle orbital curvature in this chart.
   // Omits dF[dD]; signed values are a preconditioner, not a stability test.
   void OrbitalDiagonalInto(NDArray<double, 1> output) {
@@ -304,7 +522,7 @@ class SCFResponseWorkspace {
                       std::real(f.At({pair[0], pair[0]})));
           }
         }
-        if constexpr (std::same_as<OrbitalChart, SCFKramersOrbitalChart>) {
+        if constexpr (std::same_as<CoordinateChart, SCFKramersOrbitalChart>) {
           const auto other = charts_[g]->RotationPair(k - offsets_[g], 1);
           const auto f = Matrix(1, g);
           value += 2 *
@@ -312,6 +530,13 @@ class SCFResponseWorkspace {
                     charts_[g]->Occupation(0, other[1])) *
                    (std::real(f.At({other[1], other[1]})) -
                     std::real(f.At({other[0], other[0]})));
+        }
+        if constexpr (requires {
+                        charts_[g]->OrbitalCurvature(Group(1, g).AsConst(),
+                                                     k - offsets_[g]);
+                      }) {
+          value = charts_[g]->OrbitalCurvature(Group(1, g).AsConst(),
+                                               k - offsets_[g]);
         }
         ArrayRequire(std::isfinite(value), ArrayErrorCode::kNumeric);
         Part(6)[k++] = T(value);
@@ -346,12 +571,7 @@ class SCFResponseWorkspace {
                                         std::array{channels_, n_, n_}),
                  ArrayErrorCode::kShape);
     ArrayCheckOutput(output, coordinates, physical_fock);
-    ArrayCheckScratch(storage_.Span(), coordinates, physical_fock);
-    ArrayCheckScratch(active_.Span(), coordinates, physical_fock);
-    ArrayCheckScratch(std::span(this, 1), coordinates, physical_fock);
-    for (std::size_t g = 0; g < groups_; ++g) {
-      ArrayCheckScratch(charts_[g]->Pairs(), coordinates, physical_fock);
-    }
+    ValidateStorage(coordinates, physical_fock);
     const auto fock = [&](std::size_t h) {
       const auto slab =
           physical_fock.SliceAxis(0, NDArraySlice::Range(h, h + 1));
@@ -386,12 +606,45 @@ class SCFResponseWorkspace {
   template <class Response>
   void ApplyInto(NDArray<const T, 1> direction, NDArray<T, 1> output,
                  Response&& response) {
+    ArrayRequire(!linearized_, ArrayErrorCode::kLayout);
+    ApplyIntoImpl(direction, output, response);
+  }
+
+ private:
+  class BusyScope {
+   public:
+    explicit BusyScope(bool& busy) : busy_(busy) {
+      ArrayRequire(!busy_, ArrayErrorCode::kLayout);
+      busy_ = true;
+    }
+    ~BusyScope() {
+      busy_ = false;
+    }
+    BusyScope(const BusyScope&) = delete;
+    BusyScope& operator=(const BusyScope&) = delete;
+
+   private:
+    bool& busy_;
+  };
+  template <class Response>
+  void CheckResponse(Response& response) const {
+    if constexpr (requires {
+                    { response.Identity() } -> std::convertible_to<BasisDigest>;
+                  }) {
+      ArrayRequire(response.Identity() == identity_, ArrayErrorCode::kLayout);
+    }
+  }
+  template <class Response>
+  void ApplyIntoImpl(NDArray<const T, 1> direction, NDArray<T, 1> output,
+                     Response& response) {
     CheckOutput(output);
+    const BusyScope scope(busy_);
+    CheckResponse(response);
     ArrayRequire(
         !direction.IsDistributed() && direction.Size() == Coordinates(),
         ArrayErrorCode::kShape);
     ArrayCheckOutput(output, direction);
-    ArrayCheckScratch(storage_.Span(), direction);
+    ValidateStorage(direction);
     for (std::size_t i = 0; i < Coordinates(); ++i) {
       ArrayRequire(SolverFinite(direction.At({i})), ArrayErrorCode::kNumeric);
     }
@@ -411,6 +664,7 @@ class SCFResponseWorkspace {
     std::ranges::fill(Part(3), T(std::numeric_limits<double>::quiet_NaN()));
     response(frame_, NDArray<const T, 3>(Part(2), {channels_, n_, n_}),
              NDArray<T, 3>(Part(3), {channels_, n_, n_}));
+    CheckResponse(response);
     // The callback borrow ended; overwrite dD_AO with the MO Fock response.
     for (std::size_t h = 0; h < channels_; ++h) {
       SCFCheckHermitian(Matrix(3, h).AsConst());
@@ -429,7 +683,6 @@ class SCFResponseWorkspace {
     CopyInto(NDArray<const T, 1>(Part(6), {Coordinates()}), output);
   }
 
- private:
   std::size_t GroupChannels() const {
     return groups_ == 1 ? channels_ : 1;
   }
@@ -445,27 +698,24 @@ class SCFResponseWorkspace {
   }
   template <LapackScalar U>
   void CheckOutput(NDArray<U, 1> output) const {
-    ArrayRequire(ready_, ArrayErrorCode::kLayout);
+    ArrayRequire(ready_ && !busy_, ArrayErrorCode::kLayout);
     ArrayRequire(!output.IsDistributed() && output.Size() == Coordinates(),
                  ArrayErrorCode::kShape);
     ArrayRequire(!output.IsConjugated() && output.IsNonOverlapping(),
                  ArrayErrorCode::kLayout);
-    ArrayCheckScratch(storage_.Span(), output);
-    ArrayCheckScratch(active_.Span(), output);
-    ArrayCheckScratch(std::span(this, 1), output);
-    for (std::size_t g = 0; g < groups_; ++g) {
-      ArrayCheckScratch(charts_[g]->Pairs(), output);
-    }
+    ValidateStorage(output);
   }
   AOFrame frame_;
-  BasisDigest identity_;
+  BasisDigest identity_, electronic_frame_{};
   std::size_t rank_, n_, channels_, groups_, metadata_ = 0;
   std::array<std::size_t, 3> offsets_{};
-  std::array<std::optional<OrbitalChart>, 2> charts_;
+  std::array<std::optional<CoordinateChart>, 2> charts_;
   TensorMemoryPlan<T, 8> plan_;
   Buffer<T> storage_;
   Buffer<std::uint8_t> active_;
-  bool ready_ = false;
+  std::uint64_t generation_ = 0;
+  bool ready_ = false, linearized_ = false, busy_ = false;
+  SCFOrbitalDomain domain_ = SCFOrbitalDomain::kReference;
 };
 
 }  // namespace autoqc

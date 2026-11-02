@@ -1015,8 +1015,9 @@ class StorageTestPath {
   explicit StorageTestPath(const char* key) {
     const auto nonce =
         std::chrono::steady_clock::now().time_since_epoch().count();
-    const auto formatted = msg::format_to_n(path_.data(), path_.size() - 1,
-                                            "storage-{}-{}.h5", key, nonce);
+    const auto formatted = msg::format_to_n(
+        path_.data(), static_cast<std::ptrdiff_t>(path_.size() - 1),
+        "storage-{}-{}.h5", key, nonce);
     *formatted.out = '\0';
     const auto size = formatted.size;
     if (size <= 0 || static_cast<std::size_t>(size) >= path_.size()) {

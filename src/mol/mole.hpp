@@ -164,6 +164,11 @@ class Mole {
   Allocator GetAllocator() const {
     return allocator_;
   }
+  // Descriptor-local payload. Owning Mole numerical allocations use the
+  // shared ResourceOwner budget instead; backing capacity is separate.
+  std::size_t LocalResourceBytes() const {
+    return budget_.Stats().live_bytes;
+  }
   std::shared_ptr<const MoleOwner> ResourceOwner() const {
     return owner_;
   }

@@ -7,10 +7,20 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <span>
+#include <tuple>
 
+#include "hamiltonian.hpp"
+#include "mol/basis.hpp"
+#include "mol/gto_backend.hpp"
+#include "mol/gto_types.hpp"
+#include "mol/mole.hpp"
+#include "scf/jk.hpp"
 #include "scf/x2c.hpp"
+#include "utils/allocator.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/parallel.hpp"
+#include "wavefunction.hpp"
 
 namespace autoqc {
 
@@ -194,9 +204,9 @@ struct X2CSNSO : private X2C1e<options> {
   static_assert(scheme <= SNSOScheme::kRowDependent);
   using Base = X2C1e<options>;
   using Base::kOptions;
+  using Base::kUncontract;
   using Base::MakeFrame;
   using Base::metric_cutoff;
-  using Base::uncontract;
   static constexpr auto kScheme = scheme;
   BasisDigest Identity(const BasisDigest& method) const {
     BasisHash hash;
@@ -232,6 +242,14 @@ struct X2CSNSO : private X2C1e<options> {
                            scratch.Span());
         });
   }
+};
+
+template <SNSOScheme scheme, X2COneBodyOptions options>
+struct TermTraits<OneBody<ElectronSpecies, X2CSNSO<scheme, options>>> {
+  static constexpr bool kValid = true;
+  static constexpr bool kPointGroupScalar = true;
+  using Species = std::tuple<ElectronSpecies>;
+  using Representation = Spinor2C;
 };
 
 }  // namespace autoqc

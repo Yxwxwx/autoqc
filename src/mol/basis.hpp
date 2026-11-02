@@ -653,8 +653,10 @@ class NwchemParser {
             "unsupported BASIS option");
       }
     }
-    Require(representation.has_value(),
-            "BASIS requires explicit SPHERICAL or CARTESIAN");
+    if (!representation) {
+      throw BasisError(file_, line_number_, element_, counts_.shells,
+                       "BASIS requires explicit SPHERICAL or CARTESIAN");
+    }
     Require(!previous || counts_.representation == *representation,
             "mixed angular representations");
     counts_.representation = *representation;

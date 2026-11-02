@@ -4,8 +4,8 @@
 #include <opentrustregion.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
-#include <complex>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -13,9 +13,26 @@
 #include <exception>
 #include <limits>
 #include <memory>
+#include <new>
+#include <optional>
 #include <span>
 #include <type_traits>
 #include <utility>
+
+#include "mol/basis.hpp"
+#include "mol/mole.hpp"
+#include "mol/mole_builder.hpp"
+#include "scf/driver.hpp"
+#include "scf/iteration.hpp"
+#include "scf/mean_field.hpp"
+#include "scf/response.hpp"
+#include "scf/soscf.hpp"
+#include "utils/allocator.hpp"
+#include "utils/blas.hpp"
+#include "utils/lapack.hpp"
+#include "utils/memory_plan.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/solver.hpp"
 
 #if defined(_OPENMP)
 #include <omp.h>
@@ -27,35 +44,48 @@
 namespace autoqc {
 
 // Realification is an isometry for the existing real-coordinate HF gradient.
-template <LapackScalar T>
+template <LapackScalar T, class Chart = SCFOrbitalChart>
 void SCFOpenTrustRegionDecode(std::span<const double> input,
                               NDArray<T, 1> output, bool imaginary = false) {
   const auto n = output.Size();
-  const auto count =
-      ArrayMultiply(n, !std::same_as<T, double> && !imaginary ? 2 : 1);
+  const auto count = ArrayMultiply(
+      n, !std::same_as<T, double> && !kSCFRealCoordinates<Chart> && !imaginary
+             ? 2
+             : 1);
+  ArrayRequire(!imaginary || !kSCFRealCoordinates<Chart>,
+               ArrayErrorCode::kLayout);
   ArrayRequire(input.size() == count, ArrayErrorCode::kShape);
   for (std::size_t k = 0; k < n; ++k) {
     if constexpr (std::same_as<T, double>) {
       output.At({k}) = input[k];
+    } else if constexpr (kSCFRealCoordinates<Chart>) {
+      output.At({k}) = T(input[k]);
     } else {
       output.At({k}) = imaginary ? T(0, input[k]) : T(input[k], input[k + n]);
     }
     ArrayRequire(SolverFinite(output.At({k})), ArrayErrorCode::kNumeric);
   }
 }
-template <LapackScalar T>
+template <LapackScalar T, class Chart = SCFOrbitalChart>
 void SCFOpenTrustRegionEncode(NDArray<const T, 1> input,
                               std::span<double> output,
                               bool imaginary = false) {
   const auto n = input.Size();
-  const auto count =
-      ArrayMultiply(n, !std::same_as<T, double> && !imaginary ? 2 : 1);
+  const auto count = ArrayMultiply(
+      n, !std::same_as<T, double> && !kSCFRealCoordinates<Chart> && !imaginary
+             ? 2
+             : 1);
+  ArrayRequire(!imaginary || !kSCFRealCoordinates<Chart>,
+               ArrayErrorCode::kLayout);
   ArrayRequire(output.size() == count, ArrayErrorCode::kShape);
   for (std::size_t k = 0; k < n; ++k) {
     const auto value = input.At({k});
     ArrayRequire(SolverFinite(value), ArrayErrorCode::kNumeric);
     if constexpr (std::same_as<T, double>) {
       output[k] = value;
+    } else if constexpr (kSCFRealCoordinates<Chart>) {
+      ArrayRequire(value.imag() == 0, ArrayErrorCode::kLayout);
+      output[k] = value.real();
     } else if (imaginary) {
       output[k] = value.imag();
     } else {
@@ -89,6 +119,8 @@ constexpr SCFOpenTrustRegionCapabilities OpenTrustRegionCapabilities() {
 // Fortran/BLAS storage is external; reserve is admission, not a heap bound.
 struct SCFOpenTrustRegionOptions {
   SCFStabilityChannel channel = SCFStabilityChannel::kInternal;
+  SCFSpatialSymmetryDomain spatial_symmetry =
+      SCFSpatialSymmetryDomain::kPreserve;
   double gradient_tolerance = 1e-6, curvature_tolerance = 1e-6,
          residual_tolerance = 1e-8;
   std::size_t max_iterations = 100, max_hessian_calls = 4096;
@@ -97,6 +129,7 @@ struct SCFOpenTrustRegionOptions {
   SCFStabilityOptions PhysicalOptions() const {
     SCFStabilityOptions result;
     result.channel = channel;
+    result.spatial_symmetry = spatial_symmetry;
     result.gradient_tolerance = gradient_tolerance;
     result.curvature_tolerance = curvature_tolerance;
     return result;
@@ -138,7 +171,7 @@ struct SCFOpenTrustRegionReport {
 // This boundary owns only conversion/verification scratch. The physical chart
 // owns dF[dD] scratch. An instance and its borrowed views are exclusive to a
 // call.
-template <LapackScalar T>
+template <LapackScalar T, class CoordinateChart = SCFOrbitalChart>
 class SCFOpenTrustRegionWorkspace {
  public:
   SCFOpenTrustRegionWorkspace(std::size_t coordinates, Allocator allocator,
@@ -167,6 +200,13 @@ class SCFOpenTrustRegionWorkspace {
   SCFOpenTrustRegionReport AnalyzeInto(SCFResponseWorkspace<T, Chart>& physical,
                                        Response&& response,
                                        NDArray<T, 1> mode) {
+    static_assert(kSCFRealCoordinates<Chart> ==
+                  kSCFRealCoordinates<CoordinateChart>);
+    const auto kind = SCFResponseKindOf(response);
+    ArrayRequire(
+        kind != SCFResponseKind::kFixedPointJacobian &&
+            physical.OrbitalDomain() != SCFOrbitalDomain::kDiracStationarity,
+        ArrayErrorCode::kLayout);
     const auto n = space_.StorageElements(1), dimension = space_.Dimension();
     ArrayRequire(physical.Coordinates() == n && mode.Size() == n &&
                      !mode.IsDistributed() && !mode.IsConjugated(),
@@ -182,7 +222,10 @@ class SCFOpenTrustRegionWorkspace {
     result.controlled_bytes = Bytes();
     result.external_reserved_bytes = ExternalBytes();
     auto& report = result.stability;
+    report.domain = SCFPhysicalStabilityDomain(physical, kind);
+    report.domain.real_coordinates = dimension;
     report.channel = options_.channel;
+    report.spatial_symmetry = options_.spatial_symmetry;
     report.eigen.solve.output_valid = false;
     const auto x = Vector(0);
     physical.GradientInto(x);
@@ -197,7 +240,9 @@ class SCFOpenTrustRegionWorkspace {
       return result;
     }
     if (!dimension) {
-      report.status = SCFStabilityStatus::kNoInstabilityFound;
+      report.status = kind == SCFResponseKind::kApproximateHessian
+                          ? SCFStabilityStatus::kInconclusive
+                          : SCFStabilityStatus::kNoInstabilityFound;
       report.eigen.solve.status = SolverStatus::kConverged;
       return result;
     }
@@ -208,8 +253,9 @@ class SCFOpenTrustRegionWorkspace {
     for (std::size_t k = n; k < dimension; ++k) {
       diagonal[k] = diagonal[k - n];
     }
-    using Callback = Context<Chart, std::remove_reference_t<Response>>;
-    Callback context{*this, physical, response};
+    auto linearization = physical.Linearize(response);
+    using Callback = Context<decltype(linearization)>;
+    Callback context{*this, linearization};
     auto settings = stability_settings_init();
     settings.context = &context;
     settings.logger = Callback::Log;
@@ -307,6 +353,9 @@ class SCFOpenTrustRegionWorkspace {
     report.status = eigenvalue < -options_.curvature_tolerance
                         ? SCFStabilityStatus::kUnstable
                         : SCFStabilityStatus::kNoInstabilityFound;
+    if (kind == SCFResponseKind::kApproximateHessian) {
+      report.status = SCFStabilityStatus::kInconclusive;
+    }
     return result;
   }
 
@@ -316,16 +365,16 @@ class SCFOpenTrustRegionWorkspace {
     return {values_.Span().subspan(index * n, n), {n}};
   }
   void Decode(const double* input, NDArray<T, 1> output) const {
-    SCFOpenTrustRegionDecode<T>({input, space_.Dimension()}, output,
-                                IsImaginaryStabilityChannel(options_.channel));
+    SCFOpenTrustRegionDecode<T, CoordinateChart>(
+        {input, space_.Dimension()}, output,
+        IsImaginaryStabilityChannel(options_.channel));
   }
 
-  template <class Chart, class Response>
+  template <class Response>
   struct Context {
     SCFOpenTrustRegionWorkspace& workspace;
-    SCFResponseWorkspace<T, Chart>& physical;
     Response& response;
-    std::exception_ptr error{};
+    std::exception_ptr error = nullptr;
     std::size_t calls = 0;
     bool limited = false;
     static c_int Apply(const double* input, double* output,
@@ -339,8 +388,8 @@ class SCFOpenTrustRegionWorkspace {
         ++self.calls;
         const auto x = self.workspace.Vector(0), y = self.workspace.Vector(1);
         self.workspace.Decode(input, x);
-        self.physical.ApplyInto(x.AsConst(), y, self.response);
-        SCFOpenTrustRegionEncode<T>(
+        self.response(x.AsConst(), y);
+        SCFOpenTrustRegionEncode<T, CoordinateChart>(
             y.AsConst(), {output, self.workspace.space_.Dimension()},
             IsImaginaryStabilityChannel(self.workspace.options_.channel));
         return 0;
@@ -354,17 +403,21 @@ class SCFOpenTrustRegionWorkspace {
       SCFOpenTrustRegionLog(message, self.error);
     }
   };
-  SCFStabilitySpace<T> space_;
+  SCFStabilitySpace<T, CoordinateChart> space_;
   SCFOpenTrustRegionOptions options_;
   Buffer<T> values_;
   Buffer<double> real_;
 };
 
-template <class Method, class... OneBody>
+template <class Method, class... OneBody, LapackScalar T>
+  requires(
+      requires { requires std::same_as<T, typename Method::Scalar>; } ||
+      requires(const Method& method) {
+        { method.Run() } -> std::same_as<SCFResult<T>>;
+      })
 SCFOpenTrustRegionReport AnalyzeOpenTrustRegionStability(
-    const Method& method, const SCFResult<typename Method::Scalar>& reference,
+    const Method& method, const SCFResult<T>& reference,
     SCFOpenTrustRegionOptions options = {}, const OneBody&... hamiltonian) {
-  using T = typename Method::Scalar;
   options.ValidateExecution();
   options.Validate(0);
   return WithSCFPhysicalResponse(
@@ -373,12 +426,21 @@ SCFOpenTrustRegionReport AnalyzeOpenTrustRegionStability(
         const auto n = physical.Coordinates();
         const auto bytes = ArrayMultiply(n, sizeof(T));
         ArrayRequire(bytes <= available, ArrayErrorCode::kWorkspace);
-        SCFOpenTrustRegionWorkspace<T> workspace(
+        using Chart =
+            typename std::remove_cvref_t<decltype(physical)>::OrbitalChart;
+        SCFOpenTrustRegionWorkspace<T, Chart> workspace(
             n, reference.Molecule().GetAllocator(), options, available - bytes);
         auto mode =
             AllocateSolverBuffer<T>(reference.Molecule().GetAllocator(), n);
-        return workspace.AnalyzeInto(physical, response,
-                                     NDArray<T, 1>(mode.Span(), {n}));
+        auto result = workspace.AnalyzeInto(physical, response,
+                                            NDArray<T, 1>(mode.Span(), {n}));
+        result.stability.domain = SCFPhysicalStabilityDomain(
+            physical, SCFResponseKindOf(response),
+            SCFSelectedStabilityDomain<Method, Chart>(
+                reference, options.PhysicalOptions()));
+        result.stability.domain.real_coordinates =
+            SCFStabilitySpace<T, Chart>(n, options.channel).Dimension();
+        return result;
       },
       options.PhysicalOptions(), kMaxAllocation, hamiltonian...);
 }
@@ -550,6 +612,7 @@ class SCFOpenTrustRegionOptimizerWorkspace {
     report.otr_backend_info =
         solver(Callbacks::Update, Callbacks::Trial,
                static_cast<c_int>(space_.Dimension()), &settings, &status);
+    context.linearization.reset();
     Restore(state, effective);
     Rebase(state);
     if (context.error) {
@@ -589,6 +652,13 @@ class SCFOpenTrustRegionOptimizerWorkspace {
   }
   template <class... Arrays>
   void CheckMemory(SCFStateView<T> state, const Arrays&... arrays) const {
+    physical_.ValidateStorage(
+        arrays..., NDArray<const T, 1>(state.density, {state.density.size()}),
+        NDArray<const T, 1>(state.fock, {state.fock.size()}),
+        NDArray<const T, 1>(state.coefficients, {state.coefficients.size()}),
+        NDArray<const double, 1>(state.energies, {state.energies.size()}),
+        NDArray<const double, 1>(state.occupations,
+                                 {state.occupations.size()}));
     for (auto region :
          {std::as_bytes(storage_.Span()), std::as_bytes(std::span(this, 1))}) {
       ArrayCheckScratch(region, arrays...);
@@ -645,18 +715,24 @@ class SCFOpenTrustRegionOptimizerWorkspace {
     Response& response;
     SCFReport& report;
     double base_energy, base_norm;
-    std::exception_ptr error{};
+    std::exception_ptr error = nullptr;
     bool initialized = false, limited = false;
+    std::optional<typename SCFResponseWorkspace<
+        T, Chart>::template Linearization<Response>>
+        linearization{};
     template <class Action>
     c_int Guard(Action&& action) noexcept {
       try {
         return action();
       } catch (...) {
         error = std::current_exception();
-        work.Restore(state, effective);
+        linearization.reset();
         try {
+          work.Restore(state, effective);
           work.Rebase(state);
         } catch (...) {
+          // Preserve the original callback failure; this Run is invalid.
+          return 1;
         }
         return 1;
       }
@@ -666,8 +742,8 @@ class SCFOpenTrustRegionOptimizerWorkspace {
         limited = true;
         return false;
       }
-      SCFOpenTrustRegionDecode<T>({step, work.space_.Dimension()},
-                                  work.Vector(0));
+      SCFOpenTrustRegionDecode<T, Chart>({step, work.space_.Dimension()},
+                                         work.Vector(0));
       work.physical_.RotateInto(
           work.Vector(0).AsConst(),
           NDArray<T, 3>(state.coefficients,
@@ -691,12 +767,13 @@ class SCFOpenTrustRegionOptimizerWorkspace {
           return 1;
         }
         ++self.report.newton_hessian_calls;
-        SCFOpenTrustRegionDecode<T>({x, self.work.space_.Dimension()},
-                                    self.work.Vector(0));
-        self.work.physical_.ApplyInto(self.work.Vector(0).AsConst(),
-                                      self.work.Vector(2), self.response);
-        SCFOpenTrustRegionEncode<T>(self.work.Vector(2).AsConst(),
-                                    {y, self.work.space_.Dimension()});
+        SCFOpenTrustRegionDecode<T, Chart>({x, self.work.space_.Dimension()},
+                                           self.work.Vector(0));
+        ArrayRequire(self.linearization.has_value(), ArrayErrorCode::kLayout);
+        (*self.linearization)(self.work.Vector(0).AsConst(),
+                              self.work.Vector(2));
+        SCFOpenTrustRegionEncode<T, Chart>(self.work.Vector(2).AsConst(),
+                                           {y, self.work.space_.Dimension()});
         return 0;
       });
     }
@@ -726,6 +803,7 @@ class SCFOpenTrustRegionOptimizerWorkspace {
           if (!self.Evaluate(step, *value)) {
             return 1;
           }
+          self.linearization.reset();
           self.work.Rebase(self.state);
           self.work.physical_.GradientInto(self.work.Vector(1));
           const auto norm = self.work.space_.Norm(self.work.Vector(1));
@@ -755,14 +833,17 @@ class SCFOpenTrustRegionOptimizerWorkspace {
           *value = self.base_energy;
         }
         self.report.newton_gradient_norm = self.base_norm;
-        SCFOpenTrustRegionEncode<T>(self.work.Vector(1).AsConst(),
-                                    {gradient, self.work.space_.Dimension()});
+        SCFOpenTrustRegionEncode<T, Chart>(
+            self.work.Vector(1).AsConst(),
+            {gradient, self.work.space_.Dimension()});
         const auto n = self.work.physical_.Coordinates();
         self.work.physical_.OrbitalDiagonalInto(
             NDArray<double, 1>({diagonal, n}, {n}));
         for (std::size_t k = n; k < self.work.space_.Dimension(); ++k) {
           diagonal[k] = diagonal[k - n];
         }
+        self.linearization.emplace(
+            self.work.physical_.Linearize(self.response));
         *hessian = Hessian;
         return 0;
       });
@@ -773,7 +854,7 @@ class SCFOpenTrustRegionOptimizerWorkspace {
     }
   };
   SCFResponseWorkspace<T, Chart> physical_;
-  NDArraySpace<T, double> space_;
+  SCFCoordinateSpace<T, Chart> space_;
   SCFOpenTrustRegionOptimizerOptions options_;
   std::size_t n_, channels_;
   TensorMemoryPlan<T, 2> memory_;
@@ -788,7 +869,7 @@ class SCFOpenTrustRegion {
   explicit SCFOpenTrustRegion(const Mole& molecule,
                               SCFOpenTrustRegionOptimizerOptions options = {})
       : owner_(molecule.ResourceOwner()), options_(options) {
-    ArrayRequire(bool(owner_), ArrayErrorCode::kLayout);
+    ArrayRequire(static_cast<bool>(owner_), ArrayErrorCode::kLayout);
     options_.Validate(0);
   }
   template <LapackScalar T, class Orbitals, class Iterate>

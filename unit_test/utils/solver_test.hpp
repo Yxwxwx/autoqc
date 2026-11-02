@@ -6,7 +6,6 @@
 #include <cmath>
 #include <cstddef>
 #include <span>
-#include <type_traits>
 
 #include "utils/allocator.hpp"
 #include "utils/ndarray.hpp"

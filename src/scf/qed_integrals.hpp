@@ -7,15 +7,16 @@
 #include <complex>
 #include <cstddef>
 #include <limits>
-#include <memory_resource>
 #include <new>
 #include <numbers>
-#include <ranges>
 #include <span>
 #include <utility>
 #include <vector>
 
+#include "mol/basis.hpp"
+#include "mol/gto_backend.hpp"
 #include "mol/gto_types.hpp"
+#include "mol/mole.hpp"
 #include "scf/jk.hpp"
 #include "scf/qed.hpp"
 #include "utils/allocator.hpp"
@@ -41,10 +42,11 @@ class QEDIntegralGrid {
                      polar_nodes > 0 &&
                      nucleus.model <= NuclearModel::kGaussian,
                  ArrayErrorCode::kNumeric);
-    for (auto value : center_)
+    for (auto value : center_) {
       ArrayRequire(
           std::isfinite(value) && std::isfinite(std::abs(value) + radius),
           ArrayErrorCode::kNumeric);
+    }
     ArrayRequire(nucleus.model == NuclearModel::kPoint
                      ? nucleus.zeta == 0
                      : std::isfinite(nucleus.zeta) && nucleus.zeta > 0,
@@ -72,10 +74,11 @@ class QEDIntegralGrid {
       const auto rule = Legendre(polar_nodes, i);
       const auto sine = std::sqrt(1 - rule[0] * rule[0]);
       for (std::size_t j = 0; j < azimuths; ++j) {
-        const auto phi = 2 * std::numbers::pi * j / azimuths;
+        const auto phi = 2 * std::numbers::pi * static_cast<double>(j) /
+                         static_cast<double>(azimuths);
         angular_.Span()[i * azimuths + j] = {
             {sine * std::cos(phi), sine * std::sin(phi), rule[0]},
-            rule[1] * 2 * std::numbers::pi / azimuths};
+            rule[1] * 2 * std::numbers::pi / static_cast<double>(azimuths)};
       }
     }
   }
@@ -118,13 +121,15 @@ class QEDIntegralGrid {
     ArrayCheckScratch(radial_.Span(), output);
     ArrayCheckScratch(angular_.Span(), output);
     ArrayCheckScratch(std::span(this, 1), output);
-    for (const auto& position : {bra_center, ket_center})
-      for (std::size_t axis = 0; axis < 3; ++axis)
+    for (const auto& position : {bra_center, ket_center}) {
+      for (std::size_t axis = 0; axis < 3; ++axis) {
         ArrayRequire(
             std::isfinite(position[axis]) &&
                 std::isfinite(std::abs(center_[axis] - position[axis]) +
                               radius_),
             ArrayErrorCode::kNumeric);
+      }
+    }
     const NDArray<Complex, 3> left(workspace.first(8 * nb), {4, 2, nb}),
         right(workspace.subspan(8 * nb, 8 * nk), {4, 2, nk});
     for (const auto& values : {left, right}) {
@@ -158,9 +163,10 @@ class QEDIntegralGrid {
                   weight *
                   (std::conj(left.At({block, 0, p})) * right.At({block, 0, q}) +
                    std::conj(left.At({block, 1, p})) * right.At({block, 1, q}));
-              for (std::size_t term = 0; term < 3; ++term)
+              for (std::size_t term = 0; term < 3; ++term) {
                 output.At({term, block * nb + p, block * nk + q}) +=
                     scalar[term] * dot;
+              }
               const auto other = 1 - block;
               const auto pauli =
                   std::conj(left.At({block, 0, p})) *
@@ -176,14 +182,16 @@ class QEDIntegralGrid {
         }
       }
     }
-    for (std::size_t term = 0; term < 4; ++term)
-      for (std::size_t p = 0; p < 2 * nb; ++p)
+    for (std::size_t term = 0; term < 4; ++term) {
+      for (std::size_t p = 0; p < 2 * nb; ++p) {
         for (std::size_t q = 0; q < 2 * nk; ++q) {
           const auto value = output.At({term, p, q});
           ArrayRequire(
               std::isfinite(value.real()) && std::isfinite(value.imag()),
               ArrayErrorCode::kNumeric);
         }
+      }
+    }
   }
 
  private:
@@ -198,8 +206,9 @@ class QEDIntegralGrid {
   template <class T>
   static Buffer<T> Allocate(Allocator allocator, std::size_t size) {
     auto result = Buffer<T>::Create(allocator, size);
-    if (!result)
+    if (!result) {
       throw std::bad_alloc();
+    }
     return std::move(result).Value();
   }
   static std::array<double, 2> Legendre(std::size_t nodes, std::size_t index) {
@@ -214,10 +223,11 @@ class QEDIntegralGrid {
       }
       const auto derivative = nodes * (x * p - old) / (x * x - 1);
       const auto change = p / derivative;
-      if (std::abs(change) < 4 * std::numeric_limits<long double>::epsilon())
+      if (std::abs(change) < 4 * std::numeric_limits<long double>::epsilon()) {
         return {
             static_cast<double>(x),
             static_cast<double>(2 / ((1 - x * x) * derivative * derivative))};
+      }
       x -= change;
     }
     throw ArrayError(ArrayErrorCode::kNumeric);
@@ -272,8 +282,9 @@ inline AOFrame QEDOneBodyInto(
                  ArrayErrorCode::kShape);
     ArrayCheckOutput(output);
     CheckJKMoleculeOutput(molecule, output);
-    for (std::size_t j = 0; j < i; ++j)
+    for (std::size_t j = 0; j < i; ++j) {
       ArrayCheckOutput(output, outputs[j]);
+    }
   }
   const auto limit = std::min(byte_limit, MoleMemoryBytes(molecule.max_memory));
   const auto fixed = ArraySizeAdd(
@@ -298,9 +309,11 @@ inline AOFrame QEDOneBodyInto(
                    view.electrons == molecule.electrons,
                ArrayErrorCode::kLayout);
   // Check every source before expensive quadrature, including light nuclei.
-  for (const auto& nucleus : view.centers)
-    if (nucleus.charge != 0)
+  for (const auto& nucleus : view.centers) {
+    if (nucleus.charge != 0) {
       (void)QEDRadialPotential(nucleus.charge, light_speed);
+    }
+  }
   PmrResource metadata(resource);
   std::pmr::vector<GtoSpinorShellValues> shells(&metadata);
   shells.reserve(view.layout.shells.size());
@@ -319,8 +332,9 @@ inline AOFrame QEDOneBodyInto(
   auto scratch = GtoAllocate<C>(resource, ArrayMultiply(16, largest));
   std::ranges::fill(prepared.Span(), C{});
   for (const auto& nucleus : view.centers) {
-    if (nucleus.charge == 0)
+    if (nucleus.charge == 0) {
       continue;
+    }
     ArrayRequire(
         grid_bytes <= ArraySizeAdd(available(), sizeof(QEDIntegralGrid)),
         ArrayErrorCode::kWorkspace);
@@ -338,26 +352,31 @@ inline AOFrame QEDOneBodyInto(
                                  {4, 2 * na, 2 * nb});
         grid.ShellPairInto(shells[a], view.centers[ca].position, shells[b],
                            view.centers[cb].position, pair, scratch.Span());
-        for (std::size_t t = 0; t < 4; ++t)
-          for (std::size_t p = 0; p < 2 * na; ++p)
+        for (std::size_t t = 0; t < 4; ++t) {
+          for (std::size_t p = 0; p < 2 * na; ++p) {
             for (std::size_t q = 0; q < 2 * nb; ++q) {
               const auto row = offsets[a] + p % na + n * (p / na);
               const auto col = offsets[b] + q % nb + n * (q / nb);
               const auto value = pair.At({t, p, q});
               prepared.Span()[t * square + row * m + col] += value;
-              if (a != b)
+              if (a != b) {
                 prepared.Span()[t * square + col * m + row] += std::conj(value);
+              }
             }
+          }
+        }
       }
     }
   }
-  for (auto value : prepared.Span())
+  for (auto value : prepared.Span()) {
     ArrayRequire(std::isfinite(value.real()) && std::isfinite(value.imag()),
                  ArrayErrorCode::kNumeric);
-  for (std::size_t t = 0; t < 4; ++t)
+  }
+  for (std::size_t t = 0; t < 4; ++t) {
     CopyInto(NDArray<const C, 2>(prepared.Span().subspan(t * square, square),
                                  {m, m}),
              outputs[t]);
+  }
   return frame;
 }
 }  // namespace autoqc

@@ -371,6 +371,15 @@ GHF 需要复数密度，包含非 Hermitian 自旋交叉块。DHF 的准备回�
 
 与自定义优化器组合时，NR 调用 `RunWithOptimizer(optimizer, one_body, prepare)`，
 DHF 调用 `RunWithOptimizer(optimizer, prepare)`；内部响应使用同一个 provider。
+H/W 绑定同样公开 `problem.RunWithJK(prepare)` 和
+`problem.RunWithOptimizer(optimizer,prepare)`，完整 H 的 metric/core/常数和身份
+继续生效。组合 DHF 的 prepare 在相同位置接收实际 model，而不是默认单位权重的
+RkbHamiltonian；用 `actual_model.WithJK(...)` 可直接复用带权 RKB plan/workspace。
+原生 DHF 也接受 `RunWithJK(prepare,model)` 及
+`RunWithOptimizer(optimizer,model,prepare)`。NR/native2C 的 provider 返回未缩放
+Coulomb；RKB 的 provider 返回当前模型的完整物理 J/K。权重只能施加一次，
+不能将裸 RKB 核或单位系数结果冒充实际模型。KR 沿用六参数准备回调，在其中
+显式借用当前 model 准备 2C/RKB J/K。
 独立 `WithResponse` 目前仍按方法的内置精确 JK 设置重新准备，不保留该次 Run 的 provider。
 尚无保存任意近似 provider 的通用身份/重启协议，也未将此入口包装为 `WithJK(provider)`。
 
@@ -492,6 +501,21 @@ autoqc::msg::println("atomic E = {:.12f}", result.Report().energy);
 仍为完整 Dirac–Coulomb。它们不再接收运行时 `DiracOptions`，与分子 DHF/X2C
 一致。SCF 阈值、JK 策略、扇区占据和资源预算仍是数值准备期参数。
 
+这些原子工具也接受显式组合的 `Hamiltonian<Terms...>`。NR 用
+`MakeAtomicReference(atom,request,h,options={},algorithm=kInCore)`；4C 用
+`MakeAtomicDiracReference(atom,populations,request,h,options={},algorithm=kInCore)`，
+其中 populations 可省略以采用中性配置。显式资源的 WithAtomicDiracReference
+同样支持 H，callback 的 problem 包含实际经典常数；能量修正仍在返回 report 中
+独立表示。旧 token 接口和默认身份保留。
+
+新组合从实际 H 准备 metric/core、JK 权重、常数和 source identity；单电子仍
+省去自场。重用原分数占据/径向引擎，不把球平均密度称为单一 Slater determinant。
+准备期验证 S/H 的角向块：同一 l 或 (l,j,kappa) 内磁分量相同，跨扇区为零。
+比较在原径向 metric 均衡后使用 `1e-11*max(1,|actual|,|expected|)`，不修改输入。
+非球对称或宇称不相容项会失败，不通过平均制造合法性。支持范围仍为 NR 中性
+占据表和 RKB 显式配置；原子初猜与 AMF 的默认参考各自独立，不自动继承调用方
+另一个模型。libcint Breit 的外部临时分配仍需显式 kAllowExternal。
+
 调用者可先用 `BuildAtomicProblem` 构造孤立中心；接口要求一个全电子核且电子数大于零，
 当前不处理 ECP/ghost。返回 `SCFResult` 保留 Mole 和数值结果的共享所有权。
 相同 Hamiltonian、基组、核模型和占据配置可以共享结果；不同模型的结果各有科学身份。
@@ -581,11 +605,17 @@ RKB 项表。默认类型为完整 Breit；不再通过可写 `interaction` 字�
 保留参考结果的共享所有权，求出 U、C2、D2，以及 hMMF=U†F4U−Gnr[D2]。
 `X2CHF(mol).Run(model)` 使用普通精确 2C JK；不会在每次 Run 中重新求 4C SCF。
 `model.Density()`、`Coefficients()`、`Decoupling()` 返回借用视图，须保持 model 存活。
+对 canonical 双群参考，准备按实际能谱选择完整电子支，显式打包非连续列，
+occupation 同步选列；已有全局排序参考保留连续视图。新增瞬时 payload 为
+`n2c*sizeof(size_t)+2*n2c²*sizeof(complex<double>)`，由参考 Mole 的资源计费，
+不假设“后半列”在所有表示中都是电子支。
 
 标量偏移 ½Tr(D2 Gnr−D4 G4) 通过 `EnergyOffset()` 单独提供，Driver 将它写入
 报告的 `energy_correction`；`variational_energy` 保留未加该常数的能量。该常数
 不改变 Fock/梯度，不能省略后仅凭正确轨道谱宣称总能量一致。模型身份包含参考身份、
 准备矩阵和偏移；核模型、光速及相互作用由输入 4C 结果确定。
+组合入口的 4C 参考若含额外常数，也会通过参考总能量与核排斥加电子迹能量之差
+保存在冻结偏移中。它不作为第二份核排斥或密度依赖势加入。
 
 当前准备保留完整 4C 结果，并持有 6n² 个复数元素（n 为 2C AO 数），均来自
 参考 Mole 的显式 allocator；JK/解耦临时工作区在准备后释放，第三方内存另计。
@@ -783,7 +813,13 @@ KRHF 仍检查时间反演和配对。改变 AO 归一化不会单独造成删�
 支持 Fock damping，level shift 仅作用于电子分支虚轨道。
 
 结果的完整 C/能谱包含未占据的 Dirac sea。`ElectronicOrbitals(result)` 只返回
-电子列及其能量/0或1占据、AO frame、Hamiltonian 与数值表示指纹；后续轨道优化
+电子列及其能量/0或1占据、AO frame、Hamiltonian 与数值表示指纹。它要求能谱
+全局排序、电子列连续；canonical 双群顺序不一定满足这个借用条件。
+`ElectronicOrbitalsInto(result, C, energies, occupations, columns)` 则显式将
+电子支写入调用方的 `[n,n/2]` complex 矩阵和三个 `n/2` 长度数组，返回同一种
+借用视图。`columns` 是原始列号；形状、alias、分支与有限值在数值输出前预检，
+索引 scratch 可在失败时改变。不隐藏分配，源结果或目标 buffers 必须覆盖视图
+的使用期。后续轨道优化
 不能把完整结果中所有 `occ==0` 的列当电子虚轨道。该视图借用 result，禁止从
 临时 result 取得。指纹标识存储的投影表示，不承诺退化子空间内 gauge 不变。
 当前 `gradient_norm` 是正交坐标中完整 `FDS-SDF` 的 Frobenius 固定点误差，
@@ -1162,6 +1198,17 @@ OAO 密度为 `Y D Y†`、Fock 为 `X† F X`，仍有 `Tr(D_OAO)=Tr(DS)`。
 不把它们偷偷投影到本次子空间。下一宏步重新更新真实谱和物理收敛判据。
 数值临时量复用已有 plan，复制的占据描述另计准备预算；SMH 关闭时保留
 普通 DHF workspace 容量。
+
+H/W 组合入口为 `Method<H,W>::Bind(h,mf).RunWithSMH(options,start_cycle)`；
+NR、scalar/native X2C 和 RKB 使用各自原生宏迭代。SMH 的中心化学硬度模型
+不读取真实 ERI；构造 `SMHSpatialModel` 时可在 `small_component_scale` 后传入
+有限的 `interaction_scale`（默认 1），同时缩放辅助 γᴶ/γᴷ，不改变 AOFrame、
+`Bytes()` 或执行 scratch。组合入口从 H 取得总 Coulomb 系数；未提供 coupling
+接口的原生模型默认使用 1。
+允许零或负系数；这不保证辅助模型能加速收敛。Gaunt/Breit 不进入这个近似
+密度响应，而保留于每次微迭代的物理 Fock 锚点；下一宏步重建完整带权磁势。
+一体项和显式常数仍属于原物理目标，最终收敛判断使用完整物理 Fock/能量。
+SMH 不是精确 Hessian，也不改变既有电子支、Kramers、预算和失败回退协议。
 
 ROHF 使用 `SMHMicroWorkspace<double,false,true>`：两组物理 spin Fock/密度和
 一套严格相同的 C。每次调用复制当前两行 0/1 占据到准备好的缓冲，检查数目及
@@ -1595,6 +1642,33 @@ KR 约束响应同样使用独立 chart，不对动态 no-pair projector 求导�
 
 ### 普通用户的稳定性入口
 
+H/W 绑定使用 `problem.Stability(options={})`、`problem.StableOPT(options={})`，
+需包含 `scf/newton.hpp`，例如 `examples/scf_composition.cpp`。两者转发相同的
+完整 Hamiltonian 给原有 backend，使用其最近一次结果，不自动先 Run。
+原 backend 与 H 都须存活；H 参数变化使旧结果失效。分析结果持有原结果的
+共享所有权；StableOPT 保留最后已接受状态并恢复原初猜，不修改旧结果快照。
+内部、RHF spin-breaking 诊断及其轨道图沿用下述契约。显式跨方法绑定入口为
+`problem.Stability(target)`、`problem.StableOPT(target)`，支持 RHF→UHF、
+UHF→GHF、RHF→ComplexRHF、ROHF→UHF 和 KR→X2CHF/DHF；target 也是
+`Method<H,W>::Bind(h,backend)` 产生的绑定对象。两边的算符 identity 必须
+一致，实际 Mole/frame/占据限制仍检查；不同物理 H 不做自动转换。
+默认重载选择相应外部通道，显式 options 不被覆盖；不得把内部或一个外部
+通道的结果当作所有变分方向的稳定认证。
+
+`SCFReferenceModels` 仅在同步释放期间借用两侧模型，先检查中性 identity，
+源分析和目标重新 SCF 分别使用其对应的完整模型；不伪造 identity 或重解释
+存储。转换仍由原 EmbedReference 函数完成，实际转换结果有独立数值所有权。
+KR→DHF 保留新组合的带权 4C 模型；旧原生 Dirac 入口保持原类型策略行为。
+StableOPT 仅发布已接受的目标解，保留源最近结果和旧快照；拒绝或异常后恢复
+初猜并保留最后已接受状态，不承诺回滚此前已接受的整个优化过程。
+同一 backend 的绑定共享状态，不可并发操作。
+
+`SCFClassicalEnergy(molecule,model)` 是宏迭代和下降步共享的模型常数查询：
+组合 H 中的显式 `ScalarEnergy` 原样保留；缺少 `ClampedNucleiEnergy` 时不添加
+核排斥。原生未装饰模型仍默认核排斥。密度相关能量从实际 hcore 和物理响应
+计算；MMF/Visscher 等 energy-only 修正保持原有 `VariationalEnergy()` 边界。
+常数平移不应改变下降步、曲率或轨道收敛，不能在试探函数中偷偷换回默认模型。
+
 ```cpp
 #include "scf/newton.hpp"
 #include "scf/uhf.hpp"
@@ -1875,11 +1949,30 @@ SOSCF/AH/TRAH 的试探步接受和预测/实际下降量使用未修正变分�
 复用。低层 Fock builder 可提供 `EnergyCorrection(state)->optional<double>`，
 `nullopt` 表示没有修正；该回调须遵循迭代无分配契约。
 
-能量模型进入科学身份。修正模型使用 checkpoint schema3，`scf_report` 保存
+能量模型进入科学身份。RKB 修正模型使用 checkpoint schema3，`scf_report` 保存
 总能量，`scf_energy_correction` 保存 `[correction, variational_energy]`。重启读取
 和校验模型，重新构造 Fock 和修正；模型不一致拒绝。未修正 NR/RKB 的 schema1/2
 保持不变。专家直接构造 `SCFRestart` 时需传最后的 `energy_corrected=true`；
-普通 `LoadSCFCheckpoint(method,...)` 自动取得该选项。
+普通 `LoadSCFCheckpoint(method,...)` 自动取得该选项。native 2C MMF 等非 RKB
+修正使用 schema4，仍有14个 dataset，并显式保存实际 frame 与两项修正数据；
+旧 schema1/2/3 的格式与读取规则不变。无目标的轨道发现支持四种 schema，
+schema4 不被误判为 RKB。文件不是任意 C++ provider 的序列化；MMF 等冻结
+Hamiltonian 仍须由调用方提供匹配模型，restart 重新计算物理 Fock 和修正。
+
+H/W 绑定提供 `WithInitialGuess(kind_or_orbitals)`、`WithInitialDensity(...)`、
+`WithRestart(snapshot)`；它们配置原 backend 并返回只含借用引用的绑定副本。
+内建 kind 仍使用原有原子/MINAO/Hückel/SAP 算法；投影允许不同基组及 H，
+精确 restart 则匹配完整 Identity/frame，不能用数值尺寸相同来放宽。
+`Frame()`、`Identity()`、`Channels()`、`Molecule()`、`HasEnergyCorrection()`
+在首次 Run 前即可查询模型元数据，不隐式 Run/I/O；KR 不依赖上一次计算的 frame。
+`Molecule()` 返回借用引用，其 backend 必须存活。
+
+显式包含 `scf/checkpoint.hpp` 后，可用 `SaveSCFCheckpoint(result,directory)`、
+`LoadSCFCheckpoint(problem,path)` 和 `LoadSCFOrbitals(problem,path)`，再将返回
+对象交给绑定的 restart/初猜入口。SCFRestart 是拥有密度（可选轨道）的快照，
+不会把文件中的 Fock 作为已经收敛的新结果。源快照或文件销毁后，已配置的初始
+密度仍由 backend 拥有。示例 `examples/scf_composition.cpp` 仅在显式提供目录
+参数时执行文件 I/O。
 
 ## S 度量目标子空间投影
 
@@ -2972,3 +3065,163 @@ Hückel/modified Hückel 和默认 X2CAMF/corr 所需的同中心原子参考若
 不自动改用其他初猜。
 这不是 ECP 支持或无声选择原子参考基组。相关核源/AO 身份与完整分子输入 schema 3
 见 `docs/mol.md`；支持组合以实际验证报告为准。
+
+
+通过 `Method<H,W,S>` 绑定的普通群和双群参考可显式释放到同物理 H/AO frame
+的 NoSym 或固定轴子群目标：`target.EmbedReference(source, result)` 运输实际列/占据/gauge，
+`source.Stability(target)` 和 `source.StableOPT(target)` 使用运输后的目标切空间。
+KR 目标保持 TR，general 目标允许破 TR；RKB 恢复海/电子顺序。源结果不被
+重新标记或修改，目标只发布接受的解。接口、支持边界和内存合同见
+[显式释放到 NoSym 工作空间](point_group.md#显式释放到-nosym-工作空间)。
+固定轴子群会重新构造实际 row/copy/TR gauge，详见 point_group.md。
+任意旋转轴/一般工作群识别与同一受约束绑定的隐式释放仍未完成。
+
+## 稳定性实际求和域与 Dirac 驻点诊断
+
+`SCFStabilityOptions::orbitals` 默认 `kReference`，保持原轨道 policy。
+RKB 正常电子参考被明确报告为 `kFrozenElectronic`：固定当前电子子空间，
+只含电子占据—虚轨道旋转。新增 `kDiracStationarity` 使用同一个 chart、
+物理 JK response 和工作区，加入电子—海态旋转；海态占据仍为0。仅接受
+完整 rank 的 complex RKB 参考及 internal 通道；native 2C、非相对论及
+不兼容 frame 在数值执行前拒绝。空间群、multiplet 与 Kramers 约束继续
+由实际 policy 实施，不按数组长度推断电子分支，也不假设 canonical 排序
+中的电子列连续。
+
+```cpp
+#include "scf/dhf.hpp"
+#include "scf/newton.hpp"
+autoqc::DHF<> mf(mol);
+const auto reference = mf.Run();
+autoqc::SCFStabilityOptions options;
+options.orbitals = autoqc::SCFOrbitalDomain::kDiracStationarity;
+const auto diagnostic = mf.Stability(options);
+autoqc::msg::println("Dirac curvature = {}", diagnostic.step.stability.root.value);
+```
+
+完整 Dirac 能量是 minimax 驻点问题。带海态方向的已验证负曲率报告
+`kDiracSaddle`，`dirac_sea_weight` 是所选规范坐标中跨电子/海态 pair 的
+实坐标范数比例，不是海态粒子数或物理概率。该诊断返回未位移的 C/D，
+不调用试探能量，不发布新的 latest result。`StableOPT` 以及低层
+`DescendInto` 拒绝完整 Dirac 域：普通下降不能当作 branch-aware minimax
+优化器。后者仍未实现。冻结电子域的默认优化与稳定性流程不变。
+
+`SCFStabilityReport::domain` 记录实际轨道域、驻点类型、导数类型、retained
+rank、活动轨道数、实坐标维数、来源/工作群 convention，以及所选 chart
+是否允许空间、spin、时间反演破缺。`constraints_verified=true` 表示高层
+已从实际 W/chart 确定这些限制；低层专家接口默认没有这项证明。
+`within_selected_symmetry` 只证明在所选工作群内诊断。显式子群转换保留来源
+群，并报告相对于它释放的空间限制；没有诊断所选域以外的方向。UHF 的
+spin 标志表示允许独立 alpha/beta 轨道，不表示已释放固定 Sz；KR/multiplet
+TR chart 则禁止时间反演破缺。RHF 的实共享轨道保持 TR，complex 共享轨道
+可破坏 TR。`excludes_post_correction` 表示能量后校正（如 Visscher）未进入
+variational gradient/Hessian。
+
+RKB 的 `electronic_frame` 是电子列、顺序、数值 C、rank 和方法 identity
+组成的表示指纹，随 Rebase 刷新。它保守区分 gauge/列顺序，**不是 gauge
+不变 projector identity**；不能用它代替子空间等价证明或失效协议。
+
+已知内置二次 JK response 声明 `kExactEnergyHessian`，表示组合后的轨道
+能量 Hessian；自定义 provider 可声明 `kApproximateHessian` 或
+`kFixedPointJacobian`。近似 Hessian 可返回曲率/mode，但结论保持
+`kInconclusive`；Jacobian 不允许进入 Hermitian 稳定性本征求解。
+未声明者为 `kCallerDefined`，沿用旧专家接口的数学承诺，不自动取得精确
+导数证明。声明本身也不是数值正确性证明。`Linearize` 将 kind 与已有的
+identity/generation 一起冻结；借用期间改变 kind 或重定位点会拒绝。
+普通 response action 保持可组合，未新增求解器。
+
+所有新增坐标/metadata 按既有显式 allocator、`Bytes()` 和 Mole owner 预算
+计费；海态模式会增加 chart 与 Davidson 存储，不能沿用冻结电子预算。
+热 action 不新增 AutoQC 动态分配，vendor BLAS/Fortran/格式化内存另计。
+OpenTrustRegion 同样拒绝 Jacobian，近似 response 无精确结论并报告实际
+默认域；其入口暂不支持完整 Dirac 域，不把可选后端称为 minimax 优化器。
+
+## 双群 KDIIS
+
+`Method<H,W,SymmetrySpec<DoublePointGroupTable<g>,...,TR>>::Bind(...)
+.RunWithOptimizer(SCFKDIIS{})` 复用同一个 KDIIS 历史拟合和反厄米生成元的
+指数旋转。支持已注册的 native X2C1e 与 RKB DC/Gaunt/Breit、general/KR
+参考及八个固定轴双群；沿用实际 multiplet/TR chart 的占据与活动空间。
+梯度通过完整行坐标的等距拉回归约，曲率使用相同缩放；生成元从 chart 的
+`[K,n]` 密度响应恢复，不能给每一行独立拟合或漏掉共轭/符号伙伴。
+二维 TR chart 使用实坐标，复共轭 irreps 与实 fermion irreps 保留其合法
+复坐标。范数限步在规范坐标中统一施加，不重复计算行重数。
+
+零旋转处的 multiplet 梯度直接由 Fock 的两侧矩阵元归约，避免执行通用
+有序旋转；保留原有有限旋转梯度及其 scratch 契约。单独的 component
+计时不能代表 SCF 总加速。默认独立 pair/旧 KR 的梯度与生成元公式保留。
+
+RKB 仍是当前宏迭代电子子空间内的 KDIIS；非连续 canonical 电子列由
+policy 决定，海态不作为虚轨道，单步保留非活动列。完整残差若仍需要
+更新电子分支，沿用原宏迭代 fallback；这不是完整 Dirac minimax 优化。
+
+所有 pair/link/occupation metadata、chart scratch 和 mixing backing 都计入
+`SCFKDIISWorkspace::Bytes()`。执行不增长 metadata 或向上游分配。显式
+`Reset()` 清空历史和坐标，并在下一步从当前占据、标签、活动列重绑定；
+未 Reset 的绑定变化会拒绝。rank/frame 变化需要重新准备 workspace。
+raw 专家调用者改变 Hamiltonian 或自行重定位参考也必须清除历史，不能
+按 Fock 指针复用数值历史。布局/alias/绑定预检先于 state 写出；后端在
+构建新 Fock 时失败可能留下部分更新，不能把它当作已接受的 SCF 结果。
+
+`SCFMultipletOrbitalChart::Storage() const&` 提供只读 metadata byte regions
+供组合工作区的 alias 预检；禁止对临时 chart 借用。它不转移所有权，
+不能越过 chart 生命周期，也不是 checkpoint 序列化接口。
+
+
+## 双群 SMH 联合微步
+
+`Method<H,W,SymmetrySpec<G,TR>>::Bind(h,mf).RunWithSMH(options,start_cycle)`
+现复用同一个 OAO 模型与 Jacobi 微核。八个固定轴双群的 native X2C1e
+和 RKB 路径消费实际 canonical irrep/copy/row 标签、占据及电子 active mask；
+不要求 occupied 或电子列连续，也不把 AO Kramers 顺序当作 MO 顺序。
+每个坐标同时旋转其等价 rows/TR partners；等距 chart 坐标的
+`1/sqrt(member_count)` 映射还原实际 Jacobi sine，既不重复计数也不投影输入。
+
+低层 `SMHMicroWorkspace<T,false,false,false,no_pair,Chart>` 在准备时持有
+显式 allocator 分配的 chart、active mask、labels 和数值 scratch。`Bytes()`
+包含对象及实际 metadata 容量，`PreparationBytes()` 另含临时 whitening 实数组；
+执行不扩容。模型、metric 和第三方 BLAS/LAPACK 内存分别计费。旧五参数
+`RefineInto` 保留；mapped 入口另传实际 orbital policy，要求 full-rank frame。
+
+anchor 与模型势均在当前 MO gauge 验证 Hermitian、Schur 及选定 TR 关系，
+不通过即拒绝。C/D 在私有候选上计算，失败不发布；RKB 非 active 列逐位保留。
+F/energies/occupations 保持原值，只有下一次真实物理 Fock 才用于宏收敛判断。
+这是冻结电子域的 SMH 模型微步，不是完整 Dirac minimax。计数器及
+独立 oracle、失败/预算检查见 `unit_test/scf/symmetry_test.cpp`；
+Release/installed SDK 证据见 `tmp/template-design/double-group-smh/`。
+
+
+## OTR 的联合坐标边界
+
+OTR 复用实际 `SCFCoordinateSpace<T,Chart>`，稳定性分析使用
+`SCFStabilitySpace<T,Chart>`。complex spinor 缓冲区并不意味着每个坐标
+都有独立虚部；二维 pseudoreal/TR chart 的实坐标只传 R 个实数，
+其他合法复坐标传 2R 个。`SCFOpenTrustRegionEncode/Decode<T,Chart>`
+保留原默认模板和参数接口；实 chart 拒绝非零虚分量和 imaginary-only 请求。
+高层 `AnalyzeOpenTrustRegionStability` 自动沿用物理 chart，并据此报告维数。
+
+低层稳定性转换 scratch 为 `2R*sizeof(T)+3d*sizeof(double)` 加对象，
+d 为实际实维数；物理 response、结果和外部 reserve 分别计费。优化器
+仍使用同一物理旋转、gradient/Hv、提交/恢复和线程协议，没有新求解器。
+`SCFResponseWorkspace::ValidateStorage` 检查完整可见 chart metadata，
+在 Rebase、旋转、gradient/Hv 和外部优化器边界复用，执行不新增映射或分配。
+
+OOO 当前 adapter 仅实现每通道独立完整矩阵旋转。KR/multiplet chart
+在调用外部算法前明确拒绝，不把普通矩阵旋转当成受约束优化；原合法入口保留。
+这不是 OOO 的完整双群支持。全 Dirac stationarity 仍不能送入普通最小化 OTR。
+
+Be/6-31G 的 DIIS 解有负曲率，不能用其较高驻点作为无 TR 优化的逐项
+相等 oracle。共同驻点测试使用闭壳层 Ne；Be 的降低能量、负曲率及严格
+收敛限制另记在 `tmp/template-design/double-group-otr/`，不修改原阈值。
+
+
+轨道优化后的验证保留现有两次 fresh-Fock 检查。在已完成真实物理算符
+的轨道规范化、能量/梯度/正交性/电子数合格而密度变化单独抖动的情形，
+保留同一 C/D 重建物理 Fock，再按原完整收敛条件判断；检查失败即继续
+原迭代。容差、精度及 TR 域不变，普通无 orbital-step 的 DIIS 路径不变。
+普通和旧 KR chart 也提供只读、仅限 lvalue 的 `Storage()`，因此
+response 与既有 KDIIS 预检能检查占据、完整 pair、排序等全部内置 metadata。
+
+X2C 的 SAP/SNSO/AMF/MP/MMF 可直接用相应 `OneBody` 和双群模板组合。
+MP/MMF 通常通过 `std::cref(provider)` 借用已经准备的模型；运行不重新
+计算冻结来源。除实际 S/h/F 外，准备阶段还检查冻结密度和解耦块的
+群/TR 协变性，保留 MMF 能量常数。细节见 [point_group.md](point_group.md)。

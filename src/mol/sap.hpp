@@ -6,6 +6,7 @@
 #include <new>
 #include <utility>
 
+#include "mol/gto_backend.hpp"
 #include "mol/mole_builder.hpp"
 #include "mol/potential.hpp"
 

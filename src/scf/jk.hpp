@@ -13,8 +13,15 @@
 #include <type_traits>
 #include <utility>
 
+#include "mol/basis.hpp"
 #include "mol/gto.hpp"
+#include "mol/gto_backend.hpp"
+#include "mol/mole.hpp"
+#include "utils/allocator.hpp"
+#include "utils/blas.hpp"
+#include "utils/einsum.hpp"
 #include "utils/ndarray.hpp"
+#include "utils/parallel.hpp"
 #include "utils/symmetry.hpp"
 #include "utils/timer.hpp"
 
@@ -95,21 +102,7 @@ void CheckJKBindings(const AOFrame& frame, std::size_t rhs,
 
 template <class T, std::size_t rank>
 void CheckJKMoleculeOutput(MoleView molecule, NDArray<T, rank> output) {
-  const auto disjoint = [&](auto range) { ArrayCheckScratch(range, output); };
-  disjoint(molecule.assignments);
-  disjoint(molecule.centers);
-  disjoint(molecule.bases);
-  disjoint(molecule.layout.shells);
-  disjoint(molecule.layout.atom_shell_offsets);
-  disjoint(molecule.layout.center_basis_values);
-  for (auto offsets : molecule.layout.ao_loc) {
-    disjoint(offsets);
-  }
-  for (const auto& basis : molecule.bases) {
-    disjoint(basis.shells);
-    disjoint(basis.exponents);
-    disjoint(basis.coefficients);
-  }
+  CheckGtoMoleculeOutput(molecule, output);
 }
 
 // Slice a square two-component matrix without losing stride or conjugation.
@@ -956,10 +949,10 @@ class JKContractionWorkspace {
                      std::span(block.strides()).subspan(skip))};
       engine_.ComputeBatch(std::span(&molecule_, 1), task, target);
       std::size_t linear = 0;
-      for (std::size_t c = 0; c < components_; ++c)
-        for (std::size_t i = 0; i < shape[1]; ++i)
-          for (std::size_t j = 0; j < shape[2]; ++j)
-            for (std::size_t k = 0; k < shape[3]; ++k)
+      for (std::size_t c = 0; c < components_; ++c) {
+        for (std::size_t i = 0; i < shape[1]; ++i) {
+          for (std::size_t j = 0; j < shape[2]; ++j) {
+            for (std::size_t k = 0; k < shape[3]; ++k) {
               for (std::size_t l = 0; l < shape[4]; ++l, ++linear) {
                 const auto p = first[0] + i, q = first[1] + j, r = first[2] + k,
                            s = first[3] + l;
@@ -989,6 +982,10 @@ class JKContractionWorkspace {
                   }
                 }
               }
+            }
+          }
+        }
+      }
     }
     for (const auto value : result) {
       ArrayRequire(

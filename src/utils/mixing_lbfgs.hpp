@@ -12,7 +12,14 @@
 #include <span>
 #include <stdexcept>
 
+#include <Eigen/src/Core/Matrix.h>
+#include <Eigen/src/Core/util/Meta.h>
+#include <LBFGSpp/Param.h>
+
+#include "utils/allocator.hpp"
 #include "utils/mixing.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/solver.hpp"
 
 namespace autoqc {
 
@@ -103,18 +110,22 @@ class WeightLBFGS {
       status_ = -1;
     }
     const double norm = x.squaredNorm();
-    if (!x.allFinite() || !std::isfinite(norm) || norm <= 0)
+    if (!x.allFinite() || !std::isfinite(norm) || norm <= 0) {
       return false;
-    for (std::size_t i = 0; i < n; ++i)
+    }
+    for (std::size_t i = 0; i < n; ++i) {
       coefficients.At({i}) = x[static_cast<Eigen::Index>(i)] *
                              x[static_cast<Eigen::Index>(i)] / norm;
+    }
     // Minimize the quadratic along the segment to the dominant vertex.
     // Publish that endpoint only if it minimizes the whole segment; no weight
     // cutoff is used. EnergyDIISInto still checks the full simplex KKT system.
     std::size_t vertex = 0;
-    for (std::size_t i = 1; i < n; ++i)
-      if (coefficients.At({i}) > coefficients.At({vertex}))
+    for (std::size_t i = 1; i < n; ++i) {
+      if (coefficients.At({i}) > coefficients.At({vertex})) {
         vertex = i;
+      }
+    }
     const auto direction = scratch_.Span().first(n);
     long double tail = 0;
     for (std::size_t i = 0; i < n; ++i) {
@@ -139,8 +150,9 @@ class WeightLBFGS {
     // from the current point is slope - curvature/2.
     if (std::isfinite(slope) && std::isfinite(curvature) && slope <= 0 &&
         slope - .5L * curvature <= 0) {
-      for (std::size_t i = 0; i < n; ++i)
+      for (std::size_t i = 0; i < n; ++i) {
         coefficients.At({i}) = i == vertex ? 1 : 0;
+      }
     }
     return true;
   }
@@ -154,8 +166,9 @@ class WeightLBFGS {
     double operator()(const Eigen::VectorXd& x, Eigen::VectorXd& derivative) {
       ++evaluations;
       const double norm = x.squaredNorm();
-      if (!x.allFinite() || !std::isfinite(norm) || norm <= 0)
+      if (!x.allFinite() || !std::isfinite(norm) || norm <= 0) {
         throw std::runtime_error("Invalid weight coordinates");
+      }
       for (std::size_t i = 0; i < weights.size(); ++i) {
         const auto v = x[static_cast<Eigen::Index>(i)];
         weights[i] = v * v / norm;
@@ -165,19 +178,23 @@ class WeightLBFGS {
         const long double b =
             static_cast<long double>(linear.At({i})) - linear.At({0});
         long double g = b;
-        for (std::size_t j = 0; j < weights.size(); ++j)
+        for (std::size_t j = 0; j < weights.size(); ++j) {
           g += (.5L * quadratic.At({i, j}) + .5L * quadratic.At({j, i})) *
                weights[j];
+        }
         gradient[i] = static_cast<double>(g);
         average += weights[i] * g;
         value += .5L * weights[i] * (g + b);
       }
-      for (std::size_t i = 0; i < weights.size(); ++i)
+      for (std::size_t i = 0; i < weights.size(); ++i) {
         derivative[static_cast<Eigen::Index>(i)] =
             2 * x[static_cast<Eigen::Index>(i)] *
             (gradient[i] - static_cast<double>(average)) / norm;
-      if (!std::isfinite(static_cast<double>(value)) || !derivative.allFinite())
+      }
+      if (!std::isfinite(static_cast<double>(value)) ||
+          !derivative.allFinite()) {
         throw std::runtime_error("Nonfinite weight objective");
+      }
       return static_cast<double>(value);
     }
     static double Evaluate(void* context, const Eigen::VectorXd& x,

@@ -11,8 +11,10 @@
 #include <limits>
 #include <span>
 
+#include "mol/gto_backend.hpp"
 #include "mol/mole.hpp"
 #include "scf/jk.hpp"
+#include "utils/lapack.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
 
@@ -64,6 +66,7 @@ class UNOWorkspace {
     numeric_ = GtoAllocate<T>(allocator, numeric_plan_.elements);
     real_ = GtoAllocate<double>(allocator, real_plan_.elements);
   }
+  ~UNOWorkspace() = default;
   UNOWorkspace(const UNOWorkspace&) = delete;
   UNOWorkspace& operator=(const UNOWorkspace&) = delete;
   std::size_t Bytes() const {
@@ -414,6 +417,7 @@ class NaturalOrbitals {
             options.occupation_tolerance * std::max(1., report_.electrons),
         ArrayErrorCode::kNumeric);
   }
+  ~NaturalOrbitals() = default;
   NaturalOrbitals(const NaturalOrbitals&) = delete;
   NaturalOrbitals& operator=(const NaturalOrbitals&) = delete;
   const AOFrame& Frame() const {

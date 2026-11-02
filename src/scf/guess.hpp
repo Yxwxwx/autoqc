@@ -4,19 +4,28 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <complex>
 #include <cstddef>
-#include <memory_resource>
-#include <new>
+#include <cstdint>
 #include <span>
-#include <string>
-#include <utility>
 
 #include "mol/atomic.hpp"
+#include "mol/gto.hpp"
+#include "mol/gto_backend.hpp"
+#include "mol/gto_types.hpp"
 #include "mol/mole_builder.hpp"
+#include "mol/potential.hpp"
 #include "mol/sap.hpp"
 #include "orbitals/projection.hpp"
 #include "scf/atomic.hpp"
 #include "scf/iteration.hpp"
+#include "scf/jk.hpp"
+#include "utils/lapack.hpp"
+#include "utils/memory_plan.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/orthogonalization.hpp"
+#include "utils/parallel.hpp"
+#include "utils/solver.hpp"
 
 namespace autoqc {
 
@@ -118,7 +127,9 @@ inline Buffer<double> MakeSAPDensity(const Mole& molecule, GtoRequest request,
     const double occupation =
         j < input.electrons / 2
             ? 2.
-            : (j == input.electrons / 2 ? double(input.electrons % 2) : 0.);
+            : (j == input.electrons / 2
+                   ? static_cast<double>(input.electrons % 2)
+                   : 0.);
     for (std::size_t i = 0; i < n; ++i) {
       weighted.At({i, j}) = c.At({i, j}) * occupation;
     }
@@ -357,10 +368,11 @@ inline Buffer<double> MakeHuckelDensity(
     ArrayRequire(f.first <= m && f.count <= m - f.first &&
                      std::isfinite(f.weight) && f.weight > 0 && f.weight <= 2,
                  ArrayErrorCode::kShape);
-    electrons += double(f.count) * f.weight;
+    electrons += static_cast<double>(f.count) * f.weight;
   }
   ArrayRequire(
-      filling.empty() || std::abs(electrons - double(mol.electrons)) <= 1e-10,
+      filling.empty() ||
+          std::abs(electrons - static_cast<double>(mol.electrons)) <= 1e-10,
       ArrayErrorCode::kNumeric);
   auto output = GtoAllocate<double>(
       molecule.GetAllocator(), ArrayMultiply(channels, ArrayMultiply(n, n)));
@@ -485,8 +497,9 @@ inline Buffer<double> MakeHuckelDensity(
           filling.empty()
               ? (j < mol.electrons / 2
                      ? 2.
-                     : (j == mol.electrons / 2 ? double(mol.electrons % 2)
-                                               : 0.))
+                     : (j == mol.electrons / 2
+                            ? static_cast<double>(mol.electrons % 2)
+                            : 0.))
               : (j >= filling[channel].first &&
                          j - filling[channel].first < filling[channel].count
                      ? filling[channel].weight
@@ -692,9 +705,10 @@ Buffer<T> ProjectInitialOrbitals(const Mole& target, const AOFrame& frame,
     }
     capacity = std::max(capacity, occupied);
   }
-  ArrayRequire(std::abs(electrons - double(target.View().electrons)) <=
-                   1e-10 * std::max(1., electrons),
-               ArrayErrorCode::kNumeric);
+  ArrayRequire(
+      std::abs(electrons - static_cast<double>(target.View().electrons)) <=
+          1e-10 * std::max(1., electrons),
+      ArrayErrorCode::kNumeric);
   const auto count = ArrayMultiply(channels, ArrayMultiply(n, n));
   const auto bytes = ArrayMultiply(count, sizeof(T));
   const auto limit = target.MaxMemoryBytes();

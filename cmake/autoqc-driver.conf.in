@@ -1,3 +1,4 @@
 @autoqc_driver_package@
 @autoqc_driver_data@
 @autoqc_driver_compiler@
+@autoqc_driver_cxx_flags@

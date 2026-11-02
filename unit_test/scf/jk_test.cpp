@@ -1,3 +1,6 @@
+#include "scf/jk.hpp"
+
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -10,14 +13,19 @@
 
 #include <gtest/gtest.h>
 
+#include "mol/gto_backend.hpp"
+#include "mol/gto_types.hpp"
 #include "mol/mole_builder.hpp"
 #include "scf/rkb.hpp"
 #include "scf/x2ccorr.hpp"
+#include "utils/einsum.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/parallel.hpp"
 
 namespace autoqc {
 
 TEST(JK, LibcintP1VXP1MatchesPySCFGeneralContractions) {
-  BudgetAllocator<true> budget(SystemAllocator(), 8 * 1024 * 1024);
+  BudgetAllocator<true> budget(SystemAllocator(), 8UZ * 1024 * 1024);
   const auto allocator = budget.GetAllocator();
   auto parsed = BasisData::ParseNwchem(
       "BASIS SPHERICAL\nHe S\n.5 1\nHe P\n.7 1\nEND", "SOC", allocator);
@@ -226,8 +234,9 @@ TEST(JK, LibcintP1VXP1MatchesPySCFGeneralContractions) {
                                              0};
 
   std::array<double, 16> density{};
-  for (std::size_t i = 0; i < density.size(); ++i)
-    density[i] = .07 * (i + 1);
+  for (std::size_t i = 0; i < density.size(); ++i) {
+    density[i] = .07 * static_cast<double>(i + 1);
+  }
   std::array<double, 192> result{};
   GtoRequest request(GtoBackend::kLibcint, GtoOperator::kP1VXP1,
                      AoRepresentation::kSpherical);
@@ -257,11 +266,13 @@ TEST(JK, LibcintP1VXP1MatchesPySCFGeneralContractions) {
     RecordProperty("prepared_bytes",
                    static_cast<int>(workspace.PreparedBytes()));
 
-    for (std::size_t i = 0; i < result.size(); ++i)
+    for (std::size_t i = 0; i < result.size(); ++i) {
       EXPECT_NEAR(result[i], expected[i], 2e-13);
+    }
     GetJKInto(workspace, inputs, outputs, GtoWrite::kAccumulate);
-    for (std::size_t i = 0; i < result.size(); ++i)
+    for (std::size_t i = 0; i < result.size(); ++i) {
       EXPECT_NEAR(result[i], 2 * expected[i], 4e-13);
+    }
     EXPECT_EQ(budget.Stats().live_bytes, remaining);
     EXPECT_EQ(budget.Stats().allocations, allocations);
     const auto saved = result;
@@ -275,8 +286,9 @@ TEST(JK, LibcintP1VXP1MatchesPySCFGeneralContractions) {
     EXPECT_EQ(result, saved);
     density.fill(0);
     GetJKInto(workspace, inputs, outputs);
-    for (auto value : result)
+    for (auto value : result) {
       EXPECT_DOUBLE_EQ(value, 0);
+    }
   });
   EXPECT_EQ(budget.Stats().live_bytes, available);
   bool entered = false;
@@ -294,7 +306,7 @@ TEST(JK, LibcintP1VXP1MatchesPySCFGeneralContractions) {
 
 TEST(JK, GeneralCoulombComplexStridesMatchAnalyticPrimitiveIntegrals) {
   using C = std::complex<double>;
-  BudgetAllocator<true> budget(SystemAllocator(), 8 * 1024 * 1024);
+  BudgetAllocator<true> budget(SystemAllocator(), 8UZ * 1024 * 1024);
   const auto allocator = budget.GetAllocator();
   auto parsed =
       BasisData::ParseNwchem("BASIS SPHERICAL\nHe S\n.5 1\nHe S\n1.1 1\nEND",
@@ -1128,18 +1140,22 @@ TEST(JK, PhysicalRkbBlocksMatchFullFourComponentOracle) {
                 .7);
             EXPECT_NEAR(energy, core_energy, 2e-12);
             std::size_t batches = 0;
-            if (algorithm == JKAlgorithm::kDirect)
+            if (algorithm == JKAlgorithm::kDirect) {
               for (std::size_t kernel = 0; kernel < plan.KernelCount();
-                   ++kernel)
+                   ++kernel) {
                 batches += plan.Kernel(kernel).Integrals().Size();
+              }
+            }
             EXPECT_EQ(report.integral_batches, batches);
             EXPECT_EQ(report.shell_quartets, batches);
-            for (std::size_t i = 0; i < 4; ++i)
+            for (std::size_t i = 0; i < 4; ++i) {
               EXPECT_NEAR(std::abs(hactive[i] - core_expected[i]), 0, 2e-12);
-            for (std::size_t i = 0; i < transformed.size(); ++i)
+            }
+            for (std::size_t i = 0; i < transformed.size(); ++i) {
               EXPECT_NEAR(std::abs(result.Read(result.LinearOffset(i)) -
                                    mo_expected[i]),
                           0, 2e-12);
+            }
           }
           const auto saved_h = hactive;
           const auto saved_h00 = core_h.At({0, 0});
@@ -1435,9 +1451,10 @@ TEST(JK, CompiledRkbHamiltonianPreparesFixedPhysicalTerms) {
     EXPECT_EQ(plan.TermCount(), Physical::kTerms.count);
     EXPECT_DOUBLE_EQ(plan.Frame().small_component_scale,
                      .5 / Physical::kOptions.light_speed);
-    for (std::size_t i = 0; i < plan.KernelCount(); ++i)
+    for (std::size_t i = 0; i < plan.KernelCount(); ++i) {
       EXPECT_EQ(plan.Kernel(i).Integrals().Request().op,
                 Physical::kTerms.operators[i]);
+    }
     EXPECT_THROW(plan.Contraction(plan.TermCount()), ArrayError);
   };
   check(DC{});

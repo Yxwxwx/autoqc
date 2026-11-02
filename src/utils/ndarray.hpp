@@ -162,9 +162,10 @@ struct NDArraySlice {
     if (kind == Kind::kAll) {
       return {0, 1, static_cast<std::size_t>(extent)};
     }
-    ArrayRequire(kind == Kind::kRange && step != 0 &&
-                     step != std::numeric_limits<std::ptrdiff_t>::min(),
-                 ArrayErrorCode::kBounds);
+    if (kind != Kind::kRange || step == 0 ||
+        step == std::numeric_limits<std::ptrdiff_t>::min()) {
+      throw ArrayError(ArrayErrorCode::kBounds);
+    }
     auto first = start.value_or(step > 0 ? 0 : extent - 1);
     auto last = stop.value_or(step > 0 ? extent : -1);
     if (start && first < 0) {
@@ -1514,8 +1515,9 @@ class NDArraySpace {
     // Compensated accumulation helps cancellation without squaring a norm.
     for (std::size_t i = 0; i < x.Size(); ++i) {
       const auto product =
-          ArrayConjugate(x.Read(std::ptrdiff_t(i) * x.strides()[0])) *
-          y.Read(std::ptrdiff_t(i) * y.strides()[0]);
+          ArrayConjugate(
+              x.Read(static_cast<std::ptrdiff_t>(i) * x.strides()[0])) *
+          y.Read(static_cast<std::ptrdiff_t>(i) * y.strides()[0]);
       const auto value = product - correction;
       const auto next = sum + value;
       correction = (next - sum) - value;

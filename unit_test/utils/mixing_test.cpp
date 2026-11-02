@@ -1,16 +1,22 @@
 #include "utils/mixing.hpp"
 
 #include <array>
+#include <bit>
 #include <cmath>
 #include <complex>
+#include <concepts>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <span>
+#include <stdexcept>
 
 #include <gtest/gtest.h>
 
+#include "utils/allocator.hpp"
 #include "utils/msg.hpp"
 #include "utils/ndarray.hpp"
+#include "utils/solver.hpp"
 #ifdef AUTOQC_TEST_WEIGHT_LBFGS
 #include "utils/mixing_lbfgs.hpp"
 #endif
@@ -73,8 +79,8 @@ TEST(Mixing, DependentDifferenceColumnsRetainTheOriginalLeastSquaresProblem) {
   std::array<double, 2> error{};
   NDArray<double, 1> x(state, {1}), e(error, {2}), output(result, {1});
   for (int i = 1; i <= 3; ++i) {
-    state[0] = double(i);
-    error = {double(i), 2. * double(i)};
+    state[0] = static_cast<double>(i);
+    error = {static_cast<double>(i), 2. * static_cast<double>(i)};
     history =
         PushMixingHistoryInto(workspace, history, x.AsConst(), e.AsConst());
   }
@@ -360,7 +366,7 @@ TEST(Mixing, NativeSimplexConvexShiftAndNonconvexStationaryTrap) {
   constexpr std::size_t n = 8;
   std::array<double, n> b{}, weights{};
   std::array<double, n * n> q{};
-  std::array<double, 3 * n> scratch{};
+  std::array<double, 3UZ * n> scratch{};
   for (const double coupling : {0., .01}) {
     for (const double shift : {0., -2., 4.}) {
       double expected = 0;
@@ -473,7 +479,7 @@ TEST(Mixing, EnergyDIISReusesComplexHistoryAndRolloverWithoutAllocations) {
   std::array<C, 4> d{}, f{}, result{};
   NDArray<C, 1> density(d, {4}), derivative(f, {4}), output(result, {4});
   for (std::size_t iteration = 0; iteration < 8; ++iteration) {
-    const double x = double(iteration) / 7;
+    const double x = static_cast<double>(iteration) / 7;
     d = {x, C(0, .2 * x), C(0, -.2 * x), 1 - x};
     for (std::size_t i = 0; i < 4; ++i) {
       f[i] = 2. * d[i];
@@ -665,8 +671,9 @@ TEST(Mixing, OptionalLBFGSHandlesFacesFlatHistoryAndNonconvexModels) {
       for (std::size_t i = 0; i < 3; ++i) {
         std::array<double, 3> d{}, f{};
         d[i] = 1;
-        for (std::size_t j = 0; j < 3; ++j)
+        for (std::size_t j = 0; j < 3; ++j) {
           f[j] = q[3 * j + i];
+        }
         history = PushEnergyDIISHistoryInto(
             work, history, NDArray<const double, 1>(d, {3}),
             NDArray<const double, 1>(d, {3}), NDArray<const double, 1>(f, {3}),
@@ -677,8 +684,9 @@ TEST(Mixing, OptionalLBFGSHandlesFacesFlatHistoryAndNonconvexModels) {
       auto optimize = [&](auto linear, auto quadratic, auto weights,
                           SimplexOptions controls) {
         ++calls;
-        if (model == 3)
+        if (model == 3) {
           controls.max_iterations = 1;
+        }
         return optimizer(linear, quadratic, weights, controls);
       };
       const auto before = budget.Stats().allocations;
@@ -695,8 +703,9 @@ TEST(Mixing, OptionalLBFGSHandlesFacesFlatHistoryAndNonconvexModels) {
       for (std::size_t i = 0; i < 3; ++i) {
         EXPECT_GE(c[i], 0);
         value += b[i] * c[i];
-        for (std::size_t j = 0; j < 3; ++j)
+        for (std::size_t j = 0; j < 3; ++j) {
           value += .5 * c[i] * q[3 * i + j] * c[j];
+        }
       }
       const std::array expected{.5, 1., -1., -.38};
       EXPECT_NEAR(value, expected[model], 1e-10);
@@ -706,12 +715,13 @@ TEST(Mixing, OptionalLBFGSHandlesFacesFlatHistoryAndNonconvexModels) {
         EXPECT_NEAR(c[1], .5, 1e-8);
         EXPECT_EQ(c[2], 0);
       }
-      if (model == 3)
+      if (model == 3) {
         EXPECT_TRUE(report.used_fallback);
+      }
       msg::println(
           "weights backend={} model={} evaluations={} status={} fallback={} "
           "value={:.12g}",
-          int(backend), model, optimizer.Evaluations(),
+          static_cast<int>(backend), model, optimizer.Evaluations(),
           optimizer.BackendStatus(), report.used_fallback, value);
     }
   }
@@ -722,9 +732,10 @@ TEST(Mixing, OptionalLBFGSRejectsInvalidConfigurationBeforeAllocation) {
   const auto before = budget.Stats().allocations;
   EXPECT_THROW(WeightLBFGS(WeightLBFGSBackend::kLite, 0, budget.GetAllocator()),
                ArrayError);
-  EXPECT_THROW(WeightLBFGS(static_cast<WeightLBFGSBackend>(255), 3,
-                           budget.GetAllocator()),
-               ArrayError);
+  // Exercise an unlisted value using the enum's fixed byte representation.
+  constexpr auto unsupported =
+      std::bit_cast<WeightLBFGSBackend>(std::uint8_t{255});
+  EXPECT_THROW(WeightLBFGS(unsupported, 3, budget.GetAllocator()), ArrayError);
   EXPECT_THROW(
       WeightLBFGS(WeightLBFGSBackend::kLite,
                   static_cast<std::size_t>(std::numeric_limits<int>::max()) + 1,

@@ -6,7 +6,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <limits>
+#include <new>
 #include <numbers>
 #include <numeric>
 #include <optional>
@@ -19,19 +21,37 @@
 
 #include <gtest/gtest.h>
 
+#include "mol/atomic.hpp"
+#include "mol/basis.hpp"
+#include "mol/gto.hpp"
+#include "mol/gto_backend.hpp"
+#include "mol/gto_types.hpp"
+#include "mol/mole.hpp"
+#include "mol/mole_io.hpp"
+#include "mol/potential.hpp"
+#include "mol/sap.hpp"
+#include "orbitals/projection.hpp"
 #include "scf/atomic.hpp"
 #include "scf/checkpoint.hpp"
 #include "scf/dhf.hpp"
+#include "scf/dirac.hpp"
+#include "scf/driver.hpp"
 #include "scf/ghf.hpp"
+#include "scf/guess.hpp"
+#include "scf/iteration.hpp"
+#include "scf/jk.hpp"
 #include "scf/kdiis.hpp"
 #include "scf/krhf.hpp"
+#include "scf/mean_field.hpp"
 #include "scf/newton.hpp"
 #include "scf/qed.hpp"
 #include "scf/qed_integrals.hpp"
 #include "scf/response.hpp"
 #include "scf/rhf.hpp"
+#include "scf/rkb.hpp"
 #include "scf/rohf.hpp"
 #include "scf/smh.hpp"
+#include "scf/soscf.hpp"
 #include "scf/uhf.hpp"
 #include "scf/x2c.hpp"
 #include "scf/x2camf.hpp"
@@ -40,8 +60,20 @@
 #include "scf/x2cmp.hpp"
 #include "scf/x2csap.hpp"
 #include "scf/x2csnso.hpp"
+#include "utils/allocator.hpp"
+#include "utils/checkpoint.hpp"
+#include "utils/eigensolver.hpp"
+#include "utils/kramers.hpp"
 #include "utils/lapack.hpp"
+#include "utils/mixing.hpp"
 #include "utils/msg.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/newton.hpp"
+#include "utils/parallel.hpp"
+#include "utils/resources.hpp"
+#include "utils/scratch.hpp"
+#include "utils/solver.hpp"
+#include "utils/storage.hpp"
 
 namespace autoqc {
 
@@ -112,9 +144,10 @@ TEST(HF, SMHOAOContractionMatchesIndependentFourIndexOracleWithoutAllocation) {
         kout(k, {6, 6}, {1, 6});
     for (std::size_t i = 0; i < 36; ++i) {
       if constexpr (std::is_same_v<T, double>) {
-        data[i] = .03 * double(i) - .2;
+        data[i] = .03 * static_cast<double>(i) - .2;
       } else {
-        data[i] = T(.03 * double(i) - .2, .01 * double(i % 7));
+        data[i] = T(.03 * static_cast<double>(i) - .2,
+                    .01 * static_cast<double>(i % 7));
       }
     }
     const NDArray<const T, 2> reversed(data, {6, 6}, {-6, 1}, 30);
@@ -236,7 +269,9 @@ struct SMHMicroExampleForTest {
       if constexpr (!std::same_as<T, double>) {
         b += T(0, h == 0 ? .1 : .15);
       }
-      const std::array a{T(-1 + .1 * h), b, ArrayConjugate(b), T(.5 + .2 * h)};
+      const std::array a{T(-1 + .1 * static_cast<double>(h)), b,
+                         ArrayConjugate(b),
+                         T(.5 + .2 * static_cast<double>(h))};
       for (std::size_t i = 0; i < 2; ++i) {
         for (std::size_t j = 0; j < 2; ++j) {
           c[4 * h + 2 * i + j] = x[2 * i + j];
@@ -352,7 +387,8 @@ TEST(HF, SMHMicroLowdinJacobiMatchesAnalyticAndIndependentDenseReferences) {
       if constexpr (!std::same_as<T, double>) {
         b += T(0, h == 0 ? .1 : .15);
       }
-      const double angle = .5 * std::atan2(2 * std::abs(b), 1.5 + .1 * h);
+      const double angle =
+          .5 * std::atan2(2 * std::abs(b), 1.5 + .1 * static_cast<double>(h));
       const T sine = -ArrayConjugate(b) / T(std::abs(b)) * T(std::sin(angle));
       for (std::size_t i = 0; i < 2; ++i) {
         EXPECT_NEAR(std::abs(sample.c[4 * h + 2 * i] -
@@ -1126,12 +1162,12 @@ TEST(HF, SMHROHFSharedMicroMatchesIndependentOracleAndPhysicalGradient) {
     const auto fa = multiply(multiply(initial, a[h]), transpose(initial));
     for (std::size_t i = 0; i < 9; ++i) {
       const auto p = i / 3, q = i % 3;
-      const double scale = std::sqrt(double((p + 1) * (q + 1)));
+      const double scale = std::sqrt(static_cast<double>((p + 1) * (q + 1)));
       anchor_oao[9 * h + i] = da[i];
       anchor_d[9 * h + i] = da[i] / scale;
       anchor_f[9 * h + i] = fa[i] * scale;
       h0[9 * h + i] = fa[i];
-      c[9 * h + i] = initial[i] / std::sqrt(double(p + 1));
+      c[9 * h + i] = initial[i] / std::sqrt(static_cast<double>(p + 1));
     }
   }
   constexpr double kEta = 2.3746 / 27.211386245981;
@@ -1314,13 +1350,13 @@ TEST(HF, SMHROHFSharedMicroMatchesIndependentOracleAndPhysicalGradient) {
   for (std::size_t h = 0; h < 2; ++h) {
     double charge = 0;
     for (std::size_t p = 0; p < 3; ++p) {
-      charge += d[9 * h + 4 * p] * double(p + 1);
+      charge += d[9 * h + 4 * p] * static_cast<double>(p + 1);
       for (std::size_t q = 0; q < 3; ++q) {
         EXPECT_NEAR(d[9 * h + 3 * p + q], forward[9 * (1 - h) + 3 * p + q],
                     2e-11);
         double metric = 0;
         for (std::size_t r = 0; r < 3; ++r) {
-          metric += c[3 * r + p] * double(r + 1) * c[3 * r + q];
+          metric += c[3 * r + p] * static_cast<double>(r + 1) * c[3 * r + q];
         }
         EXPECT_NEAR(metric, double(p == q), 2e-12);
         EXPECT_EQ(c[3 * p + q], c[9 + 3 * p + q]);
@@ -1573,10 +1609,11 @@ TEST(HF, SMHNativeSpinorCenterModelAndMicroAreUnitaryCovariant) {
   Matrix s{}, x{}, y{}, initial{}, a{};
   for (std::size_t i = 0; i < kN; ++i) {
     s[kN * i + i] = x[kN * i + i] = y[kN * i + i] = initial[kN * i + i] = 1;
-    a[kN * i + i] = i < 4 ? -1.5 + .1 * i : .3 + .13 * (i - 4);
+    a[kN * i + i] = i < 4 ? -1.5 + .1 * static_cast<double>(i)
+                          : .3 + .13 * static_cast<double>(i - 4);
     for (std::size_t j = i + 1; j < kN; ++j) {
-      a[kN * i + j] = C(.015 * std::sin(double(i + j + 1)),
-                        .012 * std::cos(double(i + 2 * j)));
+      a[kN * i + j] = C(.015 * std::sin(static_cast<double>(i + j + 1)),
+                        .012 * std::cos(static_cast<double>(i + 2 * j)));
       a[kN * j + i] = std::conj(a[kN * i + j]);
     }
   }
@@ -1908,9 +1945,11 @@ TEST(HF, SMHKramersMicroMatchesIndependentDenseOracleAndPreservesPairing) {
   for (std::size_t p = 0; p < kN; ++p) {
     identity[kN * p + p] = 1.;
     b[kN * (p ^ 1U) + p] = 1.;  // H s spinors: [Theta u,u] in native order.
-    diagonal[kN * p + p] = 1.1 + .2 * (p / 2);
-    inverse[kN * p + p] = 1. / (1.1 + .2 * (p / 2));
-    f_mo[kN * p + p] = -1 + .7 * (p / 2);
+    const auto pair = p / 2;
+    const auto spatial_index = static_cast<double>(pair);
+    diagonal[kN * p + p] = 1.1 + .2 * spatial_index;
+    inverse[kN * p + p] = 1. / (1.1 + .2 * spatial_index);
+    f_mo[kN * p + p] = -1 + .7 * spatial_index;
   }
   const auto rotation = [&](std::size_t i, std::size_t a, C z) {
     auto u = identity;
@@ -1927,8 +1966,10 @@ TEST(HF, SMHKramersMicroMatchesIndependentDenseOracleAndPreservesPairing) {
   };
   for (std::size_t p = 0; p < 4; ++p) {
     for (std::size_t q = p + 1; q < 4; ++q) {
-      const C z{.025 * (p + q + 1), .03 * (q - p)},
-          w{.02 * (q + 1), .015 * (p + 1)};
+      const C z{.025 * static_cast<double>(p + q + 1),
+                .03 * static_cast<double>(q - p)},
+          w{.02 * static_cast<double>(q + 1),
+            .015 * static_cast<double>(p + 1)};
       f_mo[kN * (2 * p) + 2 * q] = z;
       f_mo[kN * (2 * p) + 2 * q + 1] = w;
       f_mo[kN * (2 * p + 1) + 2 * q] = -std::conj(w);
@@ -3257,7 +3298,9 @@ TEST(HF, SNSOMultipletsPreserveScalarAndUseBoundedExplicitScratch) {
   for (std::size_t i = 0; i < kN; ++i) {
     for (std::size_t j = 0; j < kN; ++j) {
       if (i < 2 || j < 2 || (i >= 24 && i < 26) || (j >= 24 && j < 26)) {
-        original[i * kN + j] = C{.01 * (i + j), .02 * (int(i) - int(j))};
+        original[i * kN + j] =
+            C{.01 * static_cast<double>(i + j),
+              .02 * (static_cast<int>(i) - static_cast<int>(j))};
       }
     }
   }
@@ -3281,8 +3324,10 @@ TEST(HF, SNSOMultipletsPreserveScalarAndUseBoundedExplicitScratch) {
         const auto qa = parameters[(ga.z == 10 ? 0 : 2) + ga.l - 1];
         const auto qb = parameters[(gb.z == 10 ? 0 : 2) + gb.l - 1];
         const auto factor = 1 - std::sqrt(qa * qb / (ga.z * gb.z));
-        const C scalar{.2 * (a + b + 1), .01 * (int(a) - int(b))};
-        const C vector{.03 * (a + b + 1), .02 * (int(a) - int(b))};
+        const C scalar{.2 * static_cast<double>(a + b + 1),
+                       .01 * (static_cast<int>(a) - static_cast<int>(b))};
+        const C vector{.03 * static_cast<double>(a + b + 1),
+                       .02 * (static_cast<int>(a) - static_cast<int>(b))};
         for (int k = 0; k < 4 * ga.l + 2; ++k) {
           const double ls = k < 2 * ga.l ? -(ga.l + 1) : ga.l;
           const auto index = (ga.first + k) * kN + gb.first + k;
@@ -3441,7 +3486,7 @@ TEST(HF, KDIISROHFUsesOccupationWeightedCurvatureAndAnExponentialRotation) {
       for (std::size_t k = 0; k < 3; ++k) {
         square += q[3 * i + k] * q[3 * k + j];
       }
-      const auto expected = double(i == j) +
+      const auto expected = static_cast<double>(i == j) +
                             std::sin(radius) / radius * q[3 * i + j] +
                             (1 - std::cos(radius)) / (radius * radius) * square;
       EXPECT_NEAR(coefficients[3 * i + j], expected, 3e-15);
@@ -3535,6 +3580,77 @@ static_assert(
                    GHF&>);
 
 template <class T>
+void CheckInternalStabilitySpectrum(
+    const SCFStabilityWorkspace<T>& workspace, const SCFStabilityReport& report,
+    double gap, double coupling, const SCFStabilityOptions& options,
+    NDArray<T, 1> mode, const std::array<T, 4>& storage, std::size_t calls) {
+  const bool imaginary_only = IsImaginaryStabilityChannel(options.channel);
+  EXPECT_EQ(report.eigen.solve.work.a_calls, calls);
+  const auto dimension = options.eigen.max_subspace;
+  ASSERT_TRUE(report.mode_valid);
+  EXPECT_EQ(report.status, gap < 0 ? SCFStabilityStatus::kUnstable
+                                   : SCFStabilityStatus::kNoInstabilityFound);
+  EXPECT_EQ(report.eigen.solve.status, SolverStatus::kConverged);
+  EXPECT_EQ(report.gradient_norm, 0);
+  const double expected =
+      2 * gap + (std::same_as<T, double> ? 2 : -2) * coupling;
+  EXPECT_NEAR(report.root.value, expected, 1e-12);
+  EXPECT_LE(report.root.residual, report.root.threshold);
+  EXPECT_EQ(report.eigen.converged_roots, options.eigen.nroots);
+  std::array<double, 4> spectrum{2 * gap + 2 * coupling, 4 + 2 * coupling,
+                                 2UZ * gap - 2 * coupling, 4 - 2 * coupling};
+  if (imaginary_only) {
+    spectrum[0] = 2 * gap - 2 * coupling;
+    spectrum[1] = 4 - 2 * coupling;
+    for (std::size_t i = 0; i < mode.Size(); ++i) {
+      EXPECT_EQ(std::real(mode.At({i})), 0);
+    }
+  }
+  std::sort(spectrum.data(), spectrum.data() + dimension);
+  ASSERT_EQ(workspace.Roots().size(), options.eigen.nroots);
+  for (std::size_t k = 0; k < options.eigen.nroots; ++k) {
+    EXPECT_NEAR(workspace.Roots()[k].value, spectrum[k], 1e-12);
+    EXPECT_TRUE(workspace.Roots()[k].verified);
+    EXPECT_LE(workspace.Roots()[k].residual, workspace.Roots()[k].threshold);
+  }
+  EXPECT_NEAR(SCFStabilitySpace<T>(mode.Size(), options.channel).Norm(mode), 1,
+              1e-12);
+  EXPECT_EQ(storage[1], T(17));
+  EXPECT_EQ(storage[3], T(17));
+  // Independent density/energy formula along the lowest 0<->1 rotation.
+  const auto energy = [&](double angle) {
+    const double co = std::cos(angle), si = std::sin(angle);
+    const double interaction =
+        std::same_as<T, double> ? 1 : 1 - 4 * co * co * si * si;
+    return -coupling * co * co + gap * si * si + .5 * coupling * interaction;
+  };
+  constexpr double kStep = 1e-4;
+  const double curvature =
+      (energy(kStep) - 2 * energy(0) + energy(-kStep)) / (kStep * kStep);
+  EXPECT_NEAR(report.root.value, curvature, 1e-7);
+}
+
+template <class T>
+void CheckInternalStabilityResources(const SCFStabilityWorkspace<T>& workspace,
+                                     Allocator allocator,
+                                     std::size_t payload_bytes,
+                                     const SCFStabilityOptions& options) {
+  for (const auto& root : workspace.Roots()) {
+    EXPECT_FALSE(root.verified);
+    EXPECT_TRUE(std::isnan(root.value));
+  }
+  EXPECT_EQ(workspace.Bytes(), sizeof(workspace) + payload_bytes);
+  EXPECT_THROW(
+      (SCFStabilityWorkspace<T>(2, allocator, options, workspace.Bytes() - 1)),
+      ArrayError);
+  if (options.eigen.nroots > 1) {
+    auto invalid = options;
+    invalid.eigen.nroots = 0;
+    EXPECT_THROW((SCFStabilityWorkspace<T>(2, allocator, invalid)), ArrayError);
+  }
+}
+
+template <class T>
 void CheckInternalStability(bool multiple_roots = false,
                             bool imaginary_only = false) {
   const AOFrame frame{{}, AoRepresentation::kSpherical, 3};
@@ -3579,15 +3695,10 @@ void CheckInternalStability(bool multiple_roots = false,
   options.eigen.tolerance = {1e-12, 1e-12};
   const auto before = budget.Stats().live_bytes;
   SCFStabilityWorkspace<T> workspace(2, budget.GetAllocator(), options);
-  for (const auto& root : workspace.Roots()) {
-    EXPECT_FALSE(root.verified);
-    EXPECT_TRUE(std::isnan(root.value));
-  }
-  EXPECT_EQ(workspace.Bytes(),
-            sizeof(workspace) + budget.Stats().live_bytes - before);
-  EXPECT_THROW((SCFStabilityWorkspace<T>(2, budget.GetAllocator(), options,
-                                         workspace.Bytes() - 1)),
-               ArrayError);
+  const auto allocations = budget.Stats().allocations;
+  ASSERT_NO_FATAL_FAILURE(CheckInternalStabilityResources(
+      workspace, budget.GetAllocator(), budget.Stats().live_bytes - before,
+      options));
   std::size_t calls = 0;
   double coupling = .25;
   const auto response = [&](const AOFrame& actual, auto density, auto out) {
@@ -3595,7 +3706,6 @@ void CheckInternalStability(bool multiple_roots = false,
     ++calls;
     CopyInto(density.Conjugate(), out, T(coupling));
   };
-  const auto allocations = budget.Stats().allocations;
   for (const double gap : {-1., 1., 0.}) {
     coupling = gap == 0 ? 0 : .25;
     f = {T(0), T(0), T(0), T(0), T(gap), T(0), T(0), T(0), T(2)};
@@ -3603,46 +3713,8 @@ void CheckInternalStability(bool multiple_roots = false,
     calls = 0;
     const auto report =
         workspace.AnalyzeInto(physical, response, initial.AsConst(), mode);
-    ASSERT_TRUE(report.mode_valid);
-    EXPECT_EQ(report.status, gap < 0 ? SCFStabilityStatus::kUnstable
-                                     : SCFStabilityStatus::kNoInstabilityFound);
-    EXPECT_EQ(report.eigen.solve.status, SolverStatus::kConverged);
-    EXPECT_EQ(report.eigen.solve.work.a_calls, calls);
-    EXPECT_EQ(report.gradient_norm, 0);
-    const double expected =
-        2 * gap + (std::same_as<T, double> ? 2 : -2) * coupling;
-    EXPECT_NEAR(report.root.value, expected, 1e-12);
-    EXPECT_LE(report.root.residual, report.root.threshold);
-    EXPECT_EQ(report.eigen.converged_roots, options.eigen.nroots);
-    std::array<double, 4> spectrum{2 * gap + 2 * coupling, 4 + 2 * coupling,
-                                   2 * gap - 2 * coupling, 4 - 2 * coupling};
-    if (imaginary_only) {
-      spectrum[0] = 2 * gap - 2 * coupling;
-      spectrum[1] = 4 - 2 * coupling;
-      for (std::size_t i = 0; i < mode.Size(); ++i)
-        EXPECT_EQ(std::real(mode.At({i})), 0);
-    }
-    std::sort(spectrum.begin(), spectrum.begin() + dimension);
-    ASSERT_EQ(workspace.Roots().size(), options.eigen.nroots);
-    for (std::size_t k = 0; k < options.eigen.nroots; ++k) {
-      EXPECT_NEAR(workspace.Roots()[k].value, spectrum[k], 1e-12);
-      EXPECT_TRUE(workspace.Roots()[k].verified);
-      EXPECT_LE(workspace.Roots()[k].residual, workspace.Roots()[k].threshold);
-    }
-    EXPECT_NEAR(space.Norm(mode), 1, 1e-12);
-    EXPECT_EQ(output[1], T(17));
-    EXPECT_EQ(output[3], T(17));
-    // Independent density/energy formula along the lowest 0<->1 rotation.
-    const auto energy = [&](double angle) {
-      const double co = std::cos(angle), si = std::sin(angle);
-      const double interaction =
-          std::same_as<T, double> ? 1 : 1 - 4 * co * co * si * si;
-      return -coupling * co * co + gap * si * si + .5 * coupling * interaction;
-    };
-    constexpr double kStep = 1e-4;
-    const double curvature =
-        (energy(kStep) - 2 * energy(0) + energy(-kStep)) / (kStep * kStep);
-    EXPECT_NEAR(report.root.value, curvature, 1e-7);
+    ASSERT_NO_FATAL_FAILURE(CheckInternalStabilitySpectrum(
+        workspace, report, gap, coupling, options, mode, output, calls));
   }
   if (multiple_roots) {
     EXPECT_EQ(budget.Stats().allocations, allocations);
@@ -3652,10 +3724,6 @@ void CheckInternalStability(bool multiple_roots = false,
           workspace.AnalyzeInto(physical, response, initial.AsConst(), mode),
           ArrayError);
     }
-    auto invalid = options;
-    invalid.eigen.nroots = 0;
-    EXPECT_THROW((SCFStabilityWorkspace<T>(2, budget.GetAllocator(), invalid)),
-                 ArrayError);
     return;
   }
   // A restricted seed can miss a disconnected negative mode. Never call this
@@ -3870,14 +3938,16 @@ TEST(HF, UHFRealToComplexUsesSameSpinImaginaryTangent) {
             auto mode) {
           EXPECT_EQ(physical.Coordinates(), 2U);
           EXPECT_EQ(initial.shape()[1], 2U);
-          for (const auto pair : physical.Chart(0).Pairs())
+          for (const auto pair : physical.Chart(0).Pairs()) {
             EXPECT_EQ(pair[0] % 2, pair[1] % 2);
+          }
           const auto report =
               work.AnalyzeInto(physical, response, initial, mode);
           EXPECT_EQ(report.status, SCFStabilityStatus::kNoInstabilityFound);
           EXPECT_EQ(report.eigen.converged_roots, 2U);
-          for (std::size_t i = 0; i < mode.Size(); ++i)
+          for (std::size_t i = 0; i < mode.Size(); ++i) {
             EXPECT_EQ(mode.At({i}).real(), 0);
+          }
           return 0;
         },
         options, mol.MaxMemoryBytes());
@@ -3891,8 +3961,9 @@ TEST(HF, UHFRealToComplexUsesSameSpinImaginaryTangent) {
           CopyInto(embedded.Coefficients(), state.Coefficients(0));
           std::ranges::copy(embedded.Energies(), state.energies.begin());
           std::ranges::copy(embedded.Occupations(), state.occupations.begin());
-          for (std::size_t i = 0; i < embedded.Frame().dimension; ++i)
+          for (std::size_t i = 0; i < embedded.Frame().dimension; ++i) {
             state.Coefficients(0).At({i, 0}) *= std::complex<double>(0, 1);
+          }
           return embedded.Report();
         });
     EXPECT_THROW(AnalyzeStability(target, phased, options), ArrayError);
@@ -3927,8 +3998,9 @@ void CheckPartialStabilityRoots() {
   const AOFrame frame{{}, AoRepresentation::kSpherical, 4};
   const std::array<double, 4> occupations{1, 0, 0, 0};
   std::array<T, 16> c{}, d{}, f{};
-  for (std::size_t i = 0; i < 4; ++i)
+  for (std::size_t i = 0; i < 4; ++i) {
     c[5 * i] = 1;
+  }
   d[0] = 1;
   BudgetAllocator budget(SystemAllocator());
   SCFResponseWorkspace<T> physical(
@@ -3977,8 +4049,9 @@ void CheckPartialStabilityRoots() {
     } else {
       EXPECT_EQ(report.status, SCFStabilityStatus::kInconclusive);
       EXPECT_FALSE(report.mode_valid);
-      for (const auto value : output)
+      for (const auto value : output) {
         EXPECT_EQ(value, T(17));
+      }
     }
     EXPECT_EQ(budget.Stats().allocations, allocations);
   }
@@ -4382,11 +4455,13 @@ TEST(HF, RestrictedOpenShellEffectiveFockAndOrbitalDerivative) {
     for (std::size_t p = 0; p < 3; ++p) {
       for (std::size_t q = 0; q < 3; ++q) {
         c[spin * 9 + p * 3 + q] =
-            rotation[p * 3 + q] / std::sqrt(double(p + 1));
-        f[spin * 9 + p * 3 + q] = std::sin(double((p + q + 1) * (spin + 1)));
+            rotation[p * 3 + q] / std::sqrt(static_cast<double>(p + 1));
+        f[spin * 9 + p * 3 + q] =
+            std::sin(static_cast<double>((p + q + 1) * (spin + 1)));
         for (std::size_t i = 0; i < filling[spin].count; ++i) {
-          d[spin * 9 + p * 3 + q] += rotation[p * 3 + i] * rotation[q * 3 + i] /
-                                     std::sqrt(double((p + 1) * (q + 1)));
+          d[spin * 9 + p * 3 + q] +=
+              rotation[p * 3 + i] * rotation[q * 3 + i] /
+              std::sqrt(static_cast<double>((p + 1) * (q + 1)));
         }
       }
     }
@@ -4406,7 +4481,8 @@ TEST(HF, RestrictedOpenShellEffectiveFockAndOrbitalDerivative) {
         }
         errors[spin * 9 + i * 3 + j] =
             mo_fock[spin * 9 + i * 3 + j] *
-            (double(j < filling[spin].count) - double(i < filling[spin].count));
+            (static_cast<double>(j < filling[spin].count) -
+             static_cast<double>(i < filling[spin].count));
       }
     }
   }
@@ -4422,8 +4498,8 @@ TEST(HF, RestrictedOpenShellEffectiveFockAndOrbitalDerivative) {
           if ((i == 1 && j == 2) || (i == 2 && j == 1)) {
             value = mo_fock[i * 3 + j];
           }
-          expected +=
-              double((p + 1) * (q + 1)) * c[p * 3 + i] * value * c[q * 3 + j];
+          expected += static_cast<double>((p + 1) * (q + 1)) * c[p * 3 + i] *
+                      value * c[q * 3 + j];
         }
       }
       EXPECT_NEAR(effective[p * 3 + q], expected, 1e-12);
@@ -4492,10 +4568,10 @@ TEST(HF, RestrictedOpenShellOccupationsFollowPhysicalMajorityFock) {
                          });
     EXPECT_EQ(diagonalizations, 1U);
     const auto major = spin > 0 ? 0U : 1U;
-    EXPECT_EQ(occupations[major * 3], 1);
+    EXPECT_EQ(occupations[static_cast<std::size_t>(major) * 3], 1);
     EXPECT_EQ(occupations[major * 3 + 1], 0);
     EXPECT_EQ(occupations[major * 3 + 2], 1);
-    EXPECT_EQ(occupations[(1 - major) * 3], 1);
+    EXPECT_EQ(occupations[(std::size_t{1} - major) * 3], 1);
     EXPECT_EQ(occupations[(1 - major) * 3 + 2], 0);
     EXPECT_EQ(state.Coefficients(0).At({2, 2}),
               state.Coefficients(1).At({2, 2}));
@@ -4640,7 +4716,8 @@ TEST(HF, GeneralizedSpinBlocksMatchFullDomainWithoutExecutionAllocation) {
   integral.Into(mol.View(), g.AsDynamic(), mol.GetAllocator(), context);
   std::array<C, 16> d{}, h{}, f{}, effective{};
   for (std::size_t i = 0; i < d.size(); ++i) {
-    d[i] = C(std::sin(double(i + 1)), std::cos(double(2 * i + 1)));
+    d[i] = C(std::sin(static_cast<double>(i + 1)),
+             std::cos(static_cast<double>(2 * i + 1)));
   }
   SCFStateView<C> state{frame, 1, d, f, {}, {}, {}};
   std::array<DensityView<C>, 4> densities{};
@@ -5041,7 +5118,7 @@ TEST(HF, VisscherSCFUsesCorrectedEnergyAndPreservesVariationalOptimization) {
           method.Frame().dimension, 1, payload);
       {
         CheckpointReader reader(context, mol.GetAllocator(), path.View(),
-                                specs);
+                                std::span(specs).first(14));
         IOPlan<double, 1> io(mol.GetAllocator(), 4096);
         std::array<double, 2> stored{};
         reader.ReadBlockInto("scf_energy_correction", {0},
@@ -5091,7 +5168,7 @@ TEST(HF, EnergyCorrectionChangesStoppingWithoutHotAllocation) {
     }
     std::optional<double> EnergyCorrection(SCFStateView<double>) const {
       ++corrections;
-      return varying ? double(corrections) : 100.;
+      return varying ? static_cast<double>(corrections) : 100.;
     }
   } build{h};
   BudgetAllocator budget(SystemAllocator());
@@ -5136,7 +5213,7 @@ TEST(HF, VisscherCorrectionUsesSmallMullikenPopulationsAndExplicitScratch) {
   NDArray<C, 2> density(d, {20, 20}), overlap(s, {20, 20});
   for (std::size_t i = 0; i < 20; ++i) {
     overlap.At({i, i}) = 1;
-    density.At({i, i}) = i < 10 ? 100. : double(i - 9);
+    density.At({i, i}) = i < 10 ? 100. : static_cast<double>(i - 9);
   }
   density.At({10, 13}) = C(.1, .2);
   density.At({13, 10}) = C(.1, -.2);
@@ -6065,7 +6142,8 @@ TEST(HF, ScalarX2COneBodyRejectsInvalidResourcesAndBackendBeforePublication) {
   EXPECT_THROW(mutable_policy.Into(molecule.View(), request, alias, hcore, work,
                                    budget.GetAllocator(), context, 1000000),
                ArrayError);
-  EXPECT_EQ(mutable_policy.light_speed, builder.light_speed);
+  EXPECT_EQ(decltype(mutable_policy)::kLightSpeed,
+            decltype(builder)::kLightSpeed);
   request.backend = GtoBackend::kMd;
   EXPECT_THROW(builder.Into(molecule.View(), request, overlap, hcore, work,
                             budget.GetAllocator(), context, 1000000),
@@ -6233,8 +6311,8 @@ TEST(HF, SOSCFPreparedIterationUsesPhysicalEnergyAndResetsHistory) {
     for (std::size_t i = 0; i < 2; ++i) {
       for (std::size_t j = 0; j < 2; ++j) {
         effective[2 * i + j] = current.fock[2 * i + j] =
-            h[2 * i + j] +
-            .2 * double((i + 1) * (j + 1)) * current.density[2 * i + j];
+            h[2 * i + j] + .2 * static_cast<double>((i + 1) * (j + 1)) *
+                               current.density[2 * i + j];
       }
     }
   };
@@ -6628,9 +6706,11 @@ TEST(HF, RHFSpinBreakingResponseMatchesIndependentUHFProjection) {
       for (std::size_t h = 0; h < 2; ++h) {
         const auto density = analysis.Density(h).matrix;
         double charge = 0;
-        for (std::size_t i = 0; i < 2; ++i)
-          for (std::size_t j = 0; j < 2; ++j)
+        for (std::size_t i = 0; i < 2; ++i) {
+          for (std::size_t j = 0; j < 2; ++j) {
             charge += density.At({i, j}) * reference.Overlap().At({j, i});
+          }
+        }
         EXPECT_NEAR(charge, 1., 1e-12);
       }
       EXPECT_THROW(analysis.Density(2), ArrayError);
@@ -6664,11 +6744,14 @@ TEST(HF, RHFSpinBreakingResponseMatchesIndependentUHFProjection) {
         PrepareStabilityRestart(method, reference, external, reject);
     EXPECT_FALSE(restored.step.accepted);
     EXPECT_EQ(restored.step.evaluations, distance > 2 ? 1U : 0U);
-    for (std::size_t h = 0; h < 2; ++h)
-      for (std::size_t i = 0; i < 2; ++i)
-        for (std::size_t j = 0; j < 2; ++j)
+    for (std::size_t h = 0; h < 2; ++h) {
+      for (std::size_t i = 0; i < 2; ++i) {
+        for (std::size_t j = 0; j < 2; ++j) {
           EXPECT_NEAR(restored.Density(h).matrix.At({i, j}),
                       .5 * reference.Density().At({i, j}), 1e-13);
+        }
+      }
+    }
     const auto internal = method.Stability();
     EXPECT_EQ(internal.step.stability.channel, SCFStabilityChannel::kInternal);
     EXPECT_EQ(internal.step.stability.status,
@@ -6768,24 +6851,31 @@ TEST(HF, InternalStabilityFindsStretchedHydrogenSpinBreakingMode) {
     ASSERT_TRUE(report.eigen.solve.work.a_calls == calls);
     std::array<double, 8> coefficients{}, density{}, potential{};
     const auto energy = [&](double angle) {
-      for (std::size_t i = 0; i < 2; ++i)
+      for (std::size_t i = 0; i < 2; ++i) {
         step[i] = angle * direction[i];
+      }
       physical.RotateInto(NDArray<const double, 1>(step, {2}),
                           NDArray<double, 3>(coefficients, {2, 2, 2}));
-      for (std::size_t h = 0; h < 2; ++h)
-        for (std::size_t i = 0; i < 2; ++i)
-          for (std::size_t j = 0; j < 2; ++j)
+      for (std::size_t h = 0; h < 2; ++h) {
+        for (std::size_t i = 0; i < 2; ++i) {
+          for (std::size_t j = 0; j < 2; ++j) {
             density[h * 4 + i * 2 + j] =
                 coefficients[h * 4 + i * 2] * coefficients[h * 4 + j * 2];
+          }
+        }
+      }
       response(reference.Frame(), NDArray<const double, 3>(density, {2, 2, 2}),
                NDArray<double, 3>(potential, {2, 2, 2}));
       double value = NuclearRepulsion(mol.View());
-      for (std::size_t h = 0; h < 2; ++h)
-        for (std::size_t i = 0; i < 2; ++i)
-          for (std::size_t j = 0; j < 2; ++j)
+      for (std::size_t h = 0; h < 2; ++h) {
+        for (std::size_t i = 0; i < 2; ++i) {
+          for (std::size_t j = 0; j < 2; ++j) {
             value += density[h * 4 + i * 2 + j] *
                      (reference.Hcore().At({j, i}) +
                       .5 * potential[h * 4 + j * 2 + i]);
+          }
+        }
+      }
       return value;
     };
     constexpr double kStep = 1e-4;
@@ -6793,8 +6883,9 @@ TEST(HF, InternalStabilityFindsStretchedHydrogenSpinBreakingMode) {
     const double curvature = (plus + minus - 2 * base) / (kStep * kStep);
     ASSERT_TRUE(std::abs(curvature - report.root.value) < 1e-5);
     ASSERT_TRUE(std::abs(base - reference.Report().energy) < 1e-10);
-    if (distance > 2)
+    if (distance > 2) {
       ASSERT_TRUE(plus < base && minus < base);
+    }
     ASSERT_TRUE(budget.Stats().allocations == allocations);
     // PySCF 2.14 with the project STO-3G basis; full real-pair curvature
     // is twice newton_ah.gen_g_hop_uhf (independently energy-differenced).
@@ -6810,7 +6901,8 @@ TEST(HF, InternalStabilityFindsStretchedHydrogenSpinBreakingMode) {
         [&](auto x, auto y) { physical.ApplyInto(x, y, response); },
         IdentityPreconditioner{}, NDArray<const double, 1>(gradient, {2}),
         initial, mode, trust_options, trust_work);
-    ASSERT_TRUE(trust.solve.output_valid) << int(trust.solve.status);
+    ASSERT_TRUE(trust.solve.output_valid)
+        << static_cast<int>(trust.solve.status);
     EXPECT_EQ(calls - before_calls, trust.solve.work.a_calls);
     EXPECT_TRUE(trust.solve.final_verified);
     EXPECT_TRUE(trust.full_space);
@@ -6884,11 +6976,11 @@ void CheckMolecularHessian(Method& method, std::string_view name,
                                            response.CoordinateOffset(g + 1)));
   };
   for (std::size_t i = 0; i < dimension; ++i) {
-    vector(0).At({i}) = .1 * std::sin(double(i + 1));
-    vector(1).At({i}) = .1 * std::cos(double(i + 2));
+    vector(0).At({i}) = .1 * std::sin(static_cast<double>(i + 1));
+    vector(1).At({i}) = .1 * std::cos(static_cast<double>(i + 2));
     if constexpr (!std::is_same_v<T, double>) {
-      vector(0).At({i}) += T(0, .07 * std::cos(double(i + 2)));
-      vector(1).At({i}) += T(0, .07 * std::sin(double(i + 1)));
+      vector(0).At({i}) += T(0, .07 * std::cos(static_cast<double>(i + 2)));
+      vector(1).At({i}) += T(0, .07 * std::sin(static_cast<double>(i + 1)));
     }
   }
   const auto verify = [&](auto& jk, const AOFrame& integral_frame,
@@ -7008,9 +7100,9 @@ void CheckMolecularHessian(Method& method, std::string_view name,
     const auto stability_initial = stability_space.Bind(seed_storage.Span(), 2);
     for (std::size_t k = 0; k < 2; ++k) {
       for (std::size_t i = 0; i < dimension; ++i) {
-        T value(std::sin(double((i + 1) * (k + 1))));
+        T value(std::sin(static_cast<double>((i + 1) * (k + 1))));
         if constexpr (!std::same_as<T, double>) {
-          value += T(0, std::cos(double((i + 2) * (k + 1))));
+          value += T(0, std::cos(static_cast<double>((i + 2) * (k + 1))));
         }
         stability_initial.At({i, k}) = value;
       }
@@ -7021,7 +7113,7 @@ void CheckMolecularHessian(Method& method, std::string_view name,
       const auto report = stability.AnalyzeInto(
           response, potential, stability_initial.AsConst(), vector(6));
       ASSERT_TRUE(report.mode_valid)
-          << name << " " << int(algorithm) << " "
+          << name << " " << static_cast<int>(algorithm) << " "
           << int(report.eigen.solve.status) << " " << report.gradient_norm;
       EXPECT_EQ(calls - before_calls, report.eigen.solve.work.a_calls);
       EXPECT_LE(report.gradient_norm, stability_options.gradient_tolerance);
@@ -7046,8 +7138,8 @@ void CheckMolecularHessian(Method& method, std::string_view name,
       msg::println(
           "Stability method={} jk={} repeat={} status={} root={:.12g} "
           "residual={:.6e} gradient={:.6e} hv={} bytes={}",
-          name, int(algorithm), repeat, int(report.status), report.root.value,
-          report.root.residual, report.gradient_norm,
+          name, static_cast<int>(algorithm), repeat, int(report.status),
+          report.root.value, report.root.residual, report.gradient_norm,
           report.eigen.solve.work.a_calls, stability.Bytes());
     }
     SCFAHOptions ah_options;
@@ -7098,8 +7190,8 @@ void CheckMolecularHessian(Method& method, std::string_view name,
     for (int repeat = 0; repeat < 2; ++repeat) {
       if constexpr (std::derived_from<Method, RkbSCFOrbitals>) {
         for (std::size_t i = 0; i < dimension; ++i) {
-          vector(6).At({i}) =
-              T(.04 * std::sin(double(i + 1)), .03 * std::cos(double(i + 2)));
+          vector(6).At({i}) = T(.04 * std::sin(static_cast<double>(i + 1)),
+                                .03 * std::cos(static_cast<double>(i + 2)));
         }
         response.RotateInto(
             vector(6).AsConst(),
@@ -7121,7 +7213,8 @@ void CheckMolecularHessian(Method& method, std::string_view name,
           problem, std::span<const SCFOccupation>(filling).first(channels),
           state, build, std::derived_from<Method, RkbSCFOrbitals>, method, &ah,
           potential);
-      EXPECT_TRUE(report.converged) << name << " " << int(algorithm);
+      EXPECT_TRUE(report.converged)
+          << name << " " << static_cast<int>(algorithm);
       EXPECT_NEAR(report.energy, reference.Report().energy, 1e-9);
       EXPECT_GT(report.newton_steps, 0U);
       EXPECT_LE(report.gradient_norm, scf_options.gradient_tolerance);
@@ -7133,9 +7226,9 @@ void CheckMolecularHessian(Method& method, std::string_view name,
           "NativeAH method={} jk={} repeat={} converged={} energy={:.15g} "
           "gradient={:.6e} steps={} trials={} rejected={} fallback={} hv={} "
           "fock={} bytes={}",
-          name, int(algorithm), repeat, report.converged, report.energy,
-          report.gradient_norm, report.newton_steps, report.newton_trials,
-          report.newton_rejected, report.newton_fallbacks,
+          name, static_cast<int>(algorithm), repeat, report.converged,
+          report.energy, report.gradient_norm, report.newton_steps,
+          report.newton_trials, report.newton_rejected, report.newton_fallbacks,
           report.newton_hessian_calls, report.exact_fock_calls, ah.Bytes());
     }
     // Nonzero keyframe: differentiate the independently assembled physical
@@ -7154,7 +7247,7 @@ void CheckMolecularHessian(Method& method, std::string_view name,
       EXPECT_LT(error, 2e-7);
       msg::println(
           "CIAH keyframe method={} jk={} delta={} energy_fd_error={:.6e}", name,
-          int(algorithm), delta, error);
+          static_cast<int>(algorithm), delta, error);
     }
     calls = 0;
     response.ApplyInto(vector(0).AsConst(), vector(2), potential);
@@ -7190,7 +7283,7 @@ void CheckMolecularHessian(Method& method, std::string_view name,
       msg::println(
           "PhysicalHv method={} jk={} layout={} channels={} groups={} n={} "
           "step={} max_abs={:.6e} norm_error={:.6e} bytes={}",
-          name, int(algorithm), int(frame.layout), channels,
+          name, static_cast<int>(algorithm), int(frame.layout), channels,
           response.OrbitalGroups(), n, step, error,
           std::sqrt(norm_error) / std::max(1., std::sqrt(norm_hv)),
           response.Bytes());
@@ -7970,8 +8063,9 @@ TEST(HF, UHFStableOPTFindsNoncollinearGHFMinimumForTriangularHydrogen) {
           embedded, GHF::SpinMixingOrbitals(embedded), mol.GetAllocator(),
           available);
       EXPECT_EQ(physical.Coordinates(), 5U);
-      for (const auto pair : physical.Chart(0).Pairs())
+      for (const auto pair : physical.Chart(0).Pairs()) {
         EXPECT_NE(pair[0] % 2, pair[1] % 2);
+      }
       return 0;
     });
     ASSERT_EQ(external.step.stability.status, SCFStabilityStatus::kUnstable);
@@ -7992,10 +8086,12 @@ TEST(HF, UHFStableOPTFindsNoncollinearGHFMinimumForTriangularHydrogen) {
     EXPECT_LT(optimized.result.Report().energy,
               reference.Report().energy - .002);
     double spin_mixing = 0;
-    for (std::size_t i = 0; i < 3; ++i)
-      for (std::size_t j = 3; j < 6; ++j)
+    for (std::size_t i = 0; i < 3; ++i) {
+      for (std::size_t j = 3; j < 6; ++j) {
         spin_mixing = std::max(spin_mixing,
                                std::abs(optimized.result.Density().At({i, j})));
+      }
+    }
     EXPECT_GT(spin_mixing, .1);
     EXPECT_EQ(source.LatestResult().Density().StorageBegin(),
               reference.Density().StorageBegin());
@@ -8037,8 +8133,9 @@ TEST(HF, RHFRealToComplexPreservesRestrictionAndOwnsItsResult) {
       EXPECT_EQ(embedded.Frame(), reference.Frame());
       EXPECT_EQ(embedded.Channels(), 1U);
       EXPECT_NE(embedded.Identity(), reference.Identity());
-      for (const auto occupation : embedded.Occupations())
+      for (const auto occupation : embedded.Occupations()) {
         EXPECT_TRUE(occupation == 0 || occupation == 2);
+      }
       const auto candidate = source.Stability(target, options.stability);
       EXPECT_EQ(candidate.step.stability.status, SCFStabilityStatus::kUnstable);
       EXPECT_NEAR(candidate.step.stability.root.value, -.001963630145774,
@@ -8057,10 +8154,12 @@ TEST(HF, RHFRealToComplexPreservesRestrictionAndOwnsItsResult) {
       EXPECT_NEAR(result.result.Report().energy, -1.401098906928518, 1e-9);
       EXPECT_LE(result.result.Report().gradient_norm, 1e-9);
       double imaginary = 0;
-      for (std::size_t i = 0; i < 4; ++i)
-        for (std::size_t j = 0; j < 4; ++j)
+      for (std::size_t i = 0; i < 4; ++i) {
+        for (std::size_t j = 0; j < 4; ++j) {
           imaginary = std::max(
               imaginary, std::abs(result.result.Density().At({i, j}).imag()));
+        }
+      }
       EXPECT_GT(imaginary, .01);
       EXPECT_EQ(source.LatestResult().Density().StorageBegin(),
                 reference.Density().StorageBegin());
@@ -8161,8 +8260,9 @@ TEST(HF, UHFRealToComplexNegativeModeRestartsSquareHydrogen) {
                 1e-10);
     EXPECT_LT(candidate.step.energy, reference.Report().energy - 1e-6);
     double imaginary = 0;
-    for (const auto value : candidate.density.Span())
+    for (const auto value : candidate.density.Span()) {
       imaginary = std::max(imaginary, std::abs(value.imag()));
+    }
     EXPECT_GT(imaginary, .09);
     EXPECT_THROW(target.LatestResult(), ArrayError);
     const auto result = source.StableOPT(target, options);
@@ -8245,14 +8345,16 @@ TEST(HF, UHFEmbeddingPreservesDeterminantAndRetainedMetricSpace) {
         EXPECT_EQ(embedded.Fock().At({i, j}),
                   same_spin ? reference.Fock(i / n).At({i % n, j % n}) : 0.);
         std::complex<double> reconstructed{};
-        for (std::size_t k = 0; k < 2 * rank; ++k)
+        for (std::size_t k = 0; k < 2 * rank; ++k) {
           reconstructed += embedded.Coefficients().At({i, k}) *
                            embedded.Occupations()[k] *
                            std::conj(embedded.Coefficients().At({j, k}));
+        }
         EXPECT_NEAR(std::abs(reconstructed - embedded.Density().At({i, j})), 0,
                     1e-10);
-        if (j >= 2 * rank)
+        if (j >= 2 * rank) {
           EXPECT_EQ(embedded.Coefficients().At({i, j}), 0.);
+        }
       }
     }
     SCFStabilityOptions options;
@@ -8325,10 +8427,13 @@ TEST(HF, ROHFReleaseUsesPhysicalGradientAndPublishesOnlyTarget) {
     const auto embedded = target.EmbedReference(source, original);
     EXPECT_EQ(embedded.Report().energy, original.Report().energy);
     EXPECT_EQ(embedded.Identity(), target.Identity());
-    for (std::size_t h = 0; h < 2; ++h)
-      for (std::size_t i = 0; i < original.Frame().dimension; ++i)
-        for (std::size_t j = 0; j < original.Frame().dimension; ++j)
+    for (std::size_t h = 0; h < 2; ++h) {
+      for (std::size_t i = 0; i < original.Frame().dimension; ++i) {
+        for (std::size_t j = 0; j < original.Frame().dimension; ++j) {
           EXPECT_EQ(embedded.Fock(h).At({i, j}), original.Fock(h).At({i, j}));
+        }
+      }
+    }
     const auto diagnostic = source.Stability(target);
     EXPECT_EQ(diagnostic.step.stability.status,
               SCFStabilityStatus::kNotStationary);
@@ -8408,12 +8513,14 @@ TEST(HF, ROHFReleasePreservesStationaryRankAndScalarHamiltonian) {
       EXPECT_EQ(embedded.Report().rank, 2U);
       EXPECT_EQ(embedded.Identity(), cached.Identity());
       EXPECT_NEAR(embedded.Report().energy, cached.Report().energy, 1e-10);
-      if (ghost)
+      if (ghost) {
         for (std::size_t h = 0; h < 2; ++h) {
           EXPECT_EQ(embedded.Occupations(h).size(), 2U);
-          for (std::size_t row = 0; row < 3; ++row)
+          for (std::size_t row = 0; row < 3; ++row) {
             EXPECT_EQ(embedded.Coefficients(h).At({row, 2}), 0);
+          }
         }
+      }
       const auto diagnostic =
           source.Stability(target, SCFStabilityOptions{}, hamiltonian);
       EXPECT_EQ(diagnostic.step.stability.status,
@@ -8471,7 +8578,7 @@ TEST(HF, ResultsSharePayloadAndOutliveMethodAndLaterRuns) {
     const auto first = method.WithBackend(GtoBackend::kLibcint).Run();
     EXPECT_EQ(first.Density().StorageBegin(),
               method.LatestResult().Density().StorageBegin());
-    const auto copy = first;
+    auto copy = first;
     EXPECT_EQ(copy.Coefficients().StorageBegin(),
               first.Coefficients().StorageBegin());
     const double saved = first.Density().At({0, 0});
@@ -8529,7 +8636,7 @@ TEST(HF, KDIISUsesTheSharedFiveMethodDriverWithoutDiagonalizingOrbitalSteps) {
       msg::println(
           "KDIIS method={} jk={} converged={} energy={:.15f} "
           "fock={} steps={} extrapolations={} diagonals={} limited={}",
-          name, int(algorithm), report.converged, report.energy,
+          name, static_cast<int>(algorithm), report.converged, report.energy,
           report.exact_fock_calls, report.kdiis_steps,
           report.kdiis_extrapolations, report.orbital_diagonalizations,
           report.kdiis_limited_steps);
@@ -8580,7 +8687,7 @@ TEST(HF, CIAHUsesSharedDriverForAllFiveMethods) {
       msg::println(
           "CIAH method={} jk={} converged={} energy={:.15f} macro={} micro={} "
           "keyframes={} hv={} reject={} fallback={}",
-          name, int(algorithm), result.Report().converged,
+          name, static_cast<int>(algorithm), result.Report().converged,
           result.Report().energy, result.Report().newton_steps,
           result.Report().ciah_micro_steps, result.Report().ciah_keyframes,
           result.Report().newton_hessian_calls, result.Report().newton_rejected,
@@ -8625,10 +8732,12 @@ TEST(HF, CIAHKeyframeFailureRestoresStateAndUsesPreparedMemory) {
                ArrayError);
   const auto allocations = budget.Stats().allocations;
   const auto density = [&](std::size_t) {
-    for (std::size_t i = 0; i < 2; ++i)
-      for (std::size_t j = 0; j < 2; ++j)
+    for (std::size_t i = 0; i < 2; ++i) {
+      for (std::size_t j = 0; j < 2; ++j) {
         state.Density(0).At({i, j}) = 2 * state.Coefficients(0).At({i, 0}) *
                                       state.Coefficients(0).At({j, 0});
+      }
+    }
   };
   const auto build = [&](auto current, auto out) {
     std::ranges::copy(hcore, current.fock.begin());
@@ -8683,8 +8792,9 @@ TEST(HF, CIAHKeyframeFailureRestoresStateAndUsesPreparedMemory) {
       state, std::span(effective), 2, orbitals, build, density,
       [&] {
         double energy = 0;
-        for (std::size_t i = 0; i < 4; ++i)
+        for (std::size_t i = 0; i < 4; ++i) {
           energy += state.density[i] * hcore[i];
+        }
         return energy;
       },
       report, 1e-7, response));
@@ -8756,7 +8866,8 @@ TEST(HF, NativeTRAHUsesOrdinaryFiveMethodEntryAndRestart) {
       Method current(prototype.Molecule());
       current.WithBackend(GtoBackend::kLibcint).WithJK(algorithm);
       const auto result = current.RunWithOptimizer(optimizer);
-      ASSERT_TRUE(result.Report().converged) << name << " " << int(algorithm);
+      ASSERT_TRUE(result.Report().converged)
+          << name << " " << static_cast<int>(algorithm);
       EXPECT_NEAR(result.Report().energy, reference.Report().energy, 1e-9);
       EXPECT_LE(result.Report().gradient_norm, 1e-7);
       EXPECT_LE(result.Report().orthogonality_error, 1e-9);
@@ -8779,7 +8890,7 @@ TEST(HF, NativeTRAHUsesOrdinaryFiveMethodEntryAndRestart) {
       msg::println(
           "TRAH_ENTRY method={} jk={} energy={:.15f} steps={} trials={} "
           "rejected={} hv={} fallback={} radius={} ratio={}",
-          name, int(algorithm), result.Report().energy,
+          name, static_cast<int>(algorithm), result.Report().energy,
           result.Report().newton_steps, result.Report().newton_trials,
           result.Report().newton_rejected, result.Report().newton_hessian_calls,
           result.Report().newton_fallbacks, result.Report().trah_radius,
@@ -9383,7 +9494,7 @@ TEST(HF, NativeAugmentedHessianStepLowersPhysicalRHFEnergy) {
       space, apply, IdentityPreconditioner{},
       NDArray<const double, 1>(gradient, {1}), space.Bind({}, 0),
       NDArray<double, 1>(step, {1}), trust_options, trust_work);
-  ASSERT_TRUE(trust.solve.output_valid) << int(trust.solve.status);
+  ASSERT_TRUE(trust.solve.output_valid) << static_cast<int>(trust.solve.status);
   EXPECT_TRUE(trust.solve.final_verified);
   EXPECT_TRUE(trust.full_space);
   EXPECT_NEAR(trust.norm, .15, 1e-10);
@@ -9687,8 +9798,8 @@ TEST(HF, SOSCFMetricRankLossAndFockBudgetFallback) {
     for (std::size_t i = 0; i < 3; ++i) {
       for (std::size_t j = 0; j < 3; ++j) {
         effective[3 * i + j] = current.fock[3 * i + j] =
-            h[3 * i + j] +
-            .2 * double((i + 1) * (j + 1)) * current.density[3 * i + j];
+            h[3 * i + j] + .2 * static_cast<double>((i + 1) * (j + 1)) *
+                               current.density[3 * i + j];
       }
     }
   };
@@ -9779,7 +9890,7 @@ TEST(HF, CrossOverlapHasAnalyticGaussianValuesAndPreflightsOutput) {
   EXPECT_EQ(data, (std::array<double, 2>{42, 42}));
   CrossOverlapInto(bra.View(), ket.View(), request, output, bra.GetAllocator());
   for (std::size_t i = 0; i < 2; ++i) {
-    const auto distance = double(i) - .3;
+    const auto distance = static_cast<double>(i) - .3;
     const auto expected = std::pow(2 * std::sqrt(.7 * 1.2) / 1.9, 1.5) *
                           std::exp(-.7 * 1.2 / 1.9 * distance * distance);
     EXPECT_NEAR(output.At({i, 0}), expected, 1e-13);
@@ -9972,7 +10083,7 @@ TEST(HF, AtomicReferenceAndIsolatedProblemPreserveNuclearAndBasisDefinitions) {
     for (std::size_t l = 0; l < 4; ++l) {
       for (std::size_t radial = 0; radial < 8; ++radial) {
         electrons +=
-            (2 * l + 1) *
+            static_cast<double>(2 * l + 1) *
             AtomicSphericalOccupation(static_cast<std::uint32_t>(z), l, radial);
       }
     }
@@ -10167,8 +10278,9 @@ TEST(HF, CustomJKPreparationUsesSharedFourMethodDriverAndChecksFrame) {
       JKWorkspace<double, T> workspace(plan, rhs, owned.GetAllocator());
       CountingCoulombJK<T> provider{workspace, calls};
       auto frame = plan.Frame();
-      if (wrong_frame)
+      if (wrong_frame) {
         frame.identity[0] ^= 1;
+      }
       return consume(frame, provider);
     };
     const auto actual = method.RunWithJK(prepare);
@@ -10235,8 +10347,9 @@ TEST(HF, CustomRkbJKReceivesHamiltonianAndCoulombStaging) {
     };
     const auto actual = method.RunWithJK(prepare);
     EXPECT_EQ(prepared, 1U);
-    for (auto count : calls)
+    for (auto count : calls) {
       EXPECT_GT(count, 0U);
+    }
     EXPECT_EQ(calls[0] + calls[1],
               actual.Report().dirac_preliminary_fock_calls);
     EXPECT_EQ(calls[2], actual.Report().exact_fock_calls);
@@ -10534,13 +10647,14 @@ TEST(HF, ComplexRHFCheckpointPreservesPhaseAndProjectsAfterSourceLifetime) {
       EXPECT_LT(snapshot->Bytes(), 32'000'000U);
       EXPECT_TRUE(
           std::ranges::equal(snapshot->Occupations(), result.Occupations()));
-      for (std::size_t i = 0; i < 4; ++i)
+      for (std::size_t i = 0; i < 4; ++i) {
         for (std::size_t j = 0; j < 4; ++j) {
           EXPECT_EQ(snapshot->Coefficients().At({i, j}),
                     result.Coefficients().At({i, j}));
           EXPECT_EQ(restart.Densities()[0].matrix.At({i, j}),
                     result.Density().At({i, j}));
         }
+      }
       EXPECT_THROW(LoadSCFOrbitals<double>(path.View(), 32, 32), ArrayError);
       EXPECT_THROW(LoadSCFOrbitals<T>(path.View(), 0, 32), ArrayError);
       EXPECT_THROW(LoadSCFCheckpoint(RHF(mol), path.View(), 32), ArrayError);
@@ -10580,8 +10694,9 @@ TEST(HF, ComplexRHFCheckpointPreservesPhaseAndProjectsAfterSourceLifetime) {
   const auto projected =
       ProjectInitialOrbitals<T>(large, target.Frame(), 1, *snapshot, request);
   double imaginary = 0;
-  for (const auto value : projected.Span())
+  for (const auto value : projected.Span()) {
     imaginary = std::max(imaginary, std::abs(value.imag()));
+  }
   EXPECT_GT(imaginary, .01);
   target.WithInitialGuess(*snapshot);
   snapshot.reset();
@@ -10591,9 +10706,11 @@ TEST(HF, ComplexRHFCheckpointPreservesPhaseAndProjectsAfterSourceLifetime) {
   EXPECT_LE(result.Report().gradient_norm, 1e-9);
   const auto n = target.Frame().dimension;
   T charge{};
-  for (std::size_t i = 0; i < n; ++i)
-    for (std::size_t j = 0; j < n; ++j)
+  for (std::size_t i = 0; i < n; ++i) {
+    for (std::size_t j = 0; j < n; ++j) {
       charge += projected.Span()[i * n + j] * result.Overlap().At({j, i});
+    }
+  }
   EXPECT_NEAR(charge.real(), 4, 1e-10);
   EXPECT_NEAR(charge.imag(), 0, 1e-12);
 }
@@ -10910,9 +11027,10 @@ TEST(HF, SpinorX2CMolecularKramersAndOrdinarySCFAgreeWithPySCF) {
     ASSERT_TRUE(ordinary.converged);
     EXPECT_NEAR(ordinary.energy, paired.energy, 1e-9);
     double density_error = 0;
-    for (std::size_t i = 0; i < kSquare; ++i)
+    for (std::size_t i = 0; i < kSquare; ++i) {
       density_error =
           std::max(density_error, std::abs(d[i] - saved_density[i]));
+    }
     EXPECT_LT(density_error, 1e-7);
     msg::println(
         "spinor X2C jk={} E={:.14f} gradient={:.3e} metric={:.3e} "
@@ -11060,9 +11178,10 @@ TEST(HF, KramersHamiltonianChoosesTwoOrFourComponents) {
       EXPECT_NEAR(result.Energies()[j], reference_spectrum[i][j], 1e-8);
       EXPECT_EQ(result.Occupations()[j], j == 4 || j == 5 ? 1. : 0.);
     }
-    for (std::size_t j = 0; j < 4; ++j)
+    for (std::size_t j = 0; j < 4; ++j) {
       EXPECT_EQ(result.Energies()[2 * j], result.Energies()[2 * j + 1]);
-    const auto ordinary = DHF<hamiltonian.options>(mol)
+    }
+    const auto ordinary = DHF<decltype(hamiltonian)::kOptions>(mol)
                               .WithBackend(GtoBackend::kLibcint)
                               .WithOptions(options)
                               .WithCoulombStaging(0)
@@ -11293,9 +11412,10 @@ TEST(HF, X2CPictureChangePreservesMetricAndElectronicGaugeWithoutAllocation) {
       for (std::size_t j = 0; j < 4; ++j) {
         if constexpr (std::is_same_v<T, std::complex<double>>) {
           o.At({i, j}) =
-              T(.1 * double(i + j + 1), .07 * (double(i) - double(j)));
+              T(.1 * static_cast<double>(i + j + 1),
+                .07 * (static_cast<double>(i) - static_cast<double>(j)));
         } else {
-          o.At({i, j}) = .1 * double(i + j + 1);
+          o.At({i, j}) = .1 * static_cast<double>(i + j + 1);
         }
       }
     }
@@ -11893,7 +12013,7 @@ TEST(HF,
             .MaxMemory(64)
             .Build();
     BudgetAllocator tracked(SystemAllocator(), 64'000'000);
-    auto data = GtoAllocate<C>(tracked.GetAllocator(), 2 * 40 * 40);
+    auto data = GtoAllocate<C>(tracked.GetAllocator(), 2UZ * 40 * 40);
     const NDArray<C, 2> s(data.Span().first(1600), {40, 40}),
         h(data.Span().subspan(1600), {40, 40});
     const auto live = tracked.Stats().live_bytes;
@@ -12248,12 +12368,16 @@ TEST(HF, ModelFockDecouplingPreservesMetricAndRejectsCollapsedGap) {
     const auto before = tracked.Stats().live_bytes;
     workspace.Decouple(s.AsConst(), f.AsConst(), h, u, 10.);
     EXPECT_EQ(tracked.Stats().live_bytes, before);
-    for (std::size_t i = 0; i < 2; ++i)
-      for (std::size_t j = 0; j < 2; ++j)
+    for (std::size_t i = 0; i < 2; ++i) {
+      for (std::size_t j = 0; j < 2; ++j) {
         EXPECT_NEAR(std::abs(h.At({i, j}) - f.At({i, j})), 0., 1e-12);
-    for (std::size_t i = 0; i < 4; ++i)
-      for (std::size_t j = 0; j < 2; ++j)
+      }
+    }
+    for (std::size_t i = 0; i < 4; ++i) {
+      for (std::size_t j = 0; j < 2; ++j) {
         EXPECT_NEAR(std::abs(u.At({i, j}) - C(i == j ? 1. : 0.)), 0., 1e-12);
+      }
+    }
     const auto saved_h = output;
     const auto saved_u = lift;
     f.At({0, 0}) = -150.;
@@ -12316,12 +12440,14 @@ TEST(HF, MolecularMPMatchesIndependentBreitModelAndPublishesAtomically) {
         RkbHamiltonian<kPhysical>{}, options, algorithm);
     EXPECT_EQ(preparation.exact_fock_calls, atomic.Report().exact_fock_calls);
     EXPECT_EQ(tracked.Stats().live_bytes, 0);
-    for (std::size_t i = 0; i < 8; ++i)
-      for (std::size_t j = 0; j < 8; ++j)
+    for (std::size_t i = 0; i < 8; ++i) {
+      for (std::size_t j = 0; j < 8; ++j) {
         EXPECT_NEAR(
             std::abs(h.At({i, j}) -
                      C(i % 2 == j % 2 ? expected[(i / 2) * 4 + j / 2] : 0.)),
             0., 5e-10);
+      }
+    }
   }
   const auto saved = data;
   const auto saved_report = preparation;
@@ -12380,14 +12506,16 @@ TEST(HF, PreparedMPRunsSCFAndRetainsTheSameDecouplingAfterMoleDies) {
   const auto calls = resources->Stats().allocations;
   model.BackTransformInto(method, reference, c4);
   EXPECT_EQ(resources->Stats().allocations, calls);
-  for (std::size_t i = 0; i < 16; ++i)
+  for (std::size_t i = 0; i < 16; ++i) {
     for (std::size_t j = 0; j < 8; ++j) {
       C expected{};
-      for (std::size_t k = 0; k < 8; ++k)
+      for (std::size_t k = 0; k < 8; ++k) {
         expected +=
             model.Decoupling().At({i, k}) * reference.Coefficients().At({k, j});
+      }
       EXPECT_NEAR(std::abs(c4.At({i, j}) - expected), 0., 1e-12);
     }
+  }
   const auto saved = values;
   const auto prepared = model.PreparationReport();
   const auto replay = method.Run(model);
@@ -12635,9 +12763,10 @@ TEST(HF, QEDRadialPointAndGaussianMatchIndependentReferences) {
     const auto value = potential.Point(.001);
     const std::array actual{value.uehling, value.high_frequency,
                             value.low_frequency, value.magnetic};
-    for (std::size_t i = 0; i < 4; ++i)
+    for (std::size_t i = 0; i < 4; ++i) {
       EXPECT_NEAR(actual[i], item[i + 1],
                   1e-10 * std::max(1., std::abs(item[i + 1])));
+    }
   }
   const QEDRadialPotential potential(55);
   const auto center = potential.Gaussian(0, 1e8);
@@ -12692,16 +12821,20 @@ TEST(HF, QEDPreparedShellIntegralsMatchIndependentSpatialReference) {
                       .4999930493057796};
   const std::array ss{-.13293756697146655, .6745291869036972,
                       .1726612245436975};
-  for (std::size_t term = 0; term < 4; ++term)
-    for (std::size_t p = 0; p < 4; ++p)
+  for (std::size_t term = 0; term < 4; ++term) {
+    for (std::size_t p = 0; p < 4; ++p) {
       for (std::size_t q = 0; q < 4; ++q) {
         double expected = 0;
-        if (term < 3 && p == q)
+        if (term < 3 && p == q) {
           expected = p < 2 ? ll[term] : ss[term];
-        if (term == 3 && p % 2 == q % 2 && p / 2 != q / 2)
+        }
+        if (term == 3 && p % 2 == q % 2 && p / 2 != q / 2) {
           expected = 1.5854800791959034;
+        }
         EXPECT_NEAR(std::abs(output.At({term, p, q}) - expected), 0, 1e-8);
       }
+    }
+  }
   const auto saved = data;
   grid.ShellPairInto(shell, {}, shell, {}, output, scratch);
   EXPECT_EQ(saved, data);
@@ -12778,18 +12911,22 @@ TEST(HF, QEDMolecularAssemblyRetainsGhostBasisAndPublishesAtomically) {
                       .0003573468824390978};
   const std::array ss{-.02417046672208483, .4518154593344406,
                       .0001389767613461731};
-  for (std::size_t t = 0; t < 4; ++t)
-    for (std::size_t p = 0; p < 8; ++p)
+  for (std::size_t t = 0; t < 4; ++t) {
+    for (std::size_t p = 0; p < 8; ++p) {
       for (std::size_t q = 0; q < 8; ++q) {
         double expected = 0;
         if (p % 2 == q % 2) {
-          if (t < 3 && p / 4 == q / 4)
+          if (t < 3 && p / 4 == q / 4) {
             expected = p < 4 ? ll[t] : ss[t];
-          if (t == 3 && p / 4 != q / 4)
+          }
+          if (t == 3 && p / 4 != q / 4) {
             expected = .28826910530834615;
+          }
         }
         EXPECT_NEAR(std::abs(outputs[t].At({p, q}) - expected), 0, 1e-8);
       }
+    }
+  }
   const auto saved = data;
   EXPECT_THROW(QEDOneBodyInto(molecule.View(), 137.03599967994, quadrature,
                               outputs, budget.GetAllocator(), 1),
@@ -12870,10 +13007,10 @@ Buffer<std::complex<double>> CheckKramersPhysicalResponse(
                          hv = vector(3), plus = vector(4), minus = vector(5),
                          gp = vector(6), gm = vector(7);
               for (std::size_t k = 0; k < count; ++k) {
-                x.At({k}) = C(.13 * std::sin(double(k + 1)),
-                              .09 * std::cos(double(k + 2)));
-                v.At({k}) = C(.21 * std::cos(double(k + 1)),
-                              .17 * std::sin(double(k + 2)));
+                x.At({k}) = C(.13 * std::sin(static_cast<double>(k + 1)),
+                              .09 * std::cos(static_cast<double>(k + 2)));
+                v.At({k}) = C(.21 * std::cos(static_cast<double>(k + 1)),
+                              .17 * std::sin(static_cast<double>(k + 2)));
               }
               const auto make_physical = [&] {
                 const auto c = matrix(0), d = matrix(1), f = matrix(3);
@@ -13213,7 +13350,7 @@ TEST(HF, KramersStableOPTEscapesInternalSaddleAndPreservesSnapshots) {
   const auto analysis = method.Stability(search, h);
   msg::println("KRSaddle E={:.14f} root={:.12e} status={}",
                reference.Report().energy, analysis.step.stability.root.value,
-               int(analysis.step.stability.status));
+               static_cast<int>(analysis.step.stability.status));
   ASSERT_EQ(analysis.step.stability.status, SCFStabilityStatus::kUnstable);
   EXPECT_TRUE(analysis.step.stability.root.verified);
   EXPECT_TRUE(analysis.step.accepted);
@@ -13236,7 +13373,7 @@ TEST(HF, KramersStableOPTEscapesInternalSaddleAndPreservesSnapshots) {
   const auto saved = reference.Density().At({0, 0});
   const auto optimized = method.StableOPT(opt, h);
   msg::println("KRStableOPT status={} cycles={} E={:.14f} root={:.12e}",
-               int(optimized.status), optimized.cycles,
+               static_cast<int>(optimized.status), optimized.cycles,
                optimized.result.Report().energy,
                optimized.stability.root.value);
   msg::println(
@@ -13289,9 +13426,11 @@ TEST(HF, KramersKDIISUsesTheFullQuaternionExponentialWithoutAllocation) {
       return order[(i % 2) * (n / 2) + i / 2];
     };
     for (std::size_t i = 0; i < n; ++i) {
-      weights[i] = 1 + .2 * double(i / 2);
-      occupations[i] = double(i >= first && i < first + occupied);
-      energies[i] = -2 + double(i / 2);
+      const auto pair = i / 2;
+      const auto spatial_index = static_cast<double>(pair);
+      weights[i] = 1 + .2 * spatial_index;
+      occupations[i] = static_cast<double>(i >= first && i < first + occupied);
+      energies[i] = -2 + spatial_index;
       overlap[row(i) * n + row(i)] = weights[i];
       coefficients[row(i) * n + i] = 1 / std::sqrt(weights[i]);
       fock[row(i) * n + row(i)] = weights[i] * energies[i];
@@ -13299,8 +13438,10 @@ TEST(HF, KramersKDIISUsesTheFullQuaternionExponentialWithoutAllocation) {
     double norm = 0;
     for (std::size_t p = first; p < first + occupied; p += 2) {
       for (std::size_t q = first + occupied; q < n; q += 2) {
-        const C a{.004 * double(p + q + 1), .003 * double(q - p)},
-            b{-.003 * double(p + 1), .002 * double(q + 2)};
+        const C a{.004 * static_cast<double>(p + q + 1),
+                  .003 * static_cast<double>(q - p)},
+            b{-.003 * static_cast<double>(p + 1),
+              .002 * static_cast<double>(q + 2)};
         const std::array values{a, -std::conj(b), b, std::conj(a)};
         for (std::size_t s = 0; s < 2; ++s) {
           for (std::size_t t = 0; t < 2; ++t) {

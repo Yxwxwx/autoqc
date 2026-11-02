@@ -3,16 +3,18 @@
 #include <array>
 #include <cmath>
 #include <complex>
+#include <concepts>
 #include <cstddef>
 #include <limits>
 #include <span>
 #include <thread>
-#include <utility>
 
 #include <gtest/gtest.h>
 
 #include "solver_test.hpp"
+#include "utils/allocator.hpp"
 #include "utils/ndarray.hpp"
+#include "utils/solver.hpp"
 
 namespace autoqc {
 
@@ -23,11 +25,11 @@ void CheckLinearSolvers() {
   std::array<T, kN * kN> matrix{};
   std::array<T, kN> rhs{}, solution{}, truth{};
   for (std::size_t i = 0; i < kN; ++i) {
-    truth[i] = T(std::cos(double(i)));
+    truth[i] = T(std::cos(static_cast<double>(i)));
     if constexpr (!std::same_as<T, double>) {
-      truth[i] += T{0, std::sin(double(i + 1))};
+      truth[i] += T{0, std::sin(static_cast<double>(i + 1))};
     }
-    matrix[kN * i + i] = T(3. + double(i));
+    matrix[kN * i + i] = T(3. + static_cast<double>(i));
     if (i + 1 < kN) {
       T off(.3);
       if constexpr (!std::same_as<T, double>) {
@@ -126,16 +128,17 @@ TEST(LinearSolver, FlexibleNonlinearPreconditionerPreservesActualZHistory) {
   NDArray<double, 1> b(rhs, {5}), x(solution, {5});
   auto op = [](auto v, auto y) {
     for (std::size_t i = 0; i < 5; ++i) {
-      y.At({i}) =
-          (2. + double(i)) * v.At({i}) + (i + 1 < 5 ? 3 * v.At({i + 1}) : 0);
+      y.At({i}) = (2. + static_cast<double>(i)) * v.At({i}) +
+                  (i + 1 < 5 ? 3 * v.At({i + 1}) : 0);
     }
   };
   std::size_t pcalls = 0;
   auto p = [&](auto r, auto z, SolverStep step) {
     ++pcalls;
     for (std::size_t i = 0; i < 5; ++i) {
-      z.At({i}) = r.At({i}) / (1. + double((step.iteration + i) % 3) +
-                               .2 * std::abs(r.At({i})));
+      z.At({i}) =
+          r.At({i}) / (1. + static_cast<double>((step.iteration + i) % 3) +
+                       .2 * std::abs(r.At({i})));
     }
   };
   LinearSolverOptions options;
@@ -165,7 +168,7 @@ TEST(LinearSolver, OpaqueSegmentedVectorsSharePcgAndGmresCores) {
   auto op = [](auto r, auto y) {
     for (std::size_t s = 0; s < 2; ++s) {
       for (std::size_t i = 0; i < r.segments[s].size(); ++i) {
-        y.segments[s][i] = (2. + double(s + i)) * r.segments[s][i];
+        y.segments[s][i] = (2. + static_cast<double>(s + i)) * r.segments[s][i];
       }
     }
   };
@@ -276,7 +279,7 @@ TEST(LinearSolver,
   NDArray<double, 1> b(rhs, {3}), x0(initial, {3});
   const auto op = [](auto x, auto y) {
     for (std::size_t i = 0; i < 3; ++i) {
-      y.At({i}) = (2. + double(i)) * x.At({i});
+      y.At({i}) = (2. + static_cast<double>(i)) * x.At({i});
     }
   };
   const auto result = Pcg(op, b.AsConst(), x0.AsConst());

@@ -8,7 +8,6 @@
 #include <cstdint>
 #include <initializer_list>
 #include <memory>
-#include <memory_resource>
 #include <new>
 #include <span>
 #include <string_view>
@@ -169,6 +168,7 @@ class MolecularSelection {
       }
     }
   }
+  ~MolecularSelection() = default;
   MolecularSelection(const MolecularSelection&) = delete;
   MolecularSelection& operator=(const MolecularSelection&) = delete;
   MolecularSelection Clone(const Mole& molecule) const {
@@ -331,6 +331,7 @@ class AOSelection {
     Expand<entity>(molecule, selection.Indices());
     BindSubsetFrame();
   }
+  ~AOSelection() = default;
   AOSelection(const AOSelection&) = delete;
   AOSelection& operator=(const AOSelection&) = delete;
   AOFrame ParentFrame() const {
@@ -516,7 +517,7 @@ class MoleFragment {
         molecule_(Build(parent_, centers_, spec_)) {
     const auto electrons = molecule_.View().electrons;
     const auto magnitude = static_cast<std::uint64_t>(
-        spec.spin < 0 ? -std::int64_t(spec.spin) : spec.spin);
+        spec.spin < 0 ? -static_cast<std::int64_t>(spec.spin) : spec.spin);
     ArrayRequire(magnitude <= electrons && (electrons - magnitude) % 2 == 0,
                  ArrayErrorCode::kNumeric);
     const auto minority = (electrons - magnitude) / 2;
@@ -538,9 +539,11 @@ class MoleFragment {
     for (const auto byte : molecule_.View().state_hash) {
       hash.Byte(byte);
     }
-    hash.Word(std::bit_cast<std::uint64_t>(std::int64_t(spec.spin)));
+    hash.Word(
+        std::bit_cast<std::uint64_t>(static_cast<std::int64_t>(spec.spin)));
     identity_ = hash.Finish();
   }
+  ~MoleFragment() = default;
   MoleFragment(const MoleFragment&) = delete;
   MoleFragment& operator=(const MoleFragment&) = delete;
   const Mole& Molecule() const& {

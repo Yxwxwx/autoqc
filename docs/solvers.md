@@ -470,7 +470,7 @@ H/轨道坐标改变后必须 `Reset()`；裸 callback 的数值版本由调用�
 回调内部资源及第三方申请由其实现负责；这里的预算只覆盖原有 mixing
 工作区。报告中的 value/KKT 由 AutoQC 重算；外部迭代/评价计数应由回调单独
 保留，`iterations` 仅统计 Native 求解部分。KKT 不证明非凸模型全局最优。
-此入口是 Lite/++ 接入边界，尚不代表两个后端已完成或已接入普通 SCF。
+此入口是 Native 和可选 Lite/++ 的共同系数拟合边界；SCF 接入见下文。
 
 可选 `utils/mixing_lbfgs.hpp` 提供 `WeightLBFGS`，显式依赖 Eigen、LBFGS-Lite
 和 LBFGS++ 头文件；普通 `mixing.hpp` 不包含它。
@@ -489,7 +489,7 @@ auto report = autoqc::EnergyDIISInto(workspace, history, output,
 第三方 solver 内部历史/临时内存属于外部申请，尚无进程峰值预算保证。
 容量限制约束历史维数，不等于第三方总字节上限。适配器可顺序复用，并发调用
 须分别构造。没有外部源码下载或默认构建依赖；目前使用方需显式提供三套头文件
-搜索路径，普通 SCF backend 选择及完整导出依赖配置仍待接入。
+搜索路径；SCF 同步借用接口与 CMake 导出组件见下文。
 
 SCF methods accept a synchronous borrowed coefficient optimizer through
 `mf.RunWithMixingOptimizer(weights)` (NR methods also accept a one-body

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <complex>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -14,8 +15,27 @@
 #include <type_traits>
 #include <utility>
 
+#include "mol/basis.hpp"
+#include "mol/mole.hpp"
+#include "scf/composition.hpp"
+#include "scf/dirac.hpp"
+#include "scf/driver.hpp"
+#include "scf/iteration.hpp"
+#include "scf/jk.hpp"
+#include "scf/mean_field.hpp"
+#include "scf/reference.hpp"
 #include "scf/response.hpp"
+#include "scf/soscf.hpp"
+#include "utils/allocator.hpp"
+#include "utils/blas.hpp"
+#include "utils/eigensolver.hpp"
+#include "utils/lapack.hpp"
+#include "utils/memory_plan.hpp"
+#include "utils/mixing.hpp"
+#include "utils/ndarray.hpp"
 #include "utils/newton.hpp"
+#include "utils/solver.hpp"
+#include "wavefunction.hpp"
 
 namespace autoqc {
 
@@ -124,8 +144,8 @@ class SCFNewtonWorkspace {
   };
   using SolverSpace =
       std::conditional_t<std::same_as<Options, SCFAHOptions>,
-                         AugmentedHessianSpace<NDArraySpace<T, double>>,
-                         NDArraySpace<T, double>>;
+                         AugmentedHessianSpace<SCFCoordinateSpace<T, Chart>>,
+                         SCFCoordinateSpace<T, Chart>>;
 
  public:
   using OrbitalChart = Chart;
@@ -196,6 +216,7 @@ class SCFNewtonWorkspace {
     work_.emplace(plan_, solver_space_, backing_.Span());
     Reset();
   }
+  ~SCFNewtonWorkspace() = default;
   SCFNewtonWorkspace(const SCFNewtonWorkspace&) = delete;
   SCFNewtonWorkspace& operator=(const SCFNewtonWorkspace&) = delete;
   std::size_t Bytes() const {
@@ -337,11 +358,12 @@ class SCFNewtonWorkspace {
       options.eigen.max_matvecs =
           std::min(options.eigen.max_matvecs,
                    options_.max_hessian_calls - report.newton_hessian_calls);
-      const auto direction = AugmentedHessianDirectionInto(
-          solver_space_,
-          [&](auto x, auto y) { response_.ApplyInto(x, y, response); },
-          precondition, g.AsConst(), solver_space_.ReadOnly(initial), trial, hp,
-          p, options, *work_);
+      const auto direction = [&] {
+        const auto linearization = response_.Linearize(response);
+        return AugmentedHessianDirectionInto(
+            solver_space_, linearization, precondition, g.AsConst(),
+            solver_space_.ReadOnly(initial), trial, hp, p, options, *work_);
+      }();
       report.newton_hessian_calls += direction.hessian_calls;
       report.newton_denominator_corrections +=
           direction.eigen.solve.work.denominator_corrections;
@@ -468,7 +490,7 @@ class SCFNewtonWorkspace {
                                         : SCFNewtonActivation::kSlowProgress;
     return true;
   }
-  static auto MakeSpace(const NDArraySpace<T, double>& space) {
+  static auto MakeSpace(const SCFCoordinateSpace<T, Chart>& space) {
     if constexpr (std::same_as<Options, SCFAHOptions>) {
       return AugmentedHessianSpace(space);
     } else {
@@ -495,7 +517,7 @@ class SCFNewtonWorkspace {
     } else if constexpr (std::same_as<Options, SCFCIAHOptions>) {
       return 0;
     } else {
-      return std::min({std::size_t(2), space_.Dimension(),
+      return std::min({static_cast<std::size_t>(2), space_.Dimension(),
                        options_.direction.max_subspace});
     }
   }
@@ -570,11 +592,16 @@ class SCFNewtonWorkspace {
     }
     if (columns > 1) {
       for (std::size_t i = 0; i < size; ++i) {
-        T value(std::sin(double(i + 1)));
+        T value(std::sin(static_cast<double>(i + 1)));
         if constexpr (!std::same_as<T, double>) {
-          value += T(0, std::cos(double(i + 2)));
+          value += T(0, std::cos(static_cast<double>(i + 2)));
         }
         initial.At({i, 1}) = value;
+      }
+    }
+    if constexpr (kSCFRealCoordinates<Chart>) {
+      for (std::size_t k = 0; k < columns; ++k) {
+        space_.Project(space_.Column(initial, k));
       }
     }
     SaveState(state, effective);
@@ -596,10 +623,12 @@ class SCFNewtonWorkspace {
       direction_options.tolerance.absolute = std::max(
           direction_options.tolerance.absolute,
           options_.micro_gradient_factor * report.newton_gradient_norm);
-      const auto direction = TrustRegionDirectionInto(
-          space_, [&](auto x, auto y) { response_.ApplyInto(x, y, response); },
-          precondition, g.AsConst(), initial.AsConst(), p, direction_options,
-          *work_);
+      const auto direction = [&] {
+        const auto linearization = response_.Linearize(response);
+        return TrustRegionDirectionInto(space_, linearization, precondition,
+                                        g.AsConst(), initial.AsConst(), p,
+                                        direction_options, *work_);
+      }();
       report.newton_hessian_calls += direction.solve.work.a_calls;
       report.newton_denominator_corrections +=
           direction.solve.work.denominator_corrections;
@@ -683,6 +712,8 @@ class SCFNewtonWorkspace {
           NDArray<double, 1>(diagonal_.Span(), {response_.Coordinates()}));
       diagonal.emplace(diagonal_.Span());
     }
+    std::optional<decltype(response_.Linearize(response))> linearization(
+        response_.Linearize(response));
     const auto expand = [&](auto direction, double shift) {
       if (report.newton_hessian_calls >= options_.max_hessian_calls) {
         return false;
@@ -696,7 +727,7 @@ class SCFNewtonWorkspace {
       }
       const auto added = subspace.Expand(candidate, [&](auto x, auto y) {
         ++report.newton_hessian_calls;
-        response_.ApplyInto(x, y, response);
+        (*linearization)(x, y);
       });
       return added.status == SolverStatus::kConverged && added.rank != 0;
     };
@@ -808,6 +839,7 @@ class SCFNewtonWorkspace {
         }
       }
     } catch (...) {
+      linearization.reset();
       RestoreState(state, effective);
       rebase();
       throw;
@@ -833,7 +865,7 @@ class SCFNewtonWorkspace {
     return {Part(3).subspan(i * size, size), {size}};
   }
   SCFResponseWorkspace<T, Chart> response_;
-  NDArraySpace<T, double> space_;
+  SCFCoordinateSpace<T, Chart> space_;
   SolverSpace solver_space_;
   Options options_;
   SolverWorkspacePlan<decltype(solver_space_)> plan_;
@@ -1019,18 +1051,27 @@ struct SCFAuto {
   }
 };
 
+enum class SCFSpatialSymmetryDomain : std::uint8_t { kPreserve, kRelease };
+
 enum class SCFStabilityStatus : std::uint8_t {
   kInconclusive,
   kNotStationary,
   kUnstable,
-  kNoInstabilityFound
+  kNoInstabilityFound,
+  kDiracSaddle
 };
 
 struct SCFStabilityOptions {
   EigenSolverOptions eigen;
   double gradient_tolerance = 1e-6, curvature_tolerance = 1e-6;
   SCFStabilityChannel channel = SCFStabilityChannel::kInternal;
+  SCFSpatialSymmetryDomain spatial_symmetry =
+      SCFSpatialSymmetryDomain::kPreserve;
+  SCFOrbitalDomain orbitals = SCFOrbitalDomain::kReference;
   EigenSolverOptions EigenOptions(std::size_t dimension) const {
+    ArrayRequire(spatial_symmetry <= SCFSpatialSymmetryDomain::kRelease &&
+                     orbitals <= SCFOrbitalDomain::kDiracStationarity,
+                 ArrayErrorCode::kLayout);
     ArrayRequire(channel == SCFStabilityChannel::kInternal ||
                      channel == SCFStabilityChannel::kRHFSpinBreaking ||
                      channel == SCFStabilityChannel::kUHFSpinMixing ||
@@ -1048,7 +1089,75 @@ struct SCFStabilityOptions {
   }
 };
 
+struct SCFStabilityDomain {
+  SCFOrbitalDomain orbitals = SCFOrbitalDomain::kReference;
+  SCFStationarityClass stationarity = SCFStationarityClass::kCallerDefined;
+  SCFResponseKind response = SCFResponseKind::kCallerDefined;
+  std::uint64_t source_group_convention = 0, working_group_convention = 0;
+  std::size_t rank = 0, active_orbitals = 0, real_coordinates = 0;
+  BasisDigest electronic_frame{};
+  bool constraints_verified = false, within_selected_symmetry = false,
+       excludes_post_correction = false;
+  bool allow_spatial_breaking = true, allow_spin_breaking = true,
+       allow_time_reversal_breaking = true;
+};
+
+template <class Method, class Chart, class T>
+SCFStabilityDomain SCFSelectedStabilityDomain(const SCFResult<T>& reference,
+                                              SCFStabilityOptions options) {
+  SCFStabilityDomain domain;
+  using Constraint =
+      typename ReferenceTraits<typename Method::WaveFunctionType>::Constraint;
+  constexpr bool restricted = std::same_as<Constraint, ClosedShell> ||
+                              std::same_as<Constraint, HighSpinRohf>;
+  domain.constraints_verified = true;
+  domain.excludes_post_correction = reference.Report().energy_corrected;
+  domain.source_group_convention = reference.Report().point_group.convention;
+  domain.working_group_convention =
+      options.spatial_symmetry == SCFSpatialSymmetryDomain::kPreserve
+          ? domain.source_group_convention
+          : 0;
+  domain.within_selected_symmetry = domain.working_group_convention != 0;
+  domain.allow_spatial_breaking = !domain.within_selected_symmetry;
+  domain.allow_spin_breaking =
+      !restricted || options.channel == SCFStabilityChannel::kRHFSpinBreaking;
+  bool real_paired = restricted && std::same_as<T, double>;
+  if constexpr (std::same_as<Constraint, HighSpinRohf>) {
+    real_paired = real_paired && std::ranges::equal(reference.Occupations(0),
+                                                    reference.Occupations(1));
+  }
+  domain.allow_time_reversal_breaking =
+      !kSCFTimeReversalCoordinates<Chart> &&
+      (!real_paired ||
+       options.channel == SCFStabilityChannel::kRHFSpinBreaking);
+  return domain;
+}
+
+template <class Physical>
+SCFStabilityDomain SCFPhysicalStabilityDomain(const Physical& physical,
+                                              SCFResponseKind kind,
+                                              SCFStabilityDomain domain = {}) {
+  domain.orbitals = physical.OrbitalDomain();
+  domain.stationarity = physical.StationarityClass();
+  domain.response = kind;
+  domain.electronic_frame = physical.ElectronicFrameIdentity();
+  domain.active_orbitals = 0;
+  domain.rank = physical.Rank();
+  using Chart = typename Physical::OrbitalChart;
+  domain.real_coordinates = physical.Coordinates();
+  if constexpr (!std::same_as<typename Physical::Scalar, double> &&
+                !kSCFRealCoordinates<Chart>) {
+    domain.real_coordinates = ArrayMultiply(2, domain.real_coordinates);
+  }
+  for (std::size_t j = 0; j < physical.Frame().dimension; ++j) {
+    domain.active_orbitals += physical.Active(j);
+  }
+  return domain;
+}
+
 struct SCFStabilityReport {
+  SCFSpatialSymmetryDomain spatial_symmetry =
+      SCFSpatialSymmetryDomain::kPreserve;
   SCFStabilityStatus status = SCFStabilityStatus::kInconclusive;
   EigenSolverReport eigen;
   EigenRootReport root{std::numeric_limits<double>::quiet_NaN(),
@@ -1060,6 +1169,8 @@ struct SCFStabilityReport {
   double gradient_norm = std::numeric_limits<double>::quiet_NaN();
   bool mode_valid = false;
   SCFStabilityChannel channel = SCFStabilityChannel::kInternal;
+  SCFStabilityDomain domain;
+  double dirac_sea_weight = 0;
 };
 
 // A displacement is not a converged SCF result or a stability certificate.
@@ -1110,10 +1221,12 @@ void BacktrackSCFStability(SCFStabilityStepReport& report,
        report.evaluations < options.max_trials;
        length *= .5) {
     for (double sign : {1., -1.}) {
-      if (first_order && sign < 0)
+      if (first_order && sign < 0) {
         break;
-      if (report.evaluations == options.max_trials)
+      }
+      if (report.evaluations == options.max_trials) {
         break;
+      }
       ++report.evaluations;
       const double energy = trial(sign * length);
       const double required =
@@ -1132,22 +1245,26 @@ void BacktrackSCFStability(SCFStabilityStepReport& report,
 }
 
 // The imaginary tangent has one real degree of freedom per complex slot.
-template <LapackScalar T>
-class SCFStabilitySpace : public NDArraySpace<T, double> {
+template <LapackScalar T, class Chart = SCFOrbitalChart>
+class SCFStabilitySpace : public SCFCoordinateSpace<T, Chart> {
  public:
   SCFStabilitySpace(std::size_t size, SCFStabilityChannel channel)
-      : NDArraySpace<T, double>(size),
+      : SCFCoordinateSpace<T, Chart>(size),
         imaginary_(IsImaginaryStabilityChannel(channel)) {
-    ArrayRequire(!imaginary_ || !std::same_as<T, double>,
+    ArrayRequire(!imaginary_ ||
+                     (!std::same_as<T, double> && !kSCFRealCoordinates<Chart>),
                  ArrayErrorCode::kLayout);
   }
   std::size_t Dimension() const {
     return imaginary_ ? this->StorageElements(1)
-                      : NDArraySpace<T, double>::Dimension();
+                      : SCFCoordinateSpace<T, Chart>::Dimension();
   }
   void Project(NDArray<T, 1> vector) const {
+    if constexpr (kSCFRealCoordinates<Chart>) {
+      SCFCoordinateSpace<T, Chart>::Project(vector);
+    }
     if constexpr (!std::same_as<T, double>) {
-      if (imaginary_)
+      if (imaginary_) {
         for (std::size_t i = 0; i < vector.Size(); ++i) {
           const auto value = vector.At({i});
           ArrayRequire(
@@ -1155,6 +1272,7 @@ class SCFStabilitySpace : public NDArraySpace<T, double> {
               ArrayErrorCode::kNumeric);
           vector.At({i}) = T(0, value.imag());
         }
+      }
     }
   }
 
@@ -1164,7 +1282,7 @@ class SCFStabilitySpace : public NDArraySpace<T, double> {
 
 // Searches the supplied physical chart, not omitted external channels. A
 // converged positive Ritz root cannot exclude an unsearched invariant space.
-template <LapackScalar T>
+template <LapackScalar T, class DomainChart = SCFOrbitalChart>
 class SCFStabilityWorkspace {
  public:
   SCFStabilityWorkspace(std::size_t coordinates, Allocator allocator,
@@ -1191,6 +1309,13 @@ class SCFStabilityWorkspace {
               SCFStabilityReport{}.root);
     work_.emplace(plan_, space_, backing_.Span());
   }
+  SCFStabilityWorkspace(std::size_t coordinates, Allocator allocator,
+                        SCFStabilityOptions options, SCFStabilityDomain domain,
+                        std::size_t limit = kMaxAllocation)
+      : SCFStabilityWorkspace(coordinates, allocator, options, limit) {
+    domain_ = domain;
+  }
+  ~SCFStabilityWorkspace() = default;
   SCFStabilityWorkspace(const SCFStabilityWorkspace&) = delete;
   SCFStabilityWorkspace& operator=(const SCFStabilityWorkspace&) = delete;
   std::size_t Bytes() const {
@@ -1210,18 +1335,33 @@ class SCFStabilityWorkspace {
                                  Response&& response,
                                  NDArray<const T, 2> initial,
                                  NDArray<T, 1> mode, P&& preconditioner = {}) {
+    const auto response_kind = SCFResponseKindOf(response);
+    ArrayRequire(response_kind != SCFResponseKind::kFixedPointJacobian,
+                 ArrayErrorCode::kLayout);
     ArrayRequire(physical.Coordinates() == space_.StorageElements(1),
                  ArrayErrorCode::kShape);
     space_.ValidateBlock(initial);
     space_.ValidateVector(mode);
     physical.ValidateVectorOutput(mode);
+    ArrayRequire(kSCFRealCoordinates<DomainChart> == kSCFRealCoordinates<Chart>,
+                 ArrayErrorCode::kLayout);
+    if constexpr (kSCFRealCoordinates<DomainChart>) {
+      for (std::size_t i = 0; i < initial.shape()[0]; ++i) {
+        for (std::size_t j = 0; j < initial.shape()[1]; ++j) {
+          ArrayRequire(std::imag(initial.At({i, j})) == 0,
+                       ArrayErrorCode::kLayout);
+        }
+      }
+    }
     if (IsImaginaryStabilityChannel(options_.channel)) {
       ArrayRequire(std::same_as<std::remove_cvref_t<P>, IdentityPreconditioner>,
                    ArrayErrorCode::kLayout);
-      for (std::size_t i = 0; i < initial.shape()[0]; ++i)
-        for (std::size_t j = 0; j < initial.shape()[1]; ++j)
+      for (std::size_t i = 0; i < initial.shape()[0]; ++i) {
+        for (std::size_t j = 0; j < initial.shape()[1]; ++j) {
           ArrayRequire(std::real(initial.At({i, j})) == 0,
                        ArrayErrorCode::kLayout);
+        }
+      }
     }
     ArrayRequire(!initial.Overlaps(mode), ArrayErrorCode::kAliasing);
     ArrayRequire(initial.shape()[1] <= std::min(space_.Dimension(),
@@ -1243,7 +1383,11 @@ class SCFStabilityWorkspace {
     // Cover gradient preparation as well as the nested eigensolve.
     const BlasThreadScope threads(SolverThreads(eigen_options_.execution));
     SCFStabilityReport report;
+    report.domain =
+        SCFPhysicalStabilityDomain(physical, response_kind, domain_);
+    report.domain.real_coordinates = space_.Dimension();
     report.channel = options_.channel;
+    report.spatial_symmetry = options_.spatial_symmetry;
     std::fill(roots_.Span().begin(), roots_.Span().end(), report.root);
     report.eigen.solve.output_valid = false;
     physical.GradientInto(gradient);
@@ -1256,10 +1400,11 @@ class SCFStabilityWorkspace {
       report.status = SCFStabilityStatus::kNotStationary;
       return report;
     }
+    const auto linearization = physical.Linearize(response);
     report.eigen = DavidsonInto(
         space_,
         [&](auto x, auto y) {
-          physical.ApplyInto(x, y, response);
+          linearization(x, y);
           space_.Project(y);
         },
         std::forward<P>(preconditioner), initial, values_.Span(), trial,
@@ -1294,6 +1439,15 @@ class SCFStabilityWorkspace {
       report.status = SCFStabilityStatus::kNoInstabilityFound;
     }
     report.mode_valid = true;
+    if (physical.OrbitalDomain() == SCFOrbitalDomain::kDiracStationarity) {
+      report.dirac_sea_weight = physical.DiracSeaWeight(mode.AsConst());
+      if (negative && report.dirac_sea_weight > 1e-8) {
+        report.status = SCFStabilityStatus::kDiracSaddle;
+      }
+    }
+    if (response_kind == SCFResponseKind::kApproximateHessian) {
+      report.status = SCFStabilityStatus::kInconclusive;
+    }
     return report;
   }
 
@@ -1308,6 +1462,7 @@ class SCFStabilityWorkspace {
       NDArray<const T, 2> initial, NDArray<T, 1> mode,
       NDArray<T, 3> coefficients, double reference_energy, Evaluate&& evaluate,
       SCFStabilityStepOptions options = {}) {
+    ArrayRequire(physical.AllowsMinimumSearch(), ArrayErrorCode::kLayout);
     ArrayRequire(options_.channel == SCFStabilityChannel::kInternal ||
                      options_.channel == SCFStabilityChannel::kUHFSpinMixing ||
                      IsImaginaryStabilityChannel(options_.channel),
@@ -1362,14 +1517,16 @@ class SCFStabilityWorkspace {
       restore();
       throw;
     }
-    if (!report.accepted)
+    if (!report.accepted) {
       restore();
+    }
     return report;
   }
 
  private:
-  SCFStabilitySpace<T> space_;
+  SCFStabilitySpace<T, DomainChart> space_;
   SCFStabilityOptions options_;
+  SCFStabilityDomain domain_;
   EigenSolverOptions eigen_options_;
   SolverWorkspacePlan<decltype(space_)> plan_;
   TensorMemoryPlan<T, 1> numeric_plan_;
@@ -1389,34 +1546,94 @@ auto WithSCFPhysicalResponse(
     Consume&& consume, SCFStabilityOptions options, std::size_t limit,
     const OneBody&... hamiltonian) {
   using T = typename Method::Scalar;
+  ArrayRequire(options.orbitals <= SCFOrbitalDomain::kDiracStationarity &&
+                   (options.orbitals == SCFOrbitalDomain::kReference ||
+                    (reference.Frame().layout == AOFrameLayout::kRkb &&
+                     options.channel == SCFStabilityChannel::kInternal)),
+               ArrayErrorCode::kLayout);
+  (
+      [&] {
+        if constexpr (requires { hamiltonian.ValidateStability(options); }) {
+          hamiltonian.ValidateStability(options);
+        }
+      }(),
+      ...);
   const auto prepare = [&](auto&& response, std::size_t available) {
     const auto allocator = reference.Molecule().GetAllocator();
     const auto execute = [&](const auto& orbitals, std::size_t remaining) {
       SCFResponseWorkspace<T,
                            SCFOrbitalChartFor<std::decay_t<decltype(orbitals)>>>
-          physical(reference, orbitals, allocator, remaining);
+          physical(reference, orbitals, options.orbitals, allocator, remaining);
       ArrayRequire(physical.Bytes() <= remaining, ArrayErrorCode::kWorkspace);
       return consume(physical, response, remaining - physical.Bytes());
     };
+    if constexpr (sizeof...(OneBody) == 1 && (requires {
+                    hamiltonian.WithOrbitals(reference.Molecule(), method,
+                                             std::size_t{}, execute);
+                  } && ...)) {
+      if (options.spatial_symmetry == SCFSpatialSymmetryDomain::kPreserve) {
+        ArrayRequire(options.channel == SCFStabilityChannel::kInternal,
+                     ArrayErrorCode::kLayout);
+        const auto free =
+            reference.Molecule().ResourceOwner()->AvailableBytes();
+        const auto consume_orbitals = [&](const auto& orbitals,
+                                          std::size_t bytes) {
+          ArrayRequire(bytes <= available, ArrayErrorCode::kWorkspace);
+          orbitals.PrepareReference(reference);
+          return execute(orbitals, available - bytes);
+        };
+        if constexpr (requires { method.ReferenceOrbitals(); }) {
+          const auto prepared = method.ReferenceOrbitals();
+          if constexpr (requires {
+                          method.WithOrbitals(reference.Molecule(),
+                                              hamiltonian...,
+                                              free - std::min(free, available),
+                                              consume_orbitals, prepared);
+                        }) {
+            return method.WithOrbitals(reference.Molecule(), hamiltonian...,
+                                       free - std::min(free, available),
+                                       consume_orbitals, prepared);
+          } else {
+            return method.WithOrbitals(reference.Molecule(), hamiltonian...,
+                                       free - std::min(free, available),
+                                       consume_orbitals);
+          }
+        } else {
+          return method.WithOrbitals(reference.Molecule(), hamiltonian...,
+                                     free - std::min(free, available),
+                                     consume_orbitals);
+        }
+      }
+    } else {
+      ArrayRequire(
+          !reference.Report().point_group.active ||
+              options.spatial_symmetry == SCFSpatialSymmetryDomain::kRelease,
+          ArrayErrorCode::kLayout);
+    }
     if (IsImaginaryStabilityChannel(options.channel)) {
       ArrayRequire(
-          (std::same_as<Method, GHF> &&
+          (SCFReferenceIs<Method, GeneralSpinor, SpatialAo, T>() &&
            options.channel == SCFStabilityChannel::kUHFRealToComplex) ||
-              (std::same_as<Method, ComplexRHF> &&
+              (SCFReferenceIs<Method, ClosedShell, SpatialAo, T>() &&
                options.channel == SCFStabilityChannel::kRHFRealToComplex),
           ArrayErrorCode::kLayout);
-      if constexpr (requires { typename Method::RealToComplexOrbitals; })
-        return execute(typename Method::RealToComplexOrbitals(reference),
-                       available);
-      else
+      if constexpr (SCFReferenceIs<Method, GeneralSpinor, SpatialAo,
+                                   std::complex<double>>()) {
+        return execute(SCFRealToComplexOrbitals<true>(reference), available);
+      } else if constexpr (SCFReferenceIs<Method, ClosedShell, SpatialAo,
+                                          std::complex<double>>()) {
+        return execute(SCFRealToComplexOrbitals<false>(reference), available);
+      } else {
         ArrayRequire(false, ArrayErrorCode::kLayout);
+      }
     }
     if (options.channel == SCFStabilityChannel::kUHFSpinMixing) {
-      if constexpr (requires { typename Method::SpinMixingOrbitals; })
-        return execute(typename Method::SpinMixingOrbitals(reference),
-                       available);
-      else
+      if constexpr (SCFReferenceIs<Method, GeneralSpinor, SpatialAo,
+                                   std::complex<double>>()) {
+        return execute(SCFSpinMixingOrbitals(reference), available);
+      } else {
         ArrayRequire(false, ArrayErrorCode::kLayout);
+      }
     }
     if constexpr (std::same_as<SCFOrbitalChartFor<Method>,
                                SCFKramersOrbitalChart>) {
@@ -1431,6 +1648,8 @@ auto WithSCFPhysicalResponse(
                          ArrayErrorCode::kWorkspace);
             return execute(orbitals, available - prepared_bytes);
           });
+    } else if constexpr (requires { method.ReferenceOrbitals(); }) {
+      return execute(method.ReferenceOrbitals(), available);
     } else {
       return execute(method, available);
     }
@@ -1440,8 +1659,11 @@ auto WithSCFPhysicalResponse(
                    options.channel == SCFStabilityChannel::kUHFSpinMixing ||
                    IsImaginaryStabilityChannel(options.channel),
                ArrayErrorCode::kLayout);
+  ArrayRequire(options.spatial_symmetry <= SCFSpatialSymmetryDomain::kRelease,
+               ArrayErrorCode::kLayout);
   if (options.channel == SCFStabilityChannel::kRHFSpinBreaking) {
-    if constexpr (requires { typename Method::SpinBreakingResponse; }) {
+    if constexpr (SCFReferenceIs<Method, ClosedShell, SpatialAo, double>() ||
+                  requires { typename Method::SpinBreakingResponse; }) {
       return method
           .template WithResponse<SCFStabilityChannel::kRHFSpinBreaking>(
               reference, prepare, limit, hamiltonian...);
@@ -1450,6 +1672,17 @@ auto WithSCFPhysicalResponse(
     }
   }
   return method.WithResponse(reference, prepare, limit, hamiltonian...);
+}
+
+// Preserve the actual backend chart without making the binding an orbital
+// policy. Its model and all prepared views are borrowed only through consume.
+template <class H, class W, class Backend, class Model, class Consume>
+auto WithSCFPhysicalResponse(
+    const BoundElectronicSCF<H, W, Backend, Model>& method,
+    const SCFResult<typename Backend::Scalar>& reference, Consume&& consume,
+    SCFStabilityOptions options, std::size_t limit) {
+  return method.WithPhysicalResponse(reference, std::forward<Consume>(consume),
+                                     options, limit);
 }
 
 // Value-only diagnostic. The expert AnalyzeInto API also publishes the mode.
@@ -1464,7 +1697,9 @@ auto WithSCFStability(const Method& method,
       [&](auto& physical, auto&& response, std::size_t remaining) {
         const auto allocator = reference.Molecule().GetAllocator();
         const auto size = physical.Coordinates();
-        SCFStabilitySpace<T> space(size, options.channel);
+        using Chart =
+            SCFOrbitalChartFor<std::remove_cvref_t<decltype(physical)>>;
+        SCFStabilitySpace<T, Chart> space(size, options.channel);
         const auto eigen = options.EigenOptions(space.Dimension());
         const auto columns = std::min({space.Dimension(),
                                        std::max(eigen.block_size, eigen.nroots),
@@ -1472,8 +1707,10 @@ auto WithSCFStability(const Method& method,
         const auto count = space.StorageElements(ArraySizeAdd(columns, 1));
         const auto bytes = ArrayMultiply(count, sizeof(T));
         ArrayRequire(bytes <= remaining, ArrayErrorCode::kWorkspace);
-        SCFStabilityWorkspace<T> stability(size, allocator, options,
-                                           remaining - bytes);
+        const auto domain =
+            SCFSelectedStabilityDomain<Method, Chart>(reference, options);
+        SCFStabilityWorkspace<T, Chart> stability(size, allocator, options,
+                                                  domain, remaining - bytes);
         auto storage = AllocateSolverBuffer<T>(allocator, count);
         const auto initial = space.Bind(storage.Span(), columns);
         const NDArray<T, 1> mode(
@@ -1482,24 +1719,30 @@ auto WithSCFStability(const Method& method,
           for (std::size_t i = 0; i < size; ++i) {
             T value{};
             if (columns == space.Dimension()) {
-              if (k == i)
+              if (k == i) {
                 value = 1;
+              }
               if constexpr (!std::same_as<T, double>) {
-                if (k == size + i)
+                if (k == size + i) {
                   value = T(0, 1);
+                }
               }
             } else {
-              value = std::sin(double(i + 1) * double(k + 1));
+              value = std::sin(static_cast<double>(i + 1) *
+                               static_cast<double>(k + 1));
               if constexpr (!std::same_as<T, double>) {
-                value += T(0, std::cos(double(i + 2) * double(k + 1)));
+                value += T(0, std::cos(static_cast<double>(i + 2) *
+                                       static_cast<double>(k + 1)));
               }
             }
             if constexpr (!std::same_as<T, double>) {
-              if (IsImaginaryStabilityChannel(options.channel))
+              if (IsImaginaryStabilityChannel(options.channel)) {
                 value = T(0, std::real(value));
+              }
             }
             initial.At({i, k}) = value;
           }
+          space.Project(space.Column(initial, k));
         }
         return consume(physical, stability, response, initial.AsConst(), mode);
       },
@@ -1563,7 +1806,7 @@ struct SCFStableOPTResult {
   SCFStableOPTStatus status = SCFStableOPTStatus::kInconclusive;
   std::size_t cycles = 0, energy_evaluations = 0, exact_fock_calls = 0,
               hessian_calls = 0;
-  std::optional<SCFStabilityReport> external_stability{};
+  std::optional<SCFStabilityReport> external_stability = std::nullopt;
   std::size_t external_jk_calls = 0;
   bool changed_method = false;
 };
@@ -1614,9 +1857,11 @@ SCFStabilityResult<double> PrepareSpinBreakingRestart(
     for (std::size_t h = 0; h < 2; ++h) {
       const NDArray<const double, 2> c(coefficients(h).Storage(), {n, n});
       FillInto(sum, 0.);
-      for (std::size_t i = 0; i < n; ++i)
-        for (std::size_t j = 0; j < rank; ++j)
+      for (std::size_t i = 0; i < n; ++i) {
+        for (std::size_t j = 0; j < rank; ++j) {
           sum.At({i, j}) = c.At({i, j}) * (.5 * reference.Occupations()[j]);
+        }
+      }
       MatmulInto(
           sum, c.Adjoint(),
           NDArray<double, 2>(result.density.Span().subspan(h * square, square),
@@ -1636,10 +1881,11 @@ SCFStabilityResult<double> PrepareSpinBreakingRestart(
           report.stability =
               work.AnalyzeInto(physical, response, initial, mode);
           const auto rotate = [&](double length) {
-            if (length == 0)
+            if (length == 0) {
               FillInto(step, 0.);
-            else
+            } else {
               CopyInto(mode.AsConst(), step, length);
+            }
             physical.RotateInto(step.AsConst(), coefficients(0));
             CopyInto(step.AsConst(), step, -1.);
             physical.RotateInto(step.AsConst(), coefficients(1));
@@ -1648,21 +1894,27 @@ SCFStabilityResult<double> PrepareSpinBreakingRestart(
           rotate(0);
           const auto trial = [&](double length) {
             rotate(length);
-            for (std::size_t i = 0; i < n; ++i)
+            for (std::size_t i = 0; i < n; ++i) {
               for (std::size_t j = 0; j < n; ++j) {
                 const double a = result.density.Span()[i * n + j],
                              b = result.density.Span()[square + i * n + j];
                 sum.At({i, j}) = a + b;
                 difference.At({i, j}) = a - b;
               }
-            double energy = NuclearRepulsion(reference.Molecule().View());
-            for (std::size_t i = 0; i < n; ++i)
-              for (std::size_t j = 0; j < n; ++j)
+            }
+            double energy =
+                SCFClassicalEnergy(reference.Molecule().View(), hamiltonian...);
+            for (std::size_t i = 0; i < n; ++i) {
+              for (std::size_t j = 0; j < n; ++j) {
                 energy += sum.At({i, j}) * reference.Hcore().At({j, i});
+              }
+            }
             const auto add = [&](auto density) {
-              for (std::size_t i = 0; i < n; ++i)
-                for (std::size_t j = 0; j < n; ++j)
+              for (std::size_t i = 0; i < n; ++i) {
+                for (std::size_t j = 0; j < n; ++j) {
                   energy += .5 * density.At({i, j}) * potential.At({j, i});
+                }
+              }
             };
             response.CoulombInto(sum.AsConst(), potential);
             add(sum);
@@ -1680,8 +1932,9 @@ SCFStabilityResult<double> PrepareSpinBreakingRestart(
             rotate(0);
             throw;
           }
-          if (!report.accepted)
+          if (!report.accepted) {
             rotate(0);
+          }
         } else {
           ArrayRequire(false, ArrayErrorCode::kLayout);
         }
@@ -1697,10 +1950,12 @@ auto PrepareStabilityRestart(
     SCFStabilityOptions options, SCFStabilityStepOptions step_options,
     const OneBody&... hamiltonian) {
   using T = typename Method::Scalar;
-  if constexpr (requires { typename Method::SpinBreakingResponse; }) {
-    if (options.channel == SCFStabilityChannel::kRHFSpinBreaking)
+  if constexpr (SCFReferenceIs<Method, ClosedShell, SpatialAo, double>() ||
+                requires { typename Method::SpinBreakingResponse; }) {
+    if (options.channel == SCFStabilityChannel::kRHFSpinBreaking) {
       return PrepareSpinBreakingRestart(method, reference, options,
                                         step_options, hamiltonian...);
+    }
   }
   ArrayRequire(options.channel == SCFStabilityChannel::kInternal ||
                    options.channel == SCFStabilityChannel::kUHFSpinMixing ||
@@ -1745,13 +2000,27 @@ auto PrepareStabilityRestart(
       method, reference,
       [&](auto& physical, auto& work, auto&& response, auto initial,
           auto mode) {
+        if (physical.OrbitalDomain() == SCFOrbitalDomain::kDiracStationarity) {
+          SCFStabilityStepReport report;
+          report.energy = reference.Report().VariationalEnergy();
+          report.stability =
+              work.AnalyzeInto(physical, response, initial, mode);
+          for (std::size_t h = 0; h < channels; ++h) {
+            CopyInto(reference.Coefficients(h),
+                     NDArray<T, 2>(
+                         result.coefficients.Span().subspan(h * square, square),
+                         {n, n}));
+          }
+          return report;
+        }
         return work.DescendInto(
             physical, response, initial, mode, c,
             reference.Report().VariationalEnergy(),
             [&](auto orbitals) {
               density(orbitals);
               response(reference.Frame(), d.AsConst(), v);
-              double energy = NuclearRepulsion(reference.Molecule().View());
+              double energy = SCFClassicalEnergy(reference.Molecule().View(),
+                                                 hamiltonian...);
               for (std::size_t h = 0; h < channels; ++h) {
                 for (std::size_t i = 0; i < n; ++i) {
                   for (std::size_t j = 0; j < n; ++j) {
@@ -1791,13 +2060,30 @@ template <class Derived, LapackScalar T>
 template <class... OneBody>
 auto HartreeFock<Derived, T>::StableOPT(SCFStableOPTOptions options,
                                         const OneBody&... hamiltonian) {
+  return StableOPTObserved(options, nullptr, hamiltonian...);
+}
+template <class Derived, LapackScalar T>
+template <class Observe, class... OneBody>
+auto HartreeFock<Derived, T>::StableOPTObserved(SCFStableOPTOptions options,
+                                                const Observe& observe,
+                                                const OneBody&... hamiltonian) {
+  ArrayRequire(
+      options.stability.orbitals != SCFOrbitalDomain::kDiracStationarity,
+      ArrayErrorCode::kLayout);
+  // Releasing the spatial constraint needs a new working-model binding.
+  ArrayRequire(!LatestResult().Report().point_group.active ||
+                   options.stability.spatial_symmetry ==
+                       SCFSpatialSymmetryDomain::kPreserve,
+               ArrayErrorCode::kLayout);
   ArrayRequire(
       options.stability.channel == SCFStabilityChannel::kInternal ||
-          (std::same_as<Derived, GHF> &&
+          (SCFReferenceIs<Derived, GeneralSpinor, SpatialAo,
+                          std::complex<double>>() &&
            (options.stability.channel == SCFStabilityChannel::kUHFSpinMixing ||
             options.stability.channel ==
                 SCFStabilityChannel::kUHFRealToComplex)) ||
-          (std::same_as<Derived, ComplexRHF> &&
+          (SCFReferenceIs<Derived, ClosedShell, SpatialAo,
+                          std::complex<double>>() &&
            options.stability.channel == SCFStabilityChannel::kRHFRealToComplex),
       ArrayErrorCode::kLayout);
   options.step.Validate();
@@ -1821,8 +2107,15 @@ auto HartreeFock<Derived, T>::StableOPT(SCFStableOPTOptions options,
       if (report.cycles == options.max_cycles) {
         report.stability = AnalyzeStability(method, report.result,
                                             options.stability, hamiltonian...);
-        if (options.stability.channel != SCFStabilityChannel::kInternal)
+        if constexpr (!std::same_as<Observe, std::nullptr_t>) {
+          observe(report.stability);
+        }
+        if (options.stability.channel != SCFStabilityChannel::kInternal ||
+            (!report.external_stability &&
+             options.stability.spatial_symmetry ==
+                 SCFSpatialSymmetryDomain::kRelease)) {
           report.external_stability = report.stability;
+        }
         report.hessian_calls += report.stability.eigen.solve.work.a_calls;
         if (report.stability.status ==
             SCFStabilityStatus::kNoInstabilityFound) {
@@ -1840,8 +2133,17 @@ auto HartreeFock<Derived, T>::StableOPT(SCFStableOPTOptions options,
           PrepareStabilityRestart(method, report.result, options.stability,
                                   options.step, hamiltonian...);
       report.stability = candidate.step.stability;
-      if (options.stability.channel != SCFStabilityChannel::kInternal)
+      if constexpr (!std::same_as<Observe, std::nullptr_t>) {
+        observe(report.stability);
+      }
+      if (!report.external_stability &&
+          options.stability.spatial_symmetry ==
+              SCFSpatialSymmetryDomain::kRelease) {
         report.external_stability = report.stability;
+      }
+      if (options.stability.channel != SCFStabilityChannel::kInternal) {
+        report.external_stability = report.stability;
+      }
       report.hessian_calls += report.stability.eigen.solve.work.a_calls;
       report.energy_evaluations += candidate.step.evaluations;
       report.exact_fock_calls += candidate.step.evaluations;
@@ -1908,7 +2210,46 @@ auto HartreeFock<Derived, T>::StableOPT(SCFStableOPTOptions options,
 
 template <class Derived, LapackScalar T>
 template <class Target>
-  requires(std::same_as<Derived, RHF> && std::same_as<Target, UHF>)
+  requires(SCFReferenceTransitionFor<Derived, Target>() ==
+           SCFReferenceTransition::kOppositeSpin)
+auto HartreeFock<Derived, T>::Stability(const Target& target) const {
+  SCFStabilityOptions options;
+  options.channel = SCFStabilityChannel::kRHFSpinBreaking;
+  return Stability(target, options);
+}
+template <class Derived, LapackScalar T>
+template <class Target, class... OneBody>
+  requires(SCFReferenceTransitionFor<Derived, Target>() ==
+           SCFReferenceTransition::kOppositeSpin)
+auto HartreeFock<Derived, T>::Stability(const Target& target,
+                                        SCFStabilityOptions options,
+                                        const OneBody&... hamiltonian) const {
+  if ((!SCFPointGroupDefinition(SCFSourceModel(hamiltonian)).empty() || ...)) {
+    const bool target_has_symmetry =
+        (!SCFPointGroupDefinition(SCFTargetModel(hamiltonian)).empty() || ...);
+    if (!target_has_symmetry) {
+      options.spatial_symmetry = SCFSpatialSymmetryDomain::kRelease;
+    }
+    ArrayRequire(
+        !target_has_symmetry ||
+            options.spatial_symmetry == SCFSpatialSymmetryDomain::kPreserve,
+        ArrayErrorCode::kLayout);
+  }
+  const auto& source = LatestResult();
+  ArrayRequire(options.channel == SCFStabilityChannel::kRHFSpinBreaking &&
+                   target.Frame() == source.Frame() && target.spin_ == 0 &&
+                   target.Molecule().View().state_hash ==
+                       source.Molecule().View().state_hash,
+               ArrayErrorCode::kLayout);
+  return PrepareStabilityRestart(static_cast<const Derived&>(*this), source,
+                                 options, SCFStabilityStepOptions{},
+                                 SCFSourceModel(hamiltonian)...);
+}
+
+template <class Derived, LapackScalar T>
+template <class Target>
+  requires(SCFReferenceTransitionFor<Derived, Target>() ==
+           SCFReferenceTransition::kOppositeSpin)
 auto HartreeFock<Derived, T>::StableOPT(Target& target) const {
   SCFStableOPTOptions options;
   options.stability.channel = SCFStabilityChannel::kRHFSpinBreaking;
@@ -1917,15 +2258,30 @@ auto HartreeFock<Derived, T>::StableOPT(Target& target) const {
 
 template <class Derived, LapackScalar T>
 template <class Target, class... OneBody>
-  requires(std::same_as<Derived, RHF> && std::same_as<Target, UHF>)
+  requires(SCFReferenceTransitionFor<Derived, Target>() ==
+           SCFReferenceTransition::kOppositeSpin)
 auto HartreeFock<Derived, T>::StableOPT(Target& target,
                                         SCFStableOPTOptions options,
                                         const OneBody&... hamiltonian) const {
+  ArrayRequire(
+      options.stability.orbitals != SCFOrbitalDomain::kDiracStationarity,
+      ArrayErrorCode::kLayout);
   options.step.Validate();
   ArrayRequire(
       options.stability.channel == SCFStabilityChannel::kRHFSpinBreaking,
       ArrayErrorCode::kLayout);
   const auto& method = static_cast<const Derived&>(*this);
+  if ((!SCFPointGroupDefinition(SCFSourceModel(hamiltonian)).empty() || ...)) {
+    const bool target_has_symmetry =
+        (!SCFPointGroupDefinition(SCFTargetModel(hamiltonian)).empty() || ...);
+    if (!target_has_symmetry) {
+      options.stability.spatial_symmetry = SCFSpatialSymmetryDomain::kRelease;
+    }
+    ArrayRequire(
+        !target_has_symmetry || options.stability.spatial_symmetry ==
+                                    SCFSpatialSymmetryDomain::kPreserve,
+        ArrayErrorCode::kLayout);
+  }
   const auto& source = LatestResult();
   ArrayRequire(target.Frame() == source.Frame() && target.spin_ == 0 &&
                    target.Molecule().View().state_hash ==
@@ -1934,18 +2290,20 @@ auto HartreeFock<Derived, T>::StableOPT(Target& target,
   SCFStableOPTResult<T> report{
       source, {}, {}, SCFStableOPTStatus::kInconclusive};
   if (options.max_cycles == 0) {
-    report.stability =
-        AnalyzeStability(method, source, options.stability, hamiltonian...);
+    report.stability = AnalyzeStability(method, source, options.stability,
+                                        SCFSourceModel(hamiltonian)...);
     report.external_stability = report.stability;
     report.hessian_calls = report.stability.eigen.solve.work.a_calls;
-    if (report.stability.status == SCFStabilityStatus::kNoInstabilityFound)
+    if (report.stability.status == SCFStabilityStatus::kNoInstabilityFound) {
       report.status = SCFStableOPTStatus::kNoInstabilityFound;
-    else if (report.stability.status == SCFStabilityStatus::kUnstable)
+    } else if (report.stability.status == SCFStabilityStatus::kUnstable) {
       report.status = SCFStableOPTStatus::kIterationLimit;
+    }
     return report;
   }
-  auto candidate = PrepareStabilityRestart(method, source, options.stability,
-                                           options.step, hamiltonian...);
+  auto candidate =
+      PrepareStabilityRestart(method, source, options.stability, options.step,
+                              SCFSourceModel(hamiltonian)...);
   report.stability = candidate.step.stability;
   report.external_stability = report.stability;
   report.hessian_calls = report.stability.eigen.solve.work.a_calls;
@@ -1955,8 +2313,9 @@ auto HartreeFock<Derived, T>::StableOPT(Target& target,
     report.status = SCFStableOPTStatus::kNoInstabilityFound;
     return report;
   }
-  if (report.stability.status != SCFStabilityStatus::kUnstable)
+  if (report.stability.status != SCFStabilityStatus::kUnstable) {
     return report;
+  }
   if (!candidate.step.accepted) {
     report.status = SCFStableOPTStatus::kStepRejected;
     return report;
@@ -1972,10 +2331,11 @@ auto HartreeFock<Derived, T>::StableOPT(Target& target,
     target.initial_density_frame_ = original_density_frame;
     target.guess_density_ = original_guess;
     target.restart_identity_ = original_restart;
-    if (report.changed_method)
+    if (report.changed_method) {
       target.latest_result_ = report.result;
-    else
+    } else {
       target.latest_result_ = original_result;
+    }
   };
   try {
     const std::array densities{candidate.Density(0), candidate.Density(1)};
@@ -1985,9 +2345,10 @@ auto HartreeFock<Derived, T>::StableOPT(Target& target,
     candidate.coefficients = {};
     candidate.density = {};
     const auto next = [&] {
-      if (target.options_.soscf || target.options_.damping != 0)
-        return target.Run(hamiltonian...);
-      return target.RunWithOptimizer(SCFCIAH{}, hamiltonian...);
+      if (target.options_.soscf || target.options_.damping != 0) {
+        return target.Run(SCFTargetModel(hamiltonian)...);
+      }
+      return target.RunWithOptimizer(SCFCIAH{}, SCFTargetModel(hamiltonian)...);
     }();
     report.cycles = 1;
     report.last_scf = next.Report();
@@ -2003,12 +2364,14 @@ auto HartreeFock<Derived, T>::StableOPT(Target& target,
       auto remaining = options;
       remaining.stability.channel = SCFStabilityChannel::kInternal;
       --remaining.max_cycles;
-      const auto internal = target.StableOPT(remaining, hamiltonian...);
+      const auto internal =
+          target.StableOPT(remaining, SCFTargetModel(hamiltonian)...);
       report.result = internal.result;
       report.stability = internal.stability;
       report.status = internal.status;
-      if (internal.cycles)
+      if (internal.cycles) {
         report.last_scf = internal.last_scf;
+      }
       report.cycles = ArraySizeAdd(report.cycles, internal.cycles);
       report.energy_evaluations =
           ArraySizeAdd(report.energy_evaluations, internal.energy_evaluations);
@@ -2019,8 +2382,9 @@ auto HartreeFock<Derived, T>::StableOPT(Target& target,
     }
   } catch (...) {
     // The internal loop restores its last accepted result before throwing.
-    if (report.changed_method)
+    if (report.changed_method) {
       report.result = target.LatestResult();
+    }
     restore();
     throw;
   }
@@ -2030,24 +2394,20 @@ auto HartreeFock<Derived, T>::StableOPT(Target& target,
 
 template <class Derived, LapackScalar T>
 template <class Target>
-  requires((std::same_as<Derived, UHF> && std::same_as<Target, GHF>) ||
-           (std::same_as<Derived, RHF> && std::same_as<Target, ComplexRHF>) ||
-           (std::same_as<Derived, ROHF> && std::same_as<Target, UHF>))
+  requires(SCFReferenceEmbedding<Derived, Target>())
 auto HartreeFock<Derived, T>::Stability(const Target& target) const {
   SCFStabilityOptions options;
-  if constexpr (std::same_as<Derived, RHF>)
+  if constexpr ((SCFReferenceTransitionFor<Derived, Target>() ==
+                 SCFReferenceTransition::kComplexOrbitals)) {
     options.channel = SCFStabilityChannel::kRHFRealToComplex;
+  }
   return Stability(target, options);
 }
 
 template <class Derived, LapackScalar T>
 template <class Target, class... OneBody>
-  requires((std::same_as<Derived, UHF> && std::same_as<Target, GHF>) ||
-           (std::same_as<Derived, RHF> && std::same_as<Target, ComplexRHF>) ||
-           (std::same_as<Derived, ROHF> && std::same_as<Target, UHF>) ||
-           (std::same_as<Derived, KRHF> && sizeof...(OneBody) == 1 &&
-            (std::same_as<Target, X2CHF> ||
-             std::derived_from<Target, RkbSCFOrbitals>)))
+  requires(SCFReferenceEmbedding<Derived, Target, sizeof...(OneBody) == 1>() ||
+           (SCFConstraintRelease<Derived, Target, OneBody> || ...))
 auto HartreeFock<Derived, T>::Stability(const Target& target,
                                         SCFStabilityOptions options,
                                         const OneBody&... hamiltonian) const {
@@ -2055,61 +2415,98 @@ auto HartreeFock<Derived, T>::Stability(const Target& target,
                    options.channel == SCFStabilityChannel::kUHFSpinMixing ||
                    IsImaginaryStabilityChannel(options.channel),
                ArrayErrorCode::kLayout);
-  if constexpr (std::same_as<Derived, KRHF>) {
+  if constexpr ((SCFReferenceTransitionFor<Derived, Target>() ==
+                 SCFReferenceTransition::kUnpaired)) {
     ArrayRequire(options.channel == SCFStabilityChannel::kInternal,
                  ArrayErrorCode::kLayout);
   }
+  if ((!SCFPointGroupDefinition(SCFTargetModel(hamiltonian)).empty() || ...)) {
+    ArrayRequire(
+        options.spatial_symmetry == SCFSpatialSymmetryDomain::kPreserve &&
+            options.channel == SCFStabilityChannel::kInternal,
+        ArrayErrorCode::kLayout);
+  }
   const auto embedded = target.EmbedReference(
       static_cast<const Derived&>(*this), LatestResult(), hamiltonian...);
-  SCFStabilityStepOptions step;
-  if constexpr (std::same_as<Derived, ROHF>)
-    step.allow_gradient_descent = true;
-  if constexpr (std::same_as<Derived, KRHF> &&
-                std::derived_from<Target, RkbSCFOrbitals>) {
-    return PrepareStabilityRestart(target, embedded, options, step);
-  } else {
-    return PrepareStabilityRestart(target, embedded, options, step,
-                                   hamiltonian...);
+  if ((!SCFPointGroupDefinition(SCFSourceModel(hamiltonian)).empty() || ...) &&
+      (SCFPointGroupDefinition(SCFTargetModel(hamiltonian)).empty() && ...)) {
+    options.spatial_symmetry = SCFSpatialSymmetryDomain::kRelease;
   }
+  SCFStabilityStepOptions step;
+  auto result = [&] {
+    if constexpr ((SCFReferenceTransitionFor<Derived, Target>() ==
+                   SCFReferenceTransition::kIndependentOrbitals)) {
+      step.allow_gradient_descent = true;
+    }
+    if constexpr ((SCFReferenceTransitionFor<Derived, Target>() ==
+                   SCFReferenceTransition::kUnpaired) &&
+                  std::derived_from<Target, RkbSCFOrbitals> &&
+                  !(kSeparateSCFModels<OneBody> || ...)) {
+      return PrepareStabilityRestart(target, embedded, options, step);
+    } else {
+      return PrepareStabilityRestart(target, embedded, options, step,
+                                     SCFTargetModel(hamiltonian)...);
+    }
+  }();
+  const auto source_group = LatestResult().Report().point_group.convention;
+  result.step.stability.domain.source_group_convention = source_group;
+  if (source_group &&
+      source_group != result.step.stability.domain.working_group_convention) {
+    result.step.stability.domain.allow_spatial_breaking = true;
+  }
+  return result;
 }
-
 template <class Derived, LapackScalar T>
 template <class Target>
-  requires((std::same_as<Derived, UHF> && std::same_as<Target, GHF>) ||
-           (std::same_as<Derived, RHF> && std::same_as<Target, ComplexRHF>) ||
-           (std::same_as<Derived, ROHF> && std::same_as<Target, UHF>))
+  requires(SCFReferenceEmbedding<Derived, Target>())
 auto HartreeFock<Derived, T>::StableOPT(Target& target) const {
   SCFStableOPTOptions options;
-  if constexpr (std::same_as<Target, ComplexRHF>)
+  if constexpr ((SCFReferenceTransitionFor<Derived, Target>() ==
+                 SCFReferenceTransition::kComplexOrbitals)) {
     options.stability.channel = SCFStabilityChannel::kRHFRealToComplex;
+  }
   return StableOPT(target, options);
 }
 
 template <class Derived, LapackScalar T>
 template <class Target, class... OneBody>
-  requires((std::same_as<Derived, UHF> && std::same_as<Target, GHF>) ||
-           (std::same_as<Derived, RHF> && std::same_as<Target, ComplexRHF>) ||
-           (std::same_as<Derived, ROHF> && std::same_as<Target, UHF>) ||
-           (std::same_as<Derived, KRHF> && sizeof...(OneBody) == 1 &&
-            (std::same_as<Target, X2CHF> ||
-             std::derived_from<Target, RkbSCFOrbitals>)))
+  requires(SCFReferenceEmbedding<Derived, Target, sizeof...(OneBody) == 1>() ||
+           (SCFConstraintRelease<Derived, Target, OneBody> || ...))
 auto HartreeFock<Derived, T>::StableOPT(Target& target,
                                         SCFStableOPTOptions options,
                                         const OneBody&... hamiltonian) const {
+  ArrayRequire(
+      options.stability.orbitals != SCFOrbitalDomain::kDiracStationarity,
+      ArrayErrorCode::kLayout);
   ArrayRequire(
       options.stability.channel == SCFStabilityChannel::kInternal ||
           options.stability.channel == SCFStabilityChannel::kUHFSpinMixing ||
           IsImaginaryStabilityChannel(options.stability.channel),
       ArrayErrorCode::kLayout);
   options.step.Validate();
-  if constexpr (std::same_as<Derived, KRHF>) {
+  if constexpr ((SCFReferenceTransitionFor<Derived, Target>() ==
+                 SCFReferenceTransition::kUnpaired)) {
     ArrayRequire(options.stability.channel == SCFStabilityChannel::kInternal,
                  ArrayErrorCode::kLayout);
   }
+  if ((!SCFPointGroupDefinition(SCFTargetModel(hamiltonian)).empty() || ...)) {
+    ArrayRequire(
+        options.stability.spatial_symmetry ==
+                SCFSpatialSymmetryDomain::kPreserve &&
+            options.stability.channel == SCFStabilityChannel::kInternal,
+        ArrayErrorCode::kLayout);
+  }
+  const auto source_group = LatestResult().Report().point_group.convention;
   const auto embedded = target.EmbedReference(
       static_cast<const Derived&>(*this), LatestResult(), hamiltonian...);
-  if constexpr (std::same_as<Derived, ROHF>)
+  if ((!SCFPointGroupDefinition(SCFSourceModel(hamiltonian)).empty() || ...) &&
+      (SCFPointGroupDefinition(SCFTargetModel(hamiltonian)).empty() && ...)) {
+    options.stability.spatial_symmetry = SCFSpatialSymmetryDomain::kRelease;
+  }
+  if constexpr ((SCFReferenceTransitionFor<Derived, Target>() ==
+                 SCFReferenceTransition::kIndependentOrbitals)) {
     options.step.allow_gradient_descent = true;
+  }
   auto& target_state =
       static_cast<HartreeFock<Target, typename Target::Scalar>&>(target);
   const auto original = target_state.latest_result_;
@@ -2118,23 +2515,46 @@ auto HartreeFock<Derived, T>::StableOPT(Target& target,
     return target.LatestResult().Density().StorageBegin() !=
            embedded.Density().StorageBegin();
   };
+  std::optional<SCFStabilityReport> initial_stability;
+  const bool changed_symmetry =
+      ((SCFSymmetryModelIdentity(SCFSourceModel(hamiltonian)) !=
+        SCFSymmetryModelIdentity(SCFTargetModel(hamiltonian))) ||
+       ...);
+  const auto observe = [&](const SCFStabilityReport& diagnosis) {
+    if (changed_symmetry && !initial_stability) {
+      initial_stability = diagnosis;
+      initial_stability->domain.source_group_convention = source_group;
+      if (source_group &&
+          source_group != initial_stability->domain.working_group_convention) {
+        initial_stability->domain.allow_spatial_breaking = true;
+      }
+    }
+  };
   try {
     auto report = [&] {
-      if constexpr (std::same_as<Derived, KRHF> &&
-                    std::derived_from<Target, RkbSCFOrbitals>) {
-        return target.StableOPT(options);
+      if constexpr ((SCFReferenceTransitionFor<Derived, Target>() ==
+                     SCFReferenceTransition::kUnpaired) &&
+                    std::derived_from<Target, RkbSCFOrbitals> &&
+                    !(kSeparateSCFModels<OneBody> || ...)) {
+        return target_state.StableOPTObserved(options, observe);
       } else {
-        return target.StableOPT(options, hamiltonian...);
+        return target_state.StableOPTObserved(options, observe,
+                                              SCFTargetModel(hamiltonian)...);
       }
     }();
+    if (initial_stability) {
+      report.external_stability = initial_stability;
+    }
     report.changed_method = accepted();
-    if (!report.changed_method)
+    if (!report.changed_method) {
       target_state.latest_result_ = original;
+    }
     return report;
   } catch (...) {
     // The shared loop restores the last accepted result and original guess.
-    if (!accepted())
+    if (!accepted()) {
       target_state.latest_result_ = original;
+    }
     throw;
   }
 }

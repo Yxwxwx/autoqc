@@ -7,6 +7,7 @@
 #include <complex>
 #include <cstddef>
 
+#include "utils/allocator.hpp"
 #include "utils/ndarray.hpp"
 
 namespace autoqc {

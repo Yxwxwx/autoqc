@@ -10,7 +10,6 @@
 #include <span>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 #include "mol/basis.hpp"
 #include "mol/gto_types.hpp"

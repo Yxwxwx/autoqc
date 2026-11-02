@@ -10,6 +10,8 @@
 #include <limits>
 #include <span>
 
+#include "utils/allocator.hpp"
+#include "utils/blas.hpp"
 #include "utils/eigensolver.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/orthogonalization.hpp"
@@ -725,6 +727,7 @@ class CoiterativeAHSubspace {
     ArrayLapackSpace(work.Lapack(), EighWorkspace<double>(capacity + 1, false));
   }
   CoiterativeAHSubspace(Space&&, SolverWorkspace<Space>&, std::size_t) = delete;
+  ~CoiterativeAHSubspace() = default;
   CoiterativeAHSubspace(const CoiterativeAHSubspace&) = delete;
   CoiterativeAHSubspace& operator=(const CoiterativeAHSubspace&) = delete;
   // Required whenever the physical Hessian or orbital coordinate frame changes.

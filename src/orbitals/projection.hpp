@@ -13,9 +13,9 @@
 #include <span>
 #include <tuple>
 #include <type_traits>
-#include <utility>
 
 #include "mol/mole.hpp"
+#include "utils/lapack.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/orthogonalization.hpp"
@@ -409,9 +409,9 @@ class MetricProjectorWorkspace {
     bool finite = true;
     for (std::size_t i = 0; i < view.shape()[0]; ++i) {
       for (std::size_t j = 0; j < view.shape()[1]; ++j) {
-        finite &=
-            SolverFinite(view.Read(std::ptrdiff_t(i) * view.strides()[0] +
-                                   std::ptrdiff_t(j) * view.strides()[1]));
+        finite &= SolverFinite(
+            view.Read(static_cast<std::ptrdiff_t>(i) * view.strides()[0] +
+                      static_cast<std::ptrdiff_t>(j) * view.strides()[1]));
       }
     }
     ArrayRequire(finite, ArrayErrorCode::kNumeric);
@@ -495,6 +495,7 @@ class MetricProjector {
                         metric_cutoff, target_cutoff) {
     owner_ = molecule.ResourceOwner();
   }
+  ~MetricProjector() = default;
   MetricProjector(const MetricProjector&) = delete;
   MetricProjector& operator=(const MetricProjector&) = delete;
   MetricProjector(MetricProjector&&) = default;
@@ -608,9 +609,9 @@ class MetricProjector {
     bool finite = true;
     for (std::size_t i = 0; i < n; ++i) {
       for (std::size_t j = 0; j < columns; ++j) {
-        finite &= SolverFinite(
-            coefficients.Read(std::ptrdiff_t(i) * coefficients.strides()[0] +
-                              std::ptrdiff_t(j) * coefficients.strides()[1]));
+        finite &= SolverFinite(coefficients.Read(
+            static_cast<std::ptrdiff_t>(i) * coefficients.strides()[0] +
+            static_cast<std::ptrdiff_t>(j) * coefficients.strides()[1]));
       }
     }
     ArrayRequire(finite, ArrayErrorCode::kNumeric);

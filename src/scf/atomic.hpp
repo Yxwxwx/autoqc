@@ -12,10 +12,25 @@
 #include <optional>
 #include <span>
 #include <type_traits>
+#include <utility>
 
+#include "hamiltonian.hpp"
 #include "mol/atomic.hpp"
+#include "mol/basis.hpp"
+#include "mol/gto_backend.hpp"
+#include "mol/gto_types.hpp"
+#include "mol/mole.hpp"
 #include "scf/dirac.hpp"
+#include "scf/dirac_composition.hpp"
 #include "scf/iteration.hpp"
+#include "scf/jk.hpp"
+#include "scf/mean_field.hpp"
+#include "utils/allocator.hpp"
+#include "utils/lapack.hpp"
+#include "utils/memory_plan.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/parallel.hpp"
+#include "wavefunction.hpp"
 
 namespace autoqc {
 
@@ -163,8 +178,9 @@ class AtomicHFOrbitals : public Physical {
  private:
   template <class P, class Model>
   friend SCFReport RunAtomicHFReference(
-      const Mole&, GtoRequest, SCFOptions, Model, std::span<const double>,
-      JKAlgorithm, NDArray<typename AtomicHFOrbitals<P>::Scalar, 2>,
+      const Mole&, GtoRequest, SCFOptions, const Model&,
+      std::span<const double>, JKAlgorithm,
+      NDArray<typename AtomicHFOrbitals<P>::Scalar, 2>,
       NDArray<typename AtomicHFOrbitals<P>::Scalar, 2>,
       SCFStateView<typename AtomicHFOrbitals<P>::Scalar>, Allocator,
       ExecutionContext&, std::size_t);
@@ -196,8 +212,9 @@ class AtomicHFOrbitals : public Physical {
   }
   double Occupation(std::size_t k, std::size_t radial) const {
     if constexpr (kDirac) {
-      return std::clamp(
-          populations_[k] / double(Degeneracy(k)) - double(radial), 0., 1.);
+      return std::clamp(populations_[k] / static_cast<double>(Degeneracy(k)) -
+                            static_cast<double>(radial),
+                        0., 1.);
     } else {
       return AtomicSphericalOccupation(element_, k, radial);
     }
@@ -249,7 +266,9 @@ class AtomicHFOrbitals : public Physical {
         if constexpr (kDirac) {
           return k < populations.size() ? populations[k] : 0.;
         } else {
-          return k < 4 ? double(kAtomicReferences[element_].electrons[k]) : 0.;
+          return k < 4 ? static_cast<double>(
+                             kAtomicReferences[element_].electrons[k])
+                       : 0.;
         }
       }();
       const auto weight = kDirac ? 1. : 2.;
@@ -266,7 +285,7 @@ class AtomicHFOrbitals : public Physical {
       largest = std::max(largest, size);
       transforms = ArraySizeAdd(transforms, ArrayMultiply(size, size));
     }
-    ArrayRequire(std::abs(electrons - double(atom.electrons)) <=
+    ArrayRequire(std::abs(electrons - static_cast<double>(atom.electrons)) <=
                      1e-12 * std::max(1., electrons),
                  ArrayErrorCode::kShape);
     const auto work = EighWorkspace<Scalar>(largest);
@@ -397,6 +416,33 @@ class AtomicHFOrbitals : public Physical {
       return first + j * Degeneracy(k) + mu;
     }
   }
+  // Schur blocks for this parity-even spherical radial model: identical
+  // magnetic rows inside each (l) or (l,j,kappa) sector, zero cross sectors.
+  void RequireSpherical(NDArray<const Scalar, 2> input) const {
+    for (std::size_t a = 0; a < kSectors; ++a) {
+      for (std::size_t b = 0; b < kSectors; ++b) {
+        for (std::size_t i = 0; i < kComponents * counts_[a]; ++i) {
+          for (std::size_t j = 0; j < kComponents * counts_[b]; ++j) {
+            const auto scale = Scale(a, i) * Scale(b, j);
+            const auto reference =
+                a == b ? input.At({Row(a, i), Row(b, j)}) * scale : Scalar{};
+            for (std::size_t mu = 0; mu < Degeneracy(a); ++mu) {
+              for (std::size_t nu = 0; nu < Degeneracy(b); ++nu) {
+                const auto actual =
+                    input.At({Row(a, i) + mu, Row(b, j) + nu}) * scale;
+                const auto expected = mu == nu ? reference : Scalar{};
+                ArrayRequire(SolverFinite(actual) &&
+                                 std::abs(actual - expected) <=
+                                     1e-11 * std::max({1., std::abs(actual),
+                                                       std::abs(expected)}),
+                             ArrayErrorCode::kLayout);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
   void Average(NDArray<const Scalar, 2> input, std::size_t k,
                NDArray<Scalar, 2> output) const {
     const auto n = kComponents * counts_[k], degeneracy = Degeneracy(k);
@@ -406,7 +452,7 @@ class AtomicHFOrbitals : public Physical {
         for (std::size_t mu = 0; mu < degeneracy; ++mu) {
           value += input.At({Row(k, i) + mu, Row(k, j) + mu});
         }
-        output.At({i, j}) = value / double(degeneracy);
+        output.At({i, j}) = value / static_cast<double>(degeneracy);
       }
     }
   }
@@ -482,18 +528,30 @@ BasisDigest AtomicHFReferenceIdentity(MoleView mol, GtoRequest& request,
   return hash.Finish();
 }
 
+template <class Model>
+consteval DiracOptions AtomicHFModelOptions() {
+  if constexpr (requires { Model::kDiracOptions; }) {
+    return Model::kDiracOptions;
+  } else if constexpr (requires { Model::kOptions; }) {
+    return Model::kOptions;
+  } else {
+    return {};
+  }
+}
+
 // Internal driver; callers below own and bind disjoint S/H/state buffers.
 // byte_limit covers scratch and known external payload, excluding those
 // buffers.
 template <class Physical, class Model>
 SCFReport RunAtomicHFReference(
-    const Mole& atom, GtoRequest request, SCFOptions options, Model model,
-    std::span<const double> populations, JKAlgorithm algorithm,
+    const Mole& atom, GtoRequest request, SCFOptions options,
+    const Model& model, std::span<const double> populations,
+    JKAlgorithm algorithm,
     NDArray<typename AtomicHFOrbitals<Physical>::Scalar, 2> overlap,
     NDArray<typename AtomicHFOrbitals<Physical>::Scalar, 2> hcore,
     SCFStateView<typename AtomicHFOrbitals<Physical>::Scalar> state,
     Allocator upstream, ExecutionContext& context, std::size_t byte_limit) {
-  constexpr auto dirac = Model::kOptions;
+  constexpr auto dirac = AtomicHFModelOptions<Model>();
   using Orbitals = AtomicHFOrbitals<Physical>;
   using T = typename Orbitals::Scalar;
   constexpr bool kDirac = Orbitals::kDirac;
@@ -501,21 +559,50 @@ SCFReport RunAtomicHFReference(
   const auto frame = state.frame;
   BudgetAllocator budget(upstream, byte_limit);
   const auto allocator = budget.GetAllocator();
+  const auto interaction_scale = [&] {
+    if constexpr (requires { model.CoulombScale(); }) {
+      return model.CoulombScale();
+    } else {
+      return 1.;
+    }
+  }();
+  ArrayRequire(std::isfinite(interaction_scale), ArrayErrorCode::kNumeric);
   request.op = GtoOperator::kOverlap;
-  if constexpr (kDirac) {
-    RkbOneBodyInto(
-        mol, request, dirac, overlap, hcore, allocator, context,
-        ArraySizeAdd(byte_limit, ArrayMultiply(ArrayMultiply(frame.dimension,
-                                                             frame.dimension),
-                                               2 * sizeof(T))));
+  const auto core_limit =
+      kDirac ? ArraySizeAdd(byte_limit,
+                            ArrayMultiply(
+                                ArrayMultiply(frame.dimension, frame.dimension),
+                                2 * sizeof(T)))
+             : byte_limit;
+  AtomicPreparationReport preparation;
+  if constexpr (requires {
+                  model.Into(mol, request, overlap, hcore, state.Fock(0),
+                             allocator, context, core_limit);
+                }) {
+    const auto prepare = [&] {
+      return model.Into(mol, request, overlap, hcore, state.Fock(0), allocator,
+                        context, core_limit);
+    };
+    if constexpr (std::is_void_v<decltype(prepare())>) {
+      prepare();
+    } else {
+      preparation = prepare();
+    }
+  } else if constexpr (kDirac) {
+    RkbOneBodyInto(mol, request, dirac, overlap, hcore, allocator, context,
+                   core_limit);
   } else {
     NonrelativisticOneBody{}.Into(mol, request, overlap, hcore, state.Fock(0),
-                                  allocator, context, byte_limit);
+                                  allocator, context, core_limit);
   }
   const Orbitals orbitals(typename Orbitals::ValidatedMole{}, mol,
                           overlap.AsConst(), populations, dirac, allocator,
                           options.overlap_cutoff,
                           byte_limit - budget.Stats().live_bytes);
+  if constexpr (requires { model.Identity(BasisDigest{}); }) {
+    orbitals.RequireSpherical(overlap.AsConst());
+    orbitals.RequireSpherical(hcore.AsConst());
+  }
   using Plan = std::conditional_t<kDirac, RkbJKPlan, JKPlan<double>>;
   using Work =
       std::conditional_t<kDirac, RkbJKWorkspace, JKWorkspace<double, double>>;
@@ -526,8 +613,14 @@ SCFReport RunAtomicHFReference(
   request.op = GtoOperator::kCoulomb;
   if (mol.electrons > 1) {
     if constexpr (kDirac) {
-      plan.emplace(mol, request, algorithm, model, allocator, context,
-                   byte_limit);
+      if constexpr (requires { model.CouplingCoefficients(); }) {
+        const auto weights = model.CouplingCoefficients();
+        plan.emplace(mol, request, algorithm, RkbHamiltonian<dirac>{},
+                     allocator, context, byte_limit, weights[0], weights[1]);
+      } else {
+        plan.emplace(mol, request, algorithm, model, allocator, context,
+                     byte_limit);
+      }
     } else {
       plan.emplace(mol, request, algorithm, GtoSymmetry::kS8, allocator,
                    context, byte_limit);
@@ -539,9 +632,6 @@ SCFReport RunAtomicHFReference(
   const auto external = jk ? jk->ExternalPayloadBytes() : 0;
   const auto objects = sizeof(orbitals) + sizeof(plan) + sizeof(jk) +
                        sizeof(data) + sizeof(workspace) + sizeof(budget);
-  ArrayRequire(
-      ArraySizeAdd(external, objects) <= byte_limit - budget.Stats().live_bytes,
-      ArrayErrorCode::kWorkspace);
   const auto build = [&](SCFStateView<T> current, std::span<T> effective) {
     CopyInto(hcore, current.Fock(0));
     if (jk) {
@@ -551,31 +641,44 @@ SCFReport RunAtomicHFReference(
           JKOutput<T>{NDArray<T, 2>(data.Span().first(square), {n, n}),
                       NDArray<T, 2>(data.Span().subspan(square), {n, n})}};
       GetJKInto(*jk, densities, outputs);
-      CopyInto(outputs[0].j, current.Fock(0), T{1}, T{1});
-      CopyInto(outputs[0].k, current.Fock(0), T{kDirac ? -1. : -.5}, T{1});
+      CopyInto(outputs[0].j, current.Fock(0), T{interaction_scale}, T{1});
+      CopyInto(outputs[0].k, current.Fock(0),
+               T{(kDirac ? -1. : -.5) * interaction_scale}, T{1});
     }
     std::ranges::copy(current.fock, effective.begin());
   };
   const auto count = kDirac ? mol.electrons : (mol.electrons + 1) / 2;
-  const std::array filling{
-      SCFOccupation{static_cast<std::size_t>(count), 0,
-                    double(mol.electrons) / double(count)}};
-  const SCFProblemView<T> problem{frame, overlap.AsConst(), hcore.AsConst(), 0};
-  const auto report =
-      workspace.Run(problem, filling, state, build, false, orbitals);
+  const std::array filling{SCFOccupation{
+      static_cast<std::size_t>(count), 0,
+      static_cast<double>(mol.electrons) / static_cast<double>(count)}};
+  const SCFProblemView<T> problem{frame, overlap.AsConst(), hcore.AsConst(),
+                                  SCFClassicalEnergy(mol, model)};
+  const SCFModelFock<T, decltype(build), Model> physical{build, model};
+  const auto metadata =
+      ArraySizeAdd(objects, sizeof(preparation) + sizeof(physical));
+  ArrayRequire(ArraySizeAdd(external, metadata) <=
+                   byte_limit - budget.Stats().live_bytes,
+               ArrayErrorCode::kWorkspace);
+  auto report =
+      workspace.Run(problem, filling, state, physical, false, orbitals);
+  report.hamiltonian_preparation = preparation;
   ArrayRequire(report.converged, ArrayErrorCode::kNumeric);
   return report;
 }
 
 template <class Physical, class Model>
 SCFResult<typename AtomicHFOrbitals<Physical>::Scalar> MakeAtomicHFReference(
-    const Mole& atom, GtoRequest request, SCFOptions options, Model model,
-    std::span<const double> populations, JKAlgorithm algorithm) {
+    const Mole& atom, GtoRequest request, SCFOptions options,
+    const Model& model, std::span<const double> populations,
+    JKAlgorithm algorithm) {
   using Orbitals = AtomicHFOrbitals<Physical>;
   using T = typename Orbitals::Scalar;
-  constexpr auto dirac = Model::kOptions;
-  const auto identity = AtomicHFReferenceIdentity<Physical>(
+  constexpr auto dirac = AtomicHFModelOptions<Model>();
+  auto identity = AtomicHFReferenceIdentity<Physical>(
       atom.View(), request, options, dirac, populations, algorithm);
+  if constexpr (requires { model.Identity(identity); }) {
+    identity = model.Identity(identity);
+  }
   const auto frame = Orbitals::MakeFrame(atom.View(), dirac);
   return SCFResult<T>(
       atom, 1, frame, identity,
@@ -599,13 +702,13 @@ SCFResult<typename AtomicHFOrbitals<Physical>::Scalar> MakeAtomicHFReference(
 // All temporary data use upstream; no owning snapshot or default resource is
 // acquired. Borrowed atom/basis must stay immutable through consume. Its views
 // and supplied allocator must not escape consume; copy/transform retained data.
-template <DiracOptions physical = DiracOptions{}, class Consume>
-SCFReport WithAtomicDiracReference(
+template <class Model, class Consume>
+SCFReport WithAtomicDiracModelReference(
     const Mole& atom, std::span<const double> populations, GtoRequest request,
-    RkbHamiltonian<physical> model, SCFOptions options, JKAlgorithm algorithm,
+    const Model& model, SCFOptions options, JKAlgorithm algorithm,
     Allocator upstream, ExecutionContext& context, std::size_t byte_limit,
     Consume&& consume) {
-  constexpr auto dirac = physical;
+  constexpr auto dirac = AtomicHFModelOptions<Model>();
   using T = std::complex<double>;
   (void)AtomicHFReferenceIdentity<RkbSCFOrbitals>(
       atom.View(), request, options, dirac, populations, algorithm);
@@ -631,9 +734,21 @@ SCFReport WithAtomicDiracReference(
   const auto report = RunAtomicHFReference<RkbSCFOrbitals>(
       atom, request, options, model, populations, algorithm, overlap, hcore,
       state, budget.GetAllocator(), context, available);
-  consume(SCFProblemView<T>{frame, overlap.AsConst(), hcore.AsConst(), 0},
+  consume(SCFProblemView<T>{frame, overlap.AsConst(), hcore.AsConst(),
+                            SCFClassicalEnergy(atom.View(), model)},
           state, budget.GetAllocator(), available);
   return report;
+}
+
+template <DiracOptions physical = DiracOptions{}, class Consume>
+SCFReport WithAtomicDiracReference(
+    const Mole& atom, std::span<const double> populations, GtoRequest request,
+    RkbHamiltonian<physical> model, SCFOptions options, JKAlgorithm algorithm,
+    Allocator upstream, ExecutionContext& context, std::size_t byte_limit,
+    Consume&& consume) {
+  return WithAtomicDiracModelReference(
+      atom, populations, request, model, options, algorithm, upstream, context,
+      byte_limit, std::forward<Consume>(consume));
 }
 
 inline SCFResult<double> MakeAtomicReference(const Mole& atom,
@@ -662,6 +777,60 @@ SCFResult<std::complex<double>> MakeAtomicDiracReference(
   const auto populations = AtomicDiracPopulations(input.assignments[0].element);
   return MakeAtomicDiracReference(atom, populations, request, model, options,
                                   algorithm);
+}
+
+// The radial reference remains a spherical fractional ensemble, not a newly
+// labelled determinant. Composition supplies only its physical operator.
+template <class... Terms>
+  requires((ElectronicCompositionTerm<Terms, RhfWaveFunction>() && ...) &&
+           CompositionMetricCompatible<RhfWaveFunction, SpatialAo>(
+               std::type_identity<Hamiltonian<Terms...>>{}))
+SCFResult<double> MakeAtomicReference(
+    const Mole& atom, GtoRequest request, const Hamiltonian<Terms...>& h,
+    SCFOptions options = {}, JKAlgorithm algorithm = JKAlgorithm::kInCore) {
+  const ComposedElectronicHamiltonian<Hamiltonian<Terms...>, RhfWaveFunction>
+      model(h);
+  return MakeAtomicHFReference<SCFIndependentOrbitals>(atom, request, options,
+                                                       model, {}, algorithm);
+}
+
+template <class... Terms>
+  requires DiracCompositionConfiguration<Hamiltonian<Terms...>>::kValid
+SCFResult<std::complex<double>> MakeAtomicDiracReference(
+    const Mole& atom, std::span<const double> populations, GtoRequest request,
+    const Hamiltonian<Terms...>& h, SCFOptions options = {},
+    JKAlgorithm algorithm = JKAlgorithm::kInCore) {
+  const ComposedDiracHamiltonian<Hamiltonian<Terms...>, GhfWaveFunction> model(
+      h);
+  return MakeAtomicHFReference<RkbSCFOrbitals>(atom, request, options, model,
+                                               populations, algorithm);
+}
+
+template <class... Terms>
+  requires DiracCompositionConfiguration<Hamiltonian<Terms...>>::kValid
+SCFResult<std::complex<double>> MakeAtomicDiracReference(
+    const Mole& atom, GtoRequest request, const Hamiltonian<Terms...>& h,
+    SCFOptions options = {}, JKAlgorithm algorithm = JKAlgorithm::kInCore) {
+  const auto input = atom.View();
+  ArrayRequire(input.assignments.size() == 1 && input.charge == 0,
+               ArrayErrorCode::kLayout);
+  return MakeAtomicDiracReference(
+      atom, AtomicDiracPopulations(input.assignments[0].element), request, h,
+      options, algorithm);
+}
+
+template <class... Terms, class Consume>
+  requires DiracCompositionConfiguration<Hamiltonian<Terms...>>::kValid
+SCFReport WithAtomicDiracReference(
+    const Mole& atom, std::span<const double> populations, GtoRequest request,
+    const Hamiltonian<Terms...>& h, SCFOptions options, JKAlgorithm algorithm,
+    Allocator upstream, ExecutionContext& context, std::size_t byte_limit,
+    Consume&& consume) {
+  const ComposedDiracHamiltonian<Hamiltonian<Terms...>, GhfWaveFunction> model(
+      h);
+  return WithAtomicDiracModelReference(
+      atom, populations, request, model, options, algorithm, upstream, context,
+      byte_limit, std::forward<Consume>(consume));
 }
 
 }  // namespace autoqc

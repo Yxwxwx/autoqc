@@ -1,8 +1,10 @@
 #include "utils/newton.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <complex>
+#include <concepts>
 #include <cstddef>
 #include <limits>
 #include <span>
@@ -11,8 +13,11 @@
 #include <gtest/gtest.h>
 
 #include "solver_test.hpp"
+#include "utils/allocator.hpp"
+#include "utils/eigensolver.hpp"
 #include "utils/msg.hpp"
 #include "utils/ndarray.hpp"
+#include "utils/solver.hpp"
 
 namespace autoqc {
 
@@ -83,16 +88,17 @@ void CheckCoiterativeAH() {
       const double x = .5 * (lo + hi);
       const double f = x + gradient[0] * gradient[0] / (2 - x) +
                        gradient[1] * gradient[1] / (4 - x);
-      if (f < 0)
+      if (f < 0) {
         lo = x;
-      else
+      } else {
         hi = x;
+      }
     }
     const double eigenvalue = .5 * (lo + hi);
     EXPECT_NEAR(report.eigenvalue, eigenvalue, 1e-12);
     EXPECT_LT(report.equation_residual, 1e-12);
     for (std::size_t i = 0; i < 2; ++i) {
-      const double diagonal = 2 + 2 * double(i);
+      const double diagonal = 2 + 2 * static_cast<double>(i);
       EXPECT_NEAR(read(p, i), -gradient[i] / (diagonal - eigenvalue), 1e-12);
       EXPECT_NEAR(read(hp, i), diagonal * read(p, i), 1e-12);
     }
@@ -177,15 +183,16 @@ void CheckBFGSInverse() {
   std::array<std::array<double, kN>, 9> steps{}, changes{};
   std::array<double, kN * kN> initial{}, inverse{};
   for (std::size_t i = 0; i < kN; ++i) {
-    initial[i * kN + i] = .3 + .1 * double(i);
+    initial[i * kN + i] = .3 + .1 * static_cast<double>(i);
   }
   initial[1] = initial[kN] = .07;
   const auto read = [](auto x, std::size_t i) {
     if constexpr (kComplex) {
-      const auto value = x.Read(std::ptrdiff_t(i / 2) * x.strides()[0]);
+      const auto value =
+          x.Read(static_cast<std::ptrdiff_t>(i / 2) * x.strides()[0]);
       return i % 2 ? value.imag() : value.real();
     } else {
-      return x.Read(std::ptrdiff_t(i) * x.strides()[0]);
+      return x.Read(static_cast<std::ptrdiff_t>(i) * x.strides()[0]);
     }
   };
   const auto put = [](const auto& values, auto x) {
@@ -210,9 +217,9 @@ void CheckBFGSInverse() {
   NDArray<T, 1> s(sb, {kStorage}), y(yb, {kStorage});
   NDArray<T, 1> output(out, {kStorage}, {-1}, kStorage - 1);
   for (std::size_t i = 0; i < kStorage; ++i) {
-    gb[i] = T(.2 + double(i));
+    gb[i] = T(.2 + static_cast<double>(i));
     if constexpr (kComplex) {
-      gb[i] += T(0, .7 - double(i));
+      gb[i] += T(0, .7 - static_cast<double>(i));
     }
   }
   const NDArray<const T, 1> gradient(gb, {kStorage}, {-1}, kStorage - 1,
@@ -221,11 +228,11 @@ void CheckBFGSInverse() {
     auto& step = steps[iteration];
     auto& change = changes[iteration];
     for (std::size_t i = 0; i < kN; ++i) {
-      step[i] = std::sin(double((iteration + 1) * (i + 2)));
+      step[i] = std::sin(static_cast<double>((iteration + 1) * (i + 2)));
     }
     for (std::size_t i = 0; i < kN; ++i) {
       for (std::size_t j = 0; j < kN; ++j) {
-        change[i] += (i == j ? 2 + double(i) : .15) * step[j];
+        change[i] += (i == j ? 2 + static_cast<double>(i) : .15) * step[j];
       }
     }
     put(step, s);
@@ -570,17 +577,18 @@ void CheckTrustDirection() {
   std::array<double, kN> exact{}, diagonal{};
   double vv = 0, length = 0;
   for (std::size_t i = 0; i < kN; ++i) {
-    vv += double((i + 1) * (i + 1));
-    exact[i] = std::sin(double(i + 1));
+    vv += static_cast<double>((i + 1) * (i + 1));
+    exact[i] = std::sin(static_cast<double>(i + 1));
     length = std::hypot(length, exact[i]);
-    diagonal[i] = -.5 + .3 * double(i);
+    diagonal[i] = -.5 + .3 * static_cast<double>(i);
   }
   for (auto& x : exact) {
     x /= length;
   }
   for (std::size_t i = 0; i < kN; ++i) {
     for (std::size_t j = 0; j < kN; ++j) {
-      q[i * kN + j] = (i == j ? 1. : 0.) - 2 * double((i + 1) * (j + 1)) / vv;
+      q[i * kN + j] =
+          (i == j ? 1. : 0.) - 2 * static_cast<double>((i + 1) * (j + 1)) / vv;
     }
   }
   for (std::size_t i = 0; i < kN; ++i) {
@@ -590,7 +598,7 @@ void CheckTrustDirection() {
       }
     }
   }
-  std::array<T, 2 * kStorage> gradient_data{}, output_data{};
+  std::array<T, 2UZ * kStorage> gradient_data{}, output_data{};
   NDArray<T, 1> gradient(gradient_data, {kStorage}, {2});
   NDArray<T, 1> output(output_data, {kStorage}, {-2}, 2 * (kStorage - 1));
   for (std::size_t i = 0; i < kN; ++i) {
@@ -601,7 +609,7 @@ void CheckTrustDirection() {
     put(gradient, i, value);
   }
   double worst = 0;
-  for (std::size_t capacity : {kN, std::size_t(4)}) {
+  for (std::size_t capacity : {kN, static_cast<std::size_t>(4)}) {
     TrustRegionDirectionOptions options;
     options.max_subspace = capacity;
     options.tolerance = {1e-12, 1e-10};
@@ -728,7 +736,7 @@ TEST(Newton, MatrixFreeTrustDirectionPreflightsAndPreservesFailedOutput) {
   const auto op = [&](auto x, auto y) {
     ++calls;
     for (std::size_t i = 0; i < 3; ++i) {
-      y.At({i}) = double(i + 1) * x.At({i});
+      y.At({i}) = static_cast<double>(i + 1) * x.At({i});
     }
   };
   const auto run = [&](auto&& h, auto&& p) {
@@ -867,7 +875,8 @@ TEST(Newton, MatrixFreeTrustDirectionPreservesTinyStepsAndPreconditionerShift) {
   for (double value : {1e-300, 1e-310}) {
     gradient[0] = value;
     const auto result = run(space.Bind({}, 0), IdentityPreconditioner{});
-    ASSERT_TRUE(result.solve.output_valid) << int(result.solve.status);
+    ASSERT_TRUE(result.solve.output_valid)
+        << static_cast<int>(result.solve.status);
     EXPECT_DOUBLE_EQ(output[0], -.5 * value);
     EXPECT_GT(result.norm, 0);
     EXPECT_EQ(result.solve.work.a_calls, 2U);
@@ -946,7 +955,7 @@ TEST(Newton, SpectralTrustRegionMatchesOriginalDenseQuadratic) {
   for (double radius : {.25, 1., 2.}) {
     const auto result =
         TrustRegionSpectralStepInto(eigenvalues, projected, radius, z, scratch);
-    ASSERT_TRUE(result.output_valid) << int(result.status);
+    ASSERT_TRUE(result.output_valid) << static_cast<int>(result.status);
     std::ranges::fill(x, 0.);
     for (std::size_t i = 0; i < kN; ++i) {
       for (std::size_t j = 0; j < kN; ++j) {
@@ -956,8 +965,9 @@ TEST(Newton, SpectralTrustRegionMatchesOriginalDenseQuadratic) {
     double residual = 0, norm = 0;
     for (std::size_t i = 0; i < kN; ++i) {
       double r = g[i] + result.shift * x[i];
-      for (std::size_t j = 0; j < kN; ++j)
+      for (std::size_t j = 0; j < kN; ++j) {
         r += h[i * kN + j] * x[j];
+      }
       residual = std::hypot(residual, r);
       norm = std::hypot(norm, x[i]);
     }
@@ -965,21 +975,24 @@ TEST(Newton, SpectralTrustRegionMatchesOriginalDenseQuadratic) {
     EXPECT_GE(diagonal[0] + result.shift, -2e-12);
     EXPECT_NEAR(norm, radius, 2e-10 * radius);
     EXPECT_NEAR(model(x), -result.predicted_reduction, 2e-13);
-    if (radius == 1)
+    if (radius == 1) {
       EXPECT_NEAR(result.predicted_reduction, 1.1875, 2e-13);
+    }
     worst_residual = std::max(worst_residual, residual);
     worst_model_error = std::max(
         worst_model_error, std::abs(model(x) + result.predicted_reduction));
     double slope = 0;
-    for (std::size_t i = 0; i < kN; ++i)
+    for (std::size_t i = 0; i < kN; ++i) {
       slope += g[i] * x[i];
+    }
     const double alpha = std::sqrt(result.shift / -slope);
     std::array<double, 16> ah{}, ah_vectors{};
     std::array<double, 4> ah_values{};
     for (std::size_t i = 0; i < kN; ++i) {
       ah[i + 1] = ah[(i + 1) * 4] = alpha * g[i];
-      for (std::size_t j = 0; j < kN; ++j)
+      for (std::size_t j = 0; j < kN; ++j) {
         ah[(i + 1) * 4 + j + 1] = h[i * kN + j];
+      }
     }
     ASSERT_EQ(
         EighInto(NDArray<const double, 2>(ah, {4, 4}),
@@ -1057,7 +1070,7 @@ void CheckAugmentedHessian(double gradient_scale = 1) {
   NDArray<T, 1> gradient(gradient_raw, {kStorage});
   NDArray<T, 1> output(output_raw, {kStorage}), hstep(hstep_raw, {kStorage});
   for (std::size_t i = 0; i < kN; ++i) {
-    put(gradient, i, .1 * double(i + 1));
+    put(gradient, i, .1 * static_cast<double>(i + 1));
   }
   NDArraySpace<double> oracle_space(kAugmented);
   const auto oracle_plan = SolverWorkspacePlan<decltype(oracle_space)>::Prepare(
@@ -1074,8 +1087,8 @@ void CheckAugmentedHessian(double gradient_scale = 1) {
   for (double diagonal : {1., -2., 1e-12}) {
     for (std::size_t i = 0; i < kN; ++i) {
       for (std::size_t j = 0; j < kN; ++j) {
-        h[i * kN + j] =
-            i == j ? diagonal + .2 * double(i) : (diagonal == 1e-12 ? 0. : .07);
+        h[i * kN + j] = i == j ? diagonal + .2 * static_cast<double>(i)
+                               : (diagonal == 1e-12 ? 0. : .07);
         a[(i + 1) * kAugmented + j + 1] = h[i * kN + j];
       }
       a[i + 1] = a[(i + 1) * kAugmented] = gradient_scale * read(gradient, i);

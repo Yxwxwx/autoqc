@@ -1,32 +1,27 @@
 #ifndef AUTOQC_SCF_X2CHF_HPP
 #define AUTOQC_SCF_X2CHF_HPP
 
-#include <array>
 #include <complex>
 #include <cstddef>
-#include <cstdint>
 #include <utility>
 
+#include "mol/basis.hpp"
+#include "mol/mole.hpp"
 #include "scf/driver.hpp"
+#include "scf/iteration.hpp"
+#include "scf/smh.hpp"
 #include "scf/x2camf.hpp"
+#include "utils/allocator.hpp"
+#include "wavefunction.hpp"
 
 namespace autoqc {
 
 // Unrestricted native 2C spinors; occupations are not Kramers paired.
-class X2CHF final : public HartreeFock<X2CHF, std::complex<double>> {
+class X2CHF final : public SCFReferenceDriver<X2CHF, GhfWaveFunction, Spinor2C,
+                                              std::complex<double>> {
  public:
-  using IntegralScalar = std::complex<double>;
-  static constexpr std::size_t kChannels = 1, kJKChannels = 1, kIdentity = 6;
-  explicit X2CHF(const Mole& molecule) : HartreeFock(molecule) {}
-  static AOFrame MakeFrame(MoleView molecule) {
-    return MakeAOFrame(molecule, AoRepresentation::kSpinor);
-  }
-  static AOFrame IntegralFrame(MoleView molecule) {
-    return MakeFrame(molecule);
-  }
-  static constexpr GtoSymmetry IntegralStorage() {
-    return GtoSymmetry::kS1;
-  }
+  static constexpr std::size_t kIdentity = 6;
+  explicit X2CHF(const Mole& molecule) : SCFReferenceDriver(molecule) {}
   BasisDigest MakeIdentity() const {
     BasisHash hash;
     hash.Text("autoqc-unrestricted-native-2c-hf-v1");
@@ -34,24 +29,6 @@ class X2CHF final : public HartreeFock<X2CHF, std::complex<double>> {
       hash.Byte(byte);
     }
     return hash.Finish();
-  }
-  static std::array<SCFOccupation, 1> Filling(std::int64_t electrons,
-                                              std::int64_t) {
-    ArrayRequire(electrons >= 0, ArrayErrorCode::kNumeric);
-    return {SCFOccupation{static_cast<std::size_t>(electrons), 0, 1}};
-  }
-  template <class OneBody>
-  AtomicPreparationReport PrepareOneBody(const Mole& owned, GtoRequest request,
-                                         const OneBody& hamiltonian,
-                                         NDArray<Scalar, 2> overlap,
-                                         NDArray<Scalar, 2> hcore,
-                                         NDArray<Scalar, 2> scratch,
-                                         ExecutionContext& context) const {
-    return HartreeFock::CollectPreparation([&] {
-      return hamiltonian.Into(owned.View(), request, overlap, hcore, scratch,
-                              owned.GetAllocator(), context,
-                              owned.MaxMemoryBytes());
-    });
   }
   template <class OneBody = X2CAMF<>>
   SCFResult<Scalar> Run(const OneBody& hamiltonian = {}) const {

@@ -3,6 +3,7 @@
 #include <array>
 #include <cmath>
 #include <complex>
+#include <concepts>
 #include <cstddef>
 #include <numbers>
 #include <span>
@@ -10,7 +11,9 @@
 #include <gtest/gtest.h>
 
 #include "solver_test.hpp"
+#include "utils/allocator.hpp"
 #include "utils/ndarray.hpp"
+#include "utils/solver.hpp"
 
 namespace autoqc {
 
@@ -20,7 +23,7 @@ void CheckRestartedEigen() {
   NDArraySpace<T> space(kN);
   std::array<T, kN * kN> matrix{};
   for (std::size_t i = 0; i < kN; ++i) {
-    matrix[kN * i + i] = T(2. + .1 * double(i));
+    matrix[kN * i + i] = T(2. + .1 * static_cast<double>(i));
     if (i + 1 < kN) {
       T off(-.6);
       if constexpr (!std::same_as<T, double>) {
@@ -54,14 +57,14 @@ void CheckRestartedEigen() {
       y.At({i}) = value;
     }
   };
-  std::array<T, 2 * kN> initial_raw{}, output_raw{};
+  std::array<T, 2UZ * kN> initial_raw{}, output_raw{};
   auto initial = space.Bind(initial_raw, 2), output = space.Bind(output_raw, 2);
   for (std::size_t i = 0; i < kN; ++i) {
-    initial.At({i, 0}) = T(std::cos(1.3 * double(i + 1)));
-    initial.At({i, 1}) = T(std::sin(.7 * double(i + 1)));
+    initial.At({i, 0}) = T(std::cos(1.3 * static_cast<double>(i + 1)));
+    initial.At({i, 1}) = T(std::sin(.7 * static_cast<double>(i + 1)));
     if constexpr (!std::same_as<T, double>) {
-      initial.At({i, 0}) += T{0, std::sin(double(i * i + 1))};
-      initial.At({i, 1}) += T{0, std::cos(double(i + 2))};
+      initial.At({i, 0}) += T{0, std::sin(static_cast<double>(i * i + 1))};
+      initial.At({i, 1}) += T{0, std::cos(static_cast<double>(i + 2))};
     }
   }
   EigenSolverOptions options;
@@ -121,12 +124,12 @@ TEST(EigenSolver, BlockDavidsonRecoversExactMultiplicityAsASubspace) {
   std::array<double, 12> guess{}, result{};
   auto initial = space.Bind(guess, 2), output = space.Bind(result, 2);
   for (std::size_t i = 0; i < 6; ++i) {
-    initial.At({i, 0}) = std::cos(.7 * double(i));
-    initial.At({i, 1}) = std::sin(.9 * double(i + 1));
+    initial.At({i, 0}) = std::cos(.7 * static_cast<double>(i));
+    initial.At({i, 1}) = std::sin(.9 * static_cast<double>(i + 1));
   }
   auto op = [](auto x, auto y) {
     for (std::size_t i = 0; i < 6; ++i) {
-      y.At({i}) = (i < 2 ? 1. : double(i)) * x.At({i});
+      y.At({i}) = (i < 2 ? 1. : static_cast<double>(i)) * x.At({i});
     }
   };
   EigenSolverOptions options;
@@ -195,14 +198,15 @@ TEST(EigenSolver, OpaqueSegmentedDavidsonUsesTheSameEngine) {
     for (std::size_t s = 0; s < 2; ++s) {
       for (std::size_t i = 0; i < 3; ++i) {
         v.segments[s][i] =
-            std::sin(double(1 + i + 3 * s) * (j == 0 ? .7 : 1.3));
+            std::sin(static_cast<double>(1 + i + 3 * s) * (j == 0 ? .7 : 1.3));
       }
     }
   }
   auto op = [](auto x, auto y) {
     for (std::size_t s = 0; s < 2; ++s) {
       for (std::size_t i = 0; i < 3; ++i) {
-        y.segments[s][i] = (1. + double(3 * s + i)) * x.segments[s][i];
+        y.segments[s][i] =
+            (1. + static_cast<double>(3 * s + i)) * x.segments[s][i];
       }
     }
   };
@@ -232,7 +236,7 @@ TEST(EigenSolver,
   options.restart_keep = 2;
   auto op = [](auto x, auto y) {
     for (std::size_t i = 0; i < 4; ++i) {
-      y.At({i}) = (1. + double(i)) * x.At({i});
+      y.At({i}) = (1. + static_cast<double>(i)) * x.At({i});
     }
   };
   const auto result =
@@ -284,7 +288,7 @@ TEST(EigenSolver,
       space,
       [](auto x, auto y) {
         for (std::size_t i = 0; i < 4; ++i) {
-          y.At({i}) = double(i) * x.At({i});
+          y.At({i}) = static_cast<double>(i) * x.At({i});
         }
       },
       IdentityPreconditioner{}, space.ReadOnly(space.Bind(initial, 2)),
@@ -330,24 +334,27 @@ TEST(EigenSolver, OneDimensionZeroEigenvalueAndNoRootsAreWellDefined) {
 TEST(EigenSolver, NearDegenerateComplexRootsMatchTheClusterProjector) {
   using C = std::complex<double>;
   constexpr std::size_t kN = 8;
-  const double inverse_root = 1 / std::sqrt(double(kN));
+  const double inverse_root = 1 / std::sqrt(static_cast<double>(kN));
   std::array<C, kN * kN> matrix{};
   for (std::size_t i = 0; i < kN; ++i) {
     for (std::size_t j = 0; j < kN; ++j) {
       for (std::size_t k = 0; k < kN; ++k) {
-        const double eigenvalue = k < 2 ? 1. + 1e-8 * double(k) : double(k);
+        const double eigenvalue =
+            k < 2 ? 1. + 1e-8 * static_cast<double>(k) : static_cast<double>(k);
         matrix[kN * i + j] +=
             eigenvalue *
             std::polar(inverse_root * inverse_root,
-                       2 * std::numbers::pi * (double(i) - double(j)) *
-                           double(k) / double(kN));
+                       2 * std::numbers::pi *
+                           (static_cast<double>(i) - static_cast<double>(j)) *
+                           static_cast<double>(k) / static_cast<double>(kN));
       }
     }
   }
-  std::array<C, 2 * kN> initial{};
+  std::array<C, 2UZ * kN> initial{};
   for (std::size_t j = 0; j < 2; ++j) {
     for (std::size_t i = 0; i < kN; ++i) {
-      initial[kN * j + i] = C(i == j ? 1. : .03 * std::cos(double(i + 3 * j)));
+      initial[kN * j + i] =
+          C(i == j ? 1. : .03 * std::cos(static_cast<double>(i + 3 * j)));
     }
   }
   const auto op = [&](auto x, auto y) {
@@ -377,10 +384,11 @@ TEST(EigenSolver, NearDegenerateComplexRootsMatchTheClusterProjector) {
         projector += result.Vectors().At({i, k}) *
                      std::conj(result.Vectors().At({j, k}));
       }
-      const auto oracle =
-          (C{1} + std::polar(1., 2 * std::numbers::pi *
-                                     (double(i) - double(j)) / double(kN))) /
-          double(kN);
+      const auto oracle = (C{1} + std::polar(1., 2 * std::numbers::pi *
+                                                     (static_cast<double>(i) -
+                                                      static_cast<double>(j)) /
+                                                     static_cast<double>(kN))) /
+                          static_cast<double>(kN);
       EXPECT_NEAR(std::abs(projector - oracle), 0, 2e-11);
     }
   }

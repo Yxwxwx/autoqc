@@ -9,7 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <limits>
-#include <memory_resource>
+#include <memory>
 #include <new>
 #include <numbers>
 #include <span>
@@ -22,6 +22,7 @@
 #include "CcPvdz.hpp"
 #include "mol/basis.hpp"
 #include "mol/gto.hpp"
+#include "mol/gto_backend.hpp"
 #include "mol/mole_io.hpp"
 #include "utils/allocator.hpp"
 #include "utils/kramers.hpp"
@@ -169,7 +170,13 @@ TEST(Basis, HighAngularAndExplicitLegacyDialect) {
       BasisError);
 }
 TEST(Basis, RejectsMalformedAndUnsupportedInput) {
+  constexpr char kMixedRepresentations[] =
+      "BASIS SPHERICAL\nH S\n1 1\nEND\n"
+      "BASIS CARTESIAN\nH S\n1 1\nEND";
   for (const auto* text : {"",
+                           "BASIS\nH S\n1 1\nEND",
+                           "BASIS NOPRINT\nH S\n1 1\nEND",
+                           kMixedRepresentations,
                            "BASIS SPHERICAL\nEND",
                            "BASIS SPHERICAL\nH S\n1 1",
                            "BASIS SPHERICAL\nH S\nEND",
@@ -815,7 +822,7 @@ TEST(MoleSelection, GatherAndZeroEmbedUseExplicitDomainsAndNoAllocation) {
   std::array<C, 49> raw{}, parent{};
   std::array<C, 9> local{};
   for (std::size_t i = 0; i < raw.size(); ++i) {
-    raw[i] = C(double(i) - 5, double(i % 11) + .3);
+    raw[i] = C(static_cast<double>(i) - 5, static_cast<double>(i % 11) + .3);
   }
   const NDArray<const C, 2> source(raw, {7, 7}, {-7, 1}, 42, true);
   const auto destination = NDArray<C, 2>(local, {3, 3}).TransposeView({1, 0});
@@ -1396,6 +1403,8 @@ TEST(MoleInput, EmbeddedPayloadRejectsMalformedStorageBeforeDecode) {
         (MoleInput(std::move(payload), budget.GetAllocator(), 1 << 20)),
         ArrayError);
     EXPECT_EQ(budget.Stats().allocations, 0U);
+    payload = {};
+    payload.header = {0x4151434d, 2, 1, 1, 1, 1, 1, 0};
     payload.header[2] = std::numeric_limits<std::uint64_t>::max();
     EXPECT_THROW(
         (MoleInput(std::move(payload), budget.GetAllocator(), 1 << 20)),
@@ -1843,12 +1852,12 @@ TEST(GtoMath, SpinorKramersOrderAndPhysicalTimeEvenIntegrals) {
   EXPECT_THROW(SpinorKramersOrderInto(malformed, order), ArrayError);
   EXPECT_EQ(order, saved);
 #ifdef AUTOQC_TEST_LIBCINT
-  std::array<std::complex<double>, 48 * 48> native{}, paired{};
-  std::array<std::complex<double>, 96 * 96> rkb_h{}, rkb_s{}, rkb_paired{};
+  std::array<std::complex<double>, 48UZ * 48> native{}, paired{};
+  std::array<std::complex<double>, 96UZ * 96> rkb_h{}, rkb_s{}, rkb_paired{};
   constexpr double kSmallScale = 1 / (2 * 137.035999084);
 
 #ifdef AUTOQC_USE_ZQUATEV
-  std::array<std::complex<double>, 48 * 48> native_s{}, paired_s{};
+  std::array<std::complex<double>, 48UZ * 48> native_s{}, paired_s{};
 #endif
   const NDArray<std::complex<double>, 2> raw(native, {48, 48}),
       transformed(paired, {48, 48});
@@ -1912,7 +1921,7 @@ TEST(GtoMath, SpinorKramersOrderAndPhysicalTimeEvenIntegrals) {
       Buffer<double>::Create(budget.GetAllocator(), needed.controlled.real);
   ASSERT_TRUE(scratch);
   ASSERT_TRUE(real);
-  std::array<std::complex<double>, 48 * 48> coefficients{}, native_c{}, sc{};
+  std::array<std::complex<double>, 48UZ * 48> coefficients{}, native_c{}, sc{};
   std::array<double, 24> eigen{};
   const auto solved = KramersGeneralizedEighInto(
       transformed.AsConst(), {paired_s, {48, 48}}, {eigen, {24}},
@@ -1943,7 +1952,8 @@ TEST(GtoMath, SpinorKramersOrderAndPhysicalTimeEvenIntegrals) {
       for (std::size_t k = 0; k < 48; ++k) {
         gram += std::conj(native_c[k * 48 + i]) * sc[k * 48 + j];
       }
-      metric_defect = std::max(metric_defect, std::abs(gram - double(i == j)));
+      metric_defect =
+          std::max(metric_defect, std::abs(gram - static_cast<double>(i == j)));
     }
   }
   EXPECT_LT(residual, 1e-9);
@@ -1968,7 +1978,7 @@ TEST(GtoMath, SpinorKramersOrderAndPhysicalTimeEvenIntegrals) {
       0.87133112208160057,   1.2120281873828409,    1.2121841941308473,
       1.3135606083547,       1.8200638218194418,    1.820183017903001,
       2.045441299550018,     2.045581081755016,     3.3872264913690313};
-  std::array<std::complex<double>, 96 * 96> rkb_metric{}, rkb_c{}, rkb_sc{};
+  std::array<std::complex<double>, 96UZ * 96> rkb_metric{}, rkb_c{}, rkb_sc{};
   for (std::size_t i = 0; i < 96; ++i) {
     for (std::size_t j = 0; j < 96; ++j) {
       rkb_metric[i * 96 + j] = rkb_s[rkb_order[i] * 96 + rkb_order[j]];
@@ -2011,7 +2021,8 @@ TEST(GtoMath, SpinorKramersOrderAndPhysicalTimeEvenIntegrals) {
       for (std::size_t k = 0; k < 96; ++k) {
         gram += std::conj(rkb_c[k * 96 + i]) * rkb_sc[k * 96 + j];
       }
-      rkb_gram = std::max(rkb_gram, std::abs(gram - double(i == j)));
+      rkb_gram =
+          std::max(rkb_gram, std::abs(gram - static_cast<double>(i == j)));
     }
   }
   EXPECT_LT(spectrum_error, 1e-8);
@@ -3513,7 +3524,7 @@ static void CheckMdBatch() {
                                                 : AoRepresentation::kSpherical),
         inputs, tasks, SystemAllocator());
     GtoEngine engine(plan, inputs, SystemAllocator());
-    std::array<T, 4 * elements> values{};
+    std::array<T, 4UZ * elements> values{};
     const NDArray<T, 4> a(std::span(values).subspan(0, elements), {n, n, n, n});
     const NDArray<T, 4> b(std::span(values).subspan(elements, elements),
                           {n, n, n, n});
@@ -3659,7 +3670,7 @@ TEST(GtoMd, SparseContractionsPreserveSimdTailOrder) {
       mdgint::ShellRange{shells, ket_a}, mdgint::ShellRange{shells, ket_b}};
   constexpr std::size_t kBlock = std::size_t{3} * 3 * 3 * 3;
   for (const bool spherical : {false, true}) {
-    std::array<double, 6 * kBlock> reference{};
+    std::array<double, 6UZ * kBlock> reference{};
     for (std::size_t q = 0; q < ket_a.size(); ++q) {
       for (std::size_t p = 0; p < bra_a.size(); ++p) {
         const mdgint::Accuracy precise{mdgint::Arithmetic::Extended, 1e-18};
@@ -4486,7 +4497,7 @@ TEST(GtoMd, GeneralCoulombBatchesPreserveStridesStateAndBudget) {
           const GtoPlan reference_plan(request, inputs, tasks, allocator);
           GtoEngine reference_engine(reference_plan, inputs, allocator);
           constexpr std::size_t kBlockSize = 288;
-          std::array<double, 3 * kBlockSize> values{}, reference{};
+          std::array<double, 3UZ * kBlockSize> values{}, reference{};
           std::array<std::ptrdiff_t, 4> strides{-24, 12, 6, 1};
           std::ptrdiff_t origin = 120;
           if (shells[1] == 1 || shells[2] == 1 ||
@@ -5771,17 +5782,21 @@ TEST(GtoMath, PreparedSpinorValuesOwnBasisAndExecuteWithoutAllocation) {
   plan.Into(r, output);
   for (std::size_t spin = 0; spin < 2; ++spin) {
     EXPECT_NEAR(std::abs(output.At({0, spin, 1 - spin}) - value), 0, 1e-14);
-    for (std::size_t d = 0; d < 3; ++d)
+    for (std::size_t d = 0; d < 3; ++d) {
       EXPECT_NEAR(
           std::abs(output.At({d + 1, spin, 1 - spin}) + 1.4 * r[d] * value), 0,
           1e-14);
-    for (std::size_t d = 0; d < 4; ++d)
+    }
+    for (std::size_t d = 0; d < 4; ++d) {
       EXPECT_EQ(output.At({d, spin, spin}), C{});
+    }
   }
   plan.Into({0, 0, 0}, output);
-  for (std::size_t d = 1; d < 4; ++d)
-    for (std::size_t spin = 0; spin < 2; ++spin)
+  for (std::size_t d = 1; d < 4; ++d) {
+    for (std::size_t spin = 0; spin < 2; ++spin) {
       EXPECT_EQ(output.At({d, spin, 1 - spin}), C{});
+    }
+  }
   FillInto(output, C(7, 2));
   EXPECT_THROW(
       plan.Into({std::numeric_limits<double>::quiet_NaN(), 0, 0}, output),
@@ -5790,8 +5805,9 @@ TEST(GtoMath, PreparedSpinorValuesOwnBasisAndExecuteWithoutAllocation) {
                ArrayError);
   const NDArray<C, 3> wrong_shape(data, {4, 2, 1});
   EXPECT_THROW(plan.Into(r, wrong_shape), ArrayError);
-  for (auto x : data)
+  for (auto x : data) {
     EXPECT_EQ(x, C(7, 2));
+  }
   EXPECT_EQ(tracked.Stats().allocations, calls);
 }
 }  // namespace autoqc

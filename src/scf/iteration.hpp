@@ -3,9 +3,9 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cmath>
 #include <complex>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -16,11 +16,21 @@
 #include <type_traits>
 #include <utility>
 
+#include "hamiltonian.hpp"
+#include "mol/gto_types.hpp"
 #include "mol/mole_builder.hpp"
-#include "scf/jk.hpp"
+#include "scf/mean_field.hpp"
 #include "scf/soscf.hpp"
+#include "utils/blas.hpp"
+#include "utils/lapack.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/mixing.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/parallel.hpp"
+#include "utils/point_group.hpp"
+#include "utils/resources.hpp"
+#include "utils/solver.hpp"
+#include "wavefunction.hpp"
 
 namespace autoqc {
 
@@ -65,21 +75,152 @@ enum class SCFNewtonActivation : std::uint8_t {
   kCycleLimit
 };
 
-struct AtomicPreparationReport {
-  std::size_t atomic_calculations = 0, exact_fock_calls = 0;
-  void Add(AtomicPreparationReport other) {
-    *this = {ArraySizeAdd(atomic_calculations, other.atomic_calculations),
-             ArraySizeAdd(exact_fock_calls, other.exact_fock_calls)};
-  }
-};
 using InitialGuessReport = AtomicPreparationReport;
 
+template <class Model>
+BasisDigest SCFPhysicalModelIdentity(const Model& model,
+                                     const BasisDigest& base = {}) {
+  if constexpr (requires { model.PhysicalIdentity(base); }) {
+    return model.PhysicalIdentity(base);
+  } else {
+    return model.Identity(base);
+  }
+}
+template <class Model>
+BasisDigest SCFSymmetryModelIdentity(const Model& model) {
+  if constexpr (requires { model.SymmetryIdentity(); }) {
+    return model.SymmetryIdentity();
+  } else {
+    return {};
+  }
+}
+
+// Borrowed models of the same physical operator. Symmetry requests may differ;
+// closure-dependent changes of the physical operator still reject release.
+template <class Source, class Target>
+struct SCFReferenceModels {
+  const Source& source;
+  const Target& target;
+  SCFReferenceModels(const Source& from, const Target& to)
+      : source(from), target(to) {
+    ArrayRequire(
+        SCFPhysicalModelIdentity(source) == SCFPhysicalModelIdentity(target),
+        ArrayErrorCode::kLayout);
+    const auto from_symmetry = SCFSymmetryModelIdentity(source);
+    const auto to_symmetry = SCFSymmetryModelIdentity(target);
+    if (from_symmetry != to_symmetry && to_symmetry != BasisDigest{}) {
+      if constexpr (requires { source.RequireReferenceTarget(target); }) {
+        source.RequireReferenceTarget(target);
+      } else {
+        ArrayRequire(false, ArrayErrorCode::kLayout);
+      }
+    }
+  }
+};
+template <class Model>
+inline constexpr bool kSeparateSCFModels = false;
+template <class Source, class Target>
+inline constexpr bool kSeparateSCFModels<SCFReferenceModels<Source, Target>> =
+    true;
+
+template <class Model>
+  requires(!kSeparateSCFModels<std::remove_cvref_t<Model>>)
+const Model& SCFSourceModel(const Model& model) {
+  return std::as_const(model);
+}
+template <class Model>
+  requires(!kSeparateSCFModels<std::remove_cvref_t<Model>>)
+const Model& SCFSourceModel(const Model&&) = delete;
+template <class Source, class Target>
+const Source& SCFSourceModel(const SCFReferenceModels<Source, Target>& models) {
+  return models.source;
+}
+template <class Model>
+  requires(!kSeparateSCFModels<std::remove_cvref_t<Model>>)
+const Model& SCFTargetModel(const Model& model) {
+  return std::as_const(model);
+}
+template <class Model>
+  requires(!kSeparateSCFModels<std::remove_cvref_t<Model>>)
+const Model& SCFTargetModel(const Model&&) = delete;
+template <class Source, class Target>
+const Target& SCFTargetModel(const SCFReferenceModels<Source, Target>& models) {
+  return models.target;
+}
+
+struct SFX2C1ePolicy;
+struct NonrelativisticOneBody;
+template <class Model>
+using SCFSourceModelType =
+    std::remove_cvref_t<decltype(SCFSourceModel(std::declval<const Model&>()))>;
+template <class Model>
+using SCFTargetModelType =
+    std::remove_cvref_t<decltype(SCFTargetModel(std::declval<const Model&>()))>;
+template <class Model>
+concept SCFSpatialReferenceModel =
+    std::same_as<Model, NonrelativisticOneBody> ||
+    std::derived_from<Model, SFX2C1ePolicy> || requires {
+      typename Model::Representation;
+      requires std::same_as<typename Model::Representation, SpatialAo>;
+    };
+
+template <class Method, class Model>
+BasisDigest SCFModelIdentity(const Method& method, const Model& model) {
+  if constexpr (requires { method.ModelIdentity(model); }) {
+    return method.ModelIdentity(model);
+  } else {
+    return model.Identity(method.Identity());
+  }
+}
+
+template <class Method, class Model>
+bool SCFHasEnergyCorrection(const Method& method, const Model& model) {
+  if constexpr (requires { model.EnergyOffset(); }) {
+    const std::optional<double> correction{model.EnergyOffset()};
+    ArrayRequire(!correction || std::isfinite(*correction),
+                 ArrayErrorCode::kNumeric);
+    return correction.has_value();
+  } else if constexpr (requires { method.HasVisscherCorrection(); }) {
+    return method.HasVisscherCorrection();
+  } else {
+    return false;
+  }
+}
+
+class SCFPointGroupStateView;
+struct SCFPointGroupStorage {
+  static constexpr std::uint64_t kMagic = 0x4151435047530001ULL;
+  static constexpr std::uint64_t kDoubleMagic = 0x4151435047530002ULL;
+  static constexpr std::size_t kHeaderWords = 32, kDimension = 25,
+                               kChannels = 26, kRank = 27,
+                               kOrbitalIdentity = 28;
+  static constexpr std::uint64_t kInvalidIrrep = 65535;
+  static bool ValidMagic(std::uint64_t word) {
+    return word == kMagic || word == kDoubleMagic;
+  }
+  static std::size_t Words(std::size_t n, std::size_t channels) {
+    return ArraySizeAdd(kHeaderWords, ArrayMultiply(n, channels));
+  }
+};
+template <class Model>
+auto SCFPointGroupDefinition(const Model& model) {
+  if constexpr (requires { model.SymmetryDefinition(); }) {
+    return model.SymmetryDefinition();
+  } else {
+    return std::array<std::uint64_t, 0>{};
+  }
+}
+
+struct SCFPointGroupReport {
+  bool active = false;
+  PointGroup group = PointGroup::kC1;
+  std::uint64_t convention = 0;
+  double metric_error = 0, core_error = 0;
+  std::size_t workspace_bytes = 0;
+};
+
 struct SCFReport {
-  bool converged = false;
   std::size_t iterations = 0, exact_fock_calls = 0, rank = 0;
-  // Successful isolated-atom guess preparation, separate from this SCF loop.
-  InitialGuessReport initial_guess;
-  AtomicPreparationReport hamiltonian_preparation;
   std::size_t orbital_diagonalizations = 0;
   std::size_t kdiis_steps = 0, kdiis_extrapolations = 0,
               kdiis_limited_steps = 0, kdiis_denominator_corrections = 0,
@@ -88,14 +229,12 @@ struct SCFReport {
   double energy = 0, energy_change = 0, gradient_norm = 0, density_change = 0;
   // Optional energy-only model; Fock/gradients still differentiate the base.
   double energy_correction = 0, variational_energy = 0;
-  bool energy_corrected = false;
   double VariationalEnergy() const {
     return energy_corrected ? variational_energy : energy;
   }
   double electrons = 0, orthogonality_error = 0;
   std::size_t energy_diis_steps = 0, diis_switches = 0,
               simplex_partial_steps = 0, simplex_fallback_steps = 0;
-  DIISKind diis_kind = DIISKind::kCDIIS;
   std::size_t diis_switch_cycle = 0;
   double simplex_kkt_gap = 0, soscf_gradient_norm = 0;
   std::size_t soscf_activation_cycle = 0;
@@ -109,9 +248,7 @@ struct SCFReport {
          newton_actual_reduction = 0;
   std::size_t ooo_calls = 0, ooo_fock_calls = 0, ooo_steps = 0,
               ooo_fallbacks = 0;
-  bool ooo_backend_converged = false;
   std::size_t otr_calls = 0, otr_updates = 0, otr_objective_calls = 0;
-  int otr_backend_info = 0;
   std::size_t ciah_micro_steps = 0, ciah_keyframes = 0;
   double ciah_gradient_correction = 0;
   std::size_t smh_calls = 0, smh_iterations = 0, smh_model_builds = 0,
@@ -120,10 +257,19 @@ struct SCFReport {
   double trah_radius = 0, trah_ratio = 0;
   std::size_t dirac_preliminary_stages = 0, dirac_preliminary_fock_calls = 0,
               dirac_preliminary_iterations = 0;
-  bool dirac_preliminary_converged = true;
   std::size_t newton_activations = 0, newton_activation_cycle = 0;
-  SCFNewtonActivation newton_activation = SCFNewtonActivation::kNone;
   double newton_log_gradient_slope = std::numeric_limits<double>::quiet_NaN();
+  // Preparation is reported separately from the molecular SCF loop.
+  InitialGuessReport initial_guess;
+  AtomicPreparationReport hamiltonian_preparation;
+  SCFPointGroupReport point_group;
+  int otr_backend_info = 0;
+  bool converged = false;
+  bool energy_corrected = false;
+  DIISKind diis_kind = DIISKind::kCDIIS;
+  bool ooo_backend_converged = false;
+  bool dirac_preliminary_converged = true;
+  SCFNewtonActivation newton_activation = SCFNewtonActivation::kNone;
 };
 // Channel counts and initial filling; an orbital policy may select
 // noncontiguous occupied columns in the retained metric subspace.
@@ -161,6 +307,24 @@ struct SCFStateView {
   }
 };
 
+// Shared fixed model correction for physical Fock builders. Keeping this at
+// namespace scope avoids Clang21's dependent local-class/lambda capture bug.
+template <LapackScalar T, class Physical, class Model>
+struct SCFModelFock {
+  Physical& physical;
+  const Model& model;
+  void operator()(SCFStateView<T> current, std::span<T> effective) const {
+    physical(current, effective);
+  }
+  std::optional<double> EnergyCorrection(SCFStateView<T>) const {
+    if constexpr (requires { model.EnergyOffset(); }) {
+      return model.EnergyOffset();
+    } else {
+      return std::nullopt;
+    }
+  }
+};
+
 // Shared physical traces; views are bound once per channel, outside hot sums.
 template <class T>
 void SCFAccumulateTraces(const SCFProblemView<T>& problem,
@@ -182,6 +346,46 @@ double SCFEnergy(const SCFProblemView<T>& problem, SCFStateView<T> state) {
     SCFAccumulateTraces(problem, state, h, energy, electrons);
   }
   return energy;
+}
+
+// Shared macrocycle control. Numerical callbacks retain their own local
+// spaces, workspaces and history; a candidate is verified by a fresh cycle.
+template <class Evaluate, class Advance, class ValidState>
+SCFReport RunSCFCycles(const SCFOptions& options, SCFReport report,
+                       Evaluate&& evaluate, Advance&& advance,
+                       ValidState&& valid_state) {
+  options.Validate();
+  report.converged = false;
+  double last_energy = std::numeric_limits<double>::infinity();
+  double last_variational_energy = last_energy;
+  bool final_check = false;
+  for (std::size_t cycle = 0; cycle < options.max_cycles; ++cycle) {
+    report.iterations = cycle;
+    evaluate(cycle, report);
+    report.energy_change = report.energy - last_energy;
+    const auto variational_change =
+        report.VariationalEnergy() - last_variational_energy;
+    ArrayRequire(
+        std::isfinite(report.energy) && std::isfinite(report.gradient_norm),
+        ArrayErrorCode::kNumeric);
+    const bool candidate =
+        std::abs(report.energy_change) <= options.energy_tolerance &&
+        report.gradient_norm <= options.gradient_tolerance &&
+        report.density_change <= options.density_tolerance &&
+        report.orthogonality_error <= 1e-9 && valid_state(report);
+    if (candidate && final_check) {
+      report.converged = true;
+      break;
+    }
+    if (cycle + 1 == options.max_cycles) {
+      break;
+    }
+    final_check = candidate;
+    last_energy = report.energy;
+    last_variational_energy = report.VariationalEnergy();
+    advance(cycle, candidate, variational_change, report);
+  }
+  return report;
 }
 
 template <class T>
@@ -300,6 +504,67 @@ class SCFWorkspace {
                      ArraySizeAdd(real_plan_.Bytes(), mixing_plan_.Bytes())));
   }
 
+  std::size_t Rank() const {
+    return rank_;
+  }
+  // Reuse the metric/eigensolver prepared by Run. Its immutable metric and
+  // backing remain valid while these local kernels are in use.
+  template <class Trace>
+  void AccumulateLocalResidualsInto(const SCFProblemView<T>& problem,
+                                    SCFStateView<T> state,
+                                    std::span<T> effective, std::span<T> errors,
+                                    SCFReport& report, Trace&& trace) {
+    RequirePrepared(problem, state);
+    ArrayRequire(effective.size() == state.fock.size() &&
+                     errors.size() == state.fock.size(),
+                 ArrayErrorCode::kShape);
+    const NDArray<T, 1> error_storage(errors, {errors.size()});
+    ArrayCheckOutput(
+        error_storage, problem.overlap, problem.hcore,
+        NDArray<const T, 1>(effective, {effective.size()}),
+        NDArray<const T, 1>(state.density, {state.density.size()}),
+        NDArray<const T, 1>(state.fock, {state.fock.size()}),
+        NDArray<const T, 1>(state.coefficients, {state.coefficients.size()}));
+    ArrayCheckScratch(numeric_.Span(), error_storage);
+    ArrayCheckScratch(real_.Span(), error_storage);
+    ArrayCheckScratch(mixing_storage_.Span(), error_storage);
+    ArrayCheckScratch(state.energies, error_storage);
+    ArrayCheckScratch(state.occupations, error_storage);
+    AccumulateLocalResiduals(problem, state, effective, errors, report,
+                             std::forward<Trace>(trace));
+  }
+  template <class Orbitals>
+  std::size_t AdvanceLocalInto(const SCFProblemView<T>& problem,
+                               std::span<const SCFOccupation> filling,
+                               SCFStateView<T> state, std::span<T> effective,
+                               bool candidate, const Orbitals& orbitals) {
+    RequirePrepared(problem, state);
+    ArrayRequire(
+        filling.size() == channels_ && effective.size() == state.fock.size(),
+        ArrayErrorCode::kShape);
+    const NDArray<T, 1> operator_storage(effective, {effective.size()});
+    ArrayCheckScratch(numeric_.Span(), operator_storage);
+    ArrayCheckScratch(real_.Span(), operator_storage);
+    ArrayCheckScratch(mixing_storage_.Span(), operator_storage);
+    ArrayCheckOutput(operator_storage, problem.overlap, problem.hcore);
+    for (auto buffer : {state.density, state.fock, state.coefficients}) {
+      ArrayCheckScratch(buffer, operator_storage);
+      ArrayCheckScratch(filling, NDArray<T, 1>(buffer, {buffer.size()}));
+    }
+    for (auto buffer : {state.energies, state.occupations}) {
+      ArrayCheckScratch(buffer, operator_storage);
+      ArrayCheckScratch(filling, NDArray<double, 1>(buffer, {buffer.size()}));
+    }
+    for (const auto& occupation : filling) {
+      ArrayRequire(std::isfinite(occupation.weight) && occupation.weight > 0 &&
+                       occupation.weight <= 2 && occupation.first <= rank_ &&
+                       occupation.count <= rank_ - occupation.first,
+                   ArrayErrorCode::kShape);
+    }
+    return AdvanceLocal(problem, filling, state, effective, candidate,
+                        orbitals);
+  }
+
   template <class FockBuilder, class Orbitals>
   SCFReport Run(const SCFProblemView<T>& problem,
                 std::span<const SCFOccupation> filling, SCFStateView<T> state,
@@ -307,7 +572,8 @@ class SCFWorkspace {
                 const Orbitals& orbitals, std::nullptr_t) {
     return Run(problem, filling, state, std::forward<FockBuilder>(build_fock),
                initial_density, orbitals,
-               static_cast<SCFSOSCFWorkspace<T>*>(nullptr));
+               static_cast<SCFSOSCFWorkspace<T, SCFOrbitalChartFor<Orbitals>>*>(
+                   nullptr));
   }
   // build_fock(state, effective): writes the physical state.fock and a separate
   // iteration Fock. Optional EnergyCorrection(state) -> optional<double>
@@ -322,8 +588,8 @@ class SCFWorkspace {
   // physical_anchor mixes physical spin Focks and rebuilds the method orbital
   // operator using current determinant projectors, as required for ROHF.
   template <class FockBuilder, class Orbitals = SCFIndependentOrbitals,
-            class Steps = SCFSOSCFWorkspace<T>, class Response = std::nullptr_t,
-            class Prepare = std::nullptr_t,
+            class Steps = SCFSOSCFWorkspace<T, SCFOrbitalChartFor<Orbitals>>,
+            class Response = std::nullptr_t, class Prepare = std::nullptr_t,
             class WeightOptimizer = std::nullptr_t,
             class Micro = std::nullptr_t>
   SCFReport Run(const SCFProblemView<T>& problem,
@@ -337,6 +603,13 @@ class SCFWorkspace {
     static_assert(paired_density ==
                   !std::is_same_v<std::remove_cvref_t<Micro>, std::nullptr_t>);
     Validate(problem, filling, state);
+    if constexpr (requires {
+                    {
+                      build_fock.ValidateProblem(problem, filling)
+                    } -> std::same_as<void>;
+                  }) {
+      build_fock.ValidateProblem(problem, filling);
+    }
     if constexpr (paired_density) {
       ArrayRequire(!options_.soscf && orbital_steps == nullptr,
                    ArrayErrorCode::kLayout);
@@ -393,7 +666,7 @@ class SCFWorkspace {
                                              1e-8 * std::max(1., expected)),
                    ArrayErrorCode::kNumeric);
     }
-    const auto s = problem.overlap;
+    prepared_frame_.reset();
     if constexpr (requires {
                     orbitals.Orthogonalize(problem, Matrix(0),
                                            options_.overlap_cutoff);
@@ -460,6 +733,7 @@ class SCFWorkspace {
         Density(state, channel);
       }
     }
+    prepared_frame_ = problem.frame;
     const auto iterate = [&](auto* orbital_steps) {
       if constexpr (!std::is_same_v<Prepare, std::nullptr_t>) {
         ArrayRequire(orbital_steps != nullptr, ArrayErrorCode::kWorkspace);
@@ -472,272 +746,276 @@ class SCFWorkspace {
       std::ranges::copy(state.density, Part(5).begin());
       MixingHistory history;
       bool energy_diis = options_.diis != DIISKind::kCDIIS;
-      SCFReport report;
-      report.orbital_diagonalizations = initial_diagonalizations;
-      report.diis_kind = options_.diis;
-      report.rank = rank_;
-      report.exact_fock_calls = initialization.exact_fock_calls;
+      SCFReport initial_report;
+      initial_report.orbital_diagonalizations = initial_diagonalizations;
+      initial_report.diis_kind = options_.diis;
+      initial_report.rank = rank_;
+      initial_report.exact_fock_calls = initialization.exact_fock_calls;
       double expected_electrons = 0;
       for (const auto& occupation : filling) {
         expected_electrons +=
             occupation.weight * static_cast<double>(occupation.count);
       }
-      double last_energy = std::numeric_limits<double>::infinity();
-      double last_variational_energy = last_energy;
-      bool final_check = false, have_previous_fock = false,
-           have_current_fock = false;
+      bool have_previous_fock = false, have_current_fock = false;
+      bool verify_stationary = false, stationary_canonicalized = false;
       const auto mixed_state = Part(3);
       const auto effective = mixed_state.first(space_.StorageElements(1));
-      for (std::size_t cycle = 0; cycle < options_.max_cycles; ++cycle) {
-        if (!have_current_fock) {
-          build_fock(state, effective);
-          ++report.exact_fock_calls;
-        }
-        have_current_fock = false;
-        report.iterations = cycle;
-        report.energy = problem.nuclear_energy;
-        report.gradient_norm = report.density_change = report.electrons = 0;
-        report.orthogonality_error = 0;
-        for (std::size_t channel = 0; channel < channels_; ++channel) {
-          const auto d = state.Density(channel), f = state.Fock(channel);
-          SCFCheckHermitian(f.AsConst());
-          SCFCheckHermitian(state.Matrix(effective, channel).AsConst());
-          SCFAccumulateTraces(problem, state, channel, report.energy,
-                              report.electrons);
-          auto error = state.Matrix(Part(4), channel);
-          MatmulInto(f, d, Matrix(1));
-          MatmulInto(Matrix(1), s, error);
-          MatmulInto(s, d, Matrix(1));
-          MatmulInto(Matrix(1), f, error, {}, T{-1}, T{1});
-          Project(error.AsConst(), Matrix(2, rank_, rank_));
-          std::ranges::fill(error.Storage(), T{});
-          for (std::size_t i = 0; i < rank_; ++i) {
-            for (std::size_t j = 0; j < rank_; ++j) {
-              error.At({i, j}) = Matrix(2).At({i, j});
+      return RunSCFCycles(
+          options_, initial_report,
+          [&](std::size_t, SCFReport& report) {
+            if (!have_current_fock) {
+              build_fock(state, effective);
+              ++report.exact_fock_calls;
             }
-          }
-          const auto c = Columns(state.Coefficients(channel));
-          MatmulInto(s, c, Matrix(1, n_, rank_));
-          MatmulInto(c.Adjoint(), Matrix(1, n_, rank_),
-                     Matrix(2, rank_, rank_));
-          for (std::size_t i = 0; i < rank_; ++i) {
-            for (std::size_t j = 0; j < rank_; ++j) {
-              report.orthogonality_error =
-                  std::max(report.orthogonality_error,
-                           std::abs(Matrix(2).At({i, j}) - T(i == j ? 1 : 0)));
+            have_current_fock = false;
+            constexpr bool bound_traces =
+                requires(double& energy, double& electrons) {
+                  {
+                    build_fock.ClassicalEnergy()
+                  } -> std::convertible_to<double>;
+                  {
+                    build_fock.AccumulateTraces(state, std::size_t{}, energy,
+                                                electrons)
+                  } -> std::same_as<void>;
+                };
+            if constexpr (bound_traces) {
+              report.energy = build_fock.ClassicalEnergy();
+            } else {
+              report.energy = problem.nuclear_energy;
             }
-          }
-        }
-        report.variational_energy = report.energy;
-        const double variational_change =
-            report.energy - last_variational_energy;
-        if constexpr (requires { build_fock.EnergyCorrection(state); }) {
-          const auto correction = build_fock.EnergyCorrection(state);
-          report.energy_corrected = correction.has_value();
-          report.energy_correction = correction.value_or(0.);
-          ArrayRequire(std::isfinite(report.energy_correction),
-                       ArrayErrorCode::kNumeric);
-          report.energy += report.energy_correction;
-        }
-        orbitals.MergeErrors(state, Part(4));
-        for (const auto error : Part(4)) {
-          report.gradient_norm =
-              std::hypot(report.gradient_norm, std::abs(error));
-        }
-        for (std::size_t i = 0; i < state.density.size(); ++i) {
-          report.density_change = std::hypot(
-              report.density_change, std::abs(state.density[i] - Part(5)[i]));
-        }
-        report.energy_change = report.energy - last_energy;
-        ArrayRequire(
-            std::isfinite(report.energy) && std::isfinite(report.gradient_norm),
-            ArrayErrorCode::kNumeric);
-        const bool candidate =
-            std::abs(report.energy_change) <= options_.energy_tolerance &&
-            report.gradient_norm <= options_.gradient_tolerance &&
-            report.density_change <= options_.density_tolerance &&
-            report.orthogonality_error <= 1e-9 &&
-            std::abs(report.electrons - expected_electrons) <=
-                1e-9 * std::max(1., expected_electrons);
-        if (candidate && final_check) {
-          report.converged = true;
-          break;
-        }
-        if (cycle + 1 == options_.max_cycles) {
-          break;
-        }
-        final_check = candidate;
-        last_energy = report.energy;
-        last_variational_energy = report.VariationalEnergy();
-        std::ranges::copy(state.density, Part(5).begin());
-        if (!candidate && energy_diis && options_.diis_switch_gradient > 0 &&
-            report.gradient_norm <= options_.diis_switch_gradient) {
-          energy_diis = false;
-          history = {};
-          ++report.diis_switches;
-          report.diis_kind = DIISKind::kCDIIS;
-          report.diis_switch_cycle = report.iterations;
-        }
-        if (orbital_steps && (cycle != 0 || !initialization.keep_density)) {
-          if (candidate ||
-              report.gradient_norm <= options_.gradient_tolerance) {
-            bool preserve_history = false;
-            if constexpr (requires {
-                            orbital_steps->PreserveMixingHistoryOnReset();
-                          }) {
-              preserve_history = orbital_steps->PreserveMixingHistoryOnReset();
+            report.gradient_norm = report.density_change = report.electrons = 0;
+            report.orthogonality_error = 0;
+            AccumulateLocalResiduals(
+                problem, state, effective, Part(4), report,
+                [&](std::size_t channel, double& energy, double& particles) {
+                  if constexpr (bound_traces) {
+                    build_fock.AccumulateTraces(state, channel, energy,
+                                                particles);
+                  } else {
+                    SCFAccumulateTraces(problem, state, channel, energy,
+                                        particles);
+                  }
+                });
+            report.variational_energy = report.energy;
+            if constexpr (requires { build_fock.EnergyCorrection(state); }) {
+              const auto correction = build_fock.EnergyCorrection(state);
+              report.energy_corrected = correction.has_value();
+              report.energy_correction = correction.value_or(0.);
+              ArrayRequire(std::isfinite(report.energy_correction),
+                           ArrayErrorCode::kNumeric);
+              report.energy += report.energy_correction;
             }
-            orbital_steps->Reset();
-            if (!preserve_history) {
+            orbitals.MergeErrors(state, Part(4));
+            for (const auto error : Part(4)) {
+              report.gradient_norm =
+                  std::hypot(report.gradient_norm, std::abs(error));
+            }
+            for (std::size_t i = 0; i < state.density.size(); ++i) {
+              report.density_change =
+                  std::hypot(report.density_change,
+                             std::abs(state.density[i] - Part(5)[i]));
+            }
+          },
+          [&](std::size_t cycle, bool candidate, double variational_change,
+              SCFReport& report) {
+            std::ranges::copy(state.density, Part(5).begin());
+            if (!candidate && energy_diis &&
+                options_.diis_switch_gradient > 0 &&
+                report.gradient_norm <= options_.diis_switch_gradient) {
+              energy_diis = false;
               history = {};
+              ++report.diis_switches;
+              report.diis_kind = DIISKind::kCDIIS;
+              report.diis_switch_cycle = report.iterations;
             }
-          } else {
-            const auto attempts = [&] {
-              return report.soscf_trials + report.soscf_fallbacks +
-                     report.newton_trials + report.newton_fallbacks +
-                     report.kdiis_fallbacks + report.ooo_fock_calls +
-                     report.ooo_fallbacks;
-            };
-            const auto attempted = attempts();
-            auto optimization_report = report;
-            optimization_report.energy = report.VariationalEnergy();
-            optimization_report.energy_change = variational_change;
-            optimization_report.energy_correction = 0;
-            optimization_report.energy_corrected = false;
-            const auto step = [&] {
-              using ActiveSteps =
-                  std::remove_pointer_t<decltype(orbital_steps)>;
-              if constexpr (std::is_same_v<
-                                ActiveSteps,
-                                SCFSOSCFWorkspace<
-                                    T, SCFOrbitalChartFor<ActiveSteps>>>) {
-                return orbital_steps->TryStep(
-                    state, effective, rank_, orbitals, build_fock,
-                    [&](std::size_t h) { Density(state, h); },
-                    [&] { return SCFEnergy(problem, state); },
-                    optimization_report, options_.gradient_tolerance);
+            bool physical_final_step = false, stationary_point = false;
+            if (orbital_steps && (cycle != 0 || !initialization.keep_density)) {
+              stationary_point =
+                  std::abs(report.energy_change) <= options_.energy_tolerance &&
+                  report.gradient_norm <= options_.gradient_tolerance &&
+                  report.orthogonality_error <= 1e-9 &&
+                  std::abs(report.electrons - expected_electrons) <=
+                      1e-9 * std::max(1., expected_electrons);
+              // After physical canonicalization, verify the same C/D with fresh
+              // Focks instead of repeatedly amplifying density roundoff.
+              if (stationary_point && stationary_canonicalized &&
+                  ((!candidate &&
+                    report.density_change > options_.density_tolerance) ||
+                   (candidate && verify_stationary))) {
+                verify_stationary = true;
+                have_current_fock = false;
+                return;
+              }
+              verify_stationary = false;
+              if (candidate ||
+                  report.gradient_norm <= options_.gradient_tolerance) {
+                bool preserve_history = false;
+                if constexpr (requires {
+                                orbital_steps->PreserveMixingHistoryOnReset();
+                              }) {
+                  preserve_history =
+                      orbital_steps->PreserveMixingHistoryOnReset();
+                }
+                orbital_steps->Reset();
+                physical_final_step = candidate || !preserve_history;
+                if (!preserve_history) {
+                  history = {};
+                }
               } else {
-                return orbital_steps->TryStep(
-                    state, effective, rank_, orbitals, build_fock,
-                    [&](std::size_t h) { Density(state, h); },
-                    [&] { return SCFEnergy(problem, state); },
-                    optimization_report, options_.gradient_tolerance, response);
+                const auto attempts = [&] {
+                  return report.soscf_trials + report.soscf_fallbacks +
+                         report.newton_trials + report.newton_fallbacks +
+                         report.kdiis_fallbacks + report.ooo_fock_calls +
+                         report.ooo_fallbacks;
+                };
+                const auto attempted = attempts();
+                auto optimization_report = report;
+                optimization_report.energy = report.VariationalEnergy();
+                optimization_report.energy_change = variational_change;
+                optimization_report.energy_correction = 0;
+                optimization_report.energy_corrected = false;
+                const auto variational_energy = [&] {
+                  if constexpr (requires {
+                                  {
+                                    build_fock.VariationalEnergy(state)
+                                  } -> std::convertible_to<double>;
+                                }) {
+                    return build_fock.VariationalEnergy(state);
+                  } else {
+                    return SCFEnergy(problem, state);
+                  }
+                };
+                const auto step = [&] {
+                  using ActiveSteps =
+                      std::remove_pointer_t<decltype(orbital_steps)>;
+                  if constexpr (std::is_same_v<
+                                    ActiveSteps,
+                                    SCFSOSCFWorkspace<
+                                        T, SCFOrbitalChartFor<ActiveSteps>>>) {
+                    return orbital_steps->TryStep(
+                        state, effective, rank_, orbitals, build_fock,
+                        [&](std::size_t h) { Density(state, h); },
+                        variational_energy, optimization_report,
+                        options_.gradient_tolerance);
+                  } else {
+                    return orbital_steps->TryStep(
+                        state, effective, rank_, orbitals, build_fock,
+                        [&](std::size_t h) { Density(state, h); },
+                        variational_energy, optimization_report,
+                        options_.gradient_tolerance, response);
+                  }
+                };
+                const bool accepted = step();
+                optimization_report.energy = report.energy;
+                optimization_report.energy_change = report.energy_change;
+                optimization_report.energy_correction =
+                    report.energy_correction;
+                optimization_report.energy_corrected = report.energy_corrected;
+                report = optimization_report;
+                if (accepted) {
+                  stationary_canonicalized = false;
+                  history = {};
+                  have_previous_fock = false;
+                  have_current_fock = true;
+                  return;
+                }
+                if (attempted != attempts()) {
+                  history = {};
+                  have_previous_fock = false;
+                }
               }
-            };
-            const bool accepted = step();
-            optimization_report.energy = report.energy;
-            optimization_report.energy_change = report.energy_change;
-            optimization_report.energy_correction = report.energy_correction;
-            optimization_report.energy_corrected = report.energy_corrected;
-            report = optimization_report;
-            if (accepted) {
-              history = {};
-              have_previous_fock = false;
-              have_current_fock = true;
-              continue;
             }
-            if (attempted != attempts()) {
-              history = {};
-              have_previous_fock = false;
+            if constexpr (paired_density) {
+              if constexpr (physical_anchor) {
+                std::ranges::copy(state.fock, effective.begin());
+              }
+              std::ranges::copy(state.density,
+                                mixed_state.subspan(effective.size()).begin());
             }
-          }
-        }
-        if constexpr (paired_density) {
-          if constexpr (physical_anchor) {
-            std::ranges::copy(state.fock, effective.begin());
-          }
-          std::ranges::copy(state.density,
-                            mixed_state.subspan(effective.size()).begin());
-        }
-        if (!candidate) {
-          const auto size = effective.size();
-          if (energy_diis) {
-            history = PushEnergyDIISHistoryInto(
-                *mixing_, history,
-                NDArray<const T, 1>(mixed_state, {mixed_state.size()}),
-                NDArray<const T, 1>(state.density, {size}),
-                NDArray<const T, 1>(state.fock, {size}), report.energy);
-            const auto fitted = EnergyDIISInto(
-                *mixing_, history,
-                NDArray<T, 1>(mixed_state, {mixed_state.size()}), options_.diis,
-                options_.simplex, weight_optimizer);
-            ++report.energy_diis_steps;
-            report.simplex_fallback_steps += fitted.used_fallback;
-            report.simplex_kkt_gap = fitted.kkt_gap;
-            report.simplex_partial_steps +=
-                fitted.status != SolverStatus::kConverged;
-          } else {
-            history = PushMixingHistoryInto(
-                *mixing_, history,
-                NDArray<const T, 1>(mixed_state, {mixed_state.size()}),
-                NDArray<const T, 1>(Part(4), {size}));
-            (void)DIISInto(*mixing_, history,
-                           NDArray<T, 1>(mixed_state, {mixed_state.size()}),
-                           options_.mixing);
-          }
-        }
-        if (options_.fock_damping != 0) {
-          const auto previous = Part(7);
-          if (!candidate && have_previous_fock) {
-            for (std::size_t i = 0; i < mixed_state.size(); ++i) {
-              mixed_state[i] = (1 - options_.fock_damping) * mixed_state[i] +
-                               options_.fock_damping * previous[i];
+            if (!candidate) {
+              const auto size = effective.size();
+              if (energy_diis) {
+                history = PushEnergyDIISHistoryInto(
+                    *mixing_, history,
+                    NDArray<const T, 1>(mixed_state, {mixed_state.size()}),
+                    NDArray<const T, 1>(state.density, {size}),
+                    NDArray<const T, 1>(state.fock, {size}), report.energy);
+                const auto fitted = EnergyDIISInto(
+                    *mixing_, history,
+                    NDArray<T, 1>(mixed_state, {mixed_state.size()}),
+                    options_.diis, options_.simplex, weight_optimizer);
+                ++report.energy_diis_steps;
+                report.simplex_fallback_steps += fitted.used_fallback;
+                report.simplex_kkt_gap = fitted.kkt_gap;
+                report.simplex_partial_steps +=
+                    fitted.status != SolverStatus::kConverged;
+              } else {
+                history = PushMixingHistoryInto(
+                    *mixing_, history,
+                    NDArray<const T, 1>(mixed_state, {mixed_state.size()}),
+                    NDArray<const T, 1>(Part(4), {size}));
+                (void)DIISInto(*mixing_, history,
+                               NDArray<T, 1>(mixed_state, {mixed_state.size()}),
+                               options_.mixing);
+              }
             }
-          }
-          // Cache the unshifted iteration operator, never the physical Fock.
-          std::ranges::copy(mixed_state, previous.begin());
-          have_previous_fock = true;
-        }
-        const auto orbital_effective = [&] {
-          if constexpr (physical_anchor) {
-            auto proposed = state;
-            proposed.fock = effective;
-            orbitals.EffectiveFockInto(problem, proposed, filling, Part(8),
-                                       Part(4));
-            return Part(4);
-          } else {
-            return effective;
-          }
-        }();
-        if constexpr (paired_density && !physical_anchor) {
-          if (!candidate && options_.level_shift != 0) {
-            std::ranges::copy(effective, Part(4).begin());
-          }
-        }
-        orbitals.UpdateOrbitals(
-            state, filling, rank_, false, Matrix(1), [&](std::size_t channel) {
-              ++report.orbital_diagonalizations;
+            if (options_.fock_damping != 0) {
+              const auto previous = Part(7);
+              if (!candidate && have_previous_fock) {
+                for (std::size_t i = 0; i < mixed_state.size(); ++i) {
+                  mixed_state[i] =
+                      (1 - options_.fock_damping) * mixed_state[i] +
+                      options_.fock_damping * previous[i];
+                }
+              }
+              // Cache the unshifted iteration operator, never the physical
+              // Fock.
+              std::ranges::copy(mixed_state, previous.begin());
+              have_previous_fock = true;
+            }
+            const auto orbital_effective = [&] {
+              if constexpr (physical_anchor) {
+                auto proposed = state;
+                proposed.fock = effective;
+                orbitals.EffectiveFockInto(problem, proposed, filling, Part(8),
+                                           Part(4));
+                return Part(4);
+              } else {
+                return effective;
+              }
+            }();
+            if constexpr (paired_density && !physical_anchor) {
               if (!candidate && options_.level_shift != 0) {
-                ShiftInto(s, state, filling, channel, orbitals,
-                          state.Matrix(orbital_effective, channel));
-              }
-              DiagonalizeOrbitals(
-                  state.Matrix(orbital_effective, channel).AsConst(), state,
-                  channel, filling[channel], orbitals);
-            });
-        for (std::size_t channel = 0; channel < channels_; ++channel) {
-          Density(state, channel);
-        }
-        if constexpr (paired_density) {
-          if (!candidate) {
-            if constexpr (!physical_anchor) {
-              if (options_.level_shift != 0) {
-                std::ranges::copy(Part(4), effective.begin());
+                std::ranges::copy(effective, Part(4).begin());
               }
             }
-            micro(cycle, state,
-                  std::span<const T>(mixed_state.subspan(effective.size())),
-                  std::span<const T>(effective), report);
-          }
-        }
-        if (!candidate && options_.damping != 0) {
-          for (std::size_t i = 0; i < state.density.size(); ++i) {
-            state.density[i] = (1 - options_.damping) * state.density[i] +
-                               options_.damping * Part(5)[i];
-          }
-        }
-      }
-      return report;
+            report.orbital_diagonalizations +=
+                AdvanceLocal(problem, filling, state, orbital_effective,
+                             candidate, orbitals);
+            stationary_canonicalized = stationary_point && physical_final_step;
+            if constexpr (paired_density) {
+              if (!candidate) {
+                if constexpr (!physical_anchor) {
+                  if (options_.level_shift != 0) {
+                    std::ranges::copy(Part(4), effective.begin());
+                  }
+                }
+                micro(cycle, state,
+                      std::span<const T>(mixed_state.subspan(effective.size())),
+                      std::span<const T>(effective), report);
+              }
+            }
+            if (!candidate && options_.damping != 0) {
+              for (std::size_t i = 0; i < state.density.size(); ++i) {
+                state.density[i] = (1 - options_.damping) * state.density[i] +
+                                   options_.damping * Part(5)[i];
+              }
+            }
+          },
+          [&](const SCFReport& report) {
+            return std::abs(report.electrons - expected_electrons) <=
+                   1e-9 * std::max(1., expected_electrons);
+          });
     };
     if constexpr (std::is_same_v<Prepare, std::nullptr_t>) {
       return iterate(orbital_steps);
@@ -747,6 +1025,96 @@ class SCFWorkspace {
   }
 
  private:
+  template <class Trace>
+  void AccumulateLocalResiduals(const SCFProblemView<T>& problem,
+                                SCFStateView<T> state, std::span<T> effective,
+                                std::span<T> errors, SCFReport& report,
+                                Trace&& trace) {
+    const auto s = problem.overlap;
+    for (std::size_t channel = 0; channel < channels_; ++channel) {
+      const auto d = state.Density(channel), f = state.Fock(channel);
+      SCFCheckHermitian(f.AsConst());
+      SCFCheckHermitian(state.Matrix(effective, channel).AsConst());
+      trace(channel, report.energy, report.electrons);
+      auto error = state.Matrix(errors, channel);
+      MatmulInto(f, d, Matrix(1));
+      MatmulInto(Matrix(1), s, error);
+      MatmulInto(s, d, Matrix(1));
+      MatmulInto(Matrix(1), f, error, {}, T{-1}, T{1});
+      Project(error.AsConst(), Matrix(2, rank_, rank_));
+      std::ranges::fill(error.Storage(), T{});
+      for (std::size_t i = 0; i < rank_; ++i) {
+        for (std::size_t j = 0; j < rank_; ++j) {
+          error.At({i, j}) = Matrix(2).At({i, j});
+        }
+      }
+      const auto c = Columns(state.Coefficients(channel));
+      MatmulInto(s, c, Matrix(1, n_, rank_));
+      MatmulInto(c.Adjoint(), Matrix(1, n_, rank_), Matrix(2, rank_, rank_));
+      for (std::size_t i = 0; i < rank_; ++i) {
+        for (std::size_t j = 0; j < rank_; ++j) {
+          report.orthogonality_error =
+              std::max(report.orthogonality_error,
+                       std::abs(Matrix(2).At({i, j}) - T(i == j ? 1 : 0)));
+        }
+      }
+    }
+  }
+  template <class Orbitals>
+  std::size_t AdvanceLocal(const SCFProblemView<T>& problem,
+                           std::span<const SCFOccupation> filling,
+                           SCFStateView<T> state, std::span<T> effective,
+                           bool candidate, const Orbitals& orbitals) {
+    std::size_t diagonalizations = 0;
+    orbitals.UpdateOrbitals(
+        state, filling, rank_, false, Matrix(1), [&](std::size_t channel) {
+          ++diagonalizations;
+          if (!candidate && options_.level_shift != 0) {
+            ShiftInto(problem.overlap, state, filling, channel, orbitals,
+                      state.Matrix(effective, channel));
+          }
+          DiagonalizeOrbitals(state.Matrix(effective, channel).AsConst(), state,
+                              channel, filling[channel], orbitals);
+        });
+    for (std::size_t channel = 0; channel < channels_; ++channel) {
+      Density(state, channel);
+    }
+    return diagonalizations;
+  }
+  void RequirePrepared(const SCFProblemView<T>& problem,
+                       SCFStateView<T> state) const {
+    ArrayRequire(prepared_frame_ && *prepared_frame_ == problem.frame &&
+                     state.frame == problem.frame &&
+                     state.channels == channels_ && rank_ > 0,
+                 ArrayErrorCode::kLayout);
+    const auto values = ArrayMultiply(channels_, ArrayMultiply(n_, n_));
+    ArrayRequire(state.density.size() == values &&
+                     state.fock.size() == values &&
+                     state.coefficients.size() == values &&
+                     state.energies.size() == channels_ * n_ &&
+                     state.occupations.size() == channels_ * n_,
+                 ArrayErrorCode::kShape);
+    std::array<std::span<const std::byte>, 5> regions{
+        std::as_bytes(state.density), std::as_bytes(state.fock),
+        std::as_bytes(state.coefficients), std::as_bytes(state.energies),
+        std::as_bytes(state.occupations)};
+    for (std::size_t i = 0; i < regions.size(); ++i) {
+      ArrayCheckScratch(regions[i], problem.overlap, problem.hcore);
+      for (auto work :
+           {std::as_bytes(numeric_.Span()), std::as_bytes(real_.Span()),
+            std::as_bytes(mixing_storage_.Span()),
+            std::as_bytes(std::span(this, 1))}) {
+        ArrayRequire(!ArrayRangesOverlap(regions[i].data(), regions[i].size(),
+                                         work.data(), work.size()),
+                     ArrayErrorCode::kAliasing);
+      }
+      for (std::size_t j = 0; j < i; ++j) {
+        ArrayRequire(!ArrayRangesOverlap(regions[i].data(), regions[i].size(),
+                                         regions[j].data(), regions[j].size()),
+                     ArrayErrorCode::kAliasing);
+      }
+    }
+  }
   std::span<T> Part(std::size_t slot) {
     return numeric_plan_.Bind(numeric_.Span(), slot);
   }
@@ -881,6 +1249,7 @@ class SCFWorkspace {
     }
   }
   std::size_t n_, channels_, rank_ = 0;
+  std::optional<AOFrame> prepared_frame_;
   SCFOptions options_;
   NDArraySpace<T, double> space_, states_;
   MixingWorkspacePlan<NDArraySpace<T, double>, NDArraySpace<T, double>>
@@ -910,7 +1279,8 @@ class SCFResult {
                   std::forward<Initialize>(initialize)) {}
   template <class Initialize>
   SCFResult(const Mole& molecule, std::size_t channels, AOFrame frame,
-            BasisDigest identity, Initialize&& initialize)
+            BasisDigest identity, Initialize&& initialize,
+            std::span<const std::uint64_t> point_group_definition = {})
       : payload_(MakePayload(molecule)),
         frame_(frame),
         channels_(channels),
@@ -927,14 +1297,35 @@ class SCFResult {
       memory_.Add(std::array{channels, n, n});
     }
     const auto real_size = ArrayMultiply(2, ArrayMultiply(channels, n));
-    ArrayRequire(ArraySizeAdd(memory_.Bytes(),
-                              ArrayMultiply(real_size, sizeof(double))) <=
-                     payload_->molecule.MaxMemoryBytes(),
-                 ArrayErrorCode::kWorkspace);
+    const auto point_words = point_group_definition.empty()
+                                 ? 0
+                                 : SCFPointGroupStorage::Words(n, channels);
+    ArrayRequire(
+        point_group_definition.empty() ||
+            (point_group_definition.size() ==
+                 SCFPointGroupStorage::kHeaderWords &&
+             SCFPointGroupStorage::ValidMagic(point_group_definition[0])),
+        ArrayErrorCode::kLayout);
+    ArrayRequire(
+        ArraySizeAdd(ArraySizeAdd(memory_.Bytes(),
+                                  ArrayMultiply(real_size, sizeof(double))),
+                     ArrayMultiply(point_words, sizeof(std::uint64_t))) <=
+            payload_->molecule.MaxMemoryBytes(),
+        ArrayErrorCode::kWorkspace);
     payload_->values =
         GtoAllocate<T>(payload_->molecule.GetAllocator(), memory_.elements);
     payload_->real =
         GtoAllocate<double>(payload_->molecule.GetAllocator(), real_size);
+    if (point_words) {
+      payload_->point_group = GtoAllocate<std::uint64_t>(
+          payload_->molecule.GetAllocator(), point_words);
+      std::ranges::fill(payload_->point_group.Span(),
+                        SCFPointGroupStorage::kInvalidIrrep);
+      std::ranges::copy(point_group_definition,
+                        payload_->point_group.Span().begin());
+      payload_->point_group.Span()[SCFPointGroupStorage::kDimension] = n;
+      payload_->point_group.Span()[SCFPointGroupStorage::kChannels] = channels;
+    }
     const SCFStateView<T> state{frame_,
                                 channels,
                                 Part(2),
@@ -942,8 +1333,22 @@ class SCFResult {
                                 Part(4),
                                 payload_->real.Span().first(channels * n),
                                 payload_->real.Span().subspan(channels * n)};
-    report_ = initialize(payload_->molecule, NDArray<T, 2>(Part(0), {n, n}),
-                         NDArray<T, 2>(Part(1), {n, n}), state);
+    if constexpr (std::is_invocable_v<Initialize, const Mole&, NDArray<T, 2>,
+                                      NDArray<T, 2>, SCFStateView<T>>) {
+      report_ = initialize(payload_->molecule, NDArray<T, 2>(Part(0), {n, n}),
+                           NDArray<T, 2>(Part(1), {n, n}), state);
+    } else {
+      report_ = initialize(payload_->molecule, NDArray<T, 2>(Part(0), {n, n}),
+                           NDArray<T, 2>(Part(1), {n, n}), state,
+                           payload_->point_group.Span());
+    }
+    ArrayRequire(report_.point_group.active == (point_words != 0),
+                 ArrayErrorCode::kLayout);
+    if (point_words) {
+      ArrayRequire(payload_->point_group.Span()[SCFPointGroupStorage::kRank] ==
+                       report_.rank,
+                   ArrayErrorCode::kLayout);
+    }
   }
   SCFResult(const SCFResult&) = default;
   SCFResult& operator=(const SCFResult&) = default;
@@ -953,13 +1358,16 @@ class SCFResult {
   // Logical handle/payload bytes, counted once per shared result. Mole metadata
   // and the STL control block are additional allocator-accounted storage.
   std::size_t Bytes() const {
-    return ArraySizeAdd(
-        ArraySizeAdd(sizeof(*this), sizeof(Payload)),
-        ArraySizeAdd(payload_->values.Bytes(), payload_->real.Bytes()));
+    return ArraySizeAdd(ArraySizeAdd(sizeof(*this), sizeof(Payload)),
+                        ArraySizeAdd(ArraySizeAdd(payload_->values.Bytes(),
+                                                  payload_->real.Bytes()),
+                                     payload_->point_group.Bytes()));
   }
   const SCFReport& Report() const {
     return report_;
   }
+  SCFPointGroupStateView PointGroupState() const&;
+  SCFPointGroupStateView PointGroupState() const&& = delete;
   const AOFrame& Frame() const {
     return frame_;
   }
@@ -1026,6 +1434,7 @@ class SCFResult {
     Mole molecule;
     Buffer<T> values;
     Buffer<double> real;
+    Buffer<std::uint64_t> point_group;
   };
   static std::shared_ptr<Payload> MakePayload(const Mole& molecule) {
     if (!molecule.ResourceOwner()) {
@@ -1047,26 +1456,17 @@ class SCFResult {
   SCFReport report_;
 };
 
-inline double NuclearRepulsion(MoleView molecule) {
-  double energy = 0;
-  for (std::size_t i = 0; i < molecule.centers.size(); ++i) {
-    const auto& a = molecule.centers[i];
-    for (std::size_t j = 0; j < i; ++j) {
-      const auto& b = molecule.centers[j];
-      if (!a.charge || !b.charge) {
-        continue;
-      }
-      const double distance = std::hypot(a.position[0] - b.position[0],
-                                         a.position[1] - b.position[1],
-                                         a.position[2] - b.position[2]);
-      ArrayRequire(std::isfinite(distance) && distance > 0,
-                   ArrayErrorCode::kNumeric);
-      energy += static_cast<double>(a.charge) * static_cast<double>(b.charge) /
-                distance;
-    }
+// Energy constants belong to the chosen model, including an explicit absence
+// of clamped nuclei. Energy-only corrections stay outside the variational part.
+template <class Model = std::nullptr_t>
+double SCFClassicalEnergy(MoleView molecule, const Model& model = nullptr) {
+  if constexpr (requires { model.ClassicalEnergy(molecule); }) {
+    const double energy = model.ClassicalEnergy(molecule);
+    ArrayRequire(std::isfinite(energy), ArrayErrorCode::kNumeric);
+    return energy;
+  } else {
+    return NuclearRepulsion(molecule);
   }
-  ArrayRequire(std::isfinite(energy), ArrayErrorCode::kNumeric);
-  return energy;
 }
 
 // Public one-body builder contract; scientific identity composes with the
@@ -1079,18 +1479,13 @@ struct NonrelativisticOneBody {
             NDArray<double, 2> h, NDArray<double, 2> scratch,
             Allocator allocator, ExecutionContext& context,
             std::size_t limit) const {
-    for (auto op : {GtoOperator::kOverlap, GtoOperator::kKinetic,
-                    GtoOperator::kNuclear}) {
-      request.op = op;
-      const GtoPlan plan(request, molecule, GtoSymmetry::kS1, allocator, limit);
-      const auto output = op == GtoOperator::kOverlap   ? s
-                          : op == GtoOperator::kKinetic ? h
-                                                        : scratch;
-      plan.Into(molecule, output.AsDynamic(), allocator, context);
-      if (op == GtoOperator::kNuclear) {
-        CopyInto(output, h, 1., 1.);
-      }
-    }
+    // Compatibility one-body provider lowers to the same operator evaluator.
+    // It has no Coulomb/classical term: direct callers requested only T+V.
+    using H = Hamiltonian<OneBody<ElectronSpecies, NonrelativisticModel>>;
+    const H hamiltonian;
+    const ComposedElectronicHamiltonian<H, RhfWaveFunction> model(hamiltonian);
+    (void)model.Into(molecule, request, s, h, scratch, allocator, context,
+                     limit);
   }
 };
 

@@ -2,15 +2,29 @@
 #define AUTOQC_SCF_DIRAC_HPP
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <complex>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <span>
 
+#include "hamiltonian.hpp"
+#include "mol/basis.hpp"
+#include "mol/gto_types.hpp"
+#include "mol/mole.hpp"
 #include "scf/iteration.hpp"
+#include "scf/jk.hpp"
+#include "scf/mean_field.hpp"
 #include "scf/rkb.hpp"  // IWYU pragma: export
+#include "scf/soscf.hpp"
+#include "spaces.hpp"
+#include "utils/allocator.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/parallel.hpp"
+#include "wavefunction.hpp"
 
 namespace autoqc {
 
@@ -125,6 +139,35 @@ struct RkbSCFOrbitals : SCFIndependentOrbitals {
     return first;
   }
 
+  // Canonical symmetry order need not put the electronic branch in one slice.
+  // Preflight before writing indices; their order follows the source columns.
+  static void ElectronicColumnsInto(std::span<const double> energies,
+                                    double light_speed,
+                                    std::span<std::size_t> columns) {
+    ArrayRequire(!energies.empty() && energies.size() % 2 == 0 &&
+                     columns.size() == energies.size() / 2,
+                 ArrayErrorCode::kShape);
+    const auto boundary = -light_speed * light_speed;
+    ArrayRequire(std::isfinite(light_speed) && light_speed > 0 &&
+                     std::isfinite(boundary),
+                 ArrayErrorCode::kNumeric);
+    ArrayCheckScratch(columns,
+                      NDArray<const double, 1>(energies, {energies.size()}));
+    std::size_t count = 0;
+    for (double energy : energies) {
+      ArrayRequire(std::isfinite(energy) && energy != boundary,
+                   ArrayErrorCode::kNumeric);
+      count += energy > boundary;
+    }
+    ArrayRequire(count == columns.size(), ArrayErrorCode::kNumeric);
+    count = 0;
+    for (std::size_t j = 0; j < energies.size(); ++j) {
+      if (energies[j] > boundary) {
+        columns[count++] = j;
+      }
+    }
+  }
+
   static void ValidateFrame(const AOFrame& frame) {
     ArrayRequire(frame.representation == AoRepresentation::kSpinor &&
                      frame.layout == AOFrameLayout::kRkb &&
@@ -152,28 +195,49 @@ inline BasisDigest DiracHamiltonianIdentity(DiracOptions options,
   return hash.Finish();
 }
 
+template <class Model, DiracOptions physical>
+concept DiracSCFModel = requires(
+    const Model& model, MoleView mol, GtoRequest request, BasisDigest identity,
+    NDArray<std::complex<double>, 2> out, Allocator allocator,
+    ExecutionContext& context, std::size_t limit, const Mole& owned) {
+  requires(Model::kDiracOptions == physical);
+  { model.MakeFrame(mol) } -> std::same_as<AOFrame>;
+  { model.Identity(identity) } -> std::same_as<BasisDigest>;
+  { model.ClassicalEnergy(mol) } -> std::same_as<double>;
+  { model.CouplingCoefficients() } -> std::same_as<std::array<double, 2>>;
+  {
+    model.WithJK(
+        owned, request, JKAlgorithm::kDirect, context, std::size_t{1},
+        static_cast<void (*)(const AOFrame&, RkbJKWorkspace&)>(nullptr), limit)
+  } -> std::same_as<void>;
+  {
+    model.Into(mol, request, out, out, out, allocator, context, limit)
+  } -> std::same_as<AtomicPreparationReport>;
+};
+
 // Physical interaction and RKB scale are fixed by the Hamiltonian type.
 template <DiracOptions physical = DiracOptions{}>
 struct DiracHamiltonian {
   static_assert(RkbHamiltonian<physical>::kTerms.count > 0);
+  using Representation = Rkb4C;
   static constexpr auto kOptions = physical;
-  static constexpr auto options = physical;
   AOFrame MakeFrame(MoleView molecule) const {
-    return MakeAOFrame(molecule, AoRepresentation::kSpinor, AOFrameLayout::kRkb,
-                       options.SmallScale());
+    return AoSpace<ElectronSpecies, Rkb4C, std::complex<double>>::FromMolecule(
+               molecule, AoRepresentation::kSpinor, kOptions.SmallScale())
+        .Frame();
   }
   RkbSCFOrbitals Orbitals() const {
     return {};
   }
   BasisDigest Identity(const BasisDigest& method) const {
-    return DiracHamiltonianIdentity(options, method);
+    return DiracHamiltonianIdentity(kOptions, method);
   }
   void Into(MoleView molecule, GtoRequest request,
             NDArray<std::complex<double>, 2> overlap,
             NDArray<std::complex<double>, 2> hcore,
             NDArray<std::complex<double>, 2>, Allocator allocator,
             ExecutionContext& context, std::size_t limit) const {
-    RkbOneBodyInto(molecule, request, options, overlap, hcore, allocator,
+    RkbOneBodyInto(molecule, request, kOptions, overlap, hcore, allocator,
                    context, limit);
   }
   template <class Consume>

@@ -15,6 +15,7 @@
 #if defined(AUTOQC_USE_MKL)
 #include <mkl_cblas.h>
 #include <mkl_service.h>
+#include <mkl_types.h>
 static_assert(sizeof(MKL_INT) == 4, "autoqc requires LP64 MKL");
 #elif defined(AUTOQC_USE_CBLAS)
 #include <cblas.h>
@@ -488,28 +489,32 @@ bool BlasDotc(std::size_t n, const T* x, std::ptrdiff_t incx, const T* y,
     }
   }
 #if defined(AUTOQC_USE_MKL) || defined(AUTOQC_USE_CBLAS)
-  const auto* px = incx < 0 ? x + std::ptrdiff_t(n - 1) * incx : x;
-  const auto* py = incy < 0 ? y + std::ptrdiff_t(n - 1) * incy : y;
+  const auto* px = incx < 0 ? x + static_cast<std::ptrdiff_t>(n - 1) * incx : x;
+  const auto* py = incy < 0 ? y + static_cast<std::ptrdiff_t>(n - 1) * incy : y;
   if constexpr (std::is_same_v<T, double>) {
     (void)conjugate_first;
-    result = cblas_ddot(int(n), px, int(incx), py, int(incy));
+    result = cblas_ddot(static_cast<int>(n), px, static_cast<int>(incx), py,
+                        static_cast<int>(incy));
   } else {
     if (conjugate_first) {
-      cblas_zdotc_sub(int(n), px, int(incx), py, int(incy), &result);
+      cblas_zdotc_sub(static_cast<int>(n), px, static_cast<int>(incx), py,
+                      static_cast<int>(incy), &result);
     } else {
-      cblas_zdotu_sub(int(n), px, int(incx), py, int(incy), &result);
+      cblas_zdotu_sub(static_cast<int>(n), px, static_cast<int>(incx), py,
+                      static_cast<int>(incy), &result);
     }
   }
 #else
   T sum{}, correction{};
   for (std::size_t i = 0; i < n; ++i) {
-    T first = x[std::ptrdiff_t(i) * incx];
+    T first = x[static_cast<std::ptrdiff_t>(i) * incx];
     if constexpr (!std::is_same_v<T, double>) {
       if (conjugate_first) {
         first = std::conj(first);
       }
     }
-    const T value = first * y[std::ptrdiff_t(i) * incy] - correction;
+    const T value =
+        first * y[static_cast<std::ptrdiff_t>(i) * incy] - correction;
     const T next = sum + value;
     correction = (next - sum) - value;
     sum = next;
