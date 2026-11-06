@@ -384,8 +384,7 @@ class SMHMicroWorkspace {
         options_(options) {
     options.Validate();
     ArrayRequire(n_ > 0 && channels_ > 0 && channels_ <= filling_.size() &&
-                     !overlap.IsDistributed() && overlap.shape()[0] == n_ &&
-                     overlap.shape()[1] == n_,
+                     overlap.shape()[0] == n_ && overlap.shape()[1] == n_,
                  ArrayErrorCode::kShape);
     if (model.SourceFrame().representation == AoRepresentation::kSpinor) {
       ArrayRequire(std::same_as<T, std::complex<double>> && channels_ == 1 &&

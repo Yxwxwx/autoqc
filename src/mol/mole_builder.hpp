@@ -251,13 +251,16 @@ class MoleOwner {
     return budget_.GetAllocator();
   }
   std::size_t AvailableBytes() const {
-    const auto used = budget_.Stats().live_bytes;
-    const auto limit = MoleMemoryBytes(max_memory_);
-    const auto process_used = resources_->Stats().live_bytes;
-    const auto process_limit = resources_->Limit();
-    return std::min(
-        used < limit ? limit - used : 0,
-        process_used < process_limit ? process_limit - process_used : 0);
+    return std::min(budget_.AvailableBytes(), resources_->AvailableBytes());
+  }
+  // The owner must outlive these admission guards. No numerical storage is
+  // allocated; both limits exclude the declared external capacity until reset.
+  auto ReserveExternalBytes(std::size_t bytes) const {
+    auto process = resources_->ReserveBytes(bytes);
+    ArrayRequire(bool(process), ArrayErrorCode::kWorkspace);
+    auto molecular = budget_.ReserveBytes(bytes);
+    ArrayRequire(bool(molecular), ArrayErrorCode::kWorkspace);
+    return std::pair{std::move(process).Value(), std::move(molecular).Value()};
   }
 
   static std::shared_ptr<MoleOwner> Create(std::size_t max_memory) {

@@ -592,14 +592,15 @@ class CheckpointWriter {
   CheckpointWriter& operator=(const CheckpointWriter&) = delete;
   ~CheckpointWriter() = default;
   template <class U, std::size_t rank>
-  void WriteArray(std::string_view name, NDArray<U, rank> tensor,
+  void WriteArray(std::string_view name, GlobalArrayView<U, rank> tensor,
                   IOPlan<std::remove_const_t<U>, rank>& io)
     requires(MpiArrayScalar<std::remove_const_t<U>>)
   {
     using T = std::remove_const_t<U>;
     const auto index = Prepare<T, rank>(name);
     plan_.context_.Validate([&] {
-      ArrayRequire(&tensor.Descriptor().Context() == &plan_.context_ &&
+      ArrayRequire(tensor.Descriptor().State() == GlobalArrayState::kComplete &&
+                   &tensor.Descriptor().Context() == &plan_.context_ &&
                    tensor.Descriptor().Shape() ==
                        plan_.manifest_.Entries()[index]
                            .template DatasetSpec<rank>()
@@ -836,13 +837,15 @@ class CheckpointReader {
   CheckpointReader& operator=(const CheckpointReader&) = delete;
   ~CheckpointReader() = default;
   template <MpiArrayScalar T, std::size_t rank>
-  void ReadArrayInto(std::string_view name, NDArray<T, rank> tensor,
+  void ReadArrayInto(std::string_view name, GlobalArrayView<T, rank> tensor,
                      IOPlan<T, rank>& io) {
     const auto index = Prepare<T, rank>(name);
     context_.Validate([&] {
       ArrayRequire(
+          tensor.Descriptor().State() == GlobalArrayState::kComplete &&
+          &tensor.Descriptor().Context() == &context_ &&
           tensor.Descriptor().Shape() ==
-          manifest_.Entries()[index].template DatasetSpec<rank>().shape);
+              manifest_.Entries()[index].template DatasetSpec<rank>().shape);
     });
     CheckpointMetadata::Execute([&] {
       auto data = file_.Open<T, rank>(manifest_.Entries()[index].name.data());

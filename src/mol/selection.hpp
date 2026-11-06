@@ -451,8 +451,7 @@ class AOSelection {
     const auto from = embed ? local_ : parent_, to = embed ? parent_ : local_;
     ArrayRequire(source == from, ArrayErrorCode::kLayout);
     ArrayRequire(
-        !input.IsDistributed() && !output.IsDistributed() &&
-            !output.IsConjugated() && input.shape()[0] == from.dimension &&
+        !output.IsConjugated() && input.shape()[0] == from.dimension &&
             output.shape()[0] == to.dimension &&
             input.shape()[1] == (matrix ? from.dimension : output.shape()[1]) &&
             (!matrix || output.shape()[1] == to.dimension),

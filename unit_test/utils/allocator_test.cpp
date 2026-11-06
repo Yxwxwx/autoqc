@@ -388,6 +388,77 @@ TEST(FixedBufferAllocator, ExactCapacityAndReuseAfterUsersEnd) {
   EXPECT_TRUE(empty.GetAllocator().AllocBytes(0));
   EXPECT_FALSE(empty.GetAllocator().AllocBytes(1));
 }
+TEST(BudgetAllocator, ReservationsShareAdmissionWithoutAllocatingBacking) {
+  TestBackend state;
+  BudgetAllocator budget(state.GetAllocator(), 128);
+  auto allocator = budget.GetAllocator();
+  auto data = allocator.AllocBytes(32);
+  ASSERT_TRUE(data);
+  {
+    auto held = budget.ReserveBytes(64);
+    ASSERT_TRUE(held);
+    EXPECT_EQ(state.calls, 1);
+    EXPECT_EQ(budget.ReservedBytes(), 64U);
+    EXPECT_EQ(budget.AvailableBytes(), 32U);
+    EXPECT_EQ(budget.Stats().live_bytes, 32U);
+    EXPECT_EQ(budget.Stats().peak_bytes, 32U);
+    EXPECT_FALSE(budget.ReserveBytes(33));
+    EXPECT_FALSE(allocator.AllocBytes(33));
+    EXPECT_FALSE(allocator.ReallocBytes(data.Value(), 64));
+    EXPECT_EQ(state.calls, 1);
+    auto second = budget.ReserveBytes(16);
+    ASSERT_TRUE(second);
+    auto moved = std::move(held).Value();
+    EXPECT_EQ(held.Value().Bytes(), 0U);
+    moved = std::move(second).Value();
+    EXPECT_EQ(budget.ReservedBytes(), 16U);
+    EXPECT_EQ(moved.Bytes(), 16U);
+    moved.Reset();
+    moved.Reset();
+    EXPECT_EQ(budget.AvailableBytes(), 96U);
+    auto exact = budget.ReserveBytes(96);
+    ASSERT_TRUE(exact);
+    EXPECT_EQ(budget.AvailableBytes(), 0U);
+    EXPECT_TRUE(budget.ReserveBytes(0));
+    EXPECT_FALSE(budget.ReserveBytes(1));
+  }
+  EXPECT_EQ(budget.ReservedBytes(), 0U);
+  EXPECT_EQ(budget.Stats().allocations, 1U);
+  const auto overflow =
+      budget.ReserveBytes(std::numeric_limits<std::size_t>::max());
+  ASSERT_FALSE(overflow);
+  EXPECT_EQ(overflow.Error().code, MemoryErrorCode::kSizeOverflow);
+  allocator.FreeBytes(data.Value());
+  EXPECT_EQ(budget.AvailableBytes(), 128U);
+}
+TEST(BudgetAllocator, ConcurrentReservationsAndCrossThreadRelease) {
+  BudgetAllocator<true> budget(SystemAllocator(), 64);
+  std::array<BudgetAllocator<true>::Reservation, 4> reservations;
+  std::array<std::jthread, 4> workers;
+  std::barrier ready(4);
+  std::atomic<int> successes{0};
+  for (std::size_t i = 0; i < workers.size(); ++i) {
+    workers[i] = std::jthread([&, i] {
+      ready.arrive_and_wait();
+      auto result = budget.ReserveBytes(64);
+      if (result) {
+        reservations[i] = std::move(result).Value();
+        ++successes;
+      }
+    });
+  }
+  for (auto& worker : workers) {
+    worker.join();
+  }
+  EXPECT_EQ(successes.load(), 1);
+  EXPECT_EQ(budget.ReservedBytes(), 64U);
+  EXPECT_EQ(budget.Stats().allocations, 0U);
+  EXPECT_FALSE(budget.GetAllocator().AllocBytes(1));
+  for (auto& reservation : reservations) {
+    reservation.Reset();
+  }
+  EXPECT_EQ(budget.AvailableBytes(), 64U);
+}
 TEST(FixedBufferAllocator, PaddingAndTailResizeDoNotGrowUpstream) {
   alignas(256) std::array<std::byte, 512> storage;
   FixedBufferAllocator fixed{std::span{storage}.subspan(1)};

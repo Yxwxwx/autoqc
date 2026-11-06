@@ -1,5 +1,5 @@
-#ifndef AUTOQC_UTILS_NDARRAY_DISTRIBUTED_HPP
-#define AUTOQC_UTILS_NDARRAY_DISTRIBUTED_HPP
+#ifndef AUTOQC_UTILS_GA_HPP
+#define AUTOQC_UTILS_GA_HPP
 
 #include <algorithm>
 #include <array>
@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <exception>
 #include <limits>
+#include <memory>
 #include <span>
 #include <type_traits>
 #include <utility>
@@ -98,16 +99,22 @@ void MpiAllreduceSumInto(const MpiArrayContext& context, const A& input,
 }
 #endif
 
-// Distributed descriptors and synchronous operations share the array interface.
-enum class NDArrayDistribution : std::uint8_t { kBlock, kCyclic, kReplicated };
+// Placement and contribution state are independent of payload ownership.
+enum class GlobalArrayDistribution : std::uint8_t {
+  kBlock,
+  kCyclic,
+  kReplicated
+};
+enum class GlobalArrayState : std::uint8_t { kComplete, kPartialSum };
 template <std::size_t rank>
-struct NDArraySpec {
+struct GlobalArraySpec {
   std::array<std::size_t, rank> shape{}, tile_shape{};
   // Nonempty boundaries override tile_shape for that axis; Prepare copies them.
   std::array<std::span<const std::size_t>, rank> boundaries{};
-  NDArrayDistribution distribution = NDArrayDistribution::kCyclic;
+  GlobalArrayDistribution distribution = GlobalArrayDistribution::kCyclic;
+  GlobalArrayState state = GlobalArrayState::kComplete;
 };
-enum class NDArrayOperation : std::uint8_t {
+enum class GlobalArrayOperation : std::uint8_t {
   kCreate,
   kMap,
   kFill,
@@ -120,10 +127,11 @@ enum class NDArrayOperation : std::uint8_t {
   kPhases,
   kOpenRemote,
   kCloseRemote,
-  kSync
+  kSync,
+  kFinalize
 };
 template <class T>
-static std::array<std::uint64_t, 2> NDArrayScalarWords(T value) {
+static std::array<std::uint64_t, 2> GlobalArrayScalarWords(T value) {
   const auto bits = [](auto component) -> std::uint64_t {
     if constexpr (sizeof(component) == sizeof(std::uint32_t)) {
       return std::bit_cast<std::uint32_t>(component);
@@ -137,26 +145,135 @@ static std::array<std::uint64_t, 2> NDArrayScalarWords(T value) {
     return {bits(value.real()), bits(value.imag())};
   }
 }
-struct NDArrayStorageRequirements {
-  std::size_t elements = 0, bytes = 0;
+struct GlobalArrayRequirements {
+  std::size_t elements = 0, bytes = 0, metadata_bytes = 0;
+  std::size_t TotalBytes() const {
+    return ArraySizeAdd(bytes, metadata_bytes);
+  }
   std::size_t boundary_entries = 0, offset_entries = 0;
   std::size_t alignment = kDefaultAlignment;
 };
 template <class T, std::size_t rank>
-class NDArrayStorage {
+class GlobalArray;
+template <class T, std::size_t rank>
+class GlobalArrayDescriptor;
+template <class T, std::size_t rank>
+class GlobalArrayView;
+template <class T, std::size_t rank>
+class TileLease;
+template <class T, std::size_t rank>
+static TileLease<T, rank> GlobalArrayWriteTile(GlobalArrayView<T, rank>,
+                                               std::size_t);
+
+// Borrowed descriptor; local tiles remain ordinary NDArray views. The owner,
+// allocator and context must outlive all borrowed views and plans.
+template <class T, std::size_t rank>
+class GlobalArrayView {
+ public:
+  using ValueType = std::remove_const_t<T>;
+  GlobalArrayView() = default;
+  template <class U>
+    requires std::is_convertible_v<U*, T*>
+  explicit GlobalArrayView(GlobalArrayView<U, rank> other)
+      : storage_(other.storage_), conjugated_(other.conjugated_) {}
+  bool IsBound() const noexcept {
+    return storage_ != nullptr;
+  }
+  const GlobalArrayDescriptor<ValueType, rank>& Descriptor() const {
+    ArrayRequire(IsBound(), ArrayErrorCode::kLayout);
+    return *storage_;
+  }
+  std::span<const std::size_t> shape() const {
+    return Descriptor().Shape();
+  }
+  std::size_t Size() const {
+    return ArrayProduct(shape());
+  }
+  std::size_t Bytes() const {
+    return ArrayMultiply(Size(), sizeof(T));
+  }
+  bool IsConjugated() const noexcept {
+    return conjugated_;
+  }
+  GlobalArrayView<const ValueType, rank> AsConst() const {
+    return GlobalArrayView<const ValueType, rank>(*this);
+  }
+  auto Conjugate() const {
+    auto result = AsConst();
+    result.conjugated_ = !result.conjugated_;
+    return result;
+  }
+  TileLease<const ValueType, rank> LocalTile(std::size_t tile) const;
+  TileLease<T, rank> WriteLocalTile(std::size_t tile) const
+    requires(!std::is_const_v<T>);
+  void OpenRemoteAccess() const {
+    Descriptor().OpenRemoteAccess();
+  }
+  void CloseRemoteAccess() const {
+    Descriptor().CloseRemoteAccess();
+  }
+  void Sync() const {
+    Descriptor().Sync();
+  }
+  template <std::size_t r>
+  void GetInto(std::span<const std::size_t> origin,
+               NDArray<ValueType, r> output,
+               std::span<ValueType> workspace) const {
+    Descriptor().template Transfer<true>(origin, output, workspace,
+                                         conjugated_);
+  }
+  template <class U, std::size_t r>
+  void PutFrom(std::span<const std::size_t> origin, NDArray<U, r> input,
+               std::span<ValueType> workspace) const
+    requires(!std::is_const_v<T>)
+  {
+    Descriptor().template Transfer<false>(origin, input, workspace, false);
+  }
+
+ private:
+  template <class, std::size_t>
+  friend class GlobalArray;
+  template <class, std::size_t>
+  friend class GlobalArrayDescriptor;
+  template <class, std::size_t>
+  friend class GlobalArrayView;
+  template <class, std::size_t>
+  friend class TileLease;
+  template <class U, std::size_t r>
+  friend TileLease<U, r> GlobalArrayWriteTile(GlobalArrayView<U, r>,
+                                              std::size_t);
+  using StoragePointer =
+      std::conditional_t<std::is_const_v<T>,
+                         const GlobalArrayDescriptor<ValueType, rank>*,
+                         GlobalArrayDescriptor<ValueType, rank>*>;
+  explicit GlobalArrayView(StoragePointer storage) : storage_(storage) {}
+  StoragePointer storage_ = nullptr;
+  bool conjugated_ = false;
+};
+
+template <class T, std::size_t rank>
+class GlobalArrayDescriptor {
   static_assert(MpiArrayScalar<T>);
   static_assert(rank > 0 && rank <= 32);
+  struct ConstructionKey {};
+  template <class, std::size_t>
+  friend class GlobalArray;
 
  public:
   // Local, allocation-free; numerical values need not exist yet. Metadata
   // entries are allocated separately through the explicit PMR resource.
-  static NDArrayStorageRequirements Query(const ExecutionContext& context,
-                                          const NDArraySpec<rank>& spec) {
-    ArrayRequire(spec.distribution <= NDArrayDistribution::kReplicated,
+  static GlobalArrayRequirements Query(const ExecutionContext& context,
+                                       const GlobalArraySpec<rank>& spec) {
+    ArrayRequire(spec.distribution <= GlobalArrayDistribution::kReplicated,
                  ArrayErrorCode::kLayout);
+    ArrayRequire(
+        spec.state <= GlobalArrayState::kPartialSum &&
+            (spec.state != GlobalArrayState::kPartialSum ||
+             spec.distribution == GlobalArrayDistribution::kReplicated),
+        ArrayErrorCode::kLayout);
     (void)ArrayMultiply(ArrayProduct(spec.shape), sizeof(T));
     std::array<std::size_t, rank> counts{};
-    NDArrayStorageRequirements required;
+    GlobalArrayRequirements required;
     for (std::size_t axis = 0; axis < rank; ++axis) {
       const auto boundaries = spec.boundaries[axis];
       if (!boundaries.empty()) {
@@ -177,17 +294,18 @@ class NDArrayStorage {
     const auto tiles = ArrayProduct(counts);
     const auto ranks = static_cast<std::size_t>(context.Size());
     const auto process = static_cast<std::size_t>(context.Rank());
-    const auto local = spec.distribution == NDArrayDistribution::kReplicated
+    const auto local = spec.distribution == GlobalArrayDistribution::kReplicated
                            ? tiles
                            : tiles / ranks + (process < tiles % ranks);
     required.offset_entries = ArraySizeAdd(local, 1);
     const auto begin =
         tiles / ranks * process + std::min(process, tiles % ranks);
     for (std::size_t i = 0; i < local; ++i) {
-      auto tile = spec.distribution == NDArrayDistribution::kCyclic
+      auto tile = spec.distribution == GlobalArrayDistribution::kCyclic
                       ? i * ranks + process
-                  : spec.distribution == NDArrayDistribution::kBlock ? begin + i
-                                                                     : i;
+                  : spec.distribution == GlobalArrayDistribution::kBlock
+                      ? begin + i
+                      : i;
       std::size_t elements = 1;
       for (std::size_t axis = rank; axis-- > 0;) {
         const auto coordinate = tile % counts[axis];
@@ -204,42 +322,51 @@ class NDArrayStorage {
       required.elements = ArraySizeAdd(required.elements, elements);
     }
     required.bytes = ArrayMultiply(required.elements, sizeof(T));
-    (void)ArrayMultiply(
-        ArraySizeAdd(required.boundary_entries, required.offset_entries),
-        sizeof(std::size_t));
+    required.metadata_bytes = ArraySizeAdd(
+        sizeof(GlobalArrayDescriptor),
+        ArrayMultiply(
+            ArraySizeAdd(required.boundary_entries, required.offset_entries),
+            sizeof(std::size_t)));
+    (void)required.TotalBytes();
     return required;
   }
   // Collective. Only local tile payload and local offset metadata are
   // allocated.
-  NDArrayStorage(ExecutionContext& context, Allocator allocator,
-                 const NDArraySpec<rank>& spec,
-                 std::size_t local_byte_limit = kMaxAllocation)
-      : NDArrayStorage(context, allocator, spec, {}, false, local_byte_limit) {}
+  GlobalArrayDescriptor(ConstructionKey, ExecutionContext& context,
+                        Allocator allocator, const GlobalArraySpec<rank>& spec,
+                        std::size_t local_byte_limit = kMaxAllocation)
+      : GlobalArrayDescriptor(context, allocator, spec, {}, false,
+                              local_byte_limit) {}
   // Borrow existing live T objects. Caller storage must outlive this owner,
   // every lease/plan, and any open MPI window.
-  NDArrayStorage(ExecutionContext& context, Allocator allocator,
-                 const NDArraySpec<rank>& spec, std::span<T> payload,
-                 std::size_t local_byte_limit = kMaxAllocation)
-      : NDArrayStorage(context, allocator, spec, payload, true,
-                       local_byte_limit) {}
+  GlobalArrayDescriptor(ConstructionKey, ExecutionContext& context,
+                        Allocator allocator, const GlobalArraySpec<rank>& spec,
+                        std::span<T> payload,
+                        std::size_t local_byte_limit = kMaxAllocation)
+      : GlobalArrayDescriptor(context, allocator, spec, payload, true,
+                              local_byte_limit) {}
 
  private:
-  NDArrayStorage(ExecutionContext& context, Allocator allocator,
-                 const NDArraySpec<rank>& spec, std::span<T> payload,
-                 bool borrowed, std::size_t local_byte_limit)
+  GlobalArrayDescriptor(ExecutionContext& context, Allocator allocator,
+                        const GlobalArraySpec<rank>& spec, std::span<T> payload,
+                        bool borrowed, std::size_t local_byte_limit)
       : context_(context),
-        resource_(allocator),
+        budget_(allocator, local_byte_limit - sizeof(GlobalArrayDescriptor) -
+                               (borrowed ? Query(context, spec).bytes : 0)),
+        resource_(budget_.GetAllocator()),
         boundaries_(&resource_),
         offsets_(&resource_),
         shape_(spec.shape),
-        distribution_(spec.distribution) {
-    context.MatchWords(std::array<std::uint64_t, 4>{
-        static_cast<std::uint64_t>(NDArrayOperation::kCreate), rank,
-        ArrayMpiTypeTag<T>(), static_cast<std::uint64_t>(distribution_)});
-    NDArrayStorageRequirements required;
+        distribution_(spec.distribution),
+        state_(spec.state) {
+    context.MatchWords(std::array<std::uint64_t, 5>{
+        static_cast<std::uint64_t>(GlobalArrayOperation::kCreate), rank,
+        ArrayMpiTypeTag<T>(), static_cast<std::uint64_t>(distribution_),
+        static_cast<std::uint64_t>(state_)});
+    GlobalArrayRequirements required;
     context.Validate([&] {
       required = Query(context, spec);
-      ArrayRequire(required.bytes <= local_byte_limit,
+      ArrayRequire(required.TotalBytes() <= local_byte_limit,
                    ArrayErrorCode::kWorkspace);
       boundaries_.reserve(required.boundary_entries);
       PrepareBoundaries(spec);
@@ -252,7 +379,7 @@ class NDArrayStorage {
       const auto process = static_cast<std::size_t>(context.Rank());
       const auto quotient = tiles_ / processes, remainder = tiles_ % processes;
       local_begin_ = quotient * process + std::min(process, remainder);
-      local_tiles_ = distribution_ == NDArrayDistribution::kReplicated
+      local_tiles_ = distribution_ == GlobalArrayDistribution::kReplicated
                          ? tiles_
                          : quotient + (process < remainder);
       offsets_.reserve(ArraySizeAdd(local_tiles_, 1));
@@ -285,7 +412,8 @@ class NDArrayStorage {
                                     offsets_.size() * sizeof(std::size_t)),
             ArrayErrorCode::kAliasing);
       } else {
-        auto memory = Buffer<T>::CreateForOverwrite(allocator, offsets_.back());
+        auto memory = Buffer<T>::CreateForOverwrite(budget_.GetAllocator(),
+                                                    offsets_.back());
         ArrayRequire(bool(memory), ArrayErrorCode::kWorkspace);
         owner_ = std::move(memory).Value();
         data_ = owner_.Span();
@@ -296,19 +424,22 @@ class NDArrayStorage {
   }
 
  public:
-  NDArrayStorage(const NDArrayStorage&) = delete;
-  NDArrayStorage& operator=(const NDArrayStorage&) = delete;
-  ~NDArrayStorage() {
+  GlobalArrayDescriptor(const GlobalArrayDescriptor&) = delete;
+  GlobalArrayDescriptor& operator=(const GlobalArrayDescriptor&) = delete;
+  ~GlobalArrayDescriptor() {
     if (remote_open_ || borrows_.load(std::memory_order_relaxed)) {
       std::terminate();
     }
     context_.ReleaseResource();
   }
-  NDArray<T, rank> Handle() {
-    return NDArray<T, rank>(this);
+  GlobalArrayView<T, rank> Handle() {
+    return GlobalArrayView<T, rank>(this);
   }
-  NDArray<const T, rank> Handle() const {
-    return NDArray<const T, rank>(this);
+  GlobalArrayView<const T, rank> Handle() const {
+    return GlobalArrayView<const T, rank>(this);
+  }
+  GlobalArrayState State() const noexcept {
+    return state_;
   }
   ExecutionContext& Context() const noexcept {
     return context_;
@@ -322,7 +453,7 @@ class NDArrayStorage {
   const std::array<std::size_t, rank>& TileCounts() const noexcept {
     return tile_counts_;
   }
-  NDArrayDistribution Distribution() const noexcept {
+  GlobalArrayDistribution Distribution() const noexcept {
     return distribution_;
   }
   std::span<const std::size_t> Boundaries(std::size_t axis) const {
@@ -341,7 +472,7 @@ class NDArrayStorage {
     ArrayRequire(process >= 0 && process < context_.Size(),
                  ArrayErrorCode::kBounds);
     const auto ranks = static_cast<std::size_t>(context_.Size());
-    return distribution_ == NDArrayDistribution::kReplicated
+    return distribution_ == GlobalArrayDistribution::kReplicated
                ? tiles_
                : tiles_ / ranks +
                      (static_cast<std::size_t>(process) < tiles_ % ranks);
@@ -350,8 +481,9 @@ class NDArrayStorage {
     ArrayRequire(local < TileCountForRank(process), ArrayErrorCode::kBounds);
     const auto ranks = static_cast<std::size_t>(context_.Size());
     const auto owner = static_cast<std::size_t>(process);
-    return distribution_ == NDArrayDistribution::kCyclic ? local * ranks + owner
-           : distribution_ == NDArrayDistribution::kBlock
+    return distribution_ == GlobalArrayDistribution::kCyclic
+               ? local * ranks + owner
+           : distribution_ == GlobalArrayDistribution::kBlock
                ? (tiles_ / ranks) * owner + std::min(owner, tiles_ % ranks) +
                      local
                : local;
@@ -363,8 +495,9 @@ class NDArrayStorage {
     return data_;
   }
   void OpenRemoteAccess() const {
-    RemoteEntry(NDArrayOperation::kOpenRemote);
-    context_.Require(!remote_open_, ArrayErrorCode::kBackend);
+    RemoteEntry(GlobalArrayOperation::kOpenRemote);
+    context_.Require(!remote_open_ && state_ == GlobalArrayState::kComplete,
+                     ArrayErrorCode::kBackend);
 #if defined(AUTOQC_USE_MPI)
     if (context_.Size() > 1) {
       context_.Validate([&] {
@@ -385,7 +518,7 @@ class NDArrayStorage {
     Sync();
   }
   void CloseRemoteAccess() const {
-    RemoteEntry(NDArrayOperation::kCloseRemote);
+    RemoteEntry(GlobalArrayOperation::kCloseRemote);
     context_.Require(remote_open_, ArrayErrorCode::kBackend);
     Sync();
 #if defined(AUTOQC_USE_MPI)
@@ -399,7 +532,7 @@ class NDArrayStorage {
   // Publish local writes, join completed origin transfers, then acquire remote
   // writes. Call between local kernels and remote access, never concurrently.
   void Sync() const {
-    RemoteEntry(NDArrayOperation::kSync);
+    RemoteEntry(GlobalArrayOperation::kSync);
     context_.Require(remote_open_, ArrayErrorCode::kBackend);
 #if defined(AUTOQC_USE_MPI)
     if (window_ != MPI_WIN_NULL) {
@@ -411,13 +544,16 @@ class NDArrayStorage {
 #endif
   }
 
+ private:
+  template <class, std::size_t>
+  friend class GlobalArrayView;
   template <bool read, class U, std::size_t local_rank>
   void Transfer(std::span<const std::size_t> origin,
                 NDArray<U, local_rank> local, std::span<T> workspace,
                 bool conjugated) const {
     static_assert(std::is_same_v<std::remove_const_t<U>, T>);
     context_.CheckThread();
-    ArrayRequire(remote_open_ && !local.IsDistributed(),
+    ArrayRequire(remote_open_ && state_ == GlobalArrayState::kComplete,
                  ArrayErrorCode::kBackend);
     ArrayRequire(origin.size() == rank && local.Rank() == rank);
     for (std::size_t axis = 0; axis < rank; ++axis) {
@@ -455,7 +591,8 @@ class NDArrayStorage {
         ArrayErrorCode::kWorkspace);
     for (int process = 0; process < context_.Size(); ++process) {
       if constexpr (read) {
-        if (distribution_ == NDArrayDistribution::kReplicated && process != 0) {
+        if (distribution_ == GlobalArrayDistribution::kReplicated &&
+            process != 0) {
           continue;
         }
       }
@@ -533,26 +670,41 @@ class NDArrayStorage {
       }
     }
   }
+
+ public:
   std::size_t MetadataBytes() const {
     return ArraySizeAdd(
         sizeof(*this),
         ArrayMultiply(ArraySizeAdd(boundaries_.capacity(), offsets_.capacity()),
                       sizeof(std::size_t)));
   }
+  void CheckScratch(std::span<const std::byte> scratch) const {
+    const std::array regions{std::as_bytes(std::span(this, 1)),
+                             std::as_bytes(std::span(&context_, 1)),
+                             std::as_bytes(std::span(boundaries_)),
+                             std::as_bytes(std::span(offsets_)),
+                             std::as_bytes(data_)};
+    for (const auto region : regions) {
+      ArrayRequire(!ArrayRangesOverlap(scratch.data(), scratch.size(),
+                                       region.data(), region.size()),
+                   ArrayErrorCode::kAliasing);
+    }
+  }
   std::size_t LocalTileId(std::size_t local) const {
     ArrayRequire(local < local_tiles_, ArrayErrorCode::kBounds);
-    return distribution_ == NDArrayDistribution::kCyclic
+    return distribution_ == GlobalArrayDistribution::kCyclic
                ? local * static_cast<std::size_t>(context_.Size()) +
                      static_cast<std::size_t>(context_.Rank())
-           : distribution_ == NDArrayDistribution::kBlock ? local_begin_ + local
-                                                          : local;
+           : distribution_ == GlobalArrayDistribution::kBlock
+               ? local_begin_ + local
+               : local;
   }
   int Owner(std::size_t tile) const {
     ArrayRequire(tile < tiles_, ArrayErrorCode::kBounds);
-    if (distribution_ == NDArrayDistribution::kReplicated) {
+    if (distribution_ == GlobalArrayDistribution::kReplicated) {
       return 0;
     }
-    if (distribution_ == NDArrayDistribution::kCyclic) {
+    if (distribution_ == GlobalArrayDistribution::kCyclic) {
       return static_cast<int>(tile % static_cast<std::size_t>(context_.Size()));
     }
     const auto processes = static_cast<std::size_t>(context_.Size());
@@ -566,7 +718,7 @@ class NDArrayStorage {
   }
   bool IsLocal(std::size_t tile) const {
     ArrayRequire(tile < tiles_, ArrayErrorCode::kBounds);
-    return distribution_ == NDArrayDistribution::kReplicated ||
+    return distribution_ == GlobalArrayDistribution::kReplicated ||
            Owner(tile) == context_.Rank();
   }
   std::array<std::size_t, rank> Coordinates(std::size_t tile) const {
@@ -618,16 +770,16 @@ class NDArrayStorage {
  private:
   template <class, std::size_t>
   friend class TileLease;
-  void RemoteEntry(NDArrayOperation operation) const {
+  void RemoteEntry(GlobalArrayOperation operation) const {
     context_.MatchWords(
         std::array<std::uint64_t, 4>{static_cast<std::uint64_t>(operation),
                                      identity_, rank, ArrayMpiTypeTag<T>()});
   }
   std::pair<std::size_t, std::size_t> LocalRange(std::size_t tile) const {
     ArrayRequire(tile < tiles_ && IsLocal(tile), ArrayErrorCode::kBounds);
-    const auto local = distribution_ == NDArrayDistribution::kCyclic
+    const auto local = distribution_ == GlobalArrayDistribution::kCyclic
                            ? tile / static_cast<std::size_t>(context_.Size())
-                       : distribution_ == NDArrayDistribution::kBlock
+                       : distribution_ == GlobalArrayDistribution::kBlock
                            ? tile - local_begin_
                            : tile;
     return {offsets_[local], offsets_[local + 1] - offsets_[local]};
@@ -642,8 +794,8 @@ class NDArrayStorage {
     const auto [start, count] = LocalRange(tile);
     return NDArray<T, rank>(data_.subspan(start, count), TileShape(tile));
   }
-  void PrepareBoundaries(const NDArraySpec<rank>& spec) {
-    ArrayRequire(distribution_ <= NDArrayDistribution::kReplicated,
+  void PrepareBoundaries(const GlobalArraySpec<rank>& spec) {
+    ArrayRequire(distribution_ <= GlobalArrayDistribution::kReplicated,
                  ArrayErrorCode::kLayout);
     (void)ArrayProduct(shape_);
     for (std::size_t axis = 0; axis < rank; ++axis) {
@@ -669,13 +821,15 @@ class NDArrayStorage {
     tiles_ = ArrayProduct(tile_counts_);
   }
   ExecutionContext& context_;
+  BudgetAllocator<false> budget_;
   PmrResource resource_;
   std::pmr::vector<std::size_t> boundaries_, offsets_;
   Buffer<T> owner_;
   std::span<T> data_;
   std::array<std::size_t, rank> shape_, tile_counts_{};
   std::array<std::size_t, rank + 1> axis_offsets_{};
-  NDArrayDistribution distribution_;
+  GlobalArrayDistribution distribution_;
+  GlobalArrayState state_;
   std::size_t tiles_ = 0, local_tiles_ = 0, local_begin_ = 0;
   std::uint64_t identity_ = 0;
   mutable std::atomic<std::size_t> borrows_{0};
@@ -684,20 +838,6 @@ class NDArrayStorage {
   mutable MPI_Win window_ = MPI_WIN_NULL;
 #endif
 };
-
-template <class T, std::size_t r>
-NDArray<T, r>::NDArray(StoragePointer storage)
-    : shape_(storage->Shape()),
-      size_(ArrayProduct(shape_)),
-      distributed_(storage) {
-  (void)ArrayMultiply(size_, sizeof(T));
-}
-template <class T, std::size_t r>
-const NDArrayStorage<typename NDArray<T, r>::ValueType, r>&
-NDArray<T, r>::Descriptor() const {
-  ArrayRequire(IsDistributed(), ArrayErrorCode::kLayout);
-  return *distributed_;
-}
 
 template <class T, std::size_t rank>
 class TileLease {
@@ -712,9 +852,13 @@ class TileLease {
   }
 
  private:
-  friend class NDArray<T, rank>;
-  TileLease(const NDArray<T, rank>& tensor, std::size_t tile)
-      : storage_(tensor.distributed_), view_([&] {
+  template <class, std::size_t>
+  friend class GlobalArrayView;
+  template <class U, std::size_t r>
+  friend TileLease<U, r> GlobalArrayWriteTile(GlobalArrayView<U, r>,
+                                              std::size_t);
+  TileLease(const GlobalArrayView<T, rank>& tensor, std::size_t tile)
+      : storage_(tensor.storage_), view_([&] {
           if constexpr (std::is_const_v<T>) {
             return storage_->ReadView(tile, tensor.conjugated_);
           } else {
@@ -723,61 +867,146 @@ class TileLease {
         }()) {
     storage_->RetainBorrow();
   }
-  typename NDArray<T, rank>::StoragePointer storage_;
+  typename GlobalArrayView<T, rank>::StoragePointer storage_;
   NDArray<T, rank> view_;
 };
 
-template <class T, std::size_t r>
-TileLease<T, r> NDArray<T, r>::LocalTile(std::size_t tile) const {
+template <class T, std::size_t rank>
+TileLease<const typename GlobalArrayView<T, rank>::ValueType, rank>
+GlobalArrayView<T, rank>::LocalTile(std::size_t tile) const {
   (void)Descriptor();
-  return TileLease<T, r>(*this, tile);
+  return TileLease<const ValueType, rank>(AsConst(), tile);
 }
-template <class T, std::size_t r>
-void NDArray<T, r>::OpenRemoteAccess() const {
-  Descriptor().OpenRemoteAccess();
-}
-template <class T, std::size_t r>
-void NDArray<T, r>::CloseRemoteAccess() const {
-  Descriptor().CloseRemoteAccess();
-}
-template <class T, std::size_t r>
-void NDArray<T, r>::Sync() const {
-  Descriptor().Sync();
-}
-template <class T, std::size_t r>
-template <std::size_t output_rank>
-void NDArray<T, r>::GetInto(std::span<const std::size_t> origin,
-                            NDArray<ValueType, output_rank> output,
-                            std::span<ValueType> workspace) const {
-  Descriptor().template Transfer<true>(origin, output, workspace, conjugated_);
-}
-template <class T, std::size_t r>
-template <class U, std::size_t input_rank>
-void NDArray<T, r>::PutFrom(std::span<const std::size_t> origin,
-                            NDArray<U, input_rank> input,
-                            std::span<ValueType> workspace) const
+template <class T, std::size_t rank>
+TileLease<T, rank> GlobalArrayView<T, rank>::WriteLocalTile(
+    std::size_t tile) const
   requires(!std::is_const_v<T>)
 {
-  Descriptor().template Transfer<false>(origin, input, workspace, false);
+  ArrayRequire(
+      Descriptor().Distribution() != GlobalArrayDistribution::kReplicated ||
+          Descriptor().State() == GlobalArrayState::kPartialSum,
+      ArrayErrorCode::kLayout);
+  return TileLease<T, rank>(*this, tile);
+}
+// Internal entry for already admitted collective updates, including replica
+// I/O.
+template <class T, std::size_t rank>
+static TileLease<T, rank> GlobalArrayWriteTile(GlobalArrayView<T, rank> view,
+                                               std::size_t tile) {
+  (void)view.Descriptor();
+  return TileLease<T, rank>(view, tile);
 }
 
+// Only this handle owns the immovable descriptor; moving it preserves leases
+// and PMR allocator addresses. Destruction is local and requires closed RMA.
 template <class T, std::size_t rank>
-static void NDArrayBegin(ExecutionContext& context, NDArrayOperation operation,
-                         NDArray<T, rank> tensor) {
+class GlobalArray {
+ public:
+  static GlobalArrayRequirements Query(const ExecutionContext& context,
+                                       const GlobalArraySpec<rank>& spec) {
+    return GlobalArrayDescriptor<T, rank>::Query(context, spec);
+  }
+  GlobalArray(ExecutionContext& context, Allocator allocator,
+              const GlobalArraySpec<rank>& spec,
+              std::size_t limit = kMaxAllocation)
+      : GlobalArray(context, allocator, spec, {}, false, limit) {}
+  GlobalArray(ExecutionContext& context, Allocator allocator,
+              const GlobalArraySpec<rank>& spec, std::span<T> payload,
+              std::size_t limit = kMaxAllocation)
+      : GlobalArray(context, allocator, spec, payload, true, limit) {}
+  GlobalArray(const GlobalArray&) = delete;
+  GlobalArray& operator=(const GlobalArray&) = delete;
+  GlobalArray(GlobalArray&& other) noexcept
+      : backing_(std::move(other.backing_)),
+        descriptor_(std::exchange(other.descriptor_, nullptr)) {}
+  GlobalArray& operator=(GlobalArray&& other) noexcept {
+    if (this != &other) {
+      if (descriptor_) {
+        std::destroy_at(descriptor_);
+      }
+      backing_ = std::move(other.backing_);
+      descriptor_ = std::exchange(other.descriptor_, nullptr);
+    }
+    return *this;
+  }
+  ~GlobalArray() {
+    if (descriptor_) {
+      std::destroy_at(descriptor_);
+    }
+  }
+  GlobalArrayView<T, rank> Handle() {
+    return GlobalArrayView<T, rank>(descriptor_);
+  }
+  GlobalArrayView<const T, rank> Handle() const {
+    return GlobalArrayView<const T, rank>(descriptor_);
+  }
+  const GlobalArrayDescriptor<T, rank>& Descriptor() const {
+    return Handle().Descriptor();
+  }
+  std::size_t LocalBytes() const {
+    return Descriptor().LocalBytes();
+  }
+  std::size_t MetadataBytes() const {
+    return Descriptor().MetadataBytes();
+  }
+  std::size_t LocalTileCount() const {
+    return Descriptor().LocalTileCount();
+  }
+  std::size_t LocalTileId(std::size_t i) const {
+    return Descriptor().LocalTileId(i);
+  }
+  std::size_t TileCount() const {
+    return Descriptor().TileCount();
+  }
+  int Owner(std::size_t i) const {
+    return Descriptor().Owner(i);
+  }
+
+ private:
+  GlobalArray(ExecutionContext& context, Allocator allocator,
+              const GlobalArraySpec<rank>& spec, std::span<T> payload,
+              bool borrowed, std::size_t limit) {
+    limit = std::min(limit, context.MemoryLimit());
+    context.Validate([&] {
+      const auto required = Query(context, spec);
+      ArrayRequire(required.TotalBytes() <= limit, ArrayErrorCode::kWorkspace);
+      auto memory = Buffer<std::byte>::CreateForOverwrite(
+          allocator, sizeof(GlobalArrayDescriptor<T, rank>),
+          std::max(kDefaultAlignment, alignof(GlobalArrayDescriptor<T, rank>)));
+      ArrayRequire(bool(memory), ArrayErrorCode::kWorkspace);
+      backing_ = std::move(memory).Value();
+    });
+    auto* pointer =
+        reinterpret_cast<GlobalArrayDescriptor<T, rank>*>(backing_.Data());
+    // Coordinate allocation before the descriptor constructor enters MPI.
+    using Key = typename GlobalArrayDescriptor<T, rank>::ConstructionKey;
+    descriptor_ = borrowed ? std::construct_at(pointer, Key{}, context,
+                                               allocator, spec, payload, limit)
+                           : std::construct_at(pointer, Key{}, context,
+                                               allocator, spec, limit);
+  }
+  Buffer<std::byte> backing_;
+  GlobalArrayDescriptor<T, rank>* descriptor_ = nullptr;
+};
+
+template <class T, std::size_t rank>
+static void GlobalArrayBegin(ExecutionContext& context,
+                             GlobalArrayOperation operation,
+                             GlobalArrayView<T, rank> tensor) {
   context.MatchWords(
       std::array<std::uint64_t, 3>{static_cast<std::uint64_t>(operation), rank,
                                    ArrayMpiTypeTag<std::remove_const_t<T>>()});
   context.Validate([&] {
-    ArrayRequire(
-        tensor.IsDistributed() && &tensor.Descriptor().Context() == &context,
-        ArrayErrorCode::kBackend);
+    ArrayRequire(tensor.IsBound() && &tensor.Descriptor().Context() == &context,
+                 ArrayErrorCode::kBackend);
   });
   context.MatchWords(std::array<std::uint64_t, 2>{
       tensor.Descriptor().Identity(), tensor.IsConjugated()});
 }
 template <class T, std::size_t rank>
-static void NDArrayMatchLayout(
-    NDArray<T, rank> input, NDArray<const std::remove_const_t<T>, rank> other) {
+static void GlobalArrayMatchLayout(
+    GlobalArrayView<T, rank> input,
+    GlobalArrayView<const std::remove_const_t<T>, rank> other) {
   ArrayRequire(std::ranges::equal(input.Descriptor().Shape(),
                                   other.Descriptor().Shape()));
   ArrayRequire(input.Descriptor().Distribution() ==
@@ -788,41 +1017,64 @@ static void NDArrayMatchLayout(
   }
 }
 template <class T, std::size_t rank, class F>
-void MapTiles(ExecutionContext& context, NDArray<T, rank> tensor,
+void MapTiles(ExecutionContext& context, GlobalArrayView<T, rank> tensor,
               F&& function) {
-  NDArrayBegin(context, NDArrayOperation::kMap, tensor);
-  context.Execute(tensor.Descriptor().LocalTileCount(),
-                  [&](std::size_t local, WorkerContext& worker) {
-                    const auto tile = tensor.Descriptor().LocalTileId(local);
-                    auto lease = tensor.LocalTile(tile);
-                    function(tensor.Descriptor().TileOrigin(tile), lease.View(),
-                             worker);
-                  });
+  GlobalArrayBegin(context, GlobalArrayOperation::kMap, tensor);
+  const bool replica =
+      tensor.Descriptor().Distribution() ==
+          GlobalArrayDistribution::kReplicated &&
+      tensor.Descriptor().State() == GlobalArrayState::kComplete;
+  if constexpr (!std::is_const_v<T>) {
+    context.Require(!replica || context.Policy().transfer_bytes >= sizeof(T),
+                    ArrayErrorCode::kWorkspace);
+  }
+  const auto count = !std::is_const_v<T> && replica && context.Rank() != 0
+                         ? 0
+                         : tensor.Descriptor().LocalTileCount();
+  context.Execute(count, [&](std::size_t local, WorkerContext& worker) {
+    const auto tile = tensor.Descriptor().LocalTileId(local);
+    auto lease = GlobalArrayWriteTile(tensor, tile);
+    function(tensor.Descriptor().TileOrigin(tile), lease.View(), worker);
+  });
+  if constexpr (!std::is_const_v<T>) {
+    if (replica) {
+      for (std::size_t local = 0; local < tensor.Descriptor().LocalTileCount();
+           ++local) {
+        auto tile = GlobalArrayWriteTile(
+            tensor, tensor.Descriptor().LocalTileId(local));
+        context.Broadcast(tile.View().Storage(), 0);
+      }
+    }
+  }
 }
 template <class T, std::size_t rank>
-void Fill(ExecutionContext& context, NDArray<T, rank> output, T value)
+void Fill(ExecutionContext& context, GlobalArrayView<T, rank> output, T value)
   requires(!std::is_const_v<T>)
 {
-  NDArrayBegin(context, NDArrayOperation::kFill, output);
-  context.MatchWords(NDArrayScalarWords(value));
-  context.Execute(output.Descriptor().LocalTileCount(), [&](std::size_t local,
-                                                            WorkerContext&) {
-    auto lease = output.LocalTile(output.Descriptor().LocalTileId(local));
-    FillInto(lease.View(), value);
-  });
+  GlobalArrayBegin(context, GlobalArrayOperation::kFill, output);
+  context.MatchWords(GlobalArrayScalarWords(value));
+  context.Execute(output.Descriptor().LocalTileCount(),
+                  [&](std::size_t local, WorkerContext&) {
+                    auto lease = GlobalArrayWriteTile(
+                        output, output.Descriptor().LocalTileId(local));
+                    FillInto(lease.View(), value);
+                  });
 }
 template <class A, class T, std::size_t rank>
-static void NDArrayCopyAxpy(ExecutionContext& context, NDArray<A, rank> source,
-                            NDArray<T, rank> output, T alpha, bool copy) {
+static void GlobalArrayCopyAxpy(ExecutionContext& context,
+                                GlobalArrayView<A, rank> source,
+                                GlobalArrayView<T, rank> output, T alpha,
+                                bool copy) {
   static_assert(std::is_same_v<std::remove_const_t<A>, T>);
-  NDArrayBegin(context,
-               copy ? NDArrayOperation::kCopy : NDArrayOperation::kAxpy,
-               output);
+  GlobalArrayBegin(
+      context, copy ? GlobalArrayOperation::kCopy : GlobalArrayOperation::kAxpy,
+      output);
   context.Validate([&] {
-    ArrayRequire(
-        source.IsDistributed() && &source.Descriptor().Context() == &context,
-        ArrayErrorCode::kBackend);
-    NDArrayMatchLayout(output, source.AsConst());
+    ArrayRequire(source.IsBound() && &source.Descriptor().Context() == &context,
+                 ArrayErrorCode::kBackend);
+    GlobalArrayMatchLayout(output, source.AsConst());
+    ArrayRequire(source.Descriptor().State() == output.Descriptor().State(),
+                 ArrayErrorCode::kLayout);
     const auto from = source.Descriptor().LocalStorage();
     const auto to = output.Descriptor().LocalStorage();
     ArrayRequire(
@@ -833,12 +1085,12 @@ static void NDArrayCopyAxpy(ExecutionContext& context, NDArray<A, rank> source,
   });
   context.MatchWords(std::array<std::uint64_t, 2>{
       source.Descriptor().Identity(), source.IsConjugated()});
-  context.MatchWords(NDArrayScalarWords(alpha));
+  context.MatchWords(GlobalArrayScalarWords(alpha));
   context.Execute(output.Descriptor().LocalTileCount(), [&](std::size_t local,
                                                             WorkerContext&) {
     const auto tile = output.Descriptor().LocalTileId(local);
     auto from = source.AsConst().LocalTile(tile);
-    auto to = output.LocalTile(tile);
+    auto to = GlobalArrayWriteTile(output, tile);
     for (std::size_t i = 0; i < to.View().Size(); ++i) {
       const auto value = from.View().Read(static_cast<std::ptrdiff_t>(i));
       auto& dest = to.View().data()[i];
@@ -847,24 +1099,90 @@ static void NDArrayCopyAxpy(ExecutionContext& context, NDArray<A, rank> source,
   });
 }
 template <class A, class T, std::size_t rank>
-void Copy(ExecutionContext& context, NDArray<A, rank> source,
-          NDArray<T, rank> output)
+void Copy(ExecutionContext& context, GlobalArrayView<A, rank> source,
+          GlobalArrayView<T, rank> output)
   requires(!std::is_const_v<T>)
 {
-  NDArrayCopyAxpy(context, source, output, T{1}, true);
+  GlobalArrayCopyAxpy(context, source, output, T{1}, true);
 }
 template <class A, class T, std::size_t rank>
-void Axpy(ExecutionContext& context, NDArray<A, rank> source,
-          NDArray<T, rank> output, T alpha)
+void Axpy(ExecutionContext& context, GlobalArrayView<A, rank> source,
+          GlobalArrayView<T, rank> output, T alpha)
   requires(!std::is_const_v<T>)
 {
-  NDArrayCopyAxpy(context, source, output, alpha, false);
+  GlobalArrayCopyAxpy(context, source, output, alpha, false);
 }
+
+// Finalize replicated local contributions into a distinct Complete array.
+// Scratch is bounded; placement may change, but tile boundaries must agree.
+template <class A, MpiArrayScalar T, std::size_t rank>
+void FinalizeSumInto(ExecutionContext& context,
+                     GlobalArrayView<A, rank> partial,
+                     GlobalArrayView<T, rank> output,
+                     std::span<std::type_identity_t<T>> workspace) {
+  static_assert(std::is_same_v<std::remove_const_t<A>, T>);
+  GlobalArrayBegin(context, GlobalArrayOperation::kFinalize, output);
+  context.Validate([&] {
+    ArrayRequire(
+        partial.IsBound() && &partial.Descriptor().Context() == &context,
+        ArrayErrorCode::kBackend);
+    const auto& from = partial.Descriptor();
+    const auto& to = output.Descriptor();
+    ArrayRequire(from.State() == GlobalArrayState::kPartialSum &&
+                     to.State() == GlobalArrayState::kComplete &&
+                     from.Shape() == to.Shape(),
+                 ArrayErrorCode::kLayout);
+    for (std::size_t axis = 0; axis < rank; ++axis) {
+      ArrayRequire(
+          std::ranges::equal(from.Boundaries(axis), to.Boundaries(axis)),
+          ArrayErrorCode::kLayout);
+    }
+    ArrayRequire((!output.Size() || !workspace.empty()) &&
+                     context.Policy().transfer_bytes >= sizeof(T),
+                 ArrayErrorCode::kWorkspace);
+    (void)ArrayMultiply(workspace.size(), sizeof(T));
+    const auto input = from.LocalStorage(), target = to.LocalStorage();
+    from.CheckScratch(std::as_bytes(workspace));
+    to.CheckScratch(std::as_bytes(workspace));
+    ArrayRequire(from.Identity() != to.Identity() &&
+                     !ArrayRangesOverlap(input.data(), input.size_bytes(),
+                                         target.data(), target.size_bytes()),
+                 ArrayErrorCode::kAliasing);
+    ArrayRequire(
+        ArraySizeAdd(
+            ArraySizeAdd(from.LocalBytes(), from.MetadataBytes()),
+            ArraySizeAdd(ArraySizeAdd(to.LocalBytes(), to.MetadataBytes()),
+                         workspace.size_bytes())) <= context.MemoryLimit(),
+        ArrayErrorCode::kWorkspace);
+  });
+  context.MatchWords(
+      std::array<std::uint64_t, 3>{partial.Descriptor().Identity(),
+                                   partial.IsConjugated(), workspace.size()});
+  for (std::size_t tile = 0; tile < partial.Descriptor().TileCount(); ++tile) {
+    auto from = partial.LocalTile(tile);
+    for (std::size_t first = 0; first < from.View().Size();) {
+      const auto count = std::min(workspace.size(), from.View().Size() - first);
+      auto panel = workspace.first(count);
+      PackRangeInto(from.View(), first, panel);
+      context.Sum(panel);
+      if (output.Descriptor().IsLocal(tile)) {
+        auto to = GlobalArrayWriteTile(output, tile);
+        UnpackRangeInto(panel, first, to.View());
+      }
+      first += count;
+    }
+  }
+}
+
 template <class T, std::size_t rank>
-std::remove_const_t<T> Sum(ExecutionContext& context, NDArray<T, rank> tensor) {
-  NDArrayBegin(context, NDArrayOperation::kSum, tensor);
+std::remove_const_t<T> Sum(ExecutionContext& context,
+                           GlobalArrayView<T, rank> tensor) {
+  GlobalArrayBegin(context, GlobalArrayOperation::kSum, tensor);
+  context.Require(tensor.Descriptor().State() == GlobalArrayState::kComplete,
+                  ArrayErrorCode::kLayout);
   std::remove_const_t<T> result{};
-  if (tensor.Descriptor().Distribution() != NDArrayDistribution::kReplicated ||
+  if (tensor.Descriptor().Distribution() !=
+          GlobalArrayDistribution::kReplicated ||
       context.Rank() == 0) {
     for (std::size_t tile = 0; tile < tensor.Descriptor().LocalTileCount();
          ++tile) {
@@ -877,14 +1195,16 @@ std::remove_const_t<T> Sum(ExecutionContext& context, NDArray<T, rank> tensor) {
   return context.Sum(result);
 }
 template <class T, std::size_t rank>
-ArrayReal<T> Norm(ExecutionContext& context, NDArray<T, rank> tensor) {
-  NDArrayBegin(context, NDArrayOperation::kNorm, tensor);
+ArrayReal<T> Norm(ExecutionContext& context, GlobalArrayView<T, rank> tensor) {
+  GlobalArrayBegin(context, GlobalArrayOperation::kNorm, tensor);
+  context.Require(tensor.Descriptor().State() == GlobalArrayState::kComplete,
+                  ArrayErrorCode::kLayout);
   using Real = ArrayReal<T>;
   Real scale = 0;
   bool nan = false, infinite = false;
-  const bool contributes =
-      tensor.Descriptor().Distribution() != NDArrayDistribution::kReplicated ||
-      context.Rank() == 0;
+  const bool contributes = tensor.Descriptor().Distribution() !=
+                               GlobalArrayDistribution::kReplicated ||
+                           context.Rank() == 0;
   const auto visit = [&](auto&& function) {
     if (contributes) {
       for (std::size_t tile = 0; tile < tensor.Descriptor().LocalTileCount();
@@ -919,24 +1239,24 @@ ArrayReal<T> Norm(ExecutionContext& context, NDArray<T, rank> tensor) {
   return scale * std::sqrt(context.Sum(squared));
 }
 
-struct NDArrayGemmStats {
+struct GlobalArrayGemmStats {
   std::size_t workspace_bytes = 0;
   std::uint64_t panels = 0, packed_bytes = 0;
   std::uint64_t compute_rounds = 0, local_panels = 0, local_gemm_calls = 0;
   std::size_t max_active_owners = 0;
   double packing_seconds = 0;
 };
-enum class NDArrayGemmSchedule : std::uint8_t {
+enum class GlobalArrayGemmSchedule : std::uint8_t {
   kAuto,
   kStreaming,
   kConcurrentOwners
 };
 
 template <class T>
-struct NDArrayGemmWorkspace {
+struct GlobalArrayGemmWorkspace {
   std::span<T> left, right, staging_left, staging_right;
 };
-struct NDArrayGemmRequirements {
+struct GlobalArrayGemmRequirements {
   std::array<std::size_t, 3> block{};
   std::size_t left = 0, right = 0, pairs = 1;
   std::size_t alignment = kDefaultAlignment;
@@ -950,30 +1270,35 @@ struct NDArrayGemmRequirements {
 // Rank 2: ik,kj->ij. Rank 4: abij,ijcd->abcd. Physical tiles remain row-major;
 // axis boundaries must match exactly. Inputs can be read-only/conjugated.
 template <MpiArrayScalar T, std::size_t rank>
-class NDArrayGemmPlan {
+class GlobalArrayGemmPlan {
   static_assert(rank == 2 || rank == 4);
   static constexpr std::size_t kHalf = rank / 2;
 
  public:
   // Local query; Auto reports the two-pair upper bound on multiple ranks.
   template <class A, class B>
-  static NDArrayGemmRequirements Query(
-      ExecutionContext& context, NDArray<A, rank> a, NDArray<B, rank> b,
-      NDArray<T, rank> c, std::array<std::size_t, 3> block = {64, 64, 64},
-      NDArrayGemmSchedule schedule = NDArrayGemmSchedule::kAuto) {
+  static GlobalArrayGemmRequirements Query(
+      ExecutionContext& context, GlobalArrayView<A, rank> a,
+      GlobalArrayView<B, rank> b, GlobalArrayView<T, rank> c,
+      std::array<std::size_t, 3> block = {64, 64, 64},
+      GlobalArrayGemmSchedule schedule = GlobalArrayGemmSchedule::kAuto) {
     static_assert(std::is_same_v<std::remove_const_t<A>, T> &&
                   std::is_same_v<std::remove_const_t<B>, T>);
-    ArrayRequire(c.IsDistributed() && &c.Descriptor().Context() == &context,
+    ArrayRequire(c.IsBound() && &c.Descriptor().Context() == &context,
                  ArrayErrorCode::kBackend);
 
-    ArrayRequire(schedule <= NDArrayGemmSchedule::kConcurrentOwners,
+    ArrayRequire(schedule <= GlobalArrayGemmSchedule::kConcurrentOwners,
                  ArrayErrorCode::kLayout);
     ArrayRequire(context.Policy().transfer_bytes >= sizeof(T),
                  ArrayErrorCode::kWorkspace);
-    ArrayRequire(a.IsDistributed() && b.IsDistributed() &&
+    ArrayRequire(a.IsBound() && b.IsBound() &&
                      &a.Descriptor().Context() == &context &&
                      &b.Descriptor().Context() == &context,
                  ArrayErrorCode::kBackend);
+    ArrayRequire(a.Descriptor().State() == GlobalArrayState::kComplete &&
+                     b.Descriptor().State() == GlobalArrayState::kComplete &&
+                     c.Descriptor().State() == GlobalArrayState::kComplete,
+                 ArrayErrorCode::kLayout);
     ArrayRequire(c.Descriptor().Identity() != a.Descriptor().Identity() &&
                      c.Descriptor().Identity() != b.Descriptor().Identity(),
                  ArrayErrorCode::kAliasing);
@@ -985,7 +1310,7 @@ class NDArrayGemmPlan {
                    ArrayErrorCode::kAliasing);
     }
     ArrayRequire(
-        c.Descriptor().Distribution() != NDArrayDistribution::kReplicated,
+        c.Descriptor().Distribution() != GlobalArrayDistribution::kReplicated,
         ArrayErrorCode::kLayout);
     for (std::size_t axis = 0; axis < kHalf; ++axis) {
       ArrayRequire(
@@ -1009,11 +1334,11 @@ class NDArrayGemmPlan {
       ArrayRequire(extent <= BlasCapabilities::kIntegerLimit,
                    ArrayErrorCode::kOverflow);
     }
-    const NDArrayGemmRequirements required{
+    const GlobalArrayGemmRequirements required{
         block,
         ArrayMultiply(block[0], block[2]),
         ArrayMultiply(block[2], block[1]),
-        context.Size() > 1 && schedule != NDArrayGemmSchedule::kStreaming
+        context.Size() > 1 && schedule != GlobalArrayGemmSchedule::kStreaming
             ? std::size_t{2}
             : std::size_t{1},
         kDefaultAlignment,
@@ -1022,30 +1347,35 @@ class NDArrayGemmPlan {
     return required;
   }
   template <class A, class B>
-  NDArrayGemmPlan(ExecutionContext& context, Allocator allocator,
-                  NDArray<A, rank> a, NDArray<B, rank> b, NDArray<T, rank> c,
-                  std::array<std::size_t, 3> block = {64, 64, 64},
-                  std::size_t workspace_limit = kMaxAllocation,
-                  NDArrayGemmSchedule schedule = NDArrayGemmSchedule::kAuto)
-      : NDArrayGemmPlan(context, allocator, a, b, c, {}, false, block,
-                        workspace_limit, schedule) {}
+  GlobalArrayGemmPlan(
+      ExecutionContext& context, Allocator allocator,
+      GlobalArrayView<A, rank> a, GlobalArrayView<B, rank> b,
+      GlobalArrayView<T, rank> c,
+      std::array<std::size_t, 3> block = {64, 64, 64},
+      std::size_t workspace_limit = kMaxAllocation,
+      GlobalArrayGemmSchedule schedule = GlobalArrayGemmSchedule::kAuto)
+      : GlobalArrayGemmPlan(context, allocator, a, b, c, {}, false, block,
+                            workspace_limit, schedule) {}
   template <class A, class B>
-  NDArrayGemmPlan(ExecutionContext& context, Allocator allocator,
-                  NDArray<A, rank> a, NDArray<B, rank> b, NDArray<T, rank> c,
-                  NDArrayGemmWorkspace<T> workspace,
-                  std::array<std::size_t, 3> block = {64, 64, 64},
-                  std::size_t workspace_limit = kMaxAllocation,
-                  NDArrayGemmSchedule schedule = NDArrayGemmSchedule::kAuto)
-      : NDArrayGemmPlan(context, allocator, a, b, c, workspace, true, block,
-                        workspace_limit, schedule) {}
+  GlobalArrayGemmPlan(
+      ExecutionContext& context, Allocator allocator,
+      GlobalArrayView<A, rank> a, GlobalArrayView<B, rank> b,
+      GlobalArrayView<T, rank> c, GlobalArrayGemmWorkspace<T> workspace,
+      std::array<std::size_t, 3> block = {64, 64, 64},
+      std::size_t workspace_limit = kMaxAllocation,
+      GlobalArrayGemmSchedule schedule = GlobalArrayGemmSchedule::kAuto)
+      : GlobalArrayGemmPlan(context, allocator, a, b, c, workspace, true, block,
+                            workspace_limit, schedule) {}
 
  private:
   template <class A, class B>
-  NDArrayGemmPlan(ExecutionContext& context, Allocator allocator,
-                  NDArray<A, rank> a, NDArray<B, rank> b, NDArray<T, rank> c,
-                  NDArrayGemmWorkspace<T> workspace, bool borrowed,
-                  std::array<std::size_t, 3> block, std::size_t workspace_limit,
-                  NDArrayGemmSchedule schedule)
+  GlobalArrayGemmPlan(ExecutionContext& context, Allocator allocator,
+                      GlobalArrayView<A, rank> a, GlobalArrayView<B, rank> b,
+                      GlobalArrayView<T, rank> c,
+                      GlobalArrayGemmWorkspace<T> workspace, bool borrowed,
+                      std::array<std::size_t, 3> block,
+                      std::size_t workspace_limit,
+                      GlobalArrayGemmSchedule schedule)
       : context_(context),
         a_(a.AsConst()),
         b_(b.AsConst()),
@@ -1053,17 +1383,17 @@ class NDArrayGemmPlan {
         block_(block) {
     static_assert(std::is_same_v<std::remove_const_t<A>, T> &&
                   std::is_same_v<std::remove_const_t<B>, T>);
-    NDArrayBegin(context, NDArrayOperation::kPrepareGemm, c);
+    GlobalArrayBegin(context, GlobalArrayOperation::kPrepareGemm, c);
     context.Match(block, 0, 0);
     context.MatchWords(
         std::array<std::uint64_t, 1>{context.Policy().transfer_bytes});
     context.MatchWords(
         std::array<std::uint64_t, 1>{static_cast<std::uint64_t>(schedule)});
-    NDArrayGemmRequirements required;
+    GlobalArrayGemmRequirements required;
     context.Validate([&] {
-      required =
-          Query(context, a_, b_, c_, block_, NDArrayGemmSchedule::kStreaming);
-      ArrayRequire(schedule <= NDArrayGemmSchedule::kConcurrentOwners,
+      required = Query(context, a_, b_, c_, block_,
+                       GlobalArrayGemmSchedule::kStreaming);
+      ArrayRequire(schedule <= GlobalArrayGemmSchedule::kConcurrentOwners,
                    ArrayErrorCode::kLayout);
       block_ = required.block;
       stats_.workspace_bytes = required.Bytes();
@@ -1076,14 +1406,15 @@ class NDArrayGemmPlan {
         (stats_.workspace_bytes <= workspace_limit / 2 &&
          (!borrowed || (workspace.staging_left.size() >= required.left &&
                         workspace.staging_right.size() >= required.right)));
-    schedule_ = schedule == NDArrayGemmSchedule::kAuto
+    schedule_ = schedule == GlobalArrayGemmSchedule::kAuto
                     ? (extra && context.MaxCount(!fits) == 0
-                           ? NDArrayGemmSchedule::kConcurrentOwners
-                           : NDArrayGemmSchedule::kStreaming)
+                           ? GlobalArrayGemmSchedule::kConcurrentOwners
+                           : GlobalArrayGemmSchedule::kStreaming)
                     : schedule;
     context.Validate([&] {
       required.pairs =
-          schedule_ == NDArrayGemmSchedule::kConcurrentOwners && extra ? 2 : 1;
+          schedule_ == GlobalArrayGemmSchedule::kConcurrentOwners && extra ? 2
+                                                                           : 1;
       ArrayRequire(required.pairs == 1 || fits, ArrayErrorCode::kWorkspace);
       stats_.workspace_bytes = required.Bytes();
       std::array<std::span<T>, 4> spans{workspace.left, workspace.right,
@@ -1141,21 +1472,21 @@ class NDArrayGemmPlan {
   }
 
  public:
-  NDArrayGemmPlan(const NDArrayGemmPlan&) = delete;
-  NDArrayGemmPlan& operator=(const NDArrayGemmPlan&) = delete;
-  ~NDArrayGemmPlan() {
+  GlobalArrayGemmPlan(const GlobalArrayGemmPlan&) = delete;
+  GlobalArrayGemmPlan& operator=(const GlobalArrayGemmPlan&) = delete;
+  ~GlobalArrayGemmPlan() {
     for (const auto* owner : owners_) {
       owner->ReleaseBorrow();
     }
     context_.ReleaseResource();
   }
-  const NDArrayGemmStats& Stats() const noexcept {
+  const GlobalArrayGemmStats& Stats() const noexcept {
     return stats_;
   }
-  NDArrayGemmSchedule Schedule() const noexcept {
+  GlobalArrayGemmSchedule Schedule() const noexcept {
     return schedule_;
   }
-  NDArray<T, rank> Output() const noexcept {
+  GlobalArrayView<T, rank> Output() const noexcept {
     return c_;
   }
   std::array<std::uint64_t, 5> OperandWords() const {
@@ -1169,14 +1500,15 @@ class NDArrayGemmPlan {
     // Preparation freezes layouts and retains all owners; execution still
     // matches the exact plan, operands, conjugations and scalar bit patterns.
     const auto operands = OperandWords();
-    const auto aw = NDArrayScalarWords(alpha), bw = NDArrayScalarWords(beta);
+    const auto aw = GlobalArrayScalarWords(alpha),
+               bw = GlobalArrayScalarWords(beta);
     context_.MatchWords(std::array<std::uint64_t, 13>{
-        static_cast<std::uint64_t>(NDArrayOperation::kGemm), rank,
+        static_cast<std::uint64_t>(GlobalArrayOperation::kGemm), rank,
         ArrayMpiTypeTag<T>(), identity_, operands[0], operands[1], operands[2],
         operands[3], operands[4], aw[0], aw[1], bw[0], bw[1]});
     context_.Execute(c_.Descriptor().LocalTileCount(), [&](std::size_t local,
                                                            WorkerContext&) {
-      auto tile = c_.LocalTile(c_.Descriptor().LocalTileId(local));
+      auto tile = GlobalArrayWriteTile(c_, c_.Descriptor().LocalTileId(local));
       for (std::size_t i = 0; i < tile.View().Size(); ++i) {
         auto& value = tile.View().data()[i];
         if (beta == T{}) {
@@ -1194,7 +1526,7 @@ class NDArrayGemmPlan {
       reductions =
           ArrayMultiply(reductions, a_.Descriptor().TileCounts()[axis]);
     }
-    if (schedule_ == NDArrayGemmSchedule::kConcurrentOwners) {
+    if (schedule_ == GlobalArrayGemmSchedule::kConcurrentOwners) {
       ExecuteConcurrent(alpha, reductions);
     } else {
       ExecuteStreaming(alpha, reductions);
@@ -1331,7 +1663,7 @@ class NDArrayGemmPlan {
                        static_cast<std::size_t>(context_.Policy().max_threads))
             : std::size_t{1};
     context_.Execute(owner ? tasks : 0, [&](std::size_t task, WorkerContext&) {
-      auto tile = c_.LocalTile(output);
+      auto tile = GlobalArrayWriteTile(c_, output);
       const auto shape = c_.Descriptor().TileShape(output);
       const auto n = GroupExtent(shape, kHalf);
       const auto row = (rows / tasks) * task + std::min(task, rows % tasks);
@@ -1350,7 +1682,7 @@ class NDArrayGemmPlan {
                                  std::size_t first) {
     return ArrayProduct(std::span(shape).subspan(first, kHalf));
   }
-  static std::size_t MaxExtent(const NDArrayStorage<T, rank>& tensor,
+  static std::size_t MaxExtent(const GlobalArrayDescriptor<T, rank>& tensor,
                                std::size_t first) {
     std::size_t result = 1;
     for (std::size_t axis = first; axis < first + kHalf; ++axis) {
@@ -1363,7 +1695,7 @@ class NDArrayGemmPlan {
     }
     return result;
   }
-  void PackPanel(NDArray<const T, rank> source, std::size_t tile,
+  void PackPanel(GlobalArrayView<const T, rank> source, std::size_t tile,
                  std::size_t row, std::size_t rows, std::size_t column,
                  std::size_t columns, std::span<T> buffer) {
     if (source.Descriptor().Owner(tile) == context_.Rank()) {
@@ -1393,39 +1725,40 @@ class NDArrayGemmPlan {
     }
   }
   ExecutionContext& context_;
-  NDArray<const T, rank> a_, b_;
-  NDArray<T, rank> c_;
+  GlobalArrayView<const T, rank> a_, b_;
+  GlobalArrayView<T, rank> c_;
   std::array<std::size_t, 3> block_;
   std::array<Buffer<T>, 4> backing_;
-  NDArrayGemmWorkspace<T> workspace_;
-  NDArrayGemmSchedule schedule_ = NDArrayGemmSchedule::kStreaming;
+  GlobalArrayGemmWorkspace<T> workspace_;
+  GlobalArrayGemmSchedule schedule_ = GlobalArrayGemmSchedule::kStreaming;
   std::uint64_t identity_ = 0;
-  NDArrayGemmStats stats_;
-  std::array<const NDArrayStorage<T, rank>*, 3> owners_{};
+  GlobalArrayGemmStats stats_;
+  std::array<const GlobalArrayDescriptor<T, rank>*, 3> owners_{};
 };
 
 template <MpiArrayScalar T, std::size_t rank>
-struct NDArrayPhase {
+struct GlobalArrayPhase {
   enum class Kind : std::uint8_t { kFill, kCopy, kAxpy, kGemm };
   Kind kind;
-  NDArray<T, rank> output;
-  NDArray<const T, rank> input;
-  NDArrayGemmPlan<T, rank>* gemm = nullptr;
+  GlobalArrayView<T, rank> output;
+  GlobalArrayView<const T, rank> input;
+  GlobalArrayGemmPlan<T, rank>* gemm = nullptr;
   T alpha{}, beta{};
-  static NDArrayPhase Fill(NDArray<T, rank> output, T value) {
+  static GlobalArrayPhase Fill(GlobalArrayView<T, rank> output, T value) {
     return {Kind::kFill, output, {}, nullptr, value, T{}};
   }
   template <class A>
-  static NDArrayPhase Copy(NDArray<A, rank> source, NDArray<T, rank> output) {
+  static GlobalArrayPhase Copy(GlobalArrayView<A, rank> source,
+                               GlobalArrayView<T, rank> output) {
     return {Kind::kCopy, output, source.AsConst(), nullptr, T{1}, T{}};
   }
   template <class A>
-  static NDArrayPhase Axpy(NDArray<A, rank> source, NDArray<T, rank> output,
-                           T alpha) {
+  static GlobalArrayPhase Axpy(GlobalArrayView<A, rank> source,
+                               GlobalArrayView<T, rank> output, T alpha) {
     return {Kind::kAxpy, output, source.AsConst(), nullptr, alpha, T{1}};
   }
-  static NDArrayPhase Gemm(NDArrayGemmPlan<T, rank>& plan, T alpha = T{1},
-                           T beta = T{}) {
+  static GlobalArrayPhase Gemm(GlobalArrayGemmPlan<T, rank>& plan,
+                               T alpha = T{1}, T beta = T{}) {
     return {Kind::kGemm, plan.Output(), {}, &plan, alpha, beta};
   }
 };
@@ -1433,10 +1766,11 @@ struct NDArrayPhase {
 // Finite synchronous builtin operations; no closure serialization or task DAG.
 // Tensor owners and referenced GEMM plans must outlive this borrowed plan.
 template <MpiArrayScalar T, std::size_t rank, std::size_t phases>
-class PhasePlan {
+class GlobalArrayPhasePlan {
  public:
-  PhasePlan(ExecutionContext& context,
-            const std::array<NDArrayPhase<T, rank>, phases>& operations)
+  GlobalArrayPhasePlan(
+      ExecutionContext& context,
+      const std::array<GlobalArrayPhase<T, rank>, phases>& operations)
       : context_(context), operations_(operations) {
     Match();
     context_.RetainResource();
@@ -1448,9 +1782,9 @@ class PhasePlan {
       }
     }
   }
-  PhasePlan(const PhasePlan&) = delete;
-  PhasePlan& operator=(const PhasePlan&) = delete;
-  ~PhasePlan() {
+  GlobalArrayPhasePlan(const GlobalArrayPhasePlan&) = delete;
+  GlobalArrayPhasePlan& operator=(const GlobalArrayPhasePlan&) = delete;
+  ~GlobalArrayPhasePlan() {
     // Match validated these descriptors; accessing unchecked cached pointers
     // keeps destruction local and non-throwing.
     for (const auto& owners : owners_) {
@@ -1465,7 +1799,7 @@ class PhasePlan {
   void Execute() {
     Match();
     for (const auto& operation : operations_) {
-      using Kind = typename NDArrayPhase<T, rank>::Kind;
+      using Kind = typename GlobalArrayPhase<T, rank>::Kind;
       switch (operation.kind) {
         case Kind::kFill:
           autoqc::Fill(context_, operation.output, operation.alpha);
@@ -1487,26 +1821,36 @@ class PhasePlan {
  private:
   void Match() {
     context_.MatchWords(std::array<std::uint64_t, 4>{
-        static_cast<std::uint64_t>(NDArrayOperation::kPhases), phases, rank,
+        static_cast<std::uint64_t>(GlobalArrayOperation::kPhases), phases, rank,
         ArrayMpiTypeTag<T>()});
     context_.Validate([&] {
-      using Kind = typename NDArrayPhase<T, rank>::Kind;
+      using Kind = typename GlobalArrayPhase<T, rank>::Kind;
       for (std::size_t i = 0; i < phases; ++i) {
         const auto& op = operations_[i];
-        ArrayRequire(op.kind <= Kind::kGemm && op.output.IsDistributed() &&
+        ArrayRequire(op.kind <= Kind::kGemm && op.output.IsBound() &&
                          &op.output.Descriptor().Context() == &context_,
                      ArrayErrorCode::kBackend);
         owners_[i][0] = &op.output.Descriptor();
         ArrayRequire(op.kind == Kind::kGemm || !op.gemm,
                      ArrayErrorCode::kBackend);
         ArrayRequire(op.kind == Kind::kCopy || op.kind == Kind::kAxpy ||
-                         !op.input.IsDistributed(),
+                         !op.input.IsBound(),
                      ArrayErrorCode::kBackend);
         if (op.kind == Kind::kCopy || op.kind == Kind::kAxpy) {
-          ArrayRequire(op.input.IsDistributed() &&
+          ArrayRequire(op.input.IsBound() &&
                            &op.input.Descriptor().Context() == &context_,
                        ArrayErrorCode::kBackend);
-          NDArrayMatchLayout(op.output, op.input);
+          GlobalArrayMatchLayout(op.output, op.input);
+          ArrayRequire(
+              op.input.Descriptor().State() == op.output.Descriptor().State(),
+              ArrayErrorCode::kLayout);
+          const auto from = op.input.Descriptor().LocalStorage();
+          const auto to = op.output.Descriptor().LocalStorage();
+          ArrayRequire(op.input.Descriptor().Identity() ==
+                               op.output.Descriptor().Identity() ||
+                           !ArrayRangesOverlap(from.data(), from.size_bytes(),
+                                               to.data(), to.size_bytes()),
+                       ArrayErrorCode::kAliasing);
           owners_[i][1] = &op.input.Descriptor();
         } else if (op.kind == Kind::kGemm) {
           ArrayRequire(
@@ -1522,16 +1866,17 @@ class PhasePlan {
       context_.MatchWords(std::array<std::uint64_t, 5>{
           static_cast<std::uint64_t>(op.kind),
           op.output.Descriptor().Identity(),
-          op.input.IsDistributed() ? op.input.Descriptor().Identity() : 0,
+          op.input.IsBound() ? op.input.Descriptor().Identity() : 0,
           op.gemm ? op.gemm->Identity() : 0, op.input.IsConjugated()});
-      context_.MatchWords(NDArrayScalarWords(op.alpha));
-      context_.MatchWords(NDArrayScalarWords(op.beta));
+      context_.MatchWords(GlobalArrayScalarWords(op.alpha));
+      context_.MatchWords(GlobalArrayScalarWords(op.beta));
     }
   }
   ExecutionContext& context_;
-  std::array<NDArrayPhase<T, rank>, phases> operations_;
-  std::array<std::array<const NDArrayStorage<T, rank>*, 2>, phases> owners_{};
+  std::array<GlobalArrayPhase<T, rank>, phases> operations_;
+  std::array<std::array<const GlobalArrayDescriptor<T, rank>*, 2>, phases>
+      owners_{};
 };
 
 }  // namespace autoqc
-#endif  // AUTOQC_UTILS_NDARRAY_DISTRIBUTED_HPP
+#endif  // AUTOQC_UTILS_GA_HPP

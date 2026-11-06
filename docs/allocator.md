@@ -1,5 +1,13 @@
 # allocator.hpp
 
+`BudgetAllocator::ReserveBytes(bytes)` 返回不分配 backing 的可移动作用域预留；
+额度与普通分配、resize/remap 共用上限，析构或 `Reset()` 归还。失败不改变额度，
+通过 `MemoryResult` 报错。`AvailableBytes()` 已扣除受控分配和预留，
+`ReservedBytes()` 单独报告预留；`Stats()` 仍只统计实际受控分配。
+预留仅作用于当前 budget，不自动传播到 child；budget 必须活过预留对象。
+MoleOwner 的 `ReserveExternalBytes()` 同时预留分子和进程额度，任一失败回滚；
+它表示已声明的外部容量，不是实测 RSS，也不替第三方库分配内存。
+
 公开接口采用 Zig 风格：Allocator 是可复制的借用值（上下文指针＋函数表），具体后端持有状态。分配失败通过 MemoryResult 返回，不用异常传递。实现为独立 C++20 代码，借鉴 [Zig Allocator](https://github.com/ziglang/zig/blob/0.15.2/lib/std/mem/Allocator.zig) 的接口分层，没有复制 Zig 或 block2 源码。
 
 ## 基本使用

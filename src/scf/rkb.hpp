@@ -3,11 +3,16 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <bit>
 #include <cmath>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
+#include <memory_resource>
+#include <new>
 #include <optional>
 #include <span>
 #include <type_traits>
@@ -69,9 +74,9 @@ inline AOFrame RkbOneBodyInto(MoleView molecule, GtoRequest request,
                ArrayErrorCode::kLayout);
   const std::array shape{n, n};
   for (auto output : {overlap, hcore}) {
-    ArrayRequire(!output.IsDistributed() && !output.IsConjugated() &&
-                     std::ranges::equal(output.shape(), shape),
-                 ArrayErrorCode::kLayout);
+    ArrayRequire(
+        !output.IsConjugated() && std::ranges::equal(output.shape(), shape),
+        ArrayErrorCode::kLayout);
     ArrayCheckOutput(output);
     CheckJKMoleculeOutput(molecule, output);
   }
@@ -326,19 +331,22 @@ class RkbJKPlan {
 // A binding owns its scratch and borrows its read-only plan. Distinct bindings
 // can execute concurrently. No AutoQC allocations occur in Compute.
 class RkbJKWorkspace {
+  struct Pauli;
+
  public:
   using Scalar = std::complex<double>;
   RkbJKWorkspace(const RkbJKPlan& plan, std::size_t rhs, Allocator allocator,
-                 EinsumExecutionPolicy execution = {})
+                 EinsumExecutionPolicy execution = {},
+                 ExecutionContext* context = nullptr)
       : plan_(plan),
         rhs_(rhs),
-        budget_(allocator, WorkspaceLimit(plan, rhs)),
+        budget_(allocator, WorkspaceLimit(plan, rhs, context)),
         resource_(budget_.GetAllocator()),
         density_(&resource_),
         output_(&resource_) {
     const auto n = plan.Frame().dimension, m = n / 2;
     const auto count = ArrayMultiply(m, m), lanes = ArrayMultiply(2, rhs);
-    density_.resize(lanes);
+    density_.resize(ArrayMultiply(2, lanes));
     output_.resize(lanes);
     // Four lane matrices and eight full-result block matrices per RHS.
     values_ = GtoAllocate<Scalar>(budget_.GetAllocator(),
@@ -350,31 +358,88 @@ class RkbJKWorkspace {
           NDArray<Scalar, 2>(values_.Span().subspan((2 * h + 1) * count, count),
                              {m, m})};
     }
+    const bool prepare_pauli = rhs == 1 && PauliEligible(plan, context);
     for (std::size_t i = 0; i < plan.TermCount(); ++i) {
       const auto term = plan.Contraction(i);
-      bindings_[i].emplace(plan.Kernel(term.kernel), lanes,
-                           budget_.GetAllocator(), execution, term.order);
+      // Keep the raw native block visitor; Pauli uses its own derivative
+      // workers.
+      bindings_[i].emplace(plan.Kernel(term.kernel),
+                           ArrayMultiply(rhs, DensityCount(term)),
+                           budget_.GetAllocator(), execution, term.order,
+                           prepare_pauli && i != 0 ? nullptr : context);
       external_bytes_ =
-          ArraySizeAdd(external_bytes_, bindings_[i]->ExternalPayloadBytes());
+          ArraySizeAdd(external_bytes_, bindings_[i]->ExternalPayloadBytes() -
+                                            ReusedOptimizerBytes(plan, i));
     }
+    if (prepare_pauli && !PreparePauli(*context)) {
+      for (std::size_t i = 1; i < plan.TermCount(); ++i) {
+        bindings_[i].reset();
+      }
+      external_bytes_ = bindings_[0]->ExternalPayloadBytes();
+      for (std::size_t i = 1; i < plan.TermCount(); ++i) {
+        const auto term = plan.Contraction(i);
+        bindings_[i].emplace(
+            plan.Kernel(term.kernel), ArrayMultiply(rhs, DensityCount(term)),
+            budget_.GetAllocator(), execution, term.order, context);
+        external_bytes_ =
+            ArraySizeAdd(external_bytes_, bindings_[i]->ExternalPayloadBytes() -
+                                              ReusedOptimizerBytes(plan, i));
+      }
+    }
+    ArrayRequire(AdmittedBytes() <= plan.Limit(), ArrayErrorCode::kWorkspace);
   }
   RkbJKWorkspace(const RkbJKWorkspace&) = delete;
   RkbJKWorkspace& operator=(const RkbJKWorkspace&) = delete;
   ~RkbJKWorkspace() = default;
+  const AOFrame& Frame() const {
+    return plan_.Frame();
+  }
+  std::size_t RightHandSides() const {
+    return rhs_;
+  }
+  BasisDigest DirectTaskIdentity() const;
+  AoRepresentation DirectTaskRepresentation() const {
+    return pauli_ ? AoRepresentation::kSpherical : AoRepresentation::kSpinor;
+  }
+  std::size_t DirectTaskCount(
+      DiracCoulombLevel level = DiracCoulombLevel::kSSSS) const {
+    ArrayRequire(plan_.Kernel(0).Algorithm() == JKAlgorithm::kDirect,
+                 ArrayErrorCode::kLayout);
+    return TaskCount(level);
+  }
+  std::size_t TaskCount(
+      DiracCoulombLevel level = DiracCoulombLevel::kSSSS) const;
+  std::size_t DirectTaskBatches(JKTaskRange range,
+                                DiracCoulombLevel level) const {
+    ArrayRequire(plan_.Kernel(0).Algorithm() == JKAlgorithm::kDirect,
+                 ArrayErrorCode::kLayout);
+    return TaskBatches(range, level);
+  }
+  std::size_t TaskBatches(JKTaskRange range, DiracCoulombLevel level) const;
+  std::size_t DirectShellQuartets(DiracCoulombLevel level) const {
+    ArrayRequire(level <= DiracCoulombLevel::kSSSS, ArrayErrorCode::kShape);
+    std::size_t result = 0;
+    for (std::size_t i = 0; i < plan_.TermCount(); ++i) {
+      if (ActiveTerm(i, level)) {
+        result = ArraySizeAdd(
+            result,
+            plan_.Kernel(plan_.Contraction(i).kernel).Integrals().Size());
+      }
+    }
+    return result;
+  }
+  std::size_t CacheSSSS(std::size_t byte_limit = kMaxAllocation);
   std::size_t ControlledBytes() const {
     return budget_.Stats().live_bytes;
   }
   std::size_t ExternalPayloadBytes() const {
     return external_bytes_;
   }
-  static std::size_t ExternalPayloadBytes(const RkbJKPlan& plan) {
-    std::size_t external = 0;
-    for (std::size_t i = 0; i < plan.TermCount(); ++i) {
-      const auto& kernel = plan.Kernel(plan.Contraction(i).kernel);
-      external = ArraySizeAdd(
-          external, JKWorkspace<Scalar>::ExternalPayloadBytes(kernel));
-    }
-    return external;
+  static std::size_t ExternalPayloadBytes(const RkbJKPlan& plan,
+                                          ExecutionContext* context = nullptr) {
+    return ArraySizeAdd(
+        NativeExternalPayloadBytes(plan, context),
+        PauliEligible(plan, context) ? PauliExternalBytes(plan) : 0);
   }
   std::size_t PreparedBytes() const {
     return ArraySizeAdd(
@@ -389,12 +454,20 @@ class RkbJKWorkspace {
                    std::span<const JKOutput<Scalar>> outputs,
                    bool with_j = true, bool with_k = true,
                    GtoWrite write = GtoWrite::kAssign,
-                   DiracCoulombLevel level = DiracCoulombLevel::kSSSS) {
+                   DiracCoulombLevel level = DiracCoulombLevel::kSSSS,
+                   std::optional<JKTaskRange> tasks = std::nullopt) {
     const Timer<> timer;
     ArrayRequire(densities.size() == rhs_ && outputs.size() == rhs_ &&
                      write <= GtoWrite::kAccumulate &&
                      level <= DiracCoulombLevel::kSSSS,
                  ArrayErrorCode::kShape);
+    std::optional<TaskLayout> layout;
+    if (tasks) {
+      layout = Tasks(level);
+      ArrayRequire(tasks->begin <= tasks->end && tasks->step > 0 &&
+                       tasks->end <= layout->count,
+                   ArrayErrorCode::kShape);
+    }
     if (!with_j && !with_k) {
       return {};
     }
@@ -426,41 +499,82 @@ class RkbJKWorkspace {
       }
     }
     ArrayRequire(AdmittedBytes() <= plan_.Limit(), ArrayErrorCode::kWorkspace);
+    if (pauli_) {
+      CheckPauli(densities, outputs, with_j, with_k);
+    }
     std::ranges::fill(Accumulation(), Scalar{});
     JKReport report;
+    bool pair_ready = false;
     for (std::size_t i = 0; i < plan_.TermCount(); ++i) {
       const auto term = plan_.Contraction(i);
       const auto [a, b, c, d] = term.components;
-      if ((level == DiracCoulombLevel::kLLLL && i != 0) ||
-          (level == DiracCoulombLevel::kSSLL &&
-           ((a == 1 && b == 1 && c == 1 && d == 1) ||
-            (a != b && plan_.Options().with_ssss &&
-             plan_.Options().interaction == DiracInteraction::kBreit)))) {
+      if (!ActiveTerm(i, level)) {
         continue;
       }
-      const auto& frame = plan_.Kernel(term.kernel).Frame();
-      for (std::size_t h = 0; h < rhs_; ++h) {
-        // J consumes D[d,c], K consumes D[b,c]; these differ for mixed blocks.
-        density_[2 * h] = {frame, SpinorBlock(densities[h].matrix, d, c)};
-        density_[2 * h + 1] = {frame, SpinorBlock(densities[h].matrix, b, c)};
+      std::optional<JKTaskRange> selected;
+      if (tasks) {
+        selected = tasks->Intersect(layout->ranges[i]);
+        if (selected->begin == selected->end) {
+          continue;
+        }
       }
-      // shortcut: two RHS lanes also compute unused J/K partners. Retain one
-      // direct ERI traversal; add separate J/K lane selection if profiling
-      // warrants.
-      const auto part =
-          GetJKInto(*bindings_[i], density_, output_, with_j, with_k);
+      if (i == 1 && pauli_) {
+        const auto part = ComputePauli(densities.front().matrix, with_j, with_k,
+                                       level, selected);
+        report.integral_batches =
+            ArraySizeAdd(report.integral_batches, part.integral_batches);
+        report.shell_quartets =
+            ArraySizeAdd(report.shell_quartets, part.shell_quartets);
+        break;
+      }
+      const auto& frame = plan_.Kernel(term.kernel).Frame();
+      const auto lanes = DensityCount(term),
+                 active = ArrayMultiply(rhs_, lanes);
+      const auto bind_density = [&](const RkbContraction& item,
+                                    std::span<DensityView<Scalar>> target) {
+        const auto slots = DensityCount(item);
+        for (std::size_t h = 0; h < rhs_; ++h) {
+          target[slots * h] = {
+              frame, SpinorBlock(densities[h].matrix, item.components[3],
+                                 item.components[2])};
+          if (slots == 2) {
+            target[slots * h + 1] = {
+                frame, SpinorBlock(densities[h].matrix, item.components[1],
+                                   item.components[2])};
+          }
+        }
+      };
+      auto inputs = std::span(density_).first(active);
+      const auto output = std::span(output_).first(active);
+      bind_density(term, inputs);
+      JKReport part;
+      if (i == 1 &&
+          plan_.Kernel(term.kernel).Algorithm() == JKAlgorithm::kDirect) {
+        auto other = std::span(density_).subspan(active, active);
+        bind_density(plan_.Contraction(2), other);
+        part = bindings_[1]->ComputeTogether(*bindings_[2], inputs, other,
+                                             output, with_j, with_k, selected);
+        pair_ready = true;
+        bindings_[1]->StoreOutputs(output, with_j, with_k);
+      } else if (i == 2 && pair_ready) {
+        bindings_[2]->StoreOutputs(output, with_j, with_k);
+      } else {
+        part = bindings_[i]->Compute(inputs, output, with_j, with_k,
+                                     GtoWrite::kAssign, selected);
+      }
       report.integral_batches =
           ArraySizeAdd(report.integral_batches, part.integral_batches);
       report.shell_quartets =
           ArraySizeAdd(report.shell_quartets, part.shell_quartets);
       for (std::size_t h = 0; h < rhs_; ++h) {
         if (with_j) {
-          CopyInto(output_[2 * h].j, SpinorBlock(Result(h, false), a, b),
+          CopyInto(output_[lanes * h].j, SpinorBlock(Result(h, false), a, b),
                    Scalar{term.factor}, Scalar{1});
         }
         if (with_k) {
-          CopyInto(output_[2 * h + 1].k, SpinorBlock(Result(h, true), a, d),
-                   Scalar{term.factor}, Scalar{1});
+          CopyInto(output_[lanes * h + lanes - 1].k,
+                   SpinorBlock(Result(h, true), a, d), Scalar{term.factor},
+                   Scalar{1});
         }
       }
     }
@@ -500,6 +614,62 @@ class RkbJKWorkspace {
   }
 
  private:
+  struct TaskLayout {
+    std::array<JKTaskRange, 8> ranges{};
+    std::size_t count = 0;
+  };
+  TaskLayout Tasks(DiracCoulombLevel level) const;
+  bool ActiveTerm(std::size_t i, DiracCoulombLevel level) const {
+    const auto [a, b, c, d] = plan_.Contraction(i).components;
+    return !((level == DiracCoulombLevel::kLLLL && i != 0) ||
+             (level == DiracCoulombLevel::kSSLL &&
+              ((a == 1 && b == 1 && c == 1 && d == 1) ||
+               (a != b && plan_.Options().with_ssss &&
+                plan_.Options().interaction == DiracInteraction::kBreit))));
+  }
+  static bool PauliEligible(const RkbJKPlan& plan, ExecutionContext* context) {
+    const auto request = plan.Kernel(0).Integrals().Request();
+    return context && plan.Frame().dimension >= 64 &&
+           plan.Coulomb() == RkbCoulomb::kFull &&
+           plan.Options().interaction == DiracInteraction::kCoulomb &&
+           plan.Kernel(0).Algorithm() == JKAlgorithm::kDirect &&
+           request.backend == GtoBackend::kLibcint &&
+           request.memory_mode == GtoMemoryMode::kAllowExternal &&
+           request.precision == GtoPrecision::kBinary64;
+  }
+  static std::size_t PauliExternalBytes(const RkbJKPlan& plan) {
+    std::size_t result = 0;
+    // The real/spinor driver shares the same operator-specific CINTOpt bound;
+    // its basis primitive/contraction/angular dimensions do not change.
+    for (std::size_t k = 1; k < plan.KernelCount(); ++k) {
+      result = ArraySizeAdd(
+          result,
+          plan.Kernel(k).Integrals().ExternalMemory().packing_payload_bytes);
+    }
+    return result;
+  }
+  static std::size_t NativeExternalPayloadBytes(const RkbJKPlan& plan,
+                                                ExecutionContext* context) {
+    std::size_t external = 0;
+    for (std::size_t i = 0; i < plan.TermCount(); ++i) {
+      const auto& kernel = plan.Kernel(plan.Contraction(i).kernel);
+      external = ArraySizeAdd(
+          external, JKWorkspace<Scalar>::ExternalPayloadBytes(kernel, context) -
+                        ReusedOptimizerBytes(plan, i));
+    }
+    return external;
+  }
+  bool PreparePauli(ExecutionContext& context);
+  void CheckPauli(std::span<const DensityView<Scalar>> densities,
+                  std::span<const JKOutput<Scalar>> outputs, bool with_j,
+                  bool with_k);
+  JKReport ComputePauli(NDArray<const Scalar, 2> density, bool with_j,
+                        bool with_k, DiracCoulombLevel level,
+                        std::optional<JKTaskRange> tasks);
+  // J reads D[d,c], K reads D[b,c]; equal slots share a general density.
+  static constexpr std::size_t DensityCount(const RkbContraction& term) {
+    return term.components[1] == term.components[3] ? 1 : 2;
+  }
   static std::size_t CallerBytes(const RkbJKPlan& plan, std::size_t rhs) {
     const auto n = plan.Frame().dimension;
     return ArrayMultiply(
@@ -508,9 +678,24 @@ class RkbJKWorkspace {
                      sizeof(DensityView<Scalar>) + sizeof(JKOutput<Scalar>)));
   }
 
-  static std::size_t WorkspaceLimit(const RkbJKPlan& plan, std::size_t rhs) {
+  static std::size_t ReusedOptimizerBytes(const RkbJKPlan& plan,
+                                          std::size_t term) {
+    const auto index = plan.Contraction(term).kernel;
+    const auto& integrals = plan.Kernel(index).Integrals();
+    if (integrals.Request().backend == GtoBackend::kLibcint) {
+      for (std::size_t i = 0; i < term; ++i) {
+        if (plan.Contraction(i).kernel == index) {
+          // SSLL and LLSS borrow the same plan-owned optimizer.
+          return integrals.ExternalMemory().packing_payload_bytes;
+        }
+      }
+    }
+    return 0;
+  }
+  static std::size_t WorkspaceLimit(const RkbJKPlan& plan, std::size_t rhs,
+                                    ExecutionContext* context) {
     ArrayRequire(rhs > 0, ArrayErrorCode::kShape);
-    const auto external = ExternalPayloadBytes(plan);
+    const auto external = NativeExternalPayloadBytes(plan, context);
     const auto fixed = ArraySizeAdd(
         ArraySizeAdd(sizeof(plan), plan.ControlledBytes()),
         ArraySizeAdd(sizeof(RkbJKWorkspace),
@@ -533,7 +718,845 @@ class RkbJKWorkspace {
   std::pmr::vector<JKOutput<Scalar>> output_;
   Buffer<Scalar> values_;
   std::array<std::optional<JKWorkspace<Scalar>>, 8> bindings_;
+  std::optional<BudgetAllocator<true>> pauli_budget_;
+  std::shared_ptr<Pauli> pauli_;
 };
+// Exact real-component contraction in the uncoupled product-spin basis.
+// The public workspace retains native block visitation and Hamiltonian staging.
+struct RkbJKWorkspace::Pauli {
+  using C = std::complex<double>;
+  Pauli(RkbJKWorkspace& parent, ExecutionContext& context, Allocator allocator,
+        std::size_t limit)
+      : parent_(parent),
+        plan_(parent.plan_),
+        context_(context),
+        molecule_(plan_.Kernel(0).Molecule()),
+        n_(plan_.Frame().dimension / 4),
+        full_(ArrayMultiply(4, n_)),
+        square_(ArrayMultiply(full_, full_)),
+        allocator_(allocator),
+        resource_(allocator),
+        workers_(
+            context.Policy().mode == ExecutionMode::kOuterParallel
+                ? std::min(
+                      static_cast<std::size_t>(context.Policy().max_threads),
+                      ArrayMultiply(PairCount(molecule_.layout.shells.size(),
+                                              PairKind::kSymmetric),
+                                    PairCount(molecule_.layout.shells.size(),
+                                              PairKind::kSymmetric)))
+                : 1,
+            &resource_) {
+    const auto& plan = plan_;
+    context.CheckThread();
+    ArrayRequire(context.Size() == 1 && n_ > 0 &&
+                     plan.Contraction(1).factor == plan.Contraction(2).factor &&
+                     plan.Coulomb() == RkbCoulomb::kFull &&
+                     plan.Options().interaction == DiracInteraction::kCoulomb &&
+                     plan.Kernel(0).Algorithm() == JKAlgorithm::kDirect &&
+                     plan.Kernel(0).Integrals().Request().backend ==
+                         GtoBackend::kLibcint,
+                 ArrayErrorCode::kLayout);
+    values_ = GtoAllocate<C>(
+        allocator_, ArraySizeAdd(ArrayMultiply(2, square_), square_ / 2));
+    JKWorkspace<C>::PrepareSpinorTransform(molecule_, Angular(), allocator_);
+    const auto ns = molecule_.layout.shells.size();
+    pairs_ = GtoAllocate<std::array<std::size_t, 2>>(
+        allocator_, PairCount(ns, PairKind::kSymmetric));
+    std::size_t pair = 0;
+    for (std::size_t i = 0; i < ns; ++i) {
+      for (std::size_t j = 0; j <= i; ++j) {
+        pairs_.Span()[pair++] = {i, j};
+      }
+    }
+    (void)ArraySizeAdd(ArrayMultiply(pairs_.Size(), pairs_.Size()),
+                       workers_.size());
+    const auto offsets = molecule_.layout.ao_loc[1];
+    std::size_t extent = 0;
+    for (std::size_t s = 1; s < offsets.size(); ++s) {
+      extent = std::max(extent, offsets[s] - offsets[s - 1]);
+    }
+    const auto block = ArrayMultiply(ArrayMultiply(extent, extent),
+                                     ArrayMultiply(extent, extent));
+    const auto panel_pair = ArrayMultiply(4, ArrayMultiply(extent, extent));
+    (void)GtoInteger(panel_pair);
+    const auto gemm_elements =
+        ArraySizeAdd(ArrayMultiply(32, block), ArrayMultiply(2, panel_pair));
+    const std::array inputs{molecule_};
+    for (std::size_t op = 0; op < (plan.Options().with_ssss ? 2U : 1U); ++op) {
+      auto request = plan.Kernel(op + 1).Integrals().Request();
+      request.representation = AoRepresentation::kSpherical;
+      request.components = op == 0 ? 4 : 16;
+      real_[op].emplace(request, molecule_, GtoSymmetry::kS1, allocator_,
+                        limit);
+      external_ = ArraySizeAdd(
+          external_, real_[op]->ExternalMemory().packing_payload_bytes);
+      for (auto& worker : workers_) {
+        worker.engines[op].emplace(*real_[op], inputs, allocator_);
+      }
+    }
+    for (auto& worker : workers_) {
+      worker.gemm = GtoAllocate<C>(allocator_, gemm_elements);
+      worker.block = GtoAllocate<double>(allocator_, ArrayMultiply(block, 16));
+      worker.jk = GtoAllocate<C>(allocator_, ArrayMultiply(square_, 2));
+    }
+  }
+  std::size_t ExternalPayloadBytes() const {
+    return external_;
+  }
+  std::size_t CacheSSSS(std::size_t byte_limit) {
+    context_.CheckThread();
+    ArrayRequire(plan_.Options().with_ssss, ArrayErrorCode::kLayout);
+    const auto loc = molecule_.layout.ao_loc[1];
+    const auto weight = [&](std::size_t p) {
+      const auto [i, j] = pairs_.Span()[p];
+      return ArrayMultiply(loc[i + 1] - loc[i], loc[j + 1] - loc[j]);
+    };
+    std::size_t prefix = 0, cells = 0;
+    for (std::size_t p = 0; p < pairs_.Size(); ++p) {
+      const auto w = weight(p);
+      prefix = ArraySizeAdd(prefix, w);
+      cells = ArraySizeAdd(cells, ArrayMultiply(w, prefix));
+    }
+    const auto count = ArrayMultiply(16, cells);
+    const auto bytes =
+        ArraySizeAdd(ArrayMultiply(count, sizeof(double)),
+                     ArrayMultiply(ArraySizeAdd(pairs_.Size(), 1),
+                                   sizeof(std::array<std::size_t, 2>)));
+    ArrayRequire(bytes <= byte_limit, ArrayErrorCode::kWorkspace);
+    if (cached_.Size()) {
+      return bytes;
+    }
+    auto index = GtoAllocate<std::array<std::size_t, 2>>(
+        allocator_, ArraySizeAdd(pairs_.Size(), 1));
+    index.Span()[0] = {};
+    for (std::size_t p = 0; p < pairs_.Size(); ++p) {
+      const auto w = weight(p);
+      const auto sum = ArraySizeAdd(index.Span()[p][0], w);
+      index.Span()[p + 1] = {
+          sum, ArraySizeAdd(index.Span()[p][1], ArrayMultiply(w, sum))};
+    }
+    auto cached = GtoAllocate<double>(allocator_, count);
+    ArrayRequire(parent_.AdmittedBytes() <= plan_.Limit(),
+                 ArrayErrorCode::kWorkspace);
+    std::atomic_size_t next{0};
+    const auto np = pairs_.Size(), ns = molecule_.layout.shells.size();
+    const auto tasks = ArrayMultiply(np, np);
+    const BlasThreadScope threads(1);
+    context_.ForEach(workers_.size(), [&](std::size_t worker, WorkerContext&) {
+      for (;;) {
+        const auto item = next.fetch_add(1, std::memory_order_relaxed);
+        if (item >= tasks) {
+          break;
+        }
+        const auto p = item / np, q = item % np;
+        if (p < q) {
+          continue;
+        }
+        const auto [i, j] = pairs_.Span()[p];
+        const auto [k, l] = pairs_.Span()[q];
+        const std::array shape{16UZ, loc[i + 1] - loc[i], loc[j + 1] - loc[j],
+                               loc[k + 1] - loc[k], loc[l + 1] - loc[l]};
+        const auto offset =
+            16 * (index.Span()[p][1] + weight(p) * index.Span()[q][0]);
+        const std::array inputs{molecule_};
+        const NDArray<double, 5> tensor(
+            cached.Span().subspan(offset, ArrayProduct(shape)), shape);
+        const std::array target{tensor.AsDynamic()};
+        workers_[worker].engines[1]->ComputeBatch(
+            inputs, ((i * ns + j) * ns + k) * ns + l, target);
+      }
+    });
+    cache_index_ = std::move(index);
+    cached_ = std::move(cached);
+    return bytes;
+  }
+  void Check(std::span<const DensityView<C>> densities,
+             std::span<const JKOutput<C>> outputs, bool with_j, bool with_k) {
+    context_.CheckThread();
+    for (const auto& density : densities) {
+      ArrayCheckScratch(values_.Span(), density.matrix);
+      ArrayCheckScratch(pairs_.Span(), density.matrix);
+      ArrayCheckScratch(cached_.Span(), density.matrix);
+      ArrayCheckScratch(cache_index_.Span(), density.matrix);
+      for (const auto& worker : workers_) {
+        ArrayCheckScratch(worker.block.Span(), density.matrix);
+        ArrayCheckScratch(worker.jk.Span(), density.matrix);
+        ArrayCheckScratch(worker.gemm.Span(), density.matrix);
+      }
+    }
+    const auto check = [&](auto output) {
+      ArrayCheckScratch(std::span(this, 1), output);
+      ArrayCheckScratch(std::span(workers_.data(), workers_.size()), output);
+      ArrayCheckScratch(std::span(real_.data(), real_.size()), output);
+      ArrayCheckScratch(values_.Span(), output);
+      ArrayCheckScratch(pairs_.Span(), output);
+      ArrayCheckScratch(cached_.Span(), output);
+      ArrayCheckScratch(cache_index_.Span(), output);
+      for (const auto& worker : workers_) {
+        ArrayCheckScratch(worker.block.Span(), output);
+        ArrayCheckScratch(worker.jk.Span(), output);
+        ArrayCheckScratch(worker.gemm.Span(), output);
+      }
+    };
+    for (const auto& output : outputs) {
+      if (with_j) {
+        check(output.j);
+      }
+      if (with_k) {
+        check(output.k);
+      }
+    }
+  }
+  bool HasSSSSCache() const {
+    return cached_.Size() != 0;
+  }
+  std::size_t TaskCount() const {
+    return ArrayMultiply(pairs_.Size(), pairs_.Size());
+  }
+  std::size_t TaskBatches(JKTaskRange range, DiracCoulombLevel level) const {
+    auto count = range.Count();
+    if (count == 0) {
+      return 0;
+    }
+    if (plan_.Options().with_ssss && level == DiracCoulombLevel::kSSSS &&
+        !HasSSSSCache()) {
+      // Number of lower-triangular cells in a row-major pair-matrix prefix.
+      const auto prefix = [&](std::size_t end) {
+        const auto row = end / pairs_.Size(), column = end % pairs_.Size();
+        return ArraySizeAdd(PairCount(row, PairKind::kSymmetric),
+                            std::min(column, row + 1));
+      };
+      if (range.step == 1) {
+        count = ArraySizeAdd(count, prefix(range.end) - prefix(range.begin));
+      } else {
+        const auto np = pairs_.Size();
+        for (auto row = range.begin / np; row <= (range.end - 1) / np; ++row) {
+          count = ArraySizeAdd(
+              count, range.Intersect({row * np, row * np + row + 1}).Count());
+        }
+      }
+    }
+    return count;
+  }
+  JKReport Compute(NDArray<const C, 2> input, bool with_j, bool with_k,
+                   DiracCoulombLevel level, std::optional<JKTaskRange> subset) {
+    const Timer<> timer;
+    const BlasThreadScope threads(1);
+    const auto u = Angular(), temp = Temporary(), d = Matrix(0);
+    // LLLL is already accumulated; its parent output lanes are free to pack
+    // arbitrary signed strides and conjugation before the basis change.
+    const NDArray<C, 2> native(parent_.values_.Span().first(square_),
+                               {full_, full_});
+    CopyInto(input, native);
+    for (std::size_t a = 0; a < 2; ++a) {
+      for (std::size_t b = 0; b < 2; ++b) {
+        MatmulInto(u, SpinorBlock(native, a, b), temp);
+        MatmulInto(temp, u.Adjoint(), SpinorBlock(d, a, b));
+      }
+    }
+    JKReport report;
+    const bool with_ssss =
+        plan_.Options().with_ssss && level == DiracCoulombLevel::kSSSS;
+    for (auto& worker : workers_) {
+      std::ranges::fill(worker.jk.Span(), C{});
+      worker.calls = 0;
+    }
+    std::atomic<std::size_t> next{0};
+    const auto pair_count = pairs_.Size();
+    const auto range = subset.value_or(JKTaskRange{0, TaskCount()});
+    const auto tasks = range.Count();
+    context_.ForEach(workers_.size(), [&](std::size_t w, WorkerContext&) {
+      auto& worker = workers_[w];
+      const auto ns = molecule_.layout.shells.size();
+      const auto loc = molecule_.layout.ao_loc[1];
+      for (;;) {
+        const auto ordinal = next.fetch_add(1, std::memory_order_relaxed);
+        if (ordinal >= tasks) {
+          break;
+        }
+        const auto item = range.begin + ordinal * range.step;
+        const auto bra = item / pair_count, ket = item % pair_count;
+        const auto [i, j] = pairs_.Span()[bra];
+        const auto [k, l] = pairs_.Span()[ket];
+        const std::array shells{i, j, k, l};
+        const std::array first{loc[i], loc[j], loc[k], loc[l]};
+        const std::array shape{loc[i + 1] - loc[i], loc[j + 1] - loc[j],
+                               loc[k + 1] - loc[k], loc[l + 1] - loc[l]};
+        const auto task = ((i * ns + j) * ns + k) * ns + l;
+        RunBlock<false>(worker, shells, first, shape, task, with_j, with_k);
+        if (with_ssss && bra >= ket) {
+          RunBlock<true>(worker, shells, first, shape, task, with_j, with_k);
+        }
+      }
+    });
+    for (std::size_t out = 0; out < 2; ++out) {
+      if (out == 0 ? !with_j : !with_k) {
+        continue;
+      }
+      auto sum = Matrix(1);
+      FillInto(sum, C{});
+      for (const auto& worker : workers_) {
+        const NDArray<const C, 2> part(
+            worker.jk.Span().subspan(out * square_, square_), {full_, full_});
+        CopyInto(part, sum, C{1}, C{1});
+      }
+      for (std::size_t a = 0; a < 2; ++a) {
+        for (std::size_t b = 0; b < 2; ++b) {
+          if (out == 0 ? a != b : a == 0 && b == 0) {
+            continue;
+          }
+          MatmulInto(u.Adjoint(), SpinorBlock(sum, a, b), temp);
+          MatmulInto(temp, u, SpinorBlock(parent_.Result(0, out != 0), a, b),
+                     {}, C{1}, C{1});
+        }
+      }
+    }
+    for (const auto& worker : workers_) {
+      report.integral_batches += worker.calls;
+    }
+    const auto ns = molecule_.layout.shells.size();
+    const auto ordered =
+        ArrayMultiply(ArrayMultiply(ns, ns), ArrayMultiply(ns, ns));
+    report.shell_quartets = ArraySizeAdd(
+        report.shell_quartets, ArrayMultiply(ordered, with_ssss ? 3U : 2U));
+    report.wall_seconds = timer.Elapsed().wall;
+    return report;
+  }
+
+ private:
+  struct Worker {
+    std::array<std::optional<GtoEngine>, 2> engines;
+    Buffer<double> block;
+    Buffer<C> jk, gemm;
+    std::size_t calls = 0;
+  };
+  NDArray<C, 2> Angular() {
+    return {values_.Span().subspan(2 * square_, square_ / 4), {2 * n_, 2 * n_}};
+  }
+  NDArray<C, 2> Temporary() {
+    return {values_.Span().subspan(2 * square_ + square_ / 4, square_ / 4),
+            {2 * n_, 2 * n_}};
+  }
+  NDArray<C, 2> Matrix(std::size_t index) {
+    return {values_.Span().subspan(index * square_, square_), {full_, full_}};
+  }
+  static constexpr C SpinCoefficient(std::size_t component, std::size_t a,
+                                     std::size_t b) {
+    if (component == 3) {
+      return a == b ? C{1} : C{};
+    }
+    if (component == 2) {
+      return a == b ? C{0, a == 0 ? 1. : -1.} : C{};
+    }
+    if (a == b) {
+      return {};
+    }
+    return component == 0 ? C{0, 1} : C{a == 0 ? 1. : -1.};
+  }
+  template <bool ssss>
+  static constexpr auto Coefficients() {
+    std::array<std::array<C, ssss ? 16 : 4>, 16> result{};
+    for (std::size_t spin = 0; spin < 16; ++spin) {
+      for (std::size_t b = 0; b < (ssss ? 4U : 1U); ++b) {
+        for (std::size_t a = 0; a < 4; ++a) {
+          const auto x = SpinCoefficient(a, (spin >> 3) & 1, (spin >> 2) & 1);
+          const auto y =
+              SpinCoefficient(ssss ? b : 3, (spin >> 1) & 1, spin & 1);
+          result[spin][b * 4 + a] =
+              C{x.real() * y.real() - x.imag() * y.imag(),
+                x.real() * y.imag() + x.imag() * y.real()};
+        }
+      }
+    }
+    return result;
+  }
+  template <bool ssss>
+  static constexpr auto NonzeroTerms() {
+    struct Terms {
+      std::array<std::size_t, ssss ? 4 : 2> index{};
+      std::array<C, ssss ? 4 : 2> value{};
+      std::size_t count = 0;
+    };
+    std::array<Terms, 16> result{};
+    constexpr auto coefficients = Coefficients<ssss>();
+    for (std::size_t spin = 0; spin < result.size(); ++spin) {
+      auto& terms = result[spin];
+      for (std::size_t c = 0; c < coefficients[spin].size(); ++c) {
+        if (coefficients[spin][c] != C{}) {
+          ArrayRequire(terms.count < terms.index.size());
+          terms.index[terms.count] = c;
+          terms.value[terms.count++] = coefficients[spin][c];
+        }
+      }
+    }
+    return result;
+  }
+  void ContractSSLL(Worker& worker, const double* raw,
+                    const std::array<std::size_t, 4>& first,
+                    const std::array<std::size_t, 4>& shape,
+                    const std::array<bool, 8>& keep, bool with_j, bool with_k) {
+    const auto cells = ArrayProduct(shape);
+    const auto extent = *std::ranges::max_element(shape);
+    auto* packed = worker.gemm.Data();
+    auto* result = packed + 16 * extent * extent;
+    // Four raw and four permuted lanes fit the existing sixteen-lane block.
+    auto* scratch = worker.block.Data() + 4 * cells;
+    const auto orbit = JKWorkspace<C>::SpinorOrbit({0, 1, 2, 3});
+    const auto* density = values_.Data();
+    const auto half = 2 * n_;
+    // Each row of (i sigma_x, i sigma_y, i sigma_z, I) has one nonzero.
+    const auto spin_value = []<std::size_t component>(std::size_t row,
+                                                      C value) {
+      if constexpr (component == 0 || component == 2) {
+        value = C{-value.imag(), value.real()};
+      }
+      if constexpr (component == 1 || component == 2) {
+        return row ? -value : value;
+      }
+      return value;
+    };
+    const auto contract = [&]<bool exchange, bool ll>(
+                              const double* matrix,
+                              std::array<std::size_t, 2> rows,
+                              std::array<std::size_t, 2> cols,
+                              std::array<std::size_t, 2> free,
+                              std::array<std::size_t, 2> sum, std::size_t t) {
+      const auto stride = shape[cols[0]] * shape[cols[1]];
+      const bool transpose = free[0] != rows[0] && free[0] != rows[1];
+      if (transpose) {
+        std::swap(rows, cols);
+      }
+      const auto m = shape[rows[0]] * shape[rows[1]],
+                 k = shape[cols[0]] * shape[cols[1]];
+      constexpr auto lanes = exchange ? 4UZ : 1UZ;
+      const auto pack = [&]<std::size_t component>() {
+        const auto phase = (t & 1) && component < 3 ? -1. : 1.;
+        for (std::size_t i = 0; i < shape[cols[0]]; ++i) {
+          for (std::size_t j = 0; j < shape[cols[1]]; ++j) {
+            auto p = first[cols[0]] + i, q = first[cols[1]] + j;
+            if (sum[0] != cols[0]) {
+              std::swap(p, q);
+            }
+            const auto base =
+                ((transpose ? component * k : 0) + i * shape[cols[1]] + j) *
+                lanes;
+            if constexpr (exchange) {
+              const auto read = [&](std::size_t u, std::size_t v) {
+                return density[(p + u * n_ + (ll ? 0 : half)) * full_ + q +
+                               v * n_ + (ll ? half : 0)];
+              };
+              for (std::size_t u = 0; u < 2; ++u) {
+                for (std::size_t v = 0; v < 2; ++v) {
+                  C value{};
+                  if (transpose) {
+                    const auto spin =
+                        component < 2 ? 1 - (ll ? v : u) : (ll ? v : u);
+                    value = phase * spin_value.template operator()<component>(
+                                        ll ? spin : u,
+                                        read(ll ? u : spin, ll ? spin : v));
+                  } else {
+                    value = read(u, v);
+                  }
+                  packed[base + 2 * u + v] = value;
+                }
+              }
+            } else {
+              C value{};
+              for (std::size_t u = 0; u < 2; ++u) {
+                const auto v = ll && component < 2 ? 1 - u : u;
+                const auto element =
+                    density[(p + u * n_ + (ll ? half : 0)) * full_ + q +
+                            v * n_ + (ll ? half : 0)];
+                if constexpr (ll) {
+                  value +=
+                      spin_value.template operator()<component>(v, element);
+                } else {
+                  value += element;
+                }
+              }
+              packed[base] = (transpose ? phase : 1.) * value;
+            }
+          }
+        }
+      };
+      if (transpose) {
+        [&]<std::size_t... component>(std::index_sequence<component...>) {
+          (pack.template operator()<component>(), ...);
+        }(std::make_index_sequence<4>{});
+      } else {
+        pack.template operator()<0>();
+      }
+      // Component-major panels stack M for A or K for A^T; one GEMM covers
+      // all four components, with Pauli factors on the matching side.
+      ArrayRequire(
+          BlasGemm(transpose ? BlasOperation::kTranspose : BlasOperation::kNone,
+                   BlasOperation::kNone, m * (transpose ? 1 : 4), 2 * lanes,
+                   k * (transpose ? 4 : 1), plan_.Contraction(1).factor, matrix,
+                   stride, reinterpret_cast<const double*>(packed), 2 * lanes,
+                   0., reinterpret_cast<double*>(result), 2 * lanes),
+          ArrayErrorCode::kBackend);
+      auto* output = worker.jk.Data() + (exchange ? square_ : 0);
+      for (std::size_t i = 0; i < shape[rows[0]]; ++i) {
+        for (std::size_t j = 0; j < shape[rows[1]]; ++j) {
+          auto p = first[rows[0]] + i, q = first[rows[1]] + j;
+          if (free[0] != rows[0]) {
+            std::swap(p, q);
+          }
+          const auto base = (i * shape[rows[1]] + j) * lanes;
+          for (std::size_t u = 0; u < 2; ++u) {
+            for (std::size_t v = 0; v < 2; ++v) {
+              C value{};
+              if (transpose) {
+                value = exchange ? result[base + 2 * u + v]
+                                 : (u == v ? result[base] : C{});
+              } else {
+                const auto merge = [&]<std::size_t component>() {
+                  const auto* part = result + component * m * lanes + base;
+                  C term{};
+                  if constexpr (exchange) {
+                    const auto spin =
+                        component < 2 ? 1 - (ll ? v : u) : (ll ? v : u);
+                    term = spin_value.template operator()<component>(
+                        ll ? spin : u, part[ll ? 2 * u + spin : 2 * spin + v]);
+                  } else if (v == (component < 2 ? 1 - u : u)) {
+                    term =
+                        spin_value.template operator()<component>(u, part[0]);
+                  }
+                  value += ((t & 1) && component < 3 ? -1. : 1.) * term;
+                };
+                [&]<std::size_t... component>(
+                    std::index_sequence<component...>) {
+                  (merge.template operator()<component>(), ...);
+                }(std::make_index_sequence<4>{});
+              }
+              output[(p + u * n_ + (ll ? 0 : half)) * full_ + q + v * n_ +
+                     (exchange ? (ll ? half : 0) : (ll ? 0 : half))] += value;
+            }
+          }
+        }
+      }
+    };
+    if (with_j) {
+      for (std::size_t t = 0; t < 4; ++t) {
+        if (keep[t]) {
+          const auto [a, b, c, d] = orbit[t];
+          contract.template operator()<false, false>(raw, {0, 1}, {2, 3},
+                                                     {a, b}, {d, c}, t);
+          contract.template operator()<false, true>(raw, {0, 1}, {2, 3}, {c, d},
+                                                    {b, a}, t);
+        }
+      }
+    }
+    if (with_k) {
+      for (std::size_t family = 0; family < 2; ++family) {
+        const std::array rows{0UZ, family ? 2UZ : 3UZ},
+            cols{1UZ, family ? 3UZ : 2UZ};
+        for (std::size_t component = 0; component < 4; ++component) {
+          JKWorkspace<double>::PermuteSpinorPanel(raw + component * cells,
+                                                  shape, family,
+                                                  scratch + component * cells);
+        }
+        for (std::size_t t = 0; t < 4; ++t) {
+          if (keep[t] && ((t == 1 || t == 2) == (family == 1))) {
+            const auto [a, b, c, d] = orbit[t];
+            contract.template operator()<true, false>(scratch, rows, cols,
+                                                      {a, d}, {b, c}, t);
+            contract.template operator()<true, true>(scratch, rows, cols,
+                                                     {c, b}, {d, a}, t);
+          }
+        }
+      }
+    }
+  }
+  template <bool ssss>
+  void RunBlock(Worker& worker, const std::array<std::size_t, 4>& shells,
+                const std::array<std::size_t, 4>& first,
+                const std::array<std::size_t, 4>& shape, std::size_t task,
+                bool with_j, bool with_k) {
+    constexpr std::size_t components = ssss ? 16 : 4;
+    const std::array dimensions{components, shape[0], shape[1], shape[2],
+                                shape[3]};
+    const double* raw = nullptr;
+    if constexpr (ssss) {
+      if (cached_.Size()) {
+        const auto p = PairIndex(shells[0], shells[1], PairKind::kSymmetric);
+        const auto q = PairIndex(shells[2], shells[3], PairKind::kSymmetric);
+        raw = cached_.Data() +
+              16 * (cache_index_.Span()[p][1] +
+                    shape[0] * shape[1] * cache_index_.Span()[q][0]);
+      }
+    }
+    if (!raw) {
+      const NDArray<double, 5> tensor(worker.block.Span(), dimensions);
+      const std::array target{tensor.AsDynamic()};
+      const std::array inputs{molecule_};
+      worker.engines[ssss ? 1 : 0]->ComputeBatch(inputs, task, target);
+      ++worker.calls;
+      raw = worker.block.Data();
+    }
+    const auto orbit = JKWorkspace<C>::SpinorOrbit({0, 1, 2, 3});
+    std::array<bool, 8> keep{};
+    for (std::size_t t = 0; t < (ssss ? 8U : 4U); ++t) {
+      keep[t] = true;
+      for (std::size_t previous = 0; previous < t; ++previous) {
+        bool same = true;
+        for (std::size_t axis = 0; axis < 4; ++axis) {
+          same &= shells[orbit[t][axis]] == shells[orbit[previous][axis]];
+        }
+        keep[t] &= !same;
+      }
+    }
+    if constexpr (!ssss) {
+      ContractSSLL(worker, raw, first, shape, keep, with_j, with_k);
+      return;
+    }
+    constexpr auto terms = NonzeroTerms<ssss>();
+    const auto cells = ArrayProduct(shape);
+    const std::array size{2 * shape[0], 2 * shape[1], 2 * shape[2],
+                          2 * shape[3]};
+    const auto spin_cells = ArrayMultiply(16, cells);
+    const auto extent = *std::ranges::max_element(size);
+    auto* matrix = worker.gemm.Data();
+    auto* scratch = matrix + spin_cells;
+    auto* packed = scratch + spin_cells;
+    auto* result = packed + extent * extent;
+    const auto* density = values_.Data();
+    const auto half = 2 * n_;
+    const double factor = plan_.Contraction(ssss ? 3 : 1).factor;
+    const auto expand = [&]<std::size_t spin>() {
+      constexpr auto coefficients = terms[spin];
+      const auto [ni, nj, nk, nl] = shape;
+      const auto count = cells;
+      const auto scale = factor;
+      const auto* source = raw;
+      auto* target = matrix;
+      std::size_t linear = 0;
+      for (std::size_t i = 0; i < ni; ++i) {
+        const auto p = i + ((spin >> 3) & 1) * ni;
+        for (std::size_t j = 0; j < nj; ++j) {
+          const auto q = j + ((spin >> 2) & 1) * nj;
+          for (std::size_t k = 0; k < nk; ++k) {
+            const auto r = k + ((spin >> 1) & 1) * nk;
+            auto* row = target +
+                        ((p * (2 * nj) + q) * (2 * nk) + r) * (2 * nl) +
+                        (spin & 1) * nl;
+            for (std::size_t l = 0; l < nl; ++l, ++linear) {
+              C value{};
+              for (std::size_t t = 0; t < coefficients.count; ++t) {
+                value += coefficients.value[t] *
+                         source[coefficients.index[t] * count + linear];
+              }
+              row[l] = scale * value;
+            }
+          }
+        }
+      }
+    };
+    [&]<std::size_t... spin>(std::index_sequence<spin...>) {
+      (expand.template operator()<spin>(), ...);
+    }(std::make_index_sequence<16>{});
+    // Only the density and output pairs carry reversal phases; the mature
+    // GEMM loop consumes contiguous matrices exactly as in ContractSpinorBlock.
+    const auto pair = [&](std::array<std::size_t, 2> axes, std::size_t i,
+                          std::size_t j, unsigned mask, bool swap) {
+      std::array<std::size_t, 2> index{};
+      int phase = 1;
+      const std::array local{i, j};
+      for (std::size_t a = 0; a < 2; ++a) {
+        const auto axis = axes[a];
+        auto spin = local[a] / shape[axis];
+        if (mask & (1U << axis)) {
+          phase *= spin ? -1 : 1;
+          spin ^= 1;
+        }
+        index[a] = first[axis] + local[a] % shape[axis] + spin * n_;
+      }
+      if (swap) {
+        std::swap(index[0], index[1]);
+      }
+      return std::pair{index, phase};
+    };
+    const auto contract =
+        [&](const C* block, std::array<std::size_t, 2> rows,
+            std::array<std::size_t, 2> cols, std::array<std::size_t, 2> free,
+            std::array<std::size_t, 2> sum, unsigned mask,
+            std::array<std::size_t, 2> input_slots,
+            std::array<std::size_t, 2> output_slots, bool exchange) {
+          auto* output = worker.jk.Data() + (exchange ? square_ : 0);
+          JKWorkspace<C>::ContractSpinorPanel<1>(
+              block, size, rows, cols, free, sum, packed, result,
+              [&](auto axes, auto i, auto j, bool swap) {
+                const auto [index, phase] = pair(axes, i, j, mask, swap);
+                return double(phase) *
+                       density[(index[0] + input_slots[0] * half) * full_ +
+                               index[1] + input_slots[1] * half];
+              },
+              [&](auto axes, auto i, auto j, bool swap, C value) {
+                const auto [index, phase] = pair(axes, i, j, mask, swap);
+                output[(index[0] + output_slots[0] * half) * full_ + index[1] +
+                       output_slots[1] * half] += double(phase) * value;
+              });
+        };
+    const auto apply = [&](const C* block, std::array<std::size_t, 2> rows,
+                           std::array<std::size_t, 2> cols, std::size_t t,
+                           bool exchange) {
+      const auto [a, b, c, d] = orbit[t];
+      const auto mask = (t & 1 ? 3U : 0U) | (t & 2 ? 12U : 0U);
+      if constexpr (ssss) {
+        contract(block, rows, cols, {a, exchange ? d : b},
+                 {exchange ? b : d, c}, mask, {1, 1}, {1, 1}, exchange);
+      } else {
+        contract(block, rows, cols, {a, exchange ? d : b},
+                 {exchange ? b : d, c}, mask, {exchange ? 1UZ : 0UZ, 0},
+                 {1, exchange ? 0UZ : 1UZ}, exchange);
+        contract(block, rows, cols, {c, exchange ? b : d},
+                 {exchange ? d : b, a}, mask, {exchange ? 0UZ : 1UZ, 1},
+                 {0, exchange ? 1UZ : 0UZ}, exchange);
+      }
+    };
+    if (with_j) {
+      for (std::size_t t = 0; t < (ssss ? 8U : 4U); ++t) {
+        if (keep[t]) {
+          apply(matrix, {0, 1}, {2, 3}, t, false);
+        }
+      }
+    }
+    if (!with_k) {
+      return;
+    }
+    for (std::size_t family = 0; family < 2; ++family) {
+      const std::array rows{0UZ, family ? 2UZ : 3UZ},
+          cols{1UZ, family ? 3UZ : 2UZ};
+      JKWorkspace<C>::PermuteSpinorPanel(matrix, size, family, scratch);
+      for (std::size_t t = 0; t < (ssss ? 8U : 4U); ++t) {
+        if (keep[t] && (((t & 3) == 1 || (t & 3) == 2) == (family == 1))) {
+          apply(scratch, rows, cols, t, true);
+        }
+      }
+    }
+  }
+
+  RkbJKWorkspace& parent_;
+  const RkbJKPlan& plan_;
+  ExecutionContext& context_;
+  MoleView molecule_;
+  std::size_t n_, full_, square_, external_ = 0;
+  Allocator allocator_;
+  PmrResource resource_;
+  std::array<std::optional<GtoPlan>, 2> real_;
+  std::pmr::vector<Worker> workers_;
+  Buffer<C> values_;
+  Buffer<std::array<std::size_t, 2>> pairs_;
+  Buffer<double> cached_;
+  Buffer<std::array<std::size_t, 2>> cache_index_;
+};
+inline std::size_t RkbJKWorkspace::CacheSSSS(std::size_t byte_limit) {
+  ArrayRequire(static_cast<bool>(pauli_), ArrayErrorCode::kLayout);
+  return pauli_->CacheSSSS(byte_limit);
+}
+inline bool RkbJKWorkspace::PreparePauli(ExecutionContext& context) {
+  const auto extra = PauliExternalBytes(plan_), used = AdmittedBytes();
+  if (ArraySizeAdd(used, extra) >= plan_.Limit()) {
+    return false;
+  }
+  pauli_budget_.emplace(budget_.GetAllocator(), plan_.Limit() - used - extra);
+  try {
+    const auto allocator = pauli_budget_->GetAllocator();
+    auto candidate =
+        std::allocate_shared<Pauli>(ResourceAllocator<Pauli>(allocator), *this,
+                                    context, allocator, pauli_budget_->Limit());
+    ArrayRequire(candidate->ExternalPayloadBytes() <= extra,
+                 ArrayErrorCode::kWorkspace);
+    external_bytes_ =
+        ArraySizeAdd(external_bytes_, candidate->ExternalPayloadBytes());
+    pauli_ = std::move(candidate);
+    return true;
+  } catch (const std::bad_alloc&) {
+    pauli_budget_.reset();
+  } catch (const ArrayError& error) {
+    pauli_budget_.reset();
+    if (error.Code() != ArrayErrorCode::kWorkspace) {
+      throw;
+    }
+  }
+  return false;
+}
+inline void RkbJKWorkspace::CheckPauli(
+    std::span<const DensityView<Scalar>> densities,
+    std::span<const JKOutput<Scalar>> outputs, bool with_j, bool with_k) {
+  pauli_->Check(densities, outputs, with_j, with_k);
+}
+inline JKReport RkbJKWorkspace::ComputePauli(NDArray<const Scalar, 2> density,
+                                             bool with_j, bool with_k,
+                                             DiracCoulombLevel level,
+                                             std::optional<JKTaskRange> tasks) {
+  return pauli_->Compute(density, with_j, with_k, level, tasks);
+}
+inline RkbJKWorkspace::TaskLayout RkbJKWorkspace::Tasks(
+    DiracCoulombLevel level) const {
+  ArrayRequire(level <= DiracCoulombLevel::kSSSS, ArrayErrorCode::kShape);
+  const bool direct = plan_.Kernel(0).Algorithm() == JKAlgorithm::kDirect;
+  TaskLayout result;
+  for (std::size_t i = 0; i < plan_.TermCount(); ++i) {
+    if (!ActiveTerm(i, level)) {
+      continue;
+    }
+    if (i == 2 && direct) {
+      // SSLL and LLSS share one integral task and two private accumulators.
+      result.ranges[i] = result.ranges[1];
+      continue;
+    }
+    const auto count =
+        i == 1 && pauli_ ? pauli_->TaskCount() : bindings_[i]->TaskCount();
+    result.ranges[i] = {result.count, ArraySizeAdd(result.count, count)};
+    result.count = result.ranges[i].end;
+    if (i == 1 && pauli_) {
+      break;
+    }
+  }
+  return result;
+}
+inline std::size_t RkbJKWorkspace::TaskCount(DiracCoulombLevel level) const {
+  return Tasks(level).count;
+}
+inline std::size_t RkbJKWorkspace::TaskBatches(JKTaskRange range,
+                                               DiracCoulombLevel level) const {
+  const auto layout = Tasks(level);
+  ArrayRequire(
+      range.begin <= range.end && range.step > 0 && range.end <= layout.count,
+      ArrayErrorCode::kShape);
+  if (plan_.Kernel(0).Algorithm() == JKAlgorithm::kInCore) {
+    return 0;
+  }
+  std::size_t result = 0;
+  for (std::size_t i = 0; i < plan_.TermCount(); ++i) {
+    if (i == 2) {
+      continue;
+    }
+    const auto selected = range.Intersect(layout.ranges[i]);
+    result = ArraySizeAdd(result, i == 1 && pauli_
+                                      ? pauli_->TaskBatches(selected, level)
+                                      : selected.Count());
+  }
+  return result;
+}
+inline BasisDigest RkbJKWorkspace::DirectTaskIdentity() const {
+  BasisHash hash;
+  hash.Text("autoqc-rkb-jk-tasks-v1");
+  hash.Word(bool(pauli_));
+  hash.Word(pauli_ && pauli_->HasSSSSCache());
+  for (std::size_t i = 0; i < plan_.TermCount(); ++i) {
+    for (auto byte : bindings_[i]->DirectTaskIdentity()) {
+      hash.Byte(byte);
+    }
+    const auto term = plan_.Contraction(i);
+    for (auto component : term.components) {
+      hash.Word(component);
+    }
+    hash.Word(std::bit_cast<std::uint64_t>(term.factor));
+  }
+  return hash.Finish();
+}
 inline JKReport GetJKInto(
     RkbJKWorkspace& workspace,
     std::span<const DensityView<std::complex<double>>> densities,
@@ -641,8 +1664,7 @@ class SpinorMOIntegralWorkspace {
     const auto n = plan_.Frame().dimension;
     const std::array cshape{n, active_};
     const std::array oshape{active_, active_, active_, active_};
-    ArrayRequire(frame == plan_.Frame() && !coefficients.IsDistributed() &&
-                     !output.IsDistributed() && !output.IsConjugated() &&
+    ArrayRequire(frame == plan_.Frame() && !output.IsConjugated() &&
                      std::ranges::equal(coefficients.shape(), cshape) &&
                      std::ranges::equal(output.shape(), oshape),
                  ArrayErrorCode::kLayout);
@@ -743,7 +1765,7 @@ class SpinorMOIntegralWorkspace {
       NDArray<Scalar, 4> integrals, double nuclear_energy) {
     CheckFrozenCore(core, hcore, coefficients, hactive, nuclear_energy);
     ArrayRequire(
-        !integrals.IsDistributed() && !integrals.IsConjugated() &&
+        !integrals.IsConjugated() &&
             std::ranges::equal(integrals.shape(),
                                std::array{active_, active_, active_, active_}),
         ArrayErrorCode::kLayout);
@@ -809,8 +1831,6 @@ class SpinorMOIntegralWorkspace {
     const std::array square{n, n}, cshape{n, active_}, oshape{active_, active_};
     ArrayRequire(core.frame == plan_.Frame() &&
                      core.symmetry <= DensitySymmetry::kHermitian &&
-                     !core.matrix.IsDistributed() && !hcore.IsDistributed() &&
-                     !coefficients.IsDistributed() && !output.IsDistributed() &&
                      !output.IsConjugated() &&
                      std::ranges::equal(core.matrix.shape(), square) &&
                      std::ranges::equal(hcore.shape(), square) &&
@@ -1003,12 +2023,18 @@ void WithJK(const Mole& molecule, GtoRequest request, JKAlgorithm algorithm,
   constexpr auto fixed = sizeof(Runtime) + sizeof(ExecutionContext);
   ArrayRequire(rhs > 0, ArrayErrorCode::kShape);
   ArrayRequire(fixed <= limit, ArrayErrorCode::kWorkspace);
+  const auto policy = JKLocalExecution(algorithm, execution);
+  auto contraction = execution;
+  if (algorithm == JKAlgorithm::kDirect) {
+    contraction.max_threads = 1;
+  }
   Runtime runtime;
-  ExecutionContext context(runtime);
+  ExecutionContext context(runtime, policy);
   {
     const RkbJKPlan plan(molecule.View(), request, algorithm, hamiltonian,
                          molecule.GetAllocator(), context, limit - fixed);
-    RkbJKWorkspace workspace(plan, rhs, molecule.GetAllocator(), execution);
+    RkbJKWorkspace workspace(plan, rhs, molecule.GetAllocator(), contraction,
+                             &context);
     std::forward<Consume>(consume)(plan.Frame(), workspace);
   }
   context.Close();

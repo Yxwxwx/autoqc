@@ -248,7 +248,10 @@ struct DiracHamiltonian {
     const RkbJKPlan plan(molecule.View(), request, algorithm,
                          RkbHamiltonian<physical>{}, molecule.GetAllocator(),
                          context, limit);
-    RkbJKWorkspace workspace(plan, rhs, molecule.GetAllocator());
+    RkbJKWorkspace workspace(
+        plan, rhs, molecule.GetAllocator(),
+        JKContractionPolicy(algorithm, GtoSymmetry::kS1, rhs, context.Policy()),
+        &context);
     return consume(plan.Frame(), workspace);
   }
 };

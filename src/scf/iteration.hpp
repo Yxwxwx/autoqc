@@ -30,6 +30,7 @@
 #include "utils/point_group.hpp"
 #include "utils/resources.hpp"
 #include "utils/solver.hpp"
+#include "utils/threading.hpp"
 #include "wavefunction.hpp"
 
 namespace autoqc {
@@ -449,16 +450,23 @@ class SCFWorkspace {
 
  public:
   SCFWorkspace(std::size_t n, std::size_t channels, Allocator allocator,
-               SCFOptions options = {}, std::size_t byte_limit = kMaxAllocation)
+               SCFOptions options = {}, std::size_t byte_limit = kMaxAllocation,
+               ExecutionPolicy execution = {})
       : n_(n),
         channels_(channels),
         options_(options),
+        execution_(execution),
         space_(ArrayMultiply(channels, ArrayMultiply(n, n))),
         states_(
             ArrayMultiply(space_.StorageElements(1), paired_density ? 2 : 1)),
-        mixing_plan_(DIISWorkspace(states_, space_, options.mixing)),
-        lapack_size_(EighWorkspace<T>(n)) {
+        mixing_plan_(DIISWorkspace(states_, space_, options.mixing)) {
     options.Validate();
+    ArrayRequire(execution.max_threads > 0 &&
+                     execution.mode <= ExecutionMode::kInnerBlas,
+                 ArrayErrorCode::kThread);
+    ArrayRequire(BlasCapabilitiesCompatible(execution.blas) &&
+                     execution.blas.SupportsThreads(1),
+                 ArrayErrorCode::kBackend);
     ArrayRequire(n > 0 && channels > 0, ArrayErrorCode::kShape);
     for (int i = 0; i < 3; ++i) {
       numeric_plan_.Add(std::array{n, n});
@@ -468,20 +476,37 @@ class SCFWorkspace {
           i == 0 && paired_density ? ArrayMultiply(2, channels) : channels, n,
           n});
     }
-    numeric_plan_.Add(std::array{lapack_size_.scalar});
-    if (options.fock_damping != 0) {
-      numeric_plan_.Add(std::array{
-          paired_density ? ArrayMultiply(2, channels) : channels, n, n});
-    }
-    if constexpr (physical_anchor) {
-      // ROHF rebuilds its nonlinear orbital operator after physical F/D mixing.
-      if (options.fock_damping == 0) {
-        numeric_plan_.Add(std::array{std::size_t{0}});
+    const auto fixed_numeric = numeric_plan_;
+    const auto prepare_lapack = [&](EighDriver driver) {
+      eigh_driver_ = driver;
+      lapack_size_ = EighWorkspace<T>(n, true, driver);
+      numeric_plan_ = fixed_numeric;
+      real_plan_ = {};
+      numeric_plan_.Add(std::array{lapack_size_.scalar});
+      if (options.fock_damping != 0) {
+        numeric_plan_.Add(std::array{
+            paired_density ? ArrayMultiply(2, channels) : channels, n, n});
       }
-      numeric_plan_.Add(std::array{std::size_t{4}, n, n});
+      if constexpr (physical_anchor) {
+        // ROHF rebuilds its nonlinear orbital operator after physical F/D
+        // mixing.
+        if (options.fock_damping == 0) {
+          numeric_plan_.Add(std::array{std::size_t{0}});
+        }
+        numeric_plan_.Add(std::array{std::size_t{4}, n, n});
+      }
+      real_plan_.Add(std::array{n});
+      real_plan_.Add(std::array{lapack_size_.real});
+    };
+    const bool divide_conquer =
+        n >= 64 &&
+        LapackEighWorkspace<T>(n, false, EighDriver::kDivideConquer).info == 0;
+    prepare_lapack(divide_conquer ? EighDriver::kDivideConquer
+                                  : EighDriver::kQr);
+    // Choose within the explicit workspace budget before requesting storage.
+    if (eigh_driver_ == EighDriver::kDivideConquer && Bytes() > byte_limit) {
+      prepare_lapack(EighDriver::kQr);
     }
-    real_plan_.Add(std::array{n});
-    real_plan_.Add(std::array{lapack_size_.real});
     ArrayRequire(Bytes() <= byte_limit, ArrayErrorCode::kWorkspace);
     const auto take = [](auto result) {
       if (!result) {
@@ -491,6 +516,7 @@ class SCFWorkspace {
     };
     numeric_ = take(numeric_plan_.Allocate(allocator));
     real_ = take(real_plan_.Allocate(allocator));
+    integer_ = take(Buffer<int>::Create(allocator, lapack_size_.integer));
     mixing_storage_ = take(mixing_plan_.Allocate(allocator));
     mixing_.emplace(mixing_plan_, states_, space_, mixing_storage_.Span());
   }
@@ -500,8 +526,12 @@ class SCFWorkspace {
   std::size_t Bytes() const {
     return ArraySizeAdd(
         sizeof(*this),
-        ArraySizeAdd(numeric_plan_.Bytes(),
-                     ArraySizeAdd(real_plan_.Bytes(), mixing_plan_.Bytes())));
+        ArraySizeAdd(
+            numeric_plan_.Bytes(),
+            ArraySizeAdd(real_plan_.Bytes(),
+                         ArraySizeAdd(mixing_plan_.Bytes(),
+                                      ArrayMultiply(lapack_size_.integer,
+                                                    sizeof(int))))));
   }
 
   std::size_t Rank() const {
@@ -527,6 +557,7 @@ class SCFWorkspace {
         NDArray<const T, 1>(state.coefficients, {state.coefficients.size()}));
     ArrayCheckScratch(numeric_.Span(), error_storage);
     ArrayCheckScratch(real_.Span(), error_storage);
+    ArrayCheckScratch(integer_.Span(), error_storage);
     ArrayCheckScratch(mixing_storage_.Span(), error_storage);
     ArrayCheckScratch(state.energies, error_storage);
     ArrayCheckScratch(state.occupations, error_storage);
@@ -545,6 +576,7 @@ class SCFWorkspace {
     const NDArray<T, 1> operator_storage(effective, {effective.size()});
     ArrayCheckScratch(numeric_.Span(), operator_storage);
     ArrayCheckScratch(real_.Span(), operator_storage);
+    ArrayCheckScratch(integer_.Span(), operator_storage);
     ArrayCheckScratch(mixing_storage_.Span(), operator_storage);
     ArrayCheckOutput(operator_storage, problem.overlap, problem.hcore);
     for (auto buffer : {state.density, state.fock, state.coefficients}) {
@@ -1031,31 +1063,39 @@ class SCFWorkspace {
                                 std::span<T> errors, SCFReport& report,
                                 Trace&& trace) {
     const auto s = problem.overlap;
+    const EinsumExecutionPolicy threading{
+        execution_.max_threads,
+        execution_.mode == ExecutionMode::kSerial ? EinsumThreading::kSerial
+                                                  : EinsumThreading::kAuto,
+        execution_.blas};
     for (std::size_t channel = 0; channel < channels_; ++channel) {
       const auto d = state.Density(channel), f = state.Fock(channel);
       SCFCheckHermitian(f.AsConst());
       SCFCheckHermitian(state.Matrix(effective, channel).AsConst());
       trace(channel, report.energy, report.electrons);
       auto error = state.Matrix(errors, channel);
-      MatmulInto(f, d, Matrix(1));
-      MatmulInto(Matrix(1), s, error);
-      MatmulInto(s, d, Matrix(1));
-      MatmulInto(Matrix(1), f, error, {}, T{-1}, T{1});
-      Project(error.AsConst(), Matrix(2, rank_, rank_));
+      MatmulInto(threading, f, d, Matrix(1));
+      MatmulInto(threading, Matrix(1), s, error);
+      MatmulInto(threading, s, d, Matrix(1));
+      MatmulInto(threading, Matrix(1), f, error, {}, T{-1}, T{1});
+      const auto projected = Matrix(2, rank_, rank_);
+      const auto x = Matrix(0, n_, rank_);
+      MatmulInto(threading, error.AsConst(), x, Matrix(1, n_, rank_));
+      MatmulInto(threading, x.Adjoint(), Matrix(1, n_, rank_), projected);
       std::ranges::fill(error.Storage(), T{});
       for (std::size_t i = 0; i < rank_; ++i) {
         for (std::size_t j = 0; j < rank_; ++j) {
-          error.At({i, j}) = Matrix(2).At({i, j});
+          error.At({i, j}) = projected.At({i, j});
         }
       }
       const auto c = Columns(state.Coefficients(channel));
-      MatmulInto(s, c, Matrix(1, n_, rank_));
-      MatmulInto(c.Adjoint(), Matrix(1, n_, rank_), Matrix(2, rank_, rank_));
+      MatmulInto(threading, s, c, Matrix(1, n_, rank_));
+      MatmulInto(threading, c.Adjoint(), Matrix(1, n_, rank_), projected);
       for (std::size_t i = 0; i < rank_; ++i) {
         for (std::size_t j = 0; j < rank_; ++j) {
           report.orthogonality_error =
               std::max(report.orthogonality_error,
-                       std::abs(Matrix(2).At({i, j}) - T(i == j ? 1 : 0)));
+                       std::abs(projected.At({i, j}) - T(i == j ? 1 : 0)));
         }
       }
     }
@@ -1102,6 +1142,7 @@ class SCFWorkspace {
       ArrayCheckScratch(regions[i], problem.overlap, problem.hcore);
       for (auto work :
            {std::as_bytes(numeric_.Span()), std::as_bytes(real_.Span()),
+            std::as_bytes(integer_.Span()),
             std::as_bytes(mixing_storage_.Span()),
             std::as_bytes(std::span(this, 1))}) {
         ArrayRequire(!ArrayRangesOverlap(regions[i].data(), regions[i].size(),
@@ -1130,7 +1171,7 @@ class SCFWorkspace {
         matrix.Storage(), {n_, rank_}, {static_cast<std::ptrdiff_t>(n_), 1}};
   }
   LapackWorkspace<T> Lapack() {
-    return {Part(6), real_plan_.Bind(real_.Span(), 1), {}};
+    return {Part(6), real_plan_.Bind(real_.Span(), 1), integer_.Span()};
   }
   void Project(NDArray<const T, 2> matrix, NDArray<T, 2> output) {
     const auto x = Matrix(0, n_, rank_);
@@ -1179,7 +1220,7 @@ class SCFWorkspace {
     // LAPACK output has its own storage; the projected input stays intact.
     ArrayRequire(EighInto(Matrix(2, rank_, rank_),
                           NDArray<double, 1>(values.first(rank_), {rank_}),
-                          Matrix(1, rank_, rank_), Lapack()) == 0,
+                          Matrix(1, rank_, rank_), Lapack(), eigh_driver_) == 0,
                  ArrayErrorCode::kBackend);
     auto c = state.Coefficients(channel);
     std::ranges::fill(c.Storage(), T{});
@@ -1193,12 +1234,22 @@ class SCFWorkspace {
         filling.count, filling.weight);
   }
   void Density(SCFStateView<T> state, std::size_t channel) {
-    const auto c = Columns(state.Coefficients(channel));
-    auto weighted = Matrix(1, n_, rank_);
+    const auto occupations = state.occupations.subspan(channel * n_, rank_);
+    std::size_t first = 0, last = rank_;
+    while (first < last && occupations[first] == 0) {
+      ++first;
+    }
+    while (first < last && occupations[last - 1] == 0) {
+      --last;
+    }
+    // Orbital policies may leave holes or fractional weights in this window.
+    const auto c = Columns(state.Coefficients(channel))
+                       .SliceAxis(1, NDArraySlice::Range(first, last));
+    auto weighted =
+        Matrix(1).SliceAxis(1, NDArraySlice::Range(0, last - first));
     for (std::size_t p = 0; p < n_; ++p) {
-      for (std::size_t i = 0; i < rank_; ++i) {
-        weighted.At({p, i}) =
-            c.At({p, i}) * state.occupations[channel * n_ + i];
+      for (std::size_t i = 0; i < last - first; ++i) {
+        weighted.At({p, i}) = c.At({p, i}) * occupations[first + i];
       }
     }
     MatmulInto(weighted, c.Adjoint(), state.Density(channel));
@@ -1236,6 +1287,7 @@ class SCFWorkspace {
                              std::as_bytes(state.occupations),
                              std::as_bytes(numeric_.Span()),
                              std::as_bytes(real_.Span()),
+                             std::as_bytes(integer_.Span()),
                              std::as_bytes(mixing_storage_.Span()),
                              std::as_bytes(std::span(this, 1)),
                              std::as_bytes(std::span(filling))};
@@ -1251,14 +1303,17 @@ class SCFWorkspace {
   std::size_t n_, channels_, rank_ = 0;
   std::optional<AOFrame> prepared_frame_;
   SCFOptions options_;
+  ExecutionPolicy execution_;
   NDArraySpace<T, double> space_, states_;
   MixingWorkspacePlan<NDArraySpace<T, double>, NDArraySpace<T, double>>
       mixing_plan_;
   LapackWorkspaceSize lapack_size_;
+  EighDriver eigh_driver_ = EighDriver::kQr;
   TensorMemoryPlan<T, physical_anchor ? 9 : 8> numeric_plan_;
   TensorMemoryPlan<double, 2> real_plan_;
   Buffer<T> numeric_;
   Buffer<double> real_;
+  Buffer<int> integer_;
   Buffer<std::byte> mixing_storage_;
   std::optional<
       MixingWorkspace<NDArraySpace<T, double>, NDArraySpace<T, double>>>
@@ -1281,74 +1336,9 @@ class SCFResult {
   SCFResult(const Mole& molecule, std::size_t channels, AOFrame frame,
             BasisDigest identity, Initialize&& initialize,
             std::span<const std::uint64_t> point_group_definition = {})
-      : payload_(MakePayload(molecule)),
-        frame_(frame),
-        channels_(channels),
-        identity_(identity) {
-    ArrayRequire(
-        frame_ == MakeAOFrame(payload_->molecule.View(), frame_.representation,
-                              frame_.layout, frame_.small_component_scale),
-        ArrayErrorCode::kLayout);
-    const auto n = frame_.dimension;
-    for (int i = 0; i < 2; ++i) {
-      memory_.Add(std::array{n, n});
-    }
-    for (int i = 0; i < 3; ++i) {
-      memory_.Add(std::array{channels, n, n});
-    }
-    const auto real_size = ArrayMultiply(2, ArrayMultiply(channels, n));
-    const auto point_words = point_group_definition.empty()
-                                 ? 0
-                                 : SCFPointGroupStorage::Words(n, channels);
-    ArrayRequire(
-        point_group_definition.empty() ||
-            (point_group_definition.size() ==
-                 SCFPointGroupStorage::kHeaderWords &&
-             SCFPointGroupStorage::ValidMagic(point_group_definition[0])),
-        ArrayErrorCode::kLayout);
-    ArrayRequire(
-        ArraySizeAdd(ArraySizeAdd(memory_.Bytes(),
-                                  ArrayMultiply(real_size, sizeof(double))),
-                     ArrayMultiply(point_words, sizeof(std::uint64_t))) <=
-            payload_->molecule.MaxMemoryBytes(),
-        ArrayErrorCode::kWorkspace);
-    payload_->values =
-        GtoAllocate<T>(payload_->molecule.GetAllocator(), memory_.elements);
-    payload_->real =
-        GtoAllocate<double>(payload_->molecule.GetAllocator(), real_size);
-    if (point_words) {
-      payload_->point_group = GtoAllocate<std::uint64_t>(
-          payload_->molecule.GetAllocator(), point_words);
-      std::ranges::fill(payload_->point_group.Span(),
-                        SCFPointGroupStorage::kInvalidIrrep);
-      std::ranges::copy(point_group_definition,
-                        payload_->point_group.Span().begin());
-      payload_->point_group.Span()[SCFPointGroupStorage::kDimension] = n;
-      payload_->point_group.Span()[SCFPointGroupStorage::kChannels] = channels;
-    }
-    const SCFStateView<T> state{frame_,
-                                channels,
-                                Part(2),
-                                Part(3),
-                                Part(4),
-                                payload_->real.Span().first(channels * n),
-                                payload_->real.Span().subspan(channels * n)};
-    if constexpr (std::is_invocable_v<Initialize, const Mole&, NDArray<T, 2>,
-                                      NDArray<T, 2>, SCFStateView<T>>) {
-      report_ = initialize(payload_->molecule, NDArray<T, 2>(Part(0), {n, n}),
-                           NDArray<T, 2>(Part(1), {n, n}), state);
-    } else {
-      report_ = initialize(payload_->molecule, NDArray<T, 2>(Part(0), {n, n}),
-                           NDArray<T, 2>(Part(1), {n, n}), state,
-                           payload_->point_group.Span());
-    }
-    ArrayRequire(report_.point_group.active == (point_words != 0),
-                 ArrayErrorCode::kLayout);
-    if (point_words) {
-      ArrayRequire(payload_->point_group.Span()[SCFPointGroupStorage::kRank] ==
-                       report_.rank,
-                   ArrayErrorCode::kLayout);
-    }
+      : SCFResult(molecule, channels, frame, identity, point_group_definition,
+                  AllocateOnly{}) {
+    InitializeValues(std::forward<Initialize>(initialize));
   }
   SCFResult(const SCFResult&) = default;
   SCFResult& operator=(const SCFResult&) = default;
@@ -1416,6 +1406,92 @@ class SCFResult {
   std::span<const double> Occupations(std::size_t = 0) const&& = delete;
 
  private:
+  template <class, LapackScalar>
+  friend class HartreeFock;
+  struct AllocateOnly {};
+  static SCFResult Allocate(const Mole& molecule, std::size_t channels,
+                            AOFrame frame, BasisDigest identity,
+                            std::span<const std::uint64_t> point_definition) {
+    return SCFResult(molecule, channels, frame, identity, point_definition,
+                     AllocateOnly{});
+  }
+  SCFResult(const Mole& molecule, std::size_t channels, AOFrame frame,
+            BasisDigest identity,
+            std::span<const std::uint64_t> point_group_definition, AllocateOnly)
+      : payload_(MakePayload(molecule)),
+        frame_(frame),
+        channels_(channels),
+        identity_(identity) {
+    ArrayRequire(
+        frame_ == MakeAOFrame(payload_->molecule.View(), frame_.representation,
+                              frame_.layout, frame_.small_component_scale),
+        ArrayErrorCode::kLayout);
+    const auto n = frame_.dimension;
+    for (int i = 0; i < 2; ++i) {
+      memory_.Add(std::array{n, n});
+    }
+    for (int i = 0; i < 3; ++i) {
+      memory_.Add(std::array{channels, n, n});
+    }
+    const auto real_size = ArrayMultiply(2, ArrayMultiply(channels, n));
+    const auto point_words = point_group_definition.empty()
+                                 ? 0
+                                 : SCFPointGroupStorage::Words(n, channels);
+    ArrayRequire(
+        point_group_definition.empty() ||
+            (point_group_definition.size() ==
+                 SCFPointGroupStorage::kHeaderWords &&
+             SCFPointGroupStorage::ValidMagic(point_group_definition[0])),
+        ArrayErrorCode::kLayout);
+    ArrayRequire(
+        ArraySizeAdd(ArraySizeAdd(memory_.Bytes(),
+                                  ArrayMultiply(real_size, sizeof(double))),
+                     ArrayMultiply(point_words, sizeof(std::uint64_t))) <=
+            payload_->molecule.MaxMemoryBytes(),
+        ArrayErrorCode::kWorkspace);
+    payload_->values =
+        GtoAllocate<T>(payload_->molecule.GetAllocator(), memory_.elements);
+    payload_->real =
+        GtoAllocate<double>(payload_->molecule.GetAllocator(), real_size);
+    if (point_words) {
+      payload_->point_group = GtoAllocate<std::uint64_t>(
+          payload_->molecule.GetAllocator(), point_words);
+      std::ranges::fill(payload_->point_group.Span(),
+                        SCFPointGroupStorage::kInvalidIrrep);
+      std::ranges::copy(point_group_definition,
+                        payload_->point_group.Span().begin());
+      payload_->point_group.Span()[SCFPointGroupStorage::kDimension] = n;
+      payload_->point_group.Span()[SCFPointGroupStorage::kChannels] = channels;
+    }
+  }
+  template <class Initialize>
+  void InitializeValues(Initialize&& initialize) {
+    const auto n = frame_.dimension;
+    const auto point_words = payload_->point_group.Size();
+    const SCFStateView<T> state{frame_,
+                                channels_,
+                                Part(2),
+                                Part(3),
+                                Part(4),
+                                payload_->real.Span().first(channels_ * n),
+                                payload_->real.Span().subspan(channels_ * n)};
+    if constexpr (std::is_invocable_v<Initialize, const Mole&, NDArray<T, 2>,
+                                      NDArray<T, 2>, SCFStateView<T>>) {
+      report_ = initialize(payload_->molecule, NDArray<T, 2>(Part(0), {n, n}),
+                           NDArray<T, 2>(Part(1), {n, n}), state);
+    } else {
+      report_ = initialize(payload_->molecule, NDArray<T, 2>(Part(0), {n, n}),
+                           NDArray<T, 2>(Part(1), {n, n}), state,
+                           payload_->point_group.Span());
+    }
+    ArrayRequire(report_.point_group.active == (point_words != 0),
+                 ArrayErrorCode::kLayout);
+    if (point_words) {
+      ArrayRequire(payload_->point_group.Span()[SCFPointGroupStorage::kRank] ==
+                       report_.rank,
+                   ArrayErrorCode::kLayout);
+    }
+  }
   std::span<T> Part(std::size_t slot) {
     return memory_.Bind(payload_->values.Span(), slot);
   }

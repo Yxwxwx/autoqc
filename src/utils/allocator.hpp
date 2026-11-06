@@ -62,7 +62,7 @@ class ArrayError final : public std::exception {
         "non-finite input or invalid numerical parameter",
         "MPI communication unavailable or failed",
         "operation requires the owning thread outside OpenMP regions",
-        "MPI execution requires one rank per node; use OpenMP within nodes"};
+        "MPI placement or thread budget violates the configured node policy"};
     const auto index = static_cast<std::size_t>(code_);
     return index < kMessages.size() ? kMessages[index] : "array error";
   }
@@ -420,6 +420,48 @@ struct MemoryStats {
 template <bool thread_safe = false>
 class BudgetAllocator {
  public:
+  // Admission only: no backing allocation and no implicit charge to child.
+  // The budget must outlive every reservation, just as it outlives buffers.
+  class Reservation {
+   public:
+    Reservation() = default;
+    Reservation(const Reservation&) = delete;
+    Reservation& operator=(const Reservation&) = delete;
+    Reservation(Reservation&& other) noexcept
+        : owner_(std::exchange(other.owner_, nullptr)),
+          bytes_(std::exchange(other.bytes_, 0)) {}
+    Reservation& operator=(Reservation&& other) noexcept {
+      if (this != &other) {
+        Reset();
+        owner_ = std::exchange(other.owner_, nullptr);
+        bytes_ = std::exchange(other.bytes_, 0);
+      }
+      return *this;
+    }
+    ~Reservation() {
+      Reset();
+    }
+    std::size_t Bytes() const noexcept {
+      return bytes_;
+    }
+    void Reset() noexcept {
+      if (owner_) {
+        const std::lock_guard guard(owner_->mutex_);
+        assert(bytes_ <= owner_->reserved_bytes_);
+        owner_->reserved_bytes_ -= bytes_;
+        owner_ = nullptr;
+        bytes_ = 0;
+      }
+    }
+
+   private:
+    friend class BudgetAllocator;
+    Reservation(BudgetAllocator* owner, std::size_t bytes) noexcept
+        : owner_(owner), bytes_(bytes) {}
+    BudgetAllocator* owner_ = nullptr;
+    std::size_t bytes_ = 0;
+  };
+
   explicit BudgetAllocator(
       Allocator child,
       std::size_t limit = std::numeric_limits<std::size_t>::max()) noexcept
@@ -437,6 +479,30 @@ class BudgetAllocator {
   std::size_t Limit() const noexcept {
     return limit_;
   }
+  std::size_t ReservedBytes() const {
+    const std::lock_guard guard(mutex_);
+    return reserved_bytes_;
+  }
+  std::size_t AvailableBytes() const {
+    const std::lock_guard guard(mutex_);
+    return limit_ - reserved_bytes_ - stats_.live_bytes;
+  }
+  MemoryResult<Reservation> ReserveBytes(
+      std::size_t bytes,
+      std::source_location location = std::source_location::current()) {
+    using Result = MemoryResult<Reservation>;
+    if (bytes > kMaxAllocation) {
+      return Result{
+          MemoryError{MemoryErrorCode::kSizeOverflow, bytes, 0, location}};
+    }
+    const std::lock_guard guard(mutex_);
+    if (!Admits(0, bytes)) {
+      return Result{
+          MemoryError{MemoryErrorCode::kOutOfMemory, bytes, 0, location}};
+    }
+    reserved_bytes_ += bytes;
+    return Result{Reservation{bytes == 0 ? nullptr : this, bytes}};
+  }
 
  private:
   struct NoMutex {
@@ -448,7 +514,8 @@ class BudgetAllocator {
   };
   using Mutex = std::conditional_t<thread_safe, std::mutex, NoMutex>;
   bool Admits(std::size_t old_size, std::size_t new_size) const noexcept {
-    return new_size <= limit_ - (stats_.live_bytes - old_size);
+    return new_size <=
+           limit_ - reserved_bytes_ - (stats_.live_bytes - old_size);
   }
   void ResizeStats(std::size_t old_size, std::size_t new_size) noexcept {
     stats_.live_bytes = stats_.live_bytes - old_size + new_size;
@@ -511,6 +578,7 @@ class BudgetAllocator {
   static constexpr Allocator::VTable kVTable{Alloc, Resize, Remap, Free};
   Allocator child_;
   std::size_t limit_;
+  std::size_t reserved_bytes_ = 0;
   MemoryStats stats_;
   [[no_unique_address]] mutable Mutex mutex_;
 };

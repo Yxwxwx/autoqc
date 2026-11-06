@@ -103,6 +103,12 @@ class DefaultResources {
     return budget_.GetAllocator();
   }
   MemoryStats Stats() const;
+  std::size_t AvailableBytes() const {
+    return budget_.AvailableBytes();
+  }
+  auto ReserveBytes(std::size_t bytes) {
+    return budget_.ReserveBytes(bytes);
+  }
   std::size_t Limit() const {
     return limit_;
   }

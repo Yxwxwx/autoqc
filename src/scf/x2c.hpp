@@ -81,16 +81,15 @@ class X2CWorkspace {
                  ArrayErrorCode::kNumeric);
     const std::array shape{n_, n_};
     for (auto input : {s, t, v, w}) {
-      ArrayRequire(
-          !input.IsDistributed() && std::ranges::equal(input.shape(), shape),
-          ArrayErrorCode::kLayout);
+      ArrayRequire(std::ranges::equal(input.shape(), shape),
+                   ArrayErrorCode::kLayout);
       CheckHermitian(input);
       ArrayCheckScratch(data_.Span(), input);
       ArrayCheckScratch(real_.Span(), input);
     }
-    ArrayRequire(!output.IsDistributed() && !output.IsConjugated() &&
-                     std::ranges::equal(output.shape(), shape),
-                 ArrayErrorCode::kLayout);
+    ArrayRequire(
+        !output.IsConjugated() && std::ranges::equal(output.shape(), shape),
+        ArrayErrorCode::kLayout);
     ArrayCheckOutput(output, s, t, v, w);
     ArrayCheckScratch(data_.Span(), output);
     ArrayCheckScratch(real_.Span(), output);
@@ -98,7 +97,7 @@ class X2CWorkspace {
     bool overwrite_s = false;
     if (retained_overlap) {
       const auto retained = *retained_overlap;
-      ArrayRequire(!retained.IsDistributed() && !retained.IsConjugated() &&
+      ArrayRequire(!retained.IsConjugated() &&
                        std::ranges::equal(retained.shape(), shape),
                    ArrayErrorCode::kLayout);
       ArrayCheckOutput(retained, t, v, w, output);
@@ -271,17 +270,14 @@ class X2CWorkspace {
     ArrayRequire(
         std::isfinite(metric_cutoff) && metric_cutoff > 0 && metric_cutoff < 1,
         ArrayErrorCode::kNumeric);
-    ArrayRequire(
-        !coefficients.IsDistributed() &&
-            std::ranges::equal(coefficients.shape(), std::array{m, n_}),
-        ArrayErrorCode::kLayout);
+    ArrayRequire(std::ranges::equal(coefficients.shape(), std::array{m, n_}),
+                 ArrayErrorCode::kLayout);
     for (auto input : {metric, op}) {
-      ArrayRequire(!input.IsDistributed() &&
-                       std::ranges::equal(input.shape(), std::array{m, m}),
+      ArrayRequire(std::ranges::equal(input.shape(), std::array{m, m}),
                    ArrayErrorCode::kLayout);
       CheckHermitian(input);
     }
-    ArrayRequire(!output.IsDistributed() && !output.IsConjugated() &&
+    ArrayRequire(!output.IsConjugated() &&
                      std::ranges::equal(output.shape(), std::array{n_, n_}),
                  ArrayErrorCode::kLayout);
     ArrayCheckOutput(output, coefficients, metric, op);
@@ -291,7 +287,7 @@ class X2CWorkspace {
     }
     ArrayCheckScratch(std::span(this, 1), output);
     if (lift) {
-      ArrayRequire(!lift->IsDistributed() && !lift->IsConjugated() &&
+      ArrayRequire(!lift->IsConjugated() &&
                        std::ranges::equal(lift->shape(), std::array{m, n_}),
                    ArrayErrorCode::kLayout);
       ArrayCheckOutput(*lift, coefficients, metric, op, output);
@@ -329,15 +325,13 @@ class X2CWorkspace {
                      metric_cutoff < 1,
                  ArrayErrorCode::kNumeric);
     for (auto input : {metric, fock}) {
-      ArrayRequire(!input.IsDistributed() &&
-                       std::ranges::equal(input.shape(), std::array{m, m}),
+      ArrayRequire(std::ranges::equal(input.shape(), std::array{m, m}),
                    ArrayErrorCode::kLayout);
       CheckHermitian(input);
       ArrayCheckScratch(data_.Span(), input);
       ArrayCheckScratch(real_.Span(), input);
     }
-    ArrayRequire(!output.IsDistributed() && !output.IsConjugated() &&
-                     !lift.IsDistributed() && !lift.IsConjugated() &&
+    ArrayRequire(!output.IsConjugated() && !lift.IsConjugated() &&
                      std::ranges::equal(output.shape(), std::array{n_, n_}) &&
                      std::ranges::equal(lift.shape(), std::array{m, n_}),
                  ArrayErrorCode::kLayout);
@@ -548,9 +542,9 @@ struct SFX2C1e : SFX2C1ePolicy {
                      metric_cutoff < 1,
                  ArrayErrorCode::kLayout);
     for (auto output : {overlap, hcore}) {
-      ArrayRequire(!output.IsDistributed() && !output.IsConjugated() &&
-                       std::ranges::equal(output.shape(), shape),
-                   ArrayErrorCode::kLayout);
+      ArrayRequire(
+          !output.IsConjugated() && std::ranges::equal(output.shape(), shape),
+          ArrayErrorCode::kLayout);
       ArrayCheckOutput(output);
       ArrayCheckScratch(std::span(this, 1), output);
       CheckJKMoleculeOutput(molecule, output);

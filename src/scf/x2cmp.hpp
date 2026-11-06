@@ -56,8 +56,7 @@ std::size_t X2CAtomicModelDensitiesInto(
   const auto frame = MakeAOFrame(molecule, AoRepresentation::kSpinor);
   const auto n = frame.dimension, m = ArrayMultiply(2, n);
   const std::array shape2{n, n}, shape4{m, m};
-  ArrayRequire(!density4.IsDistributed() && !density2.IsDistributed() &&
-                   !density4.IsConjugated() && !density2.IsConjugated() &&
+  ArrayRequire(!density4.IsConjugated() && !density2.IsConjugated() &&
                    std::ranges::equal(density4.shape(), shape4) &&
                    std::ranges::equal(density2.shape(), shape2),
                ArrayErrorCode::kLayout);
@@ -218,8 +217,7 @@ std::size_t X2CModelPotentialInto(
   const auto square = ArrayMultiply(n, n);
   ArrayRequire(n > 0, ArrayErrorCode::kShape);
   for (auto output : {overlap, hcore, lift}) {
-    ArrayRequire(!output.IsDistributed() && !output.IsConjugated(),
-                 ArrayErrorCode::kLayout);
+    ArrayRequire(!output.IsConjugated(), ArrayErrorCode::kLayout);
     CheckJKMoleculeOutput(molecule, output);
   }
   ArrayRequire(std::ranges::equal(overlap.shape(), std::array{n, n}) &&
@@ -400,8 +398,7 @@ class X2CMP {
             ExecutionContext&, std::size_t limit) const {
     (void)MakeFrame(molecule);
     for (auto output : {overlap, hcore}) {
-      ArrayRequire(!output.IsDistributed() && !output.IsConjugated(),
-                   ArrayErrorCode::kLayout);
+      ArrayRequire(!output.IsConjugated(), ArrayErrorCode::kLayout);
     }
     ArrayRequire(std::ranges::equal(overlap.shape(), Matrix(0).shape()) &&
                      std::ranges::equal(hcore.shape(), Matrix(1).shape()),

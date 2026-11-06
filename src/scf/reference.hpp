@@ -31,6 +31,27 @@
 
 namespace autoqc {
 
+class RkbJKWorkspace;
+template <MpiArrayScalar T, class JK, auto default_level>
+class SCFJKService;
+template <class JK>
+struct SCFJKCapabilities {
+  static constexpr SCFResponseKind kResponseKind =
+      SCFResponseKind::kCallerDefined;
+};
+template <class A, class T>
+struct SCFJKCapabilities<JKWorkspace<A, T>> {
+  static constexpr SCFResponseKind kResponseKind =
+      SCFResponseKind::kExactEnergyHessian;
+};
+template <>
+struct SCFJKCapabilities<RkbJKWorkspace> {
+  static constexpr SCFResponseKind kResponseKind =
+      SCFResponseKind::kExactEnergyHessian;
+};
+template <MpiArrayScalar T, class JK, auto level>
+struct SCFJKCapabilities<SCFJKService<T, JK, level>> : SCFJKCapabilities<JK> {};
+
 template <class Backend>
 using SCFBackendSpace = AoSpace<
     typename ReferenceTraits<typename Backend::WaveFunctionType>::Species,
@@ -417,31 +438,32 @@ struct SCFReferenceBinding : SCFReferenceOrbitals<W> {
 // RHF real spin-breaking chart: kappa_alpha=kappa, kappa_beta=-kappa.
 // delta_density is the occupation-2 chart variation; the total physical
 // density variation cancels. This is a Hessian response, not a trial Fock.
-inline JKReport SCFClosedShellSpinResponseInto(
-    JKWorkspace<double, double>& jk, const AOFrame& frame,
-    NDArray<const double, 2> delta_density, NDArray<double, 2> response) {
+template <class JK>
+JKReport SCFClosedShellSpinResponseInto(JK& jk, const AOFrame& frame,
+                                        NDArray<const double, 2> delta_density,
+                                        NDArray<double, 2> response) {
   const std::array input{
       DensityView<double>{frame, delta_density, DensitySymmetry::kGeneral}};
   const std::array output{JKOutput<double>{{}, response}};
-  auto report = GetJKInto(jk, input, output, false, true);
+  static_assert(SCFJKCapabilities<JK>::kResponseKind ==
+                SCFResponseKind::kExactEnergyHessian);
+  auto report = jk.Compute(input, output, false, true);
   CopyInto(response.AsConst(), response, -.5);
   return report;
 }
 // Borrows a prepared JK workspace for one synchronous response callback.
-class SCFClosedShellSpinResponse {
+template <class JK>
+class SCFClosedShellSpinResponseFor {
  public:
   static constexpr SCFResponseKind kResponseKind =
       SCFResponseKind::kExactEnergyHessian;
-  SCFClosedShellSpinResponse(const AOFrame& frame,
-                             JKWorkspace<double, double>& jk)
+  SCFClosedShellSpinResponseFor(const AOFrame& frame, JK& jk)
       : frame_(frame), jk_(jk) {}
   void operator()(const AOFrame& actual, NDArray<const double, 3> density,
                   NDArray<double, 3> response) const {
     const auto n = frame_.dimension;
     const std::array shape{std::size_t{1}, n, n};
-    ArrayRequire(actual == frame_ && !density.IsDistributed() &&
-                     !response.IsDistributed(),
-                 ArrayErrorCode::kLayout);
+    ArrayRequire(actual == frame_, ArrayErrorCode::kLayout);
     ArrayRequire(std::ranges::equal(density.shape(), shape) &&
                      std::ranges::equal(response.shape(), shape),
                  ArrayErrorCode::kShape);
@@ -460,13 +482,15 @@ class SCFClosedShellSpinResponse {
     const std::array input{
         DensityView<double>{frame_, density, DensitySymmetry::kGeneral}};
     const std::array result{JKOutput<double>{output, {}}};
-    GetJKInto(jk_, input, result, true, false);
+    jk_.Compute(input, result, true, false);
   }
 
  private:
   AOFrame frame_;
-  JKWorkspace<double, double>& jk_;
+  JK& jk_;
 };
+using SCFClosedShellSpinResponse =
+    SCFClosedShellSpinResponseFor<JKWorkspace<double, double>>;
 
 template <bool spin_stacked>
 struct SCFRealToComplexOrbitals;
@@ -589,8 +613,7 @@ struct SCFSpaceBinding
       std::forward<Build>(build)(overlap, hcore, scratch);
     } else {
       const auto n = overlap.shape()[0];
-      ArrayRequire(!overlap.IsDistributed() && !hcore.IsDistributed() &&
-                       overlap.shape()[1] == n && hcore.shape()[0] == n &&
+      ArrayRequire(overlap.shape()[1] == n && hcore.shape()[0] == n &&
                        hcore.shape()[1] == n && (!kSpinStacked || n % 2 == 0),
                    ArrayErrorCode::kShape);
       ArrayCheckOutput(overlap, hcore);

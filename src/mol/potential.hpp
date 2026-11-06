@@ -54,8 +54,8 @@ void GaussianPotentialInto(MoleView molecule, GtoRequest request,
   const auto outputs =
       std::span(destinations).template first<with_momentum ? 2 : 1>();
   for (const auto output : outputs) {
-    ArrayRequire(!output.IsDistributed() && !output.IsConjugated() &&
-                     output.shape()[0] == n && output.shape()[1] == n,
+    ArrayRequire(!output.IsConjugated() && output.shape()[0] == n &&
+                     output.shape()[1] == n,
                  ArrayErrorCode::kLayout);
     ArrayCheckOutput(output);
     ArrayCheckScratch(terms, output);

@@ -19,18 +19,28 @@ C++23 量子化学基础库，尚未实现完整的电子结构方法。
 - C++23 编译器（主工具链 Clang/LLVM 21.1.8）、CMake 3.28+、Ninja。
 - xsimd 14.3.0；测试使用 GoogleTest。
 - 按功能启用 LLVM libomp、MPI、HDF5、MKL LP64 或 OpenBLAS；mdgint 使用 MKL。
-- 普通 C++ SDK 和 CLI 不依赖 Python，配置时不自动下载依赖。
+- 普通 C++ SDK 和 CLI 不依赖 Python。默认开启 KR（zquatev，需 MKL LP64），
+  默认关闭 libcint；开启相应选项后，CMake 从 Git 获取固定版本并用项目工具链编译。
 
 ## 构建与使用
 
 本集群使用固定工具链；构建和数值测试在计算节点执行：
 
 ```sh
-tools/dev-env.sh cmake --preset core-only
-tools/dev-env.sh cmake --build --preset core-only
-tools/dev-env.sh ctest --preset core-only
-tools/dev-env.sh cmake --install tmp/core-only
+for preset in core-only core-only-mpi; do
+  tools/dev-env.sh cmake --preset "$preset" &&
+  tools/dev-env.sh cmake --build --preset "$preset" &&
+  tools/dev-env.sh ctest --preset "$preset" || exit 1
+done
+tools/dev-env.sh cmake --install build
 ```
+
+每次成对构建、测试 `build/`（无 MPI）与 `build-mpi/`（有 MPI）。
+`core-only`/`core-only-mpi` 关闭 KR 和 BLAS/LAPACK；数值配置成对使用
+`native-release-local`/`native-release`（开启 KR），Debug 对应
+`native-debug-local`/`native-debug`。需要 libcint 时两边均加 `-DAUTOQC_ENABLE_LIBCINT=ON`；
+关闭 KR 用 `-DAUTOQC_ENABLE_ZQUATEV=OFF`。源码缓存在构建目录 `_deps/`，
+库和许可证随 SDK 安装，不依赖 `external/`。
 
 用户输入是普通 C++，例如 `h2o.cpp`：
 

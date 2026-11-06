@@ -38,8 +38,8 @@
 #include <cstdint>
 #include <type_traits>
 
+#include "utils/ga.hpp"
 #include "utils/ndarray.hpp"
-#include "utils/ndarray_distributed.hpp"
 #endif
 
 namespace autoqc {
@@ -48,10 +48,17 @@ inline constexpr bool kCheckpointTestMpi = true;
 #else
 inline constexpr bool kCheckpointTestMpi = false;
 #endif
+static RuntimeOptions TestRuntimeOptions() {
+  return {.use_mpi = kCheckpointTestMpi,
+          .topology = {.max_ranks_per_node = 4,
+                       .node_threads = 8,
+                       .node_memory_bytes = 512 * 1024 * 1024}};
+}
+
 TEST(Checkpoint, CapabilitiesAndManifestAdmission) {
   EXPECT_EQ(CheckpointWriteAvailable(),
             HdfStorageAvailable() && ScratchFilesystemAvailable());
-  Runtime runtime(kCheckpointTestMpi);
+  Runtime runtime(TestRuntimeOptions());
   ExecutionContext context(runtime);
   const auto spec = CheckpointArray<double, 2>("array", {5, 7});
   EXPECT_EQ(spec.rank, 2);
@@ -80,7 +87,7 @@ static ExecutionPolicy CheckpointTestExecution() {
   ExecutionPolicy policy;
   policy.transfer_bytes = 16;
 #ifdef _OPENMP
-  policy.max_threads = 2;
+  policy.max_threads = std::min(2, omp_get_max_threads());
   policy.mode = ExecutionMode::kOuterParallel;
 #endif
   return policy;
@@ -161,7 +168,7 @@ static T CheckpointTestValue(std::size_t i, std::size_t j, int seed) {
 }
 template <class T>
 static void FillCheckpointTensor(ExecutionContext& context,
-                                 NDArray<T, 2> tensor, int seed) {
+                                 GlobalArrayView<T, 2> tensor, int seed) {
   MapTiles(context, tensor,
            [=](const auto& origin, const auto& view, WorkerContext&) {
              for (std::size_t i = 0; i < view.shape()[0]; ++i) {
@@ -174,7 +181,7 @@ static void FillCheckpointTensor(ExecutionContext& context,
 }
 template <class T>
 static void VerifyCheckpointTensor(ExecutionContext& context,
-                                   NDArray<T, 2> tensor, int seed,
+                                   GlobalArrayView<T, 2> tensor, int seed,
                                    bool conjugated) {
   MapTiles(context, tensor,
            [=](const auto& origin, const auto& view, WorkerContext&) {
@@ -197,9 +204,9 @@ static void ReadCheckpointPair(ExecutionContext& context, Allocator allocator,
   // Restore depends on logical schema, not the writer's chunk choice.
   specs[1].layout = HdfLayout::kContiguous;
   specs[1].chunks.fill(0);
-  NDArrayStorage<double, 2> real(context, allocator, {{5, 7}, {2, 5}});
-  NDArrayStorage<std::complex<double>, 2> spinor(context, allocator,
-                                                 {{5, 7}, {4, 2}});
+  GlobalArray<double, 2> real(context, allocator, {{5, 7}, {2, 5}});
+  GlobalArray<std::complex<double>, 2> spinor(context, allocator,
+                                              {{5, 7}, {4, 2}});
   IOPlan<double, 2> real_io(context, allocator, 16);
   IOPlan<std::complex<double>, 2> complex_io(context, allocator, 64);
   CheckpointReader reader(context, allocator, path, specs,
@@ -215,7 +222,7 @@ static void ReadCheckpointPair(ExecutionContext& context, Allocator allocator,
 }
 
 TEST(Checkpoint, MultiarrayCommitRetilingAndRepeatedBoundedGenerations) {
-  Runtime runtime(kCheckpointTestMpi);
+  Runtime runtime(TestRuntimeOptions());
   ExecutionContext context(runtime, CheckpointTestExecution());
   {
     CheckpointTestRoot root(context);
@@ -230,9 +237,9 @@ TEST(Checkpoint, MultiarrayCommitRetilingAndRepeatedBoundedGenerations) {
         CheckpointPlan plan(session, budget.GetAllocator(), kPublication, specs,
                             CheckpointTestStoragePolicy(context).backend);
         root.Remember(session, plan.Path());
-        NDArrayStorage<double, 2> real(context, budget.GetAllocator(),
-                                       {{5, 7}, {3, 4}});
-        NDArrayStorage<std::complex<double>, 2> spinor(
+        GlobalArray<double, 2> real(context, budget.GetAllocator(),
+                                    {{5, 7}, {3, 4}});
+        GlobalArray<std::complex<double>, 2> spinor(
             context, budget.GetAllocator(), {{5, 7}, {2, 3}});
         IOPlan<double, 2> real_io(context, budget.GetAllocator(), 16);
         IOPlan<std::complex<double>, 2> complex_io(context,
@@ -274,7 +281,7 @@ TEST(Checkpoint, MultiarrayCommitRetilingAndRepeatedBoundedGenerations) {
 }
 
 static void CheckCheckpointFailureRecovery(std::string_view publication) {
-  Runtime runtime(kCheckpointTestMpi);
+  Runtime runtime(TestRuntimeOptions());
   ExecutionContext context(runtime, CheckpointTestExecution());
   {
     CheckpointTestRoot root(context);
@@ -289,10 +296,9 @@ static void CheckCheckpointFailureRecovery(std::string_view publication) {
       EXPECT_TRUE(plan.Path().ends_with(publication.ends_with(".chk") ? ".chk"
                                                                       : ".h5"));
       root.Remember(session, plan.Path());
-      NDArrayStorage<double, 2> real(context, SystemAllocator(),
-                                     {{5, 7}, {3, 4}});
-      NDArrayStorage<std::complex<double>, 2> spinor(context, SystemAllocator(),
-                                                     {{5, 7}, {2, 3}});
+      GlobalArray<double, 2> real(context, SystemAllocator(), {{5, 7}, {3, 4}});
+      GlobalArray<std::complex<double>, 2> spinor(context, SystemAllocator(),
+                                                  {{5, 7}, {2, 3}});
       IOPlan<double, 2> real_io(context, SystemAllocator(), 16);
       IOPlan<std::complex<double>, 2> complex_io(context, SystemAllocator(),
                                                  64);
@@ -407,7 +413,7 @@ static void CheckTypedCheckpoint(ExecutionContext& context,
   reader.Close();
 }
 TEST(Checkpoint, AllScalarTypesRequireExactDisjointFullCoverage) {
-  Runtime runtime(kCheckpointTestMpi);
+  Runtime runtime(TestRuntimeOptions());
   ExecutionContext context(runtime, CheckpointTestExecution());
   {
     CheckpointTestRoot root(context);
@@ -436,7 +442,7 @@ TEST(Checkpoint, AllScalarTypesRequireExactDisjointFullCoverage) {
 }
 
 TEST(Checkpoint, ReaderRejectsWrongGenerationSchemaAndIncompleteContent) {
-  Runtime runtime(kCheckpointTestMpi);
+  Runtime runtime(TestRuntimeOptions());
   ExecutionContext context(runtime, CheckpointTestExecution());
   {
     CheckpointTestRoot root(context);
@@ -447,10 +453,9 @@ TEST(Checkpoint, ReaderRejectsWrongGenerationSchemaAndIncompleteContent) {
       CheckpointPlan plan(session, SystemAllocator(), "snapshot", specs,
                           CheckpointTestStoragePolicy(context).backend);
       root.Remember(session, plan.Path());
-      NDArrayStorage<double, 2> real(context, SystemAllocator(),
-                                     {{5, 7}, {3, 4}});
-      NDArrayStorage<std::complex<double>, 2> spinor(context, SystemAllocator(),
-                                                     {{5, 7}, {2, 3}});
+      GlobalArray<double, 2> real(context, SystemAllocator(), {{5, 7}, {3, 4}});
+      GlobalArray<std::complex<double>, 2> spinor(context, SystemAllocator(),
+                                                  {{5, 7}, {2, 3}});
       IOPlan<double, 2> real_io(context, SystemAllocator(), 16);
       IOPlan<std::complex<double>, 2> complex_io(context, SystemAllocator(),
                                                  64);
@@ -581,10 +586,10 @@ static void CheckSparseSnapshot(ExecutionContext& context, HdfBackend backend) {
         CheckpointArray<std::uint64_t, 2>("empty", {0, 3})};
     CheckpointPlan plan(session, SystemAllocator(), "sparse", specs, backend);
     root.Remember(session, plan.Path());
-    NDArrayStorage<std::complex<double>, 4> input(context, SystemAllocator(),
-                                                  {{1, 1, 1, 1}, {1, 1, 1, 1}});
-    NDArrayStorage<std::complex<double>, 4> output(
-        context, SystemAllocator(), {{1, 1, 1, 1}, {1, 1, 1, 1}});
+    GlobalArray<std::complex<double>, 4> input(context, SystemAllocator(),
+                                               {{1, 1, 1, 1}, {1, 1, 1, 1}});
+    GlobalArray<std::complex<double>, 4> output(context, SystemAllocator(),
+                                                {{1, 1, 1, 1}, {1, 1, 1, 1}});
     IOPlan<std::complex<double>, 4> complex_io(context, SystemAllocator(), 32);
     IOPlan<std::uint64_t, 2> integer_io(context, SystemAllocator(), 8);
     Fill(context, input.Handle(), std::complex<double>(2, 3));
@@ -614,14 +619,14 @@ static void CheckSparseSnapshot(ExecutionContext& context, HdfBackend backend) {
   root.Cleanup();
 }
 TEST(Checkpoint, FourDimensionalAndZeroExtentArraysWithEmptyRanks) {
-  Runtime runtime(kCheckpointTestMpi);
+  Runtime runtime(TestRuntimeOptions());
   ExecutionContext context(runtime, CheckpointTestExecution());
   CheckSparseSnapshot(context, CheckpointTestStoragePolicy(context).backend);
   context.Close();
   runtime.Shutdown();
 }
 TEST(Checkpoint, ActualParallelSnapshotWithEmptyRanks) {
-  Runtime runtime(kCheckpointTestMpi);
+  Runtime runtime(TestRuntimeOptions());
   if (!runtime.Capabilities().parallel_hdf5 || !runtime.Capabilities().mpi) {
     runtime.Shutdown();
     GTEST_SKIP() << "Actual Parallel HDF5 unavailable; RootStreaming is not "
@@ -636,7 +641,7 @@ TEST(Checkpoint, ActualParallelSnapshotWithEmptyRanks) {
 }  // namespace autoqc
 
 int main(int argc, char** argv) try {
-  autoqc::Runtime runtime(autoqc::kCheckpointTestMpi, &argc, &argv);
+  autoqc::Runtime runtime(autoqc::TestRuntimeOptions(), &argc, &argv);
   ::testing::InitGoogleTest(&argc, argv);
   ::testing::GTEST_FLAG(catch_exceptions) = false;
   int result = RUN_ALL_TESTS();

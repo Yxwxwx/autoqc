@@ -605,8 +605,7 @@ inline void CartesianToSphericalInto(std::uint32_t l,
   ArrayRequire(l <= 24, ArrayErrorCode::kLayout);
   const auto cart = AngularSize(l, AoRepresentation::kCartesian),
              sph = AngularSize(l, AoRepresentation::kSpherical);
-  ArrayRequire(!output.IsDistributed() && output.shape()[0] == cart &&
-               output.shape()[1] == sph);
+  ArrayRequire(output.shape()[0] == cart && output.shape()[1] == sph);
   ArrayRequire(output.IsNonOverlapping(), ArrayErrorCode::kAliasing);
   std::array<long double, 49> factorial{};
   factorial[0] = 1;
@@ -630,8 +629,7 @@ inline void SphericalToSpinorInto(std::uint32_t l,
                                   int kappa) {
   const auto spinor = SpinorAngularSize(l, kappa),
              sph = AngularSize(l, AoRepresentation::kSpherical);
-  ArrayRequire(!output.IsDistributed() && output.shape()[0] == 2 * sph &&
-               output.shape()[1] == spinor);
+  ArrayRequire(output.shape()[0] == 2 * sph && output.shape()[1] == spinor);
   ArrayRequire(output.IsNonOverlapping(), ArrayErrorCode::kAliasing);
   for (std::size_t column = 0; column < spinor; ++column) {
     const auto label = LabelSpinor(l, column, kappa);
@@ -734,7 +732,7 @@ class GtoSpinorShellValues {
   // invalidates it.
   void Into(std::array<double, 3> displacement,
             NDArray<Complex, 3> output) const {
-    ArrayRequire(!output.IsDistributed() && !output.IsConjugated() &&
+    ArrayRequire(!output.IsConjugated() &&
                      std::ranges::equal(
                          output.shape(),
                          std::array{std::size_t{4}, std::size_t{2}, size_}),

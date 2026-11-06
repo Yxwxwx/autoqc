@@ -208,9 +208,9 @@ class SCFOpenTrustRegionWorkspace {
             physical.OrbitalDomain() != SCFOrbitalDomain::kDiracStationarity,
         ArrayErrorCode::kLayout);
     const auto n = space_.StorageElements(1), dimension = space_.Dimension();
-    ArrayRequire(physical.Coordinates() == n && mode.Size() == n &&
-                     !mode.IsDistributed() && !mode.IsConjugated(),
-                 ArrayErrorCode::kShape);
+    ArrayRequire(
+        physical.Coordinates() == n && mode.Size() == n && !mode.IsConjugated(),
+        ArrayErrorCode::kShape);
     physical.ValidateVectorOutput(mode);
     ArrayCheckScratch(values_.Span(), mode);
     ArrayCheckScratch(real_.Span(), mode);

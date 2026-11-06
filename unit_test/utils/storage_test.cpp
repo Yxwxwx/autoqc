@@ -34,10 +34,10 @@
 #include <gtest/gtest.h>
 
 #include "utils/allocator.hpp"
+#include "utils/ga.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/msg.hpp"
 #include "utils/ndarray.hpp"
-#include "utils/ndarray_distributed.hpp"
 #include "utils/parallel.hpp"
 #include "utils/storage.hpp"
 
@@ -47,6 +47,13 @@ inline constexpr bool kStorageTestUseMpi = true;
 #else
 inline constexpr bool kStorageTestUseMpi = false;
 #endif
+static RuntimeOptions TestRuntimeOptions() {
+  return {.use_mpi = kStorageTestUseMpi,
+          .topology = {.max_ranks_per_node = 4,
+                       .node_threads = 8,
+                       .node_memory_bytes = 512 * 1024 * 1024}};
+}
+
 static bool CreateStorageTestDirectory(std::span<char> directory) {
 #if defined(_WIN32)
   const auto nonce =
@@ -86,7 +93,7 @@ static ExecutionPolicy StorageMpiPolicy() {
   policy.transfer_bytes = sizeof(std::complex<double>);
 #ifdef _OPENMP
   policy.mode = ExecutionMode::kOuterParallel;
-  policy.max_threads = 2;
+  policy.max_threads = std::min(2, omp_get_max_threads());
 #endif
   return policy;
 }
@@ -148,7 +155,7 @@ static T StorageMpiValue(std::size_t i, std::size_t j) {
 }
 template <class T>
 static void GenerateStoredTensor(ExecutionContext& context,
-                                 NDArray<T, 2> tensor) {
+                                 GlobalArrayView<T, 2> tensor) {
   MapTiles(context, tensor,
            [](const auto& origin, const auto& view, WorkerContext&) {
              for (std::size_t i = 0; i < view.shape()[0]; ++i) {
@@ -161,19 +168,19 @@ static void GenerateStoredTensor(ExecutionContext& context,
 }
 template <class T>
 static void CheckStoredGemm() {
-  Runtime runtime(kStorageTestUseMpi);
+  Runtime runtime(TestRuntimeOptions());
   ExecutionContext context(runtime, StorageMpiPolicy());
   BudgetAllocator budget(SystemAllocator());
   SharedStorageTestPath path(context);
   {
-    NDArrayStorage<T, 2> a(context, budget.GetAllocator(), {{7, 5}, {3, 2}});
-    NDArrayStorage<T, 2> b(context, budget.GetAllocator(), {{5, 11}, {2, 4}});
-    NDArrayStorage<T, 2> c(context, budget.GetAllocator(), {{7, 11}, {3, 4}});
-    NDArrayStorage<T, 2> restored(context, budget.GetAllocator(),
-                                  {{7, 11}, {2, 5}});
-    NDArrayGemmPlan<T, 2> gemm(context, budget.GetAllocator(),
-                               a.Handle().Conjugate(), b.Handle(), c.Handle(),
-                               {3, 3, 2});
+    GlobalArray<T, 2> a(context, budget.GetAllocator(), {{7, 5}, {3, 2}});
+    GlobalArray<T, 2> b(context, budget.GetAllocator(), {{5, 11}, {2, 4}});
+    GlobalArray<T, 2> c(context, budget.GetAllocator(), {{7, 11}, {3, 4}});
+    GlobalArray<T, 2> restored(context, budget.GetAllocator(),
+                               {{7, 11}, {2, 5}});
+    GlobalArrayGemmPlan<T, 2> gemm(context, budget.GetAllocator(),
+                                   a.Handle().Conjugate(), b.Handle(),
+                                   c.Handle(), {3, 3, 2});
     HdfFile file(context, budget.GetAllocator(), path.Get(),
                  HdfFileMode::kCreateExclusive, 31, {}, nullptr,
                  RootStoragePolicy(context));
@@ -259,15 +266,13 @@ TEST(StorageMpi, RemoteGemmAndRetiledSharedRoundTripAllFourScalars) {
 
 template <ModuleMemoryElement T>
 static void CheckExternalIOResources() {
-  Runtime runtime(kStorageTestUseMpi);
+  Runtime runtime(TestRuntimeOptions());
   ExecutionContext context(runtime, StorageMpiPolicy());
   SharedStorageTestPath path(context);
   BudgetAllocator budget(SystemAllocator());
   {
-    NDArrayStorage<T, 2> source(context, budget.GetAllocator(),
-                                {{7, 5}, {3, 2}});
-    NDArrayStorage<T, 2> output(context, budget.GetAllocator(),
-                                {{7, 5}, {2, 3}});
+    GlobalArray<T, 2> source(context, budget.GetAllocator(), {{7, 5}, {3, 2}});
+    GlobalArray<T, 2> output(context, budget.GetAllocator(), {{7, 5}, {2, 3}});
     const auto req = IOPlan<T, 2>::Query(
         3 * (sizeof(T) +
              (kStorageComplex<T> ? sizeof(typename IOPlan<T, 2>::Wire) : 0)));
@@ -340,7 +345,7 @@ static void CheckExternalIOResources() {
         EXPECT_EQ(budget.Stats().allocations, allocations);
       }
       {
-        auto lease = source.Handle().LocalTile(source.LocalTileId(0));
+        auto lease = source.Handle().WriteLocalTile(source.LocalTileId(0));
         IOPlan<T, 2> aliases(
             context, lease.View().Storage().first(req.elements), conversion);
         EXPECT_THROW(dataset.WriteArray(source.Handle(), aliases), ArrayError);
@@ -366,19 +371,29 @@ TEST(StorageMpi,
 
 TEST(StorageMpi,
      LocalTileBatchesKeepReplicatedWritesCanonicalAndReadsReplicated) {
-  Runtime runtime(kStorageTestUseMpi);
+  Runtime runtime(TestRuntimeOptions());
   ExecutionContext context(runtime, StorageMpiPolicy());
   SharedStorageTestPath path(context);
   BudgetAllocator budget(SystemAllocator());
   {
-    NDArraySpec<2> spec{{3, 5}, {2, 3}};
-    spec.distribution = NDArrayDistribution::kReplicated;
-    NDArrayStorage<double, 2> tensor(context, budget.GetAllocator(), spec);
+    GlobalArraySpec<2> spec{{3, 5}, {2, 3}};
+    spec.distribution = GlobalArrayDistribution::kReplicated;
+    GlobalArray<double, 2> tensor(context, budget.GetAllocator(), spec);
     HdfFile file(context, budget.GetAllocator(), path.Get(),
                  HdfFileMode::kCreateExclusive, 1, {}, nullptr,
                  RootStoragePolicy(context));
     auto data = file.Create<double, 2>("replica", {{3, 5}});
     IOPlan<double, 2> io(budget.GetAllocator(), 3 * sizeof(double));
+    {
+      auto partial_spec = spec;
+      partial_spec.state = GlobalArrayState::kPartialSum;
+      GlobalArray<double, 2> partial(context, budget.GetAllocator(),
+                                     partial_spec);
+      Fill(context, partial.Handle(), 3.0);
+      EXPECT_THROW(data.WriteArray(partial.Handle(), io), ArrayError);
+      EXPECT_THROW(data.ReadArrayInto(partial.Handle(), io), ArrayError);
+      EXPECT_EQ(io.Stats().tensor_rounds, 0);
+    }
     const double value = context.Rank() + 1;
     MapTiles(context, tensor.Handle(),
              [&](const auto&, const auto& view, WorkerContext&) {
@@ -410,15 +425,15 @@ TEST(StorageMpi,
   runtime.Shutdown();
 }
 TEST(StorageMpi, NonuniformFourDimensionalComplexDataAndEmptyRanks) {
-  Runtime runtime(kStorageTestUseMpi);
+  Runtime runtime(TestRuntimeOptions());
   ExecutionContext context(runtime, StorageMpiPolicy());
   SharedStorageTestPath path(context);
   using T = std::complex<double>;
   {
-    NDArrayStorage<T, 4> source(context, SystemAllocator(),
-                                {{1, 2, 1, 3}, {1, 2, 1, 3}});
-    NDArrayStorage<T, 4> output(context, SystemAllocator(),
-                                {{1, 2, 1, 3}, {1, 1, 1, 2}});
+    GlobalArray<T, 4> source(context, SystemAllocator(),
+                             {{1, 2, 1, 3}, {1, 2, 1, 3}});
+    GlobalArray<T, 4> output(context, SystemAllocator(),
+                             {{1, 2, 1, 3}, {1, 1, 1, 2}});
     Fill(context, source.Handle(), T(3, -2));
     HdfFile file(context, SystemAllocator(), path.Get(),
                  HdfFileMode::kCreateExclusive, 7, {}, nullptr,
@@ -441,7 +456,7 @@ TEST(StorageMpi, NonuniformFourDimensionalComplexDataAndEmptyRanks) {
   runtime.Shutdown();
 }
 TEST(StorageMpi, MetadataBudgetOverlapAndInvalidRankBlockRejectBeforePayload) {
-  Runtime runtime(kStorageTestUseMpi);
+  Runtime runtime(TestRuntimeOptions());
   ExecutionContext context(runtime, StorageMpiPolicy());
   SharedStorageTestPath path(context);
   {
@@ -512,15 +527,13 @@ TEST(StorageMpi, MetadataBudgetOverlapAndInvalidRankBlockRejectBeforePayload) {
   runtime.Shutdown();
 }
 TEST(StorageMpi, ReadAndCloseFaultsCoordinateAndMarkTheWholeTensorInvalid) {
-  Runtime runtime(kStorageTestUseMpi);
+  Runtime runtime(TestRuntimeOptions());
   ExecutionContext context(runtime, StorageMpiPolicy());
   SharedStorageTestPath path(context);
   StorageFaults faults;
   {
-    NDArrayStorage<double, 2> source(context, SystemAllocator(),
-                                     {{7, 5}, {3, 2}});
-    NDArrayStorage<double, 2> output(context, SystemAllocator(),
-                                     {{7, 5}, {2, 3}});
+    GlobalArray<double, 2> source(context, SystemAllocator(), {{7, 5}, {3, 2}});
+    GlobalArray<double, 2> output(context, SystemAllocator(), {{7, 5}, {2, 3}});
     GenerateStoredTensor(context, source.Handle());
     HdfFile file(context, SystemAllocator(), path.Get(),
                  HdfFileMode::kCreateExclusive, 0, {}, &faults,
@@ -563,7 +576,7 @@ TEST(StorageMpi, ReadAndCloseFaultsCoordinateAndMarkTheWholeTensorInvalid) {
 }
 TEST(StorageMpi,
      RankLocalFilesRemainDistinctAndCannotBeOpenedAsCanonicalSharedData) {
-  Runtime runtime(kStorageTestUseMpi);
+  Runtime runtime(TestRuntimeOptions());
   ExecutionContext context(runtime, StorageMpiPolicy());
   SharedStorageTestPath shared(context);
   std::array<char, 192> local_path{};
@@ -613,7 +626,7 @@ TEST(StorageMpi,
   runtime.Shutdown();
 }
 TEST(StorageMpi, SharedNegativeStridePermutationConjugationAndSpecialValues) {
-  Runtime runtime(kStorageTestUseMpi);
+  Runtime runtime(TestRuntimeOptions());
   ExecutionContext context(runtime, StorageMpiPolicy());
   SharedStorageTestPath path(context);
   using T = std::complex<double>;
@@ -668,7 +681,7 @@ TEST(StorageMpi, SharedNegativeStridePermutationConjugationAndSpecialValues) {
 
 template <StorageScalar T>
 static void CheckSharedFixedWidth() {
-  Runtime runtime(kStorageTestUseMpi);
+  Runtime runtime(TestRuntimeOptions());
   ExecutionContext context(runtime, StorageMpiPolicy());
   SharedStorageTestPath path(context);
   {
@@ -712,7 +725,7 @@ TEST(StorageMpi, SharedFixedWidthIntegersAndBytesKeepExactValues) {
 }
 
 TEST(StorageMpi, BoundedRowGroupsPreserveHigherRankPrefixesAndStridedViews) {
-  Runtime runtime(kStorageTestUseMpi);
+  Runtime runtime(TestRuntimeOptions());
   ExecutionContext context(runtime, StorageMpiPolicy());
   SharedStorageTestPath path(context);
   BudgetAllocator budget(SystemAllocator());
@@ -763,7 +776,7 @@ TEST(StorageMpi, ParallelHdf5UnequalBlocksAndEmptySelections) {
     GTEST_SKIP()
         << "Selected HDF5 is serial; RootStreaming is not MPIO evidence";
   }
-  Runtime runtime(kStorageTestUseMpi);
+  Runtime runtime(TestRuntimeOptions());
   ExecutionContext context(runtime, StorageMpiPolicy());
   SharedStorageTestPath path(context);
   {
@@ -803,17 +816,17 @@ TEST(StorageMpi, ParallelTensorBatchesSubmitLocalTilesWithEmptyRanks) {
   if (!HdfParallelAvailable()) {
     GTEST_SKIP() << "Serial HDF5 cannot validate native concurrent MPIO";
   }
-  Runtime runtime(kStorageTestUseMpi);
+  Runtime runtime(TestRuntimeOptions());
   ExecutionContext context(runtime, StorageMpiPolicy());
   for (auto distribution :
-       {NDArrayDistribution::kBlock, NDArrayDistribution::kCyclic}) {
+       {GlobalArrayDistribution::kBlock, GlobalArrayDistribution::kCyclic}) {
     SharedStorageTestPath path(context);
     {
-      NDArraySpec<2> spec{{7, 5}, {3, 5}};
+      GlobalArraySpec<2> spec{{7, 5}, {3, 5}};
       spec.distribution = distribution;
-      NDArrayStorage<double, 2> source(context, SystemAllocator(), spec);
-      NDArrayStorage<double, 2> output(context, SystemAllocator(),
-                                       {{7, 5}, {2, 5}});
+      GlobalArray<double, 2> source(context, SystemAllocator(), spec);
+      GlobalArray<double, 2> output(context, SystemAllocator(),
+                                    {{7, 5}, {2, 5}});
       HdfFile file(context, SystemAllocator(), path.Get(),
                    HdfFileMode::kCreateExclusive, 1, {}, nullptr,
                    {StorageScope::kShared, HdfBackend::kParallel, false, true});
@@ -851,14 +864,14 @@ TEST(StorageMpi, SharedFileDifferentRanksAndTiling) {
   if (!stage || !path) {
     GTEST_SKIP() << "Invoked by cross-rank subprocess integration driver";
   }
-  Runtime runtime(kStorageTestUseMpi);
+  Runtime runtime(TestRuntimeOptions());
   ExecutionContext context(runtime, StorageMpiPolicy());
   {
     const bool write = std::string_view(stage) == "write";
-    NDArrayStorage<std::complex<double>, 2> tensor(
+    GlobalArray<std::complex<double>, 2> tensor(
         context, SystemAllocator(),
-        write ? NDArraySpec<2>{{7, 11}, {2, 3}}
-              : NDArraySpec<2>{{7, 11}, {3, 5}});
+        write ? GlobalArraySpec<2>{{7, 11}, {2, 3}}
+              : GlobalArraySpec<2>{{7, 11}, {3, 5}});
     HdfFile file(context, SystemAllocator(), path,
                  write ? HdfFileMode::kCreateExclusive : HdfFileMode::kReadOnly,
                  19, {}, nullptr, RootStoragePolicy(context));
@@ -894,7 +907,7 @@ TEST(StorageMpi, SharedFileDifferentRanksAndTiling) {
 }  // namespace autoqc
 
 int main(int argc, char** argv) try {
-  autoqc::Runtime runtime(autoqc::kStorageTestUseMpi, &argc, &argv);
+  autoqc::Runtime runtime(autoqc::TestRuntimeOptions(), &argc, &argv);
   ::testing::InitGoogleTest(&argc, argv);
   ::testing::GTEST_FLAG(catch_exceptions) = false;
   int local = 1, global = 1;

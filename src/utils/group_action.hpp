@@ -80,8 +80,7 @@ class SignedPointGroupAction {
   void OrbitalIrrepsInto(NDArray<const T, 2> coefficients,
                          std::span<std::uint16_t> labels,
                          double tolerance = 1e-10) const {
-    ArrayRequire(!coefficients.IsDistributed() &&
-                     coefficients.shape()[0] == n_ &&
+    ArrayRequire(coefficients.shape()[0] == n_ &&
                      labels.size() == coefficients.shape()[1],
                  ArrayErrorCode::kShape);
     ArrayRequire(std::isfinite(tolerance) && tolerance > 0,
@@ -130,8 +129,8 @@ class SignedPointGroupAction {
   // and n labels; all scratch is fixed to at most |G| coordinates.
   void SALCInto(NDArray<double, 2> output,
                 std::span<std::uint16_t> irreps) const {
-    ArrayRequire(!output.IsDistributed() && output.shape()[0] == n_ &&
-                     output.shape()[1] == n_ && irreps.size() == n_,
+    ArrayRequire(output.shape()[0] == n_ && output.shape()[1] == n_ &&
+                     irreps.size() == n_,
                  ArrayErrorCode::kShape);
     ArrayCheckOutput(output);
     ArrayCheckScratch(destination_, output);
@@ -201,8 +200,7 @@ class SignedPointGroupAction {
   }
   template <class T>
   void CheckMatrix(NDArray<const T, 2> matrix) const {
-    ArrayRequire(!matrix.IsDistributed() && matrix.shape()[0] == n_ &&
-                     matrix.shape()[1] == n_,
+    ArrayRequire(matrix.shape()[0] == n_ && matrix.shape()[1] == n_,
                  ArrayErrorCode::kShape);
     for (std::size_t i = 0; i < n_; ++i) {
       for (std::size_t j = 0; j < n_; ++j) {
@@ -236,9 +234,8 @@ constexpr std::complex<double> MonomialQuarterTurn(unsigned exponent,
 
 inline void MonomialCheckMatrix(NDArray<const std::complex<double>, 2> a,
                                 std::size_t rows, std::size_t columns) {
-  ArrayRequire(
-      !a.IsDistributed() && a.shape()[0] == rows && a.shape()[1] == columns,
-      ArrayErrorCode::kShape);
+  ArrayRequire(a.shape()[0] == rows && a.shape()[1] == columns,
+               ArrayErrorCode::kShape);
   for (std::size_t i = 0; i < rows; ++i) {
     for (std::size_t j = 0; j < columns; ++j) {
       ArrayRequire(std::isfinite(std::abs(a.At({i, j}))),
@@ -254,7 +251,7 @@ inline void MonomialApplyInto(std::span<const std::size_t> destination,
                               NDArray<const std::complex<double>, 2> input,
                               NDArray<std::complex<double>, 2> output) {
   MonomialCheckMatrix(input, destination.size(), input.shape()[1]);
-  ArrayRequire(!output.IsDistributed() && !output.IsConjugated() &&
+  ArrayRequire(!output.IsConjugated() &&
                    std::ranges::equal(output.shape(), input.shape()),
                ArrayErrorCode::kShape);
   ArrayCheckOutput(output, input);

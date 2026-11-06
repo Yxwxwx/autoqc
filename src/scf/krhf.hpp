@@ -204,7 +204,6 @@ class SCFKramersOrbitalsFor : public Physical {
   }
   template <class T, std::size_t rank>
   void CheckOrder(NDArray<T, rank> array) const {
-    ArrayRequire(!array.IsDistributed(), ArrayErrorCode::kLayout);
     ArrayRequire(!ArrayRangesOverlap(order_.data(), order_.size_bytes(),
                                      array.Storage().data(),
                                      array.Storage().size_bytes()),
@@ -311,6 +310,7 @@ class KramersReferenceDriver
       fixed = ArraySizeAdd(fixed, other_external);
       ArrayRequire(fixed <= available, ArrayErrorCode::kWorkspace);
       const auto needed = KramersGeneralizedEighWorkspace(n, available - fixed);
+      const auto external = owner->ReserveExternalBytes(needed.external_bytes);
       auto order = GtoAllocate<std::size_t>(owned.GetAllocator(), n);
       auto scalar =
           GtoAllocate<Scalar>(owned.GetAllocator(), needed.controlled.scalar);
@@ -381,7 +381,11 @@ class KramersReferenceDriver
       const JKPlan<Scalar> plan(owned.View(), request, algorithm,
                                 GtoSymmetry::kS1, owned.GetAllocator(), context,
                                 limit);
-      JKWorkspace<Scalar> workspace(plan, rhs, owned.GetAllocator());
+      JKWorkspace<Scalar> workspace(
+          plan, rhs, owned.GetAllocator(),
+          JKContractionPolicy(algorithm, GtoSymmetry::kS1, rhs,
+                              context.Policy()),
+          JKIntegralOrder::kNative, &context);
       return consume(plan.Frame(), workspace);
     }
   }
@@ -409,6 +413,12 @@ class KramersReferenceDriver
                               const OneBody& hamiltonian) const {
     return Core::RunWithJK(prepare, hamiltonian);
   }
+  template <class Prepare, class OneBody, class Optimizer = std::nullptr_t>
+  SCFResult<Scalar> RunWithJK(ExecutionContext& context, const Prepare& prepare,
+                              const OneBody& hamiltonian,
+                              const Optimizer& optimizer = nullptr) const {
+    return Core::RunWithJK(context, prepare, hamiltonian, optimizer);
+  }
   template <class OneBody>
   Derived& WithInitialDensity(std::span<const DensityView<Scalar>> densities,
                               const OneBody& hamiltonian) {
@@ -418,12 +428,37 @@ class KramersReferenceDriver
   Derived& WithRestart(const Restart& restart, const OneBody& hamiltonian) {
     return Core::WithRestart(restart, hamiltonian);
   }
+  template <class OneBody>
+  SCFResult<Scalar> Run(ExecutionContext& context,
+                        const OneBody& hamiltonian) const {
+    return Core::Run(context, hamiltonian);
+  }
+  template <class Optimizer, class OneBody>
+  SCFResult<Scalar> RunWithOptimizer(ExecutionContext& context,
+                                     const Optimizer& optimizer,
+                                     const OneBody& hamiltonian) const {
+    return Core::RunWithOptimizer(context, optimizer, hamiltonian);
+  }
+  template <class WeightOptimizer, class OneBody>
+  SCFResult<Scalar> RunWithMixingOptimizer(ExecutionContext& context,
+                                           WeightOptimizer& weights,
+                                           const OneBody& hamiltonian) const {
+    return Core::RunWithMixingOptimizer(context, weights, hamiltonian);
+  }
+  template <class OneBody>
+  SCFResult<Scalar> RunWithSMH(ExecutionContext& context,
+                               SMHMicroOptions options,
+                               const OneBody& hamiltonian,
+                               std::size_t start_cycle = 3) const {
+    return Core::RunWithSMH(context, options, hamiltonian, start_cycle);
+  }
   template <class Optimizer, class OneBody>
   SCFResult<Scalar> RunWithOptimizer(const Optimizer& optimizer,
                                      const OneBody& hamiltonian) const {
     return RunPrepared(optimizer, hamiltonian, nullptr);
   }
   template <class Optimizer, class OneBody, class Prepare>
+    requires(!std::same_as<Optimizer, ExecutionContext>)
   SCFResult<Scalar> RunWithOptimizer(const Optimizer& optimizer,
                                      const OneBody& hamiltonian,
                                      const Prepare& prepare) const {
@@ -443,7 +478,7 @@ class KramersReferenceDriver
     ArrayRequire(reference.Bytes() <= limit, ArrayErrorCode::kWorkspace);
     const auto available = limit - reference.Bytes();
     Runtime runtime;
-    ExecutionContext context(runtime);
+    ExecutionContext context(runtime, this->execution_);
     GtoRequest request(backend_, GtoOperator::kCoulomb,
                        AoRepresentation::kSpinor);
     request.memory_mode = GtoMemoryMode::kAllowExternal;
@@ -460,7 +495,17 @@ class KramersReferenceDriver
           jk.PreparedBytes(),
           ArraySizeAdd(ArrayMultiply(elements, sizeof(Scalar)), bindings));
       ArrayRequire(used <= available, ArrayErrorCode::kWorkspace);
+      const auto owner = owned.ResourceOwner();
+      const auto external = owner->ReserveExternalBytes([&] {
+        if constexpr (requires { jk.ExternalPayloadBytes(); }) {
+          return jk.ExternalPayloadBytes();
+        } else {
+          return std::size_t{0};
+        }
+      }());
       auto values = GtoAllocate<Scalar>(owned.GetAllocator(), elements);
+      const auto remaining =
+          std::min(available - used, owner->AvailableBytes());
       const auto run_response = [&]() {
         if constexpr (requires { hamiltonian.CoulombScale(); }) {
           const auto scale = hamiltonian.CoulombScale();
@@ -471,13 +516,12 @@ class KramersReferenceDriver
           return this->template ConsumeResponse<
               SCFStabilityChannel::kInternal, SCFModelSpace<Derived, OneBody>>(
               owned.View(), reference.Identity(), reference.Frame(),
-              integral_frame, jk, values.Span(), available - used,
-              scaled_consume);
+              integral_frame, jk, values.Span(), remaining, scaled_consume);
         } else {
           return this->template ConsumeResponse<
               SCFStabilityChannel::kInternal, SCFModelSpace<Derived, OneBody>>(
               owned.View(), reference.Identity(), reference.Frame(),
-              integral_frame, jk, values.Span(), available - used,
+              integral_frame, jk, values.Span(), remaining,
               std::forward<Consume>(consume));
         }
       };
@@ -506,6 +550,13 @@ class KramersReferenceDriver
       runtime.Shutdown();
       return result;
     }
+  }
+  template <class Consume, class OneBody>
+  void WithResponse(ExecutionContext& context,
+                    const SCFResult<Scalar>& reference, Consume&& consume,
+                    std::size_t byte_limit, const OneBody& hamiltonian) const {
+    Core::WithResponse(context, reference, std::forward<Consume>(consume),
+                       byte_limit, hamiltonian);
   }
   using Core::Stability;
   using Core::StableOPT;

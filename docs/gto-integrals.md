@@ -57,13 +57,21 @@ enters the build identity. Without it, CMake builds the in-tree module.
 Consumers link `autoqc::gto` so all translation units receive the same provider
 and ABI definitions; mixing backend macros within one program is unsupported.
 
-With `kAllowExternal`, libcint Coulomb plans create one `CINTOpt` using the
-library's optimizer API and share it read-only across workers. The plan owns
+With `kAllowExternal`, libcint Coulomb, SSLL/SSSS and spin-free SSLL/SSSS plans
+create one operator-specific `CINTOpt` and share it read-only across workers.
+SSLL/LLSS bindings share that plan and count its optimizer payload once; worker
+scratch remains separate. The plan owns
 its destruction; explicit materialization rebuilds an independent optimizer.
 The libcint 6.x index, coefficient and pair-cache payload is admitted before
 construction and reported as external packing bytes; allocator overhead remains
 external. Immutable packing needed for materialization is allocator-owned plan
-metadata. `kControlled` retains caller-buffer execution without the optimizer.
+metadata. These caches increase preparation cost and the admitted memory;
+`kControlled` retains caller-buffer execution without the optimizer.
+
+For real Coulomb, the adapter uses `(ij|kl)=(lk|ji)` to submit reversed shells
+to libcint, giving a row-major source without a transpose. Cache admission queries
+that same ordering; normalization factors and public logical indices stay in the
+requested order. Spinor and other operators retain their existing mappings.
 
 `GtoPlan` accepts either a whole molecule and output symmetry, or an explicit
 list of shell tasks. Both use worker-local `GtoEngine` and the same integral
@@ -316,6 +324,16 @@ Additional operators follow the **unscaled PySCF kernel** conventions:
 | `kGauntLSLS/LSSL/SLLS/SLSL` | `int2e_ssp1ssp2/ssp1sps2/sps1ssp2/sps1sps2_spinor` |
 | `kBreitLSLS/LSSL/SLLS/SLSL` | the same four suffixes with `int2e_breit_` |
 
+For libcint, spherical `kCoulombSSLL` and `kCoulombSSSS` also expose the
+real component kernels `int2e_spsp1_sph` and `int2e_spsp1spsp2_sph`, with
+`components=4` and `16` respectively. These are component-first s1 blocks,
+not scalar ERIs or native spinor tensors. SSLL components multiply
+`[iσx,iσy,iσz,I]`; SSSS component `a+4*b` multiplies the corresponding
+first- and second-electron matrices. Values contain no RKB scaling. Other
+component counts, Cartesian requests and mdgint requests for this component
+layout are rejected. The existing one-component native spinor interface is
+unchanged.
+
 Each S axis omits the RKB factor `1/(2c)`. Raw Gaunt omits the physical minus
 sign; Breit includes its `-1/2` combination. These are integral kernels for a
 subsequent 4C method, not a Dirac Hamiltonian/SCF implementation. mdgint currently
@@ -430,3 +448,26 @@ No production GTO AD API is provided; derivative integral kernels are a separate
 这是同一 GTO/JK 数值路径，未增加另一套外势积分或修改 mdgint kernel。
 此布局的 point/Gaussian、real/native spinor 验证范围与限制见 `docs/mol.md` 和
 `docs/scf.md`；ECP 不由无 AO 核源或有效电荷近似实现。
+
+
+### libcint 的显式 ISA 配置
+
+`AUTOQC_ENABLE_LIBCINT=OFF` 为默认值。开启后，CMake 用 Git 获取 libcint 6.2.0
+（`42ec76d6b57d8f0de8e515109c809f67e52040eb`），以项目的 C 编译器构建静态库，
+随 SDK 安装，并由 `autoqc::gto` 链接；不查找 `external/` 或系统的 libcint。
+使用上游 `(px,py,pz)` 次序，关闭旧 CINT2/Fortran 接口和 `-march=native`。
+`AUTOQC_LIBCINT_ISA=Portable` 为默认值；`SSE3` 仅给 libcint 添加 `-msse3`，
+不向 AutoQC C++ 代码添加 ISA 参数；所有 translation unit 继承同一能力声明。
+SSE3 配置在 x86 GCC/Clang 的 backend capability 检查中先确认 CPU 支持，
+再允许进入 libcint；不支持的 CPU/查询平台明确返回 unsupported。
+构建身份记录源码版本、编译器、编译选项及 ISA，属于源码/配置指纹，
+不是二进制哈希。普通 Portable 构建编译掉这项检查。其他 ISA 不由此选项声明。
+
+libcint 6.2 的 `CINTgout2e` 根据 `__SSE3__` 选择自带的 SIMD 实现；这是
+第三方原有实现。其归约顺序可与通用实现不同，应按相同科学误差标准验证。
+当前实验及固定工具链、编译参数、实际加载库和数值/性能记录见项目 `tmp/`
+中的 `perf/scf-20261102/cint-sse3/`，不把一次硬件测量解释成通用加速。
+
+当同一进程环境还包含另一个同名 libcint 时，需把所选库目录放在运行时
+搜索路径前部，并核对实际加载路径；编译期声明不能替代动态库部署。
+SDK-only 构建关闭 CLI 后，安装前需显式构建已有的 `autoqc_catalog` target。

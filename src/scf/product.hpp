@@ -51,8 +51,7 @@ class SpeciesDensityView {
         matrix_(matrix),
         symmetry_(symmetry),
         version_(version) {
-    ArrayRequire(!matrix.IsDistributed() &&
-                     matrix.shape()[0] == space_.Frame().dimension &&
+    ArrayRequire(matrix.shape()[0] == space_.Frame().dimension &&
                      matrix.shape()[1] == space_.Frame().dimension &&
                      symmetry <= DensitySymmetry::kHermitian,
                  ArrayErrorCode::kShape);
@@ -163,9 +162,8 @@ class CrossSpeciesCoulombPlan {
   double Energy(std::span<const SpeciesDensityView<S>> ds,
                 NDArray<const double, 2> js) const {
     const auto n = s_.Frame().dimension;
-    ArrayRequire(
-        std::ranges::equal(js.shape(), std::array{n, n}) && !js.IsDistributed(),
-        ArrayErrorCode::kShape);
+    ArrayRequire(std::ranges::equal(js.shape(), std::array{n, n}),
+                 ArrayErrorCode::kShape);
     double result = 0;
     for (const auto& d : ds) {
       ArrayRequire(d.Frame() == s_.Frame(), ArrayErrorCode::kLayout);
@@ -184,7 +182,7 @@ class CrossSpeciesCoulombPlan {
                                              const SpeciesSpec<T>& t,
                                              NDArray<const double, 4> eri) {
     ArrayRequire(s.Frame().representation == t.Frame().representation &&
-                     !eri.IsDistributed() && !eri.IsConjugated() &&
+                     !eri.IsConjugated() &&
                      eri.IsContiguous(ArrayOrder::kRowMajor),
                  ArrayErrorCode::kLayout);
     const auto n = s.Frame().dimension, m = t.Frame().dimension;
@@ -209,7 +207,7 @@ class CrossSpeciesCoulombPlan {
     const NDArray<double, 1> work(workspace, {workspace.size()});
     const auto check = [&](auto densities, auto frame, auto out) {
       const auto n = frame.dimension;
-      ArrayRequire(!out.IsDistributed() && !out.IsConjugated() &&
+      ArrayRequire(!out.IsConjugated() &&
                        out.IsContiguous(ArrayOrder::kRowMajor) &&
                        std::ranges::equal(out.shape(), std::array{n, n}),
                    ArrayErrorCode::kShape);
@@ -267,13 +265,11 @@ struct TermEvaluator<CrossSpeciesCoulomb<S, T>,
     ArrayRequire(std::isfinite(scale), ArrayErrorCode::kNumeric);
     ArrayRequire(fs.size() == ns && ft.size() == nt, ArrayErrorCode::kShape);
     for (auto source : {js, jt}) {
-      ArrayRequire(
-          !source.IsDistributed() && source.shape()[0] == source.shape()[1],
-          ArrayErrorCode::kShape);
+      ArrayRequire(source.shape()[0] == source.shape()[1],
+                   ArrayErrorCode::kShape);
     }
     const auto validate = [&](auto out, auto source) {
-      ArrayRequire(!out.IsDistributed() &&
-                       std::ranges::equal(out.shape(), source.shape()),
+      ArrayRequire(std::ranges::equal(out.shape(), source.shape()),
                    ArrayErrorCode::kShape);
       ArrayCheckOutput(out, js, jt);
       ArrayCheckScratch(fs, out);
@@ -426,8 +422,7 @@ class SCFProductFunctional {
       ArrayRequire(problem.nuclear_energy == 0, ArrayErrorCode::kLayout);
       for (auto matrix : {problem.overlap, problem.hcore}) {
         const auto n = problem.frame.dimension;
-        ArrayRequire(!matrix.IsDistributed() &&
-                         std::ranges::equal(matrix.shape(), std::array{n, n}),
+        ArrayRequire(std::ranges::equal(matrix.shape(), std::array{n, n}),
                      ArrayErrorCode::kShape);
         ArrayCheckScratch(scratch_, matrix);
       }
@@ -528,8 +523,7 @@ class SCFProductFunctional {
       const auto n = problems_[s].frame.dimension;
       const auto channels = s == 0 ? kEChannels : kPChannels;
       const std::array shape{channels, n, n};
-      ArrayRequire(!density[s].IsDistributed() && !output[s].IsDistributed() &&
-                       output[s].IsContiguous(ArrayOrder::kRowMajor) &&
+      ArrayRequire(output[s].IsContiguous(ArrayOrder::kRowMajor) &&
                        !output[s].IsConjugated() &&
                        std::ranges::equal(density[s].shape(), shape) &&
                        std::ranges::equal(output[s].shape(), shape),
@@ -693,8 +687,7 @@ SCFProductReport RunProductSCFInto(
                  ArrayErrorCode::kShape);
     offsets[s + 1] = ArraySizeAdd(offsets[s], values);
     for (auto matrix : {problem.overlap, problem.hcore}) {
-      ArrayRequire(!matrix.IsDistributed() &&
-                       std::ranges::equal(matrix.shape(), std::array{n, n}),
+      ArrayRequire(std::ranges::equal(matrix.shape(), std::array{n, n}),
                    ArrayErrorCode::kShape);
       SCFCheckHermitian(matrix);
     }

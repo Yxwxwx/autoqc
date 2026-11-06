@@ -425,6 +425,43 @@ provider 承诺计算该算符，不能静默换成 RI/CD 或省略项。consume
 
 独立 `WithJK/GetJKInto` 保持原接口，无需创建 Method 或运行 SCF；它们的
 operator/request/frame 是显式科学输入。SOMF 的多分量任意收缩不套用实 s8。
+实/复数 direct `JKWorkspace` 可额外借用一个本地 `ExecutionContext*`（构造函数
+最后参数）；context 必须活到所有 `Compute` 完成，并从宿主线程调用。已有串行
+构造保持可用。裸积分重载 `WithJK(..., EinsumExecutionPolicy{threads,
+EinsumThreading::kBatch, capabilities})` 为 direct 自动管理该作用域；
+`RkbHamiltonian` 重载使用相同的 direct worker 策略，并在准备期合并各物理项的
+worker 数值和外部积分内存预算。
+RKB 固定收缩表中，J 使用 `D[d,c]`，K 使用 `D[b,c]`；当 `b == d` 时，
+准备期只绑定一条共享密度通道，复用已有 RHS 模板核，J/K 结果仍独立计算。
+该关系可 `constexpr` 求值，不依赖密度厄米性；混合分量保留两条通道。
+每个 worker 的积分引擎、shell block 和 D/J/K 缓冲均在准备期按分子预算预分配，
+输出先私有累加再归并，不做逐元素 atomic scatter。准备后的执行不新增
+AutoQC 数值分配；BLAS/OpenMP 与 libcint 的外部内存仍单独记录。
+direct 累加器在每个执行范围开始时绑定私有 D/J/K 缓冲，并复用已有 RHS 模板
+分派；逐 AO 更新不重复计算缓冲区分区。它只借用该 worker 的存储，不增加持久
+元数据或可写共享状态，动态 RHS 和一般复数密度仍走同一数学公式。
+复数 direct 核跳过积分值恰为零的 AO 累加及其等价项；不使用数值阈值，
+不修改积分值，也不改变 provider 调用和逻辑 quartet 计数。实数核通过
+`if constexpr` 移除此判断。该值计算优化不宣称支持对这条分支做自动微分。
+对于同一 Mole 的原生 libcint spinor Coulomb，direct JK 在准备期建立 O(AO)
+的带符号 Kramers partner 映射。LLLL/SSSS 使用八类 shell 变换，SSLL 使用四类；
+每个 canonical shell block 只计算一次，再更新不同的等价 shell block。
+这是原生 GTO 的时间反演恒等式，AO partner 和 phase 都参与计算；不要求密度
+保持 Kramers 对称，不把一般复数 tensor 视为实 s8。固定 shell block 的内部 AO
+组合仍完整计算，不重复增加 stabilizer，也不投影或手动置零。
+一般 MO/任意复数数组、其他后端、标量导数及 Gaunt/Breit kernels 不套用此归约。
+`ForEachIntegralBlock` 仍完整遍历原计划。`JKReport::integral_batches` 计实际
+provider 调用批次，`shell_quartets` 计其代表的原计划逻辑 quartet；归约不是筛选。
+映射由 workspace allocator 持有并计入预算，生命周期短于该 allocator；各 worker
+共享只读映射。数学思路参考 PySCF/ChronusQ 的 shell 归约，独立实现；eT 的私有
+Fock 归并和 BAGEL 的分块复用也是性能审计参考，本路径保持精确 direct 积分。
+
+普通 SCF 可用 `mf.WithExecution(ExecutionPolicy{.max_threads = 4,
+.mode = ExecutionMode::kOuterParallel}).Run()` 配置同一路径，包括组合 RKB 和
+响应计算。默认仍串行；该策略只接受本地串行/外层并行模式，单电子准备与原子
+初猜保持宿主串行。每次 Run 在 provider 调用前冻结配置，回调中的配置修改只影响
+后续调用。不改变 `Method<H,W,Sym>` 的物理组合。incore 仅并行积分准备，其
+einsum 收缩策略保持独立；不承诺改变 incore 收缩的线程数。
 `MakeUNOs(problem.Run())` 直接消费已有 SCFResult，保留完整来源 identity 和自有
 metric/C/占据；不需要另一套绑定或重跑积分，不能将 UNO 当作新的 SCF 方法。
 
@@ -618,3 +655,126 @@ X2C 的 SAP/SNSO/AMF/MP/MMF 现通过既有 `OneBody` evaluator 参与 H/W/S
 组合，无新 dispatcher。MMF/MP 的同步 `VisitSymmetrySources` 经 composed
 model 转发给准备阶段；实际冻结密度与 LL/LS 解耦块须满足所选群/TR。
 此检查不改变原 provider 数值核、内存所有权和 NoSym 执行。
+
+
+## 原生 spinor 裸 Coulomb 的局部基变换
+
+`JKWorkspace<std::complex<double>>` 的 direct 单密度/native-order/libcint 裸 Coulomb
+可在准备期选择实球谐路径：完整 κ=0 基的已知变换 `U` 满足
+`D_unc = U D_native U†`，四个自旋块交给既有实积分、复密度的固定 4-RHS JK。
+`J_unc = diag(J[Daa+Dbb], J[Daa+Dbb])`，`K_unc[σ,τ] = K[Dστ]`；
+再用 `U† F_unc U` 返回原生 frame。一般复数/非 Hermitian 密度及全部 off-diagonal
+spin K 都保留，不用实数 s8 关系描述原生复积分，不做投影或修改物理 Hamiltonian。
+
+当前选择范围为 binary64、非导数、outer Schwarz=0、原生维数至少24，
+且每个实际 worker 至少有一个实球谐 AO；需要借用显式本地 context。
+较小/过度并行问题、多密度、pair-exchange、in-core、SSLL/SSSS、Gaunt/Breit
+沿用原路径。该门槛按当前1/4/16线程测试校准，不保证任意形状都有加速。
+四自旋通道的模板数固定；角动量变换及完整 AO 映射只准备一次，热循环不解释群或角动量。
+
+变换使用 O(n²) 的 U 和预分配矩阵，不隐式恢复四阶 ERI。原生 worker/engine
+保留供完整 `ForEachIntegralBlock` 和预算不足回退；新增实数 plan、worker、
+控制块和矩阵均由原 allocator/budget 计费，Compute 不新增显式数值分配。
+`ExternalPayloadBytes(plan,context)` 对候选保守预留第二个 CINT optimizer，
+实例查询报告实际选择的外部容量；受控计数不包含第三方 BLAS/OpenMP 内部申请。
+本地 Matmul 使用既有 BLAS 和恢复式局部线程限制；没有新线程池、MPI 或公开策略开关。
+Frame、AO 顺序、完整 raw visitor、输出绑定及物理 response 的具体类型保持原契约。
+
+
+## RKB 的 SSLL/LLSS 联合收缩
+
+Direct 的两项共用原始 SSLL kernel，但使用不同密度块与自由指标顺序；
+现在一次 canonical 积分遍历同时更新两个私有 J/K，随后按原有物理系数合并。
+这不假定 SSLL 具有 pair-exchange 对称性，也不要求密度 Hermitian。
+联合路径及交换方向使用模板分派；普通 JK 通过 `if constexpr` 消除联合分支，
+固定 RHS 沿用现有模板循环，更多 RHS 保留有界的运行期循环。
+
+已有 worker、数值 scratch 和输出所有权保留，新增密度描述符计入原预算；
+Compute 不申请新的 AutoQC 内存，未缓存随迭代变化的密度或数值结果。
+逻辑 quartet 数仍包含两项，`integral_batches` 只报告实际 provider 调用。
+In-core 以及公开的原始积分 visitor 保持原语义。
+混合分量仍计算部分未消费的 J/K 通道；只有测量证明值得时才进一步专门化。
+
+
+## 实数 Coulomb 的完整轨道分派
+
+Direct 收缩在每个壳层块入口检查：两个 pair 内的 shell 均不同，且两个
+pair 不相同。此时全部 AO 都有八个不同的置换像，可调用模板固定的完整
+轨道核，消除逐 AO 的重复指标判断；退化块保留原有规范域与重数规则。
+该判断不要求密度对称，兼容实/复密度、Cartesian/spherical AO 和现有 RHS
+分派。不改变积分筛选、精度或收敛阈值，不增加 metadata、数值 workspace
+或执行期分配；原生复积分的 Kramers 路径与 in-core 核保持原有规则。
+
+
+显式声明为 Hermitian 的实数密度，在实 Coulomb direct 的 1/2 RHS 路径使用
+固定模板核：只累计一组互为转置的 K 贡献，worker 归并后合并非对角项。
+相同 pair 和对角位置分别保留正确重数，不通过除二或投影修正输入。
+混合标签、一般/复数密度及其他 RHS 数沿用通用路径；单独 J、输出累加和
+资源预检语义不变。不增加工作区、缓存、数值筛选或执行期受控分配。
+验证和配对测量见 `tmp/perf/scf-20261102/direct-block/`。
+
+
+### InCore S8 的本地并行收缩
+
+实 Coulomb S8、1–4 组密度、串行 einsum 策略的 fused 收缩，在借用的本地
+`ExecutionContext` 选择 outer parallel 且 AO 数至少 24 时，复用现有 worker
+私有 D/J/K；默认 HF 的本地 context 可直接使用。小问题及未提供该 context
+的串行调用保留原 fused 核；其他显式 einsum/BLAS 调度与多 RHS 路径保持原策略。
+固定 RHS 使用模板特化，但不由尺寸推断密度的 Hermitian 性质。
+
+每个任务处理八个 canonical pair 行，整数反解只在任务入口进行；所有 scatter
+仅写私有缓冲，最后归并 J/K 并镜像 J，无逐元素 atomic 或完整索引表。
+准备期计入每个附加 worker 的 metadata 和 `3*nao*nao*rhs*sizeof(T)` 容量；
+执行期不再申请受控内存。context/plan/workspace 生命周期及宿主线程限制沿用
+现有规则，已有 OMP team 内的并行调用在写出前拒绝。
+
+通用实/复密度、负 stride/共轭读取、单独 J/K、assign/accumulate 都保留。
+并行归并允许通常的浮点求和次序差异。总峰值可能仍由先前积分生成阶段决定，
+不能据此省略新 worker 的常驻容量，也不能把受控零新增分配称为进程零 malloc。
+本轮固定工具链、独立 oracle、预算、误差和 before/after 记录位于
+`tmp/perf/scf-20261102/incore-omp/`；匹配 PySCF InCore 仍较快，不宣称通用领先。
+
+
+并行 S8 的 canonical 行还按结构区分内部与边界：当 p>q 时，对每个
+r<=p，令 last=(r==p?q:r)，s<last 保证两个 pair 都不含对角且彼此不同。
+该内部区间复用编译期完整八重轨道的累加器；s==last 和 p==q 保留通用规则。
+不同 pair 之间存在重复指标仍可满足此条件；不要求四个 AO 全不同。
+存储代表、求和项、遍历顺序和密度语义保持原样，未隐含乘二或 Hermitian 投影。
+此项只消除结构判断，不新增 SIMD/内存/调度设施；误差、资源和性能证据见
+tmp/perf/scf-20261102/incore-orbit/。
+
+
+### 有界的连续行 S8 内核
+
+实积分、实密度、单 RHS 的并行 S8 内部区间使用现有 worker 的 block 缓冲，
+准备期为每个 worker（含主 worker）计入额外两张 nao² double 矩阵：
+每次执行重新转置当前密度，并把跨行 K 更新先累加到转置布局，结束后归并。
+不存在按指针复用数值缓存或 Hermitian 假设；通用边界仍由原轨道累加器处理。
+完整向量批次用现有 xsimd，尾部标量处理；不增加 ISA 参数或每元素 CPU 检测。
+向量归约允许通常的浮点求和次序差异，不提供跨线程/ISA 的 bitwise 保证。
+
+准备期在基础工作区预算之外检查这两张矩阵的总容量。容量不足就保持 block
+为空，执行原 S8 核；基础工作区不足仍在分配前拒绝。执行期不扩容或切换
+allocator，所有 block 区域沿用 alias 检查。复数、多 RHS、串行、非 S8 与
+显式 einsum 策略保留原路径。整体峰值若由积分生成决定，并不表示新增
+常驻容量为零；须单独报告 worker 容量和进程 RSS。
+
+独立 oracle、预算边界、误差、SIMD 采样及有利/不利性能记录位于
+tmp/perf/scf-20261102/incore-row/；本轮没有更换 SIMD 库或宣称已全面超过 PySCF。
+
+上述选择依据 plan 声明的预算；底层 allocator 仍可因自身上限或资源占用拒绝
+实际分配。此类失败仍报告给调用者，不捕获后偷偷改用其他 allocator。
+
+
+### InCore ERI 的写入前分配
+
+JKPlan 的 InCore payload 复用 Buffer::CreateForOverwrite；整体 GtoPlan::Into
+赋值完成后才发布只读积分视图。不再预先对实 ERI 做一次全量 value-initialize，
+全局 GtoAllocate 及其他需要零初值的累加工作区保持原行为。存储容量、
+allocator、预算、异常和同步寿命规则不变；分配失败仍抛 std::bad_alloc。
+
+写入覆盖依据实际全量计划：S1 写完整轨道、S4 写两侧 pair，S8 写每个 canonical
+代表；零块显式写零，MD 外层 Schwarz 筛选先清空未访问区域。复数的非平凡
+默认构造仍按原规则初始化。NaN 预填输出、独立 dense 索引、空/单 AO/奇数 AO、
+筛选与分配失败测试见 tmp/perf/scf-20261102/incore-overwrite/。
+此优化允许首次物理页触碰发生在并行写入阶段，不宣称减少容量或必然降低 RSS。

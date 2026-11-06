@@ -94,8 +94,7 @@ inline void NonrelativisticCoreInto(
   const auto n = molecule.layout.counts
                      .nao[static_cast<std::size_t>(request.representation)];
   for (auto output : {hcore, scratch}) {
-    ArrayRequire(!output.IsDistributed() && output.shape()[0] == n &&
-                     output.shape()[1] == n,
+    ArrayRequire(output.shape()[0] == n && output.shape()[1] == n,
                  ArrayErrorCode::kShape);
     CheckJKMoleculeOutput(molecule, output);
   }
@@ -184,7 +183,6 @@ struct DeterminantJKClosure<C, Representation> {
     ArrayRequire(jk.size() == kChannels && output.size() == kChannels,
                  ArrayErrorCode::kShape);
     for (const auto& target : output) {
-      ArrayRequire(!target.IsDistributed(), ArrayErrorCode::kLayout);
       ArrayRequire(target.shape()[0] == target.shape()[1],
                    ArrayErrorCode::kShape);
       ArrayCheckScratch(jk, target);
@@ -192,8 +190,7 @@ struct DeterminantJKClosure<C, Representation> {
       ArrayCheckScratch(std::span(&scale, 1), target);
       for (const auto& source : jk) {
         for (auto matrix : {source.j, source.k}) {
-          ArrayRequire(!matrix.IsDistributed() &&
-                           std::ranges::equal(target.shape(), matrix.shape()),
+          ArrayRequire(std::ranges::equal(target.shape(), matrix.shape()),
                        ArrayErrorCode::kShape);
           ArrayCheckOutput(target, matrix);
         }
@@ -227,17 +224,15 @@ struct DeterminantJKClosure<GeneralSpinor, SpatialAo> {
     ArrayRequire(std::isfinite(scale), ArrayErrorCode::kNumeric);
     ArrayRequire(jk.size() == 4 && output.size() == 1, ArrayErrorCode::kShape);
     const auto target = output[0];
-    ArrayRequire(!target.IsDistributed() &&
-                     target.shape()[0] == target.shape()[1] &&
-                     target.shape()[0] % 2 == 0,
-                 ArrayErrorCode::kShape);
+    ArrayRequire(
+        target.shape()[0] == target.shape()[1] && target.shape()[0] % 2 == 0,
+        ArrayErrorCode::kShape);
     ArrayCheckOutput(target);
     ArrayCheckScratch(jk, target);
     ArrayCheckScratch(output, target);
     const auto n = target.shape()[0] / 2;
     const auto check = [&](auto source) {
-      ArrayRequire(!source.IsDistributed() && source.shape()[0] == n &&
-                       source.shape()[1] == n,
+      ArrayRequire(source.shape()[0] == n && source.shape()[1] == n,
                    ArrayErrorCode::kShape);
       ArrayCheckOutput(target, source);
     };
@@ -673,8 +668,7 @@ class ComposedElectronicHamiltonian {
                            molecule, request.representation)
                            .Frame();
     for (auto view : {overlap, hcore, scratch}) {
-      ArrayRequire(!view.IsDistributed() &&
-                       view.shape()[0] == frame.dimension &&
+      ArrayRequire(view.shape()[0] == frame.dimension &&
                        view.shape()[1] == frame.dimension,
                    ArrayErrorCode::kShape);
       CheckJKMoleculeOutput(molecule, view);

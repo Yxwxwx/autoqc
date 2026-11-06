@@ -1,8 +1,8 @@
 # NDArray 与 einsum：布局、工作区和调度
 
-`utils/ndarray.hpp` 实现 `NDArray<T, Rank>` 与本地数值核。同一个 NDArray 仍可表示显式分布式描述符。
+`utils/ndarray.hpp` 实现纯本地的 `NDArray<T, Rank>` 与数值核。分布式数据使用 `GlobalArray`，本地 tile 仍是 NDArray。
 收缩规划、对称压缩及分布式执行分别包含 `utils/einsum.hpp`、`utils/symmetry.hpp`、
-`utils/ndarray_distributed.hpp`；内存容量规划位于 `utils/memory_plan.hpp`。这些头文件按职责直接包含，
+`utils/ga.hpp`；内存容量规划位于 `utils/memory_plan.hpp`。这些头文件按职责直接包含，
 没有新增 owning Tensor，也不在普通 dense 元素访问中引入对称性分派。
 BLAS/LAPACK 通过两个薄封装接入，执行上下文由 `parallel.hpp` 提供；普通本地操作不通信、
 不读写文件。没有独立 Tensor 类。
@@ -16,7 +16,7 @@ BLAS/LAPACK 通过两个薄封装接入，执行上下文由 `parallel.hpp` 提�
 
 `Rebind(storage, origin=0)` 返回绑定到另一段调用方存储的新本地视图，原视图不变；重新检查字节容量、
 origin 和可访问范围，复用已有 shape/stride 边界。它不搬运元素、不分配内存，保留只读和
-共轭语义；动态元数据仍需保持有效且不可修改。分布式描述符拒绝此操作，不触发通信。
+共轭语义；动态元数据仍需保持有效且不可修改。
 
 `TransposeView` 置换指标，`Conjugate` 返回带共轭读取语义的只读视图，`Adjoint` 同时转置和共轭。`data()` 始终指向原始存储，不能将其当作已经共轭的数组。输出必须具有可验证的非重叠布局；广播的重复存储不作为普通可写输出。
 
@@ -74,6 +74,16 @@ alpha/beta、共轭、单输入、零 K、转置和负 stride 保留既有语义
 
 ## 搬运与线程调度
 
+显式并行矩阵乘使用 `MatmulInto(policy, a, b, c, workspace, alpha, beta)`，其中
+`policy` 为 `EinsumExecutionPolicy`；不传策略的原入口保留调用者的 BLAS 线程设置。
+`utils/threading.hpp` 中的共同预算契约供矩阵乘、einsum 和执行上下文使用。
+Auto 优先使用支持线程局部恢复的 BLAS，否则按工作量选择串行或 OpenMP 行分块；
+Batch 选择外层分块，Gemm 仅允许后端内部并行，无法获益时可串行执行。
+只有支持安全并发的后端才能外层并行。每块独占输出行，beta 只施加一次；输入打包
+和输出解包仍复用原 `MatmulWorkspace` 空间，不增加每 worker 的数值临时区。
+负 stride、共轭和列主序输出沿用原显式打包契约。已有 OpenMP team 内不创建嵌套 team。
+小矩阵阈值为启发式，性能判断必须包含相邻阶段与总耗时，而不只看裸 GEMM。
+
 `PackRangeInto(source, first, packed)` 与 `UnpackRangeInto(packed, first, output)`
 处理逻辑 row-major 区间 `[first, first + packed.size())`，独立于物理布局，不申请
 工作区。调用方可用远小于 tensor 的缓冲区多轮搬运，支持 column-major、非连续、
@@ -127,37 +137,49 @@ static_assert(plan.WorkspaceBytes() == 0);
 ## SIMD 与数值语义
 
 连续搬运使用共享 xsimd 层，尾部通过安全 staging 处理。复数复制逐批检测特殊值，必要时
-该批回退标量，再继续 SIMD。实数连续 Norm 使用缩放归约，避免直接平方和的溢出；
-非连续、复数及小规模路径保留各自实现。见 [SIMD](simd.md) 与 [BLAS/LAPACK](blas.md)。
+该批回退标量，再继续 SIMD。连续实数及 `std::complex<float/double>` 的 Norm 复用
+两遍缩放归约，避免直接平方和溢出；复数按标准保证的 real/imag 交错存储读取，共轭
+不改变范数。复数结果非有限时回到原标量算法，保留 `hypot(inf,nan)` 等语义；
+非连续及小规模输入沿用原路径。有限值的归约分组可能不同，不承诺逐位一致；没有
+新增数值工作区或分配。见 [SIMD](simd.md) 与 [BLAS/LAPACK](blas.md)。
 
 ## 显式分布式数组
 
-MPI 跨节点，每节点一个 rank；节点内 OpenMP。科学方法选择分布和通信策略，
-本地 Matmul/Einsum 不强制经过分布式计划。
+`utils/ga.hpp` 保留原有 tile、分块 GEMM、同步 phase 和 RMA 执行器，分布式状态不再进入 NDArray。
+`RuntimeOptions::topology` 显式允许多 rank/node，并均分指定的节点线程和内存上限；默认仍为每节点一个 rank。
+绑定由启动器设置，详见 [parallel.md](parallel.md)。
 
 | 对象 | 所有权与调用范围 |
 | --- | --- |
-| NDArraySpec<R> | Local、准备期借用输入边界；可使用运行期 shape/切块尺寸 |
-| NDArrayStorage<T,R> | Collective 构造；拥有 PMR 元数据；本 rank payload 可拥有或显式借用；析构 Local |
-| NDArray<T,R> | Local、轻量可复制借用句柄；没有隐式远程索引或全局 data() |
-| TileLease<T,R> | Local、只允许已驻留 tile；保护 storage 寿命，view 不得逃逸租约 |
-| NDArrayGemmPlan / PhasePlan | Collective 准备/执行；借用 tensor，显式资源一次准备 |
-| MapTiles / Fill / Copy / Axpy / Sum / Norm | Collective，同一上下文中按相同顺序调用 |
+| `GlobalArraySpec<R>` | 本地形状、边界、placement、Complete/PartialSum；准备期复制边界 |
+| `GlobalArray<T,R>` | collective 构造，move-only；稳定描述符与 PMR 元数据通过显式 allocator 分配，payload 可拥有或借用 |
+| `GlobalArrayView<T,R>` | 可复制的借用句柄；查询、复制与 Conjugate 不分配、不通信 |
+| `TileLease<T,R>` | 本地借用计数，`View()` 返回 NDArray；不自动 pin ModuleResources slot |
+| `GlobalArrayGemmPlan / GlobalArrayPhasePlan` | collective 准备/执行；保留描述符 borrow，工作区一次准备 |
+| `MapTiles / Fill / Copy / Axpy / Sum / Norm / FinalizeSumInto` | collective，同一 context 内按相同顺序调用 |
 
-`NDArrayStorage`、准备好的 GEMM 与 phase plan 不复制/移动。上下文必须比所有这些
-对象活得久；Close 在资源仍登记时共同拒绝。持有租约或准备好的计划时，销毁相关
-storage 会 fail-fast，避免释放仍在使用的数据。普通借用句柄仍由调用方保证寿命，
-这不是任意 raw view 的自动悬空检测。
+移动 GlobalArray 不移动其描述符，因此已有 view、lease 和 plan 保持绑定。context 和 allocator 后端必须覆盖 owner 寿命。
+析构不通信；尚有 lease/plan 或开放的 RMA 窗口时析构 fail-fast。普通 raw view 的存活由调用者保证。
+外部 ModuleResources payload 必须在同一有效 phase 内使用；它不是自动延长寿命的 slot lease。
 
-MPI 数组按每节点一个 rank 分布，节点内 tile/kernel 并行由 OpenMP 执行。
-上下文创建时共同检查并拒绝同节点多个 rank；详见 [parallel.md](parallel.md)。
+`Query` 本地、无分配：`bytes` 是本 rank payload，`metadata_bytes` 包含稳定描述符和边界/offset 容量，
+`TotalBytes()` 是两者之和。构造的 byte limit 包含两者并受 context 的 rank 内存上限限制；借用 payload 仍计入活跃容量，
+但不会再次分配。实际 PMR 分配受 BudgetAllocator 限制。方法的总预算还须合并所有同时存活对象、worker scratch 和通信 panels；
+不能把单个 GA 的检查理解为整个方法已自动完成总量 admission。MPI/BLAS 内部内存另计。
+
+Complete Replicated 的 `LocalTile()` 默认只读，`WriteLocalTile()` 拒绝；block/cyclic 及 PartialSum 可显式写本地 tile。
+`MapTiles` 对可写 Complete Replicated 只调用 rank0 的回调，然后同步广播到其他 rank；只读 Map 在各 rank 访问本地副本。
+Fill/Copy/Axpy 校验相同操作和标量后共同更新，Sum/Norm 对完整副本仅计一次。
+
+PartialSum 首期只允许 replicated 形状，每 rank 保存自己的贡献。它不能直接用于 Sum/Norm、GEMM、RMA 或整数组 I/O/checkpoint。
+`FinalizeSumInto(context, partial, complete, scratch)` 显式归约到另一个 Complete 输出，支持 block/cyclic/replicated 输出、
+共轭输入与有界 scratch，要求 shape 和 tile 边界相同；不隐藏全量临时数组，输入保持不变，Execute 不申请内存。
+Copy/Axpy 不隐式改变贡献状态。可预检错误保留输出；执行期错误可能留下部分结果，输出须视为无效。
 
 ## 显式远程访问
 
-本地和分布式数组共用 shape()/Size()/Bytes()/AsConst()/Conjugate()；查询与复制描述符
-不通信。分布式 shape/Size 是全局逻辑尺寸；strides()/data()/Storage()/At() 及普通
-本地 reshape/slice/transpose 在分布式描述符上拒绝，不能把它们当成本地连续数据。
-LocalTile() 返回租约，其 View() 仍是 NDArray，可交给现有本地核。
+GlobalArrayView 的 shape/Size/Bytes 是全局逻辑尺寸；没有全局 data/strides/Storage/At，也没有隐式 gather。
+`LocalTile()` 返回只读租约；`WriteLocalTile()` 显式返回可写的本地 NDArray。
 
     auto array = storage.Handle();
     array.OpenRemoteAccess();                 // Collective: 创建并锁定 MPI window
@@ -186,7 +208,7 @@ CloseRemoteAccess。远程写与本地访问必须由 Sync 分隔，重叠的多
 
 ## 布局与生成
 
-    NDArrayStorage<double, 2> a(context, allocator, {{7, 5}, {3, 2}});
+    GlobalArray<double, 2> a(context, allocator, {{7, 5}, {3, 2}});
     auto tensor = a.Handle();
     MapTiles(context, tensor,
         [](const auto& origin, const auto& tile, WorkerContext& worker) {
@@ -202,7 +224,7 @@ callback 只处理本地已就绪 tile 和独立 worker scratch，不写 rank �
 所有权分开。Conjugate 返回只读句柄，不通过改变虚部数值来伪造转置。
 
 默认 cyclic owner 为 `linear_tile % ranks`；block 使用连续且平衡的区间，非均匀
-tile 边界由 `NDArraySpec::boundaries` 显式给出。准备期复制边界，因此不借用临时
+tile 边界由 `GlobalArraySpec::boundaries` 显式给出。准备期复制边界，因此不借用临时
 spec 的元数据。每轴边界从 0 开始、严格递增并到达 shape；零长度轴只有边界 0。
 普通张量只分配本地 tiles，空 rank 没有数值 payload；只保存本地 offset 表和
 各轴边界，没有展开每 rank 的全局任务表。
@@ -211,14 +233,14 @@ Replicated 必须显式指定，每 rank 的完整 backing 都计费；Sum/Norm 
 rank 0 只计一次。共享 dataset 与 snapshot 的持久布局属于后续存储层，不依赖这些
 临时 tensor identity。Shape、边界、Owner 和 tile 坐标查询始终 Local。
 
-Copy/Axpy 要求 shape、边界和 distribution 相同；第一版没有隐式 redistribution。
+Copy/Axpy 要求 shape、边界、distribution 和 contribution state 相同；第一版没有隐式 redistribution。
 Copy 为纯赋值，保留 Inf/NaN/有符号零分量，不通过复数乘一复制。Axpy 明确进行
 算术。允许逐元素同映射自操作；不承诺任意其他 alias。Norm 先协调 NaN/Inf，再
 用全局最大幅值缩放，避免不必要的平方溢出；不承诺跨 rank 数逐位一致。
 
 ## 有界 GEMM 与四维复数缩并
 
-    NDArrayGemmPlan<double, 2> gemm(context, allocator,
+    GlobalArrayGemmPlan<double, 2> gemm(context, allocator,
         a.Handle(), b.Handle(), c.Handle(), {64, 64, 64}, workspace_limit);
     // 这里只使用 shape/边界/预算；输入数值尚可未知。
     gemm.Execute(1.0, 0.0);
@@ -233,7 +255,7 @@ GEMM 输出支持 block/cyclic；replicated 输出在准备阶段明确拒绝。
 零 K 的工作区为 0。预算、layout、BLAS 整数限制和跨 rank 参数不一致都在输出
 修改前预检。执行时不增容，不回退到 SystemAllocator。
 
-构造函数末尾可选 `NDArrayGemmSchedule`：kStreaming 保留逐个输出 owner 的参考路径，
+构造函数末尾可选 `GlobalArrayGemmSchedule`：kStreaming 保留逐个输出 owner 的参考路径，
 需要一对 panels；kConcurrentOwners 把每个 rank 的第 r 个输出 tile 组成共同批次。
 所有 rank 按同一 owner/fragment 顺序完成传输后，在一次 Execute 中分别计算自己的
 输出。每 rank 留存自身的一对 panels，其他 owner 的传输复用一对 staging；多 rank
@@ -253,9 +275,9 @@ Stats 的 compute_rounds 是 GEMM 派发轮次，local_panels/local_gemm_calls �
 输出无效。任意网络故障不提供通用恢复保证。
 
 分布式 payload 由显式 allocator 或调用方外部 backing 提供；handle 只借用。
-动态 rank 分布式描述符和任意多输入分布式 einsum 尚未实现。MPI-enabled 本地描述符
-包含状态指针及入口检查；既有完整 einsum 对照不能证明所有微操作均无性能回退。
-测试统一位于 `unit_test/utils/ndarray_test.cpp`，MPI 分支另行编译、按跨节点标签运行。
+动态 rank 分布式描述符和任意多输入分布式 einsum 尚未实现。NDArray 不再含分布式指针或入口判断。
+本地测试位于 `unit_test/utils/ndarray_test.cpp`，GA 测试位于 `unit_test/utils/ga_test.cpp`；
+同节点 1/2/3/4 rank 正确性测试不能替代跨节点性能验收。
 
 ## 显式对称性与有界二元收缩
 
@@ -305,6 +327,14 @@ Stats 的 compute_rounds 是 GEMM 派发轮次，local_panels/local_gemm_calls �
 证明整个 summand 的输出关系。不能证明就拒绝压缩输出；对称矩阵的乘积、单个
 未完成的 CC 项都不能直接丢弃非规范输出。可先计算完整 dense 项，再显式
 置换求和/投影。该有限证明器不实现通用置换群或完整 CC 求解器。
+
+`ReductionPanels()` 和 `ExecutePartial(a,b,c,{begin,end,step},workspace,alpha,beta)`
+允许调用方对准备好的 K 面板域作互不重叠的分工。每次调用覆盖全部输出 payload，
+只累加选中的面板；beta 对每个结果施加一次，空范围只缩放输出。范围与绑定错误
+在写出前拒绝，workspace 仍使用原计划容量，执行不申请新内存、不通信。
+这种结果是规范 payload 的部分贡献；只有完整、无交的覆盖求和后才代表完整
+逻辑张量，调用方不能把尚未归约的压缩结果当作已证明对称的完整张量消费。
+普通 `Execute` 保留完整 GEMM 路径。
 
 - 对称 A 与任意 B 的 `ij,ij->` 折叠为 `Aij*(Bij+Bji)`，对角只取一次。
 - J 的 `pqrs,rsh->pqh` 用 `Drrh` 和 `Drsh+Dsrh`；K 的

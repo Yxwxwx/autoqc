@@ -96,7 +96,7 @@ class AtomicHFOrbitals : public Physical {
             problem.overlap.data() == metric_.data() &&
             problem.overlap.IsConjugated() == metric_.IsConjugated() &&
             std::ranges::equal(problem.overlap.strides(), metric_.strides()) &&
-            !output.IsDistributed() && !output.IsConjugated() &&
+            !output.IsConjugated() &&
             std::ranges::equal(output.shape(), std::array{n, n}),
         ArrayErrorCode::kLayout);
     ArrayCheckOutput(output, metric_, problem.hcore);
@@ -123,7 +123,7 @@ class AtomicHFOrbitals : public Physical {
                    std::size_t channel, std::size_t rank) const {
     const auto n = frame_.dimension;
     ArrayRequire(channel == 0 && state.channels == 1 && state.frame == frame_ &&
-                     rank == rank_ && !fock.IsDistributed() &&
+                     rank == rank_ &&
                      std::ranges::equal(fock.shape(), std::array{n, n}) &&
                      state.coefficients.size() == ArrayMultiply(n, n) &&
                      state.energies.size() == n &&
@@ -228,7 +228,7 @@ class AtomicHFOrbitals : public Physical {
     }
     const auto n = frame_.dimension, m = n / kComponents;
     ArrayRequire(atom.centers.size() == 1 && atom.assignments.size() == 1 &&
-                     n > 0 && !metric_.IsDistributed() &&
+                     n > 0 &&
                      std::ranges::equal(metric_.shape(), std::array{n, n}) &&
                      populations.size() <= kSectors,
                  ArrayErrorCode::kLayout);

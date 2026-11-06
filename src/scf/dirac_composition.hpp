@@ -201,8 +201,7 @@ class ComposedDiracHamiltonian {
                                std::size_t limit) const {
     const auto frame = MakeFrame(mol);
     for (auto view : {overlap, hcore, scratch}) {
-      ArrayRequire(!view.IsDistributed() &&
-                       view.shape()[0] == frame.dimension &&
+      ArrayRequire(view.shape()[0] == frame.dimension &&
                        view.shape()[1] == frame.dimension,
                    ArrayErrorCode::kShape);
       CheckJKMoleculeOutput(mol, view);
@@ -234,7 +233,10 @@ class ComposedDiracHamiltonian {
     const RkbJKPlan plan(mol.View(), request, algorithm,
                          RkbHamiltonian<kDiracOptions>{}, mol.GetAllocator(),
                          context, limit, weights[0], weights[1]);
-    RkbJKWorkspace workspace(plan, rhs, mol.GetAllocator());
+    RkbJKWorkspace workspace(
+        plan, rhs, mol.GetAllocator(),
+        JKContractionPolicy(algorithm, GtoSymmetry::kS1, rhs, context.Policy()),
+        &context);
     return consume(plan.Frame(), workspace);
   }
 

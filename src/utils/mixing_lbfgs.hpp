@@ -64,9 +64,6 @@ class WeightLBFGS {
     ArrayRequire(n > 0 && n <= capacity_ && coefficients.Size() == n &&
                      quadratic.shape()[0] == n && quadratic.shape()[1] == n,
                  ArrayErrorCode::kShape);
-    ArrayRequire(!linear.IsDistributed() && !quadratic.IsDistributed() &&
-                     !coefficients.IsDistributed(),
-                 ArrayErrorCode::kLayout);
     ArrayRequire(options.max_iterations <=
                      static_cast<std::size_t>(std::numeric_limits<int>::max()),
                  ArrayErrorCode::kNumeric);

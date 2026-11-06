@@ -4,6 +4,7 @@
 #include <mpi.h>
 #endif
 
+#include <algorithm>
 #include <array>
 #include <complex>
 #include <cstddef>
@@ -20,8 +21,15 @@
 
 namespace autoqc {
 
+static RuntimeOptions SharedNodeTestOptions() {
+  return {.use_mpi = true,
+          .topology = {.max_ranks_per_node = 4,
+                       .node_threads = 8,
+                       .node_memory_bytes = 512 * 1024 * 1024}};
+}
+
 TEST(ParallelMpi, BorrowedHostAndPrivateCommunicatorLifetime) {
-  Runtime runtime(true);
+  Runtime runtime(SharedNodeTestOptions());
   EXPECT_FALSE(runtime.OwnsMpi());
   EXPECT_GE(runtime.Capabilities().mpi_thread_support, MPI_THREAD_FUNNELED);
   ExecutionContext context(runtime);
@@ -39,11 +47,11 @@ TEST(ParallelMpi, BorrowedHostAndPrivateCommunicatorLifetime) {
 }
 
 TEST(ParallelMpi, SingleRankPrepareAndWorkerFailureAreCoordinated) {
-  Runtime runtime(true);
+  Runtime runtime(SharedNodeTestOptions());
   ExecutionPolicy policy;
 #ifdef _OPENMP
   policy.mode = ExecutionMode::kOuterParallel;
-  policy.max_threads = 2;
+  policy.max_threads = std::min(2, omp_get_max_threads());
 #endif
   ExecutionContext context(runtime, policy);
   EXPECT_THROW(context.Validate([&] {
@@ -76,8 +84,13 @@ TEST(ParallelMpi, SingleRankPrepareAndWorkerFailureAreCoordinated) {
 }
 
 TEST(ParallelMpi, OperationAndExactStructureMismatchRejectBeforePayload) {
-  Runtime runtime(true);
+  Runtime runtime(SharedNodeTestOptions());
   ExecutionContext context(runtime);
+  if (context.Size() == 1) {
+    context.Close();
+    runtime.Shutdown();
+    GTEST_SKIP() << "mismatch needs two ranks";
+  }
   if (context.Rank() == 0) {
     EXPECT_THROW(context.Require(true), ArrayError);
   } else {
@@ -99,20 +112,51 @@ TEST(ParallelMpi, OperationAndExactStructureMismatchRejectBeforePayload) {
   runtime.Shutdown();
 }
 
-TEST(ParallelMpi, InternalPhasesRetainFailureCoordinationWithoutNestedHeaders) {
-  Runtime runtime(true);
+TEST(ParallelMpi, ExactWordComparisonPreservesAllBitsAndChunkBoundaries) {
+  Runtime runtime(SharedNodeTestOptions());
   ExecutionContext context(runtime);
+  std::array<std::uint64_t, 65> words{};
+  for (std::size_t i = 0; i < words.size(); ++i) {
+    words[i] = i % 3 == 0 ? 0 : i % 3 == 1 ? UINT64_MAX : UINT64_C(1) << 63;
+  }
+  context.MatchWords({});
+  context.MatchWords(words);
+  if (context.Size() > 1) {
+    for (const std::size_t index : {0U, 31U, 32U, 64U}) {
+      for (const int owner : {0, context.Size() - 1}) {
+        const auto saved = words[index];
+        if (context.Rank() == owner) {
+          words[index] ^= UINT64_C(1) << (index % 64);
+        }
+        EXPECT_THROW(context.MatchWords(words), ArrayError);
+        words[index] = saved;
+        context.MatchWords(words);
+      }
+    }
+  }
+  context.Close();
+  runtime.Shutdown();
+}
+
+TEST(ParallelMpi, InternalPhasesRetainFailureCoordinationWithoutNestedHeaders) {
+  Runtime runtime(SharedNodeTestOptions());
+  ExecutionContext context(runtime);
+  if (context.Size() == 1) {
+    context.Close();
+    runtime.Shutdown();
+    GTEST_SKIP() << "protocol-call accounting needs two ranks";
+  }
   auto calls = context.Stats().protocol_calls;
   context.Execute(context.Rank() == 0 ? 1 : 0,
                   [](std::size_t, WorkerContext&) {});
-  EXPECT_EQ(context.Stats().protocol_calls - calls, 4);
+  EXPECT_EQ(context.Stats().protocol_calls - calls, 3);
   calls = context.Stats().protocol_calls;
   std::array<double, 1> value{7.0};
   context.Broadcast(std::span(value), 0);
-  EXPECT_EQ(context.Stats().protocol_calls - calls, 5);
+  EXPECT_EQ(context.Stats().protocol_calls - calls, 3);
   calls = context.Stats().protocol_calls;
   EXPECT_EQ(context.MaxCount(context.Rank() == 0 ? 19 : 0), 19);
-  EXPECT_EQ(context.Stats().protocol_calls - calls, 4);
+  EXPECT_EQ(context.Stats().protocol_calls - calls, 3);
   calls = context.Stats().protocol_calls;
   EXPECT_THROW(context.Execute(context.Rank() == 0 ? kMaxAllocation + 1 : 1,
                                [](std::size_t, WorkerContext&) {
@@ -120,7 +164,7 @@ TEST(ParallelMpi, InternalPhasesRetainFailureCoordinationWithoutNestedHeaders) {
                                      << "preflight must preserve output";
                                }),
                ArrayError);
-  EXPECT_EQ(context.Stats().protocol_calls - calls, 3);
+  EXPECT_EQ(context.Stats().protocol_calls - calls, 2);
   calls = context.Stats().protocol_calls;
   EXPECT_THROW(context.Execute(1,
                                [&](std::size_t, WorkerContext&) {
@@ -129,14 +173,14 @@ TEST(ParallelMpi, InternalPhasesRetainFailureCoordinationWithoutNestedHeaders) {
                                  }
                                }),
                ArrayError);
-  EXPECT_EQ(context.Stats().protocol_calls - calls, 4);
+  EXPECT_EQ(context.Stats().protocol_calls - calls, 3);
   context.Execute(0, [](std::size_t, WorkerContext&) { ADD_FAILURE(); });
   context.Close();
   runtime.Shutdown();
 }
 
 TEST(ParallelMpi, BoundedTypedBroadcastAndEmptyRanks) {
-  Runtime runtime(true);
+  Runtime runtime(SharedNodeTestOptions());
   ExecutionPolicy policy;
   policy.transfer_bytes = 3 * sizeof(std::complex<double>);
   ExecutionContext context(runtime, policy);
@@ -152,7 +196,7 @@ TEST(ParallelMpi, BoundedTypedBroadcastAndEmptyRanks) {
     EXPECT_EQ(values[i], (std::complex<double>(static_cast<double>(i),
                                                -static_cast<double>(i))));
   }
-  EXPECT_EQ(context.Stats().messages, 6);
+  EXPECT_EQ(context.Stats().messages, context.Size() > 1 ? 6 : 0);
   EXPECT_EQ(context.Stats().received_bytes,
             context.Rank() == root ? 0 : values.size() * sizeof(values[0]));
   EXPECT_EQ(context.Stats().sent_bytes,
@@ -160,9 +204,11 @@ TEST(ParallelMpi, BoundedTypedBroadcastAndEmptyRanks) {
                 ? values.size() * sizeof(values[0]) * (context.Size() - 1)
                 : 0);
   context.Broadcast(std::span<double>{}, 0);
-  EXPECT_THROW(context.Broadcast(std::span<std::complex<double>>(values),
-                                 context.Rank()),
-               ArrayError);
+  if (context.Size() > 1) {
+    EXPECT_THROW(context.Broadcast(std::span<std::complex<double>>(values),
+                                   context.Rank()),
+                 ArrayError);
+  }
   context.Close();
   runtime.Shutdown();
 }
@@ -192,7 +238,7 @@ static void CheckFixedWidthBroadcast(ExecutionContext& context) {
   }
 }
 TEST(ParallelMpi, FixedWidthStorageTransportAndExactLargeRoundCounts) {
-  Runtime runtime(true);
+  Runtime runtime(SharedNodeTestOptions());
   ExecutionPolicy policy;
   policy.transfer_bytes = 3 * sizeof(std::uint64_t);
   ExecutionContext context(runtime, policy);
@@ -210,6 +256,11 @@ TEST(ParallelMpi, FixedWidthStorageTransportAndExactLargeRoundCounts) {
   EXPECT_EQ(context.MaxCount(context.Rank() == 0 ? 17 : 0), 17);
   EXPECT_THROW(context.MaxCount(context.Rank() == 0 ? kMaxAllocation + 1 : 0),
                ArrayError);
+  if (context.Size() == 1) {
+    context.Close();
+    runtime.Shutdown();
+    return;
+  }
   if (context.Rank() == 0) {
     std::array<std::int64_t, 2> value{};
     EXPECT_THROW(context.Broadcast(std::span(value), 0), ArrayError);
@@ -221,6 +272,158 @@ TEST(ParallelMpi, FixedWidthStorageTransportAndExactLargeRoundCounts) {
   runtime.Shutdown();
 }
 
+TEST(ParallelMpi, LocalContextWhilePeersWaitHasNoCommunicatorOrCollectives) {
+  Runtime runtime(SharedNodeTestOptions());
+  ExecutionContext calculation(runtime);
+  std::array<double, 1> ready{};
+  if (calculation.Rank() == 0) {
+    ExecutionPolicy policy;
+#ifdef _OPENMP
+    policy.mode = ExecutionMode::kOuterParallel;
+    policy.max_threads = std::min(2, omp_get_max_threads());
+#endif
+    auto local = calculation.Local(policy);
+    EXPECT_EQ(local.Rank(), 0);
+    EXPECT_EQ(local.Size(), 1);
+    EXPECT_EQ(local.Communicator(), MPI_COMM_NULL);
+    EXPECT_EQ(local.MemoryLimit(), calculation.MemoryLimit());
+    EXPECT_THROW(runtime.Shutdown(), ArrayError);
+    std::array<double, 5> values{};
+    local.Execute(values.size(),
+                  [&](std::size_t i, WorkerContext&) { values[i] = i + 1; });
+    local.Sum(std::span(values));
+    EXPECT_EQ(values.back(), 5);
+    EXPECT_THROW(local.Validate([] { throw std::bad_alloc(); }), ArrayError);
+    local.Require(true);
+    EXPECT_EQ(local.Stats().protocol_calls, 0);
+    EXPECT_EQ(local.Stats().messages, 0);
+    EXPECT_EQ(local.Stats().max_threads_observed, policy.max_threads);
+    EXPECT_FALSE(runtime.OwnsMpi());
+    local.Close();
+    ready[0] = 17;
+  }
+  // Non-root enters this while root is executing its independent local work.
+  calculation.Broadcast(std::span(ready), 0);
+  EXPECT_EQ(ready[0], 17);
+  EXPECT_THROW(calculation.Validate([&] { auto local = calculation.Local(); }),
+               ArrayError);
+  calculation.Close();
+  runtime.Shutdown();
+}
+
+TEST(ParallelMpi, NodeBudgetsArePartitionedAndSubgroupsCannotEnlargeThem) {
+  Runtime runtime(SharedNodeTestOptions());
+  ExecutionContext context(runtime);
+  EXPECT_LE(context.NodeSize(), 4);
+  EXPECT_GE(context.NodeRank(), 0);
+  EXPECT_LT(context.NodeRank(), context.NodeSize());
+  EXPECT_EQ(context.ThreadLimit(), 8 / context.NodeSize());
+  EXPECT_EQ(context.MemoryLimit(), (512U * 1024 * 1024) / context.NodeSize());
+  auto child = context.Split(context.Rank(), 0);
+  EXPECT_EQ(child.Size(), 1);
+  EXPECT_EQ(child.ThreadLimit(), context.ThreadLimit());
+  EXPECT_EQ(child.MemoryLimit(), context.MemoryLimit());
+  child.Close();
+  auto duplicate = context.Duplicate();
+  EXPECT_EQ(duplicate.NodeSize(), context.NodeSize());
+  EXPECT_EQ(duplicate.MemoryLimit(), context.MemoryLimit());
+  duplicate.Close();
+  ExecutionPolicy excessive;
+  excessive.max_threads = context.ThreadLimit() + 1;
+  EXPECT_THROW((ExecutionContext(runtime, excessive)), ArrayError);
+  auto invalid = SharedNodeTestOptions().topology;
+  invalid.node_memory_bytes = 0;
+  EXPECT_THROW((ExecutionContext(MPI_COMM_WORLD, invalid)), ArrayError);
+  if (context.Size() > 1) {
+    auto mismatch = SharedNodeTestOptions().topology;
+    mismatch.node_threads += context.Rank() == 0 ? 1 : 0;
+    EXPECT_THROW((ExecutionContext(MPI_COMM_WORLD, mismatch)), ArrayError);
+  }
+  context.Close();
+  runtime.Shutdown();
+}
+
+template <MpiArrayScalar T>
+static void CheckBulkReductions(ExecutionContext& context) {
+  std::array<T, 17> values{}, output{};
+  for (std::size_t i = 0; i < values.size(); ++i) {
+    if constexpr (std::is_arithmetic_v<T>) {
+      values[i] = static_cast<T>((context.Rank() + 1) * (i + 1));
+    } else {
+      using Real = typename T::value_type;
+      const auto v = static_cast<Real>((context.Rank() + 1) * (i + 1));
+      values[i] = T(v, -v);
+    }
+  }
+  const auto original = values;
+  const int root = context.Size() - 1;
+  auto target = context.Rank() == root ? std::span<T>(output) : std::span<T>{};
+  context.ReduceSum(std::span<const T>(values), target, root);
+  EXPECT_EQ(values, original);
+  const auto messages = context.Stats().messages;
+  context.Sum(std::span(values));
+  const auto chunk = context.Policy().transfer_bytes / sizeof(T);
+  EXPECT_EQ(context.Stats().messages - messages,
+            context.Size() > 1 ? (values.size() + chunk - 1) / chunk : 0);
+  const auto coefficient = context.Size() * (context.Size() + 1) / 2;
+  for (std::size_t i = 0; i < values.size(); ++i) {
+    const auto expected = original[i] / T(context.Rank() + 1) * T(coefficient);
+    EXPECT_EQ(values[i], expected);
+    EXPECT_EQ(output[i], context.Rank() == root ? expected : T{});
+  }
+  values = original;
+  auto in_place =
+      context.Rank() == root ? std::span<T>(values) : std::span<T>{};
+  context.ReduceSum(std::span<const T>(values), in_place, root);
+  EXPECT_EQ(values, context.Rank() == root ? output : original);
+  context.Sum(std::span<T>{});
+  context.ReduceSum(std::span<const T>{}, std::span<T>{}, root);
+  EXPECT_THROW(context.ReduceSum(std::span<const T>(original), target, -1),
+               ArrayError);
+}
+
+TEST(ParallelMpi, BulkReductionsHandleComplexChunkTailsAndRejectBeforeWrites) {
+  Runtime runtime(SharedNodeTestOptions());
+  ExecutionPolicy policy;
+  policy.transfer_bytes = 3 * sizeof(std::complex<double>);
+  ExecutionContext context(runtime, policy);
+  CheckBulkReductions<float>(context);
+  CheckBulkReductions<double>(context);
+  CheckBulkReductions<std::complex<float>>(context);
+  CheckBulkReductions<std::complex<double>>(context);
+  std::array<double, 5> data{1, 2, 3, 4, 5};
+  const auto original = data;
+  const auto input = std::span<const double>(data).first(4);
+  auto overlap =
+      context.Rank() == 0 ? std::span(data).subspan(1) : std::span<double>{};
+  EXPECT_THROW(context.ReduceSum(input, overlap, 0), ArrayError);
+  EXPECT_EQ(data, original);
+  auto wrong_size =
+      context.Rank() == 0 ? std::span(data).first(2) : std::span<double>{};
+  EXPECT_THROW(context.ReduceSum(input, wrong_size, 0), ArrayError);
+  EXPECT_EQ(data, original);
+  if (context.Size() > 1) {
+    EXPECT_THROW(
+        context.Sum(std::span(data).first(context.Rank() == 0 ? 3 : 4)),
+        ArrayError);
+    if (context.Rank() == 0) {
+      EXPECT_THROW(context.Sum(std::span(data)), ArrayError);
+    } else {
+      std::array<float, 5> other{};
+      EXPECT_THROW(context.Sum(std::span(other)), ArrayError);
+    }
+    EXPECT_EQ(data, original);
+  }
+  context.Require(true);
+  context.Close();
+  policy.transfer_bytes = 1;
+  ExecutionContext small_chunks(runtime, policy);
+  EXPECT_THROW(small_chunks.Sum(std::span(data)), ArrayError);
+  EXPECT_EQ(data, original);
+  small_chunks.Close();
+  runtime.Shutdown();
+}
+
 TEST(ParallelMpiHost, RejectsSingleThreadSupport) {
   int provided = 0;
   ASSERT_EQ(MPI_Query_thread(&provided), MPI_SUCCESS);
@@ -229,7 +432,7 @@ TEST(ParallelMpiHost, RejectsSingleThreadSupport) {
   }
   bool rejected = false;
   try {
-    Runtime runtime(true);
+    Runtime runtime(SharedNodeTestOptions());
     runtime.Shutdown();
   } catch (const ArrayError& error) {
     rejected = error.Code() == ArrayErrorCode::kThread;
@@ -252,11 +455,26 @@ int main(int argc, char** argv) try {
     MPI_Finalize();
     return provided == MPI_THREAD_SINGLE ? result : 1;
   }
-  autoqc::Runtime runtime(true, &argc, &argv);
+  const bool strict =
+      argc > 1 && std::string_view(argv[1]) == "--reject-intranode";
+  autoqc::Runtime runtime(strict ? autoqc::RuntimeOptions{.use_mpi = true}
+                                 : autoqc::SharedNodeTestOptions(),
+                          &argc, &argv);
   if (!runtime.OwnsMpi()) {
     return 2;
   }
   if (argc > 1 && std::string_view(argv[1]) == "--reject-intranode") {
+    MPI_Comm node = MPI_COMM_NULL;
+    MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, 0, MPI_INFO_NULL,
+                        &node);
+    int count = 0, maximum = 0;
+    MPI_Comm_size(node, &count);
+    MPI_Comm_free(&node);
+    MPI_Allreduce(&count, &maximum, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if (maximum < 2) {
+      runtime.Shutdown();
+      return 77;
+    }
     int rejected = 0, all_rejected = 0;
     try {
       autoqc::ExecutionContext context(runtime);
@@ -302,8 +520,11 @@ int main(int argc, char** argv) try {
 #else
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <exception>
 #include <iterator>
 #include <limits>
 #include <span>
@@ -311,9 +532,11 @@ int main(int argc, char** argv) try {
 
 #include <gtest/gtest.h>
 
+#include "utils/affinity.hpp"
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
 #include "utils/memory_plan.hpp"
+#include "utils/msg.hpp"
 #include "utils/parallel.hpp"
 
 #if ((defined(AUTOQC_USE_MKL)))
@@ -322,6 +545,103 @@ int main(int argc, char** argv) try {
 
 // parallel
 namespace autoqc {
+
+TEST(ParallelBinding, InvalidArgumentsAndForeignThreadLeaveResourcesUntouched) {
+  BudgetAllocator budget(SystemAllocator());
+  EXPECT_THROW(BindCpuSocket(-1, budget.GetAllocator()), ArrayError);
+  EXPECT_THROW(BindCpuSocket(0, budget.GetAllocator(), -1), ArrayError);
+  bool rejected = false;
+  std::jthread worker([&] {
+    try {
+      BindCpuSocket(0, budget.GetAllocator(), 1, false);
+    } catch (const ArrayError&) {
+      rejected = true;
+    }
+  });
+  worker.join();
+  EXPECT_TRUE(rejected);
+  EXPECT_EQ(budget.Stats().live_bytes, 0);
+  EXPECT_EQ(budget.Stats().allocations, 0);
+}
+
+#if defined(__linux__)
+static void CheckStartupBinding() {
+  try {
+    unsigned cpu = 0;
+    ArrayRequire(syscall(SYS_getcpu, &cpu, nullptr, nullptr) == 0);
+    std::array<char, 128> path{};
+    const auto end = msg::format_to(
+        path.begin(),
+        "/sys/devices/system/cpu/cpu{}/topology/physical_package_id", cpu);
+    *end = '\0';
+    const int file = open(path.data(), O_RDONLY | O_CLOEXEC);
+    ArrayRequire(file >= 0);
+    std::array<char, 32> text{};
+    const auto bytes = read(file, text.data(), text.size());
+    const auto closed = close(file);
+    ArrayRequire(bytes > 0 && closed == 0);
+    int socket = -1;
+    ArrayRequire(std::from_chars(text.data(), text.data() + bytes, socket).ec ==
+                 std::errc{});
+    BudgetAllocator limited(SystemAllocator(), 256);
+    bool exhausted = false;
+    try {
+      BindCpuSocket(socket, limited.GetAllocator(), 1, false);
+    } catch (const std::bad_alloc&) {
+      exhausted = true;
+    }
+    ArrayRequire(exhausted && limited.Stats().live_bytes == 0);
+    BudgetAllocator budget(SystemAllocator());
+    const auto info = BindCpuSocket(socket, budget.GetAllocator(), 0, false);
+    ArrayRequire(info.socket == socket && info.cores > 0 &&
+                 info.logical_cpus >= info.cores && !info.memory_bound);
+    ArrayRequire(budget.Stats().live_bytes == 0);
+#ifdef _OPENMP
+    ArrayRequire(info.threads == info.cores &&
+                 omp_get_max_threads() == info.threads &&
+                 omp_get_proc_bind() == omp_proc_bind_close);
+    auto backing = Buffer<int>::Create(budget.GetAllocator(),
+                                       ArrayMultiply(2, info.logical_cpus));
+    ArrayRequire(static_cast<bool>(backing));
+    int failures = 0;
+#pragma omp parallel num_threads(std::min(2, info.threads)) \
+    reduction(+ : failures)
+    {
+      unsigned actual = 0;
+      failures += syscall(SYS_getcpu, &actual, nullptr, nullptr) != 0;
+      const int place = omp_get_place_num();
+      const auto offset =
+          static_cast<std::size_t>(omp_get_thread_num()) * info.logical_cpus;
+      auto members = backing.Value().Span().subspan(offset, info.logical_cpus);
+      const auto count = omp_get_place_num_procs(place);
+      if (place < 0 || count <= 0 || count > static_cast<int>(members.size())) {
+        ++failures;
+      } else {
+        omp_get_place_proc_ids(place, members.data());
+        failures +=
+            std::find(members.begin(), members.begin() + count,
+                      static_cast<int>(actual)) == members.begin() + count;
+      }
+    }
+    ArrayRequire(failures == 0);
+    backing.Value() = {};
+#else
+    ArrayRequire(info.threads == 1);
+#endif
+    ArrayRequire(budget.Stats().live_bytes == 0);
+    std::exit(0);
+  } catch (const std::exception& error) {
+    msg::println<0>(stderr, "binding test: {}", error.what());
+    std::exit(1);
+  }
+}
+
+TEST(ParallelBinding, FreshProcessBindsAvailableSocketAndOpenMpWorkers) {
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  // Re-exec isolates process-global startup configuration from other tests.
+  EXPECT_EXIT(CheckStartupBinding(), ::testing::ExitedWithCode(0), "");
+}
+#endif
 
 static void SyntheticLocalAlgorithm(ExecutionContext& context,
                                     std::span<double> output) {
@@ -368,6 +688,37 @@ TEST(Parallel, StorageTransportCountsAreExactAndLocalWhenMpiIsDisabled) {
   EXPECT_EQ(context.Stats().messages, 0);
   EXPECT_THROW(context.MaxCount(kMaxAllocation + 1), ArrayError);
   context.Close();
+  runtime.Shutdown();
+}
+
+TEST(Parallel, LocalContextAndBulkReductionsRemainLocalWithoutMpi) {
+  constexpr auto kIntMax =
+      static_cast<std::size_t>(std::numeric_limits<int>::max());
+  static_assert(ArrayMpiCount(kIntMax + 7, kIntMax + 3) ==
+                std::numeric_limits<int>::max());
+  static_assert(ArrayMpiCount(kIntMax + 7, 3) == 3);
+  static_assert(ArrayMpiCount(0) == 0);
+  Runtime runtime;
+  ExecutionContext parent(runtime);
+  auto local = parent.Local();
+  EXPECT_EQ(local.Rank(), 0);
+  EXPECT_EQ(local.Size(), 1);
+  std::array<double, 3> input{1, 2, 3}, output{};
+  local.ReduceSum(std::span<const double>(input), std::span<double>(output), 0);
+  EXPECT_EQ(input, output);
+  local.Sum(std::span(output));
+  EXPECT_EQ(input, output);
+  EXPECT_EQ(local.Stats().messages, 0);
+  EXPECT_EQ(local.Stats().protocol_calls, 0);
+  EXPECT_THROW(local.ReduceSum(std::span<const double>(input),
+                               std::span<double>(output), 1),
+               ArrayError);
+  EXPECT_THROW(local.ReduceSum(std::span<const double>(input),
+                               std::span<double>(output), -1),
+               ArrayError);
+  EXPECT_THROW(runtime.Shutdown(), ArrayError);
+  local.Close();
+  parent.Close();
   runtime.Shutdown();
 }
 

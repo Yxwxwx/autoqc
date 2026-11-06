@@ -16,23 +16,13 @@
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
 #include "utils/ndarray.hpp"
+#include "utils/threading.hpp"
 
 #if defined(_OPENMP)
 #include <omp.h>
 #endif
 
 namespace autoqc {
-
-enum class EinsumThreading : std::uint8_t { kAuto, kSerial, kBatch, kGemm };
-struct EinsumExecutionPolicy {
-  int max_threads = 1;
-  EinsumThreading threading = EinsumThreading::kAuto;
-  BlasCapabilities blas = ConfiguredBlasCapabilities();
-};
-struct EinsumSchedule {
-  EinsumThreading threading = EinsumThreading::kSerial;
-  int threads = 1;
-};
 
 enum class EinsumOptimize : std::uint8_t {
   kAuto,
@@ -367,24 +357,13 @@ class EinsumPlan {
       return;
     }
     const auto backend = BackendCapabilities();
-    bool nested = false, concurrent = false;
-#ifdef _OPENMP
-    nested = omp_get_level() != 0;
-    concurrent = omp_get_num_threads() > 1;
-#endif
     for (std::size_t s = inputs_; s < nodes_.size(); ++s) {
       const auto& node = nodes_[s];
       if (node.b == kNone || !node.size || !node.k) {
         continue;
       }
-      const int threads =
-          nested || node.schedule.threading == EinsumThreading::kBatch
-              ? 1
-              : node.schedule.threads;
-      ArrayRequire(backend.SupportsThreads(threads) &&
-                       (!concurrent ||
-                        backend.concurrent_calls == BlasSupport::kSupported),
-                   ArrayErrorCode::kBackend);
+      (void)ThreadingFor(node.schedule)
+          .ForCurrentTeam(backend, execution_.max_threads);
 #if defined(AUTOQC_USE_OPENBLAS)
       ArrayRequire(backend.backend != BlasBackend::kOpenBlas ||
                        openblas_get_num_threads() == backend.fixed_threads,
@@ -457,15 +436,12 @@ class EinsumPlan {
                       result + batch * node.m * node.n, node.n);
         };
         bool ok = true;
-        auto schedule = node.schedule;
+        const auto threading =
+            ThreadingFor(node.schedule)
+                .ForCurrentTeam(backend, execution_.max_threads);
 #ifdef _OPENMP
-        // A caller's existing team owns the budget; do not create nested teams.
-        if (nested) {
-          schedule = {};
-        }
-        if (schedule.threading == EinsumThreading::kBatch &&
-            schedule.threads > 1) {
-#pragma omp parallel num_threads(schedule.threads) reduction(&& : ok)
+        if (threading.outer_threads > 1) {
+#pragma omp parallel num_threads(threading.outer_threads) reduction(&& : ok)
           {
             BlasThreadScope serial_blas(backend.local_thread_override ? 1 : 0);
             T* scratch = workspace_at(
@@ -480,9 +456,10 @@ class EinsumPlan {
 #endif
         {
           BlasThreadScope blas_threads(
-              backend.local_thread_override ? schedule.threads : 0);
+              backend.local_thread_override ? threading.blas_threads : 0);
           for (std::size_t batch = 0; batch < node.batches; ++batch) {
-            ok &= run_batch(batch, workspace_at(capacity_), schedule.threads);
+            ok &= run_batch(batch, workspace_at(capacity_),
+                            threading.blas_threads);
           }
         }
         ArrayRequire(ok, ArrayErrorCode::kBackend);
@@ -517,7 +494,8 @@ class EinsumPlan {
     const int threads = execution_.threading == EinsumThreading::kSerial
                             ? 1
                             : execution_.max_threads;
-    if (threads > 1 && !nested && output.Size() >= 262144 / sizeof(T)) {
+    if (threads > 1 && omp_get_level() == 0 &&
+        output.Size() >= 262144 / sizeof(T)) {
       const auto run = source.IsContiguous() && output.IsContiguous()
                            ? std::size_t{1}
                            : output.shape().back();

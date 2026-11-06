@@ -12,6 +12,11 @@
 #include <type_traits>
 
 #include "utils/simd.hpp"
+#if defined(AUTOQC_USE_OPENBLAS) &&               \
+    (defined(__i386__) || defined(__x86_64__)) && \
+    (defined(__clang__) || defined(__GNUC__))
+#include <immintrin.h>
+#endif
 #if defined(AUTOQC_USE_MKL)
 #include <mkl_cblas.h>
 #include <mkl_service.h>
@@ -164,6 +169,25 @@ class BlasThreadScope {
 #endif
 };
 enum class BlasOperation : std::uint8_t { kNone, kTranspose, kAdjoint };
+#if defined(AUTOQC_USE_OPENBLAS) &&               \
+    (defined(__i386__) || defined(__x86_64__)) && \
+    (defined(__clang__) || defined(__GNUC__))
+// A separate ABI call prevents clearing any caller-live AVX values.
+__attribute__((target("avx"), noinline)) inline void BlasClearUpperRegisters() {
+  _mm256_zeroupper();
+}
+#endif
+inline void BlasFinishVendorGemm() noexcept {
+#if defined(AUTOQC_USE_OPENBLAS) &&               \
+    (defined(__i386__) || defined(__x86_64__)) && \
+    (defined(__clang__) || defined(__GNUC__))
+  // Some OpenBLAS kernels leave upper registers dirty, slowing later SSE code.
+  // This reads cached CPU/OS support; it does not execute CPUID per product.
+  if (__builtin_cpu_supports("avx")) {
+    BlasClearUpperRegisters();
+  }
+#endif
+}
 #if defined(__clang__)
 #if __has_feature(address_sanitizer) || \
     __has_feature(undefined_behavior_sanitizer)
@@ -417,18 +441,22 @@ bool BlasGemm(BlasOperation op_a, BlasOperation op_b, std::size_t m,
   if constexpr (std::is_same_v<T, double>) {
     cblas_dgemm(CblasRowMajor, operation(op_a), operation(op_b), m, n, k, alpha,
                 a, lda, b, ldb, beta, c, ldc);
+    BlasFinishVendorGemm();
     return true;
   } else if constexpr (std::is_same_v<T, float>) {
     cblas_sgemm(CblasRowMajor, operation(op_a), operation(op_b), m, n, k, alpha,
                 a, lda, b, ldb, beta, c, ldc);
+    BlasFinishVendorGemm();
     return true;
   } else if constexpr (std::is_same_v<T, std::complex<double>>) {
     cblas_zgemm(CblasRowMajor, operation(op_a), operation(op_b), m, n, k,
                 &alpha, a, lda, b, ldb, &beta, c, ldc);
+    BlasFinishVendorGemm();
     return true;
   } else if constexpr (std::is_same_v<T, std::complex<float>>) {
     cblas_cgemm(CblasRowMajor, operation(op_a), operation(op_b), m, n, k,
                 &alpha, a, lda, b, ldb, &beta, c, ldc);
+    BlasFinishVendorGemm();
     return true;
   }
 #endif

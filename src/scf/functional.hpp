@@ -104,10 +104,7 @@ class SCFJKPotential {
   using Scalar = typename SpaceTraits<Space>::Scalar;
   using Binding = SCFSpaceBinding<W, Space>;
   static constexpr SCFResponseKind kResponseKind =
-      std::same_as<JK, JKWorkspace<typename Binding::IntegralScalar, Scalar>> ||
-              std::same_as<JK, RkbJKWorkspace>
-          ? SCFResponseKind::kExactEnergyHessian
-          : SCFResponseKind::kCallerDefined;
+      SCFJKCapabilities<JK>::kResponseKind;
   using StateBlock = NDArray<const Scalar, 2> (*)(SCFStateView<Scalar>,
                                                   std::size_t);
   using DenseBlock = NDArray<const Scalar, 2> (*)(NDArray<const Scalar, 3>,
@@ -190,9 +187,7 @@ class SCFJKPotential {
                   NDArray<Scalar, 3> output) const {
     const auto n = Frame().dimension;
     const std::array shape{Binding::kChannels, n, n};
-    ArrayRequire(
-        frame == Frame() && !density.IsDistributed() && !output.IsDistributed(),
-        ArrayErrorCode::kLayout);
+    ArrayRequire(frame == Frame(), ArrayErrorCode::kLayout);
     ArrayRequire(std::ranges::equal(density.shape(), shape) &&
                      std::ranges::equal(output.shape(), shape),
                  ArrayErrorCode::kShape);
@@ -226,7 +221,6 @@ class SCFJKPotential {
                      effective.size() == count && hcore.shape()[0] == n &&
                      hcore.shape()[1] == n,
                  ArrayErrorCode::kShape);
-    ArrayRequire(!hcore.IsDistributed(), ArrayErrorCode::kLayout);
     ArrayRequire(
         !ArrayRangesOverlap(state.density.data(), state.density.size_bytes(),
                             state.fock.data(), state.fock.size_bytes()) &&
@@ -261,9 +255,11 @@ class SCFJKPotential {
 
 // Physical energy/Fock and its density response share the same prepared
 // potential. Effective orbital operators are reference geometry, not dF/dD.
-template <class Potential>
+template <class Potential,
+          DensitySymmetry density_symmetry = DensitySymmetry::kGeneral>
 class SCFDeterminantFunctional {
  public:
+  static_assert(density_symmetry <= DensitySymmetry::kHermitian);
   using Scalar = typename Potential::Scalar;
   using Binding = typename Potential::Binding;
   using EffectiveHook = void (*)(const SCFProblemView<Scalar>&,
@@ -287,8 +283,7 @@ class SCFDeterminantFunctional {
                  ArrayErrorCode::kNumeric);
     const auto n = problem.frame.dimension;
     for (auto matrix : {problem.overlap, problem.hcore}) {
-      ArrayRequire(!matrix.IsDistributed() && matrix.shape()[0] == n &&
-                       matrix.shape()[1] == n,
+      ArrayRequire(matrix.shape()[0] == n && matrix.shape()[1] == n,
                    ArrayErrorCode::kShape);
       ArrayCheckScratch(potential.Scratch(), matrix);
     }
@@ -309,7 +304,7 @@ class SCFDeterminantFunctional {
   }
   void operator()(SCFStateView<Scalar> state,
                   std::span<Scalar> effective) const {
-    BuildInto(state, effective, DensitySymmetry::kGeneral);
+    BuildInto(state, effective, density_symmetry);
   }
   const BasisDigest& Identity() const {
     return potential_.Identity();
@@ -340,8 +335,7 @@ class SCFDeterminantFunctional {
                      filling.size() == filling_.size(),
                  ArrayErrorCode::kLayout);
     const auto same = [](auto a, auto b) {
-      return !a.IsDistributed() && !b.IsDistributed() && a.data() == b.data() &&
-             std::ranges::equal(a.shape(), b.shape()) &&
+      return a.data() == b.data() && std::ranges::equal(a.shape(), b.shape()) &&
              std::ranges::equal(a.strides(), b.strides()) &&
              a.IsConjugated() == b.IsConjugated();
     };

@@ -124,6 +124,24 @@ class BoundElectronicSCF {
   auto Run() const {
     return backend_.Run(HamiltonianModel());
   }
+  auto Run(ExecutionContext& context) const {
+    return backend_.Run(context, HamiltonianModel());
+  }
+  template <class Optimizer>
+  auto RunWithOptimizer(ExecutionContext& context,
+                        const Optimizer& optimizer) const {
+    return backend_.RunWithOptimizer(context, optimizer, HamiltonianModel());
+  }
+  template <class Optimizer, class Prepare>
+    requires requires(Backend& backend, ExecutionContext& context,
+                      const Optimizer& optimizer, const Prepare& prepare,
+                      const Model& model) {
+      backend.RunWithJK(context, prepare, model, optimizer);
+    }
+  auto RunWithOptimizer(ExecutionContext& context, const Optimizer& optimizer,
+                        const Prepare& prepare) const {
+    return backend_.RunWithJK(context, prepare, HamiltonianModel(), optimizer);
+  }
   template <class OH, class OW, class OB, class OM>
     requires requires(Backend& target, const OB& source,
                       const SCFResult<typename OB::Scalar>& reference,
@@ -142,6 +160,16 @@ class BoundElectronicSCF {
                       const Model& model) { backend.RunWithJK(prepare, model); }
   auto RunWithJK(const Prepare& prepare) const {
     return backend_.RunWithJK(prepare, HamiltonianModel());
+  }
+  template <class Prepare, class Optimizer = std::nullptr_t>
+    requires requires(Backend& backend, ExecutionContext& context,
+                      const Prepare& prepare, const Model& model,
+                      const Optimizer& optimizer) {
+      backend.RunWithJK(context, prepare, model, optimizer);
+    }
+  auto RunWithJK(ExecutionContext& context, const Prepare& prepare,
+                 const Optimizer& optimizer = nullptr) const {
+    return backend_.RunWithJK(context, prepare, HamiltonianModel(), optimizer);
   }
   template <class Options = SCFStabilityOptions>
     requires requires(Backend& backend, const Options& options,
@@ -215,6 +243,88 @@ class BoundElectronicSCF {
     return backend_.StableOPT(target.backend_, options,
                               SCFReferenceModels(from, to));
   }
+  template <class Options = SCFStabilityOptions>
+    requires requires(ExecutionContext& context, Backend& backend,
+                      const Options& options, const Model& model) {
+      backend.Stability(context, options, model);
+    }
+  auto Stability(ExecutionContext& context, const Options& options = {}) const {
+    return backend_.Stability(context, options, HamiltonianModel());
+  }
+  template <class Options = SCFStableOPTOptions>
+    requires requires(ExecutionContext& context, Backend& backend,
+                      const Options& options, const Model& model) {
+      backend.StableOPT(context, options, model);
+    }
+  auto StableOPT(ExecutionContext& context, const Options& options = {}) const {
+    return backend_.StableOPT(context, options, HamiltonianModel());
+  }
+  template <class OH, class OW, class OB, class OM,
+            class Options = SCFStabilityOptions>
+    requires requires(ExecutionContext& context, Backend& source, OB& target,
+                      const SCFReferenceModels<Model, OM>& models) {
+      source.Stability(context, target, Options{}, models);
+    }
+  auto Stability(ExecutionContext& context,
+                 const BoundElectronicSCF<OH, OW, OB, OM>& target) const {
+    Options options;
+    if constexpr (SCFReferenceTransitionFor<Backend, OB>() ==
+                  SCFReferenceTransition::kOppositeSpin) {
+      options.channel = decltype(options.channel)::kRHFSpinBreaking;
+    } else if constexpr (SCFReferenceTransitionFor<Backend, OB>() ==
+                         SCFReferenceTransition::kComplexOrbitals) {
+      options.channel = decltype(options.channel)::kRHFRealToComplex;
+    }
+    return Stability(context, target, options);
+  }
+  template <class OH, class OW, class OB, class OM, class Options>
+    requires requires(ExecutionContext& context, Backend& source, OB& target,
+                      const Options& options,
+                      const SCFReferenceModels<Model, OM>& models) {
+      source.Stability(context, target, options, models);
+    }
+  auto Stability(ExecutionContext& context,
+                 const BoundElectronicSCF<OH, OW, OB, OM>& target,
+                 const Options& options) const {
+    const auto from = HamiltonianModel();
+    const auto to = target.HamiltonianModel();
+    return backend_.Stability(context, target.backend_, options,
+                              SCFReferenceModels(from, to));
+  }
+  template <class OH, class OW, class OB, class OM,
+            class Options = SCFStableOPTOptions>
+    requires requires(ExecutionContext& context, Backend& source, OB& target,
+                      const SCFReferenceModels<Model, OM>& models) {
+      source.StableOPT(context, target, Options{}, models);
+    }
+  auto StableOPT(ExecutionContext& context,
+                 const BoundElectronicSCF<OH, OW, OB, OM>& target) const {
+    Options options;
+    if constexpr (SCFReferenceTransitionFor<Backend, OB>() ==
+                  SCFReferenceTransition::kOppositeSpin) {
+      options.stability.channel =
+          decltype(options.stability.channel)::kRHFSpinBreaking;
+    } else if constexpr (SCFReferenceTransitionFor<Backend, OB>() ==
+                         SCFReferenceTransition::kComplexOrbitals) {
+      options.stability.channel =
+          decltype(options.stability.channel)::kRHFRealToComplex;
+    }
+    return StableOPT(context, target, options);
+  }
+  template <class OH, class OW, class OB, class OM, class Options>
+    requires requires(ExecutionContext& context, Backend& source, OB& target,
+                      const Options& options,
+                      const SCFReferenceModels<Model, OM>& models) {
+      source.StableOPT(context, target, options, models);
+    }
+  auto StableOPT(ExecutionContext& context,
+                 const BoundElectronicSCF<OH, OW, OB, OM>& target,
+                 const Options& options) const {
+    const auto from = HamiltonianModel();
+    const auto to = target.HamiltonianModel();
+    return backend_.StableOPT(context, target.backend_, options,
+                              SCFReferenceModels(from, to));
+  }
   template <class Options = SMHMicroOptions>
     requires([] {
               if constexpr (requires { Model::kSupportsSMH; }) {
@@ -230,6 +340,12 @@ class BoundElectronicSCF {
   auto RunWithSMH(const Options& options = {},
                   std::size_t start_cycle = 3) const {
     return backend_.RunWithSMH(options, HamiltonianModel(), start_cycle);
+  }
+  template <class Options = SMHMicroOptions>
+  auto RunWithSMH(ExecutionContext& context, const Options& options = {},
+                  std::size_t start_cycle = 3) const {
+    return backend_.RunWithSMH(context, options, HamiltonianModel(),
+                               start_cycle);
   }
   template <class Optimizer>
     requires requires(Backend& backend, const Optimizer& optimizer,
@@ -256,6 +372,12 @@ class BoundElectronicSCF {
   auto RunWithMixingOptimizer(Optimizer& optimizer) const {
     return backend_.RunWithMixingOptimizer(optimizer, HamiltonianModel());
   }
+  template <class Optimizer>
+  auto RunWithMixingOptimizer(ExecutionContext& context,
+                              Optimizer& optimizer) const {
+    return backend_.RunWithMixingOptimizer(context, optimizer,
+                                           HamiltonianModel());
+  }
   template <class Reference, class Consume>
     requires requires(Backend& backend, const Reference& reference,
                       Consume&& consume, const Model& model) {
@@ -266,6 +388,13 @@ class BoundElectronicSCF {
                     std::size_t limit = kMaxAllocation) const {
     return backend_.WithResponse(reference, std::forward<Consume>(consume),
                                  limit, HamiltonianModel());
+  }
+  template <class Reference, class Consume>
+  void WithResponse(ExecutionContext& context, const Reference& reference,
+                    Consume&& consume,
+                    std::size_t limit = kMaxAllocation) const {
+    backend_.WithResponse(context, reference, std::forward<Consume>(consume),
+                          limit, HamiltonianModel());
   }
   template <class Reference, class Consume, class Options>
     requires requires(const Backend& backend, const Reference& reference,
@@ -281,6 +410,15 @@ class BoundElectronicSCF {
     return WithSCFPhysicalResponse(backend_, reference,
                                    std::forward<Consume>(consume), options,
                                    limit, HamiltonianModel());
+  }
+  template <class Reference, class Consume, class Options>
+  void WithPhysicalResponse(ExecutionContext& context,
+                            const Reference& reference, Consume&& consume,
+                            const Options& options,
+                            std::size_t limit = kMaxAllocation) const {
+    WithSCFPhysicalResponse(context, backend_, reference,
+                            std::forward<Consume>(consume), options, limit,
+                            HamiltonianModel());
   }
 
  private:

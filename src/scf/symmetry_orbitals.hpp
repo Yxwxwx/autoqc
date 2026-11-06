@@ -193,7 +193,7 @@ class SCFMultipletOrbitalChart {
   }
   template <LapackScalar T>
   double OrbitalCurvature(NDArray<const T, 3> fock, std::size_t k) const {
-    ArrayRequire(!fock.IsDistributed() && fock.shape()[0] == Channels() &&
+    ArrayRequire(fock.shape()[0] == Channels() &&
                      fock.shape()[1] == Orbitals() &&
                      fock.shape()[2] == Orbitals(),
                  ArrayErrorCode::kShape);
@@ -216,8 +216,7 @@ class SCFMultipletOrbitalChart {
   void RotateInto(NDArray<const T, 2> base, NDArray<const T, 1> x,
                   NDArray<T, 2> output) const {
     CheckCoordinates(x);
-    ArrayRequire(!base.IsDistributed() && !output.IsDistributed() &&
-                     base.shape()[1] == Orbitals() &&
+    ArrayRequire(base.shape()[1] == Orbitals() &&
                      std::ranges::equal(output.shape(), base.shape()),
                  ArrayErrorCode::kShape);
     CheckWritable(output);
@@ -274,7 +273,7 @@ class SCFMultipletOrbitalChart {
   void DensityResponseAtOriginInto(NDArray<const T, 1> x,
                                    NDArray<T, 3> output) const {
     CheckCoordinates(x);
-    ArrayRequire(!output.IsDistributed() && output.shape()[0] == Channels() &&
+    ArrayRequire(output.shape()[0] == Channels() &&
                      output.shape()[1] == Orbitals() &&
                      output.shape()[2] == Orbitals(),
                  ArrayErrorCode::kShape);
@@ -358,8 +357,7 @@ class SCFMultipletOrbitalChart {
                       Select select) {
     CheckSymmetryBasisLabels<Group>(labels);
     const auto n = occupations.shape()[1], channels = occupations.shape()[0];
-    ArrayRequire(!occupations.IsDistributed() && channels > 0 &&
-                     n <= BlasCapabilities::kIntegerLimit &&
+    ArrayRequire(channels > 0 && n <= BlasCapabilities::kIntegerLimit &&
                      channels <= BlasCapabilities::kIntegerLimit &&
                      labels.size() <= n &&
                      (active.empty() || active.size() == n),
@@ -542,8 +540,7 @@ class SCFMultipletOrbitalChart {
   }
   template <class View>
   void CheckWritable(View output) const {
-    ArrayRequire(!output.IsDistributed() && !output.IsConjugated() &&
-                     output.IsNonOverlapping(),
+    ArrayRequire(!output.IsConjugated() && output.IsNonOverlapping(),
                  ArrayErrorCode::kLayout);
     for (auto bytes : Storage()) {
       ArrayCheckScratch(bytes, output);
@@ -557,8 +554,7 @@ class SCFMultipletOrbitalChart {
   template <class T>
   bool CheckCoordinates(NDArray<const T, 1> x) const {
     static_assert(!kPaired || std::same_as<T, std::complex<double>>);
-    ArrayRequire(bound_ && !x.IsDistributed() && x.Size() == coordinates_,
-                 ArrayErrorCode::kShape);
+    ArrayRequire(bound_ && x.Size() == coordinates_, ArrayErrorCode::kShape);
     bool origin = true;
     for (std::size_t k = 0; k < coordinates_; ++k) {
       ArrayRequire(

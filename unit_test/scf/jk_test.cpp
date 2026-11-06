@@ -24,6 +24,32 @@
 
 namespace autoqc {
 
+TEST(JK, TaskSequenceCountChecksBoundariesWithoutOverflow) {
+  for (std::size_t end = 0; end < 10; ++end) {
+    for (std::size_t begin = 0; begin <= end; ++begin) {
+      for (std::size_t step = 1; step < 8; ++step) {
+        std::size_t expected = 0;
+        for (auto task = begin; task < end; task += step) {
+          ++expected;
+        }
+        EXPECT_EQ((JKTaskRange{begin, end, step}.Count()), expected);
+      }
+    }
+  }
+  const auto maximum = std::numeric_limits<std::size_t>::max();
+  EXPECT_EQ((JKTaskRange{maximum - 1, maximum, maximum}.Count()), 1U);
+  EXPECT_EQ((JKTaskRange{0, maximum, 1}.Count()), maximum);
+  EXPECT_EQ((JKTaskRange{0, maximum, maximum}.Count()), 1U);
+  EXPECT_THROW((JKTaskRange{0, 0, 0}.Count()), ArrayError);
+  EXPECT_THROW((JKTaskRange{2, 1, 1}.Count()), ArrayError);
+  const auto selected = JKTaskRange{3, 29, 5}.Intersect({7, 24});
+  EXPECT_EQ(selected.begin, 1U);
+  EXPECT_EQ(selected.end, 17U);
+  EXPECT_EQ(selected.Count(), 4U);
+  EXPECT_EQ((JKTaskRange{3, 29, 5}.Intersect({9, 12}).Count()), 0U);
+  EXPECT_THROW((JKTaskRange{0, 2, 0}.Intersect({0, 2})), ArrayError);
+}
+
 TEST(JK, LibcintP1VXP1MatchesPySCFGeneralContractions) {
   BudgetAllocator<true> budget(SystemAllocator(), 8UZ * 1024 * 1024);
   const auto allocator = budget.GetAllocator();
@@ -677,6 +703,50 @@ TEST(JK, PackedAndDirectMatchIndependentFullDomainComplexDensity) {
             EXPECT_NEAR(std::abs(actual.Span()[i] - expected.Span()[i]), 0,
                         2e-11);
           }
+          {
+            const auto tasks = workspace.TaskCount();
+            std::size_t batches = 0;
+            for (std::size_t part = 0; part < 3; ++part) {
+              batches +=
+                  workspace
+                      .Compute(
+                          inputs, outputs, true, true,
+                          part == 0 ? GtoWrite::kAssign : GtoWrite::kAccumulate,
+                          JKTaskRange{tasks * part / 3, tasks * (part + 1) / 3})
+                      .integral_batches;
+            }
+            EXPECT_EQ(batches, workspace.TaskBatches({0, tasks}));
+            workspace.Compute(inputs, outputs, true, true,
+                              GtoWrite::kAccumulate, JKTaskRange{tasks, tasks});
+            for (std::size_t i = 0; i < actual.Size(); ++i) {
+              EXPECT_NEAR(std::abs(actual.Span()[i] - expected.Span()[i]), 0,
+                          2e-11);
+            }
+            for (std::size_t owner = 0; owner < 3; ++owner) {
+              workspace.Compute(
+                  inputs, outputs, true, true,
+                  owner == 0 ? GtoWrite::kAssign : GtoWrite::kAccumulate,
+                  JKTaskRange{std::min(owner, tasks), tasks, 3});
+            }
+            for (std::size_t i = 0; i < actual.Size(); ++i) {
+              EXPECT_NEAR(std::abs(actual.Span()[i] - expected.Span()[i]), 0,
+                          2e-11);
+            }
+            const auto saved = actual.Span()[0];
+            EXPECT_THROW(
+                workspace.Compute(inputs, outputs, true, true,
+                                  GtoWrite::kAssign, JKTaskRange{0, tasks, 0}),
+                ArrayError);
+            EXPECT_THROW(
+                workspace.Compute(inputs, outputs, true, true,
+                                  GtoWrite::kAssign, JKTaskRange{1, 0}),
+                ArrayError);
+            EXPECT_THROW(
+                workspace.Compute(inputs, outputs, true, true,
+                                  GtoWrite::kAssign, JKTaskRange{0, tasks + 1}),
+                ArrayError);
+            EXPECT_EQ(actual.Span()[0], saved);
+          }
           GetJKInto(workspace, std::span(inputs), std::span(outputs), true,
                     false, GtoWrite::kAccumulate);
           for (std::size_t h = 0; h < 2; ++h) {
@@ -759,6 +829,153 @@ TEST(JK, PackedAndDirectMatchIndependentFullDomainComplexDensity) {
   }
   context.Close();
   runtime.Shutdown();
+}
+
+TEST(JK, NativeAndScalarSpinorTaskPartitionsMatchFullDomain) {
+  using C = std::complex<double>;
+  const auto allocator = SystemAllocator();
+  auto parsed =
+      BasisData::ParseNwchem("BASIS SPHERICAL\nHe S\n.5 1\nHe P\n.7 1\nEND",
+                             "spinor task domain", allocator);
+  ASSERT_TRUE(parsed);
+  const std::array bases{parsed.Value().View()};
+  const std::array assignments{CenterBasis{2, 0}, CenterBasis{2, 0},
+                               CenterBasis{2, 0}};
+  const std::array centers{
+      NuclearCenter{{0, 0, 0}, 2, NuclearModel::kPoint, 0},
+      NuclearCenter{{1, .3, -.2}, 2, NuclearModel::kPoint, 0},
+      NuclearCenter{{-.5, .8, .4}, 2, NuclearModel::kPoint, 0}};
+  const Mole molecule(assignments, bases, centers, 0, LengthUnit::kBohr,
+                      allocator);
+  constexpr auto representation = AoRepresentation::kSpinor;
+  const auto n = molecule.NumAOs(representation), square = n * n;
+  ASSERT_EQ(n, 24U);
+  const auto frame = MakeAOFrame(molecule.View(), representation);
+  Runtime runtime;
+  ExecutionContext context(runtime);
+  GtoRequest request{GtoBackend::kLibcint, GtoOperator::kCoulomb,
+                     representation};
+  request.memory_mode = GtoMemoryMode::kAllowExternal;
+  const GtoPlan dense(request, molecule.View(), GtoSymmetry::kS1, allocator);
+  auto eri = GtoAllocate<C>(allocator, square * square);
+  const NDArray<C, 4> full(eri.Span(), {n, n, n, n});
+  dense.Into(molecule.View(), full.AsDynamic(), allocator, context);
+  auto data = GtoAllocate<C>(allocator, 5 * square);
+  const NDArray<C, 2> d(data.Span().first(square), {n, n});
+  const auto expected = data.Span().subspan(square, 2 * square);
+  const auto actual = data.Span().last(2 * square);
+  const std::array outputs{JKOutput<C>{{actual.first(square), {n, n}},
+                                       {actual.last(square), {n, n}}}};
+  for (auto symmetry :
+       {DensitySymmetry::kGeneral, DensitySymmetry::kHermitian}) {
+    for (std::size_t i = 0; i < square; ++i) {
+      d.Storage()[i] = {std::sin(static_cast<double>(i + 1)),
+                        std::cos(static_cast<double>(2 * i + 1))};
+    }
+    if (symmetry == DensitySymmetry::kHermitian) {
+      for (std::size_t p = 0; p < n; ++p) {
+        for (std::size_t q = 0; q <= p; ++q) {
+          const auto v = .5 * (d.At({p, q}) + std::conj(d.At({q, p})));
+          d.At({p, q}) = v;
+          d.At({q, p}) = std::conj(v);
+        }
+      }
+    }
+    const std::array inputs{DensityView<C>{frame, d.AsConst(), symmetry}};
+    std::ranges::fill(expected, C{});
+    // Full four-index oracle is independent of task/symmetry enumeration.
+    for (std::size_t p = 0; p < n; ++p) {
+      for (std::size_t q = 0; q < n; ++q) {
+        for (std::size_t r = 0; r < n; ++r) {
+          for (std::size_t s = 0; s < n; ++s) {
+            const auto v = full.At({p, q, r, s});
+            expected[p * n + q] += v * d.At({s, r});
+            expected[square + p * n + s] += v * d.At({q, r});
+          }
+        }
+      }
+    }
+    for (int threads : {1, 2}) {
+      ExecutionPolicy policy;
+      policy.max_threads = threads;
+      ExecutionContext workers(runtime, policy);
+      for (bool scalar : {false, true}) {
+        SCOPED_TRACE(scalar);
+        SCOPED_TRACE(threads);
+        SCOPED_TRACE(static_cast<int>(symmetry));
+        BudgetAllocator tracked(allocator);
+        const JKPlan<C> plan(molecule.View(), request, JKAlgorithm::kDirect,
+                             GtoSymmetry::kS1, tracked.GetAllocator(), context);
+        JKWorkspace<C> work(plan, 1, tracked.GetAllocator(), {},
+                            JKIntegralOrder::kNative,
+                            scalar ? &workers : nullptr);
+        EXPECT_EQ(work.DirectTaskRepresentation(),
+                  scalar ? AoRepresentation::kSpherical : representation);
+        const auto allocations = tracked.Stats().allocations;
+        const auto tasks = work.DirectTaskCount();
+        for (auto flags : {std::array{true, true}, std::array{true, false},
+                           std::array{false, true}}) {
+          std::ranges::fill(actual, C{7, -3});
+          for (std::size_t part = 0; part < 3; ++part) {
+            const JKTaskRange range{tasks * part / 3, tasks * (part + 1) / 3};
+            const auto report = work.Compute(
+                inputs, outputs, flags[0], flags[1],
+                part == 0 ? GtoWrite::kAssign : GtoWrite::kAccumulate, range);
+            EXPECT_EQ(report.integral_batches, range.end - range.begin);
+          }
+          for (std::size_t i = 0; i < actual.size(); ++i) {
+            EXPECT_NEAR(std::abs(actual[i] -
+                                 (flags[i / square] ? expected[i] : C{7, -3})),
+                        0, 2e-11);
+          }
+          work.Compute(inputs, outputs, flags[0], flags[1], GtoWrite::kAssign,
+                       JKTaskRange{tasks, tasks});
+          for (std::size_t i = 0; i < actual.size(); ++i) {
+            EXPECT_EQ(actual[i], flags[i / square] ? C{} : C(7, -3));
+          }
+        }
+        EXPECT_EQ(tracked.Stats().allocations, allocations);
+      }
+      workers.Close();
+    }
+  }
+  context.Close();
+  runtime.Shutdown();
+}
+
+TEST(JK, ContextBudgetSelectsOneContractionThreadLayer) {
+  ExecutionPolicy context;
+  context.max_threads = 4;
+  context.mode = ExecutionMode::kOuterParallel;
+  for (auto storage : {GtoSymmetry::kS1, GtoSymmetry::kS4, GtoSymmetry::kS8}) {
+    const auto direct =
+        JKContractionPolicy(JKAlgorithm::kDirect, storage, 2, context);
+    EXPECT_EQ(direct.max_threads, 1);
+    const auto stored =
+        JKContractionPolicy(JKAlgorithm::kInCore, storage, 2, context);
+    EXPECT_EQ(stored.max_threads, storage == GtoSymmetry::kS8 ? 1 : 4);
+    EXPECT_EQ(stored.threading, storage == GtoSymmetry::kS8
+                                    ? EinsumThreading::kAuto
+                                    : EinsumThreading::kBatch);
+  }
+  EXPECT_EQ(
+      JKContractionPolicy(JKAlgorithm::kInCore, GtoSymmetry::kS8, 5, context)
+          .max_threads,
+      4);
+  context.mode = ExecutionMode::kSerial;
+  const auto serial =
+      JKContractionPolicy(JKAlgorithm::kInCore, GtoSymmetry::kS1, 1, context);
+  EXPECT_EQ(serial.max_threads, 1);
+  EXPECT_EQ(serial.threading, EinsumThreading::kSerial);
+  context.mode = ExecutionMode::kInnerBlas;
+  const auto inner =
+      JKContractionPolicy(JKAlgorithm::kInCore, GtoSymmetry::kS1, 1, context);
+  EXPECT_EQ(inner.max_threads, 4);
+  EXPECT_EQ(inner.threading, EinsumThreading::kGemm);
+  context.max_threads = 0;
+  EXPECT_THROW(
+      JKContractionPolicy(JKAlgorithm::kInCore, GtoSymmetry::kS1, 1, context),
+      ArrayError);
 }
 
 TEST(JK, SmallS8BatchesAndPanelFallbackMatchFullComplexOracle) {
@@ -844,6 +1061,34 @@ TEST(JK, SmallS8BatchesAndPanelFallbackMatchFullComplexOracle) {
   }
   context.Close();
   runtime.Shutdown();
+}
+
+static std::size_t SplitRkbTasks(
+    RkbJKWorkspace& work,
+    std::span<const DensityView<std::complex<double>>> input,
+    std::span<const JKOutput<std::complex<double>>> output,
+    DiracCoulombLevel level) {
+  const auto count = work.DirectTaskCount(level);
+  std::size_t calls = 0;
+  for (std::size_t rank = 0; rank < 3; ++rank) {
+    const JKTaskRange range{std::min(rank, count), count, 3};
+    const auto report = work.Compute(
+        input, output, true, true,
+        rank ? GtoWrite::kAccumulate : GtoWrite::kAssign, level, range);
+    EXPECT_EQ(report.integral_batches, work.DirectTaskBatches(range, level));
+    calls += report.integral_batches;
+  }
+  EXPECT_EQ(work.Compute(input, output, true, true, GtoWrite::kAccumulate,
+                         level, JKTaskRange{count, count})
+                .integral_batches,
+            0);
+  EXPECT_THROW(work.Compute(input, output, true, true, GtoWrite::kAssign, level,
+                            JKTaskRange{0, count + 1}),
+               ArrayError);
+  EXPECT_THROW(work.Compute(input, output, true, true, GtoWrite::kAssign, level,
+                            JKTaskRange{0, count, 0}),
+               ArrayError);
+  return calls;
 }
 
 TEST(JK, PhysicalRkbBlocksMatchFullFourComponentOracle) {
@@ -1245,8 +1490,14 @@ TEST(JK, PhysicalRkbBlocksMatchFullFourComponentOracle) {
               oracle(level, with_ssss);
               std::ranges::fill(actual.Span(),
                                 C{std::numeric_limits<double>::quiet_NaN()});
-              GetJKInto(workspace, input, output, true, true, GtoWrite::kAssign,
-                        level);
+              const auto full = GetJKInto(workspace, input, output, true, true,
+                                          GtoWrite::kAssign, level);
+              if (algorithm == JKAlgorithm::kDirect) {
+                EXPECT_EQ(SplitRkbTasks(workspace, input, output, level),
+                          full.integral_batches);
+              } else {
+                EXPECT_THROW(workspace.DirectTaskCount(level), ArrayError);
+              }
               for (std::size_t i = 0; i < actual.Size(); ++i) {
                 EXPECT_NEAR(std::abs(actual.Span()[i] - expected.Span()[i]), 0,
                             2e-12);
@@ -1704,6 +1955,502 @@ TEST(JK, X2CCorrNormalOrderingMatchesFermionOperators) {
                                           NDArray<C, 4>({}, {0, 0, 0, 0}),
                                           NDArray<C, 2>({}, {0, 0})),
                    0);
+}
+
+// Fail exactly the optional product-spin values buffer; fallback must stay on
+// the supplied resource and release the partially prepared control block.
+struct PauliAllocationFailure {
+  Allocator upstream;
+  std::size_t bytes;
+  std::size_t failures = 0;
+  static const Allocator::VTable kTable;
+};
+inline const Allocator::VTable PauliAllocationFailure::kTable{
+    [](void* p, std::size_t bytes, std::size_t alignment) noexcept -> void* {
+      auto& self = *static_cast<PauliAllocationFailure*>(p);
+      if (bytes == self.bytes && self.failures == 0) {
+        ++self.failures;
+        return nullptr;
+      }
+      auto result = self.upstream.AllocBytes(bytes, alignment);
+      return result ? result.Value().data() : nullptr;
+    },
+    [](void*, void*, std::size_t, std::size_t, std::size_t) noexcept {
+      return false;
+    },
+    [](void*, void*, std::size_t, std::size_t, std::size_t) noexcept -> void* {
+      return nullptr;
+    },
+    [](void* p, void* memory, std::size_t bytes,
+       std::size_t alignment) noexcept {
+      static_cast<PauliAllocationFailure*>(p)->upstream.FreeBytes(
+          {static_cast<std::byte*>(memory), bytes}, alignment);
+    }};
+static void CheckPublicPauli(bool spd, bool cache = false) {
+  using C = std::complex<double>;
+  const auto allocator = SystemAllocator();
+  auto basis = BasisData::ParseNwchem(
+      spd ? "BASIS SPHERICAL\nHe S\n.8 1\nHe P\n.7 1\nHe D\n.5 1\nEND"
+          : "BASIS SPHERICAL\nHe S\n.8 .7 .2\n.2 .3 .9\nHe P\n.7 .6 .2\n.15 .4 "
+            ".8\nEND",
+      "probe", allocator);
+  ASSERT_TRUE(basis);
+  const std::array bases{basis.Value().View()};
+  const std::array assignments{CenterBasis{2, 0}, CenterBasis{2, 0}};
+  const std::array centers{
+      NuclearCenter{{0, 0, 0}, 2, NuclearModel::kPoint, 0},
+      NuclearCenter{{.3, -.2, 1.7}, 2, NuclearModel::kPoint, 0}};
+  const Mole mol(assignments, bases, centers, 0, LengthUnit::kBohr, allocator,
+                 512);
+  const std::array inputs{mol.View()};
+  for (auto op : {GtoOperator::kCoulombSSLL, GtoOperator::kCoulombSSSS}) {
+    GtoRequest request{GtoBackend::kLibcint, op, AoRepresentation::kSpherical};
+    request.components = op == GtoOperator::kCoulombSSLL ? 4 : 16;
+    EXPECT_EQ(QueryGto(request, inputs).support, GtoSupport::kNative);
+    auto bad = request;
+    bad.components = 1;
+    EXPECT_EQ(QueryGto(bad, inputs).support, GtoSupport::kUnsupported);
+    bad = request;
+    bad.representation = AoRepresentation::kCartesian;
+    EXPECT_EQ(QueryGto(bad, inputs).support, GtoSupport::kUnsupported);
+    bad = request;
+    bad.backend = GtoBackend::kMd;
+    EXPECT_EQ(QueryGto(bad, inputs).support, GtoSupport::kUnsupported);
+  }
+  Runtime runtime;
+  for (int threads : {1, 4}) {
+#ifndef _OPENMP
+    if (threads > 1) {
+      continue;
+    }
+#endif
+    ExecutionPolicy policy;
+    policy.max_threads = threads;
+    policy.mode =
+        threads == 1 ? ExecutionMode::kSerial : ExecutionMode::kOuterParallel;
+    ExecutionContext context(runtime, policy);
+    for (double light_speed : {.5, 137.03599967994}) {
+      GtoRequest request{GtoBackend::kLibcint, GtoOperator::kCoulomb,
+                         AoRepresentation::kSpinor};
+      request.memory_mode = GtoMemoryMode::kAllowExternal;
+      const DiracOptions options{.light_speed = light_speed,
+                                 .with_ssss = !(spd && light_speed > 1.)};
+      const RkbJKPlan reference(mol.View(), request, JKAlgorithm::kInCore,
+                                options, allocator, context,
+                                mol.MaxMemoryBytes());
+      RkbJKWorkspace oracle(reference, 1, allocator, {}, &context);
+      const RkbJKPlan plan(mol.View(), request, JKAlgorithm::kDirect, options,
+                           allocator, context, mol.MaxMemoryBytes());
+      const auto n = plan.Frame().dimension, square = n * n;
+      auto storage = GtoAllocate<C>(allocator, 5 * square);
+      const NDArray<C, 2> density(storage.Span().first(square), {n, n});
+      const auto stride = static_cast<std::ptrdiff_t>(n);
+      // Writable outputs also exercise non-contiguous and reversed axes.
+      const std::array out{JKOutput<C>{
+          {storage.Span().subspan(square, square), {n, n}, {1, stride}},
+          {storage.Span().subspan(2 * square, square),
+           {n, n},
+           {-stride, 1},
+           (n - 1) * n}}};
+      const std::array ref{
+          JKOutput<C>{{storage.Span().subspan(3 * square, square), {n, n}},
+                      {storage.Span().subspan(4 * square, square), {n, n}}}};
+      BudgetAllocator tracked(allocator);
+      {
+        PauliAllocationFailure failure{tracked.GetAllocator(), 0};
+        RkbJKWorkspace candidate(
+            plan, 1,
+            cache ? Allocator(&failure, PauliAllocationFailure::kTable)
+                  : tracked.GetAllocator(),
+            {}, &context);
+        if (cache) {
+          EXPECT_THROW(oracle.CacheSSSS(), ArrayError);
+          const auto original = tracked.Stats().live_bytes;
+          if (options.with_ssss) {
+            EXPECT_THROW(candidate.CacheSSSS(0), ArrayError);
+            EXPECT_EQ(tracked.Stats().live_bytes, original);
+            std::size_t prefix = 0, cells = 0;
+            const auto loc = mol.View().layout.ao_loc[1];
+            for (std::size_t i = 0; i + 1 < loc.size(); ++i) {
+              for (std::size_t j = 0; j <= i; ++j) {
+                const auto w = (loc[i + 1] - loc[i]) * (loc[j + 1] - loc[j]);
+                prefix += w;
+                cells += w * prefix;
+              }
+            }
+            failure.bytes = cells * 128;
+            EXPECT_THROW(candidate.CacheSSSS(), std::bad_alloc);
+            EXPECT_EQ(failure.failures, 1);
+            EXPECT_EQ(tracked.Stats().live_bytes, original);
+            const auto bytes = candidate.CacheSSSS();
+            EXPECT_EQ(tracked.Stats().live_bytes, original + bytes);
+            const auto allocations = tracked.Stats().allocations;
+            EXPECT_EQ(candidate.CacheSSSS(), bytes);
+            EXPECT_EQ(tracked.Stats().allocations, allocations);
+          } else {
+            EXPECT_THROW(candidate.CacheSSSS(), ArrayError);
+            EXPECT_EQ(tracked.Stats().live_bytes, original);
+          }
+        }
+        EXPECT_GT(candidate.ExternalPayloadBytes(),
+                  RkbJKWorkspace::ExternalPayloadBytes(plan));
+        EXPECT_LE(candidate.AdmittedBytes(), plan.Limit());
+        EXPECT_EQ(candidate.ControlledBytes(), tracked.Stats().live_bytes);
+        const auto allocations = tracked.Stats().allocations;
+        const auto verify = [&](double factor) {
+          double maximum = 0, norm = 0, reference_norm = 0;
+          for (std::size_t part = 0; part < 2; ++part) {
+            const auto actual = part ? out[0].k : out[0].j;
+            const auto expected = part ? ref[0].k : ref[0].j;
+            for (std::size_t p = 0; p < n; ++p) {
+              for (std::size_t q = 0; q < n; ++q) {
+                const auto error =
+                    std::abs(actual.At({p, q}) / factor - expected.At({p, q}));
+                maximum = std::max(maximum, error);
+                norm += error * error;
+                reference_norm += std::norm(expected.At({p, q}));
+              }
+            }
+          }
+          const auto normalized =
+              std::sqrt(norm) / std::max(1., std::sqrt(reference_norm));
+          EXPECT_LT(maximum, 1e-9);
+          EXPECT_LT(normalized, 5e-12);
+        };
+        for (int kind = 0; kind < 3; ++kind) {
+          const auto value = [](std::size_t p, std::size_t q) {
+            return C{std::sin(.7 * double(2 * p + 3 * q + 1)),
+                     std::cos(.3 * double(5 * p + q + 2))};
+          };
+          for (std::size_t p = 0; p < n; ++p) {
+            for (std::size_t q = 0; q < n; ++q) {
+              const auto a = value(p, q), b = std::conj(value(q, p));
+              density.At({p, q}) =
+                  kind == 0 ? a : (a + (kind == 1 ? b : -b)) * .5;
+            }
+          }
+          auto view = density.AsConst();
+          if (kind == 0) {
+            view = NDArray<const C, 2>(density.Storage(), {n, n}, {-stride, 1},
+                                       (n - 1) * n)
+                       .Conjugate();
+          }
+          const std::array input{DensityView<C>{plan.Frame(), view}};
+          for (auto level : {DiracCoulombLevel::kLLLL, DiracCoulombLevel::kSSLL,
+                             DiracCoulombLevel::kSSSS}) {
+            oracle.Compute(input, ref, true, true, GtoWrite::kAssign, level);
+            FillInto(out[0].j, C{std::numeric_limits<double>::quiet_NaN()});
+            FillInto(out[0].k, C{std::numeric_limits<double>::quiet_NaN()});
+            const auto full = candidate.Compute(input, out, true, true,
+                                                GtoWrite::kAssign, level);
+            if (kind == 0 && threads == 1) {
+              EXPECT_EQ(SplitRkbTasks(candidate, input, out, level),
+                        full.integral_batches);
+            }
+            verify(1);
+            const std::array only_j{JKOutput<C>{out[0].j, {}}};
+            const std::array only_k{JKOutput<C>{{}, out[0].k}};
+            candidate.Compute(input, only_j, true, false, GtoWrite::kAccumulate,
+                              level);
+            candidate.Compute(input, only_k, false, true, GtoWrite::kAccumulate,
+                              level);
+            verify(2);
+          }
+          auto bad = input;
+          bad[0].frame.identity[0] ^= 1;
+          FillInto(out[0].j, C{71});
+          FillInto(out[0].k, C{71});
+          EXPECT_THROW(candidate.Compute(bad, out), ArrayError);
+          bad = input;
+          bad[0].matrix = out[0].j.AsConst();
+          EXPECT_THROW(candidate.Compute(bad, out), ArrayError);
+          auto alias = out;
+          alias[0].k = alias[0].j;
+          EXPECT_THROW(candidate.Compute(input, alias), ArrayError);
+          EXPECT_THROW(
+              candidate.Compute(input, out, false, false, GtoWrite::kAssign,
+                                static_cast<DiracCoulombLevel>(255)),
+              ArrayError);
+          for (auto item : storage.Span().subspan(square, 2 * square)) {
+            EXPECT_EQ(item, C{71});
+          }
+        }
+        // Public raw integral visitor retains native spinor ordering after
+        // Compute.
+        double maximum = 0;
+        const auto report = candidate.ForEachIntegralBlock(
+            [&](std::size_t kernel, const auto& first, auto block) {
+              const auto expected = reference.Kernel(kernel).IntegralView();
+              const auto shape = block.shape();
+              for (std::size_t i = 0; i < shape[0]; ++i) {
+                for (std::size_t j = 0; j < shape[1]; ++j) {
+                  for (std::size_t k = 0; k < shape[2]; ++k) {
+                    for (std::size_t l = 0; l < shape[3]; ++l) {
+                      const std::array index{first[0] + i, first[1] + j,
+                                             first[2] + k, first[3] + l};
+                      maximum =
+                          std::max(maximum, std::abs(block.At({i, j, k, l}) -
+                                                     expected.Read(index)));
+                    }
+                  }
+                }
+              }
+            });
+        EXPECT_LT(maximum, 1e-12);
+        EXPECT_EQ(report.integral_batches,
+                  plan.KernelCount() * plan.Kernel(0).Integrals().Size());
+        EXPECT_EQ(tracked.Stats().allocations, allocations);
+      }
+      EXPECT_EQ(tracked.Stats().live_bytes, 0);
+      if (!spd && threads == 1 && light_speed == .5) {
+        BudgetAllocator released(allocator);
+        PauliAllocationFailure failure{released.GetAllocator(),
+                                       (2 * square + square / 2) * sizeof(C)};
+        {
+          RkbJKWorkspace fallback(
+              plan, 1, Allocator(&failure, PauliAllocationFailure::kTable), {},
+              &context);
+          EXPECT_EQ(failure.failures, 1U);
+          EXPECT_EQ(fallback.ExternalPayloadBytes(),
+                    RkbJKWorkspace::ExternalPayloadBytes(plan));
+          const std::array input{
+              DensityView<C>{plan.Frame(), density.AsConst()}};
+          const auto allocations = released.Stats().allocations;
+          oracle.Compute(input, ref);
+          fallback.Compute(input, out);
+          for (std::size_t i = 0; i < n; ++i) {
+            for (std::size_t j = 0; j < n; ++j) {
+              EXPECT_NEAR(std::abs(out[0].j.At({i, j}) - ref[0].j.At({i, j})),
+                          0., 1e-9);
+              EXPECT_NEAR(std::abs(out[0].k.At({i, j}) - ref[0].k.At({i, j})),
+                          0., 1e-9);
+            }
+          }
+          EXPECT_EQ(released.Stats().allocations, allocations);
+        }
+        EXPECT_EQ(released.Stats().live_bytes, 0U);
+        for (double coupling : {.7, 0.}) {
+          const RkbJKPlan scaled_plan(
+              mol.View(), request, JKAlgorithm::kDirect,
+              RkbHamiltonian<DiracOptions{.light_speed = .5}>{}, allocator,
+              context, mol.MaxMemoryBytes(), coupling);
+          {
+            RkbJKWorkspace scaled(scaled_plan, 1, released.GetAllocator(), {},
+                                  &context);
+            const std::array input{
+                DensityView<C>{scaled_plan.Frame(), density.AsConst()}};
+            oracle.Compute(input, ref);
+            scaled.Compute(input, out);
+            for (std::size_t i = 0; i < n; ++i) {
+              for (std::size_t j = 0; j < n; ++j) {
+                EXPECT_NEAR(std::abs(out[0].j.At({i, j}) -
+                                     coupling * ref[0].j.At({i, j})),
+                            0., 1e-9);
+                EXPECT_NEAR(std::abs(out[0].k.At({i, j}) -
+                                     coupling * ref[0].k.At({i, j})),
+                            0., 1e-9);
+              }
+            }
+          }
+          EXPECT_EQ(released.Stats().live_bytes, 0U);
+        }
+        BudgetAllocator empty(allocator, 0);
+        EXPECT_THROW(
+            RkbJKWorkspace(plan, 1, empty.GetAllocator(), {}, &context),
+            std::bad_alloc);
+        EXPECT_EQ(empty.Stats().live_bytes, 0U);
+        EXPECT_THROW(RkbJKWorkspace(plan, kMaxAllocation, empty.GetAllocator()),
+                     ArrayError);
+        EXPECT_EQ(empty.Stats().allocations, 0U);
+      }
+    }
+    context.Close();
+  }
+  runtime.Shutdown();
+}
+TEST(JK, PauliRkbPublicSPDoubleContractAndFailure) {
+  CheckPublicPauli(false);
+}
+TEST(JK, PauliRkbPublicSPDContractAndNativeVisitor) {
+  CheckPublicPauli(true);
+}
+TEST(JK, ExplicitSSSSCacheSPDoubleMatchesNativeAndReleasesFailedPreparation) {
+  CheckPublicPauli(false, true);
+}
+TEST(JK, ExplicitSSSSCacheSPDMatchesNativeAndRejectsDisabledSSSS) {
+  CheckPublicPauli(true, true);
+}
+static void CheckS8Rows(std::size_t rhs, int threads) {
+  const auto allocator = SystemAllocator();
+  auto basis = BasisData::ParseNwchem("BASIS SPHERICAL\nHe S\n.7 1\nEND", "s",
+                                      allocator);
+  ASSERT_TRUE(basis);
+  const std::array bases{basis.Value().View()};
+  constexpr std::size_t kN = 25, kSquare = kN * kN;
+  const auto count = rhs * kSquare;
+  std::array<CenterBasis, kN> assignments;
+  std::ranges::fill(assignments, CenterBasis{2, 0});
+  std::array<NuclearCenter, kN> centers;
+  for (std::size_t i = 0; i < kN; ++i) {
+    centers[i] = {
+        {.8 * double(i), .3 * double(i % 3), .1}, 2, NuclearModel::kPoint, 0};
+  }
+  const Mole mol(assignments, bases, centers, 0, LengthUnit::kBohr, allocator,
+                 64);
+  Runtime runtime;
+  ExecutionContext serial(runtime);
+  ExecutionPolicy policy;
+  policy.max_threads = std::max(1, threads);
+  policy.mode =
+      threads > 1 ? ExecutionMode::kOuterParallel : ExecutionMode::kSerial;
+  ExecutionContext local(runtime, policy);
+  auto* const context = threads ? &local : nullptr;
+  BudgetAllocator budget(mol.GetAllocator(), mol.MaxMemoryBytes());
+  {
+    GtoRequest request(GtoBackend::kLibcint, GtoOperator::kCoulomb,
+                       AoRepresentation::kSpherical);
+    request.memory_mode = GtoMemoryMode::kAllowExternal;
+    const JKPlan<double> plan(mol.View(), request, JKAlgorithm::kInCore,
+                              GtoSymmetry::kS8, budget.GetAllocator(), serial);
+    JKWorkspace<double> work(plan, rhs, budget.GetAllocator(), {},
+                             JKIntegralOrder::kNative, context);
+    const auto caller_bytes = 3 * count * sizeof(double);
+    const JKPlan<double> low(mol.View(), request, JKAlgorithm::kInCore,
+                             GtoSymmetry::kS8, budget.GetAllocator(), serial,
+                             work.PreparedBytes() + caller_bytes - 1);
+    JKWorkspace<double> fallback(low, rhs, budget.GetAllocator(), {},
+                                 JKIntegralOrder::kNative, context);
+    EXPECT_EQ(work.ControlledBytes() - fallback.ControlledBytes(),
+              std::max(1, threads) * 2 * count * sizeof(double));
+    const GtoPlan full(request, mol.View(), GtoSymmetry::kS1,
+                       budget.GetAllocator());
+    auto raw = GtoAllocate<double>(budget.GetAllocator(), kSquare * kSquare);
+    const NDArray<double, 4> eri(raw.Span(), {kN, kN, kN, kN});
+    full.Into(mol.View(), eri.AsDynamic(), budget.GetAllocator(), serial);
+    auto data = GtoAllocate<double>(budget.GetAllocator(), 18 * kSquare);
+    const auto d = data.Span().first(count),
+               expected = data.Span().subspan(count, 2 * count),
+               actual = data.Span().subspan(3 * count, 2 * count),
+               slow = data.Span().subspan(5 * count, 2 * count),
+               saved = data.Span().subspan(7 * count, 2 * count);
+    std::array<DensityView<double>, 2> input;
+    std::array<JKOutput<double>, 2> output, slow_output;
+    const auto allocations = budget.Stats().allocations;
+    for (int phase = 0; phase < 3; ++phase) {
+      for (std::size_t h = 0; h < rhs; ++h) {
+        for (std::size_t i = 0; i < kN; ++i) {
+          for (std::size_t j = 0; j < kN; ++j) {
+            d[h * kSquare + i * kN + j] =
+                std::sin(double((i + j) * (i + j) + std::min(i, j)) + .3 +
+                         double(phase) + .37 * double(h)) +
+                (phase == 1 && h == 1 ? .03 * (double(i) - double(j)) : 0.);
+          }
+        }
+        input[h] = {plan.Frame(),
+                    NDArray<const double, 2>(
+                        d.subspan(h * kSquare, kSquare), {kN, kN},
+                        {-static_cast<std::ptrdiff_t>(kN), -1}, kSquare - 1),
+                    phase == 1 && h == 1 ? DensitySymmetry::kGeneral
+                                         : DensitySymmetry::kHermitian};
+        output[h] = {
+            {actual.subspan(2 * h * kSquare, kSquare), {kN, kN}},
+            {actual.subspan((2 * h + 1) * kSquare, kSquare), {kN, kN}}};
+        slow_output[h] = {
+            {slow.subspan(2 * h * kSquare, kSquare), {kN, kN}},
+            {slow.subspan((2 * h + 1) * kSquare, kSquare), {kN, kN}}};
+      }
+      std::ranges::fill(expected, 0.);
+      // Independent ordered dense domain; no production pair index helpers.
+      for (std::size_t p = 0; p < kN; ++p) {
+        for (std::size_t q = 0; q < kN; ++q) {
+          for (std::size_t r = 0; r < kN; ++r) {
+            for (std::size_t s = 0; s < kN; ++s) {
+              for (std::size_t h = 0; h < rhs; ++h) {
+                expected[2 * h * kSquare + p * kN + q] +=
+                    eri.At({p, q, r, s}) * input[h].matrix.At({s, r});
+                expected[(2 * h + 1) * kSquare + p * kN + s] +=
+                    eri.At({p, q, r, s}) * input[h].matrix.At({q, r});
+              }
+            }
+          }
+        }
+      }
+      for (const auto enabled :
+           {std::array{true, true}, std::array{true, false},
+            std::array{false, true}, std::array{false, false}}) {
+        std::ranges::fill(actual, 17.);
+        std::ranges::fill(slow, 17.);
+        for (int pass = 1; pass <= 2; ++pass) {
+          const auto write =
+              pass == 1 ? GtoWrite::kAssign : GtoWrite::kAccumulate;
+          GetJKInto(work, std::span(input).first(rhs),
+                    std::span(output).first(rhs), enabled[0], enabled[1],
+                    write);
+          if (pass == 1) {
+            std::ranges::copy(actual, saved.begin());
+            GetJKInto(work, std::span(input).first(rhs),
+                      std::span(output).first(rhs), enabled[0], enabled[1]);
+            EXPECT_TRUE(std::ranges::equal(actual, saved));
+          }
+          GetJKInto(fallback, std::span(input).first(rhs),
+                    std::span(slow_output).first(rhs), enabled[0], enabled[1],
+                    write);
+          double max_abs = 0, error = 0, norm = 0;
+          for (std::size_t i = 0; i < actual.size(); ++i) {
+            const auto value =
+                enabled[(i / kSquare) % 2] ? double(pass) * expected[i] : 17.;
+            max_abs = std::max(max_abs, std::abs(actual[i] - value));
+            error = std::hypot(error, actual[i] - value);
+            norm = std::hypot(norm, value);
+            EXPECT_LT(std::abs(slow[i] - value), 1e-10);
+          }
+          EXPECT_LT(max_abs, 1e-10);
+          EXPECT_LT(error / std::max(norm, 1e-30), 1e-11);
+        }
+        const auto tasks = work.TaskCount();
+        for (std::size_t owner = 0; owner < 3; ++owner) {
+          const JKTaskRange selected{std::min(owner, tasks), tasks, 3};
+          const auto write =
+              owner == 0 ? GtoWrite::kAssign : GtoWrite::kAccumulate;
+          work.Compute(std::span(input).first(rhs),
+                       std::span(output).first(rhs), enabled[0], enabled[1],
+                       write, selected);
+          fallback.Compute(std::span(input).first(rhs),
+                           std::span(slow_output).first(rhs), enabled[0],
+                           enabled[1], write, selected);
+        }
+        for (std::size_t i = 0; i < actual.size(); ++i) {
+          const auto value = enabled[(i / kSquare) % 2] ? expected[i] : 17.;
+          EXPECT_NEAR(actual[i], value, 1e-10);
+          EXPECT_NEAR(slow[i], value, 1e-10);
+        }
+      }
+    }
+    EXPECT_EQ(budget.Stats().allocations, allocations);
+    const JKPlan<double> insufficient(
+        mol.View(), request, JKAlgorithm::kInCore, GtoSymmetry::kS8,
+        budget.GetAllocator(), serial,
+        fallback.PreparedBytes() + caller_bytes - 1);
+    const auto before = budget.Stats().allocations;
+    EXPECT_THROW((JKWorkspace<double>(insufficient, rhs, budget.GetAllocator(),
+                                      {}, JKIntegralOrder::kNative, context)),
+                 ArrayError);
+    EXPECT_EQ(budget.Stats().allocations, before);
+  }
+  EXPECT_EQ(budget.Stats().live_bytes, 0UZ);
+  local.Close();
+  serial.Close();
+  runtime.Shutdown();
+}
+
+TEST(JK, S8RowsScratchFallbackAndRepeatMatchIndependentDenseDomain) {
+  for (auto rhs : {1UZ, 2UZ}) {
+    for (int threads : {0, 1, 4}) {
+      SCOPED_TRACE(rhs);
+      SCOPED_TRACE(threads);
+      CheckS8Rows(rhs, threads);
+    }
+  }
 }
 
 }  // namespace autoqc

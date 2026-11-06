@@ -236,7 +236,7 @@ inline void GtoAxesInto(GtoRequest request, std::span<const MoleView> inputs,
   ArrayRequire((rank == 2 || rank == 4) && slots.size() == rank &&
                    output.Rank() == rank && request.components == 1 &&
                    request.representation <= AoRepresentation::kSpherical &&
-                   !output.IsDistributed() && !output.IsConjugated() &&
+                   !output.IsConjugated() &&
                    output.IsContiguous(ArrayOrder::kRowMajor),
                ArrayErrorCode::kLayout);
   ArrayCheckOutput(output);
@@ -332,8 +332,7 @@ void SpeciesOneBodyInto(const SpeciesSpec<S>& species, ClassicalSources sources,
                         std::size_t byte_limit) {
   const auto frame = species.Frame();
   for (auto out : {overlap, hcore, scratch}) {
-    ArrayRequire(!out.IsDistributed() &&
-                     out.IsContiguous(ArrayOrder::kRowMajor) &&
+    ArrayRequire(out.IsContiguous(ArrayOrder::kRowMajor) &&
                      !out.IsConjugated() && out.shape()[0] == frame.dimension &&
                      out.shape()[1] == frame.dimension,
                  ArrayErrorCode::kShape);

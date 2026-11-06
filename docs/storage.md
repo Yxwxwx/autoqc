@@ -20,7 +20,7 @@ HDF5 threadsafe 能力也不放宽 MPI FUNNELED 的初始化线程要求。
 | File::Create<T,R> / Open<T,R> / Flush / Close | Shared 时 Collective；Serial/RankLocal 时 Local |
 | Dataset::Describe；File::Path / Scope / Backend / Generation / CacheLimits | Local，无数据传输 |
 | Dataset::WriteBlock / ReadBlockInto | Shared 时 Collective，允许各 rank 的 offset/shape 不同及空块 |
-| Dataset::WriteArray / ReadArrayInto | Collective，接受同一 context 的全局 NDArray，允许读取时重新切块 |
+| Dataset::WriteArray / ReadArrayInto | Collective，接受同一 context 的Complete GlobalArrayView，允许读取时重新切块 |
 | Dataset::Close | Shared 时显式 Collective；Serial/RankLocal 时 Local |
 
 没有需要算法单独调用的 Root-only API。Shared 的所有成员按相同顺序进入操作；
@@ -61,8 +61,8 @@ Shared 必须声明 shared_path=true；相同路径字符串或 root 的 stat �
 共享性。实际 Backend/Scope 可查询，构造时精确匹配 scope、request、root、预算和
 共享路径；不会静默改成 RankLocal。RankLocal 不自动支持
 跨进程数/节点恢复，读入检查原 writer rank/count；canonical Serial/Shared reader
-拒绝将 RankLocal 文件直接当作全局数据。全局 NDArray I/O 要求 Serial/Shared；
-RankLocal 使用明确的本地 NDArray 块接口和本地数组尺寸。
+拒绝将 RankLocal 文件直接当作全局数据。Complete GlobalArrayView I/O 要求 Serial/Shared；
+RankLocal 使用明确的本地 NDArray 块接口和本地数组尺寸。PartialSum 必须先显式归约，不能直接读写为完整数组。
 
 ## 数据、布局与内存
 

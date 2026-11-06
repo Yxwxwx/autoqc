@@ -263,9 +263,8 @@ class UNOWorkspace {
     const std::array shape{n_, n_};
     const std::array inputs{overlap, densities[0].matrix, densities[1].matrix};
     for (auto input : inputs) {
-      ArrayRequire(
-          !input.IsDistributed() && std::ranges::equal(input.shape(), shape),
-          ArrayErrorCode::kShape);
+      ArrayRequire(std::ranges::equal(input.shape(), shape),
+                   ArrayErrorCode::kShape);
       for (std::size_t i = 0; i < n_; ++i) {
         for (std::size_t j = 0; j <= i; ++j) {
           const auto a = input.At({i, j}), b = input.At({j, i});
@@ -282,9 +281,9 @@ class UNOWorkspace {
     ArrayRequire(output.occupations.size() == n_, ArrayErrorCode::kShape);
     const NDArray<double, 1> occupations(output.occupations, {n_});
     for (auto dest : {output.coefficients, output.spin_density}) {
-      ArrayRequire(!dest.IsDistributed() && !dest.IsConjugated() &&
-                       std::ranges::equal(dest.shape(), shape),
-                   ArrayErrorCode::kLayout);
+      ArrayRequire(
+          !dest.IsConjugated() && std::ranges::equal(dest.shape(), shape),
+          ArrayErrorCode::kLayout);
       ArrayCheckOutput(dest, overlap, densities[0].matrix, densities[1].matrix,
                        occupations);
       ArrayCheckScratch(numeric_.Span(), dest);

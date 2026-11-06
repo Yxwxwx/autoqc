@@ -108,8 +108,8 @@ void SNSOInto(MoleView molecule, const AOFrame& frame,
   const auto count = SNSOWorkspace(molecule);
   const auto n = molecule.layout.counts.nao[2];
   ArrayRequire(frame == MakeAOFrame(molecule, AoRepresentation::kSpinor) &&
-                   !hcore.IsDistributed() && !hcore.IsConjugated() &&
-                   hcore.shape()[0] == n && hcore.shape()[1] == n &&
+                   !hcore.IsConjugated() && hcore.shape()[0] == n &&
+                   hcore.shape()[1] == n &&
                    (n == 0 || (hcore.strides()[1] == 1 &&
                                hcore.strides()[0] >= GtoInteger(n))),
                ArrayErrorCode::kLayout);

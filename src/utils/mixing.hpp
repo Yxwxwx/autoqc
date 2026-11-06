@@ -589,10 +589,7 @@ inline SimplexReport NativeSimplexInto(NDArray<const double, 1> linear,
   ArrayRequire(n > 0 && quadratic.shape()[0] == n &&
                    quadratic.shape()[1] == n && coefficients.Size() == n,
                ArrayErrorCode::kShape);
-  ArrayRequire(!linear.IsDistributed() && !quadratic.IsDistributed() &&
-                   !coefficients.IsDistributed() &&
-                   !coefficients.IsConjugated(),
-               ArrayErrorCode::kLayout);
+  ArrayRequire(!coefficients.IsConjugated(), ArrayErrorCode::kLayout);
   ArrayRequire(scratch.size() >= ArrayMultiply(3, n),
                ArrayErrorCode::kWorkspace);
   ArrayCheckOutput(coefficients, linear, quadratic);
@@ -792,8 +789,7 @@ void EnergyDIISModelInto(DIISKind kind, std::size_t newest, Cross&& cross,
                    newest < n && quadratic.shape()[0] == n &&
                    quadratic.shape()[1] == n,
                ArrayErrorCode::kShape);
-  ArrayRequire(!linear.IsDistributed() && !quadratic.IsDistributed() &&
-                   !linear.IsConjugated() && !quadratic.IsConjugated(),
+  ArrayRequire(!linear.IsConjugated() && !quadratic.IsConjugated(),
                ArrayErrorCode::kLayout);
   ArrayCheckOutput(linear, quadratic);
   ArrayCheckOutput(quadratic);

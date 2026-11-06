@@ -693,9 +693,8 @@ Buffer<T> ProjectInitialOrbitals(const Mole& target, const AOFrame& frame,
   for (std::size_t h = 0; h < channels; ++h) {
     const auto c = source.Coefficients(h);
     const auto occ = source.Occupations(h);
-    ArrayRequire(
-        !c.IsDistributed() && c.shape()[0] == m && occ.size() <= c.shape()[1],
-        ArrayErrorCode::kShape);
+    ArrayRequire(c.shape()[0] == m && occ.size() <= c.shape()[1],
+                 ArrayErrorCode::kShape);
     std::size_t occupied = 0;
     for (double value : occ) {
       ArrayRequire(std::isfinite(value) && value >= 0 && value <= 2,

@@ -717,7 +717,6 @@ class SCFAdaptedOrbitals : public Physical {
   }
   template <class T, std::size_t rank>
   void CheckExternal(NDArray<T, rank> view) const {
-    ArrayRequire(!view.IsDistributed(), ArrayErrorCode::kLayout);
     for (auto bytes : MutableStorage()) {
       ArrayCheckScratch(bytes, view);
     }
@@ -969,6 +968,8 @@ class SCFMolecularOrbitals {
                      ArraySizeAdd(ArrayMultiply(needed.real, sizeof(double)),
                                   ArrayMultiply(needed.integer, sizeof(int))));
     CheckAdditional(ArraySizeAdd(numeric, external_bytes_));
+    external_ =
+        molecule_.ResourceOwner()->ReserveExternalBytes(external_bytes_);
     scalar_ = GtoAllocate<C>(allocator, needed.scalar);
     real_ = GtoAllocate<double>(allocator, needed.real);
     integer_ = GtoAllocate<int>(allocator, needed.integer);
@@ -1107,6 +1108,7 @@ class SCFMolecularOrbitals {
   }
   std::size_t limit_;
   Mole molecule_;
+  decltype(std::declval<const MoleOwner&>().ReserveExternalBytes(0)) external_;
   std::size_t molecule_bytes_;
   mutable BudgetAllocator<> budget_;
   PmrResource resource_;
@@ -1547,8 +1549,7 @@ class PointGroupSCFOrbitals : public SCFIndependentOrbitals {
   }
   double RequireInvariant(NDArray<const T, 2> matrix) const {
     CheckExternal(matrix);
-    ArrayRequire(!matrix.IsDistributed() && matrix.shape()[0] == n_ &&
-                     matrix.shape()[1] == n_,
+    ArrayRequire(matrix.shape()[0] == n_ && matrix.shape()[1] == n_,
                  ArrayErrorCode::kShape);
     double scale = 1, error = 0;
     for (std::size_t i = 0; i < n_; ++i) {

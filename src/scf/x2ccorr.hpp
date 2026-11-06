@@ -31,10 +31,7 @@ inline double X2CCorrNormalOrderInto(
   const auto n = density.shape()[0];
   const std::array shape{n, n, n, n};
   const std::array matrix{n, n};
-  ArrayRequire(!g4.IsDistributed() && !gnr.IsDistributed() &&
-                   !density.IsDistributed() && !delta_g.IsDistributed() &&
-                   !delta_h.IsDistributed() && !delta_g.IsConjugated() &&
-                   !delta_h.IsConjugated() &&
+  ArrayRequire(!delta_g.IsConjugated() && !delta_h.IsConjugated() &&
                    std::ranges::equal(g4.shape(), shape) &&
                    std::ranges::equal(gnr.shape(), shape) &&
                    std::ranges::equal(delta_g.shape(), shape) &&

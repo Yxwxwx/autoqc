@@ -194,6 +194,10 @@ inline void GtoPlan::Prepare(std::span<const MoleView> inputs,
     const auto count = whole_ && whole_->compact ? Size() : blocks_.Size();
     for (std::size_t i = 0; i < count; ++i) {
       auto block = whole_ && whole_->compact ? Quartet(i) : blocks_.Span()[i];
+      if (request.op == GtoOperator::kCoulomb &&
+          request.representation != AoRepresentation::kSpinor) {
+        std::ranges::reverse(block.shells);
+      }
       const auto required = function(
           nullptr, nullptr, block.shells.data(), resources.Get<int>(0).data(),
           GtoInteger(counts[0] / ATM_SLOTS), resources.Get<int>(1).data(),
@@ -207,7 +211,7 @@ inline void GtoPlan::Prepare(std::span<const MoleView> inputs,
       external_.batch_payload_bytes =
           ArrayMultiply(2 * sizeof(std::complex<double>), output);
     }
-    const bool optimize = request.op == GtoOperator::kCoulomb &&
+    const bool optimize = CintOptimizerSupported(request.op) &&
                           counts[1] != 0 &&
                           request.memory_mode == GtoMemoryMode::kAllowExternal;
     if (optimize) {
@@ -566,7 +570,7 @@ inline void GtoEngine::ComputeBlocks(std::span<const MoleView> current,
     const auto& output = outputs[i];
     const std::size_t leading = plan_.Request().components > 1 ? 1 : 0;
     ArrayRequire(
-        !output.IsDistributed() && output.Rank() == plan_.Rank() + leading &&
+        output.Rank() == plan_.Rank() + leading &&
             (!leading || output.shape()[0] == plan_.Request().components) &&
             std::equal(output.shape().begin() + leading, output.shape().end(),
                        blocks[i].shape.begin()),
@@ -961,6 +965,12 @@ inline void GtoEngine::ComputeBlocks(std::span<const MoleView> current,
   for (std::size_t t = 0; t < outputs.size(); ++t) {
     const auto& block = blocks[t];
     auto indices = block.shells;
+    const bool row_major = std::is_same_v<T, double> &&
+                           plan_.Request().op == GtoOperator::kCoulomb;
+    if (row_major) {
+      // Real Coulomb reversal gives row-major output without a transpose.
+      std::ranges::reverse(indices);
+    }
     const auto present = function(
         reinterpret_cast<double*>(raw.data()), nullptr, indices.data(),
         atoms.data(), GtoInteger(atoms.size() / ATM_SLOTS), shells.data(),
@@ -975,6 +985,9 @@ inline void GtoEngine::ComputeBlocks(std::span<const MoleView> current,
     } else if (plan_.Rank() == 2) {
       CopyIntegralOutput<T, 2, true>(raw, output, block.shape, block.factors,
                                      factors, write);
+    } else if (row_major) {
+      CopyIntegralOutput<T, 4, false>(raw, output, block.shape, block.factors,
+                                      factors, write);
     } else if (plan_.Request().components == 1) {
       CopyIntegralOutput<T, 4, true>(raw, output, block.shape, block.factors,
                                      factors, write);
@@ -1664,7 +1677,7 @@ void CrossOverlapInto(MoleView bra, MoleView ket, GtoRequest request,
                        std::is_same_v<T, std::complex<double>>,
                ArrayErrorCode::kLayout);
   const auto rep = static_cast<std::size_t>(request.representation);
-  ArrayRequire(!output.IsDistributed() && !output.IsConjugated() &&
+  ArrayRequire(!output.IsConjugated() &&
                    output.shape()[0] == bra.layout.counts.nao[rep] &&
                    output.shape()[1] == ket.layout.counts.nao[rep],
                ArrayErrorCode::kShape);

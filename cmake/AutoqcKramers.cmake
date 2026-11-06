@@ -1,6 +1,4 @@
 # Pinned upstream sources; build with the same compiler and MKL ABI as AutoQC.
-option(AUTOQC_ENABLE_ZQUATEV "Build the optional Kramers eigensolver" OFF)
-set(AUTOQC_ZQUATEV_ROOT "" CACHE PATH "zquatev 1c9249f554fc749e27ed510bf54e168db6d0277b source root")
 if(NOT AUTOQC_ENABLE_ZQUATEV)
   return()
 endif()
@@ -10,6 +8,12 @@ endif()
 if(CMAKE_CROSSCOMPILING)
   message(FATAL_ERROR "zquatev requires a native BLAS ABI probe")
 endif()
+include(FetchContent)
+FetchContent_Declare(zquatev
+  GIT_REPOSITORY https://github.com/qsimulate-open/zquatev.git
+  GIT_TAG 1c9249f554fc749e27ed510bf54e168db6d0277b
+  GIT_SUBMODULES "")
+FetchContent_MakeAvailable(zquatev)
 set(zquatev_files
   "zquatev.cc=a59f0b95c32088dd391a2476b6a9df2e401e87b733378da14e1a6cdfc3f64030"
   "blocked.cc=b511871243624618e6f12c43b0e533702ee9c53c5b54f5a1a0ac2bedd5b4a29f"
@@ -23,16 +27,16 @@ foreach(entry IN LISTS zquatev_files)
   string(REPLACE "=" ";" parts "${entry}")
   list(GET parts 0 name)
   list(GET parts 1 expected)
-  if(NOT EXISTS "${AUTOQC_ZQUATEV_ROOT}/${name}")
+  if(NOT EXISTS "${zquatev_SOURCE_DIR}/${name}")
     message(FATAL_ERROR "Missing pinned zquatev source: ${name}")
   endif()
-  file(SHA256 "${AUTOQC_ZQUATEV_ROOT}/${name}" actual)
+  file(SHA256 "${zquatev_SOURCE_DIR}/${name}" actual)
   if(NOT actual STREQUAL expected)
     message(FATAL_ERROR "zquatev ${name} differs from pinned upstream 1c9249f")
   endif()
 endforeach()
 include(CheckCXXSourceRuns)
-set(CMAKE_REQUIRED_INCLUDES "${AUTOQC_ZQUATEV_ROOT}")
+set(CMAKE_REQUIRED_INCLUDES "${zquatev_SOURCE_DIR}")
 set(CMAKE_REQUIRED_LIBRARIES ${autoqc_numerics_target})
 unset(AUTOQC_ZQUATEV_DOT_ABI CACHE)
 check_cxx_source_runs("#include <f77.h>
@@ -57,9 +61,9 @@ extern "C" int AutoqcZquatev(int n, std::complex<double>* a, double* e) {
 ]=])
 add_library(autoqc_zquatev STATIC "${zquatev_bridge}")
 foreach(source IN ITEMS zquatev blocked unblocked transpose)
-  target_sources(autoqc_zquatev PRIVATE "${AUTOQC_ZQUATEV_ROOT}/${source}.cc")
+  target_sources(autoqc_zquatev PRIVATE "${zquatev_SOURCE_DIR}/${source}.cc")
 endforeach()
-target_include_directories(autoqc_zquatev SYSTEM PRIVATE "${AUTOQC_ZQUATEV_ROOT}")
+target_include_directories(autoqc_zquatev SYSTEM PRIVATE "${zquatev_SOURCE_DIR}")
 target_link_libraries(autoqc_zquatev PUBLIC autoqc::core ${autoqc_numerics_target})
 target_compile_definitions(autoqc_zquatev INTERFACE AUTOQC_USE_ZQUATEV=1 AUTOQC_USE_MKL=1)
 if(AUTOQC_THREAD_BACKEND STREQUAL "OpenMP")
@@ -70,5 +74,5 @@ add_library(autoqc::kramers ALIAS autoqc_zquatev)
 install(TARGETS autoqc_zquatev EXPORT autoqcKramersTargets)
 install(EXPORT autoqcKramersTargets NAMESPACE autoqc:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/autoqc)
 # Preserve the complete upstream notice with the binary distribution.
-install(FILES "${AUTOQC_ZQUATEV_ROOT}/zquatev.h"
+install(FILES "${zquatev_SOURCE_DIR}/zquatev.h"
   DESTINATION ${CMAKE_INSTALL_DATADIR}/autoqc/licenses RENAME zquatev.LICENSE)

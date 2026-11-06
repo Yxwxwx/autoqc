@@ -4,6 +4,12 @@
 native 回退。`BlasGemm` 本身不分配工作区、不改变线程设置；调用方必须提供合法存储
 和不与只读输入重叠的输出。MKL/OpenBLAS 内部的缓存和 scratch 属于外部内存。
 
+Clang/GCC 的 x86 OpenBLAS 路径在 GEMM 返回后、CPU/OS 支持 AVX 时清理上半寄存器，
+避免第三方 kernel 遗留的 AVX 状态使后续 SSE 代码变慢。独立的函数调用保持调用者
+活跃向量的 ABI 约定，不改变 MXCSR、舍入或精度；其他平台/后端不执行该操作。
+能力检查读取编译器缓存，不逐次执行 CPUID。此修复来自同一程序中诊断 GEMM 后
+libcint `exp` 热点的对照实验，证据见 `tmp/perf/scf-20261102/threading-unification/`。
+
 `ConfiguredBlasCapabilities()` 返回当前 SDK 的 constexpr 配置契约。
 `GetBlasCapabilities()` 用于宿主串行初始化时读取实际后端；OpenBLAS 配置查询写入
 vendor 的共享缓冲区，不能在多个 worker 中反复查询。能力值只包含枚举、bool 和 int，
@@ -80,5 +86,12 @@ MatmulInto 和 LAPACK Into 保留调用方管理 BLAS 线程的契约，不隐�
 容量和非支持 alias 在调用前校验。底层分解可覆盖输入，数值失败不承诺回滚。
 高层 Into 调用与 workspace 查询位于 `ndarray.hpp`。workspace=0 仅表示不需要调用方
 临时区，不代表第三方库没有缓存或内部申请。
+
+`EighWorkspace<T>(n, optimal, driver)` 和 `EighInto(..., workspace, driver)`
+默认采用 `EighDriver::kQr`；显式 `kDivideConquer` 使用 `syevd/heevd`，仍返回全部
+升序本征值及本征向量。查询和执行必须指定相同驱动；分治需要更多 scalar/real
+工作区及 integer 工作区，三者都由调用方分配并预检。`optimal=false` 使用后端
+规定的最小容量，执行不查询或分配。空矩阵、lower-triangle/共轭/stride、输入保留
+及失败时不发布输出的语义不变；退化本征空间内的向量表示可能随驱动改变。
 
 测试见 `unit_test/utils/blas_test.cpp` 与 `unit_test/utils/lapack_test.cpp`。

@@ -267,8 +267,7 @@ class SymmetryView {
         physical_rank_(payload.Rank()),
         symmetry_(symmetry),
         layout_(layout) {
-    ArrayRequire(!payload.IsDistributed() && rank_ <= 4 &&
-                     physical_rank_ <= 4 &&
+    ArrayRequire(rank_ <= 4 && physical_rank_ <= 4 &&
                      symmetry <= ArraySymmetry::kJointExchange &&
                      layout <= SymmetryLayout::kCompositeTriangle,
                  ArrayErrorCode::kLayout);
@@ -747,11 +746,41 @@ class SymmetryEinsumPlan {
   constexpr std::array<std::size_t, 3> PanelShape() const {
     return direct_ ? std::array{m_.count, n_.count, k_.count} : tile_;
   }
+  struct ReductionRange {
+    std::size_t begin = 0, end = 0, step = 1;
+  };
+  constexpr std::size_t ReductionPanels() const {
+    return tile_[2] ? Tiles(k_.count, tile_[2]) : 0;
+  }
   // Bindings include scientific versions and strides, not numerical pointers:
   // changing t2 values never reuses a stale value cache.
   void Execute(const SymmetryView<const A>& a, const SymmetryView<const B>& b,
                const SymmetryView<T>& output, std::span<T> workspace = {},
                T alpha = T{1}, T beta = T{}) const {
+    ExecuteImpl<false>(a, b, output, workspace, {0, ReductionPanels(), 1},
+                       alpha, beta);
+  }
+  // Canonical payload contribution; only the sum of a complete, disjoint
+  // panel cover represents the full tensor. beta is applied once per call.
+  void ExecutePartial(const SymmetryView<const A>& a,
+                      const SymmetryView<const B>& b,
+                      const SymmetryView<T>& output, ReductionRange range,
+                      std::span<T> workspace = {}, T alpha = T{1},
+                      T beta = T{}) const {
+    ExecuteImpl<true>(a, b, output, workspace, range, alpha, beta);
+  }
+
+ private:
+  template <bool partial>
+  void ExecuteImpl(const SymmetryView<const A>& a,
+                   const SymmetryView<const B>& b,
+                   const SymmetryView<T>& output, std::span<T> workspace,
+                   ReductionRange range, T alpha, T beta) const {
+    if constexpr (partial) {
+      ArrayRequire(range.begin <= range.end && range.step > 0 &&
+                       range.end <= ReductionPanels(),
+                   ArrayErrorCode::kShape);
+    }
     ArrayRequire(Bind(a) == bindings_[0] && Bind(b) == bindings_[1] &&
                      Bind(output) == bindings_[2],
                  ArrayErrorCode::kLayout);
@@ -778,7 +807,8 @@ class SymmetryEinsumPlan {
     if (pc.Size() == 0) {
       return;
     }
-    if (alpha == T{} || k_.count == 0) {
+    if (alpha == T{} || k_.count == 0 ||
+        (partial && range.begin == range.end)) {
       CopyInto(pc, pc, T{}, beta);
       return;
     }
@@ -812,12 +842,28 @@ class SymmetryEinsumPlan {
       if (direct_) {
         if constexpr (std::is_same_v<A, T> && std::is_same_v<B, T>) {
           BlasThreadScope scope(backend.local_thread_override ? threads : 0);
-          ArrayRequire(
-              gemm(ma_.layout.operation, mb_.layout.operation, m_.count,
-                   n_.count, k_.count, alpha * static_cast<T>(multiplicity_),
-                   pa.data(), ma_.layout.leading, pb.data(), mb_.layout.leading,
-                   beta, pc.data(), mc_.layout.leading),
-              ArrayErrorCode::kBackend);
+          if constexpr (partial) {
+            const auto panels = (range.end - range.begin) / range.step +
+                                ((range.end - range.begin) % range.step != 0);
+            for (std::size_t i = 0; i < panels; ++i) {
+              const auto k0 = (range.begin + i * range.step) * tile_[2];
+              const auto depth = std::min(tile_[2], k_.count - k0);
+              ArrayRequire(
+                  gemm(ma_.layout.operation, mb_.layout.operation, m_.count,
+                       n_.count, depth, alpha * static_cast<T>(multiplicity_),
+                       pa.data() + k0 * ma_.column, ma_.layout.leading,
+                       pb.data() + k0 * mb_.row, mb_.layout.leading,
+                       i ? T{1} : beta, pc.data(), mc_.layout.leading),
+                  ArrayErrorCode::kBackend);
+            }
+          } else {
+            ArrayRequire(
+                gemm(ma_.layout.operation, mb_.layout.operation, m_.count,
+                     n_.count, k_.count, alpha * static_cast<T>(multiplicity_),
+                     pa.data(), ma_.layout.leading, pb.data(),
+                     mb_.layout.leading, beta, pc.data(), mc_.layout.leading),
+                ArrayErrorCode::kBackend);
+          }
         }
         return;
       }
@@ -833,7 +879,10 @@ class SymmetryEinsumPlan {
         T* result = output_direct_ ? pc.data() + m0 * mc_.row + n0 * mc_.column
                                    : scratch.data() + memory_.offsets[2];
         const auto leading = output_direct_ ? mc_.layout.leading : columns;
-        for (std::size_t k0 = 0; k0 < k_.count; k0 += tile_[2]) {
+        const auto panels = (range.end - range.begin) / range.step +
+                            ((range.end - range.begin) % range.step != 0);
+        for (std::size_t i = 0; i < panels; ++i) {
+          const auto k0 = (range.begin + i * range.step) * tile_[2];
           const auto depth = std::min(tile_[2], k_.count - k0);
           const T* left = nullptr;
           const T* right = nullptr;
@@ -871,7 +920,7 @@ class SymmetryEinsumPlan {
           if (!gemm(la.operation, lb.operation, rows, columns, depth,
                     alpha * static_cast<T>(multiplicity_), left, la.leading,
                     right, lb.leading,
-                    k0               ? T{1}
+                    i                ? T{1}
                     : output_direct_ ? beta
                                      : T{},
                     result, leading)) {

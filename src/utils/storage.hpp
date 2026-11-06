@@ -39,8 +39,8 @@
 #include <chrono>
 #include <string>
 
+#include "utils/ga.hpp"
 #include "utils/ndarray.hpp"
-#include "utils/ndarray_distributed.hpp"
 #endif
 
 namespace autoqc {
@@ -976,14 +976,14 @@ class HdfDataset {
   }
   // Collective high-level tensor I/O; the algorithm never branches on rank.
   template <class U>
-  void WriteArray(NDArray<U, rank> tensor, IOPlan<T, rank>& plan)
+  void WriteArray(GlobalArrayView<U, rank> tensor, IOPlan<T, rank>& plan)
     requires(MpiArrayScalar<std::remove_const_t<U>> &&
              std::is_same_v<std::remove_const_t<U>, T>)
   {
     TransferArray<false>(tensor, plan);
   }
   template <MpiArrayScalar U = T>
-  void ReadArrayInto(NDArray<U, rank> tensor, IOPlan<T, rank>& plan)
+  void ReadArrayInto(GlobalArrayView<U, rank> tensor, IOPlan<T, rank>& plan)
     requires(std::is_same_v<U, T>)
   {
     TransferArray<true>(tensor, plan);
@@ -1506,7 +1506,7 @@ class HdfDataset {
     }
   }
   template <bool read, class U>
-  void TransferArray(NDArray<U, rank> tensor, IOPlan<T, rank>& plan) {
+  void TransferArray(GlobalArrayView<U, rank> tensor, IOPlan<T, rank>& plan) {
     file_.Enter(
         read ? StorageOperation::kReadArray : StorageOperation::kWriteArray,
         identity_);
@@ -1523,6 +1523,8 @@ class HdfDataset {
                    ArrayErrorCode::kLayout);
       ArrayRequire(&tensor.Descriptor().Context() == &context &&
                    tensor.Descriptor().Shape() == description_.shape);
+      ArrayRequire(tensor.Descriptor().State() == GlobalArrayState::kComplete,
+                   ArrayErrorCode::kLayout);
       const auto payload = tensor.Descriptor().LocalStorage();
       ArrayRequire(
           !ArrayRangesOverlap(payload.data(), payload.size_bytes(),
@@ -1536,7 +1538,7 @@ class HdfDataset {
         tensor.Descriptor().Identity(), tensor.IsConjugated()});
     const auto& descriptor = tensor.Descriptor();
     const bool replicated =
-        descriptor.Distribution() == NDArrayDistribution::kReplicated;
+        descriptor.Distribution() == GlobalArrayDistribution::kReplicated;
     const auto local_tiles = !read && replicated && context.Rank() != 0
                                  ? 0
                                  : descriptor.LocalTileCount();
@@ -1556,7 +1558,7 @@ class HdfDataset {
             std::max(plan.stats_.max_submitting_ranks, participants);
         if (round < local_tiles) {
           const auto tile = descriptor.LocalTileId(round);
-          auto lease = tensor.LocalTile(tile);
+          auto lease = GlobalArrayWriteTile(tensor, tile);
           if constexpr (read) {
             ReadBlockInto(descriptor.TileOrigin(tile), lease.View(), plan);
           } else {

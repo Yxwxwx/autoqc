@@ -53,8 +53,7 @@ inline double DiracVisscherCorrection(
                   density.frame.small_component_scale);
   const auto n = frame.dimension, m = n / 2, atoms = mol.centers.size();
   const std::array shape{n, n};
-  ArrayRequire(density.frame == frame && !density.matrix.IsDistributed() &&
-                   !overlap.IsDistributed() &&
+  ArrayRequire(density.frame == frame &&
                    std::ranges::equal(density.matrix.shape(), shape) &&
                    std::ranges::equal(overlap.shape(), shape),
                ArrayErrorCode::kLayout);
@@ -211,7 +210,7 @@ class RkbReferenceDriver
     const auto available = limit - reference.Bytes();
     const auto allocator = owned.GetAllocator();
     Runtime runtime;
-    ExecutionContext context(runtime);
+    ExecutionContext context(runtime, this->execution_);
     GtoRequest request(backend_, GtoOperator::kCoulomb,
                        AoRepresentation::kSpinor);
     request.memory_mode = GtoMemoryMode::kAllowExternal;
@@ -219,7 +218,10 @@ class RkbReferenceDriver
     const RkbJKPlan plan(owned.View(), request, algorithm_,
                          RkbHamiltonian<physical>{}, allocator, context,
                          available, weights[0], weights[1]);
-    RkbJKWorkspace jk(plan, 1, allocator);
+    RkbJKWorkspace jk(
+        plan, 1, allocator,
+        JKContractionPolicy(algorithm_, GtoSymmetry::kS1, 1, context.Policy()),
+        &context);
     const auto elements =
         ArrayMultiply(2, ArrayMultiply(Frame().dimension, Frame().dimension));
     auto used = ArraySizeAdd(sizeof(plan), plan.ControlledBytes());
@@ -228,11 +230,15 @@ class RkbReferenceDriver
                         ArraySizeAdd(jk.ExternalPayloadBytes(),
                                      ArrayMultiply(elements, sizeof(Scalar))));
     ArrayRequire(used <= available, ArrayErrorCode::kWorkspace);
+    const auto owner = owned.ResourceOwner();
+    const auto external =
+        owner->ReserveExternalBytes(jk.ExternalPayloadBytes());
     auto values = GtoAllocate<Scalar>(allocator, elements);
+    const auto remaining = std::min(available - used, owner->AvailableBytes());
     const auto run = [&] {
       return ConsumeResponse(owned.View(), reference.Identity(),
                              reference.Frame(), plan.Frame(), jk, values.Span(),
-                             available - used, std::forward<Consume>(consume));
+                             remaining, std::forward<Consume>(consume));
     };
     if constexpr (std::is_void_v<decltype(run())>) {
       run();
@@ -244,6 +250,31 @@ class RkbReferenceDriver
       runtime.Shutdown();
       return result;
     }
+  }
+
+  template <class Consume, class Model = std::nullptr_t>
+    requires(std::same_as<Model, std::nullptr_t> ||
+             DiracSCFModel<Model, physical>)
+  void WithResponse(ExecutionContext& context,
+                    const SCFResult<Scalar>& reference, Consume&& consume,
+                    std::size_t byte_limit = kMaxAllocation,
+                    const Model& model = nullptr) const {
+    const auto& hamiltonian = BindHamiltonian(model);
+    context.Validate([&] {
+      const auto identity = [&] {
+        if constexpr (std::same_as<Model, std::nullptr_t>) {
+          return Identity();
+        } else {
+          return hamiltonian.Identity(Identity());
+        }
+      }();
+      ArrayRequire(reference.Frame() == Frame() && reference.Channels() == 1 &&
+                       reference.Identity() == identity,
+                   ArrayErrorCode::kLayout);
+    });
+    Base::template WithCollectiveResponse<SCFStabilityChannel::kInternal>(
+        context, reference, std::forward<Consume>(consume), byte_limit,
+        hamiltonian);
   }
 
   // Explicit energy postprocessing, including for an unconverged snapshot.
@@ -270,6 +301,121 @@ class RkbReferenceDriver
   SCFResult<Scalar> Run() const {
     return RunWithOptimizer(nullptr);
   }
+  SCFResult<Scalar> Run(ExecutionContext& context) const {
+    return RunWithOptimizer(context, nullptr);
+  }
+  template <class Model>
+    requires DiracSCFModel<Model, physical>
+  SCFResult<Scalar> Run(ExecutionContext& context, const Model& model) const {
+    return RunWithOptimizer(context, nullptr, model);
+  }
+  template <class Optimizer, class Model = std::nullptr_t,
+            class WeightOptimizer = std::nullptr_t,
+            class MicroPrepare = std::nullptr_t, class Prepare = std::nullptr_t>
+    requires(std::same_as<Model, std::nullptr_t> ||
+             DiracSCFModel<Model, physical>)
+  SCFResult<Scalar> RunWithOptimizer(
+      ExecutionContext& context, const Optimizer& optimizer,
+      const Model& model = nullptr, WeightOptimizer&& weights = nullptr,
+      const MicroPrepare& prepare_micro = nullptr,
+      const Prepare& custom_prepare = nullptr) const {
+    const auto& hamiltonian = BindHamiltonian(model);
+    AOFrame frame{};
+    BasisDigest identity{};
+    context.Validate([&] {
+      ValidateOptions(options_);
+      frame = Frame();
+      ArrayRequire(hamiltonian.MakeFrame(molecule_.View()) == frame,
+                   ArrayErrorCode::kLayout);
+      const auto coupling = hamiltonian.CouplingCoefficients();
+      ArrayRequire(!visscher_ || coupling[0] == 1., ArrayErrorCode::kLayout);
+      if constexpr (std::same_as<Model, std::nullptr_t>) {
+        identity = Identity();
+      } else {
+        identity = hamiltonian.Identity(Identity());
+      }
+      ArrayRequire(!restart_identity_ || *restart_identity_ == identity,
+                   ArrayErrorCode::kLayout);
+      ValidateInitialDensity(frame);
+      ArrayRequire(molecule_.MaxMemoryBytes() <= context.MemoryLimit(),
+                   ArrayErrorCode::kWorkspace);
+    });
+    std::array<std::uint64_t, BasisDigest{}.size() + 3> words{};
+    std::copy(identity.begin(), identity.end(), words.begin());
+    words[BasisDigest{}.size()] = static_cast<std::uint64_t>(algorithm_);
+    words[BasisDigest{}.size() + 1] = static_cast<std::uint64_t>(backend_);
+    words[BasisDigest{}.size() + 2] = coulomb_staging_cycles_;
+    context.MatchWords(words);
+    const auto point_definition = SCFPointGroupDefinition(hamiltonian);
+    auto local = context.Local(context.Policy());
+    GtoRequest request(backend_, GtoOperator::kOverlap,
+                       AoRepresentation::kSpinor);
+    request.memory_mode = GtoMemoryMode::kAllowExternal;
+    auto [result, preparation] = Base::PrepareCollectiveResult(
+        context, frame, identity, point_definition,
+        [&](const Mole& owned, auto overlap, auto hcore, auto scratch) {
+          return hamiltonian.Into(owned.View(), request, overlap, hcore,
+                                  scratch, owned.GetAllocator(), local,
+                                  owned.MaxMemoryBytes());
+        });
+    if constexpr (!std::same_as<Prepare, std::nullptr_t>) {
+      WithSCFJKService<Scalar, DiracCoulombLevel::kSSSS>(
+          context, frame, 1, result.Molecule().GetAllocator(),
+          molecule_.MaxMemoryBytes(),
+          ArraySizeAdd(result.Bytes(), initial_density_.Bytes()),
+          [&](auto&& ready) {
+            const auto prepare = [&](const Mole& owned, GtoRequest req,
+                                     JKAlgorithm algorithm, const auto& actual,
+                                     ExecutionContext& jk_context,
+                                     std::size_t rhs, auto&& execute) {
+              return custom_prepare(
+                  owned, req, algorithm, actual, jk_context, rhs,
+                  [&](const AOFrame& integral_frame, auto& workspace) {
+                    const auto external =
+                        owned.ResourceOwner()->ReserveExternalBytes(
+                            workspace.ExternalPayloadBytes());
+                    return ready(integral_frame, workspace, execute);
+                  });
+            };
+            if (context.Rank() == 0) {
+              (void)RunWithContext(
+                  &context, &result, &preparation, optimizer, prepare,
+                  std::forward<WeightOptimizer>(weights), prepare_micro, model);
+            } else {
+              auto req = request;
+              req.op = GtoOperator::kCoulomb;
+              const auto peer = [&](const auto& actual) {
+                (void)prepare(result.Molecule(), req, algorithm_, actual, local,
+                              std::size_t{1}, [](const AOFrame&, auto&) {
+                                return SCFReport{};
+                              });
+              };
+              if constexpr (std::same_as<Model, std::nullptr_t>) {
+                peer(RkbHamiltonian<physical>{});
+              } else {
+                peer(hamiltonian);
+              }
+            }
+          });
+    } else {
+      Base::WithCollectiveJK(
+          context, result, frame, hamiltonian, molecule_.MaxMemoryBytes(),
+          initial_density_.Bytes(), [&](auto& jk) {
+            const auto prepare = [&](const Mole&, GtoRequest, JKAlgorithm,
+                                     const auto&, ExecutionContext&,
+                                     std::size_t, auto&& consume) {
+              return consume(frame, jk);
+            };
+            (void)RunWithContext(
+                &context, &result, &preparation, optimizer, prepare,
+                std::forward<WeightOptimizer>(weights), prepare_micro, model);
+          });
+    }
+    Base::PublishCollectiveResult(context, result, point_definition);
+    local.Close();
+    latest_result_ = result;
+    return result;
+  }
   template <class Model>
     requires DiracSCFModel<Model, physical>
   SCFResult<Scalar> Run(const Model& model) const {
@@ -294,16 +440,49 @@ class RkbReferenceDriver
                                            const Model& model) const {
     return RunWithOptimizer(nullptr, nullptr, weights, nullptr, model);
   }
+  template <class WeightOptimizer, class Model = std::nullptr_t>
+    requires(std::same_as<Model, std::nullptr_t> ||
+             DiracSCFModel<Model, physical>)
+  SCFResult<Scalar> RunWithMixingOptimizer(ExecutionContext& context,
+                                           WeightOptimizer& weights,
+                                           const Model& model = nullptr) const {
+    return RunWithOptimizer(context, nullptr, model, weights);
+  }
+  template <class Model = std::nullptr_t>
+    requires(std::same_as<Model, std::nullptr_t> ||
+             DiracSCFModel<Model, physical>)
+  SCFResult<Scalar> RunWithSMH(ExecutionContext& context,
+                               SMHMicroOptions options = {},
+                               const Model& model = nullptr,
+                               std::size_t start_cycle = 3) const {
+    return RunWithSMHContext(&context, options, start_cycle, model);
+  }
   template <class Model = std::nullptr_t>
     requires(std::same_as<Model, std::nullptr_t> ||
              DiracSCFModel<Model, physical>)
   SCFResult<Scalar> RunWithSMH(SMHMicroOptions options = {},
                                std::size_t start_cycle = 3,
                                const Model& model = nullptr) const {
-    options.Validate();
-    ArrayRequire(!options_.soscf, ArrayErrorCode::kLayout);
-    (void)ArrayMultiply(options_.max_cycles,
-                        ArraySizeAdd(options.max_iterations, 1));
+    return RunWithSMHContext(nullptr, options, start_cycle, model);
+  }
+
+ private:
+  template <class Model>
+  SCFResult<Scalar> RunWithSMHContext(ExecutionContext* context,
+                                      SMHMicroOptions options,
+                                      std::size_t start_cycle,
+                                      const Model& model) const {
+    const auto validate = [&] {
+      options.Validate();
+      ArrayRequire(!options_.soscf, ArrayErrorCode::kLayout);
+      (void)ArrayMultiply(options_.max_cycles,
+                          ArraySizeAdd(options.max_iterations, 1));
+    };
+    if (context) {
+      context->Validate(validate);
+    } else {
+      validate();
+    }
     const auto scale = SMHCoulombScale(BindHamiltonian(model));
     const auto prepare_micro = [&](const Mole& owned, const auto& problem,
                                    auto filling, Allocator allocator,
@@ -312,8 +491,13 @@ class RkbReferenceDriver
       return Base::WithSMHMicro(options, start_cycle, owned, problem, filling,
                                 allocator, limit, iterate, orbitals, scale);
     };
+    if (context) {
+      return RunWithOptimizer(*context, nullptr, model, nullptr, prepare_micro);
+    }
     return RunWithOptimizer(nullptr, nullptr, nullptr, prepare_micro, model);
   }
+
+ public:
   template <class Model>
     requires DiracSCFModel<Model, physical>
   SCFResult<Scalar> RunWithSMH(SMHMicroOptions options, const Model& model,
@@ -330,6 +514,16 @@ class RkbReferenceDriver
                               const Model& model) const {
     return RunWithOptimizer(nullptr, prepare, nullptr, nullptr, model);
   }
+  template <class Prepare, class Model = std::nullptr_t,
+            class Optimizer = std::nullptr_t>
+    requires(std::same_as<Model, std::nullptr_t> ||
+             DiracSCFModel<Model, physical>)
+  SCFResult<Scalar> RunWithJK(ExecutionContext& context, const Prepare& prepare,
+                              const Model& model = nullptr,
+                              const Optimizer& optimizer = nullptr) const {
+    return RunWithOptimizer(context, optimizer, model, nullptr, nullptr,
+                            prepare);
+  }
   template <class WeightOptimizer>
   SCFResult<Scalar> RunWithMixingOptimizer(WeightOptimizer& weights) const {
     return RunWithOptimizer(nullptr, nullptr, weights);
@@ -337,7 +531,8 @@ class RkbReferenceDriver
   template <class Optimizer, class Prepare = std::nullptr_t,
             class WeightOptimizer = std::nullptr_t,
             class MicroPrepare = std::nullptr_t, class Model = std::nullptr_t>
-    requires(!DiracSCFModel<Prepare, physical> &&
+    requires(!std::same_as<Optimizer, ExecutionContext> &&
+             !DiracSCFModel<Prepare, physical> &&
              (std::same_as<Model, std::nullptr_t> ||
               DiracSCFModel<Model, physical>))
   SCFResult<Scalar> RunWithOptimizer(
@@ -345,9 +540,24 @@ class RkbReferenceDriver
       WeightOptimizer&& weight_optimizer = nullptr,
       const MicroPrepare& prepare_micro = nullptr,
       const Model& model = nullptr) const {
+    return RunWithContext(nullptr, nullptr, nullptr, optimizer, prepare,
+                          std::forward<WeightOptimizer>(weight_optimizer),
+                          prepare_micro, model);
+  }
+
+ private:
+  template <class Optimizer, class Prepare, class WeightOptimizer,
+            class MicroPrepare, class Model>
+  SCFResult<Scalar> RunWithContext(
+      ExecutionContext* outer, SCFResult<Scalar>* prepared,
+      const AtomicPreparationReport* one_body_report,
+      const Optimizer& optimizer, const Prepare& prepare,
+      WeightOptimizer&& weight_optimizer, const MicroPrepare& prepare_micro,
+      const Model& model) const {
     const auto options = options_;
     const auto backend = backend_;
     const auto algorithm = algorithm_;
+    const auto execution = outer ? outer->Policy() : this->execution_;
     const auto guess_kind = guess_;
     const bool corrected = visscher_;
     const auto staging_cycles = coulomb_staging_cycles_;
@@ -389,8 +599,8 @@ class RkbReferenceDriver
     const auto filling = Base::Filling(electrons, this->spin_);
     const auto reference_orbitals = ReferenceOrbitals();
     const auto point_definition = SCFPointGroupDefinition(hamiltonian);
-    auto result = SCFResult<Scalar>(
-        molecule_, 1, frame, identity,
+    auto result = Base::InitializeResult(
+        prepared, 1, frame, identity, point_definition,
         [&](const Mole& owned, NDArray<Scalar, 2> overlap,
             NDArray<Scalar, 2> hcore, SCFStateView<Scalar> state,
             std::span<std::uint64_t> point_words) {
@@ -401,14 +611,20 @@ class RkbReferenceDriver
               SCFClassicalEnergy(owned.View(), hamiltonian);
           const auto allocator = owned.GetAllocator();
           const auto n = frame.dimension, count = ArrayMultiply(n, n);
-          Runtime runtime;
-          ExecutionContext context(runtime);
+          std::optional<Runtime> runtime;
+          if (!outer) {
+            runtime.emplace();
+          }
+          auto context = outer ? outer->Local() : ExecutionContext(*runtime);
           GtoRequest request(backend, GtoOperator::kOverlap,
                              AoRepresentation::kSpinor);
           request.memory_mode = GtoMemoryMode::kAllowExternal;
-          const auto preparation = hamiltonian.Into(
-              owned.View(), request, overlap, hcore, state.Fock(0), allocator,
-              context, owned.MaxMemoryBytes());
+          const auto preparation =
+              one_body_report
+                  ? *one_body_report
+                  : hamiltonian.Into(owned.View(), request, overlap, hcore,
+                                     state.Fock(0), allocator, context,
+                                     owned.MaxMemoryBytes());
           request.op = GtoOperator::kCoulomb;
           std::size_t consumed = 0;
           bool completed = false;
@@ -416,13 +632,14 @@ class RkbReferenceDriver
             ArrayRequire(++consumed == 1, ArrayErrorCode::kLayout);
             ArrayRequire(integral_frame == frame, ArrayErrorCode::kLayout);
             using Workspace = std::remove_reference_t<decltype(jk)>;
-            const auto external_payload = [&] {
+            const auto owner = owned.ResourceOwner();
+            const auto external = owner->ReserveExternalBytes([&] {
               if constexpr (requires { jk.ExternalPayloadBytes(); }) {
-                return jk.ExternalPayloadBytes();
+                return outer ? std::size_t{0} : jk.ExternalPayloadBytes();
               } else {
                 return std::size_t{0};
               }
-            }();
+            }());
             auto values =
                 GtoAllocate<Scalar>(allocator, ArrayMultiply(2, count));
             const SCFProblemView<Scalar> problem{
@@ -494,7 +711,8 @@ class RkbReferenceDriver
                                               std::size_t prepared_bytes = 0) {
               ArrayRequire(prepared_bytes <= execution_limit,
                            ArrayErrorCode::kWorkspace);
-              const auto remaining = execution_limit - prepared_bytes;
+              const auto remaining = std::min(execution_limit - prepared_bytes,
+                                              owner->AvailableBytes());
               using Chart =
                   SCFOrbitalChartFor<std::decay_t<decltype(orbitals)>>;
               bool guess_density = initial_guess_density;
@@ -522,7 +740,7 @@ class RkbReferenceDriver
                   // Each phase releases its driver scratch before preparing the
                   // next.
                   SCFWorkspace<Scalar> stage(n, 1, allocator, controls,
-                                             remaining);
+                                             remaining, execution);
                   auto phase_build = build;
                   phase_build.level = level;
                   const auto report = stage.Run(
@@ -544,7 +762,7 @@ class RkbReferenceDriver
               }
               SCFWorkspace<Scalar,
                            !std::is_same_v<MicroPrepare, std::nullptr_t>>
-                  workspace(n, 1, allocator, options, remaining);
+                  workspace(n, 1, allocator, options, remaining, execution);
               std::optional<SCFSOSCFWorkspace<Scalar, Chart>> soscf;
               if (options.soscf) {
                 soscf.emplace(n, 1, allocator, *options.soscf, orbitals,
@@ -576,20 +794,16 @@ class RkbReferenceDriver
                   const auto available =
                       std::min(owned.ResourceOwner()->AvailableBytes(),
                                remaining - workspace.Bytes());
-                  const auto external = external_payload;
-                  ArrayRequire(external <= available,
-                               ArrayErrorCode::kWorkspace);
                   if constexpr (requires {
                                   prepare_micro(owned, problem, filling,
-                                                allocator, available - external,
-                                                iterate, orbitals);
+                                                allocator, available, iterate,
+                                                orbitals);
                                 }) {
                     return prepare_micro(owned, problem, filling, allocator,
-                                         available - external, iterate,
-                                         orbitals);
+                                         available, iterate, orbitals);
                   } else {
                     return prepare_micro(owned, problem, filling, allocator,
-                                         available - external, iterate);
+                                         available, iterate);
                   }
                 }
               }();
@@ -612,35 +826,40 @@ class RkbReferenceDriver
               completed = true;
               return report;
             };
-            return Base::WithOrbitals(
-                owned, hamiltonian,
-                ArraySizeAdd(external_payload, functional.MetadataBytes()),
-                consume_orbitals, reference_orbitals);
+            return Base::WithOrbitals(owned, hamiltonian,
+                                      functional.MetadataBytes(),
+                                      consume_orbitals, reference_orbitals);
           };
+          auto jk_context = outer ? outer->Local(execution)
+                                  : ExecutionContext(*runtime, execution);
           const auto report = [&] {
             if constexpr (!std::same_as<Prepare, std::nullptr_t>) {
               // A custom provider must receive the same weighted physical
               // model as core/identity preparation, including staging terms.
               if constexpr (!std::same_as<Model, std::nullptr_t>) {
-                return prepare(owned, request, algorithm, hamiltonian, context,
-                               std::size_t{1}, execute);
+                return prepare(owned, request, algorithm, hamiltonian,
+                               jk_context, std::size_t{1}, execute);
               } else {
                 return prepare(owned, request, algorithm,
-                               RkbHamiltonian<physical>{}, context,
+                               RkbHamiltonian<physical>{}, jk_context,
                                std::size_t{1}, execute);
               }
             } else {
-              return hamiltonian.WithJK(owned, request, algorithm, context,
+              return hamiltonian.WithJK(owned, request, algorithm, jk_context,
                                         std::size_t{1}, execute);
             }
           }();
           ArrayRequire(consumed == 1 && completed, ArrayErrorCode::kLayout);
+          jk_context.Close();
           context.Close();
-          runtime.Shutdown();
+          if (runtime) {
+            runtime->Shutdown();
+          }
           return report;
-        },
-        point_definition);
-    latest_result_ = result;
+        });
+    if (!prepared) {
+      latest_result_ = result;
+    }
     return result;
   }
 
@@ -758,10 +977,9 @@ inline DiracElectronicSpace ElectronicOrbitalsInto(
   RkbSCFOrbitals::ValidateFrame(frame);
   ArrayRequire(
       result.Channels() == 1 && result.Report().rank == n &&
-          !coefficients.IsDistributed() && !coefficients.IsConjugated() &&
-          coefficients.shape()[0] == n && coefficients.shape()[1] == count &&
-          energies.size() == count && occupations.size() == count &&
-          columns.size() == count,
+          !coefficients.IsConjugated() && coefficients.shape()[0] == n &&
+          coefficients.shape()[1] == count && energies.size() == count &&
+          occupations.size() == count && columns.size() == count,
       ArrayErrorCode::kShape);
   const NDArray<double, 1> energy_output(energies, {count}),
       occupation_output(occupations, {count});

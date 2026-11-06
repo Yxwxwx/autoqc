@@ -86,8 +86,7 @@ void SymmetryBasisCheckStorage(
     NDArray<std::complex<double>, 2> output,
     const std::array<std::span<std::byte>, count>& buffers) {
   ArrayCheckOutput(output);
-  ArrayRequire(!output.IsDistributed() && !output.IsConjugated(),
-               ArrayErrorCode::kLayout);
+  ArrayRequire(!output.IsConjugated(), ArrayErrorCode::kLayout);
   ArrayCheckScratch(std::span(&action, 1), output);
   for (std::size_t i = 0; i < count; ++i) {
     ArrayCheckScratch(buffers[i], output);
@@ -381,9 +380,7 @@ SymmetryEighReport SymmetryEighInto(
   const auto n = labels.size();
   CheckSymmetryBasisLabels<Group>(labels);
   const auto size = Eigen::Workspace(labels);
-  ArrayRequire(!matrix.IsDistributed() && !vectors.IsDistributed() &&
-                   !values.IsDistributed() && !vectors.IsConjugated(),
-               ArrayErrorCode::kLayout);
+  ArrayRequire(!vectors.IsConjugated(), ArrayErrorCode::kLayout);
   ArrayRequire(matrix.shape()[0] == n && matrix.shape()[1] == n &&
                    vectors.shape()[0] == n && vectors.shape()[1] == n &&
                    values.Size() == n,
@@ -477,9 +474,6 @@ SymmetryMetricReport SymmetryMetricInto(
                    labels.size() == n && output_labels.size() == n &&
                    spectrum.Size() == n,
                ArrayErrorCode::kShape);
-  ArrayRequire(!basis.IsDistributed() && !metric.IsDistributed() &&
-                   !spectrum.IsDistributed(),
-               ArrayErrorCode::kLayout);
   const auto needed = SymmetryMetricWorkspace<Group, Eigen>(labels);
   ArrayCheckOutput(output, basis, metric, spectrum);
   ArrayCheckOutput(spectrum, basis, metric);
@@ -725,9 +719,9 @@ SymmetryKramersBasisReport SymmetryKramersBasisInto(
   const auto needed = SymmetryKramersBasisWorkspace<Group>(n, labels);
   ArrayRequire(theta.Dimension() == n && theta.SquareSign() == -1,
                ArrayErrorCode::kLayout);
-  ArrayRequire(!basis.IsDistributed() && basis.shape()[0] == n &&
-                   basis.shape()[1] == rank && output.shape()[0] == n &&
-                   output.shape()[1] == rank && order.size() == rank,
+  ArrayRequire(basis.shape()[0] == n && basis.shape()[1] == rank &&
+                   output.shape()[0] == n && output.shape()[1] == rank &&
+                   order.size() == rank,
                ArrayErrorCode::kShape);
   ArrayRequire(n <= BlasCapabilities::kIntegerLimit &&
                    rank <= BlasCapabilities::kIntegerLimit,

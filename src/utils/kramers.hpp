@@ -41,10 +41,9 @@ inline KramersSubspaceReport KramersSubspaceDefect(
     std::span<std::complex<double>> scratch) {
   using C = std::complex<double>;
   const auto n = basis.shape()[0], rank = basis.shape()[1];
-  ArrayRequire(!basis.IsDistributed() && !dual.IsDistributed() &&
-                   dual.shape()[0] == n && dual.shape()[1] == rank &&
-                   order.size() == n,
-               ArrayErrorCode::kShape);
+  ArrayRequire(
+      dual.shape()[0] == n && dual.shape()[1] == rank && order.size() == n,
+      ArrayErrorCode::kShape);
   const auto needed = KramersSubspaceWorkspace(n, rank);
   ArrayRequire(scratch.size() >= needed, ArrayErrorCode::kWorkspace);
   scratch = scratch.first(needed);
@@ -158,7 +157,6 @@ inline KramersEigenWorkspaceSize KramersEighWorkspace(
 // Validate the full paired representation, including the normally unused half.
 inline void KramersCheckHermitian(NDArray<const std::complex<double>, 2> input,
                                   double relative_tolerance) {
-  ArrayRequire(!input.IsDistributed(), ArrayErrorCode::kLayout);
   const auto dimension = input.shape()[0], half = dimension / 2;
   ArrayRequire(input.shape()[1] == dimension && dimension % 2 == 0);
   ArrayRequire(std::isfinite(relative_tolerance) && relative_tolerance >= 0,
@@ -176,8 +174,9 @@ inline void KramersCheckHermitian(NDArray<const std::complex<double>, 2> input,
     const auto scaled = [&](std::size_t i, std::size_t j) {
       return input.At({i, j}) / scale;
     };
+    // Swapping i/j only negates and conjugates the same Hermitian defect.
     for (std::size_t i = 0; i < dimension; ++i) {
-      for (std::size_t j = 0; j < dimension; ++j) {
+      for (std::size_t j = 0; j <= i; ++j) {
         ArrayRequire(std::abs(scaled(i, j) - std::conj(scaled(j, i))) <=
                          relative_tolerance,
                      ArrayErrorCode::kNumeric);
@@ -208,9 +207,7 @@ inline int KramersEighInto(
     LapackWorkspace<std::complex<double>> workspace,
     std::size_t byte_limit = kMaxAllocation,
     double relative_tolerance = 512 * std::numeric_limits<double>::epsilon()) {
-  ArrayRequire(!input.IsDistributed() && !values.IsDistributed() &&
-                   !vectors.IsDistributed() && !vectors.IsConjugated(),
-               ArrayErrorCode::kLayout);
+  ArrayRequire(!vectors.IsConjugated(), ArrayErrorCode::kLayout);
   const auto dimension = input.shape()[0], half = dimension / 2;
   ArrayRequire(input.shape()[1] == dimension && values.Size() == half &&
                vectors.shape()[0] == dimension &&
@@ -284,9 +281,7 @@ inline KramersEigenReport KramersMetricInto(
     double relative_tolerance = 512 * std::numeric_limits<double>::epsilon()) {
   using Complex = std::complex<double>;
   const auto dimension = overlap.shape()[0], half = dimension / 2;
-  ArrayRequire(!overlap.IsDistributed() && !transform.IsDistributed() &&
-                   !transform.IsConjugated(),
-               ArrayErrorCode::kLayout);
+  ArrayRequire(!transform.IsConjugated(), ArrayErrorCode::kLayout);
   ArrayRequire(overlap.shape()[1] == dimension &&
                transform.shape()[0] == dimension &&
                transform.shape()[1] == dimension);
@@ -350,10 +345,7 @@ inline KramersEigenReport KramersGeneralizedEighInto(
     double relative_tolerance = 512 * std::numeric_limits<double>::epsilon()) {
   using Complex = std::complex<double>;
   const auto dimension = h.shape()[0], half = dimension / 2;
-  ArrayRequire(!h.IsDistributed() && !overlap.IsDistributed() &&
-                   !values.IsDistributed() && !vectors.IsDistributed() &&
-                   !vectors.IsConjugated(),
-               ArrayErrorCode::kLayout);
+  ArrayRequire(!vectors.IsConjugated(), ArrayErrorCode::kLayout);
   ArrayRequire(h.shape()[1] == dimension && overlap.shape()[0] == dimension &&
                overlap.shape()[1] == dimension && values.Size() == half &&
                vectors.shape()[0] == dimension &&

@@ -57,9 +57,7 @@ class OrbitalProjectionWorkspace {
                           NDArray<const T, 2> source, NDArray<T, 2> output,
                           bool normalize = false, double cutoff = 1e-10) {
     const auto columns = source.shape()[1];
-    ArrayRequire(!metric.IsDistributed() && !cross.IsDistributed() &&
-                     !source.IsDistributed() && !output.IsDistributed() &&
-                     !output.IsConjugated() && metric.shape()[0] == n_ &&
+    ArrayRequire(!output.IsConjugated() && metric.shape()[0] == n_ &&
                      metric.shape()[1] == n_ && cross.shape()[0] == n_ &&
                      cross.shape()[1] == m_ && source.shape()[0] == m_ &&
                      columns <= capacity_ && output.shape()[0] == n_ &&
@@ -297,9 +295,8 @@ class MetricProjectorWorkspace {
 
   void ValidateOutput(NDArray<T, 2> output, std::size_t columns,
                       NDArray<const T, 2> metric, NDArray<const T, 2> targets) {
-    ArrayRequire(!metric.IsDistributed() && !targets.IsDistributed() &&
-                     !output.IsDistributed() && !output.IsConjugated() &&
-                     output.shape()[0] == n_ && output.shape()[1] == columns,
+    ArrayRequire(!output.IsConjugated() && output.shape()[0] == n_ &&
+                     output.shape()[1] == columns,
                  ArrayErrorCode::kShape);
     ArrayCheckOutput(output, metric, targets);
     ArrayCheckScratch(numeric_.Span(), metric, targets, output);
@@ -339,8 +336,7 @@ class MetricProjectorWorkspace {
     if constexpr (scoped) {
       const auto electronic = space->coefficients;
       const auto k = electronic.shape()[1];
-      ArrayRequire(!electronic.IsDistributed() && electronic.shape()[0] == n_ &&
-                       k > 0 && k <= n_ / 2,
+      ArrayRequire(electronic.shape()[0] == n_ && k > 0 && k <= n_ / 2,
                    ArrayErrorCode::kShape);
       CheckFinite(electronic);
       // Whitening is complete; its scalar scratch can pack any affine E.
@@ -586,8 +582,7 @@ class MetricProjector {
                NDArray<T, 2> output, std::span<T> scratch) const {
     const auto n = frame_.dimension, columns = coefficients.shape()[1];
     ArrayRequire(frame == frame_, ArrayErrorCode::kLayout);
-    ArrayRequire(!coefficients.IsDistributed() && !output.IsDistributed() &&
-                     !output.IsConjugated() && coefficients.shape()[0] == n &&
+    ArrayRequire(!output.IsConjugated() && coefficients.shape()[0] == n &&
                      output.shape()[0] == (weights ? columns : n) &&
                      output.shape()[1] == columns,
                  ArrayErrorCode::kShape);

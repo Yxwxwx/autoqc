@@ -22,6 +22,7 @@
 
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
+#include "utils/threading.hpp"
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -32,15 +33,6 @@
 
 namespace autoqc {
 
-enum class ExecutionMode : std::uint8_t { kSerial, kOuterParallel, kInnerBlas };
-enum class LocalSchedule : std::uint8_t { kStatic, kDynamic };
-struct ExecutionPolicy {
-  int max_threads = 1;
-  ExecutionMode mode = ExecutionMode::kSerial;
-  LocalSchedule schedule = LocalSchedule::kStatic;
-  BlasCapabilities blas = ConfiguredBlasCapabilities();
-  std::size_t transfer_bytes = std::size_t{64} * 1024;
-};
 struct RuntimeCapabilities {
   bool mpi = false;
   bool openmp = false;
@@ -52,13 +44,29 @@ struct RuntimeCapabilities {
   BlasCapabilities blas = ConfiguredBlasCapabilities();
 };
 
+// Explicit node admission, not CPU affinity. Shared-node ranks must partition
+// a caller-provided node thread/memory budget before preparing numerical work.
+struct MpiTopology {
+  int max_ranks_per_node = 1;
+  int node_threads = 0;
+  std::size_t node_memory_bytes = 0;
+};
+struct RuntimeOptions {
+  bool use_mpi = false;
+  MpiTopology topology{};
+};
+
 // Initialization and Shutdown are explicit. An owning Runtime must be shut
 // down after every context/file closes; its destructor never calls MPI.
 class Runtime {
  public:
   explicit Runtime(bool use_mpi = false, int* argc = nullptr,
                    char*** argv = nullptr)
-      : thread_(std::this_thread::get_id()) {
+      : Runtime(RuntimeOptions{.use_mpi = use_mpi}, argc, argv) {}
+  explicit Runtime(RuntimeOptions options, int* argc = nullptr,
+                   char*** argv = nullptr)
+      : thread_(std::this_thread::get_id()), options_(options) {
+    const bool use_mpi = options.use_mpi;
 #ifdef _OPENMP
     ArrayRequire(omp_get_level() == 0, ArrayErrorCode::kThread);
     capabilities_.openmp = true;
@@ -178,6 +186,7 @@ class Runtime {
   }
   std::thread::id thread_;
   RuntimeCapabilities capabilities_;
+  RuntimeOptions options_;
   std::size_t contexts_ = 0;
   bool active_ = true, owns_mpi_ = false, executing_ = false,
        validating_ = false;
@@ -286,7 +295,9 @@ class ExecutionContext {
     kMax,
     kDuplicate,
     kSplit,
-    kMaxCount
+    kMaxCount,
+    kSumSpan,
+    kReduceSum
   };
 
  public:
@@ -298,6 +309,7 @@ class ExecutionContext {
       : runtime_(&runtime),
         thread_(std::this_thread::get_id()),
         policy_(policy),
+        topology_(runtime.options_.topology),
         scratch_(scratch),
         bytes_per_worker_(bytes_per_worker) {
     ArrayRequire(!runtime.validating_, ArrayErrorCode::kThread);
@@ -322,8 +334,10 @@ class ExecutionContext {
   }
 #if defined(AUTOQC_USE_MPI)
   // Collective expert boundary: borrow and check an initialized group.
-  explicit ExecutionContext(MPI_Comm communicator)
-      : thread_(std::this_thread::get_id()), communicator_(communicator) {
+  explicit ExecutionContext(MPI_Comm communicator, MpiTopology topology = {})
+      : thread_(std::this_thread::get_id()),
+        topology_(topology),
+        communicator_(communicator) {
     int initialized = 0, finalized = 0, main = 0;
     Check(MPI_Initialized(&initialized));
     Check(MPI_Finalized(&finalized));
@@ -332,7 +346,11 @@ class ExecutionContext {
     CheckThread();
     Check(MPI_Is_thread_main(&main));
     ArrayRequire(main != 0, ArrayErrorCode::kThread);
+    int provided = 0;
+    Check(MPI_Query_thread(&provided));
+    ArrayRequire(provided >= MPI_THREAD_FUNNELED, ArrayErrorCode::kThread);
     BindCommunicator();
+    Validate([&] { ValidatePolicy(); });
   }
   MPI_Comm Communicator() const noexcept {
     return communicator_;
@@ -351,6 +369,25 @@ class ExecutionContext {
   }
   int Size() const noexcept {
     return size_;
+  }
+  int NodeRank() const noexcept {
+    return node_rank_;
+  }
+  int NodeSize() const noexcept {
+    return node_size_;
+  }
+  int ThreadLimit() const noexcept {
+    return thread_limit_;
+  }
+  std::size_t MemoryLimit() const noexcept {
+    return memory_limit_;
+  }
+  // Local, even while other ranks wait in a calculation collective. Borrows
+  // the same Runtime and admission limits; never duplicates a communicator.
+  ExecutionContext Local(ExecutionPolicy policy = {},
+                         std::span<std::byte> scratch = {},
+                         std::size_t bytes_per_worker = 0) {
+    return ExecutionContext(*this, policy, scratch, bytes_per_worker);
   }
   const ExecutionPolicy& Policy() const noexcept {
     return policy_;
@@ -505,16 +542,16 @@ class ExecutionContext {
                                           std::memory_order_relaxed)) {
       }
     };
+    const auto threading = ThreadingFor(policy_);
     const auto start = std::chrono::steady_clock::now();
     executing_ = true;
     if (runtime_) {
       runtime_->executing_ = true;
     }
-    if (policy_.mode == ExecutionMode::kOuterParallel &&
-        policy_.max_threads > 1) {
+    if (threading.outer_threads > 1) {
 #ifdef _OPENMP
       const int threads = static_cast<int>(
-          std::min(count, static_cast<std::size_t>(policy_.max_threads)));
+          std::min(count, static_cast<std::size_t>(threading.outer_threads)));
 #pragma omp parallel num_threads(threads)
       {
         const int worker = omp_get_thread_num();
@@ -524,12 +561,12 @@ class ExecutionContext {
           stats_.actual_threads = omp_get_num_threads();
         }
         if (policy_.schedule == LocalSchedule::kDynamic) {
-#pragma omp for schedule(dynamic, 1)
+#pragma omp for schedule(dynamic, 1) nowait
           for (std::size_t i = 0; i < count; ++i) {
             invoke(i, worker, 1);
           }
         } else {
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
           for (std::size_t i = 0; i < count; ++i) {
             invoke(i, worker, 1);
           }
@@ -537,8 +574,7 @@ class ExecutionContext {
       }
 #endif
     } else {
-      const int threads =
-          policy_.mode == ExecutionMode::kInnerBlas ? policy_.max_threads : 1;
+      const int threads = threading.blas_threads;
       BlasThreadScope scope(policy_.blas.local_thread_override ? threads : 0);
       stats_.actual_threads = 1;
       for (std::size_t i = 0; i < count; ++i) {
@@ -602,6 +638,19 @@ class ExecutionContext {
     }
 #endif
   }
+  // Collective, in-place contiguous buffers. Strided arrays pack explicitly.
+  template <MpiArrayScalar T, std::size_t extent = std::dynamic_extent>
+  void Sum(std::span<T, extent> values) const {
+    ReduceSpan<T>(values, values, -1, true);
+  }
+  // Only root supplies output. Exact root input/output alias is supported;
+  // non-root input is preserved. Partial overlap is rejected before writes.
+  template <MpiArrayScalar T, std::size_t extent = std::dynamic_extent,
+            std::size_t output_extent = std::dynamic_extent>
+  void ReduceSum(std::span<const T, extent> values,
+                 std::span<T, output_extent> output, int root) const {
+    ReduceSpan<T>(values, output, root, false);
+  }
   template <MpiArrayScalar T>
   T Sum(T value) const {
     return Reduce(value, false);
@@ -658,13 +707,34 @@ class ExecutionContext {
   }
 
  private:
+  ExecutionContext(ExecutionContext& parent, ExecutionPolicy policy,
+                   std::span<std::byte> scratch, std::size_t bytes_per_worker)
+      : runtime_(parent.runtime_),
+        thread_(std::this_thread::get_id()),
+        policy_(policy),
+        topology_(parent.topology_),
+        scratch_(scratch),
+        bytes_per_worker_(bytes_per_worker),
+        thread_limit_(parent.thread_limit_),
+        memory_limit_(parent.memory_limit_) {
+    ArrayRequire(!parent.validating_ && (!runtime_ || !runtime_->validating_),
+                 ArrayErrorCode::kThread);
+    parent.CheckThread();
+    ValidatePolicy();
+    if (runtime_) {
+      ++runtime_->contexts_;
+    }
+  }
   ExecutionContext(ExecutionContext& parent, bool split, int color, int key,
                    std::span<std::byte> scratch, std::size_t bytes_per_worker)
       : runtime_(parent.runtime_),
         thread_(std::this_thread::get_id()),
         policy_(parent.policy_),
+        topology_(parent.topology_),
         scratch_(scratch),
-        bytes_per_worker_(bytes_per_worker) {
+        bytes_per_worker_(bytes_per_worker),
+        thread_limit_(parent.thread_limit_),
+        memory_limit_(parent.memory_limit_) {
     parent.Enter(split ? Protocol::kSplit : Protocol::kDuplicate);
     parent.Validate([&] {
       ArrayRequire(!split || color >= 0, ArrayErrorCode::kBounds);
@@ -680,7 +750,13 @@ class ExecutionContext {
       }
       owns_communicator_ = true;
       Call(MPI_Comm_set_errhandler(communicator_, MPI_ERRORS_RETURN));
-      BindCommunicator();
+      try {
+        BindCommunicator();
+      } catch (...) {
+        Call(MPI_Comm_free(&communicator_));
+        owns_communicator_ = false;
+        throw;
+      }
     }
 #else
     (void)key;
@@ -709,27 +785,78 @@ class ExecutionContext {
 #endif
     return value;
   }
+  template <MpiArrayScalar T>
+  void ReduceSpan(std::span<const T> input, std::span<T> output, int root,
+                  bool all) const {
+    Enter(all ? Protocol::kSumSpan : Protocol::kReduceSum);
+    Equal(std::array<std::uint64_t, 4>{input.size(), ArrayMpiTypeTag<T>(),
+                                       static_cast<std::uint64_t>(root),
+                                       policy_.transfer_bytes});
+    ValidatePhase([&] {
+      ArrayRequire((all ? root == -1 : root >= 0 && root < size_),
+                   ArrayErrorCode::kBounds);
+      const bool receiving = root == -1 || rank_ == root;
+      ArrayRequire(output.size() == (receiving ? input.size() : 0),
+                   ArrayErrorCode::kShape);
+      const auto bytes = ArrayMultiply(input.size(), sizeof(T));
+      ArrayRequire(policy_.transfer_bytes >= sizeof(T),
+                   ArrayErrorCode::kWorkspace);
+      ArrayRequire(
+          !receiving || input.data() == output.data() ||
+              !ArrayRangesOverlap(input.data(), bytes, output.data(), bytes),
+          ArrayErrorCode::kAliasing);
+    });
+#if defined(AUTOQC_USE_MPI)
+    if (size_ > 1) {
+      const auto start = std::chrono::steady_clock::now();
+      for (std::size_t base = 0; base < input.size();) {
+        const int count = ArrayMpiCount(input.size() - base,
+                                        policy_.transfer_bytes / sizeof(T));
+        auto* destination = output.empty() ? nullptr : output.data() + base;
+        const void* source = input.data() + base;
+        if (destination == source) {
+          source = MPI_IN_PLACE;
+        }
+        if (root == -1) {
+          Call(MPI_Allreduce(source, destination, count, ArrayMpiType<T>(),
+                             MPI_SUM, communicator_));
+        } else {
+          Call(MPI_Reduce(source, destination, count, ArrayMpiType<T>(),
+                          MPI_SUM, root, communicator_));
+        }
+        ++stats_.messages;
+        base += static_cast<std::size_t>(count);
+      }
+      stats_.communication_seconds +=
+          std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                        start)
+              .count();
+      return;
+    }
+#endif
+    if (input.data() != output.data()) {
+      std::ranges::copy(input, output.begin());
+    }
+  }
   void ValidatePolicy() {
+    ArrayRequire(
+        topology_.max_ranks_per_node > 0 && topology_.node_threads >= 0 &&
+            topology_.node_memory_bytes <= kMaxAllocation &&
+            (topology_.max_ranks_per_node == 1 ||
+             (topology_.node_threads > 0 && topology_.node_memory_bytes > 0)),
+        ArrayErrorCode::kTopology);
+    ArrayRequire(policy_.max_threads <= thread_limit_,
+                 ArrayErrorCode::kTopology);
     ArrayRequire(policy_.mode <= ExecutionMode::kInnerBlas &&
                      policy_.schedule <= LocalSchedule::kDynamic &&
                      policy_.max_threads > 0 && policy_.transfer_bytes > 0,
                  ArrayErrorCode::kThread);
     ArrayRequire(BlasCapabilitiesCompatible(policy_.blas),
                  ArrayErrorCode::kBackend);
-    const int blas_threads =
-        policy_.mode == ExecutionMode::kInnerBlas ? policy_.max_threads : 1;
-    ArrayRequire(policy_.blas.SupportsThreads(blas_threads),
-                 ArrayErrorCode::kBackend);
-    if (policy_.mode == ExecutionMode::kOuterParallel &&
-        policy_.max_threads > 1) {
-#ifndef _OPENMP
-      throw ArrayError(ArrayErrorCode::kBackend);
-#endif
-      ArrayRequire(policy_.blas.concurrent_calls == BlasSupport::kSupported,
-                   ArrayErrorCode::kBackend);
-    }
+    ThreadingFor(policy_).Validate(policy_.blas, policy_.max_threads);
     const auto bytes = WorkerScratchBytes(policy_, bytes_per_worker_);
-    ArrayRequire(scratch_.size() >= bytes, ArrayErrorCode::kWorkspace);
+    ArrayRequire(scratch_.size() >= bytes && bytes <= memory_limit_,
+                 ArrayErrorCode::kWorkspace);
     if (bytes) {
       ArrayRequire(reinterpret_cast<std::uintptr_t>(scratch_.data()) %
                            kDefaultAlignment ==
@@ -807,20 +934,22 @@ class ExecutionContext {
 #if defined(AUTOQC_USE_MPI)
     if (size_ > 1) {
       const auto start = std::chrono::steady_clock::now();
-      std::array<std::uint64_t, 32> low{}, high{};
-      Call(MPI_Allreduce(values.data(), low.data(),
-                         static_cast<int>(values.size()), MPI_UINT64_T, MPI_MIN,
-                         communicator_));
-      Call(MPI_Allreduce(values.data(), high.data(),
-                         static_cast<int>(values.size()), MPI_UINT64_T, MPI_MAX,
-                         communicator_));
-      stats_.protocol_calls += 2;
+      // Unsigned complement reverses order: min(~x) is ~max(x).
+      std::array<std::uint64_t, 64> bounds{};
+      for (std::size_t i = 0; i < values.size(); ++i) {
+        bounds[2 * i] = values[i];
+        bounds[2 * i + 1] = ~values[i];
+      }
+      Call(MPI_Allreduce(MPI_IN_PLACE, bounds.data(),
+                         static_cast<int>(2 * values.size()), MPI_UINT64_T,
+                         MPI_MIN, communicator_));
+      ++stats_.protocol_calls;
       stats_.protocol_seconds += std::chrono::duration<double>(
                                      std::chrono::steady_clock::now() - start)
                                      .count();
-      ArrayRequire(std::equal(
-          low.begin(), low.begin() + static_cast<std::ptrdiff_t>(values.size()),
-          high.begin()));
+      for (std::size_t i = 0; i < values.size(); ++i) {
+        ArrayRequire(bounds[2 * i] == ~bounds[2 * i + 1]);
+      }
     }
 #else
     (void)values;
@@ -833,16 +962,29 @@ class ExecutionContext {
     ArrayRequire(!inter, ArrayErrorCode::kCommunication);
     Call(MPI_Comm_rank(communicator_, &rank_));
     Call(MPI_Comm_size(communicator_, &size_));
+    Equal(std::array<std::uint64_t, 3>{
+        static_cast<std::uint64_t>(topology_.max_ranks_per_node),
+        static_cast<std::uint64_t>(topology_.node_threads),
+        topology_.node_memory_bytes});
     if (size_ > 1) {
       MPI_Comm node = MPI_COMM_NULL;
-      Call(MPI_Comm_split_type(communicator_, MPI_COMM_TYPE_SHARED, 0,
+      Call(MPI_Comm_split_type(communicator_, MPI_COMM_TYPE_SHARED, rank_,
                                MPI_INFO_NULL, &node));
-      int local_size = 0;
-      Call(MPI_Comm_size(node, &local_size));
+      Call(MPI_Comm_rank(node, &node_rank_));
+      Call(MPI_Comm_size(node, &node_size_));
       Call(MPI_Comm_free(&node));
-      Coordinate(local_size == 1
-                     ? 0
-                     : static_cast<int>(ArrayErrorCode::kTopology) + 1);
+    }
+    Coordinate(node_size_ <= topology_.max_ranks_per_node
+                   ? 0
+                   : static_cast<int>(ArrayErrorCode::kTopology) + 1);
+    if (topology_.node_threads > 0) {
+      thread_limit_ =
+          std::min(thread_limit_, topology_.node_threads / node_size_);
+    }
+    if (topology_.node_memory_bytes > 0) {
+      memory_limit_ =
+          std::min(memory_limit_, topology_.node_memory_bytes /
+                                      static_cast<std::size_t>(node_size_));
     }
   }
   void Call(int status) const {
@@ -861,12 +1003,15 @@ class ExecutionContext {
   Runtime* runtime_ = nullptr;
   std::thread::id thread_;
   ExecutionPolicy policy_;
+  MpiTopology topology_;
   std::span<std::byte> scratch_;
   std::size_t bytes_per_worker_ = 0, worker_stride_ = 0;
   std::size_t resources_ = 0;
   mutable std::uint64_t epoch_ = 0;
   mutable bool validating_ = false;
-  int rank_ = 0, size_ = 1;
+  int rank_ = 0, size_ = 1, node_rank_ = 0, node_size_ = 1;
+  int thread_limit_ = std::numeric_limits<int>::max();
+  std::size_t memory_limit_ = kMaxAllocation;
   bool active_ = true, executing_ = false, owns_communicator_ = false;
   mutable ExecutionStats stats_;
 #if defined(AUTOQC_USE_MPI)

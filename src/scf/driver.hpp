@@ -18,6 +18,7 @@
 #include "hamiltonian.hpp"
 #include "mol/gto_types.hpp"
 #include "mol/mole_builder.hpp"
+#include "scf/collective.hpp"
 #include "scf/functional.hpp"
 #include "scf/guess.hpp"
 #include "scf/iteration.hpp"
@@ -276,14 +277,22 @@ class HartreeFock : public SCFIndependentOrbitals {
   template <class... OneBody>
   auto Stability(SCFStabilityOptions options,
                  const OneBody&... hamiltonian) const;
+  auto Stability(ExecutionContext& context) const;
+  template <class... OneBody>
+  auto Stability(ExecutionContext& context, SCFStabilityOptions options,
+                 const OneBody&... hamiltonian) const;
+  auto StableOPT(ExecutionContext& context);
+  template <class... OneBody>
+  auto StableOPT(ExecutionContext& context, SCFStableOPTOptions options,
+                 const OneBody&... hamiltonian);
   auto StableOPT();
   template <class... OneBody>
   auto StableOPT(SCFStableOPTOptions options, const OneBody&... hamiltonian);
 
  private:
   template <class Observe, class... OneBody>
-  auto StableOPTObserved(SCFStableOPTOptions options, const Observe& observe,
-                         const OneBody&... hamiltonian);
+  auto StableOPTObserved(ExecutionContext* context, SCFStableOPTOptions options,
+                         const Observe& observe, const OneBody&... hamiltonian);
 
  public:
   template <class Target>
@@ -322,6 +331,76 @@ class HartreeFock : public SCFIndependentOrbitals {
         (SCFConstraintRelease<Derived, Target, OneBody> || ...))
   auto StableOPT(Target& target, SCFStableOPTOptions options,
                  const OneBody&... hamiltonian) const;
+  template <class Target>
+    requires(SCFReferenceTransitionFor<Derived, Target>() ==
+             SCFReferenceTransition::kOppositeSpin)
+  auto StableOPT(ExecutionContext& context, Target& target) const;
+  template <class Target, class... OneBody>
+    requires(SCFReferenceTransitionFor<Derived, Target>() ==
+             SCFReferenceTransition::kOppositeSpin)
+  auto StableOPT(ExecutionContext& context, Target& target,
+                 SCFStableOPTOptions options,
+                 const OneBody&... hamiltonian) const;
+  template <class Target>
+    requires(SCFReferenceTransitionFor<Derived, Target>() ==
+             SCFReferenceTransition::kOppositeSpin)
+  auto Stability(ExecutionContext& context, const Target& target) const;
+  template <class Target, class... OneBody>
+    requires(SCFReferenceTransitionFor<Derived, Target>() ==
+             SCFReferenceTransition::kOppositeSpin)
+  auto Stability(ExecutionContext& context, const Target& target,
+                 SCFStabilityOptions options,
+                 const OneBody&... hamiltonian) const;
+  template <class Target>
+    requires(SCFReferenceEmbedding<Derived, Target>())
+  auto Stability(ExecutionContext& context, const Target& target) const;
+  template <class Target, class... OneBody>
+    requires(
+        SCFReferenceEmbedding<Derived, Target, sizeof...(OneBody) == 1>() ||
+        (SCFConstraintRelease<Derived, Target, OneBody> || ...))
+  auto Stability(ExecutionContext& context, const Target& target,
+                 SCFStabilityOptions options,
+                 const OneBody&... hamiltonian) const;
+  template <class Target>
+    requires(SCFReferenceEmbedding<Derived, Target>())
+  auto StableOPT(ExecutionContext& context, Target& target) const;
+  template <class Target, class... OneBody>
+    requires(
+        SCFReferenceEmbedding<Derived, Target, sizeof...(OneBody) == 1>() ||
+        (SCFConstraintRelease<Derived, Target, OneBody> || ...))
+  auto StableOPT(ExecutionContext& context, Target& target,
+                 SCFStableOPTOptions options,
+                 const OneBody&... hamiltonian) const;
+
+ private:
+  template <class Target, class... OneBody>
+    requires(SCFReferenceTransitionFor<Derived, Target>() ==
+             SCFReferenceTransition::kOppositeSpin)
+  auto StableOPTTarget(ExecutionContext* context, Target& target,
+                       SCFStableOPTOptions options,
+                       const OneBody&... hamiltonian) const;
+  template <class Target, class... OneBody>
+    requires(SCFReferenceTransitionFor<Derived, Target>() ==
+             SCFReferenceTransition::kOppositeSpin)
+  auto StabilityTarget(ExecutionContext* context, const Target& target,
+                       SCFStabilityOptions options,
+                       const OneBody&... hamiltonian) const;
+  template <class Target, class... OneBody>
+    requires(
+        SCFReferenceEmbedding<Derived, Target, sizeof...(OneBody) == 1>() ||
+        (SCFConstraintRelease<Derived, Target, OneBody> || ...))
+  auto StabilityTarget(ExecutionContext* context, const Target& target,
+                       SCFStabilityOptions options,
+                       const OneBody&... hamiltonian) const;
+  template <class Target, class... OneBody>
+    requires(
+        SCFReferenceEmbedding<Derived, Target, sizeof...(OneBody) == 1>() ||
+        (SCFConstraintRelease<Derived, Target, OneBody> || ...))
+  auto StableOPTTarget(ExecutionContext* context, Target& target,
+                       SCFStableOPTOptions options,
+                       const OneBody&... hamiltonian) const;
+
+ public:
   Derived& WithOptions(SCFOptions options) {
     Derived::ValidateOptions(options);
     options_ = options;
@@ -339,6 +418,14 @@ class HartreeFock : public SCFIndependentOrbitals {
   }
   Derived& WithJK(JKAlgorithm algorithm) {
     algorithm_ = algorithm;
+    return static_cast<Derived&>(*this);
+  }
+  // Preparation stays serial; JK and diagnostics share this local thread
+  // budget.
+  Derived& WithExecution(ExecutionPolicy policy) {
+    ArrayRequire(policy.mode <= ExecutionMode::kOuterParallel,
+                 ArrayErrorCode::kThread);
+    execution_ = policy;
     return static_cast<Derived&>(*this);
   }
   Derived& WithBackend(GtoBackend backend) {
@@ -648,12 +735,18 @@ class HartreeFock : public SCFIndependentOrbitals {
                                      SCFBackendSpace<Derived>, RequestedSpace>;
     if constexpr (channel == SCFStabilityChannel::kRHFSpinBreaking) {
       if constexpr (requires { typename Derived::SpinBreakingResponse; }) {
-        return consume(typename Derived::SpinBreakingResponse(frame, jk),
-                       remaining);
+        if constexpr (std::same_as<typename Derived::SpinBreakingResponse,
+                                   SCFClosedShellSpinResponse>) {
+          return consume(SCFClosedShellSpinResponseFor<JK>(frame, jk),
+                         remaining);
+        } else {
+          return consume(typename Derived::SpinBreakingResponse(frame, jk),
+                         remaining);
+        }
       } else {
         static_assert(
             SCFReferenceIs<Derived, ClosedShell, SpatialAo, double>());
-        return consume(SCFClosedShellSpinResponse(frame, jk), remaining);
+        return consume(SCFClosedShellSpinResponseFor<JK>(frame, jk), remaining);
       }
     } else {
       const SCFJKPotential<typename Derived::WaveFunctionType, Space, JK>
@@ -691,7 +784,7 @@ class HartreeFock : public SCFIndependentOrbitals {
     const auto available = limit - reference.Bytes();
     const auto allocator = owned.GetAllocator();
     Runtime runtime;
-    ExecutionContext context(runtime);
+    ExecutionContext context(runtime, execution_);
     GtoRequest request(
         backend_, GtoOperator::kCoulomb,
         IntegralFrameFor(owned.View(), hamiltonian).representation);
@@ -700,8 +793,11 @@ class HartreeFock : public SCFIndependentOrbitals {
         owned.View(), request, algorithm_, Derived::IntegralStorage(),
         allocator, context, available);
     constexpr auto rhs = Derived::kJKChannels;
-    JKWorkspace<typename Derived::IntegralScalar, Scalar> jk(plan, rhs,
-                                                             allocator);
+    JKWorkspace<typename Derived::IntegralScalar, Scalar> jk(
+        plan, rhs, allocator,
+        JKContractionPolicy(algorithm_, Derived::IntegralStorage(), rhs,
+                            context.Policy()),
+        JKIntegralOrder::kNative, &context);
     const auto count =
         ArrayMultiply(plan.Frame().dimension, plan.Frame().dimension);
     const auto elements = channel == SCFStabilityChannel::kInternal
@@ -713,7 +809,11 @@ class HartreeFock : public SCFIndependentOrbitals {
                         ArraySizeAdd(jk.ExternalPayloadBytes(),
                                      ArrayMultiply(elements, sizeof(Scalar))));
     ArrayRequire(used <= available, ArrayErrorCode::kWorkspace);
+    const auto owner = owned.ResourceOwner();
+    const auto external =
+        owner->ReserveExternalBytes(jk.ExternalPayloadBytes());
     auto values = GtoAllocate<Scalar>(allocator, elements);
+    const auto remaining = std::min(available - used, owner->AvailableBytes());
     const auto run_response = [&]() {
       if constexpr (requires { hamiltonian.CoulombScale(); }) {
         const auto scale = hamiltonian.CoulombScale();
@@ -723,12 +823,11 @@ class HartreeFock : public SCFIndependentOrbitals {
         };
         return ConsumeResponse<channel, SCFModelSpace<Derived, OneBody>>(
             owned.View(), reference.Identity(), reference.Frame(), plan.Frame(),
-            jk, values.Span(), available - used, scaled_consume);
+            jk, values.Span(), remaining, scaled_consume);
       } else {
         return ConsumeResponse<channel, SCFModelSpace<Derived, OneBody>>(
             owned.View(), reference.Identity(), reference.Frame(), plan.Frame(),
-            jk, values.Span(), available - used,
-            std::forward<Consume>(consume));
+            jk, values.Span(), remaining, std::forward<Consume>(consume));
       }
     };
     if constexpr (std::is_void_v<decltype(run_response())>) {
@@ -742,12 +841,182 @@ class HartreeFock : public SCFIndependentOrbitals {
       return result;
     }
   }
+
+ protected:
+  // Same prepared task domain for SCF iterations and standalone responses.
+  // Only consume runs on root; every rank participates until it returns.
+  template <class OneBody, class Consume>
+  void WithCollectiveJK(ExecutionContext& context,
+                        const SCFResult<Scalar>& result,
+                        const AOFrame& integral_frame,
+                        const OneBody& hamiltonian, std::size_t limit,
+                        std::size_t other_live_bytes, Consume&& consume) const {
+    constexpr bool kRkb = [] {
+      if constexpr (requires { typename OneBody::Representation; }) {
+        return std::same_as<typename OneBody::Representation, Rkb4C>;
+      } else {
+        return false;
+      }
+    }();
+    std::size_t live_bytes = 0;
+    context.Validate([&] {
+      live_bytes = ArraySizeAdd(result.Bytes(), other_live_bytes);
+      ArrayRequire(live_bytes <= limit && limit <= context.MemoryLimit(),
+                   ArrayErrorCode::kWorkspace);
+    });
+    const auto available = limit - live_bytes;
+    const auto allocator = result.Molecule().GetAllocator();
+    auto local = context.Local(context.Policy());
+    GtoRequest request(backend_, GtoOperator::kCoulomb,
+                       integral_frame.representation);
+    request.memory_mode = GtoMemoryMode::kAllowExternal;
+    using Integral = typename Derived::IntegralScalar;
+    constexpr auto rhs = Derived::kJKChannels;
+    using Plan = std::conditional_t<kRkb, RkbJKPlan, JKPlan<Integral>>;
+    using Work =
+        std::conditional_t<kRkb, RkbJKWorkspace, JKWorkspace<Integral, Scalar>>;
+    const auto owner = result.Molecule().ResourceOwner();
+    std::optional<decltype(owner->ReserveExternalBytes(0))> external;
+    std::optional<Plan> plan;
+    std::optional<Work> work;
+    SCFCollectivePhase(context, [&] {
+      if constexpr (kRkb) {
+        constexpr auto physical = [] {
+          if constexpr (requires { OneBody::kDiracOptions; }) {
+            return OneBody::kDiracOptions;
+          } else {
+            return OneBody::kOptions;
+          }
+        }();
+        const auto coupling = [&] {
+          if constexpr (requires { hamiltonian.CouplingCoefficients(); }) {
+            return hamiltonian.CouplingCoefficients();
+          } else {
+            return std::array{1., 1.};
+          }
+        }();
+        plan.emplace(result.Molecule().View(), request, algorithm_,
+                     RkbHamiltonian<physical>{}, allocator, local, available,
+                     coupling[0], coupling[1]);
+        work.emplace(*plan, rhs, allocator,
+                     JKContractionPolicy(algorithm_, GtoSymmetry::kS1, rhs,
+                                         local.Policy()),
+                     &local);
+      } else {
+        plan.emplace(result.Molecule().View(), request, algorithm_,
+                     Derived::IntegralStorage(), allocator, local, available);
+        work.emplace(*plan, rhs, allocator,
+                     JKContractionPolicy(algorithm_, Derived::IntegralStorage(),
+                                         rhs, local.Policy()),
+                     JKIntegralOrder::kNative, &local);
+      }
+      external.emplace(
+          owner->ReserveExternalBytes(work->ExternalPayloadBytes()));
+    });
+    constexpr auto level = [] {
+      if constexpr (kRkb) {
+        return DiracCoulombLevel::kSSSS;
+      } else {
+        return nullptr;
+      }
+    }();
+    SCFJKService<Scalar, Work, level> service(
+        context, integral_frame, rhs, *work, allocator, limit, live_bytes);
+    service.Run(std::forward<Consume>(consume));
+    local.Close();
+  }
+
+  template <SCFStabilityChannel channel, class Consume, class OneBody>
+  void WithCollectiveResponse(ExecutionContext& context,
+                              const SCFResult<Scalar>& reference,
+                              Consume&& consume, std::size_t byte_limit,
+                              const OneBody& hamiltonian) const {
+    const auto& owned = reference.Molecule();
+    const auto limit =
+        std::min({byte_limit, owned.MaxMemoryBytes(),
+                  molecule_.MaxMemoryBytes(), context.MemoryLimit()});
+    std::optional<AOFrame> integral_frame;
+    context.Validate([&] {
+      ArrayRequire(reference.Report().converged, ArrayErrorCode::kNumeric);
+      integral_frame = IntegralFrameFor(owned.View(), hamiltonian);
+    });
+    std::array<std::uint64_t, BasisDigest{}.size() + 3> words{};
+    std::copy(reference.Identity().begin(), reference.Identity().end(),
+              words.begin());
+    words[BasisDigest{}.size()] = static_cast<std::uint64_t>(algorithm_);
+    words[BasisDigest{}.size() + 1] = static_cast<std::uint64_t>(backend_);
+    words[BasisDigest{}.size() + 2] = static_cast<std::uint64_t>(channel);
+    context.MatchWords(words);
+    WithCollectiveJK(
+        context, reference, *integral_frame, hamiltonian, limit, 0,
+        [&](auto& jk) {
+          const auto count = ArrayMultiply(integral_frame->dimension,
+                                           integral_frame->dimension);
+          const auto elements =
+              channel == SCFStabilityChannel::kInternal
+                  ? ArrayMultiply(2 * Derived::kJKChannels, count)
+                  : 0;
+          auto used = ArraySizeAdd(reference.Bytes(), jk.PreparedBytes());
+          used = ArraySizeAdd(used, ArrayMultiply(elements, sizeof(Scalar)));
+          ArrayRequire(used <= limit, ArrayErrorCode::kWorkspace);
+          auto values = GtoAllocate<Scalar>(owned.GetAllocator(), elements);
+          const auto apply = [&](const auto& response, std::size_t remaining) {
+            if constexpr (requires { hamiltonian.CoulombScale(); }) {
+              static_assert(
+                  std::is_void_v<decltype(consume(
+                      ScaledCoulombResponse{response,
+                                            hamiltonian.CoulombScale()},
+                      remaining))>,
+                  "collective response callbacks return void on root");
+              consume(
+                  ScaledCoulombResponse{response, hamiltonian.CoulombScale()},
+                  remaining);
+            } else {
+              static_assert(
+                  std::is_void_v<decltype(consume(response, remaining))>,
+                  "collective response callbacks return void on root");
+              consume(response, remaining);
+            }
+          };
+          ConsumeResponse<channel, SCFModelSpace<Derived, OneBody>>(
+              owned.View(), reference.Identity(), reference.Frame(),
+              *integral_frame, jk, values.Span(), limit - used, apply);
+        });
+  }
+
+ public:
+  // Collective; the callback borrows a complete response only on root.
+  // Caller-owned callback results are not implicitly broadcast.
+  template <SCFStabilityChannel channel = SCFStabilityChannel::kInternal,
+            class Consume, class OneBody = NonrelativisticOneBody>
+  void WithResponse(ExecutionContext& context,
+                    const SCFResult<Scalar>& reference, Consume&& consume,
+                    std::size_t byte_limit = kMaxAllocation,
+                    const OneBody& hamiltonian = {}) const {
+    static_assert(channel == SCFStabilityChannel::kInternal ||
+                  channel == SCFStabilityChannel::kRHFSpinBreaking);
+    context.Validate([&] {
+      ArrayRequire(reference.Frame() == FrameFor(hamiltonian) &&
+                       reference.Channels() == Derived::kChannels &&
+                       reference.Identity() == hamiltonian.Identity(Identity()),
+                   ArrayErrorCode::kLayout);
+    });
+    WithCollectiveResponse<channel>(context, reference,
+                                    std::forward<Consume>(consume), byte_limit,
+                                    hamiltonian);
+  }
+
   SCFResult<Scalar> Run() const {
     return Run(NonrelativisticOneBody{});
   }
   template <class OneBody>
   SCFResult<Scalar> Run(const OneBody& hamiltonian) const {
     return RunWithOptimizer(nullptr, hamiltonian);
+  }
+  template <class OneBody = NonrelativisticOneBody>
+  SCFResult<Scalar> Run(ExecutionContext& context,
+                        const OneBody& hamiltonian = {}) const {
+    return RunWithOptimizer(context, nullptr, hamiltonian);
   }
   // prepare(owned_molecule, request, algorithm, context, rhs, consume) must
   // synchronously call consume(integral_frame, workspace) once. The workspace
@@ -757,11 +1026,25 @@ class HartreeFock : public SCFIndependentOrbitals {
                               const OneBody& hamiltonian = {}) const {
     return RunWithOptimizer(nullptr, hamiltonian, prepare);
   }
+  template <class Prepare, class OneBody = NonrelativisticOneBody,
+            class Optimizer = std::nullptr_t>
+  SCFResult<Scalar> RunWithJK(ExecutionContext& context, const Prepare& prepare,
+                              const OneBody& hamiltonian = {},
+                              const Optimizer& optimizer = nullptr) const {
+    return RunWithOptimizer(context, optimizer, hamiltonian, nullptr, nullptr,
+                            prepare);
+  }
   // Synchronous borrowed coefficient optimizer; no callback is retained.
   template <class WeightOptimizer, class OneBody = NonrelativisticOneBody>
   SCFResult<Scalar> RunWithMixingOptimizer(
       WeightOptimizer& weights, const OneBody& hamiltonian = {}) const {
     return RunWithOptimizer(nullptr, hamiltonian, nullptr, weights);
+  }
+  template <class WeightOptimizer, class OneBody = NonrelativisticOneBody>
+  SCFResult<Scalar> RunWithMixingOptimizer(
+      ExecutionContext& context, WeightOptimizer& weights,
+      const OneBody& hamiltonian = {}) const {
+    return RunWithOptimizer(context, nullptr, hamiltonian, weights);
   }
   // Paper Appendix26/27: pair F/D mixing before the bounded model microloop.
   template <class OneBody = NonrelativisticOneBody,
@@ -774,14 +1057,46 @@ class HartreeFock : public SCFIndependentOrbitals {
                                const OneBody& hamiltonian = {},
                                std::size_t start_cycle = 3,
                                const Prepare& prepare = nullptr) const {
-    options.Validate();
-    if constexpr (requires { hamiltonian.ValidateSMH(); }) {
-      hamiltonian.ValidateSMH();
+    return RunWithSMHContext(nullptr, options, hamiltonian, start_cycle,
+                             prepare);
+  }
+  template <class OneBody = NonrelativisticOneBody,
+            class Prepare = std::nullptr_t>
+    requires requires {
+      SCFSpaceBinding<typename Derived::WaveFunctionType,
+                      SCFBackendSpace<Derived>>::kJKChannels;
+    }
+  SCFResult<Scalar> RunWithSMH(ExecutionContext& context,
+                               SMHMicroOptions options = {},
+                               const OneBody& hamiltonian = {},
+                               std::size_t start_cycle = 3,
+                               const Prepare& prepare = nullptr) const {
+    return RunWithSMHContext(&context, options, hamiltonian, start_cycle,
+                             prepare);
+  }
+
+ private:
+  template <class OneBody, class Prepare>
+  SCFResult<Scalar> RunWithSMHContext(ExecutionContext* context,
+                                      SMHMicroOptions options,
+                                      const OneBody& hamiltonian,
+                                      std::size_t start_cycle,
+                                      const Prepare& prepare) const {
+    const auto validate = [&] {
+      options.Validate();
+      if constexpr (requires { hamiltonian.ValidateSMH(); }) {
+        hamiltonian.ValidateSMH();
+      }
+      ArrayRequire(!options_.soscf, ArrayErrorCode::kLayout);
+      (void)ArrayMultiply(options_.max_cycles,
+                          ArraySizeAdd(options.max_iterations, 1));
+    };
+    if (context) {
+      context->Validate(validate);
+    } else {
+      validate();
     }
     const auto scale = SMHCoulombScale(hamiltonian);
-    ArrayRequire(!options_.soscf, ArrayErrorCode::kLayout);
-    (void)ArrayMultiply(options_.max_cycles,
-                        ArraySizeAdd(options.max_iterations, 1));
     const auto prepare_micro = [&](const Mole& owned, const auto& problem,
                                    auto filling, Allocator allocator,
                                    std::size_t limit, auto&& iterate,
@@ -789,6 +1104,10 @@ class HartreeFock : public SCFIndependentOrbitals {
       return WithSMHMicro(options, start_cycle, owned, problem, filling,
                           allocator, limit, iterate, orbitals, scale);
     };
+    if (context) {
+      return RunWithOptimizer(*context, nullptr, hamiltonian, nullptr,
+                              prepare_micro, prepare);
+    }
     return RunWithOptimizer(nullptr, hamiltonian, prepare, nullptr,
                             prepare_micro);
   }
@@ -899,17 +1218,157 @@ class HartreeFock : public SCFIndependentOrbitals {
       const Prepare& prepare = nullptr,
       WeightOptimizer&& weight_optimizer = nullptr,
       const MicroPrepare& prepare_micro = nullptr) const {
+    return RunWithContext(
+        nullptr, nullptr, nullptr, optimizer, hamiltonian, prepare,
+        std::forward<WeightOptimizer>(weight_optimizer), prepare_micro);
+  }
+
+  template <class Optimizer, class OneBody = NonrelativisticOneBody,
+            class WeightOptimizer = std::nullptr_t,
+            class MicroPrepare = std::nullptr_t, class Prepare = std::nullptr_t>
+  SCFResult<Scalar> RunWithOptimizer(
+      ExecutionContext& context, const Optimizer& optimizer,
+      const OneBody& hamiltonian = {}, WeightOptimizer&& weights = nullptr,
+      const MicroPrepare& prepare_micro = nullptr,
+      const Prepare& custom_prepare = nullptr) const {
+    if constexpr (std::same_as<OneBody, NonrelativisticOneBody> &&
+                  std::same_as<typename Derived::CoulombRepresentation,
+                               SpatialAo>) {
+      return RunWithOptimizer(
+          context, optimizer,
+          DefaultElectronicModel<typename Derived::WaveFunctionType>{},
+          std::forward<WeightOptimizer>(weights), prepare_micro,
+          custom_prepare);
+    } else {
+      constexpr bool kRkb = [] {
+        if constexpr (requires { typename OneBody::Representation; }) {
+          return std::same_as<typename OneBody::Representation, Rkb4C>;
+        } else {
+          return false;
+        }
+      }();
+      std::optional<AOFrame> frame, integral_frame;
+      BasisDigest identity{};
+      context.Validate([&] {
+        Derived::ValidateOptions(options_);
+        frame = FrameFor(hamiltonian);
+        integral_frame = IntegralFrameFor(molecule_.View(), hamiltonian);
+        ArrayRequire((frame->layout == AOFrameLayout::kRkb) == kRkb,
+                     ArrayErrorCode::kLayout);
+        identity = hamiltonian.Identity(Identity());
+        ArrayRequire(!restart_identity_ || *restart_identity_ == identity,
+                     ArrayErrorCode::kLayout);
+        ValidateInitialDensity(*frame);
+        // Mole's shared allocator also charges live prior results and metadata.
+        // A multi-rank caller must choose a per-rank molecular ceiling.
+        ArrayRequire(molecule_.MaxMemoryBytes() <= context.MemoryLimit(),
+                     ArrayErrorCode::kWorkspace);
+      });
+      std::array<std::uint64_t, BasisDigest{}.size() + 3> identity_words{};
+      std::copy(identity.begin(), identity.end(), identity_words.begin());
+      identity_words[BasisDigest{}.size()] =
+          static_cast<std::uint64_t>(algorithm_);
+      identity_words[BasisDigest{}.size() + 1] =
+          static_cast<std::uint64_t>(backend_);
+      identity_words[BasisDigest{}.size() + 2] = Derived::kChannels;
+      context.MatchWords(identity_words);
+      const auto point_definition = SCFPointGroupDefinition(hamiltonian);
+      auto local = context.Local(context.Policy());
+      GtoRequest request(backend_, GtoOperator::kOverlap,
+                         integral_frame->representation);
+      request.memory_mode = GtoMemoryMode::kAllowExternal;
+      auto [result, preparation] = PrepareCollectiveResult(
+          context, *frame, identity, point_definition,
+          [&](const Mole& owned, auto overlap, auto hcore, auto scratch) {
+            return CollectPreparation([&] {
+              return static_cast<const Derived&>(*this).PrepareOneBody(
+                  owned, request, hamiltonian, overlap, hcore, scratch, local);
+            });
+          });
+      if constexpr (!std::same_as<Prepare, std::nullptr_t>) {
+        constexpr auto level = [] {
+          if constexpr (kRkb) {
+            return DiracCoulombLevel::kSSSS;
+          } else {
+            return nullptr;
+          }
+        }();
+        WithSCFJKService<Scalar, level>(
+            context, *integral_frame, Derived::kJKChannels,
+            result.Molecule().GetAllocator(), molecule_.MaxMemoryBytes(),
+            ArraySizeAdd(result.Bytes(), initial_density_.Bytes()),
+            [&](auto&& ready) {
+              const auto prepare = [&](const Mole& owned, GtoRequest req,
+                                       JKAlgorithm algorithm,
+                                       ExecutionContext& jk_context,
+                                       std::size_t rhs, auto&& execute) {
+                return custom_prepare(
+                    owned, req, algorithm, jk_context, rhs,
+                    [&](const AOFrame& actual, auto& workspace) {
+                      const auto external =
+                          owned.ResourceOwner()->ReserveExternalBytes(
+                              workspace.ExternalPayloadBytes());
+                      return ready(actual, workspace, execute);
+                    });
+              };
+              if (context.Rank() == 0) {
+                (void)RunWithContext(&context, &result, &preparation, optimizer,
+                                     hamiltonian, prepare,
+                                     std::forward<WeightOptimizer>(weights),
+                                     prepare_micro);
+              } else {
+                auto req = request;
+                req.op = GtoOperator::kCoulomb;
+                (void)prepare(result.Molecule(), req, algorithm_, local,
+                              Derived::kJKChannels, [](const AOFrame&, auto&) {
+                                return SCFReport{};
+                              });
+              }
+            });
+      } else {
+        WithCollectiveJK(
+            context, result, *integral_frame, hamiltonian,
+            molecule_.MaxMemoryBytes(), initial_density_.Bytes(),
+            [&](auto& jk) {
+              const auto prepare = [&](const Mole&, GtoRequest, JKAlgorithm,
+                                       ExecutionContext&, std::size_t,
+                                       auto&& consume) {
+                return consume(*integral_frame, jk);
+              };
+              (void)RunWithContext(&context, &result, &preparation, optimizer,
+                                   hamiltonian, prepare,
+                                   std::forward<WeightOptimizer>(weights),
+                                   prepare_micro);
+            });
+      }
+      PublishCollectiveResult(context, result, point_definition);
+      local.Close();
+      latest_result_ = result;
+      return result;
+    }
+  }
+
+ private:
+  template <class Optimizer, class OneBody, class Prepare,
+            class WeightOptimizer, class MicroPrepare>
+  SCFResult<Scalar> RunWithContext(
+      ExecutionContext* outer, SCFResult<Scalar>* prepared,
+      const AtomicPreparationReport* one_body_report,
+      const Optimizer& optimizer, const OneBody& hamiltonian,
+      const Prepare& prepare, WeightOptimizer&& weight_optimizer,
+      const MicroPrepare& prepare_micro) const {
     if constexpr (std::same_as<OneBody, NonrelativisticOneBody> &&
                   std::same_as<typename Derived::CoulombRepresentation,
                                SpatialAo>) {
       const DefaultElectronicModel<typename Derived::WaveFunctionType> model;
-      return RunWithOptimizer(optimizer, model, prepare,
-                              std::forward<WeightOptimizer>(weight_optimizer),
-                              prepare_micro);
+      return RunWithContext(
+          outer, prepared, one_body_report, optimizer, model, prepare,
+          std::forward<WeightOptimizer>(weight_optimizer), prepare_micro);
     } else {
       const auto options = options_;
       const auto backend = backend_;
       const auto algorithm = algorithm_;
+      const auto execution = outer ? outer->Policy() : execution_;
       const auto guess_kind = guess_;
       const bool supplied_density = initial_density_.Size() != 0;
       const bool guess_density =
@@ -943,230 +1402,316 @@ class HartreeFock : public SCFIndependentOrbitals {
       constexpr std::size_t channels = Derived::kChannels;
       const auto filling = Derived::Filling(electrons, spin);
       const auto point_definition = SCFPointGroupDefinition(hamiltonian);
-      auto result = SCFResult<Scalar>(
-          molecule_, channels, frame, identity,
-          [&](const Mole& owned, NDArray<Scalar, 2> overlap,
-              NDArray<Scalar, 2> hcore, SCFStateView<Scalar> state,
-              std::span<std::uint64_t> point_words) {
-            // Transfer the supplied input to result-owned storage before any
-            // provider can reset the method's next invocation configuration.
-            if (supplied_density) {
-              std::ranges::copy(initial_density_.Span(), state.density.begin());
-            }
-            const auto reference = [&] {
-              if constexpr (requires {
-                              static_cast<const Derived&>(*this)
-                                  .ReferenceOrbitals();
-                            }) {
-                return static_cast<const Derived&>(*this).ReferenceOrbitals();
-              } else {
-                return std::tuple<>{};
-              }
-            }();
-            const auto nuclear_energy =
-                SCFClassicalEnergy(owned.View(), hamiltonian);
-            const auto correction = [&]() -> std::optional<double> {
-              if constexpr (requires { hamiltonian.EnergyOffset(); }) {
-                return hamiltonian.EnergyOffset();
-              } else {
-                return std::nullopt;
-              }
-            }();
-            const auto allocator = owned.GetAllocator();
-            const auto n = state.frame.dimension;
-            const auto spatial_frame =
-                IntegralFrameFor(owned.View(), hamiltonian);
-            const auto m = spatial_frame.dimension;
-            Runtime runtime;
-            ExecutionContext context(runtime);
-            GtoRequest request(backend, GtoOperator::kOverlap,
-                               spatial_frame.representation);
-            request.memory_mode = GtoMemoryMode::kAllowExternal;
-            const auto preparation = CollectPreparation([&] {
+      const auto initialize = [&](const Mole& owned, NDArray<Scalar, 2> overlap,
+                                  NDArray<Scalar, 2> hcore,
+                                  SCFStateView<Scalar> state,
+                                  std::span<std::uint64_t> point_words) {
+        // Transfer the supplied input to result-owned storage before any
+        // provider can reset the method's next invocation configuration.
+        if (supplied_density) {
+          std::ranges::copy(initial_density_.Span(), state.density.begin());
+        }
+        const auto reference = [&] {
+          if constexpr (requires {
+                          static_cast<const Derived&>(*this)
+                              .ReferenceOrbitals();
+                        }) {
+            return static_cast<const Derived&>(*this).ReferenceOrbitals();
+          } else {
+            return std::tuple<>{};
+          }
+        }();
+        const auto nuclear_energy =
+            SCFClassicalEnergy(owned.View(), hamiltonian);
+        const auto correction = [&]() -> std::optional<double> {
+          if constexpr (requires { hamiltonian.EnergyOffset(); }) {
+            return hamiltonian.EnergyOffset();
+          } else {
+            return std::nullopt;
+          }
+        }();
+        const auto allocator = owned.GetAllocator();
+        const auto n = state.frame.dimension;
+        const auto spatial_frame = IntegralFrameFor(owned.View(), hamiltonian);
+        const auto m = spatial_frame.dimension;
+        std::optional<Runtime> runtime;
+        if (!outer) {
+          runtime.emplace();
+        }
+        auto context = outer ? outer->Local() : ExecutionContext(*runtime);
+        GtoRequest request(backend, GtoOperator::kOverlap,
+                           spatial_frame.representation);
+        request.memory_mode = GtoMemoryMode::kAllowExternal;
+        const auto preparation =
+            one_body_report ? *one_body_report : CollectPreparation([&] {
               return static_cast<const Derived&>(*this).PrepareOneBody(
                   owned, request, hamiltonian, overlap, hcore, state.Fock(0),
                   context);
             });
-            request.op = GtoOperator::kCoulomb;
-            constexpr std::size_t rhs = Derived::kJKChannels;
-            std::size_t consumed = 0;
-            bool completed = false;
-            auto execute = [&](const AOFrame& integral_frame, auto& jk) {
-              if constexpr (!std::is_same_v<Prepare, std::nullptr_t>) {
-                ArrayRequire(++consumed == 1, ArrayErrorCode::kLayout);
-              }
-              ArrayRequire(integral_frame == spatial_frame,
-                           ArrayErrorCode::kLayout);
-              auto jk_values = GtoAllocate<Scalar>(
-                  allocator, ArrayMultiply(2 * rhs, ArrayMultiply(m, m)));
-              SCFWorkspace<
-                  Scalar, !std::is_same_v<MicroPrepare, std::nullptr_t>,
-                  std::same_as<
-                      typename ReferenceTraits<
-                          typename Derived::WaveFunctionType>::Constraint,
-                      HighSpinRohf> &&
-                      !std::is_same_v<MicroPrepare, std::nullptr_t>>
-                  workspace(n, channels, allocator, options,
-                            owned.MaxMemoryBytes());
-              const SCFProblemView<Scalar> problem{
-                  state.frame, overlap.AsConst(), hcore.AsConst(),
-                  nuclear_energy};
-              using Space = SCFModelSpace<Derived, OneBody>;
-              using JK = std::remove_reference_t<decltype(jk)>;
-              SCFJKPotential<typename Derived::WaveFunctionType, Space, JK>
-                  potential(
-                      owned.View(), Space(state.frame), spatial_frame, identity,
-                      jk, jk_values.Span(), interaction_scale,
-                      &Derived::FockInto,
-                      [](SCFStateView<Scalar> current, std::size_t h) {
-                        return Derived::DensityBlock(current, h).AsConst();
-                      },
-                      &Derived::DensityBlock);
-              const SCFDeterminantFunctional<decltype(potential)> build(
-                  potential, problem, filling, correction,
-                  &Derived::EffectiveFockInto);
-              const auto metadata = build.MetadataBytes();
-              ArrayRequire(
-                  metadata <= owned.MaxMemoryBytes() - workspace.Bytes(),
-                  ArrayErrorCode::kWorkspace);
-              const auto execution_limit = owned.MaxMemoryBytes() - metadata;
-              InitialGuessReport guess_report;
-              if (!supplied_density && guess_density) {
-                const auto guess = MakeInitialGuess<Scalar>(
-                    owned, state.frame, channels, request, guess_kind,
-                    options.overlap_cutoff, filling, &guess_report);
-                std::ranges::copy(guess.Span(), state.density.begin());
-                if constexpr (requires(const Derived& method) {
-                                method.MixInitialGuess(state);
-                              }) {
-                  static_cast<const Derived&>(*this).MixInitialGuess(state);
-                } else if constexpr (requires {
-                                       reference.MixInitialGuess(state);
-                                     }) {
-                  reference.MixInitialGuess(state);
-                }
-              }
-              const auto external_payload = [&] {
-                if constexpr (requires { jk.ExternalPayloadBytes(); }) {
-                  return jk.ExternalPayloadBytes();
-                } else {
-                  return std::size_t{0};
-                }
-              }();
-              const auto consume_orbitals = [&](const auto& orbitals,
-                                                std::size_t prepared_bytes =
-                                                    0) {
-                ArrayRequire(
-                    prepared_bytes <= execution_limit - workspace.Bytes(),
-                    ArrayErrorCode::kWorkspace);
-                const auto remaining =
-                    execution_limit - workspace.Bytes() - prepared_bytes;
-                using Chart =
-                    SCFOrbitalChartFor<std::decay_t<decltype(orbitals)>>;
-                std::optional<SCFSOSCFWorkspace<Scalar, Chart>> soscf;
-                if (options.soscf) {
-                  soscf.emplace(n, channels, allocator, *options.soscf,
-                                orbitals, remaining);
-                }
-                const auto iterate = [&](auto&& micro) {
-                  if constexpr (std::is_same_v<Optimizer, std::nullptr_t>) {
-                    return workspace.Run(
-                        problem, std::span(filling).first(channels), state,
-                        build, have_density, orbitals,
-                        soscf ? &*soscf : nullptr, nullptr, nullptr,
-                        guess_density, weight_optimizer, micro);
-                  } else {
-                    return workspace.Run(
-                        problem, std::span(filling).first(channels), state,
-                        build, have_density, orbitals,
-                        static_cast<SCFSOSCFWorkspace<Scalar>*>(nullptr), build,
-                        [&](std::size_t rank, auto&& iterate) {
-                          return optimizer(state, identity, rank, orbitals,
-                                           allocator, remaining, iterate);
-                        },
-                        guess_density, weight_optimizer, micro);
-                  }
-                };
-                auto report = [&] {
-                  if constexpr (std::is_same_v<MicroPrepare, std::nullptr_t>) {
-                    return iterate(nullptr);
-                  } else {
-                    const auto available = std::min(
-                        owned.ResourceOwner()->AvailableBytes(), remaining);
-                    ArrayRequire(external_payload <= available,
-                                 ArrayErrorCode::kWorkspace);
-                    return prepare_micro(
-                        owned, problem, std::span(filling).first(channels),
-                        allocator, available - external_payload, iterate,
-                        orbitals);
-                  }
-                }();
-                report.initial_guess = guess_report;
-                report.hamiltonian_preparation = preparation;
-                if constexpr (requires {
-                                orbitals.AnnotateReport(report, state,
-                                                        point_words);
-                              }) {
-                  orbitals.AnnotateReport(report, state, point_words);
-                }
-                if constexpr (!std::is_same_v<Prepare, std::nullptr_t>) {
-                  completed = true;
-                }
-                return report;
-              };
-              if constexpr (requires {
-                              static_cast<const Derived&>(*this)
-                                  .ReferenceOrbitals();
-                            }) {
-                if constexpr (requires {
-                                static_cast<const Derived&>(*this).WithOrbitals(
-                                    owned, hamiltonian,
-                                    ArraySizeAdd(external_payload, metadata),
-                                    consume_orbitals, reference);
-                              }) {
-                  return static_cast<const Derived&>(*this).WithOrbitals(
-                      owned, hamiltonian,
-                      ArraySizeAdd(external_payload, metadata),
-                      consume_orbitals, reference);
-                } else {
-                  return static_cast<const Derived&>(*this).WithOrbitals(
-                      owned, hamiltonian,
-                      ArraySizeAdd(external_payload, metadata),
-                      consume_orbitals);
-                }
+        request.op = GtoOperator::kCoulomb;
+        constexpr std::size_t rhs = Derived::kJKChannels;
+        std::size_t consumed = 0;
+        bool completed = false;
+        auto execute = [&](const AOFrame& integral_frame, auto& jk) {
+          if constexpr (!std::is_same_v<Prepare, std::nullptr_t>) {
+            ArrayRequire(++consumed == 1, ArrayErrorCode::kLayout);
+          }
+          ArrayRequire(integral_frame == spatial_frame,
+                       ArrayErrorCode::kLayout);
+          const auto owner = owned.ResourceOwner();
+          // Collective preparation already holds the same charge on every rank.
+          const auto external = owner->ReserveExternalBytes([&] {
+            if constexpr (requires { jk.ExternalPayloadBytes(); }) {
+              return outer ? std::size_t{0} : jk.ExternalPayloadBytes();
+            } else {
+              return std::size_t{0};
+            }
+          }());
+          auto jk_values = GtoAllocate<Scalar>(
+              allocator, ArrayMultiply(2 * rhs, ArrayMultiply(m, m)));
+          SCFWorkspace<
+              Scalar, !std::is_same_v<MicroPrepare, std::nullptr_t>,
+              std::same_as<typename ReferenceTraits<
+                               typename Derived::WaveFunctionType>::Constraint,
+                           HighSpinRohf> &&
+                  !std::is_same_v<MicroPrepare, std::nullptr_t>>
+              workspace(n, channels, allocator, options,
+                        owner->AvailableBytes(), execution);
+          const SCFProblemView<Scalar> problem{state.frame, overlap.AsConst(),
+                                               hcore.AsConst(), nuclear_energy};
+          using Space = SCFModelSpace<Derived, OneBody>;
+          using JK = std::remove_reference_t<decltype(jk)>;
+          SCFJKPotential<typename Derived::WaveFunctionType, Space, JK>
+              potential(
+                  owned.View(), Space(state.frame), spatial_frame, identity, jk,
+                  jk_values.Span(), interaction_scale, &Derived::FockInto,
+                  [](SCFStateView<Scalar> current, std::size_t h) {
+                    return Derived::DensityBlock(current, h).AsConst();
+                  },
+                  &Derived::DensityBlock);
+          // Only the standard physical channel view inherits D = C occ C†.
+          constexpr auto density_symmetry = [] {
+            using Block =
+                NDArray<Scalar, 2> (*)(SCFStateView<Scalar>, std::size_t);
+            if constexpr (!decltype(potential)::Binding::kSpinStacked &&
+                          requires {
+                            static_cast<Block>(&Derived::DensityBlock);
+                          }) {
+              return static_cast<Block>(&Derived::DensityBlock) ==
+                             static_cast<Block>(&HartreeFock::DensityBlock)
+                         ? DensitySymmetry::kHermitian
+                         : DensitySymmetry::kGeneral;
+            } else {
+              return DensitySymmetry::kGeneral;
+            }
+          }();
+          const SCFDeterminantFunctional<decltype(potential), density_symmetry>
+              build(potential, problem, filling, correction,
+                    &Derived::EffectiveFockInto);
+          const auto metadata = build.MetadataBytes();
+          ArrayRequire(metadata <= owned.MaxMemoryBytes() - workspace.Bytes(),
+                       ArrayErrorCode::kWorkspace);
+          const auto execution_limit = owned.MaxMemoryBytes() - metadata;
+          InitialGuessReport guess_report;
+          if (!supplied_density && guess_density) {
+            const auto guess = MakeInitialGuess<Scalar>(
+                owned, state.frame, channels, request, guess_kind,
+                options.overlap_cutoff, filling, &guess_report);
+            std::ranges::copy(guess.Span(), state.density.begin());
+            if constexpr (requires(const Derived& method) {
+                            method.MixInitialGuess(state);
+                          }) {
+              static_cast<const Derived&>(*this).MixInitialGuess(state);
+            } else if constexpr (requires {
+                                   reference.MixInitialGuess(state);
+                                 }) {
+              reference.MixInitialGuess(state);
+            }
+          }
+          const auto consume_orbitals = [&](const auto& orbitals,
+                                            std::size_t prepared_bytes = 0) {
+            ArrayRequire(prepared_bytes <= execution_limit - workspace.Bytes(),
+                         ArrayErrorCode::kWorkspace);
+            const auto remaining =
+                std::min(execution_limit - workspace.Bytes() - prepared_bytes,
+                         owner->AvailableBytes());
+            using Chart = SCFOrbitalChartFor<std::decay_t<decltype(orbitals)>>;
+            std::optional<SCFSOSCFWorkspace<Scalar, Chart>> soscf;
+            if (options.soscf) {
+              soscf.emplace(n, channels, allocator, *options.soscf, orbitals,
+                            remaining);
+            }
+            const auto iterate = [&](auto&& micro) {
+              if constexpr (std::is_same_v<Optimizer, std::nullptr_t>) {
+                return workspace.Run(
+                    problem, std::span(filling).first(channels), state, build,
+                    have_density, orbitals, soscf ? &*soscf : nullptr, nullptr,
+                    nullptr, guess_density, weight_optimizer, micro);
               } else {
-                return static_cast<const Derived&>(*this).WithOrbitals(
-                    owned, hamiltonian,
-                    ArraySizeAdd(external_payload, metadata), consume_orbitals);
+                return workspace.Run(
+                    problem, std::span(filling).first(channels), state, build,
+                    have_density, orbitals,
+                    static_cast<SCFSOSCFWorkspace<Scalar>*>(nullptr), build,
+                    [&](std::size_t rank, auto&& iterate) {
+                      return optimizer(state, identity, rank, orbitals,
+                                       allocator, remaining, iterate);
+                    },
+                    guess_density, weight_optimizer, micro);
               }
             };
-            const auto report = [&] {
-              if constexpr (std::is_same_v<Prepare, std::nullptr_t>) {
-                const JKPlan<typename Derived::IntegralScalar> plan(
-                    owned.View(), request, algorithm,
-                    Derived::IntegralStorage(), allocator, context);
-                JKWorkspace<typename Derived::IntegralScalar, Scalar> jk(
-                    plan, rhs, allocator);
-                return execute(plan.Frame(), jk);
+            auto report = [&] {
+              if constexpr (std::is_same_v<MicroPrepare, std::nullptr_t>) {
+                return iterate(nullptr);
               } else {
-                return prepare(owned, request, algorithm, context, rhs,
-                               execute);
+                const auto available = std::min(
+                    owned.ResourceOwner()->AvailableBytes(), remaining);
+                return prepare_micro(owned, problem,
+                                     std::span(filling).first(channels),
+                                     allocator, available, iterate, orbitals);
               }
             }();
-            if constexpr (!std::is_same_v<Prepare, std::nullptr_t>) {
-              ArrayRequire(consumed == 1 && completed, ArrayErrorCode::kLayout);
+            report.initial_guess = guess_report;
+            report.hamiltonian_preparation = preparation;
+            if constexpr (requires {
+                            orbitals.AnnotateReport(report, state, point_words);
+                          }) {
+              orbitals.AnnotateReport(report, state, point_words);
             }
-            context.Close();
-            runtime.Shutdown();
+            if constexpr (!std::is_same_v<Prepare, std::nullptr_t>) {
+              completed = true;
+            }
             return report;
-          },
-          std::span<const std::uint64_t>(point_definition));
-      latest_result_ = result;
+          };
+          if constexpr (requires {
+                          static_cast<const Derived&>(*this)
+                              .ReferenceOrbitals();
+                        }) {
+            if constexpr (requires {
+                            static_cast<const Derived&>(*this).WithOrbitals(
+                                owned, hamiltonian, metadata, consume_orbitals,
+                                reference);
+                          }) {
+              return static_cast<const Derived&>(*this).WithOrbitals(
+                  owned, hamiltonian, metadata, consume_orbitals, reference);
+            } else {
+              return static_cast<const Derived&>(*this).WithOrbitals(
+                  owned, hamiltonian, metadata, consume_orbitals);
+            }
+          } else {
+            return static_cast<const Derived&>(*this).WithOrbitals(
+                owned, hamiltonian, metadata, consume_orbitals);
+          }
+        };
+        auto jk_context = outer ? outer->Local(execution)
+                                : ExecutionContext(*runtime, execution);
+        const auto report = [&] {
+          if constexpr (std::is_same_v<Prepare, std::nullptr_t>) {
+            const JKPlan<typename Derived::IntegralScalar> plan(
+                owned.View(), request, algorithm, Derived::IntegralStorage(),
+                allocator, jk_context);
+            JKWorkspace<typename Derived::IntegralScalar, Scalar> jk(
+                plan, rhs, allocator,
+                JKContractionPolicy(algorithm, Derived::IntegralStorage(), rhs,
+                                    jk_context.Policy()),
+                JKIntegralOrder::kNative, &jk_context);
+            return execute(plan.Frame(), jk);
+          } else {
+            return prepare(owned, request, algorithm, jk_context, rhs, execute);
+          }
+        }();
+        if constexpr (!std::is_same_v<Prepare, std::nullptr_t>) {
+          ArrayRequire(consumed == 1 && completed, ArrayErrorCode::kLayout);
+        }
+        jk_context.Close();
+        context.Close();
+        if (runtime) {
+          runtime->Shutdown();
+        }
+        return report;
+      };
+      const auto result = InitializeResult(prepared, channels, frame, identity,
+                                           point_definition, initialize);
+      if (!prepared) {
+        latest_result_ = result;
+      }
       return result;
     }
   }
 
  protected:
+  template <class Initialize>
+  SCFResult<Scalar> InitializeResult(
+      SCFResult<Scalar>* prepared, std::size_t channels, AOFrame frame,
+      BasisDigest identity, std::span<const std::uint64_t> point_definition,
+      Initialize&& initialize) const {
+    if (prepared) {
+      ArrayRequire(prepared->Frame() == frame &&
+                       prepared->Identity() == identity &&
+                       prepared->Channels() == channels,
+                   ArrayErrorCode::kLayout);
+      prepared->InitializeValues(std::forward<Initialize>(initialize));
+      return *prepared;
+    }
+    return SCFResult<Scalar>(molecule_, channels, frame, identity,
+                             std::forward<Initialize>(initialize),
+                             point_definition);
+  }
+  template <class Prepare>
+  auto PrepareCollectiveResult(ExecutionContext& context, AOFrame frame,
+                               BasisDigest identity,
+                               std::span<const std::uint64_t> point_definition,
+                               const Prepare& prepare) const {
+    context.MatchWords(point_definition);
+    std::optional<SCFResult<Scalar>> result;
+    context.Validate([&] {
+      result.emplace(SCFResult<Scalar>::Allocate(
+          molecule_, Derived::kChannels, frame, identity, point_definition));
+    });
+    AtomicPreparationReport preparation;
+    const auto n = frame.dimension;
+    SCFCollectivePhase(context, [&] {
+      if (context.Rank() == 0) {
+        preparation = prepare(
+            result->Molecule(), NDArray<Scalar, 2>(result->Part(0), {n, n}),
+            NDArray<Scalar, 2>(result->Part(1), {n, n}),
+            NDArray<Scalar, 2>(result->Part(3).first(n * n), {n, n}));
+      }
+    });
+    context.Broadcast(result->Part(0), 0);
+    context.Broadcast(result->Part(1), 0);
+    return std::pair{*result, preparation};
+  }
+  // Finish has ended the service loop; errors use the common result phase.
+  void PublishCollectiveResult(
+      ExecutionContext& context, SCFResult<Scalar>& result,
+      std::span<const std::uint64_t> point_definition) const {
+    SCFReportWire wire;
+    SCFCollectivePhase(context, [&] {
+      if (context.Rank() == 0) {
+        wire.Encode(result.Report());
+      }
+    });
+    context.Broadcast(std::span(wire.words), 0);
+    context.Validate([&] {
+      result.report_ = wire.Decode();
+      ArrayRequire(
+          result.report_.rank <= result.Frame().dimension &&
+              result.report_.point_group.active == !point_definition.empty(),
+          ArrayErrorCode::kLayout);
+    });
+    context.Broadcast(
+        result.payload_->values.Span().subspan(result.memory_.offsets[2]), 0);
+    context.Broadcast(result.payload_->real.Span(), 0);
+    context.Broadcast(result.payload_->point_group.Span(), 0);
+    context.Validate([&] {
+      if (!point_definition.empty()) {
+        ArrayRequire(
+            result.payload_->point_group.Span()[SCFPointGroupStorage::kRank] ==
+                result.report_.rank,
+            ArrayErrorCode::kLayout);
+      }
+    });
+  }
   void SetSpin(int spin) {
     spin_ = spin;
   }
@@ -1182,6 +1727,7 @@ class HartreeFock : public SCFIndependentOrbitals {
   bool guess_density_ = false;
   std::optional<BasisDigest> restart_identity_;
   JKAlgorithm algorithm_ = JKAlgorithm::kInCore;
+  ExecutionPolicy execution_;
 #ifdef AUTOQC_GTO_BACKEND
   GtoBackend backend_ = kGtoBackend;
 #else

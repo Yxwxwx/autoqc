@@ -21,8 +21,8 @@ Do not add unrelated methods, algorithms, abstractions, or compatibility layers 
 - **The AutoQC library is implemented in `.hpp` files under `src/`.** Mathematical tools and programming infrastructure live in `src/utils/`, with matching tests in `unit_test/utils/`. Mole/Basis/GTO and molecule input I/O live in `src/mol/`, with tests in `unit_test/mol/`. Use `utils/xxx.hpp` or `mol/xxx.hpp` includes and retain the single `autoqc` namespace. Non-template header definitions must be inline and share process state correctly across translation units. `src/main.cpp`, executable tools under `tools/`, tests and generated build payloads remain ordinary translation units. Isolated SIMD and optional Enzyme providers may compile their `.hpp` directly.
 - **Treat `src/mdgint/` as an independently compiled dependency.** Preserve its namespace, public naming and numerical implementation. Reuse an archive built with the configured toolchain, ABI and ISA when supplied; ordinary AutoQC header changes should not require rebuilding its expensive kernels. Do not apply whole-project formatting or lint fixes to that module.
 - Keep reusable DIIS algorithms (CDIIS, EDIIS, ADIIS, KDIIS) in `src/utils/mixing.hpp`; spell `DIIS` in uppercase in public identifiers, e.g. `DIISInto` and `WithDIISWorkspace`. They must accept method-supplied data/callbacks and remain usable by SCF and MCSCF. Put reusable second-order convergence algorithms in `src/utils/newton.hpp`; keep SCF-specific SOSCF and physical orbital/gradient/response definitions in `src/scf/`. These placement rules do not imply that an algorithm is already implemented.
-- Keep `ndarray.hpp` focused on the NDArray descriptor and local operations. Include `einsum.hpp`, `symmetry.hpp` or `ndarray_distributed.hpp` explicitly for their respective planners and execution facilities; these use the same NDArray type.
-- Keep maintained tests in `unit_test/` and documentation in `docs/`. All benchmarks, builds and temporary probes belong in the ignored `tmp/` directory. Do not invent extensive directory hierarchies.
+- Keep `ndarray.hpp` focused on the NDArray descriptor and local operations. Include `einsum.hpp` and `symmetry.hpp` explicitly for their local planners. Include `ga.hpp` for `GlobalArray` layout, ownership, communication and distributed plans; local tiles use NDArray.
+- Keep maintained tests in `unit_test/` and documentation in `docs/`. All AutoQC builds use the paired repository-root directories `build/` (MPI disabled) and `build-mpi/` (MPI enabled), as required in section 12. Benchmarks, temporary probes, logs and reports remain in the ignored `tmp/` directory. Do not invent extensive directory hierarchies.
 - Prefer few cohesive files. Add a new file for a real API boundary, independent compilation unit, or demonstrable compilation/performance benefit—not one file per tiny type.
 - Google C++ Style Guide is the default style reference. Preserve established public naming. For new code, use `PascalCase` for types and functions, `snake_case` for variables/parameters, `snake_case_` for non-static members, and `kPascalCase` for named constants/enumerators, unless the surrounding API has a different established convention.
 - Use header guards, self-contained includes, and include-what-you-use. Avoid circular or expensive transitive headers, `using namespace std;`, global mutable state, and unnecessary macros.
@@ -65,7 +65,7 @@ Keep these conceptual boundaries even if the initial implementation contains onl
 | Distributed runtime | Logical tensors, tiles, dependencies, scheduling, MPI+OpenMP | Specific quantum-chemistry methods |
 | Storage | HDF5-backed tiles, bounded spill/prefetch, scratch and checkpoint | Hidden I/O inside local kernels/allocators |
 | Molecular model | Immutable molecule/basis/AO definitions, selections, mappings | Live MPI state, mutable integral scratch, giant ERI data |
-| Scientific implementations | Integral providers, transformations, solvers and methods | Ad hoc allocation, MPI rank logic, raw HDF5 operations |
+| Scientific implementations | Integral providers, transformations, solvers and methods | Ad hoc allocation, bare MPI calls in numerical kernels, raw HDF5 operations |
 | Symbolic and differentiation tools | Wick expressions, optional Enzyme and STC adapters | Mandatory AD/STC dependency for ordinary core operations |
 | Public SDK and workflows | Direct user calls, typed task plans, validation and execution | A second implementation of each numerical method |
 
@@ -85,10 +85,11 @@ Reuse existing code (`ndarray`, Wick, AO2MO, and integral implementations) after
 - Preflight workspace needs, alignment, overflow, and budget checks. Once a hot numerical kernel has received output and workspace, it must not request additional upstream heap memory.
 - Track live logical bytes, backing arena/pool capacity, relevant third-party allocations, and measured process memory separately. Do not double-count suballocations as independent backing capacity.
 - Third-party allocations that cannot use our allocator are **explicitly documented and budgeted**, not mislabeled as controlled. Audit error/diagnostic paths and document unavoidable allocations.
+- BLAS, LAPACK, libcint and other third-party libraries may manage their own internal workspace; they are not required to use AutoQC's allocator. Known external-capacity reservations are budget estimates only, not control over those allocations. Caller-owned buffers allocated by AutoQC retain the explicit-resource contract.
 
 ## 5. `ndarray.hpp` and numerical kernels
 
-`utils/ndarray.hpp` prioritizes **local, lightweight, non-owning** views and node-local OpenMP kernels. The same `NDArray` type also supports explicit optional MPI descriptors; do not introduce a separate `Tensor` class or `tensor.hpp`. MPI support must not regress local performance, including local execution in MPI-enabled builds. Scientific methods select cross-node distribution and scheduling; generic distributed plans are optional. It is not a file-backed array or a general resource owner.
+`utils/ndarray.hpp` prioritizes **local, lightweight, non-owning** views and node-local OpenMP kernels. `NDArray` is purely local; `GlobalArray<T, Rank>` in `ga.hpp` owns global layout, distributed storage and communication. Do not introduce Tensor/Vector containers or a second distributed engine. MPI support must not regress local performance, including local execution in MPI-enabled builds. Scientific adapters select distribution, task ownership and explicit communication stages. It is not a file-backed array or a general resource owner.
 
 - Specify shape, stride, rank, alignment requirements, layout, constness, and aliasing. Do not assume contiguous or column-major storage unless the interface explicitly requires it.
 - Copying a view copies only the descriptor. A view must not outlive its data or the owner/lease protecting the data. Shape/stride metadata must also remain valid.
@@ -103,9 +104,10 @@ Reuse existing code (`ndarray`, Wick, AO2MO, and integral implementations) after
 
 Follow the **TiledArray/TAMM design principles**, not their APIs or task runtimes verbatim: mathematical index spaces, tiling, distribution, local tile layout, and scheduling are separate concerns.
 
-- A distributed `NDArray` is a lightweight handle with identity, layout and distribution metadata. Copying a handle is **not** a global data copy; deep copy, redistribution, global reduction, and gather are explicit operations. MPI spans nodes with one rank per node; OpenMP handles node-local parallelism.
+- User-defined `GetJK` contractions (for example SOMF) are local/OpenMP-only interfaces, not MPI collective operations or MPI acceptance requirements. This does not exempt built-in SCF J/K from MPI support; do not infer OpenMP acceleration for a contraction that is currently serial.
+- `GlobalArray` owns stable distributed descriptors; `GlobalArrayView` borrows them and copying a view is **not** a global data copy. Deep copy, redistribution, global reduction and gather are explicit operations. Target one rank per physical socket with OpenMP within that socket, respecting scheduler CPU restrictions. Binding is configured before runtime initialization. Runtime defaults to one rank per node; multiple ranks per node require an explicit topology policy with total node thread and memory budgets.
 - Local tile access uses ready views protected by a `TileLease` (or an equivalent existing ownership mechanism). Never expose an implicit global `.data()` that performs communication or materializes the whole tensor.
-- Scheduling manages dependencies, tile ownership, communication, memory admission, thread budgets, and completion. Method code expresses supported tensor operations rather than raw rank/thread partitioning.
+- Scheduling manages dependencies, tile ownership, communication, memory admission, thread budgets, and completion. Numerical kernels express local tensor operations. Distributed method adapters may explicitly declare rank ownership, collective boundaries and partial reductions through ExecutionContext; they do not duplicate MPI/runtime machinery.
 - An ordinary molecule/basis/shape query must be local, allocation-free where possible, and **must never silently enter an MPI collective**.
 - Use the communicator owned by the execution context, not hard-coded `MPI_COMM_WORLD`. Collective boundaries and ordering must be explicit; all participating ranks must handle failures coherently.
 - Respect the negotiated MPI threading level. With `MPI_THREAD_FUNNELED`, only the MPI-initializing main thread may call MPI, including MPI calls reached through Parallel HDF5.
@@ -171,10 +173,149 @@ Follow the **TiledArray/TAMM design principles**, not their APIs or task runtime
 2. **Stay on task.** Make targeted, cohesive edits. Avoid unrelated refactors, new dependencies, restructuring, generated artifacts, or implementation of unrequested quantum-chemistry methods. Never overwrite unrelated user work.
 3. **Do not run Git commands proactively.** In particular, do not use `git status`, `git diff`, `git add`, `git commit`, `git push`, `git checkout`, `git reset`, or branch-changing commands unless the user explicitly asks. Never commit or push on the user's behalf without an explicit request.
 4. **Do not run `clangd` or `clang-tidy` proactively.** Only invoke them when the user explicitly asks. Do not substitute them for compiling and testing.
-5. **Build and test appropriately.** Use the configured CMake/CTest workflow and supported compiler; prefer focused tests over full expensive suites. Do not launch costly cluster jobs, large MPI runs, or download/build third-party toolchains without an explicit request. Report environmental blockers rather than faking validation.
+5. **Every AutoQC build requires both configurations.** Use the supported toolchain and CMake/CTest with repository-root `build/` configured with `AUTOQC_ENABLE_MPI=OFF` and `build-mpi/` with `AUTOQC_ENABLE_MPI=ON`. Build the same affected targets in both configurations and run the relevant tests in both; neither configuration may be omitted, and both builds and tests must pass before the change is accepted. The MPI-enabled configuration must test both local execution and the affected actual multi-rank paths; a test preset excluding the `mpi` label is not sufficient. Keep the compiler, standard library, optimization, ISA, numerical backend and other applicable features identical so the comparison isolates MPI. Treat these as one required validation pair; they may run sequentially under resource limits, retaining single-job builds rather than oversubscribing. Prefer focused tests over full expensive suites. Do not launch costly cluster jobs, large MPI runs, or download/build third-party toolchains without an explicit request. Report environmental blockers and the incomplete pair rather than claiming validation.
+   **MPI performance is a release gate.** MPI support must not cause a material performance regression; only measured communication costs are permissible overhead. Compare the no-MPI local path with the MPI-enabled local/one-rank path, and compare hybrid layouts at the same total CPU budget, numerical accuracy and workload with verified affinity. Do not excuse extra computation, allocations, copying, serialization, synchronization or load imbalance as communication cost. Separate measured communication time from local work and report measurement noise; investigate and fix repeatable material non-communication regressions before accepting the change. Functional test success alone does not establish this performance gate; if performance was not measured, state that it remains unverified.
 6. **Format after C++ edits.** At the end of the implementation, run `clang-format` on **only the C++ headers/sources you changed**, using the repository `.clang-format` (or Google fallback if absent). Do not reformat untouched files or generated sources. If `clang-format` is unavailable, say so explicitly. For CMake/documentation-only work, formatting C++ files is unnecessary.
 7. **Validate changes.** Rebuild/retest relevant targets after formatting when practical. New public behavior needs focused tests, including failure and resource-lifetime cases. Performance changes should include an appropriate before/after benchmark; do not run massive benchmarks by default.
 8. **Report precisely.** State changed files, behavior, checks actually run, any unrun tests or formatting, measurements (if any), and unresolved risks. Never imply a build, test, benchmark, tool run, or Git action occurred when it did not.
+
+## 13. Performance optimization workflow
+
+Apply this workflow to requested performance work and nontrivial changes to numerical hot paths. Ordinary edits require only relevant existing checks. The goal is measurable improvement in time-to-solution, memory use, or scalability while preserving scientific correctness, output contracts, portability, and explicit resource ownership.
+
+### 1. Establish the experiment
+
+- Inspect the current source, build configuration, tests, and benchmark entry points. Reuse existing utilities and harnesses; do not invent targets or build a new profiling framework.
+- Freeze representative cases before editing. Record input identity, numerical parameters, precision, screening, convergence criteria, output representation, workspace budget, timing boundaries, and cache/prepared-object reuse.
+- Distinguish complete public-API/end-to-end time, phase time, and prepared/kernel time. For integrals, preserve s1/s4/s8 scope and count candidate, screened, and executed quartets. For iterative solvers, record iterations, residuals, and total convergence time.
+- Record baseline/candidate identities, compiler and effective flags, ISA, actual loaded libraries, CPU/NUMA topology, affinity, MPI ranks, OpenMP threads, and BLAS threads. Obtain version identity from available metadata or hashes without violating existing Git restrictions.
+- Set a bounded runtime, memory, repetition, and profiling budget. AutoQC builds, including performance/profiling configurations, follow the paired `build/` and `build-mpi/` requirement in section 12. Keep experimental drivers, standalone probes, saved artifacts, logs and reports under `./tmp/perf/<experiment-id>/` or an existing equivalent location under `./tmp/`.
+- Do not change precision, screening, convergence, output scope, or timing boundaries to meet a speed target. Explicitly requested algorithm/accuracy changes require a separate comparison at the agreed scientific accuracy.
+
+### 2. Prepare tools and measurement builds
+
+- Use existing optimized builds for baselines. For profiling, retain production optimization and add the symbols/unwinding support the collector needs. Inspect actual flags rather than assuming `RelWithDebInfo` equals Release.
+- Keep acceptance measurements free of profiler, sanitizer, coverage, and PGO-training instrumentation. Keep compiler, runtime, ISA, and threading changes separate from source-code experiments.
+- Treat profilers as development tools or optional instrumentation backends, not mandatory dependencies of the public SDK.
+- In a supported Intel performance environment, provision VTune with its official MCP server during environment setup. At task start, verify the installed version, installation README, advertised MCP tools, supported analyses, and permissions.
+- Prefer VTune MCP for supported collection and reporting. Use the official CLI when MCP is unavailable or lacks the required operation. Do not invent MCP tool names, schemas, endpoints, or installation commands.
+- Keep Intel Advisor as a primary tool for CPU loop/vectorization and Roofline work, and for relevant threading/offload design decisions. Do not omit it merely because VTune is available.
+- Reuse existing installations. Missing tools or permissions must be reported explicitly; continue with useful available measurements. Tool setup does not override existing restrictions on downloads, toolchains, system configuration, or cluster jobs.
+
+### 3. Measure the baseline
+
+- Pass the relevant numerical and resource checks first, then measure the frozen cases with the existing harness.
+- Use hyperfine when command-level repetition is useful. Use Google Benchmark for independent C++ kernels when already available or technically justified as a development dependency.
+- Measure internally threaded kernels with wall time; for Google Benchmark latency measurements, use `UseRealTime()`. Use runtime inputs and consume/verify outputs to prevent dead-code elimination or constant folding.
+- Separate cold-start, warmed-data, and prepared-execution cases. Program-level warmup does not preserve workspace from a terminated process.
+- On Slurm, use an allocated compute node and verified placement. Keep A/B within the same allocation and comparable cpusets where practical. Record NUMA policy and actual runtime configuration.
+- Avoid OpenMP/BLAS oversubscription. Use single-thread BLAS as the initial comparison when the outer task/tile layer already uses OpenMP; evaluate other layouts explicitly.
+- Remeasure external references such as PySCF in the current comparable environment. Do not compute new speedups using historical reference timings.
+- Save raw samples, work counts, correctness results, and environment information before optimizing.
+
+### 4. Locate the bottleneck with the appropriate tools
+
+Start with phase timing and a representative execution profile. Use VTune through MCP on supported Intel systems, Linux perf for general Linux sampling/counters, or AMD uProf on suitable AMD systems.
+
+Read self versus inclusive costs, calling context, worker/rank distribution, and the critical path. Do not equate accumulated CPU-sample percentages with end-to-end wall-time fractions.
+
+Select additional analyses from evidence; running every tool is not a requirement:
+
+| Question | Tools | Required evidence |
+|---|---|---|
+| Where is execution time spent? | VTune MCP/CLI, perf, AMD uProf | Hotspots, call stacks, phase significance, collection scope |
+| Which CPU loops need SIMD or locality work? | Intel Advisor + Clang optimization remarks | Hot-loop locations, vectorization blockers, trip counts, relevant Roofline/access results |
+| Why do threads wait or scale poorly? | VTune, HPCToolkit/OMPT; Advisor for design modeling | Work distribution, waits, affinity, task granularity, runtime support |
+| Are allocations or temporary buffers expensive? | heaptrack + autoqc allocator/workspace counters | Allocation count/stacks, logical peak, backing capacity, process memory |
+| Is performance limited by memory traffic or NUMA? | VTune/uProf, LIKWID, Advisor memory analysis | Memory level, access pattern, traffic definition, placement, bandwidth evidence |
+| Is MPI scaling limited by communication or imbalance? | mpiP or HPCToolkit; Score-P/Scalasca when needed | Per-rank work/time, communication calls, wait causes, critical path |
+| Is HDF5/out-of-core I/O limiting performance? | Darshan | Access sizes/counts, I/O layers, rank distribution; compatible instrumentation |
+| Is a GPU path inefficient? | Nsight Systems, then Nsight Compute | Transfer/launch/synchronization timeline, followed by selected kernel metrics |
+| Does a proven hotspot need instruction/code-layout analysis? | llvm-mca, assembly inspection; PGO/ThinLTO/BOLT experiments | Relevant instruction or frontend evidence, then actual runtime validation |
+
+Use Massif/Callgrind for suitably small diagnostic cases when useful. Static models, simulated caches, and profiler runtimes do not replace acceptance measurements.
+
+#### Intel Advisor procedure
+
+- For substantial CPU integral/tensor-kernel work, use Survey to identify hot loops. Collect Trip Counts/FLOP data when assessing execution counts or Roofline limits. Keep the binary, input, and execution configuration consistent across collections.
+- Investigate selected loops with Memory Access Patterns or Dependencies only when needed; both are expensive refinements. Use loop selections from actual reports or source locations.
+- Distinguish basic Cache-Aware Roofline from memory-level results. State the traffic/operation definitions, memory level, and measured versus simulated quantities.
+- Use Threading/Suitability or Offload Modeling for relevant design decisions. Record target assumptions, overheads, and transfer costs; validate predictions after implementation.
+- Use the installed MPI-aware procedure for distributed cases. Do not assume the Roofline shortcut or profiling the launcher captures all ranks.
+
+Combine Advisor evidence with Clang `-Rpass`, `-Rpass-missed`, `-Rpass-analysis`, and saved optimization records for the relevant passes. Inspect assembly only where it resolves a concrete uncertainty.
+
+Observed absence of dependence is not proof for all inputs. Establish aliasing, alignment, lifetime, and numerical legality before forcing vectorization or parallelism.
+
+#### Collection discipline
+
+- Start with bounded representative inputs and regions. Add an expensive analysis only to resolve a specific uncertainty; avoid overlapping profilers unless explicitly supported.
+- Verify symbols, stack quality, event support, runtime support, and rank/thread coverage before trusting a report.
+- For each claim, distinguish measured evidence, modeled estimates, and inference. Low IPC or generic cache misses alone do not establish a specific root cause.
+- Preserve raw tool results and readable exports. Missing counters, denied permissions, and parser failures are unavailable evidence, not zero values.
+- If Advisor or a platform analysis is unavailable, record the gap and use the best supported alternative; do not present different analyses as equivalent.
+
+### 5. Form one hypothesis and make a focused change
+
+- State the measured bottleneck, proposed mechanism, expected metric change, likely end-to-end significance, and possible regressions before editing.
+- Change one primary mechanism per experiment. Prefer eliminating redundant work, allocations, temporary traffic, communication, and I/O before adding SIMD specialization or instruction-level complexity.
+- Preserve explicit allocator/workspace ownership, budget enforcement, asynchronous lifetimes, portable fallbacks, and defined behavior. A prepared hot kernel must not acquire new upstream heap memory.
+- Do not introduce unvalidated fast-math, reduced precision, aliasing/alignment assumptions, unguarded native-ISA requirements, or unrelated refactors.
+- Run focused correctness checks and a small representative benchmark during iteration. Use another profile only when needed to confirm the mechanism or explain the result.
+- Reject ineffective experiments promptly. Stop expanding tests or analyses when the relevant risks and acceptance conditions have been resolved.
+
+### 6. Validate correctness and independent performance
+
+- Reuse established numerical tolerances and independent references. Check the affected real/complex, symmetry/conjugation, indexing, tail, screening, lifecycle, and parallel-ownership cases.
+- Report logical live/peak bytes, allocator backing capacity, and process/node memory separately. Pool suballocations are not additional backing capacity; summed rank RSS peaks are not automatically simultaneous node usage.
+- For MPI, consider the slowest rank and critical path. Distinguish compute imbalance from communication cost. Do not double-count nested or overlapping phases/I/O layers.
+- Use comparable uninstrumented Release binaries for final A/B measurements. Profiler, sanitizer, PGO-training, and GPU-replay timings must not enter the final speedup.
+- Calibrate noise with A/A when needed, then use randomized pairs or balanced ABBA blocks. Preserve raw samples, run order, and cache/reuse policy.
+- Use the existing case-specific repetition policy. For short mdgint cases, retain at least seven paired groups as the initial protocol; add bounded repetitions only if needed to resolve uncertainty.
+- Define the statistical unit as process repetitions or predetermined pairs/blocks. Repeated prepared calls within one process require state and correlation analysis; inner-loop iterations are not independent samples.
+- Report per-case timings, sample counts, dispersion, speedup, and worst regression. Use paired uncertainty estimates for small effects or disputed gates. Mark unresolved results inconclusive.
+- Report kernel and relevant end-to-end results separately. Include work counts and solver iterations so reduced work is distinguishable from faster execution.
+- Accept a change only when correctness and resource contracts pass and measured benefit justifies its complexity. Do not accept a repeatable runtime regression greater than 5% on mdgint default paths; use existing calibrated policies elsewhere.
+- Keep the simpler implementation when improvement is unproven. Aggregate gains must not hide important individual regressions.
+
+### 7. Preserve evidence and write the performance report
+
+Keep the following artifacts in the experiment directory. Reuse equivalent existing formats; no new framework is required.
+
+| Artifact | Minimum contents |
+|---|---|
+| Experiment/environment record | Cases, input/version identities, effective build/runtime configuration, timing and scientific contracts, execution budget |
+| Raw measurements | Baseline/candidate/external-reference samples, run order, work counts, phase times, iteration counts |
+| Tool results | Versions, commands or MCP arguments, collection scope, native result files, CSV/JSON/text exports, useful Roofline HTML |
+| Correctness/resource results | Checks actually run, references/tolerances, errors/residuals, memory and lifecycle results |
+| Performance report | Evidence, hypothesis, changes, per-case comparison, uncertainty, worst regression, decision, unresolved gaps |
+
+Before editing, record the baseline and hypothesis; during experiments, append observations; at completion, finalize the report. Do not overwrite earlier raw results or silently redefine the baseline.
+
+The report must contain:
+
+1. **Objective and contract:** cases, scope, numerical requirements, and budgets.
+2. **Environment and baseline:** executable/source identities, effective configuration, raw measurements.
+3. **Tool evidence:** tool/analysis, target region, artifact path, finding, and collection limitations.
+4. **Hypothesis and changes:** expected mechanism, actual edits, and any environment changes.
+5. **Correctness and resources:** executed checks, errors/residuals, ownership and memory results.
+6. **Performance:** per-case baseline/candidate times, speedup, dispersion/uncertainty, end-to-end impact, and worst regression.
+7. **Decision:** accept, reject, or inconclusive; remaining bottleneck and any unrun checks.
+
+Use `speedup = baseline_time / candidate_time` and `runtime reduction = 1 - candidate_time / baseline_time`; label them correctly.
+
+The final user-facing summary must state what changed, why, what actually ran, the measured outcome, and where the evidence is saved. Never claim a speedup, successful check, installation, or MCP connection that was not verified.
+
+### Official tool references
+
+- [Intel Advisor CPU/Memory Roofline workflow](https://www.intel.com/content/www/us/en/docs/advisor/user-guide/2025-1/run-cpu-roofline-perspective-from-command-line.html)
+- [Intel Advisor capabilities](https://www.intel.com/content/www/us/en/developer/tools/oneapi/advisor.html)
+- [VTune release notes and MCP availability](https://www.intel.com/content/www/us/en/developer/articles/release-notes/vtune-profiler/current.html)
+- [Google Benchmark guide](https://google.github.io/benchmark/user_guide.html)
+- [Clang optimization reports](https://clang.llvm.org/docs/UsersManual.html)
+- [Linux perf access controls](https://docs.kernel.org/admin-guide/perf-security.html)
+
+Use installed-version documentation and actual tool schemas for commands and supported features.
 
 ### Final decision rule
 

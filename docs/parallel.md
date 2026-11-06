@@ -3,27 +3,46 @@
 `utils/parallel.hpp` 管理 Runtime、ExecutionContext 和节点内同步执行。
 本地与 MPI 路径共用线程预算和失败协议，数组与文件层复用此上下文。
 
+`utils/threading.hpp` 独立管理线程级策略，不依赖 MPI/HDF5。现有
+`ExecutionPolicy`、`EinsumExecutionPolicy` 和 `EinsumSchedule` 定义集中于此，
+原包含路径仍可使用。`ThreadingPlan{outer_threads, blas_threads}` 检查两层线程数
+之积不超过阶段预算，以及后端单次调用和并发能力；Matmul、einsum、ExecutionContext
+复用该契约。已有 OpenMP team 内的局部数值调用退为单线程，后端不支持这种调用时
+提前拒绝。ExecutionContext 本身仍只允许 owner 在 OpenMP region 外进入。
+各阶段继续用 `BlasThreadScope` 恢复 MKL 线程局部设置；不修改进程全局 BLAS/OMP
+线程数，也没有全局线程管理单例。OpenBLAS 能力快照在宿主串行初始化取得，调用期间
+不可由其他代码修改后端的全局配置。BLAS/OpenMP 的内部内存另计。
+
+该分层参考 [block2 threading.hpp](https://github.com/block-hczhai/block2-preview/blob/master/src/core/threading.hpp)
+的外层工作与 BLAS 分配思路，独立实现，未复制其 GPL 源码。MPI 调度与拓扑不在此接口内。
+
 ## 接口与调用范围
 
 | 入口 | 范围 | 行为和寿命 |
 | --- | --- | --- |
 | Runtime(false) | Local | 使用当前线程；不初始化 MPI；查询已链接能力 |
-| Runtime(true) | 启动协议 | 未初始化时请求 FUNNELED，已初始化时借用并检查初始化线程和等级 |
+| Runtime(true) / Runtime(RuntimeOptions) | 启动协议 | 请求或借用 FUNNELED；默认严格单 rank/node，共享节点配置显式给出预算 |
 | Runtime::Capabilities / OwnsMpi | Local | 固定值/引用，不通信；不是运行期重探测 |
 | Runtime::Shutdown | owning MPI 时 Collective，否则 Local | 所有 context 先关闭；只 finalize 自己初始化的 MPI |
 | ExecutionContext(runtime, policy, scratch, bytes_per_worker) | MPI 时 Collective，否则 Local | 协调预检后 dup 私有 communicator；借用 runtime 和 scratch |
-| ExecutionContext(MPI_Comm) | Collective，专家边界 | 借用并检查已有 intracommunicator；不 dup/free、不修改宿主 error handler |
-| Rank / Size / Policy / Stats | Local | 不通信；Stats 仅在同步执行之外读取 |
+| ExecutionContext(MPI_Comm, topology) | Collective，专家边界 | 借用并检查 intracommunicator、FUNNELED 与拓扑；不 dup/free、不修改宿主 error handler |
+| context.Local(policy, scratch, bytes_per_worker) | Local | 借用同一 Runtime，空 communicator，rank=0/size=1；继承预算，不执行全局 collective |
+| Rank / Size / NodeRank / NodeSize / ThreadLimit / MemoryLimit / Policy / Stats | Local | 不通信；Stats 仅在同步执行之外读取 |
 | Require / Validate / MatchWords / Match | Collective | 固定协议头、精确结构比较、错误协调；无短 hash 代替结构验证 |
 | ForEach | Local | 有界同步任务循环；callback 仅使用局部输入和 WorkerContext |
 | Execute | Collective | 允许不同本地任务数/空 rank；先协调预检，再执行并协调 worker 失败 |
-| Broadcast / Sum / Max | Collective | 广播支持实/复数、固定宽度整数/byte；Sum 为实/复数，Max 为实数；payload 前匹配类型 |
+| Broadcast / Sum / Max | Collective | 广播支持实/复数、固定宽度整数/byte；Sum 支持实/复数标量与原位连续 span，Max 为实数；payload 前匹配类型 |
+| ReduceSum(input, root_output, root) | Collective | 实/复数连续 span 归约到 owner；其他 rank 输出为空，输入不变；root 可精确原位，部分重叠拒绝 |
 | MaxCount | Collective | 宽整数精确计算共同轮次，拒绝溢出；不转换为 double |
 | Duplicate / Split / NewIdentity | Collective | 显式子组生命周期；不接受排除 rank 的负 color |
 | RetainResource / ReleaseResource | Local | 资源登记阻止尚有借用者的 context 关闭 |
 | Close | owned communicator 时 Collective，否则 Local | 显式释放；对象析构不进入 MPI collective |
 
-没有当前必须由 Root-only 调用的方法；测试/日志汇总可在调用层选定 root。
+Local 可仅由 root 调用，即使其他 ranks 已在 calculation context 等待。它没有全局
+communicator；校验、执行和关闭均不调用全局 collective，也不重复初始化/终结 MPI。
+其父 context 可以先关闭，但借用的 Runtime 必须持续存活。独立 Local 操作不能放入
+另一个 context 的 Validate callback；后者禁止重入 Runtime。root 局域准备应在普通
+try/catch 后，通过 calculation 的共同 Require/Validate 状态点报告。
 Runtime、context 不可复制或移动。runtime、allocator backend、ModuleResources plan
 及 backing 必须比借用者活得久。普通 context 析构只做本地登记释放；尚未显式 Close
 的 owning MPI context 或未 Shutdown 的 owning Runtime 析构直接 terminate，避免
@@ -77,6 +96,43 @@ serialized num_threads(1) region 也拒绝。callback 不得保存 scratch、创
 
 ## Worker 资源与线程策略
 
+### 启动时绑定 CPU socket
+
+Linux 程序可显式包含 `utils/affinity.hpp`，在创建 Runtime、Mole、资源池及调用
+OpenMP/BLAS 前配置一次：
+OpenMP 用户链接 `autoqc::native`；只链接 `autoqc::core` 的串行构建仍可设置 CPU/NUMA。
+
+```cpp
+#include "utils/affinity.hpp"
+#include "utils/msg.hpp"
+
+int main() {
+  const auto binding = autoqc::BindCpuSocket(1, autoqc::SystemAllocator());
+  autoqc::msg::println("socket={} threads={}", binding.socket, binding.threads);
+  // 此后创建 Mole/Runtime；默认使用该 socket 内获准的物理核心数。
+}
+```
+
+第三个参数限制 OpenMP 线程数，0 表示使用当前 CPU 亲和集合中该 socket 的全部
+物理核心；不会把 SMT 线程重复计作核心。第四个参数 `bind_memory=false` 可显式
+关闭 NUMA 内存绑定。默认将后续分配绑定到选定 CPU 对应的 NUMA 节点；不会迁移
+已有内存，因此应在大型分配之前调用。一个 socket 可能对应多个 NUMA 节点。
+
+接口不会扩大启动时允许的 CPU 集合，不探测 Slurm 中其他任务的配额；独占资源由
+调用方或调度器保证。需要在尚未创建其他线程的主线程调用；无可用 socket、超出
+核心数、权限不足、不兼容的已初始化 OpenMP places 等情况明确拒绝。非 Linux
+请求返回不支持错误，普通未绑定路径不受影响。OpenMP places 为 `cores`，绑定
+策略为 `close`，禁止动态缩减线程；显式 execution policy 仍须遵守线程预算。
+未启用 OpenMP 的构建仅接受单线程，仍可设置 CPU/NUMA 绑定。
+
+临时拓扑/mask/环境备份来自显式 allocator，成功或失败后释放；内核复制最终掩码。
+环境变量和 OpenMP/系统内部存储属于外部内存。失败时恢复 CPU、NUMA 策略及环境；
+OpenMP 已读取的启动配置不能撤销，绑定失败后应终止启动，不应继续数值计算。
+绑定不在 GetJK/Einsum 等执行热路径中重复设置，也不更改进程级 BLAS 线程 setter。
+CPU 亲和性和算法线程预算分别配置：SCF 等显式策略接口仍需用
+`ExecutionPolicy{.max_threads=binding.threads, .mode=ExecutionMode::kOuterParallel}`
+传给 `WithExecution`，以启用外层并行；绑定本身不会把原先的串行算法改成并行。
+
 ExecutionPolicy 描述 Serial、OuterParallel 或 exclusive InnerBlas、最大线程数、
 static/dynamic 本地调度和传输块字节上限。能力复用项目 A 的 BlasCapabilities；
 无能力的策略明确拒绝，OpenBLAS worker 不调用进程级 setter。
@@ -113,7 +169,40 @@ MPI 线程/生命周期依据
 group 释放依据 [MPI_Comm_free](https://docs.open-mpi.org/en/v5.0.x/man-openmpi/man3/MPI_Comm_free.3.html)
 （2026-10-16 查阅；未复制上游源码）。
 
-MPI 仅跨节点，每节点一个 rank；节点内由 OpenMP 执行 ready 工作。Context 验证拓扑，
-拒绝把同一节点的多个 rank 当作跨节点配置。MPI_THREAD_FUNNELED 下仅初始化线程可调用
+每个物理 CPU socket 一个 rank 可以通过启动器绑定和显式共享节点策略部署。
+默认 `MpiTopology{}` 仍严格要求每节点一个 rank。允许多 rank/node 时，必须提供
+`max_ranks_per_node`、`node_threads` 和 `node_memory_bytes`；创建 context 时共同
+验证配置，并按实际 shared-node rank 数向下取整分配线程/内存上限。Duplicate、Split
+和 Local 继承原 ceiling，子组变小不会重新占用全节点预算。线程策略和 worker scratch
+必须符合本 rank ceiling；科学/GA 计划还须用 MemoryLimit 对所有同时存活 backing
+统一准入。它是规划上限，不是新的 allocator 或对外部库内存的自动测量。不同独立
+calculation group 共享同一节点时，调用方/调度器先划分各组预算，不能重复授权。
+
+```cpp
+autoqc::Runtime runtime(autoqc::RuntimeOptions{
+    .use_mpi = true,
+    .topology = {.max_ranks_per_node = 2, .node_threads = 16,
+                 .node_memory_bytes = std::size_t{8} * 1024 * 1024 * 1024}});
+autoqc::ExecutionContext calculation(runtime);  // all ranks
+if (calculation.Rank() == 0) {
+  auto local = calculation.Local();
+  // root-only molecular preparation; no calculation collectives here
+  local.Close();
+}
+calculation.Require(true);  // all ranks; coordinate real preparation errors
+calculation.Close();
+runtime.Shutdown();
+```
+
+此策略不设置 CPU affinity，也不探测调度器配额；绑定由启动器或 BindCpuSocket 完成。
+MPI_THREAD_FUNNELED 下仅初始化线程可调用
 MPI，包括经 HDF5 间接到达的调用。现有代码不提供通用异步 DAG 或后台通信线程。
-测试见 `unit_test/utils/parallel_test.cpp`；MPI 分支独立构建并要求调用方提供节点分配。
+测试见 `unit_test/utils/parallel_test.cpp`；MPI 分支独立构建。`mpi-runtime` test preset
+显式运行 runtime 的 1/2/3/4-rank lane；默认 native test preset 仍排除 MPI。测试使用
+明确的小型共享节点预算；本机 MPI 通过不等于跨节点通过。
+
+分块通信/owner 归约采用 block2 `parallel_mpi.hpp` 与 `parallel_rule.hpp` 的设计思路，
+独立实现，保留 AutoQC 显式资源和共同错误协议。每个 typed chunk 的 count 按实际
+标量类型限制在 int 范围内，不把 complex 数量先乘二。`transfer_bytes` 同时限制
+广播与 span reduction 分块；零长度仍参加预检，失败在 payload 前保持输出。归约
+统计记录调用数和时间，sent/received_bytes 仍仅统计广播逻辑流量。

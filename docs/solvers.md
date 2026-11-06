@@ -556,15 +556,17 @@ Arbitrary local strides and conjugated input are packed into compact column
 storage; distributed views and output aliasing are rejected. Input is preserved.
 Preflight failures and nonzero backend status leave caller outputs unchanged.
 
-Build with `AUTOQC_ENABLE_ZQUATEV=ON`, `AUTOQC_ENABLE_NUMERICS=ON`, MKL LP64 and
-`AUTOQC_ZQUATEV_ROOT` pointing to upstream `qsimulate-open/zquatev` revision
-`1c9249f554fc749e27ed510bf54e168db6d0277b`. Configuration checks all seven numerical
-source/header hashes and the complex dot ABI. There is no automatic download.
+KR is enabled by default with `AUTOQC_ENABLE_ZQUATEV=ON` and requires
+`AUTOQC_ENABLE_NUMERICS=ON`, MKL LP64. CMake fetches upstream
+`qsimulate-open/zquatev` revision `1c9249f554fc749e27ed510bf54e168db6d0277b`
+into the build's `_deps/` directory. Configuration checks all seven numerical
+source/header hashes and the complex dot ABI. Repeated builds reuse the sources.
 The four upstream translation units compile unchanged with the project toolchain;
 a generated private bridge keeps upstream namespaces/headers out of the public API.
 The BSD-2 notice is installed under `share/autoqc/licenses/zquatev.LICENSE`.
-Installed consumers use `find_package(autoqc REQUIRED COMPONENTS kramers)` and
-link `autoqc::kramers`; core-only consumers need no zquatev. Without that component,
+`autoqc::native` links KR transitively; standalone consumers can request the
+`kramers` component and link `autoqc::kramers`. The `core-only` preset disables KR.
+Core-only consumers need no zquatev. Without that component,
 nonempty `KramersEighInto` returns `kLapackUnavailable`.
 
 The query's `controlled` field describes caller-provided `LapackWorkspace<complex<double>>`:

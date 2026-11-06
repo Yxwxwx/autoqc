@@ -303,8 +303,7 @@ class SCFResponseWorkspace {
     for (std::size_t h = 0; h < channels_; ++h) {
       const auto c = coefficients(h), d = density(h), f = fock(h);
       for (auto x : {c, d, f}) {
-        ArrayRequire(!x.IsDistributed() &&
-                         std::ranges::equal(x.shape(), std::array{n_, n_}),
+        ArrayRequire(std::ranges::equal(x.shape(), std::array{n_, n_}),
                      ArrayErrorCode::kShape);
         ValidateStorage(x);
       }
@@ -393,8 +392,7 @@ class SCFResponseWorkspace {
   void ValidateRotation(NDArray<const T, 1> step,
                         NDArray<T, 3> coefficients) const {
     ArrayRequire(ready_ && !busy_, ArrayErrorCode::kLayout);
-    ArrayRequire(step.Size() == Coordinates() && !step.IsDistributed() &&
-                     !coefficients.IsDistributed() &&
+    ArrayRequire(step.Size() == Coordinates() &&
                      std::ranges::equal(coefficients.shape(),
                                         std::array{channels_, n_, n_}),
                  ArrayErrorCode::kShape);
@@ -460,7 +458,6 @@ class SCFResponseWorkspace {
   // and Kramers members have the same branch membership by preparation.
   double DiracSeaWeight(NDArray<const T, 1> direction) const {
     ArrayRequire(domain_ == SCFOrbitalDomain::kDiracStationarity &&
-                     !direction.IsDistributed() &&
                      direction.Size() == Coordinates(),
                  ArrayErrorCode::kLayout);
     double total = 0, sea = 0;
@@ -564,9 +561,7 @@ class SCFResponseWorkspace {
                       NDArray<const T, 3> physical_fock, NDArray<T, 1> output) {
     CheckOutput(output);
     ArrayRequire(frame == frame_, ArrayErrorCode::kLayout);
-    ArrayRequire(!coordinates.IsDistributed() &&
-                     coordinates.Size() == Coordinates() &&
-                     !physical_fock.IsDistributed() &&
+    ArrayRequire(coordinates.Size() == Coordinates() &&
                      std::ranges::equal(physical_fock.shape(),
                                         std::array{channels_, n_, n_}),
                  ArrayErrorCode::kShape);
@@ -640,9 +635,7 @@ class SCFResponseWorkspace {
     CheckOutput(output);
     const BusyScope scope(busy_);
     CheckResponse(response);
-    ArrayRequire(
-        !direction.IsDistributed() && direction.Size() == Coordinates(),
-        ArrayErrorCode::kShape);
+    ArrayRequire(direction.Size() == Coordinates(), ArrayErrorCode::kShape);
     ArrayCheckOutput(output, direction);
     ValidateStorage(direction);
     for (std::size_t i = 0; i < Coordinates(); ++i) {
@@ -699,8 +692,7 @@ class SCFResponseWorkspace {
   template <LapackScalar U>
   void CheckOutput(NDArray<U, 1> output) const {
     ArrayRequire(ready_ && !busy_, ArrayErrorCode::kLayout);
-    ArrayRequire(!output.IsDistributed() && output.Size() == Coordinates(),
-                 ArrayErrorCode::kShape);
+    ArrayRequire(output.Size() == Coordinates(), ArrayErrorCode::kShape);
     ArrayRequire(!output.IsConjugated() && output.IsNonOverlapping(),
                  ArrayErrorCode::kLayout);
     ValidateStorage(output);

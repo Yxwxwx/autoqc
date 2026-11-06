@@ -7,7 +7,7 @@ standard lint target. The repository uses a single top-level `autoqc` namespace.
 ## Conventions
 
 - Formatting: Google C++, 2-space indentation, 80-column soft limit, LF.
-- Types and ordinary functions: `TensorView`, `BuildFock()`.
+- Types and ordinary functions: `NDArray`, `BuildFock()`.
 - Variables and parameters: `nao`, `fock_matrix`, `n_spinors`.
 - Class data: `data_`; struct data: `data`.
 - Nonlocal constants: `kDefaultTolerance`; enum values: `kConverged`.
@@ -25,9 +25,15 @@ site-specific compilers in `.clangd`.
 
 ```bash
 tools/dev-env.sh cmake --preset native-release
-# Let clangd discover the selected preset from src/ and unit_test/.
-ln -sfn tmp/native-release/compile_commands.json compile_commands.json
+# Let clangd discover the MPI-disabled build from src/ and unit_test/.
+ln -sfn build/compile_commands.json compile_commands.json
 ```
+
+Keep both `build/` (MPI disabled) and `build-mpi/` (MPI enabled) as required
+by `AGENTS.md`. To inspect MPI-specific code in the editor, point this link
+at `build-mpi/compile_commands.json`. Run maintained tests through CTest;
+run temporary probes from `tmp/` so relative scratch files stay out of the
+repository root.
 
 When the compiler and clang tools come from different installations, record
 the compiler's builtin headers in the real build commands. This prevents
@@ -65,12 +71,11 @@ clang-tidy --version
 clangd --version
 
 # Format a touched source file (do not mass-rewrite old sources casually).
-clang-format -i src/utils/your_module.cpp
-clang-format --dry-run --Werror src/utils/your_module.cpp
+clang-format -i src/utils/your_module.hpp
+clang-format --dry-run --Werror src/utils/your_module.hpp
 
 # Analyze a real compilation unit; use -p . for root compile_commands.json.
 # Every enabled check is an error; a nonzero exit status must fail the check.
-clang-tidy -p . src/utils/your_module.cpp
 clang-tidy -p . unit_test/utils/your_test.cpp
 ```
 

@@ -26,6 +26,7 @@
 #include "utils/blas.hpp"
 #include "utils/lapack.hpp"
 #include "utils/simd.hpp"
+#include "utils/threading.hpp"
 
 namespace autoqc {
 
@@ -234,12 +235,7 @@ struct NDArraySlice {
   }
 };
 
-template <class T, std::size_t rank>
-class NDArrayStorage;
-template <class T, std::size_t rank>
-class TileLease;
-
-// A borrowed local view or distributed descriptor. Neither owns payload.
+// A borrowed local view; it never owns payload or performs communication.
 // Dynamic local rank borrows immutable shape/stride metadata as well.
 template <class T = double, std::size_t r = std::dynamic_extent>
 class NDArray {
@@ -293,10 +289,8 @@ class NDArray {
         size_(other.size_),
         min_(other.min_),
         max_(other.max_),
-        conjugated_(other.conjugated_),
-        distributed_(other.distributed_) {}
+        conjugated_(other.conjugated_) {}
   constexpr NDArray Rebind(std::span<T> storage, std::size_t origin = 0) const {
-    RequireLocal();
     (void)ArrayMultiply(storage.size(), sizeof(T));
     ArrayRequire(origin <= storage.size(), ArrayErrorCode::kBounds);
     ArrayRequire(
@@ -308,11 +302,6 @@ class NDArray {
     result.origin_ = origin;
     return result;
   }
-  constexpr bool IsDistributed() const noexcept {
-    return distributed_ != nullptr;
-  }
-  const NDArrayStorage<ValueType, r>& Descriptor() const;
-  TileLease<T, r> LocalTile(std::size_t tile) const;
   constexpr std::size_t Rank() const {
     return shape_.size();
   }
@@ -326,23 +315,18 @@ class NDArray {
     return shape_;
   }
   constexpr std::span<const std::ptrdiff_t> strides() const {
-    RequireLocal();
     return strides_;
   }
   constexpr std::span<T> Storage() const {
-    RequireLocal();
     return storage_;
   }
   constexpr std::size_t Origin() const {
-    RequireLocal();
     return origin_;
   }
   constexpr T* data() const {
-    RequireLocal();
     return origin_ ? storage_.data() + origin_ : storage_.data();
   }
   constexpr std::size_t MaxStorageSpan() const {
-    RequireLocal();
     return size_ ? static_cast<std::size_t>(max_ - min_) + 1 : 0;
   }
   constexpr T* StorageBegin() const {
@@ -358,12 +342,10 @@ class NDArray {
     return NDArray<const ValueType, r>(*this);
   }
   constexpr NDArray<T> AsDynamic() const& {
-    RequireLocal();
     return {storage_, shape(), strides(), origin_, conjugated_};
   }
   NDArray<T> AsDynamic() const&& = delete;
   constexpr std::ptrdiff_t LinearOffset(std::size_t linear) const {
-    RequireLocal();
     ArrayRequire(linear < Size(), ArrayErrorCode::kBounds);
     std::ptrdiff_t offset = 0;
     for (auto axis = Rank(); axis-- > 0;) {
@@ -374,7 +356,6 @@ class NDArray {
     return offset;
   }
   constexpr std::ptrdiff_t Offset(std::span<const std::size_t> indices) const {
-    RequireLocal();
     ArrayRequire(indices.size() == Rank());
     std::ptrdiff_t offset = 0;
     for (std::size_t axis = 0; axis < Rank(); ++axis) {
@@ -393,9 +374,6 @@ class NDArray {
     }
   }
   constexpr bool IsContiguous(ArrayOrder order = ArrayOrder::kRowMajor) const {
-    if (IsDistributed()) {
-      return false;
-    }
     if (Size() == 0) {
       return true;
     }
@@ -587,29 +565,7 @@ class NDArray {
     return TransposeView({1, 0}).Conjugate();
   }
 
-  // Window setup/teardown and Sync are explicit collective phase boundaries.
-  // Transfers are synchronous, one-sided, and require only the calling rank.
-  void OpenRemoteAccess() const;
-  void CloseRemoteAccess() const;
-  void Sync() const;
-  template <std::size_t output_rank>
-  void GetInto(std::span<const std::size_t> origin,
-               NDArray<ValueType, output_rank> output,
-               std::span<ValueType> workspace) const;
-  template <class U, std::size_t input_rank>
-  void PutFrom(std::span<const std::size_t> origin,
-               NDArray<U, input_rank> input,
-               std::span<ValueType> workspace) const
-    requires(!std::is_const_v<T>);
-
  private:
-  using StoragePointer = std::conditional_t<std::is_const_v<T>,
-                                            const NDArrayStorage<ValueType, r>*,
-                                            NDArrayStorage<ValueType, r>*>;
-  explicit NDArray(StoragePointer storage);
-  constexpr void RequireLocal() const {
-    ArrayRequire(!IsDistributed(), ArrayErrorCode::kLayout);
-  }
   static constexpr Strides DenseStrides(const Shape& shape, ArrayOrder order)
     requires(r != std::dynamic_extent)
   {
@@ -620,7 +576,6 @@ class NDArray {
   void MetadataOutput(std::span<std::size_t> shape,
                       std::span<std::ptrdiff_t> strides,
                       std::size_t rank) const {
-    RequireLocal();
     ArrayRequire(shape.size() >= rank && strides.size() >= rank,
                  ArrayErrorCode::kWorkspace);
     const std::array regions{std::as_bytes(this->shape()),
@@ -639,17 +594,12 @@ class NDArray {
   }
   template <class, std::size_t>
   friend class NDArray;
-  template <class, std::size_t>
-  friend class NDArrayStorage;
-  template <class, std::size_t>
-  friend class TileLease;
   std::span<T> storage_;
   Shape shape_{};
   Strides strides_{};
   std::size_t origin_ = 0, size_ = 0;
   std::ptrdiff_t min_ = 0, max_ = 0;
   bool conjugated_ = false;
-  StoragePointer distributed_ = nullptr;
 };
 
 // A single aliasing contract for caller-owned outputs and scratch spans.
@@ -960,13 +910,26 @@ auto Norm(const Source& source) {
     return std::abs(source.Read(source.LinearOffset(0)));
   }
 #if !defined(XSIMD_NO_SUPPORTED_ARCHITECTURE)
-  if constexpr (std::is_same_v<T, float> || std::is_same_v<T, double>) {
+  if constexpr (std::is_same_v<T, float> || std::is_same_v<T, double> ||
+                std::is_same_v<T, std::complex<float>> ||
+                std::is_same_v<T, std::complex<double>>) {
     if constexpr (requires {
                     source.IsContiguous();
                     static_cast<const T*>(source.data());
                   }) {
-      if (source.Size() >= 2 * SimdBatch<T>::size && source.IsContiguous()) {
-        return ArrayContiguousNorm(source.data(), source.Size());
+      constexpr std::size_t kComponents = std::is_same_v<T, Real> ? 1 : 2;
+      if (source.Size() >= 2 * SimdBatch<Real>::size / kComponents &&
+          source.IsContiguous()) {
+        // std::complex arrays expose interleaved real/imaginary components.
+        const auto value = ArrayContiguousNorm(
+            reinterpret_cast<const Real*>(static_cast<const T*>(source.data())),
+            ArrayMultiply(kComponents, source.Size()));
+        if constexpr (std::is_same_v<T, Real>) {
+          return value;
+        } else if (std::isfinite(value)) {
+          return value;
+        }
+        // Preserve scalar hypot's non-finite component conventions.
       }
     }
   }
@@ -1047,9 +1010,9 @@ std::size_t MatmulWorkspace(const A& a, const B& b, const NDArray<T, r>& c) {
   (void)ArrayMultiply(count, sizeof(T));
   return count;  // Elements of T; all packing and output conversion included.
 }
-template <class A, class B, class T, std::size_t r>
-void MatmulInto(const A& a, const B& b, NDArray<T, r> c,
-                std::span<T> workspace = {}, T alpha = T{1}, T beta = T{})
+template <class A, class B, class T, std::size_t r, class Gemm>
+void ArrayMatmulInto(const A& a, const B& b, NDArray<T, r> c,
+                     std::span<T> workspace, T alpha, T beta, Gemm&& gemm)
   requires(!std::is_const_v<T>)
 {
   const auto required = MatmulWorkspace(a, b, c);
@@ -1091,12 +1054,89 @@ void MatmulInto(const A& a, const B& b, NDArray<T, r> c,
       PackRangeInto(c, 0, remaining.first(c.Size()));
     }
   }
-  ArrayRequire(BlasGemm(la.operation, lb.operation, m, n, k, alpha, pa,
-                        la.leading, pb, lb.leading, beta, pc, lc.leading),
+  ArrayRequire(gemm(la.operation, lb.operation, m, n, k, alpha, pa, la.leading,
+                    pb, lb.leading, beta, pc, lc.leading),
                ArrayErrorCode::kOverflow);
   if (pack_output) {
     UnpackRangeInto(remaining.first(c.Size()), 0, c);
   }
+}
+
+template <class A, class B, class T, std::size_t r>
+void MatmulInto(const A& a, const B& b, NDArray<T, r> c,
+                std::span<T> workspace = {}, T alpha = T{1}, T beta = T{})
+  requires(!std::is_const_v<T>)
+{
+  ArrayMatmulInto(a, b, c, workspace, alpha, beta,
+                  [](auto... args) { return BlasGemm(args...); });
+}
+
+// Explicit policy; the overload above retains the caller's BLAS thread scope.
+// Packing is shared across disjoint row owners, including strided inputs.
+template <class A, class B, class T, std::size_t r>
+void MatmulInto(const EinsumExecutionPolicy& execution, const A& a, const B& b,
+                NDArray<T, r> c, std::span<T> workspace = {}, T alpha = T{1},
+                T beta = T{})
+  requires(!std::is_const_v<T>)
+{
+  ArrayRequire(execution.max_threads > 0, ArrayErrorCode::kThread);
+  ArrayRequire(execution.threading <= EinsumThreading::kGemm &&
+                   BlasCapabilitiesCompatible(execution.blas),
+               ArrayErrorCode::kBackend);
+  const auto backend = BlasCapabilitiesFor<T>(execution.blas);
+  ArrayMatmulInto(
+      a, b, c, workspace, alpha, beta,
+      [&](BlasOperation op_a, BlasOperation op_b, std::size_t m, std::size_t n,
+          std::size_t k, T scale, const T* pa, std::size_t lda, const T* pb,
+          std::size_t ldb, T accumulate, T* pc, std::size_t ldc) {
+        ThreadingPlan threading;
+        if (execution.threading != EinsumThreading::kSerial) {
+          if (execution.threading != EinsumThreading::kBatch &&
+              (backend.local_thread_override || backend.fixed_threads > 1)) {
+            threading.blas_threads = backend.local_thread_override
+                                         ? execution.max_threads
+                                         : backend.fixed_threads;
+          }
+#ifdef _OPENMP
+          else if (execution.threading != EinsumThreading::kGemm &&
+                   backend.concurrent_calls == BlasSupport::kSupported) {
+            // shortcut: startup estimate shared with einsum; calibrate on new
+            // CPUs.
+            const long double work =
+                2.L * m * n * k * (std::is_arithmetic_v<T> ? 1 : 4);
+            threading.outer_threads = static_cast<int>(std::max(
+                1.L, std::min({static_cast<long double>(execution.max_threads),
+                               static_cast<long double>(m), work / 65536})));
+          }
+#endif
+        }
+        threading = threading.ForCurrentTeam(backend, execution.max_threads);
+        if (threading.outer_threads == 1) {
+          const BlasThreadScope scope(
+              backend.local_thread_override ? threading.blas_threads : 0);
+          return BlasGemm(op_a, op_b, m, n, k, scale, pa, lda, pb, ldb,
+                          accumulate, pc, ldc);
+        }
+        const auto tasks = static_cast<std::size_t>(threading.outer_threads);
+        const auto stride = op_a == BlasOperation::kNone ? lda : 1;
+        bool ok = true;
+#ifdef _OPENMP
+#pragma omp parallel num_threads(threading.outer_threads) reduction(&& : ok)
+#endif
+        {
+          const BlasThreadScope scope(backend.local_thread_override ? 1 : 0);
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+          for (std::size_t tile = 0; tile < tasks; ++tile) {
+            const auto first = tile * (m / tasks) + std::min(tile, m % tasks);
+            const auto rows = m / tasks + (tile < m % tasks ? 1 : 0);
+            ok &= BlasGemm(op_a, op_b, rows, n, k, scale, pa + first * stride,
+                           lda, pb, ldb, accumulate, pc + first * ldc, ldc);
+          }
+        }
+        return ok;
+      });
 }
 
 // Counts include explicit column-major packing. Queries may call the backend;
@@ -1116,8 +1156,10 @@ LapackWorkspaceSize ArrayLapackSize(LapackWorkspaceSize size,
   return size;
 }
 template <LapackScalar T = double>
-LapackWorkspaceSize EighWorkspace(std::size_t n, bool optimal = true) {
-  return ArrayLapackSize<T>(LapackEighWorkspace<T>(n, optimal),
+LapackWorkspaceSize EighWorkspace(std::size_t n, bool optimal = true,
+                                  EighDriver driver = EighDriver::kQr) {
+  ArrayRequire(driver <= EighDriver::kDivideConquer, ArrayErrorCode::kLayout);
+  return ArrayLapackSize<T>(LapackEighWorkspace<T>(n, optimal, driver),
                             ArrayMultiply(n, n), n);
 }
 template <LapackScalar T = double>
@@ -1205,25 +1247,35 @@ void ArrayPackFinite(const Source& source, NDArray<T, 2> output,
 // outputs.
 template <class A, std::size_t rv, LapackScalar T, std::size_t rq>
 int EighInto(const A& a, NDArray<double, rv> values, NDArray<T, rq> vectors,
-             LapackWorkspace<T> workspace) {
+             LapackWorkspace<T> workspace,
+             EighDriver driver = EighDriver::kQr) {
   ArrayRequire(a.Rank() == 2 && values.Rank() == 1 && vectors.Rank() == 2);
   const auto n = a.shape()[0];
   ArrayRequire(a.shape()[1] == n && values.Size() == n &&
                vectors.shape()[0] == n && vectors.shape()[1] == n);
   ArrayCheckOutput(values, a, vectors);
   ArrayCheckOutput(vectors, a);
-  ArrayLapackSpace(workspace, EighWorkspace<T>(n, false), a, values, vectors);
+  ArrayLapackSpace(workspace, EighWorkspace<T>(n, false, driver), a, values,
+                   vectors);
   if (!n) {
     return 0;
   }
   auto matrix = ArrayColumnMatrix(workspace.scalar, n, n);
   ArrayPackFinite(a, matrix, true);
   auto work = workspace.scalar.subspan(n * n);
-  const int info = LapackEigh(
-      int(n), matrix.data(), workspace.real.data(), work.data(),
-      int(std::min(work.size(),
-                   static_cast<std::size_t>(std::numeric_limits<int>::max()))),
-      workspace.real.data() + n);
+  const auto length = [](std::size_t size) {
+    return int(std::min(size, std::size_t(std::numeric_limits<int>::max())));
+  };
+  const int info =
+      driver == EighDriver::kQr
+          ? LapackEigh(int(n), matrix.data(), workspace.real.data(),
+                       work.data(), length(work.size()),
+                       workspace.real.data() + n)
+          : LapackEighDivideConquer(
+                int(n), matrix.data(), workspace.real.data(), work.data(),
+                length(work.size()), workspace.real.data() + n,
+                length(workspace.real.size() - n), workspace.integer.data(),
+                length(workspace.integer.size()));
   if (!info) {
     CopyInto(matrix, vectors);
     CopyInto(NDArray<const double, 1>(workspace.real.first(n), {n}), values);
@@ -1404,7 +1456,6 @@ class NDArraySpace {
   void Validate(NDArray<U, rank> vector) const {
     static_assert(rank == 1 || rank == 2);
     static_assert(std::same_as<std::remove_const_t<U>, T>);
-    ArrayRequire(!vector.IsDistributed(), ArrayErrorCode::kLayout);
     ArrayRequire(vector.shape()[0] == dimension_);
     if constexpr (!std::is_const_v<U>) {
       ArrayRequire(vector.IsNonOverlapping(), ArrayErrorCode::kAliasing);

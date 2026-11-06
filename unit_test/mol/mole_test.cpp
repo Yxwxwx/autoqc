@@ -1119,6 +1119,40 @@ TEST(MoleFluent, MemoryPolicyIsConstexprSharedAndNotScientificIdentity) {
   EXPECT_EQ(process->Stats().live_bytes, before);
 }
 
+TEST(MoleFluent, ExternalReservationsChargeMoleculeAndProcessAndRollback) {
+  const auto process = AcquireDefaultResources();
+  const auto molecule = kSmallMemory.Build();
+  const auto owner = molecule.ResourceOwner();
+  const auto available = owner->AvailableBytes();
+  const auto process_available = process->AvailableBytes();
+  const auto stats = process->Stats();
+  ASSERT_GT(process_available, available + 1);
+  {
+    auto reservation = owner->ReserveExternalBytes(available);
+    EXPECT_EQ(owner->AvailableBytes(), 0U);
+    EXPECT_EQ(process->AvailableBytes(), process_available - available);
+    EXPECT_EQ(process->Stats().live_bytes, stats.live_bytes);
+    EXPECT_EQ(process->Stats().allocations, stats.allocations);
+    EXPECT_FALSE(Buffer<std::byte>::Create(molecule.GetAllocator(), 1));
+    EXPECT_THROW(owner->ReserveExternalBytes(1), ArrayError);
+  }
+  EXPECT_EQ(owner->AvailableBytes(), available);
+  EXPECT_EQ(process->AvailableBytes(), process_available);
+  // The process admission succeeds first; failed molecular admission rolls it
+  // back.
+  EXPECT_THROW(owner->ReserveExternalBytes(available + 1), ArrayError);
+  EXPECT_EQ(process->AvailableBytes(), process_available);
+  {
+    auto reservation = process->ReserveBytes(process_available - 16);
+    ASSERT_TRUE(reservation);
+    EXPECT_EQ(owner->AvailableBytes(), 16U);
+    EXPECT_THROW(owner->ReserveExternalBytes(17), ArrayError);
+    EXPECT_EQ(owner->AvailableBytes(), 16U);
+  }
+  EXPECT_EQ(owner->AvailableBytes(), available);
+  EXPECT_EQ(process->AvailableBytes(), process_available);
+}
+
 TEST(MoleFluent, NamedVersionsAndMixedOverridesAreOrderIndependent) {
   const auto mol = kWaterDefinition.Build();
   EXPECT_EQ(mol.NumAtoms(), 3);

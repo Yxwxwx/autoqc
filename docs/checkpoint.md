@@ -2,7 +2,8 @@
 
 `checkpoint.hpp` 在现有 ScratchSession、HdfFile/Dataset 和 IOPlan 上提供多数组一致性
 检查点。一个 generation 的全部必需数组写入同一个 staging HDF5 文件，提交只替换
-一个正式文件名。NDArray 和数值 kernel 不增加 I/O 或分配逻辑。
+一个正式文件名。整数组接口使用 Complete GlobalArrayView；局部块仍使用 NDArray。
+PartialSum 必须先显式归约。NDArray 和数值 kernel 不增加 I/O 或分配逻辑。
 
 名称传入 `"scf.chk"` 时正式文件直接使用 `.chk` 后缀，内容仍是 HDF5；
 原有无后缀名称继续生成 `.h5`。例如将下例的 `"snapshot"` 换为 `"scf.chk"`，

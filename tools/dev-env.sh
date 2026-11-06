@@ -11,7 +11,7 @@ export AUTOQC_LLVM_ROOT=/home/Yxwxwx/Applications/llvm-21.1.8-release
 export MKLROOT=/software/Applications/intel/mkl/2025.0
 unset OpenBLAS_ROOT
 export AUTOQC_DEPS_ROOT=${AUTOQC_DEPS_ROOT:-/home/Yxwxwx/Applications/autoqc-clang-21.1.8-deps}
-for autoqc_required in bin/mpicc bin/mpicxx bin/mpirun lib/libmpi.so lib/libhdf5.so lib/libcint.so lib/libgtest.a include/xsimd/xsimd.hpp; do
+for autoqc_required in bin/mpicc bin/mpicxx bin/mpirun lib/libmpi.so lib/libhdf5.so lib/libgtest.a include/xsimd/xsimd.hpp; do
   if [[ ! -f "$AUTOQC_DEPS_ROOT/$autoqc_required" ]]; then
     printf 'Incomplete autoqc dependency prefix: %s (missing %s)\n' "$AUTOQC_DEPS_ROOT" "$autoqc_required" >&2
     exit 1

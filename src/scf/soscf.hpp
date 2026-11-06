@@ -28,9 +28,7 @@ namespace autoqc {
 // entries.
 template <class T>
 void SCFCheckHermitian(NDArray<const T, 2> matrix) {
-  ArrayRequire(
-      !matrix.IsDistributed() && matrix.shape()[0] == matrix.shape()[1],
-      ArrayErrorCode::kLayout);
+  ArrayRequire(matrix.shape()[0] == matrix.shape()[1], ArrayErrorCode::kLayout);
   double scale = 0, defect = 0;
   for (std::size_t i = 0; i < matrix.shape()[0]; ++i) {
     for (std::size_t j = 0; j <= i; ++j) {
@@ -117,8 +115,7 @@ class SCFOrbitalChart {
   void RotateInto(NDArray<const T, 2> base, NDArray<const T, 1> coordinates,
                   NDArray<T, 2> output) const {
     CheckCoordinates(coordinates);
-    ArrayRequire(!base.IsDistributed() && !output.IsDistributed() &&
-                     base.shape()[1] == orbitals_ &&
+    ArrayRequire(base.shape()[1] == orbitals_ &&
                      output.shape()[1] == orbitals_ &&
                      base.shape()[0] == output.shape()[0],
                  ArrayErrorCode::kShape);
@@ -141,11 +138,10 @@ class SCFOrbitalChart {
                     NDArray<const T, 1> coordinates, NDArray<T, 1> output,
                     std::span<std::type_identity_t<T>> scratch) const {
     CheckCoordinates(coordinates);
-    ArrayRequire(!physical_fock.IsDistributed() &&
-                     physical_fock.shape()[0] == channels_ &&
+    ArrayRequire(physical_fock.shape()[0] == channels_ &&
                      physical_fock.shape()[1] == orbitals_ &&
                      physical_fock.shape()[2] == orbitals_ &&
-                     !output.IsDistributed() && output.Size() == Coordinates(),
+                     output.Size() == Coordinates(),
                  ArrayErrorCode::kShape);
     ArrayRequire(scratch.size() >= GradientWorkspaceElements(),
                  ArrayErrorCode::kWorkspace);
@@ -216,7 +212,7 @@ class SCFOrbitalChart {
   void DensityResponseAtOriginInto(NDArray<const T, 1> direction,
                                    NDArray<T, 3> output) const {
     CheckCoordinates(direction);
-    ArrayRequire(!output.IsDistributed() && output.shape()[0] == channels_ &&
+    ArrayRequire(output.shape()[0] == channels_ &&
                      output.shape()[1] == orbitals_ &&
                      output.shape()[2] == orbitals_,
                  ArrayErrorCode::kShape);
@@ -255,8 +251,7 @@ class SCFOrbitalChart {
     CheckCoordinates(direction);
     CheckPhysicalMatrix(physical_fock);
     CheckPhysicalMatrix(response);
-    ArrayRequire(!output.IsDistributed() && output.Size() == Coordinates(),
-                 ArrayErrorCode::kShape);
+    ArrayRequire(output.Size() == Coordinates(), ArrayErrorCode::kShape);
     ArrayRequire(scratch.size() >= HessianWorkspaceElements(),
                  ArrayErrorCode::kWorkspace);
     CheckWritable(output);
@@ -356,8 +351,7 @@ class SCFOrbitalChart {
   void Initialize(NDArray<const double, 2> occupations,
                   std::span<const std::uint8_t> active, Allocator* allocator,
                   std::size_t limit, Select select = nullptr) {
-    ArrayRequire(!occupations.IsDistributed() &&
-                     occupations.shape()[0] == channels_ &&
+    ArrayRequire(occupations.shape()[0] == channels_ &&
                      occupations.shape()[1] == orbitals_ && channels_ > 0 &&
                      channels_ <= BlasCapabilities::kIntegerLimit &&
                      orbitals_ <= BlasCapabilities::kIntegerLimit &&
@@ -436,8 +430,7 @@ class SCFOrbitalChart {
   }
   template <LapackScalar T>
   void CheckPhysicalMatrix(NDArray<const T, 3> physical_fock) const {
-    ArrayRequire(!physical_fock.IsDistributed() &&
-                     physical_fock.shape()[0] == channels_ &&
+    ArrayRequire(physical_fock.shape()[0] == channels_ &&
                      physical_fock.shape()[1] == orbitals_ &&
                      physical_fock.shape()[2] == orbitals_,
                  ArrayErrorCode::kShape);
@@ -453,9 +446,7 @@ class SCFOrbitalChart {
 
   template <class T>
   void CheckCoordinates(NDArray<const T, 1> coordinates) const {
-    ArrayRequire(
-        !coordinates.IsDistributed() && coordinates.Size() == Coordinates(),
-        ArrayErrorCode::kShape);
+    ArrayRequire(coordinates.Size() == Coordinates(), ArrayErrorCode::kShape);
     for (std::size_t k = 0; k < Coordinates(); ++k) {
       ArrayRequire(SolverFinite(coordinates.At({k})) &&
                        std::isfinite(std::abs(coordinates.At({k}))),
@@ -606,17 +597,16 @@ class SCFKramersOrbitalChart {
     return full_.Pairs()[2 * coordinate + member];
   }
   void ValidateBase(NDArray<const Scalar, 2> base) const {
-    ArrayRequire(!base.IsDistributed() && base.shape()[0] == order_.Size() &&
-                     base.shape()[1] == Orbitals(),
-                 ArrayErrorCode::kShape);
+    ArrayRequire(
+        base.shape()[0] == order_.Size() && base.shape()[1] == Orbitals(),
+        ArrayErrorCode::kShape);
     CheckPairing(base);
   }
   void RotateInto(NDArray<const Scalar, 2> base,
                   NDArray<const Scalar, 1> coordinates,
                   NDArray<Scalar, 2> output) const {
     CheckCoordinates(coordinates);
-    ArrayRequire(!base.IsDistributed() && !output.IsDistributed() &&
-                     base.shape()[0] == order_.Size() &&
+    ArrayRequire(base.shape()[0] == order_.Size() &&
                      base.shape()[1] == Orbitals() &&
                      std::ranges::equal(output.shape(), base.shape()),
                  ArrayErrorCode::kShape);
@@ -651,11 +641,10 @@ class SCFKramersOrbitalChart {
   void DensityResponseAtOriginInto(NDArray<const Scalar, 1> direction,
                                    NDArray<Scalar, 3> output) const {
     CheckCoordinates(direction);
-    ArrayRequire(!output.IsDistributed() &&
-                     std::ranges::equal(
-                         output.shape(),
-                         std::array{std::size_t{1}, Orbitals(), Orbitals()}),
-                 ArrayErrorCode::kShape);
+    ArrayRequire(
+        std::ranges::equal(output.shape(),
+                           std::array{std::size_t{1}, Orbitals(), Orbitals()}),
+        ArrayErrorCode::kShape);
     CheckWritable(output);
     ArrayCheckOutput(output, direction);
     for (std::size_t k = 0; k < Coordinates(); ++k) {
@@ -714,8 +703,8 @@ class SCFKramersOrbitalChart {
                             std::span<const std::uint8_t> active, Select select,
                             Visit&& visit) {
     const auto n = occupations.shape()[1];
-    ArrayRequire(!occupations.IsDistributed() && occupations.shape()[0] == 1 &&
-                     n % 2 == 0 && n <= BlasCapabilities::kIntegerLimit &&
+    ArrayRequire(occupations.shape()[0] == 1 && n % 2 == 0 &&
+                     n <= BlasCapabilities::kIntegerLimit &&
                      (active.empty() || active.size() == n),
                  ArrayErrorCode::kShape);
     for (std::size_t i = 0; i < n; i += 2) {
@@ -830,8 +819,7 @@ class SCFKramersOrbitalChart {
     return k % 2 == 0 ? 1. : -1.;
   }
   void CheckCoordinates(NDArray<const Scalar, 1> x) const {
-    ArrayRequire(!x.IsDistributed() && x.Size() == Coordinates(),
-                 ArrayErrorCode::kShape);
+    ArrayRequire(x.Size() == Coordinates(), ArrayErrorCode::kShape);
     for (std::size_t k = 0; k < Coordinates(); ++k) {
       ArrayRequire(
           SolverFinite(x.At({k})) && std::isfinite(std::abs(x.At({k}))),
@@ -846,8 +834,7 @@ class SCFKramersOrbitalChart {
     ArrayCheckScratch(std::span(this, 1), output);
   }
   void CheckOutput(NDArray<Scalar, 1> output) const {
-    ArrayRequire(!output.IsDistributed() && output.Size() == Coordinates(),
-                 ArrayErrorCode::kShape);
+    ArrayRequire(output.Size() == Coordinates(), ArrayErrorCode::kShape);
     CheckWritable(output);
   }
   template <class... Views>

@@ -16,6 +16,7 @@
 #include "mol/gto_backend.hpp"
 #include "mol/mole.hpp"
 #include "mol/mole_io.hpp"
+#include "scf/collective.hpp"
 #include "scf/driver.hpp"
 #include "scf/iteration.hpp"
 #include "scf/jk.hpp"
@@ -222,6 +223,65 @@ ScratchPath SaveSCFCheckpoint(const SCFResult<T>& result,
   return path;
 }
 
+// Collective output phase, called after Run has returned on every rank.
+// Directory/name/generation and the numerical snapshot are supplied by root.
+template <class T>
+ScratchPath SaveSCFCheckpoint(ExecutionContext& context,
+                              const SCFResult<T>& result,
+                              std::string_view directory = ".",
+                              std::string_view name = "scf.chk",
+                              std::uint64_t generation = 1,
+                              std::size_t io_bytes = 4096) {
+  std::array<std::uint64_t, 16> identities{};
+  EncodeMoleDigest(result.Identity(), std::span(identities).first(4));
+  EncodeMoleDigest(result.Frame().identity,
+                   std::span(identities).subspan(4, 4));
+  EncodeMoleDigest(result.Molecule().View().layout_hash,
+                   std::span(identities).subspan(8, 4));
+  EncodeMoleDigest(result.Molecule().View().state_hash,
+                   std::span(identities).subspan(12, 4));
+  context.MatchWords(identities);
+  context.MatchWords(std::array<std::uint64_t, 4>{
+      ArrayMpiTypeTag<T>(), result.Frame().dimension, result.Channels(),
+      result.Report().rank});
+  ScratchPath path;
+  std::array<char, 4096> text{};
+  std::uint64_t length = 0;
+  context.Validate([&] {
+    ArrayRequire(result.Molecule().MaxMemoryBytes() <= context.MemoryLimit(),
+                 ArrayErrorCode::kWorkspace);
+  });
+  SCFCollectivePhase(context, [&] {
+    if (context.Rank() == 0) {
+      StorageRequire(CheckpointWriteAvailable(),
+                     StorageErrorCode::kUnavailable);
+      StorageRequire(!directory.empty(), StorageErrorCode::kName);
+      ArrayRequire(generation > 0, ArrayErrorCode::kLayout);
+      (void)IOPlan<std::uint64_t, 1>::Query(io_bytes);
+      (void)IOPlan<T, 3>::Query(io_bytes);
+      auto local = context.Local(context.Policy());
+      {
+        ScratchPolicy policy;
+        policy.max_files = 2;
+        ScratchSession session(local, result.Molecule().GetAllocator(),
+                               directory, "checkpoint", "scf", policy);
+        path = SaveSCFCheckpoint(session, result, name, generation, io_bytes);
+        session.Finish(true);
+      }
+      local.Close();
+      length = path.View().size();
+      std::ranges::copy(path.View(), text.begin());
+    }
+  });
+  context.Broadcast(std::span(&length, 1), 0);
+  context.Validate(
+      [&] { ArrayRequire(length < text.size(), ArrayErrorCode::kShape); });
+  context.Broadcast(std::as_writable_bytes(std::span(text).first(length)), 0);
+  context.Validate(
+      [&] { path.Assign({text.data(), static_cast<std::size_t>(length)}); });
+  return path;
+}
+
 // An owning initial-density snapshot, not a newly converged SCF result. Exact
 // restart requires the same scientific definition; cross-basis projection is
 // a separate operation. Changed memory policy and numerical backend are
@@ -234,10 +294,159 @@ class SCFRestart {
              std::size_t io_bytes = 4096, bool energy_corrected = false,
              bool with_orbitals = false,
              std::span<const std::uint64_t> point_definition = {})
-      : molecule_(
-            molecule.WithGeometry(molecule.View().centers, LengthUnit::kBohr)),
+      : molecule_(std::in_place, molecule),
         identity_(identity),
         channels_(channels) {
+    Runtime runtime;
+    ExecutionContext context(runtime);
+    ReadFrom(context, frame, path, io_bytes, energy_corrected, with_orbitals,
+             point_definition);
+    context.Close();
+    runtime.Shutdown();
+  }
+
+  // Root alone reads HDF5. Every rank owns its snapshot after admission and
+  // publication; no shared filesystem access is required on peers.
+  SCFRestart(ExecutionContext& context, const Mole& molecule, AOFrame frame,
+             BasisDigest identity, std::size_t channels, std::string_view path,
+             std::size_t io_bytes = 4096, bool energy_corrected = false,
+             bool with_orbitals = false,
+             std::span<const std::uint64_t> point_definition = {})
+      : identity_(identity), channels_(channels) {
+    std::array<std::uint64_t, 16> identities{};
+    EncodeMoleDigest(identity, std::span(identities).first(4));
+    EncodeMoleDigest(frame.identity, std::span(identities).subspan(4, 4));
+    EncodeMoleDigest(molecule.View().layout_hash,
+                     std::span(identities).subspan(8, 4));
+    EncodeMoleDigest(molecule.View().state_hash,
+                     std::span(identities).subspan(12, 4));
+    context.MatchWords(identities);
+    context.MatchWords(std::array<std::uint64_t, 7>{
+        ArrayMpiTypeTag<T>(), frame.dimension, channels, io_bytes,
+        energy_corrected, with_orbitals, point_definition.size()});
+    context.MatchWords(point_definition);
+    SCFCollectivePhase(context, [&] {
+      ArrayRequire(channels > 0 && channels <= densities_.size(),
+                   ArrayErrorCode::kShape);
+      ArrayRequire(molecule.MaxMemoryBytes() <= context.MemoryLimit(),
+                   ArrayErrorCode::kWorkspace);
+      molecule_.emplace(molecule);
+      ArrayRequire(
+          frame == MakeAOFrame(Molecule().View(), frame.representation,
+                               frame.layout, frame.small_component_scale),
+          ArrayErrorCode::kLayout);
+    });
+    SCFCollectivePhase(context, [&] {
+      if (context.Rank() == 0) {
+        auto local = context.Local(context.Policy());
+        ReadFrom(local, frame, path, io_bytes, energy_corrected, with_orbitals,
+                 point_definition);
+        local.Close();
+      }
+    });
+    std::array<std::uint64_t, 5> sizes{
+        rank_, values_.Size(), coefficients_.Size(), occupations_.Size(),
+        point_group_.Size()};
+    context.Broadcast(std::span(sizes), 0);
+    context.Validate([&] {
+      const auto n = frame.dimension;
+      const auto count = ArrayMultiply(channels, ArrayMultiply(n, n));
+      const auto occupations = with_orbitals ? ArrayMultiply(channels, n) : 0;
+      const auto point = point_definition.empty()
+                             ? 0
+                             : SCFPointGroupStorage::Words(n, channels);
+      ArrayRequire(sizes[0] > 0 && sizes[0] <= n && sizes[1] == count &&
+                       sizes[2] == (with_orbitals ? count : 0) &&
+                       sizes[3] == occupations && sizes[4] == point,
+                   ArrayErrorCode::kShape);
+      auto bytes = ArrayMultiply(ArraySizeAdd(count, with_orbitals ? count : 0),
+                                 sizeof(T));
+      bytes = ArraySizeAdd(bytes, ArrayMultiply(occupations, sizeof(double)));
+      bytes = ArraySizeAdd(bytes, ArrayMultiply(point, sizeof(std::uint64_t)));
+      ArrayRequire(ArraySizeAdd(bytes, Molecule().LocalResourceBytes()) <=
+                       Molecule().MaxMemoryBytes(),
+                   ArrayErrorCode::kWorkspace);
+      if (context.Rank() != 0) {
+        const auto allocator = Molecule().GetAllocator();
+        rank_ = static_cast<std::size_t>(sizes[0]);
+        values_ = GtoAllocate<T>(allocator, count);
+        if (with_orbitals) {
+          coefficients_ = GtoAllocate<T>(allocator, count);
+          occupations_ = GtoAllocate<double>(allocator, occupations);
+        }
+        if (point) {
+          point_group_ = GtoAllocate<std::uint64_t>(allocator, point);
+        }
+      }
+    });
+    context.Broadcast(values_.Span(), 0);
+    context.Broadcast(coefficients_.Span(), 0);
+    context.Broadcast(occupations_.Span(), 0);
+    context.Broadcast(point_group_.Span(), 0);
+    context.Validate([&] {
+      const auto n = frame.dimension;
+      for (std::size_t h = 0; h < channels; ++h) {
+        densities_[h] = {frame,
+                         NDArray<const T, 2>(
+                             values_.Span().subspan(h * n * n, n * n), {n, n}),
+                         DensitySymmetry::kHermitian};
+      }
+      if (!point_definition.empty()) {
+        PointGroupState().RequireDefinition(point_definition);
+      }
+    });
+  }
+  SCFRestart(const SCFRestart&) = delete;
+  SCFRestart& operator=(const SCFRestart&) = delete;
+  ~SCFRestart() = default;
+  const BasisDigest& Identity() const {
+    return identity_;
+  }
+  SCFPointGroupStateView PointGroupState() const& {
+    return {point_group_.Span(),          Frame(),   Identity(),
+            Molecule().View().state_hash, channels_, rank_};
+  }
+  SCFPointGroupStateView PointGroupState() const&& = delete;
+  std::span<const DensityView<T>> Densities() const& {
+    return std::span(densities_).first(channels_);
+  }
+  std::span<const DensityView<T>> Densities() const&& = delete;
+  const Mole& Molecule() const& {
+    return molecule_->value;
+  }
+  const Mole& Molecule() const&& = delete;
+  AOFrame Frame() const {
+    return densities_[0].frame;
+  }
+  std::size_t Channels() const {
+    return channels_;
+  }
+  NDArray<const T, 2> Coefficients(std::size_t channel = 0) const& {
+    const auto n = Frame().dimension;
+    ArrayRequire(channel < channels_ && coefficients_.Size() != 0,
+                 ArrayErrorCode::kLayout);
+    return {coefficients_.Span().subspan(channel * n * n, n * n), {n, n}};
+  }
+  std::span<const double> Occupations(std::size_t channel = 0) const& {
+    ArrayRequire(channel < channels_ && occupations_.Size() != 0,
+                 ArrayErrorCode::kLayout);
+    return occupations_.Span().subspan(channel * Frame().dimension, rank_);
+  }
+  NDArray<const T, 2> Coefficients(std::size_t = 0) const&& = delete;
+  std::span<const double> Occupations(std::size_t = 0) const&& = delete;
+
+ private:
+  struct Snapshot {
+    explicit Snapshot(const Mole& source)
+        : value(source.WithGeometry(source.View().centers, LengthUnit::kBohr)) {
+    }
+    Mole value;
+  };
+  void ReadFrom(ExecutionContext& context, AOFrame frame, std::string_view path,
+                std::size_t io_bytes, bool energy_corrected, bool with_orbitals,
+                std::span<const std::uint64_t> point_definition) {
+    const auto& identity = identity_;
+    const auto channels = channels_;
     ArrayRequire(
         point_definition.empty() ||
             (point_definition.size() == SCFPointGroupStorage::kHeaderWords &&
@@ -246,13 +455,13 @@ class SCFRestart {
     ArrayRequire(channels > 0 && channels <= densities_.size(),
                  ArrayErrorCode::kShape);
     ArrayRequire(
-        frame == MakeAOFrame(molecule_.View(), frame.representation,
+        frame == MakeAOFrame(Molecule().View(), frame.representation,
                              frame.layout, frame.small_component_scale),
         ArrayErrorCode::kLayout);
-    const auto allocator = molecule_.GetAllocator();
+    const auto allocator = Molecule().GetAllocator();
     const auto n = frame.dimension;
-    const auto payload = MoleInput::Payload::Pack(molecule_.View(), allocator,
-                                                  molecule_.MaxMemoryBytes());
+    const auto payload = MoleInput::Payload::Pack(Molecule().View(), allocator,
+                                                  Molecule().MaxMemoryBytes());
     const bool expected_point = !point_definition.empty();
     const auto specs = SCFCheckpointArrays<T>(
         n, channels, payload,
@@ -260,8 +469,6 @@ class SCFRestart {
     const bool rkb = frame.layout == AOFrameLayout::kRkb;
     const auto active = std::span(specs).first(
         expected_point ? 15 : (energy_corrected ? 14 : (rkb ? 13 : 12)));
-    Runtime runtime;
-    ExecutionContext context(runtime);
     {
       CheckpointReader reader(
           context, allocator, path, active, {}, 0, {}, nullptr,
@@ -298,9 +505,9 @@ class SCFRestart {
                 DecodeMoleDigest(std::span(header).subspan(12, 4)) ==
                     frame.identity &&
                 DecodeMoleDigest(std::span(header).subspan(16, 4)) ==
-                    molecule_.View().layout_hash &&
+                    Molecule().View().layout_hash &&
                 DecodeMoleDigest(std::span(header).subspan(20, 4)) ==
-                    molecule_.View().state_hash,
+                    Molecule().View().state_hash,
             ArrayErrorCode::kLayout);
         rank_ = static_cast<std::size_t>(header[4]);
         if (energy_corrected || point_group) {
@@ -379,9 +586,9 @@ class SCFRestart {
           }
           if (with_orbitals) {
             point.ValidateOrbitals(
-                molecule_, [&](std::size_t h) { return Coefficients(h); },
+                Molecule(), [&](std::size_t h) { return Coefficients(h); },
                 [&](std::size_t h, std::size_t j) { return Occupations(h)[j]; },
-                allocator, molecule_.ResourceOwner()->AvailableBytes());
+                allocator, Molecule().ResourceOwner()->AvailableBytes());
           }
         }
         reader.Close();
@@ -390,50 +597,8 @@ class SCFRestart {
         throw;
       }
     }
-    context.Close();
-    runtime.Shutdown();
   }
-  SCFRestart(const SCFRestart&) = delete;
-  SCFRestart& operator=(const SCFRestart&) = delete;
-  ~SCFRestart() = default;
-  const BasisDigest& Identity() const {
-    return identity_;
-  }
-  SCFPointGroupStateView PointGroupState() const& {
-    return {point_group_.Span(),         Frame(),   Identity(),
-            molecule_.View().state_hash, channels_, rank_};
-  }
-  SCFPointGroupStateView PointGroupState() const&& = delete;
-  std::span<const DensityView<T>> Densities() const& {
-    return std::span(densities_).first(channels_);
-  }
-  std::span<const DensityView<T>> Densities() const&& = delete;
-  const Mole& Molecule() const& {
-    return molecule_;
-  }
-  const Mole& Molecule() const&& = delete;
-  AOFrame Frame() const {
-    return densities_[0].frame;
-  }
-  std::size_t Channels() const {
-    return channels_;
-  }
-  NDArray<const T, 2> Coefficients(std::size_t channel = 0) const& {
-    const auto n = Frame().dimension;
-    ArrayRequire(channel < channels_ && coefficients_.Size() != 0,
-                 ArrayErrorCode::kLayout);
-    return {coefficients_.Span().subspan(channel * n * n, n * n), {n, n}};
-  }
-  std::span<const double> Occupations(std::size_t channel = 0) const& {
-    ArrayRequire(channel < channels_ && occupations_.Size() != 0,
-                 ArrayErrorCode::kLayout);
-    return occupations_.Span().subspan(channel * Frame().dimension, rank_);
-  }
-  NDArray<const T, 2> Coefficients(std::size_t = 0) const&& = delete;
-  std::span<const double> Occupations(std::size_t = 0) const&& = delete;
-
- private:
-  Mole molecule_;
+  std::optional<Snapshot> molecule_;
   BasisDigest identity_;
   std::size_t channels_, rank_ = 0;
   Buffer<T> values_, coefficients_;
@@ -475,6 +640,64 @@ SCFRestart<typename Backend::Scalar> LoadSCFCheckpoint(
           path,
           io_bytes,
           method.HasEnergyCorrection(),
+          with_orbitals,
+          std::span<const std::uint64_t>(definition)};
+}
+
+template <class Derived, LapackScalar T, class OneBody = NonrelativisticOneBody>
+SCFRestart<T> LoadSCFCheckpoint(ExecutionContext& context,
+                                const HartreeFock<Derived, T>& method,
+                                std::string_view path,
+                                std::size_t io_bytes = 4096,
+                                const OneBody& one_body = {},
+                                bool with_orbitals = false) {
+  AOFrame frame;
+  BasisDigest identity;
+  bool corrected = false;
+  decltype(SCFPointGroupDefinition(one_body)) definition{};
+  SCFCollectivePhase(context, [&] {
+    const auto& derived = static_cast<const Derived&>(method);
+    corrected = SCFHasEnergyCorrection(derived, one_body);
+    frame = method.FrameFor(one_body);
+    identity = one_body.Identity(method.Identity());
+    definition = SCFPointGroupDefinition(one_body);
+  });
+  return {context,
+          method.Molecule(),
+          frame,
+          identity,
+          method.Channels(),
+          path,
+          io_bytes,
+          corrected,
+          with_orbitals,
+          std::span<const std::uint64_t>(definition)};
+}
+
+template <class H, class W, class Backend, class Model>
+SCFRestart<typename Backend::Scalar> LoadSCFCheckpoint(
+    ExecutionContext& context,
+    const BoundElectronicSCF<H, W, Backend, Model>& method,
+    std::string_view path, std::size_t io_bytes = 4096,
+    bool with_orbitals = false) {
+  AOFrame frame;
+  BasisDigest identity;
+  bool corrected = false;
+  decltype(SCFPointGroupDefinition(method.HamiltonianModel())) definition{};
+  SCFCollectivePhase(context, [&] {
+    frame = method.Frame();
+    identity = method.Identity();
+    corrected = method.HasEnergyCorrection();
+    definition = SCFPointGroupDefinition(method.HamiltonianModel());
+  });
+  return {context,
+          method.Molecule(),
+          frame,
+          identity,
+          method.Channels(),
+          path,
+          io_bytes,
+          corrected,
           with_orbitals,
           std::span<const std::uint64_t>(definition)};
 }
@@ -718,6 +941,23 @@ SCFRestart<typename Backend::Scalar> LoadSCFOrbitals(
     const BoundElectronicSCF<H, W, Backend, Model>& source,
     std::string_view path, std::size_t io_bytes = 4096) {
   return LoadSCFCheckpoint(source, path, io_bytes, true);
+}
+
+template <class Derived, LapackScalar T, class OneBody = NonrelativisticOneBody>
+SCFRestart<T> LoadSCFOrbitals(ExecutionContext& context,
+                              const HartreeFock<Derived, T>& source,
+                              std::string_view path,
+                              std::size_t io_bytes = 4096,
+                              const OneBody& one_body = {}) {
+  return LoadSCFCheckpoint(context, source, path, io_bytes, one_body, true);
+}
+
+template <class H, class W, class Backend, class Model>
+SCFRestart<typename Backend::Scalar> LoadSCFOrbitals(
+    ExecutionContext& context,
+    const BoundElectronicSCF<H, W, Backend, Model>& source,
+    std::string_view path, std::size_t io_bytes = 4096) {
+  return LoadSCFCheckpoint(context, source, path, io_bytes, true);
 }
 
 #endif

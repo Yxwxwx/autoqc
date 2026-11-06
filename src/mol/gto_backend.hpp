@@ -122,15 +122,29 @@ inline void ValidateGtoInputs(std::span<const MoleView> inputs) {
   }
 }
 
+constexpr bool CintOptimizerSupported(GtoOperator op) {
+  return op == GtoOperator::kCoulomb || op == GtoOperator::kCoulombSSLL ||
+         op == GtoOperator::kCoulombSSSS ||
+         op == GtoOperator::kScalarCoulombSSLL ||
+         op == GtoOperator::kScalarCoulombSSSS;
+}
+
 inline GtoCapability QueryGto(const GtoRequest& request,
                               std::span<const MoleView> inputs) {
   ValidateGtoInputs(inputs);
+  const bool pauli = request.backend == GtoBackend::kLibcint &&
+                     request.representation == AoRepresentation::kSpherical &&
+                     (request.op == GtoOperator::kCoulombSSLL ||
+                      request.op == GtoOperator::kCoulombSSSS);
+  const auto components =
+      pauli ? (request.op == GtoOperator::kCoulombSSLL ? 4U : 16U)
+            : (request.op == GtoOperator::kP1VXP1 ? 3U : 1U);
   if (request.op > GtoOperator::kP1VXP1 ||
       request.representation > AoRepresentation::kSpinor ||
       request.precision > GtoPrecision::kExtended ||
       request.memory_mode > GtoMemoryMode::kAllowExternal ||
       request.derivative_order != 0 || request.derivative_center != 0 ||
-      request.components != (request.op == GtoOperator::kP1VXP1 ? 3U : 1U) ||
+      request.components != components ||
       request.nuclear_slot >= inputs.size() ||
       !std::isfinite(request.exponent_cutoff) || request.exponent_cutoff < 0 ||
       request.exponent_cutoff > 700 || !std::isfinite(request.schwarz_cutoff) ||
@@ -173,7 +187,7 @@ inline GtoCapability QueryGto(const GtoRequest& request,
   }
   if (request.op > GtoOperator::kCoulomb &&
       request.op != GtoOperator::kScalarPNuclearP &&
-      request.op != GtoOperator::kP1VXP1 &&
+      request.op != GtoOperator::kP1VXP1 && !pauli &&
       ((request.backend != GtoBackend::kLibcint &&
         request.backend != GtoBackend::kMd) ||
        request.representation != AoRepresentation::kSpinor)) {
@@ -188,6 +202,18 @@ inline GtoCapability QueryGto(const GtoRequest& request,
     return {GtoSupport::kUnavailable, "configure AUTOQC_ENABLE_LIBCINT", {}};
 #else
     build = AUTOQC_LIBCINT_BUILD;
+#ifdef AUTOQC_LIBCINT_SSE3
+#if (defined(__x86_64__) || defined(__i386__)) && \
+    (defined(__clang__) || defined(__GNUC__))
+    if (!__builtin_cpu_supports("sse3")) {
+      return {GtoSupport::kUnsupported, "selected libcint requires SSE3",
+              build};
+    }
+#else
+    return {GtoSupport::kUnsupported,
+            "selected libcint requires an x86 SSE3 capability query", build};
+#endif
+#endif
     max_l = 8;
     if ((request.op >= GtoOperator::kBreitLSLS &&
          request.op <= GtoOperator::kBreitSLSL) &&
@@ -346,7 +372,7 @@ inline GtoCapability QueryGto(const GtoRequest& request,
           request.backend != GtoBackend::kLibcint ||
               (request.op >= GtoOperator::kBreitLSLS &&
                request.op <= GtoOperator::kBreitSLSL) ||
-              (request.op == GtoOperator::kCoulomb &&
+              (CintOptimizerSupported(request.op) &&
                request.memory_mode == GtoMemoryMode::kAllowExternal)};
 }
 
@@ -354,6 +380,14 @@ inline GtoCapability QueryGto(const GtoRequest& request,
 static_assert(std::is_same_v<FINT, int> && std::is_same_v<CACHE_SIZE_T, int>);
 static_assert(sizeof(std::complex<double>) == 2 * sizeof(double));
 inline CINTIntegralFunction* CintFunction(const GtoRequest& request) {
+  if (request.representation == AoRepresentation::kSpherical) {
+    if (request.op == GtoOperator::kCoulombSSLL) {
+      return int2e_spsp1_sph;
+    }
+    if (request.op == GtoOperator::kCoulombSSSS) {
+      return int2e_spsp1spsp2_sph;
+    }
+  }
   if (request.op == GtoOperator::kP1VXP1) {
     return request.representation == AoRepresentation::kCartesian
                ? int2e_p1vxp1_cart
@@ -567,10 +601,15 @@ inline void GtoPlan::PrepareCintOptimizer() {
   // Reopen the frozen trivial packing without zeroing its values.
   resources.BeginPhaseForOverwrite(0);
   CINTOpt* optimizer = nullptr;
-  int2e_optimizer(
-      &optimizer, resources.Get<int>(0).data(),
-      GtoInteger(counts[0] / ATM_SLOTS), resources.Get<int>(1).data(),
-      GtoInteger(counts[1] / BAS_SLOTS), resources.Get<double>(2).data());
+  auto* prepare =
+      request_.op == GtoOperator::kCoulombSSLL   ? int2e_spsp1_optimizer
+      : request_.op == GtoOperator::kCoulombSSSS ? int2e_spsp1spsp2_optimizer
+      : request_.op == GtoOperator::kScalarCoulombSSLL ? int2e_pp1_optimizer
+      : request_.op == GtoOperator::kScalarCoulombSSSS ? int2e_pp1pp2_optimizer
+                                                       : int2e_optimizer;
+  prepare(&optimizer, resources.Get<int>(0).data(),
+          GtoInteger(counts[0] / ATM_SLOTS), resources.Get<int>(1).data(),
+          GtoInteger(counts[1] / BAS_SLOTS), resources.Get<double>(2).data());
   cint_optimizer_.reset(optimizer);
   ArrayRequire(optimizer != nullptr, ArrayErrorCode::kBackend);
 #endif

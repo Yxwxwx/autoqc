@@ -2,7 +2,7 @@
 
 按方法包含 `scf/rhf.hpp`、`scf/uhf.hpp`、`scf/rohf.hpp`、`scf/ghf.hpp` 或 `scf/dhf.hpp`，使用相应的 `RHF(mol)`、`UHF(mol)`、`ROHF(mol)`、`GHF(mol)`、`DHF(mol)`：默认 atom 球平均原子密度初猜、
 canonical metric 正交化/删秩、CDIIS、密度/Fock damping、level shift、in-core/direct J/K。
-当前方法驱动是单线程。DHF 已有完整 RKB 精确 Fock 的基本自洽路径；UNO 独立后处理见下文。已有 SFX2C1e、SO-X2C1e、X2CAMF 原子嵌入、KRHF、EDIIS/ADIIS、原生 SOSCF、AH/CIAH/TRAH 及显式自动后备；已有显式 KDIIS 轨道优化入口；完整相对论方法矩阵和困难体系验收等仍待完成。
+方法驱动默认单线程，可通过 `WithExecution` 配置节点内并行。残差与轨道正交性诊断直接使用通用 `MatmulInto(policy, ...)`，与 JK 共用 `threading.hpp` 的阶段预算契约。小矩阵按成本估计保留串行路径，已有 OpenMP team 内不再创建线程组。独立 `SCFWorkspace` 可通过末参数 `ExecutionPolicy` 显式传入同一预算，默认串行；非串行策略要求 BLAS 能力快照支持单线程执行。第三方 BLAS/OpenMP 内部内存仍须另计。DHF 已有完整 RKB 精确 Fock 的基本自洽路径；UNO 独立后处理见下文。已有 SFX2C1e、SO-X2C1e、X2CAMF 原子嵌入、KRHF、EDIIS/ADIIS、原生 SOSCF、AH/CIAH/TRAH 及显式自动后备；已有显式 KDIIS 轨道优化入口；完整相对论方法矩阵和困难体系验收等仍待完成。
 DHF 的完整验收以 PySCF `scf/dhf.py` 为功能基线，包含其委托接口；下述
 RKB J/K、单电子组装和基本自洽路径尚不代表 PySCF DHF 的全部功能已覆盖。
 
@@ -189,6 +189,15 @@ in-core/direct 亦有单线程外部数值对照；困难非共线体系和完�
 是共享专家内核。最后两个参数可省略，默认独立优化各通道；ROHF 通过静态轨道更新策略合并残差与占据。`build_fock(state, effective)` 填写真实 Fock 与迭代 Fock，
 不能改变输入密度；当前能量公式固定为 HF 的
 `Enuc + 1/2 Σspin Tr[D(H+F)]`，不是任意 DFT 能量泛函。
+密度 `C occ C†` 仅在非零占据的首尾列之间执行 GEMM，跳过两端恰为零的占据；
+保留区间内的空洞、分数占据及复数共轭，不使用数值截断，也不假定占据连续。
+复用已有工作区，全零占据直接产生零密度。
+普通轨道更新在维数至少 64、LP64 工作区合法时使用共享 Eigh 的分治驱动；
+小矩阵保留 QR。若计划容量超过显式 `SCFWorkspace` 字节限额，准备期改用 QR，
+两者都放不下则在分配前拒绝；上游 allocator 申请失败仍直接传播。
+scalar/real/integer 容量全部计入 `Bytes()`，执行不增加分配。度量初始化仍用 QR；
+Kramers、点群等自定义轨道求解器保持各自路径，不过共享 workspace 仍预留上述容量。
+该阈值是已测 CPU/后端的性能策略，不改变 Hamiltonian、占据规则或收敛标准。
 CDIIS 使用实系数及正交空间的 `X†(FDS-SDF)X` 残差，复数矩阵保留共轭。
 报告梯度为该矩阵的 Frobenius 范数，密度变化为 AO 矩阵 Frobenius 范数。
 收敛候选经过一次不混合的本征更新和新的精确 Fock 检查；报告能量/Fock
@@ -257,6 +266,7 @@ autoqc::WithJK(mol, soc, scripts, [&](const auto& frame, auto& workspace) {
 组合系数或相对论物理因子。每个表达式明确决定密度指标顺序，不隐含转置或
 Hermitian 投影。输出始终带首个 component 轴，包括标量算符的 `[1,nao,nao]`。
 
+用户自定义 `get_jk`（包括 SOMF）以节点内 OpenMP 为并行边界，不提供 MPI 收缩。
 此重载使用 `JKContractionWorkspace`，只支持同一 AO frame 的四个不同积分指标、
 两个密度指标及剩余两个输出指标。采用串行 direct shell 流水，准备轴映射和有限
 shell 缓冲区，不存整张 ERI；多个表达式共享一次 shell 积分。准备期计入密度副本、
@@ -266,9 +276,125 @@ assign/accumulate；可预检的 shape/frame/alias 错误不修改输出。一�
 不能并发重入。完整多分量 GTO `Into` 暂不开放，应使用 `ComputeBatch` 或上述收缩。
 
 `JKPlan<A>` 借用不可变 `MoleView`，准备 `kInCore` 或 `kDirect` 积分。
+大型（≥256 MiB）实 libcint s8 payload 在本地外层 OpenMP 准备阶段先分区触碰存储，
+降低按壳层分散写入的首次触页开销；4096 字节是调优粒度，不依赖系统页大小。
+这一步计入准备时间，不增加缓冲区或改变积分计算，完整 `Into` 仍负责赋值每个代表值。
 `JKWorkspace<A,T>` 为固定 RHS 数准备私有密度、J/K、积分块和面板。
 `GetJKInto(workspace, densities, outputs, with_j, with_k, write)` 同步执行。
 Mole、allocator 和 plan 必须比 workspace 活得更久；所有调用方 view 必须存活。
+
+Direct 和 InCore 模式均可显式传入半开任务区间：
+`workspace.Compute(densities, outputs, with_j, with_k, write, JKTaskRange{begin,end})`。
+`TaskCount()` 给出当前收缩的任务数；各区间无交且覆盖整个域时，partial J/K
+之和等于完整结果。Direct 的任务仍是 canonical integral batch，原有 OMP
+kernel 负责积分对称展开；`DirectTaskCount()` 保留 Direct 专用约束。
+InCore s8 以规范 pair 行划分，其他布局以 J/K 计划的有界 K 面板划分，
+复用现有 SIMD/GEMM/packing，不展开整张 s8。单 rank 的完整范围使用原完整核。
+`JKTaskRange{begin,end,step}` 还可表示步长为正的循环任务序列，默认 step=1；
+`Count()` 返回其实际任务数。MPI 服务按 rank 循环分配 canonical task，
+分散不同角动量和物理积分分量的代价，不创建逐 quartet 映射表。
+准备期按实际 rank 数冻结各阶段的循环分工和任务/积分计数；执行期只选择
+对应的 LLLL/SSLL/SSSS 阶段，不重算分工。常驻元数据为 O(1)，没有代价采样
+或逐 quartet 映射表。各 rank 的本地 kernel 使用其执行策略中的 OMP 预算。
+空区间在 assign 模式写零，accumulate 模式保持旧值；非法范围在写出前拒绝。
+`TaskBatches(range)` 返回实际积分调用数；InCore 收缩为零，与面板任务数分开。
+`JKReport::integral_batches` 是本次实际提交的 canonical batch 数，
+`shell_quartets` 仍表示原 plan 的逻辑域，不能逐 rank 相加。
+native spinor 的球谐 Coulomb 转换也使用这个区间；分配任务前须共同核对
+`DirectTaskIdentity()`、`DirectTaskRepresentation()` 和 count，不能按外层 spinor
+plan 的完整 quartet 数划分后让转换核重复计算全域。
+
+`scf/collective.hpp` 的 `SCFJKService<T,JK>` 是 collective SCF 的 JK 服务层。
+先在各 rank 用 local-only context 准备相同 JK，再共同构造 service 和调用
+`service.Run(root_callback)`。只有 root 执行 callback，其中可重复调用
+`service.Compute(...)`；所有 ranks（包括 root）计算自己唯一的任务区间。
+服务按 version/sequence/opcode/representation/RHS/size/symmetry/density-version
+字段发布请求，复用已分配的 density/partial J/K，归约到 root 后才应用输出累加。
+root 在两次请求之间失败会发 Fail；worker 失败在归约之前共同协调。
+每个请求在计算前核对冻结的任务身份，服务期间更换 Coulomb/SSSS 缓存会拒绝；
+单 rank 直接使用局域输入输出，多 rank 的相邻 J/K payload 合并为一次归约。
+Finish 结束此服务阶段，之后的 SCF 结果发布须由独立固定阶段完成。
+
+RKB 的 `Compute(..., level, optional<JKTaskRange>)` 也可消费阶段内的任务区间。
+用 `TaskCount(level)` 查询当前 LLLL/SSLL/SSSS 域。Direct 中 SSLL 与 LLSS
+共用一个任务，保留 coupled kernel；InCore 中两者分别消费已有收缩面板。
+Pauli 的一个 pair-matrix 任务可执行 SSLL 和 SSSS，
+也可读取已显式准备的 SSSS 缓存。因此 `DirectTaskBatches(range,level)` 表示实际
+积分调用数，不一定等于任务数。空片写零或按请求保持旧输出；非法范围在写出前拒绝。
+这些局域接口不调用 MPI，完整域调用仍使用原来的 OMP 执行方式。
+
+`SCFJKService<complex<double>,RkbJKWorkspace,DiracCoulombLevel::kSSSS>`
+在同一服务中接受 `Compute(...,level)`，选择准备期冻结的阶段分工，并发布
+显式阶段字段；J/K 系数、分量排列和原有 full/spin-free Coulomb/Gaunt/Breit 约定
+由 RKB workspace 保留。服务返回全局实际 integral batches 和完整逻辑 quartet 域，
+不把 rank-local 的逻辑计数求和。SSSS 缓存必须在构造服务之前准备，各 rank 的
+任务身份、缓存状态和数值模型必须一致；服务期间改变缓存/任务身份会共同拒绝。
+
+service 借用 context、workspace 和 allocator；三者均须活过本阶段。
+准备期检查 `min(byte_limit, context.MemoryLimit())`，计入已有 JK、固定控制对象、
+`3*rhs*n²*sizeof(T)` staging 和调用方提供的 `other_live_bytes`；
+后者必须包含共存的结果、输入和其他 scratch。`PreparedBytes()` 已含 JK 报告的
+第三方 external payload，不能再次相加。执行期不新增 AutoQC 动态分配；
+MPI、BLAS、OpenMP 内部分配仍是外部开销。
+当前 `mf.Run(ctx, hamiltonian)` 的 Direct/InCore 均已接入
+RHF/UHF/ROHF/GHF/native X2CHF、DHF、2C/4C KRHF 及对应
+`Method<H,W>::Bind` 门面。KRHF 的表示仍由显式 Hamiltonian 类型决定。
+所有 ranks 共同调用；root 沿用本地迭代器，各 rank 只计算分配给自己的 JK 任务。
+S/Hcore 由 root 的 local-only context 准备，接收容量先共同准入；Finish 后按固定
+阶段发布字段化 report、D/F/C、占据和轨道能量，成功后才替换 `LatestResult()`。
+每个 rank 的返回结果独立持有本地 Mole/资源共享所有权，可活过 context/runtime。
+`RunWithOptimizer(ctx, optimizer, hamiltonian)` 复用相同响应服务；
+`RunWithMixingOptimizer(ctx, weights, hamiltonian)` 和
+`RunWithSMH(ctx, options, hamiltonian, start_cycle)` 中的策略只在 root 执行。
+当前要求 Mole 的显式每 rank 内存上限不超过 `ctx.MemoryLimit()`；
+JK 声明的外部容量在本地 Run 及 collective 准备后持续预留分子和进程额度，
+覆盖 service、solver、优化器和响应的同时存活期；退出或失败时归还。
+求解器准备使用当前可用额度，不能再使用被 JK 外部容量占用的预算。
+预留不增加受控 allocation 计数，不表示已测量 MPI/BLAS 内部分配。
+本地独立 response 及 KR／双群轨道求解同样在使用期间预留已知外部容量，
+回调结束或异常退出时归还。第三方库仍自行分配和释放内部 workspace，
+不要求使用 AutoQC allocator；此处只约束 AutoQC 后续可用预算。
+合并第三方容量与 solver 峰值的完整准入审计仍未结束。
+已验证 1–4 ranks × 1/2 OMP 的分子与收敛策略；不是性能或跨节点验收。
+DHF 的 LLLL/SSLL/SSSS staging 沿用原迭代器；显式初始密度仍跳过 staging。
+其 Run、2C/4C KRHF 的 DIIS/KDIIS/SOSCF/AH/CIAH/TRAH/SMH 继续使用
+同一响应服务。初猜和轨道优化在 root 执行，MPI worker 不重复执行迭代器。
+InCore 当前在每个 rank 独立准备并持有完整 ERI，每份均计入该 rank 的内存限额；
+MPI 分配的是收缩任务，尚不分布 ERI 存储或首次积分构建。分子 Run/response 和
+Dirac/KR 准备入口通过 `JKContractionPolicy` 将 context 的线程预算与 BLAS 能力
+传入通用 InCore einsum；Direct 与最多四个 RHS 的 s8 保留专用 worker 路径，
+避免嵌套线程数相乘。专家显式传入的 einsum policy 不会被覆盖。首次准备成本与稳态
+收缩时间须分开报告，不能据此宣称整个计算已获得同样加速。
+`WithResponse(ctx, reference, consume, byte_limit, hamiltonian)` 复用同一
+Direct/InCore 服务，为独立响应提供一般实/复扰动的精确物理势；RHF 可显式选择
+`WithResponse<SCFStabilityChannel::kRHFSpinBreaking>`。所有 ranks 共同进入，
+只有 root 执行返回 void 的 `consume(response, remaining_bytes)`；其借用的
+response/workspace 只在回调内有效，回调结果不隐式广播。各 rank 检查参考的
+收敛、frame/Hamiltonian 身份及容量，root 提供数值扰动。回调抛错通过服务 Fail
+协议使其他 ranks 退出，不替换 `LatestResult()`；回调已写入的自有输出不保证回滚。
+
+`AnalyzeStability(ctx, method, reference, options, hamiltonian...)` 在上述服务上
+复用现有物理轨道 chart 与本征求解器。root 选择诊断控制参数并求模，所有 ranks
+参加每次响应；服务 Finish 后按字段发布完整 `SCFStabilityReport`，不发送 C++
+对象的内存映像。`Method<H,W>::Bind` 同样支持，绑定后省略 Hamiltonian 参数。
+内部、RHF 自旋破缺及既有合法 chart 的数学约束不变；该值接口不返回重启轨道。
+`WithSCFPhysicalResponse(ctx, ...)` 是 root-only 的同步专家回调入口。
+
+`mf.Stability(ctx, options, hamiltonian...)` 返回各 rank 独立持有的重启轨道和密度，
+不修改最近结果。root 在同一响应服务中完成诊断和回溯；Finish 后先发布逐字段报告，
+共同检查并分配接收空间，再广播数值。分配失败共同退出，不发布半成品；返回值可在
+方法、Mole 和 context 销毁后继续使用。底层数值缓冲区仍使用分子 allocator/lease。
+
+`mf.StableOPT(ctx, options, hamiltonian...)` 复用本地的诊断、旋转、重收敛循环。
+只有能量降低且收敛的结果才替换 `LatestResult()`，原初猜配置和旧结果快照保留。
+显式目标使用 `source.Stability(ctx, target, options, ...)` 或
+`source.StableOPT(ctx, target, options, ...)`；绑定的 H×W×Sym 接口自动传递两侧模型。
+目标的数学兼容性和既有约束释放规则不变，不隐式改变 Hamiltonian。
+控制 collective 顺序的循环上限、梯度下降许可、诊断域及重收敛路径须在各 rank 一致；
+本征求解和回溯的数值控制由 root 决定。零循环预算只诊断，失败保留最后接受的结果。
+
+自定义 JK 的 collective 准备见下节；完整同时存活内存审计、
+全 SCF 性能和跨节点验证仍属于本次 goal 的必须完成范围。
 
 | 输入 | 支持 |
 | --- | --- |
@@ -278,7 +404,32 @@ Mole、allocator 和 plan 必须比 workspace 活得更久；所有调用方 vie
 | 输出 | 独立 J/K、赋值或累加、合法 stride；拒绝 alias |
 
 约定为 `J[pq] = Σrs g[pqrs] D[sr]`、`K[ps] = Σqr g[pqrs] D[qr]`。
-`DensitySymmetry::kHermitian` 是调用者声明，当前仍使用通用收缩，不投影数据。
+`DensitySymmetry::kHermitian` 是调用者的数值契约，不是数值验证或投影。
+实积分、实密度、一个或两个 RHS 的 S8 行核 K 收缩将完整八项轨道分为 `B+Bᵀ`；
+四项先写既有私有工作区，再合并两个方向，对角项自然出现两次。
+J 及边界轨道保持通用公式；除下述三个复数 RHS 的混合 Hermitian 路径外，
+复数、多 RHS、小尺寸与低预算 fallback 保留通用公式。
+B 本身不声明对称性，不能将它的一半丢弃。执行期不申请新内存。
+J 所用的严格下三角密度组合 `Dsr+Drs` 每次执行先写入同一工作区，保留原求和顺序；
+不加倍对角元，也不复用上一轮的数值。
+两个 RHS 在每次执行时分别打包成连续私有平面，复用单 RHS 的 SIMD 行核；仅当
+两个密度均声明 Hermitian 时使用上述折叠，混合声明沿用一般密度的行核。
+n≥24 时，串行及并行准备期均在预算允许时为每个 worker（含主线程）分配两组 `rhs×n²` double scratch，
+计入 `ControlledBytes/PreparedBytes`；不足时使用原有交错布局核。打包和输出布局
+恢复均复用这些平面，所有 worker 密度先复制完再转换，避免读取已被转换的主缓冲。
+170 AO、两 RHS、16 workers 的两组 scratch 共占 14,796,800 字节。仅计算 J 或 K、
+assign/accumulate、负 stride 和原地址数值更新沿用相同公开契约。
+串行借用同一行核，不创建 OpenMP team；未提供 context 时也可使用。
+按累计 packed 积分数量划分连续 canonical 行，固定各 worker 的输出归属及合并顺序；
+相同 worker 数下保持相同累加顺序，不承诺不同线程数之间逐位相同。
+验证及成对性能记录见 `tmp/perf/scf-20261102/uhf-s8/` 与 `spatial-s8/`。
+
+`SCFDeterminantFunctional<Potential, density_symmetry>` 默认 `kGeneral`；显式选择
+`kHermitian` 要求物理 state 的密度通道满足该契约。内置 SCF 依据编译期 space
+绑定和标准 `DensityBlock` 函数身份传递该声明：初始密度仍沿用既有 Hermitian
+数值容差验证，后续由 `C occ C†` 及保持 Hermitian 的更新构造。自定义 density
+hook 和 GHF spatial 的自旋交叉块保持 `kGeneral`；该策略不改变一般密度响应。
+独立验证、性能收益及不利结果见 `tmp/perf/scf-20261102/incore-hermitian/`。
 RKB、Gaunt、Breit 的物理符号与 c 因子由上层 Hamiltonian 施加；本层不施加。
 `AOFrame` 绑定 AO 排列、径向数值、坐标与表示；核势及电子电荷单独属于方法身份。
 同维度异 AO frame 会拒绝，数值变化每次重新读取，不用指针地址推断缓存有效性。
@@ -334,7 +485,28 @@ const auto resumed = method.WithRestart(restart).Run();
 `WithRestart` 复制初始密度，允许释放读取对象；Run 重新计算积分和精确 Fock，
 不沿用保存的收敛标志或 DIIS 历史。可改变内存限额、backend 和收敛参数。
 严格 restart 仍需调用方提供相同 Mole；跨基组轨道初猜使用上文独立入口。
-自动周期保存及分布式 SCF restart 尚未实现。格式不是 PySCF chkfile 格式。完整代提交约束见 [checkpoint](checkpoint.md)。
+collective 入口在所有 ranks 的 `Run(ctx)` 返回后调用：
+
+```cpp
+const auto path = autoqc::SaveSCFCheckpoint(ctx, result, directory, "scf.chk");
+const auto restart = autoqc::LoadSCFCheckpoint(ctx, method, path.View());
+autoqc::SCFCollectivePhase(ctx, [&] { method.WithRestart(restart); });
+const auto resumed = method.Run(ctx);
+```
+
+`SaveSCFCheckpoint(ctx, ...)` 只由 root 进行串行 HDF5 事务，完成后共同发布状态和
+拥有文本的路径。目录、文件名、generation、数值来自 root；各 rank 必须同意科学身份、
+frame、分子的 layout/state 身份、维数和通道数；相同 AO frame 不允许忽略电荷或核定义差异。
+所有 ranks 的容量预检完成后 root 才开始文件操作。文件根目录须已存在，peers 不要求能访问它。
+`LoadSCFCheckpoint(ctx, method, ...)` 和 `LoadSCFOrbitals(ctx, method, ...)`
+复用同一 schema 校验，仅 root 读取；所有 ranks 在数据广播前完成分子快照和接收缓冲区准入。
+路径由 root 提供，其余读取控制及科学定义必须一致。失败共同退出，不返回部分 restart，
+不改变方法的最近结果。返回对象不保存 communicator，可独立存活于原 Mole 和 runtime 之后。
+H×W×Sym 绑定接口同样适用；`with_orbitals=true` 还发布轨道和占据。
+`WithRestart` 仍是可分配内存的本地 setter，collective 流程中用上面的共同 phase 协调失败。
+受控缓冲区使用分子 allocator，HDF5 内部缓存属于外部内存。自动周期保存、迭代中 I/O
+和 MPI 并行 HDF5 SCF checkpoint 不在此接口中。格式不是 PySCF chkfile 格式。
+完整代提交约束见 [checkpoint](checkpoint.md)。
 
 ## 自定义精确 JK 准备
 
@@ -383,6 +555,29 @@ Coulomb；RKB 的 provider 返回当前模型的完整物理 J/K。权重只能�
 独立 `WithResponse` 目前仍按方法的内置精确 JK 设置重新准备，不保留该次 Run 的 provider。
 尚无保存任意近似 provider 的通用身份/重启协议，也未将此入口包装为 `WithJK(provider)`。
 
+`RunWithJK(ctx, prepare, hamiltonian, optimizer)` 是 collective 入口；后两项沿用方法
+默认值（KR 必须指定 Hamiltonian），optimizer 可省略。H×W×Sym 绑定后调用
+`problem.RunWithJK(ctx, prepare, optimizer)`，模型由绑定传入。
+绑定入口也支持 `problem.RunWithOptimizer(ctx, optimizer, prepare)`，与本地的
+自定义 JK＋优化器组合对应，复用同一 collective 执行路径。X2CHF 的 collective
+`RunWithOptimizer(ctx, optimizer, model, weights, prepare_micro, prepare)`
+转发能量 DIIS 权重优化、微迭代准备和自定义 JK；未提供的参数保持默认行为。
+prepare 的参数及局部 allocator/context 与串行入口一致，每个 rank 各调用一次。
+root 从原有迭代器内部进入 prepare，在此之前已经保存本次配置和复制初始密度；
+回调修改下一次初猜不会改变本次输入。只有 root 执行迭代/优化器，其他 ranks 服务 JK。
+
+MPI provider 除串行 `Compute` 外，须实现 `SCFJKService` 使用的 frame、RHS、容量、
+稳定 task identity/representation/count/batch 查询，并支持带 `JKTaskRange` 的局部
+贡献计算；DHF/RKB 还需处理各 Coulomb level。现有 `JKWorkspace` 和 `RkbJKWorkspace`
+可以直接使用。未知串行 provider 不会被隐式当成可分区的实现，也不会复制完整 JK 再相加。
+`SCFJKCapabilities` 继续决定该 provider 的精确 Hessian 能力，service 只转发该能力。
+
+prepare 必须恰好同步调用一次 consume，并保持 plan/workspace 有效直到返回；
+它只能使用传入的 local-only context，不自行执行跨 rank collective。
+consume 返回的迭代报告仅在 root 有效；最终 `RunWithJK` 返回结果在各 rank 完整一致。
+准备失败、漏调/重复调用、服务内错误及回调返回前的异常均共同退出，成功发布前
+不替换最近结果。默认内置 JK 路径保留原有准备实现；新检查不进入乘加热循环。
+
 ## 独立四分量 RKB 组装
 
 `scf/rkb.hpp` 的 `RkbOneBodyInto` 显式构造大小分量顺序的 `S₄/H₄`，
@@ -391,6 +586,46 @@ Coulomb；RKB 的 provider 返回当前模型的完整物理 J/K。权重只能�
 接口，并额外提供 Dirac Hamiltonian 和 SCF 轨道策略。
 `DiracOptions` 明确光速（默认 137.03599967994）和 Coulomb/Gaunt/Breit；
 底层 `GtoRequest` 必须显式指定 spinor、backend、外部内存策略。
+
+显式 context、单 RHS、至少 64 个 4C AO 的 libcint direct/full-Coulomb
+工作区可在准备期选择实 Pauli 分量路径。SSLL/LLSS 共享四个实积分分量，
+直接与复密度的实部/虚部面板做实 GEMM，再合并固定的 2×2 自旋系数；
+四个分量及 J/K、LL/SS 收缩通道在编译期分派；分量维并入 GEMM 的行维或求和维，
+每个 shell 方向和通道用一次 GEMM 完成四个分量，再统一归并输出，
+无需展开完整复数自旋积分块。固定 Pauli 系数按每行唯一非零位置选择自旋分量，
+以符号和实虚部交换完成乘法，避免面板准备和归并中的乘零运算。
+SSSS 保留编译期非零项展开及独立的合法 shell 轨道；
+两条路径均动态分配到 context 的 worker，并复用原有面板容量。
+收缩复用现有 BLAS 面板核，最后变回原生 spinor 顺序；一般复密度无需 Hermitian
+或 Kramers 假设。J/K 单独选择、LLLL/SSLL/SSSS 分阶段和累加语义不变。
+每个 worker 的积分、面板及 J/K，O(nshell²) shell pair 表、变换和额外 CINTOpt
+均在准备期计费；可选准备的预算或分配失败会释放部分状态并准备原生路径。
+`Compute` 不临时分配或切换资源，任意 stride/共轭密度复用已有缓冲区打包。
+`ForEachIntegralBlock` 始终返回原生未缩放 spinor 块；多 RHS、Gaunt/Breit、
+spin-free、其他后端和无 context 的调用保留原生路径。静态外部容量查询是保守
+上界，实例查询反映实际准备内容；libcint/BLAS/OpenMP 的其他内部内存仍单列。
+
+固定分子可在上述 Pauli 工作区显式调用 `workspace.CacheSSSS(byte_limit)`，
+一次生成并保存原始 16 分量 SSSS shell 代表块；返回新增 payload 与索引的总字节数。
+`byte_limit` 限制新增缓存容量（默认不额外限制），同时仍受原 allocator 与 Mole
+总预算约束。缓存为 O(nao⁴) 数值容量，另用 O(nshell²) 前缀偏移；不建立逐
+quartet 映射表，不省略分量、不筛选或投影。准备失败释放部分缓存，原工作区
+保持可用；重复准备不分配。调用者仍须保证借用的不可变 plan/Mole 存活。
+
+这是独立 `WithJK` 回调内或手动准备工作区时的显式选择；默认 `Direct` 和高层
+`Run()` 不自动启用。无 Pauli 路径、禁用 SSSS、in-core、多 RHS、其他后端、
+Gaunt/Breit、spin-free 等组合明确拒绝。缓存生成的时间与容量应单独计费，
+不把稳态速度视为首次执行速度；过小问题或少量调用未必合算。
+后续每次 `GetJKInto` 仍对当前密度收缩，保留一般复密度、J/K、累加与分阶段
+语义，不缓存 Fock/密度；`integral_batches` 只统计本次实际积分调用。
+原生 `ForEachIntegralBlock` 仍按原接口计算，未复用该 Pauli 缓存。
+
+```cpp
+// 在现有 WithJK 回调中，workspace 是 RkbJKWorkspace。
+const auto cached_bytes = workspace.CacheSSSS(256'000'000);
+autoqc::msg::println("SSSS cache = {} bytes", cached_bytes);
+// 之后可对不同的 densities 重复调用 GetJKInto(workspace, densities, outputs)。
+```
 
 `SpinorMOIntegralWorkspace(plan, nactive, batch, allocator)` 复用同一实现处理
 普通复 spinor `JKPlan<complex<double>>`（用于 gnr）和 `RkbJKPlan`（用于 g4）；
@@ -459,10 +694,76 @@ plan/workspace 对象、调用方数值和描述符、各底层已知外部 payl
 BLAS/libcint/OpenMP 内部缓存、allocator 元数据和未界定的第三方分配仍需单列。
 构造期间 transient peak 也不等于稳态 `AdmittedBytes()`。
 
-当前 direct 仍串行且逐 shell quartet；LLSS/SSLL direct 各遍历一次。
-混合分量通过两个 RHS lane 复用已有 JK，尚计算部分不使用的 J/K 伴随结果；
-未声称超过 PySCF。显式 LLLL/SSLL 预收敛见下文；显式 Visscher 后处理见下文。
+direct 可借用 ExecutionContext 按 shell quartet 并行，SSLL/LLSS 共享一次积分遍历。
+libcint 和 mdgint 的 native spinor Coulomb/SSLL/SSSS 直接枚举规范 shell quartet，
+复用整数 pair 反解和带符号的 Kramers 伴随关系；允许一般复数密度，不要求密度
+满足时间反演对称性。公开积分遍历仍覆盖完整域，报告的逻辑 quartet 数不变。
+SSLL/SSSS 及 mdgint spinor Coulomb 每批调度一个代表；libcint 普通 Coulomb、
+scalar 导数核及磁项保留每批八项。mdgint 的 worker 数不超过规范代表数，
+小体系不创建多余线程及其工作区。伴随映射每个 spinor AO 占一个 `SpinorPartner`
+（当前 64 位配置为 16 字节），计入预算；
+mdgint 内部数值临时量仍属于未界定的第三方内存，须显式允许外部分配。
+JK 每次只向积分 engine 提交一个 quartet，故各 worker 的已知返回 payload 按最大
+单 quartet 计费；通用 GTO 的最多 64 项 batch 预算和描述符保持原契约。此修正减少
+过度预留，不表示实际 RSS 降幅，也不界定 mdgint 隐藏临时量。通用 GTO 计划仍有
+自己的批量容量预检，极小预算可能在 JK binding 前被拒绝。
+共享路径在编译期选择每对密度的偶数 lane 构建 J、奇数 lane 构建 K，
+不计算未消费的伴随结果；其他核保留通用 JK 路径。数值、工作区和物理系数不变。
+MKL 配置下，单个物理 RHS 的复数 SSLL/LLSS 大块（至少 4096 个 ERI）用块级
+GEMM 收缩；J 使用 `[pq,rs]`，K 使用 `[ps,qr]` 与 `[pr,qs]` 两种排列。
+Kramers 符号分配到密度打包和输出归并，不对密度作共轭或对称投影。
+借用伴随 binding 未使用的积分块和首 binding 的奇数 J / 偶数 K 通道作为 scratch，
+不增加数值工作区；这仅适用于消费偶数 J / 奇数 K 的内部共享路径。每个 worker
+以 `BlasThreadScope(1)` 调用后端并恢复原线程设置；小块、多物理 RHS 和其他 BLAS
+配置保留逐元素路径。
+普通 spinor Coulomb/SSSS 的单 RHS 也可使用同一块收缩：当前积分块之后的已有
+缓冲区容量足够容纳一份排列和两个 pair 向量时才启用，覆盖八种合法壳层置换。
+容量不足的大块保留逐元素路径，不为此增加工作区或改变内存准入。
+显式 LLLL/SSLL 预收敛见下文；显式 Visscher 后处理见下文。
 共享二分量矩阵切片使用 `SpinorBlock`；既有 `GHF::Block` 转调它，保持调用兼容。
+
+普通 Coulomb 的完整 κ=0 spinor 基可先变换密度，用球谐实积分收缩四个复数自旋块，
+再变回原基；libcint/mdgint 共用此路径，不施加 Hermitian 或 Kramers 投影。
+调用方声明完整密度为 `DensitySymmetry::kHermitian` 时，仅收缩 `aa、bb、ab`
+三块，并由 `Kba = Kab†` 恢复第四块；实 Coulomb 交换映射与 adjoint 可交换。
+一般密度仍使用四块。两者复用原有四块容量，内部调用结束或抛错时恢复通道描述，
+可交替执行，不新增数值内存；此归约也适用于下述显式缓存。
+当前限 binary64、无筛选/导数、单 RHS、native 顺序及显式 context；至少 24 个
+spinor AO，且球谐 AO 数不小于 worker 数。额外工作区仅在准备阶段分配，失败则
+保留 native binding；持久子预算同时限制控制块和准备峰值，并保留调用方 D/J/K
+容量。mdgint 按 worker 预留额外 packing/batch 容量，并计入实际
+子工作区的已知外部 payload；内部未界定分配仍须单列。组合计划使用保守预检上界，
+极紧预算可能在构造 binding 前被拒绝，不保证达到仅用 native 路径的最小预算。
+
+已准备上述路径的 `JKWorkspace<complex<double>>` 可显式调用
+`CacheCoulomb(byte_limit)`，保存实球谐原始 s8 ERI；复 spinor 积分本身仍是 s1。
+返回值及 `byte_limit` 仅指 ERI payload 字节，元数据、工作区、旧/新 binding 同时
+存活的准备峰值仍受原 allocator 和 plan 总预算约束。准备失败保留原工作区；
+重复成功调用不再分配。未准备球谐路径的组合明确拒绝，默认 `Direct` 不自动缓存。
+可在已有 `WithJK` / `RunWithJK` 的准备回调中启用，之后普通 `GetJKInto` 按当前
+密度计算 J/K，不缓存 Fock；支持一般复密度、独立 J/K 和累加，热执行不新增分配。
+缓存绑定不可变 plan/Mole，须与其共同存活；准备和计算不得并发。
+首次缓存时间、O(nao⁴) payload 与稳态计算应分别计费。
+
+实球谐 s8、三个复数 RHS、前两个密度声明 Hermitian 且准备了并行 workers 时，
+K 对前两块仅累加独立的四项置换，随后在各 worker 私有结果中完成 `B+B†`；
+自交换 pair 的贡献先减半，第三块仍保留一般复密度的完整置换。J 不变。
+上述 native 2C 缓存桥接自动为 `aa、bb` 传递此声明，`ab` 保持一般矩阵；
+不要求时间反演对称性，也不对一般输入作投影。串行、小尺寸和无 worker 的绑定
+保留原有融合循环；资源容量、调度与合并顺序不变，热执行不新增分配。
+设计借鉴 ChronusQ 的分量收缩及 DIRAC 的分量对称性分类，按本项目指标约定独立推导；
+源码审计、串行失败原型及 MKL/OpenBLAS 成对结果见
+`tmp/perf/scf-20261102/rohf-x2camf/mixed-report.md`。
+
+同一显式缓存路径中，Hermitian 密度的 Coulomb J 只使用总电荷密度
+`Daa+Dbb`；K 仍使用独立自旋块。准备总电荷及 J 结果借用第四块原有的空闲容量，
+不新增工作区。J/K 分别遍历缓存，J-only 只遍历一次；求和溢出则保留原融合路径。
+这是普通自旋无关 Coulomb 的线性性质，并非 X2C 独有；当前优化仅在上述缓存桥接
+启用，direct 仍合并计算，避免重复生成积分。`shell_quartets` 报告逻辑壳层范围，
+不表示缓存遍历次数。Clang 的完整轨道累加调用使用局部内联提示，其他编译器保留原路径。
+KR 的 Hermitian 校验只比较一侧三角及对角，交换指标产生同模的共轭负值；
+全矩阵有限性、尺度、时间反演及容差检查均保留。三项实测及最终组合结果见
+`tmp/perf/scf-20261102/rohf-x2camf/final-three-report.md`。
 
 ## 共用的球平均原子 HF
 

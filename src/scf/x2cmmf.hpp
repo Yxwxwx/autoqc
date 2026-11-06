@@ -220,8 +220,7 @@ class X2CMMF {
             ExecutionContext&, std::size_t limit) const {
     (void)MakeFrame(mol);
     for (auto output : {overlap, hcore}) {
-      ArrayRequire(!output.IsDistributed() && !output.IsConjugated(),
-                   ArrayErrorCode::kLayout);
+      ArrayRequire(!output.IsConjugated(), ArrayErrorCode::kLayout);
       CheckJKMoleculeOutput(mol, output);
     }
     ArrayRequire(std::ranges::equal(overlap.shape(), Matrix(0).shape()) &&

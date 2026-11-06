@@ -109,7 +109,7 @@ class QEDIntegralGrid {
                  ArrayErrorCode::kLayout);
     const auto nb = bra.Size(), nk = ket.Size();
     ArrayRequire(
-        !output.IsDistributed() && !output.IsConjugated() &&
+        !output.IsConjugated() &&
             std::ranges::equal(output.shape(),
                                std::array{std::size_t{4}, ArrayMultiply(2, nb),
                                           ArrayMultiply(2, nk)}),
@@ -277,7 +277,7 @@ inline AOFrame QEDOneBodyInto(
   const auto m = frame.dimension, n = m / 2, square = ArrayMultiply(m, m);
   for (std::size_t i = 0; i < outputs.size(); ++i) {
     const auto output = outputs[i];
-    ArrayRequire(!output.IsDistributed() && !output.IsConjugated() &&
+    ArrayRequire(!output.IsConjugated() &&
                      std::ranges::equal(output.shape(), std::array{m, m}),
                  ArrayErrorCode::kShape);
     ArrayCheckOutput(output);
