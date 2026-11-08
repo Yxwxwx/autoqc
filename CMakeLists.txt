@@ -423,11 +423,33 @@ option(AUTOQC_ENABLE_MD "Build the in-repository mdgint backend" OFF)
 set(AUTOQC_MD_ISA "" CACHE STRING "ISA for mdgint: Portable, AVX2, AVX512 or Runtime")
 set_property(CACHE AUTOQC_MD_ISA PROPERTY STRINGS Portable AVX2 AVX512 Runtime)
 if(AUTOQC_ENABLE_MD)
-  if(NOT AUTOQC_ENABLE_NUMERICS)
-    message(FATAL_ERROR "MD requires AUTOQC_ENABLE_NUMERICS and the shared LP64 numerical backend")
+  set(autoqc_md_default_backend MKL)
+  if(AUTOQC_ENABLE_NUMERICS)
+    set(autoqc_md_default_backend "${AUTOQC_NUMERICS_BACKEND}")
   endif()
-  if(NOT AUTOQC_NUMERICS_BACKEND STREQUAL "MKL")
-    message(FATAL_ERROR "The in-repository mdgint currently uses the project's MKL backend")
+  set(MDGINT_BLAS_BACKEND "${autoqc_md_default_backend}" CACHE STRING
+    "mdgint matrix backend: MKL, OpenBLAS or Native")
+  if(AUTOQC_ENABLE_NUMERICS AND NOT MDGINT_BLAS_BACKEND STREQUAL "Native" AND
+     NOT MDGINT_BLAS_BACKEND STREQUAL AUTOQC_NUMERICS_BACKEND)
+    message(FATAL_ERROR "Select matching AutoQC/mdgint BLAS vendors or Native mdgint")
+  endif()
+  set(autoqc_md_blas_target)
+  set(autoqc_md_blas_version Native)
+  if(MDGINT_BLAS_BACKEND STREQUAL "MKL")
+    if(NOT TARGET MKL::MKL)
+      set(MKL_INTERFACE lp64)
+      set(MKL_THREADING sequential)
+      set(MKL_LINK dynamic)
+      find_package(MKL CONFIG REQUIRED)
+    endif()
+    set(autoqc_md_blas_target MKL::MKL)
+    set(autoqc_md_blas_version "${MKL_VERSION}")
+  elseif(MDGINT_BLAS_BACKEND STREQUAL "OpenBLAS")
+    find_package(OpenBLAS CONFIG REQUIRED COMPONENTS serial)
+    set(autoqc_md_blas_target OpenBLAS::OpenBLAS)
+    set(autoqc_md_blas_version "${OpenBLAS_VERSION}")
+  elseif(NOT MDGINT_BLAS_BACKEND STREQUAL "Native")
+    message(FATAL_ERROR "Select MDGINT_BLAS_BACKEND=MKL, OpenBLAS or Native")
   endif()
   if(AUTOQC_MD_ISA STREQUAL "")
     set(AUTOQC_MD_ISA Portable)
@@ -450,9 +472,10 @@ if(AUTOQC_ENABLE_MD)
     add_library(mdgint::mdgint STATIC IMPORTED GLOBAL)
     set_target_properties(mdgint::mdgint PROPERTIES IMPORTED_LOCATION "${AUTOQC_MD_LIBRARY}"
       INTERFACE_INCLUDE_DIRECTORIES "${PROJECT_SOURCE_DIR}/src/mdgint"
-      INTERFACE_LINK_LIBRARIES "Threads::Threads;MKL::MKL")
-    if(AUTOQC_MD_ISA STREQUAL "Runtime")
-      set_property(TARGET mdgint::mdgint APPEND PROPERTY INTERFACE_LINK_LIBRARIES autoqc::simd)
+      INTERFACE_LINK_LIBRARIES "Threads::Threads")
+    if(NOT MDGINT_BLAS_BACKEND STREQUAL "Native")
+      set_property(TARGET mdgint::mdgint APPEND PROPERTY
+        INTERFACE_LINK_LIBRARIES ${autoqc_md_blas_target})
     endif()
     install(FILES "${AUTOQC_MD_LIBRARY}" DESTINATION ${CMAKE_INSTALL_LIBDIR}
       RENAME "${CMAKE_STATIC_LIBRARY_PREFIX}mdgint${CMAKE_STATIC_LIBRARY_SUFFIX}")
@@ -462,7 +485,8 @@ if(AUTOQC_ENABLE_MD)
     set(autoqc_md_prebuilt OFF)
     add_subdirectory(src/mdgint)
   endif()
-  file(GLOB autoqc_md_sources CONFIGURE_DEPENDS src/mdgint/*.cpp src/mdgint/*.hpp src/mdgint/CMakeLists.txt)
+  file(GLOB autoqc_md_sources CONFIGURE_DEPENDS src/mdgint/*.cpp src/mdgint/*.hpp
+    src/mdgint/CMakeLists.txt src/mdgint/cmake/*.cmake src/mdgint/cmake/*.in)
   set(autoqc_md_hashes)
   foreach(source IN LISTS autoqc_md_sources)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source}")
@@ -476,7 +500,7 @@ if(AUTOQC_ENABLE_MD)
   endif()
   target_link_libraries(autoqc_gto INTERFACE mdgint::mdgint)
   target_compile_definitions(autoqc_gto INTERFACE AUTOQC_USE_MD=1
-    AUTOQC_MD_BUILD="md-${AUTOQC_MD_ISA}-${autoqc_md_hash}-${autoqc_numerics_version}")
+    AUTOQC_MD_BUILD="md-${MDGINT_BLAS_BACKEND}-${AUTOQC_MD_ISA}-${autoqc_md_hash}-${autoqc_md_blas_version}")
   if(AUTOQC_MD_ISA STREQUAL "Runtime")
     target_compile_definitions(autoqc_gto INTERFACE AUTOQC_MD_RUNTIME=1)
   elseif(NOT AUTOQC_MD_ISA STREQUAL "Portable")
@@ -528,6 +552,47 @@ include(cmake/AutoqcKramers.cmake)
 if(AUTOQC_ENABLE_ZQUATEV)
   target_link_libraries(autoqc_native INTERFACE autoqc::kramers)
 endif()
+# Compile common runtime template instances once without changing constexpr APIs.
+set(autoqc_precompile_default OFF)
+if(AUTOQC_BUILD_SDK AND AUTOQC_ENABLE_NUMERICS)
+  set(autoqc_precompile_default ON)
+endif()
+option(AUTOQC_BUILD_PRECOMPILED_SCF "Precompile default RHF/UHF runtime entry points" ${autoqc_precompile_default})
+set(autoqc_pch_default OFF)
+if(autoqc_precompile_default AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND
+   NOT CMAKE_CROSSCOMPILING AND CMAKE_BUILD_TYPE AND UNIX)
+  set(autoqc_pch_default ON)
+endif()
+option(AUTOQC_BUILD_PCH "Prepare compatible SDK headers during installation" ${autoqc_pch_default})
+if(AUTOQC_BUILD_PRECOMPILED_SCF)
+  if(NOT AUTOQC_BUILD_SDK OR NOT AUTOQC_ENABLE_NUMERICS)
+    message(FATAL_ERROR "Precompiled SCF requires SDK and numerics")
+  endif()
+  set_source_files_properties(src/scf/precompiled.hpp PROPERTIES LANGUAGE CXX HEADER_FILE_ONLY FALSE)
+  add_library(autoqc_precompiled STATIC src/scf/precompiled.hpp)
+  add_library(autoqc::precompiled ALIAS autoqc_precompiled)
+  set_target_properties(autoqc_precompiled PROPERTIES EXPORT_NAME precompiled)
+  target_link_libraries(autoqc_precompiled PUBLIC autoqc::sdk autoqc::native autoqc::gto)
+  target_compile_definitions(autoqc_precompiled INTERFACE AUTOQC_PRECOMPILED_SCF=1)
+  install(TARGETS autoqc_precompiled EXPORT autoqcPrecompiledTargets
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+  install(EXPORT autoqcPrecompiledTargets NAMESPACE autoqc::
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/autoqc)
+endif()
+if(AUTOQC_BUILD_PCH AND (NOT AUTOQC_BUILD_SDK OR NOT AUTOQC_ENABLE_NUMERICS OR
+   NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR CMAKE_CROSSCOMPILING OR
+   NOT CMAKE_BUILD_TYPE OR NOT UNIX))
+  message(FATAL_ERROR "SDK PCH requires a native Clang single-config numerical SDK")
+endif()
+file(RELATIVE_PATH autoqc_precompile_from_module "/${CMAKE_INSTALL_LIBDIR}/cmake/autoqc" "/")
+get_filename_component(autoqc_precompile_compiler "${CMAKE_CXX_COMPILER}" REALPATH)
+file(SIZE "${autoqc_precompile_compiler}" autoqc_precompile_compiler_size)
+file(TIMESTAMP "${autoqc_precompile_compiler}" autoqc_precompile_compiler_time UTC)
+string(TOUPPER "${CMAKE_BUILD_TYPE}" autoqc_precompile_config)
+set(autoqc_precompile_config_flags "${CMAKE_CXX_FLAGS_${autoqc_precompile_config}}")
+install(FILES "${PROJECT_BINARY_DIR}/AutoqcPrecompile.cmake"
+  DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/autoqc)
+
 include(CMakePackageConfigHelpers)
 configure_package_config_file(cmake/autoqcConfig.cmake.in
   ${CMAKE_CURRENT_BINARY_DIR}/autoqcConfig.cmake
@@ -545,7 +610,7 @@ set(autoqc_utils_headers
   src/utils/lapack.hpp src/utils/memory_plan.hpp src/utils/threading.hpp src/utils/parallel.hpp src/utils/affinity.hpp
   src/utils/storage.hpp src/utils/scratch.hpp src/utils/checkpoint.hpp)
 set(autoqc_mol_headers
-  src/mol/basis.hpp src/mol/mole.hpp src/mol/system.hpp src/mol/symmetry.hpp src/mol/mole_io.hpp src/mol/potential.hpp src/mol/sap.hpp src/mol/gto.hpp src/mol/gto_types.hpp src/mol/gto_backend.hpp)
+  src/mol/df.hpp src/mol/basis.hpp src/mol/mole.hpp src/mol/system.hpp src/mol/symmetry.hpp src/mol/mole_io.hpp src/mol/potential.hpp src/mol/sap.hpp src/mol/gto.hpp src/mol/gto_types.hpp src/mol/gto_backend.hpp)
 if(AUTOQC_BUILD_SDK)
   list(APPEND autoqc_mol_headers src/mol/selection.hpp)
 endif()
@@ -557,8 +622,12 @@ install(FILES examples/scf_composition.cpp examples/custom_one_body.cpp
   examples/frozen_x2c_composition.cpp
   DESTINATION ${CMAKE_INSTALL_DATADIR}/autoqc/examples)
 install(FILES ${autoqc_mol_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/mol)
+set(autoqc_ao2mo_headers src/ao2mo/factors.hpp src/ao2mo/plan.hpp src/ao2mo/kernels.hpp src/ao2mo/distributed.hpp src/ao2mo/relativistic.hpp src/ao2mo/gto.hpp src/ao2mo/storage.hpp)
+install(FILES src/ao2mo.hpp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc)
+install(FILES ${autoqc_ao2mo_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/ao2mo)
 set(autoqc_scf_headers src/scf/openorbitaloptimizer.hpp src/scf/opentrustregion.hpp src/scf/x2csap.hpp src/scf/x2csnso.hpp src/scf/kdiis.hpp src/scf/qed_integrals.hpp src/scf/qed.hpp src/scf/x2cmp.hpp src/scf/x2ccorr.hpp src/scf/x2cmmf.hpp src/scf/x2chf.hpp src/scf/x2camf.hpp src/scf/atomic.hpp src/scf/rkb.hpp src/scf/krhf.hpp src/scf/iteration.hpp src/scf/guess.hpp src/scf/newton.hpp src/scf/response.hpp src/scf/soscf.hpp src/scf/x2c.hpp src/scf/jk.hpp src/scf/dirac.hpp src/scf/dhf.hpp src/scf/driver.hpp src/scf/rhf.hpp src/scf/uhf.hpp src/scf/rohf.hpp src/scf/ghf.hpp src/scf/checkpoint.hpp)
 list(APPEND autoqc_scf_headers src/scf/product.hpp src/scf/functional.hpp src/scf/smh.hpp src/scf/reference.hpp src/scf/mean_field.hpp src/scf/composition.hpp src/scf/dirac_composition.hpp src/scf/symmetry.hpp src/scf/symmetry_state.hpp src/scf/symmetry_orbitals.hpp src/scf/collective.hpp)
+list(APPEND autoqc_scf_headers src/scf/precompiled.hpp)
 install(FILES ${autoqc_scf_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/scf)
 set(autoqc_orbitals_headers src/orbitals/uno.hpp src/orbitals/projection.hpp)
 if(AUTOQC_BUILD_SDK)
@@ -593,8 +662,9 @@ install(FILES ${CMAKE_CURRENT_BINARY_DIR}/autoqcConfig.cmake
 
 # Identifies source/configuration content; not an ABI compatibility claim.
 set(autoqc_header_hashes)
-set(autoqc_sdk_sources ${autoqc_utils_headers} ${autoqc_mol_headers} ${autoqc_scf_headers} ${autoqc_orbitals_headers}
+set(autoqc_sdk_sources ${autoqc_utils_headers} ${autoqc_mol_headers} ${autoqc_scf_headers} ${autoqc_orbitals_headers} ${autoqc_ao2mo_headers} src/ao2mo.hpp
   src/hamiltonian.hpp src/wavefunction.hpp src/spaces.hpp src/method.hpp
+  cmake/AutoqcPrecompile.cmake.in
   tools/basis_codegen.cpp cmake/AutoqcBasis.cmake cmake/AutoqcLibcint.cmake
   cmake/FindLibintx.cmake cmake/AutoqcNumerics.cmake cmake/AutoqcMixingLBFGS.cmake cmake/AutoqcOpenTrustRegion.cmake cmake/AutoqcOpenOrbitalOptimizer.cmake cmake/AutoqcKramers.cmake)
 if(AUTOQC_RUNTIME_SIMD)
@@ -610,10 +680,16 @@ foreach(header IN LISTS autoqc_sdk_sources)
   list(APPEND autoqc_header_hashes ${autoqc_header_sha256})
 endforeach()
 string(SHA256 autoqc_sdk_fingerprint
-  "${PROJECT_VERSION};xsimd-${xsimd_VERSION};runtime-simd-${AUTOQC_RUNTIME_SIMD};zquatev-${AUTOQC_ENABLE_ZQUATEV}-1c9249f554fc749e27ed510bf54e168db6d0277b;autodiff-${AUTOQC_ENABLE_AUTODIFF}-${autoqc_enzyme_hash};${autoqc_header_hashes};${CMAKE_CXX_COMPILER};${CMAKE_CXX_COMPILER_VERSION};${CMAKE_CXX_COMPILER_TARGET};${CMAKE_CXX_STANDARD};${CMAKE_CXX_FLAGS};${CMAKE_CXX_FLAGS_DEBUG};${CMAKE_CXX_FLAGS_RELEASE};${CMAKE_CXX_FLAGS_RELWITHDEBINFO};${CMAKE_SHARED_LINKER_FLAGS};${CMAKE_EXE_LINKER_FLAGS};${CMAKE_SYSTEM_NAME};${CMAKE_SYSTEM_PROCESSOR};${AUTOQC_BUILD_SDK};${AUTOQC_BUILD_CLI};${CMAKE_BUILD_TYPE};${AUTOQC_THREAD_BACKEND};${AUTOQC_ENABLE_MPI};${AUTOQC_ENABLE_STORAGE};${AUTOQC_REQUIRE_PARALLEL_HDF5};${HDF5_IS_PARALLEL};${AUTOQC_ENABLE_NUMERICS};${AUTOQC_NUMERICS_BACKEND};${autoqc_numerics_version};${AUTOQC_ENABLE_LIBCINT};${autoqc_libcint_hash};${AUTOQC_LIBCINT_ISA};${AUTOQC_ENABLE_MD};${autoqc_md_hash};${AUTOQC_MD_ISA};${AUTOQC_ENABLE_LIBINTX};${Libintx_FINGERPRINT};${AUTOQC_LIBINTX_ISA};${AUTOQC_GTO_BACKEND};${AUTOQC_ENABLE_LIBINT2};${autoqc_libint2_hash};${AUTOQC_OPENBLAS_HAS_CONCURRENT_CALLS};${HDF5_VERSION};${MPI_CXX_VERSION}")
+  "${PROJECT_VERSION};precompiled-scf-${AUTOQC_BUILD_PRECOMPILED_SCF};pch-${AUTOQC_BUILD_PCH};xsimd-${xsimd_VERSION};runtime-simd-${AUTOQC_RUNTIME_SIMD};zquatev-${AUTOQC_ENABLE_ZQUATEV}-1c9249f554fc749e27ed510bf54e168db6d0277b;autodiff-${AUTOQC_ENABLE_AUTODIFF}-${autoqc_enzyme_hash};${autoqc_header_hashes};${CMAKE_CXX_COMPILER};${CMAKE_CXX_COMPILER_VERSION};${CMAKE_CXX_COMPILER_TARGET};${CMAKE_CXX_STANDARD};${CMAKE_CXX_FLAGS};${CMAKE_CXX_FLAGS_DEBUG};${CMAKE_CXX_FLAGS_RELEASE};${CMAKE_CXX_FLAGS_RELWITHDEBINFO};${CMAKE_SHARED_LINKER_FLAGS};${CMAKE_EXE_LINKER_FLAGS};${CMAKE_SYSTEM_NAME};${CMAKE_SYSTEM_PROCESSOR};${AUTOQC_BUILD_SDK};${AUTOQC_BUILD_CLI};${CMAKE_BUILD_TYPE};${AUTOQC_THREAD_BACKEND};${AUTOQC_ENABLE_MPI};${AUTOQC_ENABLE_STORAGE};${AUTOQC_REQUIRE_PARALLEL_HDF5};${HDF5_IS_PARALLEL};${AUTOQC_ENABLE_NUMERICS};${AUTOQC_NUMERICS_BACKEND};${autoqc_numerics_version};${AUTOQC_ENABLE_LIBCINT};${autoqc_libcint_hash};${AUTOQC_LIBCINT_ISA};${AUTOQC_ENABLE_MD};${autoqc_md_hash};${AUTOQC_MD_ISA};${MDGINT_BLAS_BACKEND};${autoqc_md_blas_version};${AUTOQC_ENABLE_LIBINTX};${Libintx_FINGERPRINT};${AUTOQC_LIBINTX_ISA};${AUTOQC_GTO_BACKEND};${AUTOQC_ENABLE_LIBINT2};${autoqc_libint2_hash};${AUTOQC_OPENBLAS_HAS_CONCURRENT_CALLS};${HDF5_VERSION};${MPI_CXX_VERSION}")
 file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/autoqc-build-info.txt
   "autoqc=${PROJECT_VERSION}\nfingerprint=${autoqc_sdk_fingerprint}\nsimd=xsimd\nxsimd_version=${xsimd_VERSION}\nruntime_simd=${AUTOQC_RUNTIME_SIMD}\nzquatev=${AUTOQC_ENABLE_ZQUATEV}\nzquatev_revision=1c9249f554fc749e27ed510bf54e168db6d0277b\nautodiff=${AUTOQC_ENABLE_AUTODIFF}\nenzyme_plugin_sha256=${autoqc_enzyme_hash}\nallocator=System, explicit Allocator value API\ncompiler=${CMAKE_CXX_COMPILER}\ncompiler_version=${CMAKE_CXX_COMPILER_VERSION}\nbuild_type=${CMAKE_BUILD_TYPE}\nthread_backend=${AUTOQC_THREAD_BACKEND}\nmpi=${AUTOQC_ENABLE_MPI}\nhdf5=${AUTOQC_ENABLE_STORAGE}\nnumerics=${AUTOQC_ENABLE_NUMERICS}\nnumerics_backend=${AUTOQC_NUMERICS_BACKEND}\nnumerics_version=${autoqc_numerics_version}\nopenblas_concurrent_query=${AUTOQC_OPENBLAS_HAS_CONCURRENT_CALLS}\nhdf5_version=${HDF5_VERSION}\nhdf5_parallel=${HDF5_IS_PARALLEL}\nrequire_parallel_hdf5=${AUTOQC_REQUIRE_PARALLEL_HDF5}\nlibcint=${AUTOQC_ENABLE_LIBCINT}\nlibcint_revision=${autoqc_libcint_revision}\nlibcint_source_config_sha256=${autoqc_libcint_hash}\nlibcint_isa=${AUTOQC_LIBCINT_ISA}\nmpi_standard_version=${MPI_CXX_VERSION}\n")
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/autoqc-build-info.txt DESTINATION ${CMAKE_INSTALL_DATADIR}/autoqc)
+
+configure_file(cmake/AutoqcPrecompile.cmake.in AutoqcPrecompile.cmake @ONLY)
+if(AUTOQC_BUILD_PCH OR AUTOQC_BUILD_PRECOMPILED_SCF)
+  install(CODE "include(\"${PROJECT_BINARY_DIR}/AutoqcPrecompile.cmake\")
+autoqc_install_precompile(\"\${CMAKE_INSTALL_PREFIX}\")")
+endif()
 
 include(CTest)
 if(BUILD_TESTING)

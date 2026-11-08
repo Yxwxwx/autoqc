@@ -1133,4 +1133,4 @@ class SMHMicroWorkspace {
 };
 
 }  // namespace autoqc
-#endif
+#endif  // AUTOQC_SCF_SMH_HPP

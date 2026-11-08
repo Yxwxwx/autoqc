@@ -29,6 +29,8 @@
 #include "utils/msg.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
+#include "utils/resources.hpp"
+#include "utils/threading.hpp"
 #if defined(AUTOQC_USE_HDF5)
 #include "utils/storage.hpp"
 #endif
@@ -57,7 +59,6 @@
 #include "mol/atomic.hpp"
 #include "mol/mole_builder.hpp"
 #include "mol/selection.hpp"
-#include "utils/resources.hpp"
 #endif
 #if defined(AUTOQC_TEST_LIBCINT) && !defined(AUTOQC_TEST_MPI)
 #include <functional>
@@ -3251,12 +3252,12 @@ TEST(GtoIntegrals, BatchOrderAndCrossDescriptorAliasing) {
 // gto md
 namespace autoqc {
 #ifdef MDGINT_RUNTIME_SIMD
-extern "C" const mdgint::IntegralKernelTable* AutoqcMdBaseline();
-extern "C" const mdgint::IntegralKernelTable* AutoqcMdAvx2();
-extern "C" const mdgint::IntegralKernelTable* AutoqcMdAvx512();
+extern "C" const mdgint::IntegralKernelTable* MdgintBaseline();
+extern "C" const mdgint::IntegralKernelTable* MdgintAvx2();
+extern "C" const mdgint::IntegralKernelTable* MdgintAvx512();
 
 TEST(GtoMd, RuntimeKernelsPreserveAnalyticValuesAndFailures) {
-  const std::array getters{AutoqcMdBaseline, AutoqcMdAvx2, AutoqcMdAvx512};
+  const std::array getters{MdgintBaseline, MdgintAvx2, MdgintAvx512};
   const mdgint::Shell shell{{0, 0, 0}, 0, {.5}, {1}, 1};
   const std::array shells{shell, shell, shell};
   const mdgint::ShellBatchView batch{
@@ -3268,8 +3269,17 @@ TEST(GtoMd, RuntimeKernelsPreserveAnalyticValuesAndFailures) {
   const double eri = std::sqrt(2.) * std::pow(std::numbers::pi, 2.5);
   // Raw spherical/spinor s functions include Y_00 = 1 / sqrt(4*pi).
   constexpr double harmonic_pair = 1 / (4 * std::numbers::pi);
-  for (std::size_t isa = 0; isa <= static_cast<std::size_t>(SimdRuntimeIsa());
-       ++isa) {
+  __builtin_cpu_init();
+  const std::size_t last_isa =
+      !(__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"))
+          ? 0
+          : (__builtin_cpu_supports("avx512f") &&
+                     __builtin_cpu_supports("avx512cd") &&
+                     __builtin_cpu_supports("avx512dq") &&
+                     __builtin_cpu_supports("avx512vl")
+                 ? 2
+                 : 1);
+  for (std::size_t isa = 0; isa <= last_isa; ++isa) {
     const auto& kernels = *getters[isa]();
     for (const auto* spatial : {&kernels.cartesian, &kernels.spherical}) {
       const double factor = spatial == &kernels.cartesian ? 1 : harmonic_pair;
@@ -3730,7 +3740,7 @@ TEST(GtoMd, SparseContractionsPreserveSimdTailOrder) {
       }
     };
 #ifdef MDGINT_RUNTIME_SIMD
-    const std::array getters{AutoqcMdBaseline, AutoqcMdAvx2, AutoqcMdAvx512};
+    const std::array getters{MdgintBaseline, MdgintAvx2, MdgintAvx512};
     for (std::size_t isa = 0; isa <= static_cast<std::size_t>(SimdRuntimeIsa());
          ++isa) {
       const auto& kernels = *getters[isa]();
@@ -3804,8 +3814,7 @@ TEST(GtoMd, HigherOrderContractionsReusePrimitives) {
             }
           };
 #ifdef MDGINT_RUNTIME_SIMD
-          const std::array getters{AutoqcMdBaseline, AutoqcMdAvx2,
-                                   AutoqcMdAvx512};
+          const std::array getters{MdgintBaseline, MdgintAvx2, MdgintAvx512};
           for (std::size_t isa = 0;
                isa <= static_cast<std::size_t>(SimdRuntimeIsa()); ++isa) {
             compare(getters[isa]()->spherical.batch(mdgint::Operator::Coulomb,
@@ -3904,8 +3913,7 @@ TEST(GtoMd, LowOrderRadialSeedsMatchExtendedAtScaleAndBoundary) {
               mdgint::ShellRange{batch[1], {}},
               mdgint::ShellRange{batch[2], {}},
               mdgint::ShellRange{batch[3], {}}};
-          const std::array getters{AutoqcMdBaseline, AutoqcMdAvx2,
-                                   AutoqcMdAvx512};
+          const std::array getters{MdgintBaseline, MdgintAvx2, MdgintAvx512};
           for (std::size_t isa = 0;
                isa <= static_cast<std::size_t>(SimdRuntimeIsa()); ++isa) {
             check(getters[isa]()->spherical.batch(mdgint::Operator::Coulomb,
@@ -3984,8 +3992,7 @@ TEST(GtoMd, LowOrderBatchesMatchExtendedAcrossKernels) {
               }
             };
 #ifdef MDGINT_RUNTIME_SIMD
-            const std::array getters{AutoqcMdBaseline, AutoqcMdAvx2,
-                                     AutoqcMdAvx512};
+            const std::array getters{MdgintBaseline, MdgintAvx2, MdgintAvx512};
             for (std::size_t isa = 0;
                  isa <= static_cast<std::size_t>(SimdRuntimeIsa()); ++isa) {
               check(getters[isa]()->spherical.batch(mdgint::Operator::Coulomb,
@@ -4074,8 +4081,7 @@ TEST(GtoMd, SameShellPrimitivePairsPreserveDistinctContractionWeights) {
           };
           for (const auto& batch : {shared, separate}) {
 #ifdef MDGINT_RUNTIME_SIMD
-            const std::array getters{AutoqcMdBaseline, AutoqcMdAvx2,
-                                     AutoqcMdAvx512};
+            const std::array getters{MdgintBaseline, MdgintAvx2, MdgintAvx512};
             for (std::size_t isa = 0;
                  isa <= static_cast<std::size_t>(SimdRuntimeIsa()); ++isa) {
               check(getters[isa]()->spherical.batch(mdgint::Operator::Coulomb,
@@ -4138,8 +4144,7 @@ TEST(GtoMd, SingleColumnPrimitiveSymmetryAndFiniteFallback) {
       };
       for (const auto& batch : {shared, separate}) {
 #ifdef MDGINT_RUNTIME_SIMD
-        const std::array getters{AutoqcMdBaseline, AutoqcMdAvx2,
-                                 AutoqcMdAvx512};
+        const std::array getters{MdgintBaseline, MdgintAvx2, MdgintAvx512};
         for (std::size_t isa = 0;
              isa <= static_cast<std::size_t>(SimdRuntimeIsa()); ++isa) {
           const auto& kernels = *getters[isa]();
@@ -4189,7 +4194,7 @@ TEST(GtoMd, SingleColumnPrimitiveSymmetryAndFiniteFallback) {
       EXPECT_NEAR(values[0], expected, 2e-12 * std::abs(expected));
     };
 #ifdef MDGINT_RUNTIME_SIMD
-    const std::array getters{AutoqcMdBaseline, AutoqcMdAvx2, AutoqcMdAvx512};
+    const std::array getters{MdgintBaseline, MdgintAvx2, MdgintAvx512};
     for (std::size_t isa = 0; isa <= static_cast<std::size_t>(SimdRuntimeIsa());
          ++isa) {
       check(getters[isa]()->spherical.batch(mdgint::Operator::Coulomb, batch,
@@ -5518,8 +5523,14 @@ static std::array<double, kTasks.size()> Consume(ExecutionContext& context,
       context.Stats().actual_threads);
   return result;
 }
+static RuntimeOptions GtoConsumerRuntime(bool mpi) {
+  return {.use_mpi = mpi,
+          .topology = {.max_ranks_per_node = 2,
+                       .node_threads = 4,
+                       .node_memory_bytes = 1024UZ * 1024 * 1024}};
+}
 static int CheckIntegralConsumer(GtoBackend backend, bool parallel, bool mpi) {
-  Runtime runtime(mpi);
+  Runtime runtime(GtoConsumerRuntime(mpi));
   ExecutionPolicy policy;
   if (parallel) {
     policy.mode = ExecutionMode::kOuterParallel;
@@ -5542,14 +5553,12 @@ static int CheckIntegralConsumer(GtoBackend backend, bool parallel, bool mpi) {
                        budget.GetAllocator());
     });
     std::array<double, kTasks.size()> expected{};
-    context.Validate([&] {
+    CollectivePhase(context, [&] {
       if (context.Rank() == 0) {
-        Runtime local_runtime;
-        ExecutionContext serial(local_runtime);
+        auto serial = context.Local();
         expected =
             Consume(serial, molecule->View(), backend, budget, false, true);
         serial.Close();
-        local_runtime.Shutdown();
       }
     });
     context.Broadcast(std::span(expected), 0);
@@ -5738,7 +5747,7 @@ TEST(SdkDeathTest, ResourceBootstrap) {
 
 #if defined(AUTOQC_TEST_MPI)
 int main(int argc, char** argv) try {
-  autoqc::Runtime runtime(true, &argc, &argv);
+  autoqc::Runtime runtime(autoqc::GtoConsumerRuntime(true), &argc, &argv);
   ::testing::InitGoogleTest(&argc, argv);
   ::testing::GTEST_FLAG(catch_exceptions) = false;
   int result = 1;

@@ -924,9 +924,7 @@ auto Norm(const Source& source) {
         const auto value = ArrayContiguousNorm(
             reinterpret_cast<const Real*>(static_cast<const T*>(source.data())),
             ArrayMultiply(kComponents, source.Size()));
-        if constexpr (std::is_same_v<T, Real>) {
-          return value;
-        } else if (std::isfinite(value)) {
+        if (std::is_same_v<T, Real> || std::isfinite(value)) {
           return value;
         }
         // Preserve scalar hypot's non-finite component conventions.
@@ -1003,6 +1001,18 @@ std::size_t MatmulWorkspace(const A& a, const B& b, const NDArray<T, r>& c) {
       la.leading <= limit && lb.leading <= limit &&
           (lc.operation != BlasOperation::kNone || lc.leading <= limit),
       ArrayErrorCode::kOverflow);
+  if constexpr (!std::is_same_v<typename A::ValueType, T>) {
+    static_assert(std::is_same_v<T, std::complex<typename A::ValueType>> &&
+                  std::is_same_v<typename B::ValueType, T>);
+    // Mixed multiplication has no implicit conversion or packing allocation.
+    ArrayRequire(la.leading && lb.leading && lc.leading &&
+                     lb.operation == BlasOperation::kNone &&
+                     lc.operation == BlasOperation::kNone &&
+                     b.shape()[1] <= limit / 2 && lb.leading <= limit / 2 &&
+                     lc.leading <= limit / 2,
+                 ArrayErrorCode::kLayout);
+    return 0;
+  }
   std::size_t count = la.leading ? 0 : a.Size();
   count = ArraySizeAdd(count, lb.leading ? 0 : b.Size());
   count = ArraySizeAdd(
@@ -1016,49 +1026,61 @@ void ArrayMatmulInto(const A& a, const B& b, NDArray<T, r> c,
   requires(!std::is_const_v<T>)
 {
   const auto required = MatmulWorkspace(a, b, c);
-  if (c.Size() == 0) {
-    return;
-  }
-  if (alpha == T{} || a.shape()[1] == 0) {
-    CopyInto(c, c, T{}, beta);
-    return;
-  }
-  ArrayRequire(workspace.size() >= required, ArrayErrorCode::kWorkspace);
-  const auto scratch = workspace.first(required);
-  ArrayCheckScratch(scratch, a, b, c);
-  auto la = DescribeMatrix(a), lb = DescribeMatrix(b), lc = DescribeMatrix(c);
-  const auto m = c.shape()[0], n = c.shape()[1], k = a.shape()[1];
-  const T* pa = a.data();
-  const T* pb = b.data();
-  T* pc = c.data();
-  auto remaining = scratch;
-  const auto pack = [&](const auto& source, MatrixLayout& layout) -> const T* {
-    if (layout.leading) {
-      return source.data();
+  if constexpr (!std::is_same_v<typename A::ValueType, T>) {
+    ArrayRequire(alpha.imag() == 0 && beta.imag() == 0,
+                 ArrayErrorCode::kLayout);
+    const auto la = DescribeMatrix(a), lb = DescribeMatrix(b),
+               lc = DescribeMatrix(c);
+    ArrayRequire(gemm(la.operation, lb.operation, c.shape()[0], c.shape()[1],
+                      a.shape()[1], alpha, a.data(), la.leading, b.data(),
+                      lb.leading, beta, c.data(), lc.leading),
+                 ArrayErrorCode::kBackend);
+  } else {
+    if (c.Size() == 0) {
+      return;
     }
-    auto buffer = remaining.first(source.Size());
-    remaining = remaining.subspan(source.Size());
-    PackRangeInto(source, 0, buffer);
-    layout = {BlasOperation::kNone,
-              std::max(source.shape()[1], std::size_t{1})};
-    return buffer.data();
-  };
-  pa = pack(a, la);
-  pb = pack(b, lb);
-  const bool pack_output =
-      lc.leading == 0 || lc.operation != BlasOperation::kNone;
-  if (pack_output) {
-    pc = remaining.data();
-    lc = {BlasOperation::kNone, n};
-    if (beta != T{}) {
-      PackRangeInto(c, 0, remaining.first(c.Size()));
+    if (alpha == T{} || a.shape()[1] == 0) {
+      CopyInto(c, c, T{}, beta);
+      return;
     }
-  }
-  ArrayRequire(gemm(la.operation, lb.operation, m, n, k, alpha, pa, la.leading,
-                    pb, lb.leading, beta, pc, lc.leading),
-               ArrayErrorCode::kOverflow);
-  if (pack_output) {
-    UnpackRangeInto(remaining.first(c.Size()), 0, c);
+    ArrayRequire(workspace.size() >= required, ArrayErrorCode::kWorkspace);
+    const auto scratch = workspace.first(required);
+    ArrayCheckScratch(scratch, a, b, c);
+    auto la = DescribeMatrix(a), lb = DescribeMatrix(b), lc = DescribeMatrix(c);
+    const auto m = c.shape()[0], n = c.shape()[1], k = a.shape()[1];
+    const T* pa = a.data();
+    const T* pb = b.data();
+    T* pc = c.data();
+    auto remaining = scratch;
+    const auto pack = [&](const auto& source,
+                          MatrixLayout& layout) -> const T* {
+      if (layout.leading) {
+        return source.data();
+      }
+      auto buffer = remaining.first(source.Size());
+      remaining = remaining.subspan(source.Size());
+      PackRangeInto(source, 0, buffer);
+      layout = {BlasOperation::kNone,
+                std::max(source.shape()[1], std::size_t{1})};
+      return buffer.data();
+    };
+    pa = pack(a, la);
+    pb = pack(b, lb);
+    const bool pack_output =
+        lc.leading == 0 || lc.operation != BlasOperation::kNone;
+    if (pack_output) {
+      pc = remaining.data();
+      lc = {BlasOperation::kNone, n};
+      if (beta != T{}) {
+        PackRangeInto(c, 0, remaining.first(c.Size()));
+      }
+    }
+    ArrayRequire(gemm(la.operation, lb.operation, m, n, k, alpha, pa,
+                      la.leading, pb, lb.leading, beta, pc, lc.leading),
+                 ArrayErrorCode::kOverflow);
+    if (pack_output) {
+      UnpackRangeInto(remaining.first(c.Size()), 0, c);
+    }
   }
 }
 
@@ -1083,11 +1105,12 @@ void MatmulInto(const EinsumExecutionPolicy& execution, const A& a, const B& b,
   ArrayRequire(execution.threading <= EinsumThreading::kGemm &&
                    BlasCapabilitiesCompatible(execution.blas),
                ArrayErrorCode::kBackend);
-  const auto backend = BlasCapabilitiesFor<T>(execution.blas);
+  const auto backend =
+      BlasCapabilitiesFor<typename A::ValueType>(execution.blas);
   ArrayMatmulInto(
       a, b, c, workspace, alpha, beta,
       [&](BlasOperation op_a, BlasOperation op_b, std::size_t m, std::size_t n,
-          std::size_t k, T scale, const T* pa, std::size_t lda, const T* pb,
+          std::size_t k, T scale, const auto* pa, std::size_t lda, const T* pb,
           std::size_t ldb, T accumulate, T* pc, std::size_t ldc) {
         ThreadingPlan threading;
         if (execution.threading != EinsumThreading::kSerial) {
@@ -1146,7 +1169,8 @@ template <LapackScalar T>
 LapackWorkspaceSize ArrayLapackSize(LapackWorkspaceSize size,
                                     std::size_t packing,
                                     std::size_t values = 0) {
-  ArrayRequire(size.info != kLapackInvalidWorkspace, ArrayErrorCode::kOverflow);
+  ArrayRequire(size.info != std::to_underlying(LapackError::kInvalidWorkspace),
+               ArrayErrorCode::kOverflow);
   ArrayRequire(size.info == 0, ArrayErrorCode::kBackend);
   size.scalar = ArraySizeAdd(size.scalar, packing);
   size.real = ArraySizeAdd(size.real, values);
@@ -1264,7 +1288,8 @@ int EighInto(const A& a, NDArray<double, rv> values, NDArray<T, rq> vectors,
   ArrayPackFinite(a, matrix, true);
   auto work = workspace.scalar.subspan(n * n);
   const auto length = [](std::size_t size) {
-    return int(std::min(size, std::size_t(std::numeric_limits<int>::max())));
+    return static_cast<int>(std::min(
+        size, static_cast<std::size_t>(std::numeric_limits<int>::max())));
   };
   const int info =
       driver == EighDriver::kQr

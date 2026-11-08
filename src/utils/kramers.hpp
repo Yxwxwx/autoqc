@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <limits>
 #include <span>
+#include <utility>
 
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
@@ -243,7 +244,7 @@ inline int KramersEighInto(
            values);
   return 0;
 #else
-  return kLapackUnavailable;
+  return std::to_underlying(LapackError::kUnavailable);
 #endif
 }
 

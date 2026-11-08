@@ -546,4 +546,4 @@ class SCFOpenOrbitalOptimizer {
 };
 
 }  // namespace autoqc
-#endif
+#endif  // AUTOQC_SCF_OPENORBITALOPTIMIZER_HPP

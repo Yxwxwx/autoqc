@@ -1034,4 +1034,4 @@ DiracElectronicSpace ElectronicOrbitals(
     const SCFResult<std::complex<double>>&&) = delete;
 
 }  // namespace autoqc
-#endif
+#endif  // AUTOQC_SCF_DHF_HPP

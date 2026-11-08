@@ -455,6 +455,8 @@ static int Cli(std::span<const char* const> arguments) {
            std::string_view(compiler), std::string_view(build_type),
            Environment("CXXFLAGS"), Environment("CFLAGS"),
            Environment("LDFLAGS"), Environment("CMAKE_TOOLCHAIN_FILE"),
+           Environment("AUTOQC_USE_PCH"),
+           Environment("AUTOQC_USE_PRECOMPILED_SCF"),
            std::string_view(generator), Environment("CMAKE_GENERATOR_PLATFORM"),
            Environment("CMAKE_GENERATOR_TOOLSET")}) {
     identity.Word(value.size());
@@ -517,7 +519,8 @@ static int Cli(std::span<const char* const> arguments) {
       "if(autoqc_WITH_NUMERICS)\n"
       "  find_package(autoqc CONFIG REQUIRED COMPONENTS native gto)\n"
       "  target_link_libraries(program PRIVATE autoqc::native autoqc::gto)\n"
-      "endif()\n";
+      "endif()\n"
+      "autoqc_precompile_target(program)\n";
   for (const char* property :
        {"RUNTIME_OUTPUT_DIRECTORY", "RUNTIME_OUTPUT_DIRECTORY_DEBUG",
         "RUNTIME_OUTPUT_DIRECTORY_RELEASE",

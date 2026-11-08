@@ -102,4 +102,4 @@ inline double X2CCorrNormalOrderInto(
 }
 
 }  // namespace autoqc
-#endif
+#endif  // AUTOQC_SCF_X2CCORR_HPP

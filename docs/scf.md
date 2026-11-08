@@ -490,7 +490,7 @@ collective 入口在所有 ranks 的 `Run(ctx)` 返回后调用：
 ```cpp
 const auto path = autoqc::SaveSCFCheckpoint(ctx, result, directory, "scf.chk");
 const auto restart = autoqc::LoadSCFCheckpoint(ctx, method, path.View());
-autoqc::SCFCollectivePhase(ctx, [&] { method.WithRestart(restart); });
+autoqc::CollectivePhase(ctx, [&] { method.WithRestart(restart); });
 const auto resumed = method.Run(ctx);
 ```
 

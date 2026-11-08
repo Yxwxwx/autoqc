@@ -1,0 +1,134 @@
+cmake_policy(PUSH)
+cmake_policy(VERSION 3.28)
+
+# Optional accelerators for ordinary C++ consumers; never change template APIs.
+function(autoqc_precompile_target target)
+  set(use_pch ON)
+  set(use_scf ON)
+  if(DEFINED ENV{AUTOQC_USE_PCH})
+    set(use_pch "$ENV{AUTOQC_USE_PCH}")
+  endif()
+  if(DEFINED ENV{AUTOQC_USE_PRECOMPILED_SCF})
+    set(use_scf "$ENV{AUTOQC_USE_PRECOMPILED_SCF}")
+  endif()
+  option(AUTOQC_USE_PCH "Reuse this SDK's compatible precompiled headers" ${use_pch})
+  option(AUTOQC_USE_PRECOMPILED_SCF "Link precompiled default RHF/UHF" ${use_scf})
+  get_filename_component(compiler "${CMAKE_CXX_COMPILER}" REALPATH)
+  file(SIZE "${compiler}" compiler_size)
+  file(TIMESTAMP "${compiler}" compiler_time UTC)
+  string(TOUPPER "${CMAKE_BUILD_TYPE}" config)
+  if(NOT compiler STREQUAL [==[@autoqc_precompile_compiler@]==] OR
+     NOT compiler_size STREQUAL "@autoqc_precompile_compiler_size@" OR
+     NOT compiler_time STREQUAL "@autoqc_precompile_compiler_time@" OR
+     NOT CMAKE_CXX_COMPILER_VERSION STREQUAL "@CMAKE_CXX_COMPILER_VERSION@" OR
+     NOT CMAKE_BUILD_TYPE STREQUAL "@CMAKE_BUILD_TYPE@" OR
+     NOT CMAKE_CXX_FLAGS STREQUAL [==[@CMAKE_CXX_FLAGS@]==] OR
+     NOT CMAKE_CXX_FLAGS_${config} STREQUAL [==[@autoqc_precompile_config_flags@]==] OR
+     NOT "${CMAKE_CXX_COMPILER_TARGET}" STREQUAL [==[@CMAKE_CXX_COMPILER_TARGET@]==] OR
+     NOT "${CMAKE_SYSROOT}" STREQUAL [==[@CMAKE_SYSROOT@]==] OR
+     CMAKE_CONFIGURATION_TYPES OR CMAKE_CROSSCOMPILING)
+    message(STATUS "autoqc: compiler/options differ; using ordinary headers")
+    return()
+  endif()
+  get_filename_component(prefix "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/@autoqc_precompile_from_module@" REALPATH)
+  set(pch_dir "${prefix}/@CMAKE_INSTALL_DATADIR@/autoqc/precompile")
+  if(NOT EXISTS "${pch_dir}/location.cmake")
+    return()
+  endif()
+  include("${pch_dir}/location.cmake")
+  if(NOT prefix STREQUAL autoqc_pch_prefix OR
+     NOT autoqc_pch_fingerprint STREQUAL "@autoqc_sdk_fingerprint@")
+    message(STATUS "autoqc: moved/unprepared SDK; using ordinary headers")
+    return()
+  endif()
+  set(pch_name headers)
+  if(AUTOQC_USE_PRECOMPILED_SCF AND TARGET autoqc::precompiled)
+    target_link_libraries(${target} PRIVATE autoqc::precompiled)
+    set(pch_name headers_scf)
+  endif()
+  if(@AUTOQC_BUILD_PCH@ AND AUTOQC_USE_PCH AND EXISTS "${pch_dir}/${pch_name}.pch")
+    target_compile_options(${target} PRIVATE -include-pch "${pch_dir}/${pch_name}.pch")
+    message(STATUS "autoqc: reusing ${pch_name}.pch")
+  endif()
+endfunction()
+
+# Called only at installation, after the SDK headers and dependencies exist.
+function(autoqc_install_precompile prefix)
+  if(NOT "$ENV{DESTDIR}" STREQUAL "")
+    file(REMOVE "$ENV{DESTDIR}${prefix}/@CMAKE_INSTALL_DATADIR@/autoqc/precompile/location.cmake")
+    message(STATUS "autoqc: staged installation uses ordinary headers")
+    return()
+  endif()
+  get_filename_component(prefix "${prefix}" REALPATH)
+  set(pch_dir "${prefix}/@CMAKE_INSTALL_DATADIR@/autoqc/precompile")
+  set(project "@PROJECT_BINARY_DIR@/sdk-pch/project")
+  set(build "@PROJECT_BINARY_DIR@/sdk-pch/build")
+  file(MAKE_DIRECTORY "${pch_dir}" "${project}")
+  file(CONFIGURE OUTPUT "${pch_dir}/headers.hpp" CONTENT
+    "#include \"mol/mole_builder.hpp\"\n#include \"scf/rhf.hpp\"\n#include \"scf/uhf.hpp\"\n" @ONLY)
+  file(WRITE "${project}/CMakeLists.txt" [==[
+cmake_minimum_required(VERSION 3.28)
+project(autoqc_sdk_pch LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+find_package(autoqc CONFIG REQUIRED COMPONENTS sdk native gto)
+if(@AUTOQC_BUILD_PRECOMPILED_SCF@)
+  add_library(scf_install STATIC "${sdk_include}/scf/precompiled.hpp")
+  set_source_files_properties("${sdk_include}/scf/precompiled.hpp" PROPERTIES LANGUAGE CXX HEADER_FILE_ONLY FALSE)
+  target_link_libraries(scf_install PRIVATE autoqc::sdk autoqc::native autoqc::gto)
+  file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/scf-path.txt" CONTENT "$<TARGET_FILE:scf_install>")
+endif()
+if(@AUTOQC_BUILD_PCH@)
+foreach(name headers headers_scf)
+  if(name STREQUAL "headers_scf" AND NOT TARGET autoqc::precompiled)
+    continue()
+  endif()
+  add_library(${name} OBJECT "${pch_dir}/headers.hpp")
+  set_source_files_properties("${pch_dir}/headers.hpp" PROPERTIES LANGUAGE CXX HEADER_FILE_ONLY FALSE)
+  target_link_libraries(${name} PRIVATE autoqc::sdk autoqc::native autoqc::gto)
+  if(name STREQUAL "headers_scf")
+    target_link_libraries(${name} PRIVATE autoqc::precompiled)
+  endif()
+  target_compile_options(${name} PRIVATE -Xclang -emit-pch)
+  file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/${name}-path.txt" CONTENT "$<TARGET_OBJECTS:${name}>")
+endforeach()
+endif()
+]==])
+  execute_process(COMMAND "@CMAKE_COMMAND@" -S "${project}" -B "${build}" -G Ninja
+    "-Dautoqc_DIR=${prefix}/@CMAKE_INSTALL_LIBDIR@/cmake/autoqc"
+    "-Dpch_dir=${pch_dir}" "-Dsdk_include=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@/autoqc" "-DCMAKE_CXX_COMPILER=@CMAKE_CXX_COMPILER@"
+    "-DCMAKE_BUILD_TYPE=@CMAKE_BUILD_TYPE@" "-DCMAKE_CXX_FLAGS=@CMAKE_CXX_FLAGS@"
+    "-DCMAKE_CXX_FLAGS_@autoqc_precompile_config@=@autoqc_precompile_config_flags@"
+    RESULT_VARIABLE configured)
+  if(configured EQUAL 0)
+    execute_process(COMMAND "@CMAKE_COMMAND@" --build "${build}" --parallel 1
+      RESULT_VARIABLE compiled)
+  endif()
+  if(NOT configured EQUAL 0 OR NOT compiled EQUAL 0)
+    file(REMOVE "${pch_dir}/location.cmake")
+    if(@AUTOQC_BUILD_PRECOMPILED_SCF@)
+      message(FATAL_ERROR "Cannot prepare installed SCF provider")
+    endif()
+    message(WARNING "Optional autoqc PCH unavailable; ordinary headers remain usable")
+    return()
+  endif()
+  if(@AUTOQC_BUILD_PRECOMPILED_SCF@)
+    file(READ "${build}/scf-path.txt" archive)
+    file(COPY_FILE "${archive}"
+      "${prefix}/@CMAKE_INSTALL_LIBDIR@/@CMAKE_STATIC_LIBRARY_PREFIX@autoqc_precompiled@CMAKE_STATIC_LIBRARY_SUFFIX@"
+      ONLY_IF_DIFFERENT)
+  endif()
+  if(@AUTOQC_BUILD_PCH@)
+    foreach(name headers headers_scf)
+      if(EXISTS "${build}/${name}-path.txt")
+        file(READ "${build}/${name}-path.txt" object)
+        file(COPY_FILE "${object}" "${pch_dir}/${name}.pch" ONLY_IF_DIFFERENT)
+      endif()
+    endforeach()
+  endif()
+  file(WRITE "${pch_dir}/location.cmake"
+    "set(autoqc_pch_prefix [==[${prefix}]==])\nset(autoqc_pch_fingerprint @autoqc_sdk_fingerprint@)\n")
+endfunction()
+
+cmake_policy(POP)

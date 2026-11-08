@@ -23,6 +23,7 @@
 #include "utils/allocator.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
+#include "utils/threading.hpp"
 
 #ifdef AUTOQC_USE_LIBCINT
 #include "utils/memory_plan.hpp"
@@ -509,7 +510,65 @@ inline void GtoEngine::Compute(std::span<const MoleView> current,
                 plan_.blocks_.Span().subspan(first, outputs.size()));
 }
 
-template <class T, bool kDirectS8>
+template <class T>
+inline void GtoEngine::ComputeTasksInto(std::span<const MoleView> current,
+                                        std::span<const GtoTask> tasks,
+                                        std::span<const NDArray<T>> outputs,
+                                        GtoWrite write) {
+  static_assert(std::is_same_v<T, double> ||
+                std::is_same_v<T, std::complex<double>>);
+  ArrayRequire(plan_.whole_.has_value() && plan_.whole_->compact &&
+                   plan_.Rank() == 4 && current.size() == 1 &&
+                   (plan_.Request().backend == GtoBackend::kLibcint ||
+                    plan_.Request().backend == GtoBackend::kMd),
+               ArrayErrorCode::kBackend);
+  ArrayRequire(tasks.size() <= kBatchLimit && tasks.size() == outputs.size(),
+               ArrayErrorCode::kBounds);
+  plan_.RequireInputs(current);
+  const auto offsets = current[0].layout.ao_loc[static_cast<std::size_t>(
+      plan_.Request().representation)];
+  std::array<GtoPlan::Block, kBatchLimit> blocks{};
+  for (std::size_t t = 0; t < tasks.size(); ++t) {
+    for (std::size_t axis = 0; axis < 4; ++axis) {
+      const auto shell = tasks[t].axes[axis];
+      ArrayRequire(
+          shell.slot == 0 && shell.shell < current[0].layout.shells.size(),
+          ArrayErrorCode::kBounds);
+      blocks[t].shells[axis] = GtoInteger(shell.shell);
+      blocks[t].shape[axis] = offsets[shell.shell + 1] - offsets[shell.shell];
+      blocks[t].factors[axis] = offsets[shell.shell];
+    }
+    ArrayCheckScratch(tasks, outputs[t]);
+  }
+#ifdef AUTOQC_USE_LIBCINT
+  if (plan_.Request().backend == GtoBackend::kLibcint) {
+    auto* function = CintFunction(plan_.Request());
+    const auto atoms = resources_.Get<int>(0), shells = resources_.Get<int>(1);
+    const auto env = resources_.Get<double>(2);
+    const auto cache = resources_.Get<double>(4);
+    // Canonical-plan cache bounds need not cover every reordered backend call.
+    // Query the complete batch before writing; never grow the prepared binding.
+    for (std::size_t t = 0; t < tasks.size(); ++t) {
+      auto indices = blocks[t].shells;
+      if (plan_.Request().op == GtoOperator::kCoulomb &&
+          plan_.Request().representation != AoRepresentation::kSpinor) {
+        std::ranges::reverse(indices);
+      }
+      const auto required = function(
+          nullptr, nullptr, indices.data(), atoms.data(),
+          GtoInteger(atoms.size() / ATM_SLOTS), shells.data(),
+          GtoInteger(shells.size() / BAS_SLOTS), env.data(), nullptr, nullptr);
+      ArrayRequire(
+          required > 0 && static_cast<std::size_t>(required) <= cache.size(),
+          ArrayErrorCode::kWorkspace);
+    }
+  }
+#endif
+  ComputeBlocks<T, false, true>(current, 0, outputs, write,
+                                std::span(blocks).first(tasks.size()));
+}
+
+template <class T, bool kDirectS8, bool kExplicitTasks>
 inline void GtoEngine::ComputeBlocks(std::span<const MoleView> current,
                                      std::size_t first,
                                      std::span<const NDArray<T>> outputs,
@@ -532,8 +591,13 @@ inline void GtoEngine::ComputeBlocks(std::span<const MoleView> current,
                        std::is_same_v<T, std::complex<double>> &&
                    write <= GtoWrite::kAccumulate,
                ArrayErrorCode::kLayout);
-  ArrayRequire(first <= plan_.Size() && blocks.size() <= plan_.Size() - first,
-               ArrayErrorCode::kBounds);
+  if constexpr (kExplicitTasks) {
+    static_assert(!kDirectS8);
+    ArrayRequire(blocks.size() <= kBatchLimit, ArrayErrorCode::kBounds);
+  } else {
+    ArrayRequire(first <= plan_.Size() && blocks.size() <= plan_.Size() - first,
+                 ArrayErrorCode::kBounds);
+  }
   static_assert(!kDirectS8 || std::is_same_v<T, double>);
   if constexpr (kDirectS8) {
     const auto& request = plan_.Request();

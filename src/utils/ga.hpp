@@ -21,6 +21,7 @@
 #include "utils/blas.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
+#include "utils/threading.hpp"
 
 #ifdef AUTOQC_USE_MPI
 #include <mpi.h>
@@ -414,7 +415,7 @@ class GlobalArrayDescriptor {
       } else {
         auto memory = Buffer<T>::CreateForOverwrite(budget_.GetAllocator(),
                                                     offsets_.back());
-        ArrayRequire(bool(memory), ArrayErrorCode::kWorkspace);
+        ArrayRequire(static_cast<bool>(memory), ArrayErrorCode::kWorkspace);
         owner_ = std::move(memory).Value();
         data_ = owner_.Span();
       }
@@ -973,7 +974,7 @@ class GlobalArray {
       auto memory = Buffer<std::byte>::CreateForOverwrite(
           allocator, sizeof(GlobalArrayDescriptor<T, rank>),
           std::max(kDefaultAlignment, alignof(GlobalArrayDescriptor<T, rank>)));
-      ArrayRequire(bool(memory), ArrayErrorCode::kWorkspace);
+      ArrayRequire(static_cast<bool>(memory), ArrayErrorCode::kWorkspace);
       backing_ = std::move(memory).Value();
     });
     auto* pointer =
@@ -1430,7 +1431,7 @@ class GlobalArrayGemmPlan {
           spans[i] = spans[i].first(counts[i]);
         } else {
           auto buffer = Buffer<T>::CreateForOverwrite(allocator, counts[i]);
-          ArrayRequire(bool(buffer), ArrayErrorCode::kWorkspace);
+          ArrayRequire(static_cast<bool>(buffer), ArrayErrorCode::kWorkspace);
           backing_[i] = std::move(buffer).Value();
           spans[i] = backing_[i].Span();
         }

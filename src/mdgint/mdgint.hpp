@@ -1,5 +1,5 @@
-#ifndef AUTOQC_MDGINT_SRC_MDGINT_HPP
-#define AUTOQC_MDGINT_SRC_MDGINT_HPP
+#ifndef MDGINT_MDGINT_HPP
+#define MDGINT_MDGINT_HPP
 
 #include <array>
 #include <complex>

@@ -932,17 +932,14 @@ using SCFCoordinateSpace =
                        NDArraySpace<T, double>>;
 
 // Ordinary function-based orbital policies need not declare a chart type.
-template <class Orbitals, class = void>
-struct SCFOrbitalChartType {
-  using Type = SCFOrbitalChart;
-};
 template <class Orbitals>
-struct SCFOrbitalChartType<Orbitals,
-                           std::void_t<typename Orbitals::OrbitalChart>> {
-  using Type = typename Orbitals::OrbitalChart;
-};
-template <class Orbitals>
-using SCFOrbitalChartFor = typename SCFOrbitalChartType<Orbitals>::Type;
+using SCFOrbitalChartFor = typename decltype([] {
+  if constexpr (requires { typename Orbitals::OrbitalChart; }) {
+    return std::type_identity<typename Orbitals::OrbitalChart>{};
+  } else {
+    return std::type_identity<SCFOrbitalChart>{};
+  }
+}())::type;
 
 // Prepared, bounded state for the shared SCF driver's optional orbital steps.
 // Fock and density construction remain callbacks owned by the method/driver.

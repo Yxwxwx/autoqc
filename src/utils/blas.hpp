@@ -492,6 +492,28 @@ bool BlasGemm(BlasOperation op_a, BlasOperation op_b, std::size_t m,
 
 // Logical-first vector pointers, including negative increments. Caller owns
 // accessible storage. Invalid LP64 increments return false without writing.
+// Real A times interleaved complex B: real/imaginary columns share one real
+// GEMM. B/C are row-major, B is not transposed/conjugated, scalars are real.
+// Unsupported layouts/scalars and doubled BLAS dimensions fail before writes.
+template <class Real, class Complex>
+  requires((std::is_same_v<Real, float> || std::is_same_v<Real, double>) &&
+           std::is_same_v<Complex, std::complex<Real>>)
+bool BlasGemm(BlasOperation op_a, BlasOperation op_b, std::size_t m,
+              std::size_t n, std::size_t k, Complex alpha, const Real* a,
+              std::size_t lda, const Complex* b, std::size_t ldb, Complex beta,
+              Complex* c, std::size_t ldc) {
+  constexpr auto half_limit =
+      static_cast<std::size_t>(std::numeric_limits<int>::max()) / 2;
+  if (op_b != BlasOperation::kNone || alpha.imag() != Real{} ||
+      beta.imag() != Real{} || n > half_limit || ldb > half_limit ||
+      ldc > half_limit) {
+    return false;
+  }
+  return BlasGemm(op_a, op_b, m, 2 * n, k, alpha.real(), a, lda,
+                  reinterpret_cast<const Real*>(b), 2 * ldb, beta.real(),
+                  reinterpret_cast<Real*>(c), 2 * ldc);
+}
+
 template <class T>
   requires(std::is_same_v<T, double> || std::is_same_v<T, std::complex<double>>)
 bool BlasDotc(std::size_t n, const T* x, std::ptrdiff_t incx, const T* y,

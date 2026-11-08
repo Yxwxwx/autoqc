@@ -834,4 +834,4 @@ SCFReport WithAtomicDiracReference(
 }
 
 }  // namespace autoqc
-#endif
+#endif  // AUTOQC_SCF_ATOMIC_HPP

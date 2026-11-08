@@ -445,6 +445,15 @@ class GtoEngine {
                     std::span<const NDArray<std::complex<double>>> outputs,
                     GtoWrite write = GtoWrite::kAssign);
 
+  // Ordered shell tasks on a whole-molecule compact libcint/mdgint plan.
+  // Unlike ComputeBatch, these need not belong to the canonical s8 enumeration.
+  // At most kBatchLimit tasks; no allocation or backend rebinding on execution.
+  template <class T>
+  void ComputeTasksInto(std::span<const MoleView> current,
+                        std::span<const GtoTask> tasks,
+                        std::span<const NDArray<T>> outputs,
+                        GtoWrite write = GtoWrite::kAssign);
+
  private:
   struct S8Output {
     std::span<double> values;
@@ -453,7 +462,7 @@ class GtoEngine {
   template <class T>
   void Compute(std::span<const MoleView> current, std::size_t first,
                std::span<const NDArray<T>> outputs, GtoWrite write);
-  template <class T, bool kDirectS8 = false>
+  template <class T, bool kDirectS8 = false, bool kExplicitTasks = false>
   void ComputeBlocks(std::span<const MoleView> current, std::size_t first,
                      std::span<const NDArray<T>> outputs, GtoWrite write,
                      std::span<const GtoPlan::Block> blocks,
@@ -816,4 +825,4 @@ class GtoSpinorShellValues {
 };
 
 }  // namespace autoqc
-#endif
+#endif  // AUTOQC_GTO_TYPES_HPP

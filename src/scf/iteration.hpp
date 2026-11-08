@@ -189,12 +189,16 @@ bool SCFHasEnergyCorrection(const Method& method, const Model& model) {
 }
 
 class SCFPointGroupStateView;
+enum class SCFPointGroupWord : std::uint8_t {
+  kDimension = 25,
+  kChannels,
+  kRank,
+  kOrbitalIdentity
+};
 struct SCFPointGroupStorage {
   static constexpr std::uint64_t kMagic = 0x4151435047530001ULL;
   static constexpr std::uint64_t kDoubleMagic = 0x4151435047530002ULL;
-  static constexpr std::size_t kHeaderWords = 32, kDimension = 25,
-                               kChannels = 26, kRank = 27,
-                               kOrbitalIdentity = 28;
+  static constexpr std::size_t kHeaderWords = 32;
   static constexpr std::uint64_t kInvalidIrrep = 65535;
   static bool ValidMagic(std::uint64_t word) {
     return word == kMagic || word == kDoubleMagic;
@@ -1460,8 +1464,10 @@ class SCFResult {
                         SCFPointGroupStorage::kInvalidIrrep);
       std::ranges::copy(point_group_definition,
                         payload_->point_group.Span().begin());
-      payload_->point_group.Span()[SCFPointGroupStorage::kDimension] = n;
-      payload_->point_group.Span()[SCFPointGroupStorage::kChannels] = channels;
+      payload_->point_group
+          .Span()[std::to_underlying(SCFPointGroupWord::kDimension)] = n;
+      payload_->point_group
+          .Span()[std::to_underlying(SCFPointGroupWord::kChannels)] = channels;
     }
   }
   template <class Initialize>
@@ -1487,8 +1493,8 @@ class SCFResult {
     ArrayRequire(report_.point_group.active == (point_words != 0),
                  ArrayErrorCode::kLayout);
     if (point_words) {
-      ArrayRequire(payload_->point_group.Span()[SCFPointGroupStorage::kRank] ==
-                       report_.rank,
+      ArrayRequire(payload_->point_group.Span()[std::to_underlying(
+                       SCFPointGroupWord::kRank)] == report_.rank,
                    ArrayErrorCode::kLayout);
     }
   }
@@ -1566,4 +1572,4 @@ struct NonrelativisticOneBody {
 };
 
 }  // namespace autoqc
-#endif
+#endif  // AUTOQC_SCF_ITERATION_HPP

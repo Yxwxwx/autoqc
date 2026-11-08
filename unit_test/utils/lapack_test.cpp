@@ -9,6 +9,7 @@
 #include <limits>
 #include <new>
 #include <span>
+#include <utility>
 
 #include <gtest/gtest.h>
 
@@ -18,6 +19,8 @@
 #include "utils/ndarray.hpp"
 
 namespace autoqc {
+static_assert(std::to_underlying(LapackError::kUnavailable) == -10000);
+static_assert(std::to_underlying(LapackError::kInvalidWorkspace) == -10001);
 template <class T>
 T LapackTestValue(double real, double imag = 0) {
   if constexpr (std::is_same_v<T, double>) {
@@ -318,13 +321,13 @@ TEST(Lapack, KramersUnavailableDoesNotPublish) {
   LapackTestSpace<Complex> space(KramersEighWorkspace(2).controlled);
   EXPECT_EQ(KramersEighInto({raw, {2, 2}}, {eigen, {1}}, {result, {2, 2}},
                             space.Get()),
-            kLapackUnavailable);
+            std::to_underlying(LapackError::kUnavailable));
   EXPECT_EQ(result, saved);
   EXPECT_EQ(eigen[0], 3.);
   LapackTestSpace<Complex> metric(KramersMetricWorkspace(2).controlled);
   EXPECT_EQ(
       KramersMetricInto({raw, {2, 2}}, {result, {2, 2}}, metric.Get()).info,
-      kLapackUnavailable);
+      std::to_underlying(LapackError::kUnavailable));
   EXPECT_EQ(result, saved);
   LapackTestSpace<Complex> generalized(
       KramersGeneralizedEighWorkspace(2).controlled);
@@ -332,7 +335,7 @@ TEST(Lapack, KramersUnavailableDoesNotPublish) {
       KramersGeneralizedEighInto({raw, {2, 2}}, {raw, {2, 2}}, {eigen, {1}},
                                  {result, {2, 2}}, generalized.Get())
           .info,
-      kLapackUnavailable);
+      std::to_underlying(LapackError::kUnavailable));
   EXPECT_EQ(result, saved);
   EXPECT_EQ(eigen[0], 3.);
 }

@@ -423,4 +423,4 @@ inline MoleInput MoleInput::Read(HdfFile&, Allocator, std::size_t,
 #endif
 
 }  // namespace autoqc
-#endif
+#endif  // AUTOQC_MOL_MOLE_IO_HPP

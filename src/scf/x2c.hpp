@@ -29,6 +29,7 @@
 #include "utils/lapack.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
+#include "utils/orthogonalization.hpp"
 #include "utils/parallel.hpp"
 #include "wavefunction.hpp"
 
@@ -443,23 +444,13 @@ class X2CWorkspace {
   }
 
   static void CheckHermitian(NDArray<const T, 2> a) {
-    // Integral/congruence roundoff is set by the whole matrix, including
-    // when a particular off-diagonal entry vanishes by symmetry.
-    double scale = 0, defect = 0;
-    for (std::size_t i = 0; i < a.shape()[0]; ++i) {
-      for (std::size_t j = 0; j <= i; ++j) {
-        const auto x = a.At({i, j}), y = ArrayConjugate(a.At({j, i}));
-        const auto difference = std::abs(x - y);
-        ArrayRequire(std::isfinite(std::abs(x)) && std::isfinite(std::abs(y)) &&
-                         std::isfinite(difference),
-                     ArrayErrorCode::kNumeric);
-        scale = std::max({scale, std::abs(x), std::abs(y)});
-        defect = std::max(defect, difference);
-      }
-    }
-    ArrayRequire(defect <= 1e-11 * std::max(1., scale),
-                 ArrayErrorCode::kNumeric);
+    // Keep the X2C tolerance independent of solver rank-truncation policy.
+    const auto check = CheckSolverHermitian(a);
+    ArrayRequire(
+        check.finite && check.defect <= 1e-11 * std::max(1., check.scale),
+        ArrayErrorCode::kNumeric);
   }
+
   static void RequirePositive(NDArray<double, 1> values, double cutoff) {
     ArrayRequire(std::isfinite(values.At({values.Size() - 1})) &&
                      values.At({0}) > cutoff * values.At({values.Size() - 1}) &&
@@ -759,4 +750,4 @@ struct TermTraits<OneBody<ElectronSpecies, X2C1e<options>>> {
 };
 
 }  // namespace autoqc
-#endif
+#endif  // AUTOQC_SCF_X2C_HPP

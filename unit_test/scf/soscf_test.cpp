@@ -26,6 +26,13 @@
 
 namespace autoqc {
 
+static_assert(
+    std::same_as<SCFOrbitalChartFor<std::nullptr_t>, SCFOrbitalChart>);
+static_assert(std::same_as<SCFOrbitalChartFor<SCFSOSCFWorkspace<
+                               std::complex<double>, SCFKramersOrbitalChart>>,
+                           SCFKramersOrbitalChart>);
+static_assert(!std::is_default_constructible_v<SCFKramersOrbitalChart>);
+
 // Independent full-matrix products and physical AO density/Fock oracle.
 template <class T, std::size_t channels>
 void CheckOrbitalChart(std::array<double, channels * 4> occupations,

@@ -1,5 +1,5 @@
-#ifndef AUTOQC_MDGINT_SRC_BOYS_HPP
-#define AUTOQC_MDGINT_SRC_BOYS_HPP
+#ifndef MDGINT_BOYS_HPP
+#define MDGINT_BOYS_HPP
 
 #include <algorithm>
 #include <array>
@@ -17,16 +17,16 @@
 #if MDGINT_SIMD_WIDTH > 1
 #include <immintrin.h>
 
-#include "utils/simd.hpp"
+#include "kernels.hpp"
 #endif
 
 namespace mdgint {
 
 // Adapted from LibintX boys/chebyshev.h and math/interpolate/chebyshev.h,
 // Copyright (C) 2020-2023 Andrey Asadchev and Edward F. Valeev.
-// Commit dd5bb8b9536c913a; LGPL-3.0, see LibintX-LICENSE and LibintX-COPYING.
-// Preserve native long-double nodes and full-pivot LU without an Eigen
-// dependency.
+// Commit dd5bb8b9536c913a; LGPL-3.0, see licenses/LGPL-3.0.txt and
+// licenses/GPL-3.0.txt. Preserve native long-double nodes and full-pivot LU
+// without an Eigen dependency.
 struct BoysInterpolation {
   std::array<long double, 8> nodes;
   std::array<std::array<long double, 8>, 8> polynomial{}, lu{};
@@ -207,7 +207,7 @@ struct QuartetPacket {
   static_assert(kWidth == 4 || kWidth == 8);
   using Arch = std::conditional_t<kWidth == 4, xsimd::fma3<xsimd::avx2>,
                                   xsimd::avx512dq>;
-  using Vector = autoqc::SimdBatch<double, Arch>;
+  using Vector = mdgint::SimdBatch<double, Arch>;
   Vector value{0.};
   [[gnu::always_inline]] double operator[](int lane) const {
     return value.get(lane);

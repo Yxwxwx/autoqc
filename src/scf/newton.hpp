@@ -1875,7 +1875,7 @@ SCFStabilityReport AnalyzeStability(
       },
       options, kMaxAllocation, hamiltonian...);
   SCFReportWireFor<SCFStabilityReport> wire;
-  SCFCollectivePhase(context, [&] {
+  CollectivePhase(context, [&] {
     if (context.Rank() == 0) {
       wire.Encode(report);
     }
@@ -2201,7 +2201,7 @@ void PublishStabilityRestart(ExecutionContext& context,
                              std::optional<SCFStabilityResult<T>>& result,
                              std::size_t limit) {
   SCFReportWireFor<SCFStabilityStepReport> wire;
-  SCFCollectivePhase(context, [&] {
+  CollectivePhase(context, [&] {
     if (context.Rank() == 0) {
       ArrayRequire(result.has_value(), ArrayErrorCode::kLayout);
       ArrayRequire(result->reference.Frame() == reference.Frame() &&
@@ -2371,7 +2371,7 @@ auto HartreeFock<Derived, T>::StableOPTObserved(ExecutionContext* context,
                                                 SCFStableOPTOptions options,
                                                 const Observe& observe,
                                                 const OneBody&... hamiltonian) {
-  SCFCollectivePhase(context, [&] {
+  CollectivePhase(context, [&] {
     ArrayRequire(
         options.stability.orbitals != SCFOrbitalDomain::kDiracStationarity,
         ArrayErrorCode::kLayout);
@@ -2417,7 +2417,7 @@ auto HartreeFock<Derived, T>::StableOPTObserved(ExecutionContext* context,
         report.stability = AnalyzeStability(context, method, report.result,
                                             options.stability, hamiltonian...);
         if constexpr (!std::same_as<Observe, std::nullptr_t>) {
-          SCFCollectivePhase(context, [&] { observe(report.stability); });
+          CollectivePhase(context, [&] { observe(report.stability); });
         }
         if (options.stability.channel != SCFStabilityChannel::kInternal ||
             (!report.external_stability &&
@@ -2443,7 +2443,7 @@ auto HartreeFock<Derived, T>::StableOPTObserved(ExecutionContext* context,
                                                hamiltonian...);
       report.stability = candidate.step.stability;
       if constexpr (!std::same_as<Observe, std::nullptr_t>) {
-        SCFCollectivePhase(context, [&] { observe(report.stability); });
+        CollectivePhase(context, [&] { observe(report.stability); });
       }
       if (!report.external_stability &&
           options.stability.spatial_symmetry ==
@@ -2479,7 +2479,7 @@ auto HartreeFock<Derived, T>::StableOPTObserved(ExecutionContext* context,
             DensitySymmetry::kHermitian};
       }
       const auto initial = std::span(densities).first(report.result.Channels());
-      SCFCollectivePhase(context, [&] {
+      CollectivePhase(context, [&] {
         if constexpr (requires {
                         method.WithInitialDensity(initial, hamiltonian...);
                       }) {
@@ -2572,9 +2572,9 @@ template <class Target, class... OneBody>
 auto HartreeFock<Derived, T>::StabilityTarget(
     ExecutionContext* context, const Target& target,
     SCFStabilityOptions options, const OneBody&... hamiltonian) const {
-  SCFCollectivePhase(context, [&] { (void)LatestResult(); });
+  CollectivePhase(context, [&] { (void)LatestResult(); });
   const auto& source = LatestResult();
-  SCFCollectivePhase(context, [&] {
+  CollectivePhase(context, [&] {
     if ((!SCFPointGroupDefinition(SCFSourceModel(hamiltonian)).empty() ||
          ...)) {
       const bool target_has_symmetry =
@@ -2648,10 +2648,10 @@ template <class Target, class... OneBody>
 auto HartreeFock<Derived, T>::StableOPTTarget(
     ExecutionContext* context, Target& target, SCFStableOPTOptions options,
     const OneBody&... hamiltonian) const {
-  SCFCollectivePhase(context, [&] { (void)LatestResult(); });
+  CollectivePhase(context, [&] { (void)LatestResult(); });
   const auto& source = LatestResult();
   const auto& method = static_cast<const Derived&>(*this);
-  SCFCollectivePhase(context, [&] {
+  CollectivePhase(context, [&] {
     ArrayRequire(
         options.stability.orbitals != SCFOrbitalDomain::kDiracStationarity,
         ArrayErrorCode::kLayout);
@@ -2732,7 +2732,7 @@ auto HartreeFock<Derived, T>::StableOPTTarget(
   };
   try {
     const std::array densities{candidate.Density(0), candidate.Density(1)};
-    SCFCollectivePhase(context, [&] { target.WithInitialDensity(densities); });
+    CollectivePhase(context, [&] { target.WithInitialDensity(densities); });
     // The target now owns its initial density; release the extra candidate
     // matrices before preparing another SCF calculation.
     candidate.coefficients = {};
@@ -2850,8 +2850,8 @@ template <class Target, class... OneBody>
 auto HartreeFock<Derived, T>::StabilityTarget(
     ExecutionContext* context, const Target& target,
     SCFStabilityOptions options, const OneBody&... hamiltonian) const {
-  SCFCollectivePhase(context, [&] { (void)LatestResult(); });
-  SCFCollectivePhase(context, [&] {
+  CollectivePhase(context, [&] { (void)LatestResult(); });
+  CollectivePhase(context, [&] {
     ArrayRequire(options.channel == SCFStabilityChannel::kInternal ||
                      options.channel == SCFStabilityChannel::kUHFSpinMixing ||
                      IsImaginaryStabilityChannel(options.channel),
@@ -2870,7 +2870,7 @@ auto HartreeFock<Derived, T>::StabilityTarget(
     }
   });
   std::optional<SCFResult<typename Target::Scalar>> embedded_storage;
-  SCFCollectivePhase(context, [&] {
+  CollectivePhase(context, [&] {
     embedded_storage.emplace(target.EmbedReference(
         static_cast<const Derived&>(*this), LatestResult(), hamiltonian...));
   });
@@ -2956,8 +2956,8 @@ template <class Target, class... OneBody>
 auto HartreeFock<Derived, T>::StableOPTTarget(
     ExecutionContext* context, Target& target, SCFStableOPTOptions options,
     const OneBody&... hamiltonian) const {
-  SCFCollectivePhase(context, [&] { (void)LatestResult(); });
-  SCFCollectivePhase(context, [&] {
+  CollectivePhase(context, [&] { (void)LatestResult(); });
+  CollectivePhase(context, [&] {
     ArrayRequire(
         options.stability.orbitals != SCFOrbitalDomain::kDiracStationarity,
         ArrayErrorCode::kLayout);
@@ -2983,7 +2983,7 @@ auto HartreeFock<Derived, T>::StableOPTTarget(
   });
   const auto source_group = LatestResult().Report().point_group.convention;
   std::optional<SCFResult<typename Target::Scalar>> embedded_storage;
-  SCFCollectivePhase(context, [&] {
+  CollectivePhase(context, [&] {
     embedded_storage.emplace(target.EmbedReference(
         static_cast<const Derived&>(*this), LatestResult(), hamiltonian...));
   });

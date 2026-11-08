@@ -896,4 +896,4 @@ class SCFOpenTrustRegion {
 };
 
 }  // namespace autoqc
-#endif
+#endif  // AUTOQC_SCF_OPENTRUSTREGION_HPP

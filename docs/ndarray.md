@@ -428,3 +428,17 @@ s4 1.046 ms，现有 dense 为 4.021 ms；s8→s4 首次显式转换另需约 2.
 本轮负 stride 配合非连续输出、K 和单轴 AO→MO 的有界路径慢约 18–47 倍。
 这些路径保证正确性和预算，不保证加速。详细误差、容量、分项和全部不利结果
 见 `tmp/symmetry-ndarray/report.md`，不以理论压缩比替代实测收益。
+
+### 从 SCF 复用的准备期与面板操作
+
+`MatmulInto` 支持同精度的实矩阵乘复数矩阵（float/complex<float>、
+double/complex<double>）。实左矩阵可转置；复数右矩阵与输出必须是无共轭的
+行主布局，允许行间 padding；alpha/beta 必须为实数。通过一次实 GEMM 同时计算
+实虚列，工作区为零；不支持的布局/系数在写出前拒绝，不隐式转换整张矩阵。
+现有同类型矩阵乘及其打包语义不变，显式线程策略使用实 GEMM 后端能力。
+
+`einsum.hpp` 的 `ContractPairPanelInto<step>` 与 `PermutePairPanelInto` 是
+准备完成后的四指标面板执行核：调用方保证合法轴分组、不重叠的足量 storage，
+并提供 packing/result 工作区；load/store 回调负责相位、重数与输出累加。
+`step` 是 packed/result 的元素间距；重排 family=0 对应 (0,3,1,2)，
+family=1 对应 (0,2,1,3)。这些核不推断积分、spinor 或 CC 的对称性。

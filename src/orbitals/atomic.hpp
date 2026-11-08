@@ -462,4 +462,4 @@ class AtomicValenceSelector {
 };
 
 }  // namespace autoqc
-#endif
+#endif  // AUTOQC_ORBITALS_ATOMIC_HPP

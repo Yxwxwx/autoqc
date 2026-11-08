@@ -1,15 +1,17 @@
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <memory>
 #include <stdexcept>
 #include <string_view>
+#include <system_error>
 
 #include "boys.hpp"
-#include "utils/msg.hpp"
 
-namespace autoqc {
+namespace mdgint {
 static int Run(int argc, char** argv) {
   if (argc != 2) {
     throw std::invalid_argument("output path required");
@@ -20,7 +22,7 @@ static int Run(int argc, char** argv) {
     throw std::runtime_error("cannot create Boys source");
   }
   const auto write = [&](std::string_view text) {
-    if (msg::write(file.get(), text) != text.size()) {
+    if (std::fwrite(text.data(), 1, text.size(), file.get()) != text.size()) {
       throw std::runtime_error("cannot write Boys source");
     }
   };
@@ -37,9 +39,17 @@ static int Run(int argc, char** argv) {
       if (!std::isfinite(row.coefficients[i])) {
         throw std::runtime_error("non-finite table coefficient");
       }
-      msg::print<0>(file.get(), "{}{}0x{:.13a}", i ? "," : "",
-                    std::signbit(row.coefficients[i]) ? "-" : "",
-                    std::abs(row.coefficients[i]));
+      write(i ? "," : "");
+      write(std::signbit(row.coefficients[i]) ? "-0x" : "0x");
+      std::array<char, 64> digits{};
+      const auto parsed = std::to_chars(
+          digits.data(), digits.data() + digits.size(),
+          std::abs(row.coefficients[i]), std::chars_format::hex, 13);
+      if (parsed.ec != std::errc{}) {
+        throw std::runtime_error("cannot format Boys coefficient");
+      }
+      write({digits.data(),
+             static_cast<std::size_t>(parsed.ptr - digits.data())});
     }
     write("}}},\n");
   }
@@ -49,12 +59,14 @@ static int Run(int argc, char** argv) {
   }
   return 0;
 }
-}  // namespace autoqc
+}  // namespace mdgint
 int main(int argc, char** argv) {
   try {
-    return autoqc::Run(argc, argv);
+    return mdgint::Run(argc, argv);
   } catch (const std::exception& error) {
-    autoqc::msg::println<0>(stderr, "{}", error.what());
+    const auto* message = error.what();
+    (void)std::fwrite(message, 1, std::strlen(message), stderr);
+    (void)std::fputc('\n', stderr);
     return 1;
   }
 }

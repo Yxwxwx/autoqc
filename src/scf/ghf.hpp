@@ -12,8 +12,6 @@
 
 namespace autoqc {
 
-struct SFX2C1ePolicy;
-
 // Spatial real AO integrals; spin orbitals are ordered alpha, then beta.
 // K retains both off-diagonal density blocks, even for a general response.
 class GHF final : public SCFReferenceDriver<GHF, GhfWaveFunction, SpatialAo,
@@ -37,4 +35,4 @@ class GHF final : public SCFReferenceDriver<GHF, GhfWaveFunction, SpatialAo,
 };
 
 }  // namespace autoqc
-#endif
+#endif  // AUTOQC_SCF_GHF_HPP

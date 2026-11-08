@@ -11,6 +11,7 @@
 #include <limits>
 #include <span>
 #include <type_traits>
+#include <utility>
 #if defined(AUTOQC_USE_MKL)
 #include <mkl_lapacke.h>
 #elif defined(AUTOQC_USE_CBLAS)
@@ -22,8 +23,11 @@ template <class T>
 concept LapackScalar =
     std::is_same_v<T, double> || std::is_same_v<T, std::complex<double>>;
 enum class EighDriver : std::uint8_t { kQr, kDivideConquer };
-inline constexpr int kLapackUnavailable = -10000;
-inline constexpr int kLapackInvalidWorkspace = -10001;
+// Provider info remains int; these two values belong to the adapter.
+enum class LapackError : std::int16_t {
+  kUnavailable = -10000,
+  kInvalidWorkspace = -10001
+};
 struct LapackWorkspaceSize {
   std::size_t scalar = 0, real = 0, integer = 0;
   int info = 0;
@@ -75,7 +79,7 @@ int LapackEigh(int n, T* a, double* values, T* work, int lwork, double* real) {
   (void)work;
   (void)lwork;
   (void)real;
-  return kLapackUnavailable;
+  return std::to_underlying(LapackError::kUnavailable);
 #endif
 }
 template <LapackScalar T>
@@ -104,7 +108,7 @@ int LapackEighDivideConquer(int n, T* a, double* values, T* work, int lwork,
   (void)lreal;
   (void)integer;
   (void)linteger;
-  return kLapackUnavailable;
+  return std::to_underlying(LapackError::kUnavailable);
 #endif
 }
 template <LapackScalar T>
@@ -132,7 +136,7 @@ int LapackSvd(int m, int n, T* a, double* values, T* u, T* vh, T* work,
   (void)work;
   (void)lwork;
   (void)real;
-  return kLapackUnavailable;
+  return std::to_underlying(LapackError::kUnavailable);
 #endif
 }
 template <LapackScalar T>
@@ -159,7 +163,7 @@ int LapackSolve(int n, int nrhs, T* a, T* b, int* pivots) {
   (void)a;
   (void)b;
   (void)pivots;
-  return kLapackUnavailable;
+  return std::to_underlying(LapackError::kUnavailable);
 #endif
 }
 
@@ -194,7 +198,7 @@ int LapackQr(int m, int n, T* a, T* tau, T* work, int lwork,
   (void)work;
   (void)lwork;
   (void)generate_q;
-  return kLapackUnavailable;
+  return std::to_underlying(LapackError::kUnavailable);
 #endif
 }
 template <LapackScalar T>
@@ -202,7 +206,7 @@ LapackWorkspaceSize LapackQrWorkspace(std::size_t m, std::size_t n,
                                       bool optimal = true) {
   if (m > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
       n > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-    return {0, 0, 0, kLapackInvalidWorkspace};
+    return {0, 0, 0, std::to_underlying(LapackError::kInvalidWorkspace)};
   }
   if (!m || !n) {
     return {};
@@ -217,7 +221,7 @@ LapackWorkspaceSize LapackQrWorkspace(std::size_t m, std::size_t n,
         return size;
       }
       if (!LapackWorkLength(std::real(work))) {
-        return {0, 0, 0, kLapackInvalidWorkspace};
+        return {0, 0, 0, std::to_underlying(LapackError::kInvalidWorkspace)};
       }
       size.scalar = std::max(
           size.scalar, static_cast<std::size_t>(std::ceil(std::real(work))));
@@ -237,7 +241,7 @@ int LapackCholesky(int n, T* a) {
 #else
   (void)n;
   (void)a;
-  return kLapackUnavailable;
+  return std::to_underlying(LapackError::kUnavailable);
 #endif
 }
 // A is lower triangular; adjoint=true solves L^H X=B, otherwise L X=B.
@@ -258,7 +262,7 @@ int LapackTriangularSolve(int n, int nrhs, T* a, T* b, bool adjoint = false) {
   (void)a;
   (void)b;
   (void)adjoint;
-  return kLapackUnavailable;
+  return std::to_underlying(LapackError::kUnavailable);
 #endif
 }
 template <LapackScalar T>
@@ -266,7 +270,7 @@ LapackWorkspaceSize LapackEighWorkspace(std::size_t n, bool optimal = true,
                                         EighDriver driver = EighDriver::kQr) {
   if (driver > EighDriver::kDivideConquer ||
       n > static_cast<std::size_t>(std::numeric_limits<int>::max()) / 3) {
-    return {0, 0, 0, kLapackInvalidWorkspace};
+    return {0, 0, 0, std::to_underlying(LapackError::kInvalidWorkspace)};
   }
   if (!n) {
     return {};
@@ -285,20 +289,21 @@ LapackWorkspaceSize LapackEighWorkspace(std::size_t n, bool optimal = true,
     const double integer = n == 1 ? 1 : 3 + 5 * order;
     if (!LapackWorkLength(scalar) || !LapackWorkLength(integer) ||
         (!std::is_same_v<T, double> && !LapackWorkLength(real))) {
-      return {0, 0, 0, kLapackInvalidWorkspace};
+      return {0, 0, 0, std::to_underlying(LapackError::kInvalidWorkspace)};
     }
-    size = {std::size_t(scalar),
-            std::is_same_v<T, double> ? 0 : std::size_t(real),
-            std::size_t(integer)};
+    size = {static_cast<std::size_t>(scalar),
+            std::is_same_v<T, double> ? 0 : static_cast<std::size_t>(real),
+            static_cast<std::size_t>(integer)};
   }
   if (optimal) {
     T a{}, work{};
     double values{}, real{};
     int integer{};
-    size.info = driver == EighDriver::kQr
-                    ? LapackEigh(int(n), &a, &values, &work, -1, &real)
-                    : LapackEighDivideConquer(int(n), &a, &values, &work, -1,
-                                              &real, -1, &integer, -1);
+    size.info =
+        driver == EighDriver::kQr
+            ? LapackEigh(static_cast<int>(n), &a, &values, &work, -1, &real)
+            : LapackEighDivideConquer(static_cast<int>(n), &a, &values, &work,
+                                      -1, &real, -1, &integer, -1);
     if (size.info) {
       return size;
     }
@@ -306,14 +311,15 @@ LapackWorkspaceSize LapackEighWorkspace(std::size_t n, bool optimal = true,
         (driver == EighDriver::kDivideConquer &&
          (integer < 1 ||
           (!std::is_same_v<T, double> && !LapackWorkLength(real))))) {
-      return {0, 0, 0, kLapackInvalidWorkspace};
+      return {0, 0, 0, std::to_underlying(LapackError::kInvalidWorkspace)};
     }
     size.scalar =
         std::max(size.scalar, std::size_t(std::ceil(std::real(work))));
     if (driver == EighDriver::kDivideConquer) {
-      size.integer = std::max(size.integer, std::size_t(integer));
+      size.integer = std::max(size.integer, static_cast<std::size_t>(integer));
       if constexpr (!std::is_same_v<T, double>) {
-        size.real = std::max(size.real, std::size_t(std::ceil(real)));
+        size.real =
+            std::max(size.real, static_cast<std::size_t>(std::ceil(real)));
       }
     }
   }
@@ -324,7 +330,7 @@ LapackWorkspaceSize LapackSvdWorkspace(std::size_t m, std::size_t n,
                                        bool optimal = true) {
   if (m > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
       n > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-    return {0, 0, 0, kLapackInvalidWorkspace};
+    return {0, 0, 0, std::to_underlying(LapackError::kInvalidWorkspace)};
   }
   const auto r = std::min(m, n);
   if (!r) {
@@ -337,7 +343,7 @@ LapackWorkspaceSize LapackSvdWorkspace(std::size_t m, std::size_t n,
                              : 2. * rank + longest;
   if (!LapackWorkLength(minimum) ||
       5. * rank > std::numeric_limits<int>::max()) {
-    return {0, 0, 0, kLapackInvalidWorkspace};
+    return {0, 0, 0, std::to_underlying(LapackError::kInvalidWorkspace)};
   }
   LapackWorkspaceSize size{static_cast<std::size_t>(minimum),
                            std::is_same_v<T, double> ? 0 : 5 * r};
@@ -347,7 +353,7 @@ LapackWorkspaceSize LapackSvdWorkspace(std::size_t m, std::size_t n,
     size.info = LapackSvd(static_cast<int>(m), static_cast<int>(n), &a, &values,
                           &u, &vh, &work, -1, &real);
     if (!size.info && !LapackWorkLength(std::real(work))) {
-      size.info = kLapackInvalidWorkspace;
+      size.info = std::to_underlying(LapackError::kInvalidWorkspace);
     }
     if (!size.info) {
       size.scalar =

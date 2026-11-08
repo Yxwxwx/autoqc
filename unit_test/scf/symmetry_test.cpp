@@ -77,6 +77,11 @@
 #include "wavefunction.hpp"
 
 namespace autoqc {
+// Existing checkpoint schema stores these fields at fixed word offsets.
+static_assert(std::to_underlying(SCFPointGroupWord::kDimension) == 25);
+static_assert(std::to_underlying(SCFPointGroupWord::kChannels) == 26);
+static_assert(std::to_underlying(SCFPointGroupWord::kRank) == 27);
+static_assert(std::to_underlying(SCFPointGroupWord::kOrbitalIdentity) == 28);
 
 using PointGroupTestH =
     Hamiltonian<OneBody<ElectronSpecies, NonrelativisticModel>,
@@ -604,16 +609,16 @@ TEST(SCFPointGroup, ImmutableOrbitalStateSharesTheResultLifetime) {
                                     result.Molecule().View().state_hash,
                                     result.Channels(), result.Report().rank);
     };
-    for (std::size_t offset :
-         {std::size_t{0}, std::size_t{2}, std::size_t{8},
-          SCFPointGroupStorage::kDimension, SCFPointGroupStorage::kRank,
-          SCFPointGroupStorage::kHeaderWords}) {
+    for (std::size_t offset : std::array<std::size_t, 6>{
+             0, 2, 8, std::to_underlying(SCFPointGroupWord::kDimension),
+             std::to_underlying(SCFPointGroupWord::kRank),
+             SCFPointGroupStorage::kHeaderWords}) {
       std::ranges::copy(point.Words(), words.begin());
       words[offset] = std::numeric_limits<std::uint64_t>::max();
       EXPECT_THROW(view(), ArrayError) << offset;
     }
     std::ranges::copy(point.Words(), words.begin());
-    words[SCFPointGroupStorage::kOrbitalIdentity] ^= 1;
+    words[std::to_underlying(SCFPointGroupWord::kOrbitalIdentity)] ^= 1;
     EXPECT_THROW(validate(view()), ArrayError);
     std::ranges::copy(point.Words(), words.begin());
     words[SCFPointGroupStorage::kHeaderWords] =
@@ -711,13 +716,15 @@ TEST(SCFPointGroup, CheckpointPreservesAndRevalidatesTheOrbitalSnapshot) {
         modify_word(offset, words[offset]);
       }
       // A density-only read is an archive, not a validation of unloaded C.
-      modify_word(SCFPointGroupStorage::kOrbitalIdentity,
-                  words[SCFPointGroupStorage::kOrbitalIdentity] ^ 1);
+      modify_word(
+          std::to_underlying(SCFPointGroupWord::kOrbitalIdentity),
+          words[std::to_underlying(SCFPointGroupWord::kOrbitalIdentity)] ^ 1);
       EXPECT_NO_THROW(LoadSCFCheckpoint(to, path.View(), 32));
       EXPECT_THROW(LoadSCFOrbitals(to, path.View(), 32), ArrayError);
       EXPECT_THROW(LoadSCFOrbitals<T>(path.View(), 96, 32), ArrayError);
-      modify_word(SCFPointGroupStorage::kOrbitalIdentity,
-                  words[SCFPointGroupStorage::kOrbitalIdentity]);
+      modify_word(
+          std::to_underlying(SCFPointGroupWord::kOrbitalIdentity),
+          words[std::to_underlying(SCFPointGroupWord::kOrbitalIdentity)]);
       EXPECT_EQ(target.LatestResult().Density().data(),
                 accepted.Density().data());
       EXPECT_EQ(target.LatestResult().PointGroupState().Words().data(),
@@ -1074,7 +1081,8 @@ void CheckPhysicalAdaptedMetric(const MonomialGroupAction<G>& action,
 #ifndef AUTOQC_USE_ZQUATEV
   if constexpr (G::Dimension(G::kBaseOrder) == 1 &&
                 G::Dual(G::kBaseOrder) == G::kBaseOrder) {
-    EXPECT_EQ(report.metric.backend_info, kLapackUnavailable);
+    EXPECT_EQ(report.metric.backend_info,
+              std::to_underlying(LapackError::kUnavailable));
     return;
   }
 #endif
@@ -3487,7 +3495,8 @@ void CheckJointKramersEigenAndMetric() {
 #ifndef AUTOQC_USE_ZQUATEV
   if constexpr (group == PointGroup::kC1 || group == PointGroup::kCi) {
     EXPECT_EQ(result.status, SolverStatus::kBackendFailure);
-    EXPECT_EQ(result.backend_info, kLapackUnavailable);
+    EXPECT_EQ(result.backend_info,
+              std::to_underlying(LapackError::kUnavailable));
     return;
   }
 #endif

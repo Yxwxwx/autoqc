@@ -567,7 +567,7 @@ The BSD-2 notice is installed under `share/autoqc/licenses/zquatev.LICENSE`.
 `autoqc::native` links KR transitively; standalone consumers can request the
 `kramers` component and link `autoqc::kramers`. The `core-only` preset disables KR.
 Core-only consumers need no zquatev. Without that component,
-nonempty `KramersEighInto` returns `kLapackUnavailable`.
+nonempty `KramersEighInto` returns `std::to_underlying(LapackError::kUnavailable)` (-10000).
 
 The query's `controlled` field describes caller-provided `LapackWorkspace<complex<double>>`:
 `(2n)^2` complex values and n real values. `external_bytes` reserves upstream's

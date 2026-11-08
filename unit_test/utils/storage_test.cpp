@@ -51,7 +51,7 @@ static RuntimeOptions TestRuntimeOptions() {
   return {.use_mpi = kStorageTestUseMpi,
           .topology = {.max_ranks_per_node = 4,
                        .node_threads = 8,
-                       .node_memory_bytes = 512 * 1024 * 1024}};
+                       .node_memory_bytes = 512UZ * 1024 * 1024}};
 }
 
 static bool CreateStorageTestDirectory(std::span<char> directory) {
@@ -970,6 +970,14 @@ int main(int argc, char** argv) try {
 #endif
 
 namespace autoqc {
+static_assert(std::is_same_v<IOPlan<double, 2>::Wire, double>);
+static_assert(std::is_same_v<IOPlan<std::byte, 2>::Wire, std::byte>);
+static_assert(std::is_same_v<IOPlan<std::complex<float>, 2>::Wire,
+                             StorageComplexPod<float>>);
+static_assert(std::is_same_v<IOPlan<std::complex<double>, 2>::Wire,
+                             StorageComplexPod<double>>);
+static_assert(sizeof(StorageWire<std::complex<double>>) == 2 * sizeof(double));
+
 TEST(Storage, CapabilityNamesAndBoundedBytePacking) {
 #if defined(AUTOQC_USE_HDF5)
   EXPECT_TRUE(HdfStorageAvailable());
@@ -1087,7 +1095,28 @@ static void CheckStorageType() {
     EXPECT_EQ(budget.Stats().allocations, allocations);
     EXPECT_EQ(plan.Stats().written_bytes, 3 * source.size() * sizeof(T));
     EXPECT_EQ(plan.Stats().read_bytes, 3 * source.size() * sizeof(T));
+    EXPECT_EQ(plan.Stats().packed_bytes, 0U);
     EXPECT_GT(plan.Stats().calls, 6);
+    if constexpr (kStorageComplex<T>) {
+      auto input = NDArray<T, 2>(source, {5, 7});
+      data.WriteBlock({0, 0}, input.Conjugate(), plan);
+      data.ReadBlockInto({0, 0}, NDArray<T, 2>(output, {5, 7}), plan);
+      for (std::size_t i = 0; i < source.size(); ++i) {
+        EXPECT_EQ(output[i], std::conj(source[i]));
+      }
+      data.WriteBlock({0, 0}, input, plan);
+      const auto saved = output;
+      EXPECT_THROW((NDArray<T, 2>(output, {5, 7}, {7, 1}, 0, true)),
+                   ArrayError);
+      EXPECT_EQ(output, saved);
+      const NDArray<T, 2> reordered(output, {5, 7}, ArrayOrder::kColumnMajor);
+      data.ReadBlockInto({0, 0}, reordered, plan);
+      for (std::size_t i = 0; i < source.size(); ++i) {
+        EXPECT_EQ(reordered.Read(reordered.LinearOffset(i)), source[i]);
+      }
+      EXPECT_GT(plan.Stats().packed_bytes, 0U);
+      EXPECT_EQ(budget.Stats().allocations, allocations);
+    }
     data.Close();
     file.Flush();
     file.Close();
@@ -1154,19 +1183,34 @@ TEST(Storage,
     IOPlan<T, 3> plan(SystemAllocator(),
                       3 * (sizeof(T) + sizeof(IOPlan<T, 3>::Wire)));
     EXPECT_EQ(data.Describe().chunks, (std::array<std::size_t, 3>{2, 3, 1}));
-    data.WriteBlock({0, 0, 0}, input, plan);
-    data.ReadBlockInto({0, 0, 0}, output, plan);
+    std::array<T, 30> dense_source{}, dense_output{};
     for (std::size_t i = 0; i < input.Size(); ++i) {
-      const auto expected = input.Read(input.LinearOffset(i));
-      const auto actual = output.Read(output.LinearOffset(i));
-      if (std::isnan(expected.real())) {
-        EXPECT_TRUE(std::isnan(actual.real()));
-      } else {
-        EXPECT_EQ(actual.real(), expected.real());
+      dense_source[i] = input.Read(input.LinearOffset(i));
+    }
+    for (const bool dense : {false, true}) {
+      const NDArray<const T, 3> source =
+          dense ? NDArray<const T, 3>(dense_source, {3, 5, 2})
+                : input.AsConst();
+      const auto destination =
+          dense ? NDArray<T, 3>(dense_output, {3, 5, 2}) : output;
+      const auto packed_before = plan.Stats().packed_bytes;
+      data.WriteBlock({0, 0, 0}, source, plan);
+      data.ReadBlockInto({0, 0, 0}, destination, plan);
+      if (dense) {
+        EXPECT_EQ(plan.Stats().packed_bytes, packed_before);
       }
-      EXPECT_EQ(actual.imag(), expected.imag());
-      if (expected.imag() == 0) {
-        EXPECT_EQ(std::signbit(actual.imag()), std::signbit(expected.imag()));
+      for (std::size_t i = 0; i < input.Size(); ++i) {
+        const auto expected = input.Read(input.LinearOffset(i));
+        const auto actual = destination.Read(destination.LinearOffset(i));
+        if (std::isnan(expected.real())) {
+          EXPECT_TRUE(std::isnan(actual.real()));
+        } else {
+          EXPECT_EQ(actual.real(), expected.real());
+        }
+        EXPECT_EQ(actual.imag(), expected.imag());
+        if (expected.imag() == 0) {
+          EXPECT_EQ(std::signbit(actual.imag()), std::signbit(expected.imag()));
+        }
       }
     }
   }

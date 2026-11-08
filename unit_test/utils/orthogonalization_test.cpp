@@ -21,6 +21,25 @@
 
 namespace autoqc {
 
+TEST(Orthogonalization, HermitianCheckIncludesBothTrianglesAndComplexDiagonal) {
+  using C = std::complex<double>;
+  std::array<C, 4> values{C{1}, C{3, 4}, C{3, -4}, C{2}};
+  const NDArray<const C, 2> matrix(values, {2, 2});
+  auto check = CheckSolverHermitian(matrix);
+  EXPECT_TRUE(check.finite);
+  EXPECT_EQ(check.scale, 5);
+  EXPECT_EQ(check.defect, 0);
+  values[1] = C{30, 40};
+  check = CheckSolverHermitian(matrix);
+  EXPECT_EQ(check.scale, 50);
+  EXPECT_EQ(check.defect, 45);
+  values[1] = C{3, 4};
+  values[0] = C{1, 2};
+  EXPECT_EQ(CheckSolverHermitian(matrix).defect, 4);
+  values[1] = C{std::numeric_limits<double>::infinity()};
+  EXPECT_FALSE(CheckSolverHermitian(matrix).finite);
+}
+
 template <class T>
 Buffer<T> SolverTestBuffer(Allocator allocator, std::size_t count) {
   auto result = Buffer<T>::Create(allocator, count);
@@ -427,7 +446,7 @@ TEST(Orthogonalization, MissingLapackIsReportedWithoutWritingQrOutputs) {
   const auto size = QrWorkspace<double>(2, 2, false);
   auto scalar = SolverTestBuffer<double>(SystemAllocator(), size.scalar);
   EXPECT_EQ(QrInto(input, output, triangle, {scalar.Span(), {}, {}}),
-            kLapackUnavailable);
+            std::to_underlying(LapackError::kUnavailable));
   EXPECT_EQ(q, (std::array<double, 4>{7, 7, 7, 7}));
   EXPECT_EQ(r, (std::array<double, 4>{8, 8, 8, 8}));
   EXPECT_THROW(QrWorkspace<double>(2, 2), ArrayError);

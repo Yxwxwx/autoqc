@@ -155,6 +155,23 @@ foreach(name scratch checkpoint ga)
   endif()
 endforeach()
 
+if(AUTOQC_BUILD_SDK AND AUTOQC_ENABLE_NUMERICS)
+  add_executable(ao2mo_test ao2mo/ao2mo_test.cpp)
+  target_compile_definitions(ao2mo_test PRIVATE AUTOQC_TEST_TMP_DIR="${autoqc_test_tmp}")
+  target_link_libraries(ao2mo_test PRIVATE autoqc::sdk autoqc::native autoqc::gto GTest::gtest)
+  add_test(NAME AO2MO.Local COMMAND ao2mo_test)
+  set_tests_properties(AO2MO.Local PROPERTIES TIMEOUT 60 LABELS "ao2mo"
+    ENVIRONMENT "AUTOQC_AO2MO_TEST_LOCAL=1;OMP_NUM_THREADS=1;MKL_NUM_THREADS=1")
+  if(AUTOQC_ENABLE_MPI)
+    foreach(ranks 1 2 3 4)
+      autoqc_mpi_test(AO2MO ao2mo_test ${ranks} 60 "ao2mo")
+      autoqc_mpi_test(AO2MOOneThread ao2mo_test ${ranks} 60 "ao2mo")
+      set_tests_properties(AO2MOOneThread.${ranks}Ranks PROPERTIES
+        PROCESSORS ${ranks} ENVIRONMENT "OMP_NUM_THREADS=1;MKL_NUM_THREADS=1;OMP_PROC_BIND=false;OMP_WAIT_POLICY=PASSIVE;KMP_BLOCKTIME=0")
+    endforeach()
+  endif()
+endif()
+
 if(AUTOQC_ENABLE_STORAGE)
   if(AUTOQC_ENABLE_MPI)
     foreach(ranks 2 3 4)
@@ -194,6 +211,19 @@ if(AUTOQC_ENABLE_MPI)
     autoqc_mol_test(mole_mpi_test)
     target_compile_definitions(mole_mpi_test PRIVATE AUTOQC_TEST_MPI=1)
     autoqc_mpi_test(GtoConsumer mole_mpi_test 2 180 "mol;mole;gto")
+  endif()
+endif()
+
+if(AUTOQC_BUILD_PRECOMPILED_SCF AND AUTOQC_ENABLE_LIBCINT)
+  add_executable(precompiled_test scf/precompiled_test.cpp)
+  target_link_libraries(precompiled_test PRIVATE autoqc::precompiled GTest::gtest)
+  add_test(NAME PrecompiledSCF.Local COMMAND precompiled_test)
+  set_tests_properties(PrecompiledSCF.Local PROPERTIES TIMEOUT 60 LABELS "sdk;scf"
+    ENVIRONMENT "OMP_NUM_THREADS=1;MKL_NUM_THREADS=1")
+  if(AUTOQC_ENABLE_MPI)
+    autoqc_mpi_test(PrecompiledSCF precompiled_test 2 60 "sdk;scf")
+    set_tests_properties(PrecompiledSCF.2Ranks PROPERTIES
+      PROCESSORS 2 ENVIRONMENT "OMP_NUM_THREADS=1;MKL_NUM_THREADS=1;OMP_PROC_BIND=false")
   endif()
 endif()
 

@@ -347,12 +347,13 @@ HermitianCheck CheckSolverHermitian(const A& a) {
   ArrayRequire(a.Rank() == 2 && a.shape()[0] == a.shape()[1]);
   HermitianCheck check;
   for (std::size_t i = 0; i < a.shape()[0]; ++i) {
-    for (std::size_t j = 0; j < a.shape()[1]; ++j) {
+    for (std::size_t j = 0; j <= i; ++j) {
       const auto first = a.At({i, j}), second = a.At({j, i});
       check.finite &= SolverFinite(first) && SolverFinite(second) &&
                       std::isfinite(std::abs(first)) &&
+                      std::isfinite(std::abs(second)) &&
                       std::isfinite(std::abs(first - SolverConjugate(second)));
-      check.scale = std::max(check.scale, std::abs(first));
+      check.scale = std::max({check.scale, std::abs(first), std::abs(second)});
       check.defect =
           std::max(check.defect, std::abs(first - SolverConjugate(second)));
     }

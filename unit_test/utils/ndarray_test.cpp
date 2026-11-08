@@ -4013,5 +4013,92 @@ TEST(SymmetryEinsum, SharedBatchLabelsPreserveComplexStridesAndBeta) {
     EXPECT_EQ(value, C{});
   }
 }
+
+TEST(NDArray, RealComplexMatmulUsesExplicitLayoutContract) {
+  using C = std::complex<double>;
+  std::array<double, 6> aa{1, 2, 3, 4, 5, 6};
+  std::array<C, 6> bb{C{1, 2}, C{2, -1}, C{-3, 1}, C{4, 2}, C{2, 3}, C{1, -2}};
+  std::array<C, 4> cc{};
+  const NDArray<const double, 2> a(aa, {2, 3});
+  const NDArray<const C, 2> b(bb, {3, 2});
+  const NDArray<C, 2> c(cc, {2, 2});
+  EXPECT_EQ(MatmulWorkspace(a, b, c), 0);
+  for (bool transposed : {false, true}) {
+    // Same physical buffer exercises an actual transposed left operand.
+    const NDArray<const double, 2> physical(aa, {3, 2});
+    const auto left = transposed ? physical.TransposeView({1, 0}) : a;
+    cc.fill(C{3, -2});
+    MatmulInto(left, b, c, {}, C{2}, C{-1});
+    for (std::size_t i = 0; i < 2; ++i) {
+      for (std::size_t j = 0; j < 2; ++j) {
+        C expected{-3, 2};
+        for (std::size_t k = 0; k < 3; ++k) {
+          expected +=
+              2. * aa[transposed ? 2 * k + i : 3 * i + k] * bb[2 * k + j];
+        }
+        EXPECT_EQ(c.At({i, j}), expected);
+      }
+    }
+  }
+  const auto saved = cc;
+  EXPECT_THROW(MatmulInto(a, b, c, {}, C{1, 1}), ArrayError);
+  EXPECT_THROW(MatmulInto(a, b.Conjugate(), c), ArrayError);
+  EXPECT_EQ(cc, saved);
+  cc.fill(C{std::numeric_limits<double>::quiet_NaN(), 0});
+  MatmulInto(a, b, c, {}, C{}, C{});
+  for (auto value : cc) {
+    EXPECT_EQ(value, C{});
+  }
+  const EinsumExecutionPolicy execution{};
+  MatmulInto(execution, a, b, c);
+  const auto first = cc;
+  MatmulInto(a, b, c);
+  EXPECT_EQ(cc, first);
+}
+
+TEST(NDArray, PreparedPairPanelsPreserveAxisOrderAndCallbackSigns) {
+  const std::array<std::size_t, 4> shape{2, 3, 2, 3};
+  std::array<double, 36> raw{}, permuted{};
+  for (std::size_t i = 0; i < raw.size(); ++i) {
+    raw[i] = double(i + 1);
+  }
+  for (std::size_t family = 0; family < 2; ++family) {
+    PermutePairPanelInto(raw.data(), shape, family, permuted.data());
+    std::size_t at = 0;
+    for (std::size_t i = 0; i < shape[0]; ++i) {
+      for (std::size_t x = 0; x < shape[family ? 2 : 3]; ++x) {
+        for (std::size_t j = 0; j < shape[1]; ++j) {
+          for (std::size_t y = 0; y < shape[family ? 3 : 2]; ++y) {
+            const auto k = family ? x : y, l = family ? y : x;
+            EXPECT_EQ(permuted[at++], raw[((i * 3 + j) * 2 + k) * 3 + l]);
+          }
+        }
+      }
+    }
+  }
+  const std::array<std::size_t, 4> rectangular{2, 3, 2, 2};
+  std::array<double, 12> packed{}, result{};
+  for (bool transpose : {false, true}) {
+    std::array<double, 6> output{};
+    ContractPairPanelInto<2>(
+        raw.data(), rectangular, {0, 1}, {2, 3},
+        transpose ? std::array{2UZ, 3UZ} : std::array{0UZ, 1UZ},
+        transpose ? std::array{0UZ, 1UZ} : std::array{2UZ, 3UZ}, packed.data(),
+        result.data(),
+        [&](auto axes, auto i, auto j, bool) {
+          return -double(rectangular[axes[1]] * i + j + 1);
+        },
+        [&](auto axes, auto i, auto j, bool, double value) {
+          output[rectangular[axes[1]] * i + j] += value;
+        });
+    for (std::size_t i = 0; i < (transpose ? 4UZ : 6UZ); ++i) {
+      double expected = 0;
+      for (std::size_t k = 0; k < (transpose ? 6UZ : 4UZ); ++k) {
+        expected -= raw[transpose ? 4 * k + i : 4 * i + k] * double(k + 1);
+      }
+      EXPECT_EQ(output[i], expected);
+    }
+  }
+}
 }  // namespace autoqc
 #endif

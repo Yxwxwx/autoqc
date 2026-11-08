@@ -1,5 +1,5 @@
-#ifndef AUTOQC_MDGINT_SRC_CORE_HPP
-#define AUTOQC_MDGINT_SRC_CORE_HPP
+#ifndef MDGINT_CORE_HPP
+#define MDGINT_CORE_HPP
 
 #include <algorithm>
 #include <array>
@@ -19,8 +19,8 @@
 #include <vector>
 
 #include "boys.hpp"
+#include "kernels.hpp"
 #include "mdgint.hpp"
-#include "utils/blas.hpp"
 
 #ifndef MDGINT_SIMD_WIDTH
 #define MDGINT_SIMD_WIDTH 0
@@ -28,14 +28,14 @@
 #if MDGINT_SIMD_WIDTH > 1
 #include <immintrin.h>
 
-#include "utils/simd.hpp"
+#include "kernels.hpp"
 #endif
 
 namespace mdgint {
 
 // Adapted from LibintX src/libintx/ao/md/r1.h, commit dd5bb8b9536c913a.
 // Copyright (C) 2020-2023 Andrey Asadchev and Edward F. Valeev.
-// LGPL-3.0; see LibintX-LICENSE and LibintX-COPYING.
+// LGPL-3.0; see licenses/LGPL-3.0.txt and licenses/GPL-3.0.txt.
 // Adaptation: mdgint names/layout, CPU-only breadth-first traversal.
 
 template <int kX, int kY, int kZ, int kN, typename Real>
@@ -107,12 +107,10 @@ inline void VisitRStates(Emit&& emit, const std::array<Real, 3>& delta,
 // Shared integral kernels.
 
 using Powers = std::array<int, 3>;
-#if defined(MDGINT_USE_CBLAS) || defined(MDGINT_USE_MKL) ||     \
-    defined(MDGINT_USE_OPENBLAS) || defined(MDGINT_USE_BLIS) || \
-    defined(MDGINT_USE_NETLIB)
-inline constexpr bool kUseBlas = true;
-#else
+#if defined(MDGINT_NATIVE_BLAS)
 inline constexpr bool kUseBlas = false;
+#else
+inline constexpr bool kUseBlas = true;
 #endif
 inline constexpr int kMaxAngular = 6;
 inline constexpr int kMaxPairOrder = 2 * kMaxAngular + 2;
@@ -704,14 +702,14 @@ inline void ContractRealHermite(const std::vector<Real>& left,
     if (cols >= 4 && right_size <= left_size &&
         5 * right_size * (rows + hcd) <= 4 * left_size * (hab + cols)) {
       // Form R H_right^T first without growing the scratch.
-      if (!autoqc::BlasGemm(autoqc::BlasOperation::kNone,
-                            autoqc::BlasOperation::kTranspose, hab, cols, hcd,
+      if (!mdgint::BlasGemm(mdgint::BlasOperation::kNone,
+                            mdgint::BlasOperation::kTranspose, hab, cols, hcd,
                             Real(1), kernel.data(), hcd, right.data(), hcd,
                             decltype(Real(1)){}, intermediate.data(), cols)) {
         throw std::invalid_argument("mdgint BLAS dimensions");
       }
-      if (!autoqc::BlasGemm(autoqc::BlasOperation::kNone,
-                            autoqc::BlasOperation::kNone, rows, cols, hab,
+      if (!mdgint::BlasGemm(mdgint::BlasOperation::kNone,
+                            mdgint::BlasOperation::kNone, rows, cols, hab,
                             Real(1), left.data(), hab, intermediate.data(),
                             cols, decltype(Real(1)){}, result.data(), cols)) {
         throw std::invalid_argument("mdgint BLAS dimensions");
@@ -719,14 +717,14 @@ inline void ContractRealHermite(const std::vector<Real>& left,
       return;
     }
   }
-  if (!autoqc::BlasGemm(autoqc::BlasOperation::kNone,
-                        autoqc::BlasOperation::kNone, rows, hcd, hab, Real(1),
+  if (!mdgint::BlasGemm(mdgint::BlasOperation::kNone,
+                        mdgint::BlasOperation::kNone, rows, hcd, hab, Real(1),
                         left.data(), hab, kernel.data(), hcd,
                         decltype(Real(1)){}, intermediate.data(), hcd)) {
     throw std::invalid_argument("mdgint BLAS dimensions");
   }
-  if (!autoqc::BlasGemm(autoqc::BlasOperation::kNone,
-                        autoqc::BlasOperation::kTranspose, rows, cols, hcd,
+  if (!mdgint::BlasGemm(mdgint::BlasOperation::kNone,
+                        mdgint::BlasOperation::kTranspose, rows, cols, hcd,
                         Real(1), intermediate.data(), hcd, right.data(), hcd,
                         decltype(Real(1)){}, result.data(), cols)) {
     throw std::invalid_argument("mdgint BLAS dimensions");
@@ -745,8 +743,8 @@ inline void ContractHermite(const std::vector<std::complex<Real>>& left,
   static_assert(!kPacked || std::is_same_v<Kernel, Real>);
   using WorkComplex = std::complex<Real>;
   if constexpr (std::is_same_v<Kernel, WorkComplex>) {
-    if (!autoqc::BlasGemm(
-            autoqc::BlasOperation::kNone, autoqc::BlasOperation::kNone, pab,
+    if (!mdgint::BlasGemm(
+            mdgint::BlasOperation::kNone, mdgint::BlasOperation::kNone, pab,
             hcd, hab, WorkComplex(1), left.data(), hab, kernel.data(), hcd,
             decltype(WorkComplex(1)){}, intermediate.data(), hcd)) {
       throw std::invalid_argument("mdgint BLAS dimensions");
@@ -770,8 +768,8 @@ inline void ContractHermite(const std::vector<std::complex<Real>>& left,
     // C++20 [complex.numbers]/4 permits real array access to complex storage.
     Real* output = reinterpret_cast<Real*>(intermediate.data());
     for (int part = 0; part < 2; ++part) {
-      if (!autoqc::BlasGemm(
-              autoqc::BlasOperation::kNone, autoqc::BlasOperation::kNone, pab,
+      if (!mdgint::BlasGemm(
+              mdgint::BlasOperation::kNone, mdgint::BlasOperation::kNone, pab,
               hcd, hab, Real(1),
               kPacked ? reinterpret_cast<const Real*>(left.data()) + part * hab
                       : split.get() + part * left_size,
@@ -788,8 +786,8 @@ inline void ContractHermite(const std::vector<std::complex<Real>>& left,
       }
     }
   }
-  if (!autoqc::BlasGemm(
-          autoqc::BlasOperation::kNone, autoqc::BlasOperation::kTranspose, pab,
+  if (!mdgint::BlasGemm(
+          mdgint::BlasOperation::kNone, mdgint::BlasOperation::kTranspose, pab,
           pcd, hcd, WorkComplex(1), intermediate.data(), hcd, right.data(), hcd,
           WorkComplex(accumulate ? 1 : 0), result.data(), pcd)) {
     throw std::invalid_argument("mdgint BLAS dimensions");
@@ -1517,7 +1515,7 @@ inline constexpr auto kSphericalEntries = std::to_array<SphericalCoefficient>({
 });
 
 // Adapted from LibintX pure.transform.h (Libint2 formula), dd5bb8b9536c913a.
-// LGPL-3.0; see LibintX-LICENSE and LibintX-COPYING.
+// LGPL-3.0; see licenses/LGPL-3.0.txt and licenses/GPL-3.0.txt.
 // Explicit extended arithmetic keeps coefficient precision.
 template <typename Real>
 constexpr Real NativeCoefficientSqrt(Real y) {
@@ -1700,13 +1698,13 @@ inline void PackNuclei(std::span<const Nucleus> nuclei,
   constexpr int width = MDGINT_SIMD_WIDTH;
   using Vector = NuclearPacket::Vector;
   for (std::size_t group = 0; group < packets.size(); ++group) {
-    packets[group].charge = autoqc::SimdGenerate<Vector>([&](auto lane) {
+    packets[group].charge = mdgint::SimdGenerate<Vector>([&](auto lane) {
       const std::size_t index = group * width + lane;
       return index < nuclei.size() ? nuclei[index].charge : 0.;
     });
     for (int axis = 0; axis < 3; ++axis) {
       packets[group].center[axis] =
-          autoqc::SimdGenerate<Vector>([&](auto lane) {
+          mdgint::SimdGenerate<Vector>([&](auto lane) {
             const auto index =
                 std::min(group * width + lane, nuclei.size() - 1);
             return nuclei[index].center[axis];
@@ -1732,11 +1730,11 @@ inline void SumNuclearPacket(double exponent, const Vec3& origin,
     std::array<Packet, 3> delta;
     Packet charge;
     // Repeat a valid input in tail lanes; consume only the active outputs.
-    charge.value = autoqc::SimdGenerate<Vector>([&](auto lane) {
+    charge.value = mdgint::SimdGenerate<Vector>([&](auto lane) {
       return nuclei[offset + std::min<int>(lane, count - 1)].charge;
     });
     for (int d = 0; d < 3; ++d) {
-      delta[d].value = autoqc::SimdGenerate<Vector>([&](auto lane) {
+      delta[d].value = mdgint::SimdGenerate<Vector>([&](auto lane) {
         const auto& nucleus = nuclei[offset + std::min<int>(lane, count - 1)];
         return (origin[d] - nucleus.center[d]) + shift[d];
       });
@@ -1867,7 +1865,7 @@ inline void SumNuclearR(int order, double exponent, const Vec3& origin,
     const int active = std::min(width, rows - begin);
     std::array<Vector, 10> r;
     for (int q = 0; q < 10; ++q) {
-      r[q] = autoqc::SimdGenerate<Vector>([&](auto lane) {
+      r[q] = mdgint::SimdGenerate<Vector>([&](auto lane) {
         return kernel[(begin + std::min<int>(lane, active - 1)) * 10 + q];
       });
     }
@@ -1880,7 +1878,7 @@ inline void SumNuclearR(int order, double exponent, const Vec3& origin,
             if constexpr (q >= 0) {
               const Vector b(coefficients[c * 10 + q]);
               const Vector product = r[q] * b;
-              const Vector product_error = autoqc::SimdFma(r[q], b, -product);
+              const Vector product_error = mdgint::SimdFma(r[q], b, -product);
               const Vector sum = high + product;
               const Vector shift = sum - high;
               low +=
@@ -1911,11 +1909,11 @@ inline void SumNuclearR(int order, double exponent, const Vec3& origin,
   using Vector = typename QuartetPacket<MDGINT_SIMD_WIDTH>::Vector;
   constexpr int width = Vector::size;
   const Vector a(first), b(second), weight = a * b;
-  const Vector weight_error = autoqc::SimdFma(a, b, -weight);
+  const Vector weight_error = mdgint::SimdFma(a, b, -weight);
   const auto accumulate = [&](Vector value, Vector high, Vector low) {
     const Vector product = weight * value;
     const Vector product_error =
-        autoqc::SimdFma(weight, value, -product) + weight_error * value;
+        mdgint::SimdFma(weight, value, -product) + weight_error * value;
     const Vector next = high + product, shift = next - high;
     low += ((high - (next - shift)) + (product - shift)) + product_error;
     return std::array{next, low};
@@ -1932,11 +1930,11 @@ inline void SumNuclearR(int order, double exponent, const Vec3& origin,
   if (begin != term.size()) {
     const auto active = term.size() - begin;
     const auto result = accumulate(
-        autoqc::SimdLoadPartial<Vector>(term.data() + begin, active),
-        autoqc::SimdLoadPartial<Vector>(sum.data() + begin, active),
-        autoqc::SimdLoadPartial<Vector>(error.data() + begin, active));
-    autoqc::SimdStorePartial(result[0], sum.data() + begin, active);
-    autoqc::SimdStorePartial(result[1], error.data() + begin, active);
+        mdgint::SimdLoadPartial<Vector>(term.data() + begin, active),
+        mdgint::SimdLoadPartial<Vector>(sum.data() + begin, active),
+        mdgint::SimdLoadPartial<Vector>(error.data() + begin, active));
+    mdgint::SimdStorePartial(result[0], sum.data() + begin, active);
+    mdgint::SimdStorePartial(result[1], error.data() + begin, active);
   }
 }
 

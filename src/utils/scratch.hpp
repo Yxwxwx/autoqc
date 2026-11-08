@@ -330,34 +330,19 @@ class ScratchSession {
 #endif
       directory_path_ = root_path_;
       directory_path_.Component(run_name_.View());
-      if (policy.scope == StorageScope::kRankLocal) {
-        rank_name_.Assign("rank-");
-        rank_name_.Number(static_cast<std::uint64_t>(context_.Rank()));
-      }
     });
     Native([&] {
 #if (defined(__unix__) || defined(__APPLE__)) && !defined(__EMSCRIPTEN__) && \
     !defined(__wasm__)
-      const auto parent = run_.Get();
-      if (policy.scope == StorageScope::kRankLocal) {
-        StorageRequire(mkdirat(parent, rank_name_.CStr(), 0700) == 0,
-                       StorageErrorCode::kIo);
-        rank_ = ScratchDirectory::OpenAt(parent, rank_name_.CStr(), true);
-      }
-      StorageRequire(mkdirat(rank_.IsOpen() ? rank_.Get() : parent,
-                             module_name_.CStr(), 0700) == 0,
+      StorageRequire(mkdirat(run_.Get(), module_name_.CStr(), 0700) == 0,
                      StorageErrorCode::kIo);
 #endif
     });
     context_.Validate([&] {
-      if (policy.scope == StorageScope::kRankLocal) {
-        directory_path_.Component(rank_name_.View());
-      }
       directory_path_.Component(module_key);
 #if (defined(__unix__) || defined(__APPLE__)) && !defined(__EMSCRIPTEN__) && \
     !defined(__wasm__)
-      module_ = ScratchDirectory::OpenAt(
-          rank_.IsOpen() ? rank_.Get() : run_.Get(), module_name_.CStr(), true);
+      module_ = ScratchDirectory::OpenAt(run_.Get(), module_name_.CStr(), true);
 #endif
     });
     context_.RetainResource();
@@ -491,11 +476,8 @@ class ScratchSession {
 #if (defined(__unix__) || defined(__APPLE__)) && !defined(__EMSCRIPTEN__) && \
     !defined(__wasm__)
       CheckFault(&ScratchFaults::fail_cleanup);
-      if (module_.RemoveFrom(rank_.IsOpen() ? rank_ : run_,
-                             module_name_.CStr())) {
-        if (!rank_.IsOpen() || rank_.RemoveFrom(run_, rank_name_.CStr())) {
-          (void)run_.RemoveFrom(root_, run_name_.CStr());
-        }
+      if (module_.RemoveFrom(run_, module_name_.CStr())) {
+        (void)run_.RemoveFrom(root_, run_name_.CStr());
       }
 #endif
     });
@@ -503,7 +485,6 @@ class ScratchSession {
 #if (defined(__unix__) || defined(__APPLE__)) && !defined(__EMSCRIPTEN__) && \
     !defined(__wasm__)
       module_.Close();
-      rank_.Close();
       run_.Close();
       root_.Close();
 #endif
@@ -526,6 +507,9 @@ class ScratchSession {
   }
   StorageScope Scope() const noexcept {
     return policy_.scope;
+  }
+  ExecutionContext& Context() const noexcept {
+    return context_;
   }
 
  private:
@@ -692,13 +676,13 @@ class ScratchSession {
   std::pmr::vector<Entry> entries_;
   ScratchPolicy policy_;
   ScratchFaults* faults_;
-  ScratchPath root_path_, directory_path_, run_name_, rank_name_, module_name_;
+  ScratchPath root_path_, directory_path_, run_name_, module_name_;
   ScratchStats stats_;
   std::uint64_t identity_ = 0;
   bool retained_ = false;
 #if (defined(__unix__) || defined(__APPLE__)) && !defined(__EMSCRIPTEN__) && \
     !defined(__wasm__)
-  ScratchDirectory root_, run_, rank_, module_;
+  ScratchDirectory root_, run_, module_;
 #endif
 };
 

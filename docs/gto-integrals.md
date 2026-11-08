@@ -243,6 +243,18 @@ metadata must survive the synchronous call. Reuse the binding across all batches
 and iterations. Existing shape, alias, snapshot and assign/accumulate checks
 apply before any batch output is written. Backend failures invalidate the batch.
 
+`ComputeTasksInto(inputs, tasks, outputs)` accepts up to 64 explicit ordered
+quartets on a compact whole-molecule libcint or mdgint plan. All axes refer to
+slot zero; shell order and repetition are unrestricted. Unlike `ComputeBatch`,
+this can form a complete ordered AO panel without materializing the full task
+list or expanding canonical s8 images in the consumer. Caller-owned outputs
+include the leading component axis when needed. The engine reuses its binding
+and checks all tasks, output layouts and aliases before writing. Libcint cache
+queries also preflight each reordered quartet against the prepared capacity;
+insufficient capacity is rejected without growing the binding. No new AutoQC
+allocation occurs. Libint backends and explicit-task plans are not supported
+by this entry; use their existing `ComputeBatch` contract.
+
 `MaterializeShellPlan(allocator)` explicitly returns an independent task plan
 when all canonical shell blocks are actually needed. It can require
 O(nshell^4) metadata; the returned plan owns its metadata and normalization data
@@ -471,3 +483,81 @@ libcint 6.2 的 `CINTgout2e` 根据 `__SSE3__` 选择自带的 SIMD 实现；这
 当同一进程环境还包含另一个同名 libcint 时，需把所选库目录放在运行时
 搜索路径前部，并核对实际加载路径；编译期声明不能替代动态库部署。
 SDK-only 构建关闭 CLI 后，安装前需显式构建已有的 `autoqc_catalog` target。
+
+### Real density-fitting shell source
+
+`mol/df.hpp` provides `GtoDFWorkspace<representation>` for libcint real
+spherical or Cartesian Coulomb two-/three-center integrals. Construction takes
+separate immutable primary and auxiliary Mole views, an explicit allocator and
+byte limit. It copies normalized libcint basis/environment data and AO shell
+offsets; execution does not borrow the original Mole views. Frame getters retain
+the two exact AO identities. This is an explicitly chosen fitting basis, not
+an automatic approximation selected under memory pressure.
+
+`MetricShellInto(P,Q,out)` writes `[nP,nQ]`; `ThreeCenterShellInto(P,i,j,out)`
+writes `[nP,ni,nj]` for `(ij|P)`. Both overwrite, accept nonoverlapping strided
+output, reject incorrect shell indices/shapes and overlap with workspace, and
+restore the same per-AO normalization factors as the existing GTO path. Empty
+screened shell blocks overwrite with zeros. Caller retains all output and
+provides a separate workspace for concurrent calls. No MPI, HDF5 or new
+AutoQC allocation occurs during shell execution.
+
+Preparation queries cache requirements over the actual shell combinations
+without retaining a cubic task table, then allocates one maximum shell block
+and libcint cache. `Bytes()` is object plus retained controlled allocation;
+`PreparationBytes()` includes peak temporary normalization storage. The supplied
+limit is capped by both Mole memory policies; caller-owned inputs/results and
+other live resources need separate admission. A prepared `int3c2e` optimizer is
+reused over the frozen environment and released by libcint RAII cleanup; metric
+2c calls retain a null optimizer. `ExternalBytes()` reports the existing
+conservative libcint optimizer capacity estimate, reserved separately within
+the byte limit. It is not a measurement of libcint malloc usage. Other libcint
+internal allocations remain external. Preparation-query cost remains performance work. There is no mdgint/Libint fallback,
+spinor/derivative three-center support, automatic auxiliary-basis selection,
+DF tensor assembly or AO ERI pivoted Cholesky in this interface.
+
+`GtoDFWorkspace::MetricInto(output)` assembles the real auxiliary metric into
+caller-owned storage. `ReadPairPanelInto(first, output)` produces raw three-center
+integrals `[P, mu*nAO+nu]` for a bounded contiguous interval of ordered AO pairs.
+It can be passed directly as the reader of `AO2MOMetricWorkspace<double>::Execute`;
+no full three-center array is required. Both accept non-overlapping strided
+outputs and precheck shape, range and workspace aliasing before writing. Execution
+uses the prepared shell block/cache without new AutoQC allocation. Shells crossing
+panel boundaries are recomputed; choosing panel width therefore trades memory
+against integral work. The full metric and whitening storage remain explicitly
+budgeted by the caller. These local operations do not distribute auxiliary rows.
+
+For transformation before whitening, `ReadPanelInto(P, mu, nu, output)` reads a
+rectangular AO panel for one auxiliary function. Real or complex output panels
+can feed the existing `AO2MOPairWorkspace` reader callback directly; the latter
+snapshots the selected coefficients and applies left conjugation. This source
+still returns raw `(P|mu nu)` integrals, not normalized DF factors. Apply the
+auxiliary metric separately with `AO2MOMetricWorkspace` to the resulting selected
+MO-pair columns. Source and coefficient AO frames must match at preparation.
+The reader may recompute the same auxiliary shell for different functions or
+panels; no persistent integral cache or automatic performance choice is implied.
+
+The optional final `GtoDFWorkspace` constructor argument `panel_extent` reserves
+at most `max_auxiliary_shell_width * min(panel_extent, nAO)^2` doubles for one
+rectangular panel across all functions of an auxiliary shell. Zero disables
+this cache. `ReadPanelInto` reuses it only for the same auxiliary shell, AO
+starts and shape; larger panels use the uncached path. The key excludes output
+strides because the cached values are logical, normalized real integrals.
+It is safe across calls because the source owns an immutable environment.
+The cache is published only after a complete fill. Memory is included in
+`Bytes()`/`PreparationBytes()` and reserved before execution, with no full3c
+materialization. Call order determines whether this saves integral work.
+
+For a square `ReadPanelInto` request with identical AO intervals, the real
+Coulomb provider evaluates each off-diagonal shell pair once and completes its
+transpose. Same-shell blocks are written in full. This follows from the two
+identical real primary AO spaces and the Coulomb operator; it does not authorize
+symmetric or Hermitian compression of complex MO factors. Different intervals
+or rectangular panels retain the full ordered-shell traversal.
+
+During DF preparation, repeated occurrences of an identical radial shell reuse
+its already-normalized coefficients. A temporary, explicitly budgeted table
+matches the shell object and exponent/coefficient storage within that single
+construction; it is discarded before execution. All input identity validation
+still runs. This does not cache caller-owned numerical data across separate
+constructions or change the normalization formula.

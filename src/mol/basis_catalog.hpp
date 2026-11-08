@@ -131,4 +131,4 @@ constexpr CatalogShells ElementShells(const BasisCatalogEntry& basis,
 }
 
 }  // namespace autoqc
-#endif
+#endif  // AUTOQC_BASIS_CATALOG_HPP

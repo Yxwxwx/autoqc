@@ -6,7 +6,7 @@
 
 #ifdef MDGINT_RUNTIME_SIMD
 #include "runtime.hpp"
-#include "utils/simd.hpp"
+
 #endif
 
 namespace mdgint {
@@ -28,21 +28,23 @@ int SpinorComponents(int angular) {
 }
 
 #ifdef MDGINT_RUNTIME_SIMD
-extern "C" const IntegralKernelTable* AutoqcMdBaseline();
-extern "C" const IntegralKernelTable* AutoqcMdAvx2();
-extern "C" const IntegralKernelTable* AutoqcMdAvx512();
+extern "C" const IntegralKernelTable* MdgintBaseline();
+extern "C" const IntegralKernelTable* MdgintAvx2();
+extern "C" const IntegralKernelTable* MdgintAvx512();
 
 static const IntegralKernelTable& SelectedIntegralKernels() noexcept {
   static const IntegralKernelTable* const kKernels = [] {
-    switch (autoqc::SimdRuntimeIsa()) {
-      case autoqc::SimdIsa::kBaseline:
-        return AutoqcMdBaseline();
-      case autoqc::SimdIsa::kAvx2:
-        return AutoqcMdAvx2();
-      case autoqc::SimdIsa::kAvx512:
-        return AutoqcMdAvx512();
+    __builtin_cpu_init();
+    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) {
+      if (__builtin_cpu_supports("avx512f") &&
+          __builtin_cpu_supports("avx512cd") &&
+          __builtin_cpu_supports("avx512dq") &&
+          __builtin_cpu_supports("avx512vl")) {
+        return MdgintAvx512();
+      }
+      return MdgintAvx2();
     }
-    return AutoqcMdBaseline();
+    return MdgintBaseline();
   }();
   return *kKernels;
 }

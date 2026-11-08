@@ -589,15 +589,15 @@ class SCFAdaptedOrbitals : public Physical {
     }
     CheckState(state);
     const auto n = frame_.dimension;
-    ArrayRequire(rank_ > 0 && report.rank == rank_ &&
-                     words.size() == SCFPointGroupStorage::Words(n, 1) &&
-                     words[0] == SCFPointGroupStorage::kDoubleMagic &&
-                     words[2] == Group::kConvention &&
-                     words[SCFPointGroupStorage::kDimension] == n &&
-                     words[SCFPointGroupStorage::kChannels] == 1 &&
-                     words[8] < 4 &&
-                     static_cast<bool>(words[8] & 2U) == kPaired,
-                 ArrayErrorCode::kLayout);
+    ArrayRequire(
+        rank_ > 0 && report.rank == rank_ &&
+            words.size() == SCFPointGroupStorage::Words(n, 1) &&
+            words[0] == SCFPointGroupStorage::kDoubleMagic &&
+            words[2] == Group::kConvention &&
+            words[std::to_underlying(SCFPointGroupWord::kDimension)] == n &&
+            words[std::to_underlying(SCFPointGroupWord::kChannels)] == 1 &&
+            words[8] < 4 && static_cast<bool>(words[8] & 2U) == kPaired,
+        ArrayErrorCode::kLayout);
     CheckExternal(NDArray<std::uint64_t, 1>(words, {words.size()}));
     ArrayCheckScratch(words, state.Density(0), state.Fock(0),
                       state.Coefficients(0),
@@ -624,11 +624,12 @@ class SCFAdaptedOrbitals : public Physical {
                         Group::kConvention) {
             const auto expected =
                 SCFDoubleGroupPackDefinition<group, Antiunitary>(request);
-            ArrayRequire(std::ranges::equal(
-                             words.first(SCFPointGroupStorage::kDimension),
-                             std::span(expected).first(
-                                 SCFPointGroupStorage::kDimension)),
-                         ArrayErrorCode::kLayout);
+            ArrayRequire(
+                std::ranges::equal(words.first(std::to_underlying(
+                                       SCFPointGroupWord::kDimension)),
+                                   std::span(expected).first(std::to_underlying(
+                                       SCFPointGroupWord::kDimension))),
+                ArrayErrorCode::kLayout);
             matched = true;
           }
         });
@@ -680,9 +681,10 @@ class SCFAdaptedOrbitals : public Physical {
         [&](std::size_t j) {
           return SCFEncodeDoubleGroupLabel(retained_[j], active_[j]);
         });
-    words[SCFPointGroupStorage::kRank] = rank_;
-    std::ranges::copy(digest,
-                      words.begin() + SCFPointGroupStorage::kOrbitalIdentity);
+    words[std::to_underlying(SCFPointGroupWord::kRank)] = rank_;
+    std::ranges::copy(
+        digest, words.begin() +
+                    std::to_underlying(SCFPointGroupWord::kOrbitalIdentity));
     for (std::size_t j = 0; j < n; ++j) {
       words[SCFPointGroupStorage::kHeaderWords + j] =
           j < rank_ ? SCFEncodeDoubleGroupLabel(retained_[j], active_[j])
@@ -1519,15 +1521,16 @@ class PointGroupSCFOrbitals : public SCFIndependentOrbitals {
               words[1] == static_cast<std::uint64_t>(group_) &&
               words[2] == convention_,
           ArrayErrorCode::kLayout);
-      words[SCFPointGroupStorage::kRank] = rank_;
+      words[std::to_underlying(SCFPointGroupWord::kRank)] = rank_;
       const auto digest = SCFPointGroupOrbitalIdentity(
           n_, state.channels, rank_,
           [&](std::size_t h) { return state.Coefficients(h).AsConst(); },
           [&](std::size_t h, std::size_t j) {
             return state.occupations[h * n_ + j];
           });
-      std::ranges::copy(digest,
-                        words.begin() + SCFPointGroupStorage::kOrbitalIdentity);
+      std::ranges::copy(
+          digest, words.begin() +
+                      std::to_underlying(SCFPointGroupWord::kOrbitalIdentity));
       for (std::size_t h = 0; h < state.channels; ++h) {
         std::ranges::copy(
             Labels(2 + h),

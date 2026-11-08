@@ -409,4 +409,4 @@ inline Mole BuildAtomicProblem(const Mole& molecule, MolecularId<entity> center,
 }
 
 }  // namespace autoqc
-#endif
+#endif  // AUTOQC_MOL_ATOMIC_HPP

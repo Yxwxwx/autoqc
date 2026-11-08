@@ -1,5 +1,5 @@
-#ifndef AUTOQC_MDGINT_SRC_SPINOR_HPP
-#define AUTOQC_MDGINT_SRC_SPINOR_HPP
+#ifndef MDGINT_SPINOR_HPP
+#define MDGINT_SPINOR_HPP
 
 #include <algorithm>
 #include <array>
@@ -21,8 +21,8 @@
 
 #include "core.hpp"
 #include "gto.hpp"
+#include "kernels.hpp"
 #include "mdgint.hpp"
-#include "utils/blas.hpp"
 
 namespace mdgint {
 
@@ -357,8 +357,8 @@ inline void SpinorTwoTransform(std::span<const Real> spherical, const Shell& a,
       const std::vector<Complex> kernel(spherical.begin(), spherical.end());
       std::vector<Complex> intermediate(static_cast<std::size_t>(pab) * scd);
       if (first_rows) {
-        if (!autoqc::BlasGemm(autoqc::BlasOperation::kNone,
-                              autoqc::BlasOperation::kNone, first_rows, scd,
+        if (!mdgint::BlasGemm(mdgint::BlasOperation::kNone,
+                              mdgint::BlasOperation::kNone, first_rows, scd,
                               sab, Complex(1), left.dense.data(), sab,
                               kernel.data(), scd, decltype(Complex(1)){},
                               intermediate.data(), scd)) {
@@ -366,8 +366,8 @@ inline void SpinorTwoTransform(std::span<const Real> spherical, const Shell& a,
         }
       }
       if (pab > first_rows) {
-        if (!autoqc::BlasGemm(
-                autoqc::BlasOperation::kNone, autoqc::BlasOperation::kNone,
+        if (!mdgint::BlasGemm(
+                mdgint::BlasOperation::kNone, mdgint::BlasOperation::kNone,
                 pab - first_rows, scd, sab, Complex(1),
                 left.dense.data() +
                     2 * static_cast<std::size_t>(first_rows) * sab,
@@ -378,8 +378,8 @@ inline void SpinorTwoTransform(std::span<const Real> spherical, const Shell& a,
           throw std::invalid_argument("mdgint BLAS dimensions");
         }
       }
-      if (!autoqc::BlasGemm(autoqc::BlasOperation::kNone,
-                            autoqc::BlasOperation::kTranspose, pab, pcd, scd,
+      if (!mdgint::BlasGemm(mdgint::BlasOperation::kNone,
+                            mdgint::BlasOperation::kTranspose, pab, pcd, scd,
                             Complex(1), intermediate.data(), scd,
                             right.dense.data(), scd, decltype(Complex(1)){},
                             work.data(), pcd)) {
@@ -983,8 +983,8 @@ inline void ProjectPauliPair(const SpinorPairTransform<Real>& transform,
           spin[i] = low[i] + phase * high[i];
         }
       }
-      if (!autoqc::BlasGemm(
-              autoqc::BlasOperation::kNone, autoqc::BlasOperation::kNone,
+      if (!mdgint::BlasGemm(
+              mdgint::BlasOperation::kNone, mdgint::BlasOperation::kNone,
               spin_a, orbital_b * cols, orbital_a, WorkComplex(1),
               wa[s + 2].data(), orbital_a, kScalar ? input.data() : spin.data(),
               orbital_b * cols, decltype(WorkComplex(1)){}, first.data(),
@@ -992,8 +992,8 @@ inline void ProjectPauliPair(const SpinorPairTransform<Real>& transform,
         throw std::invalid_argument("mdgint BLAS dimensions");
       }
       for (int i = 0; i < spin_a; ++i) {
-        if (!autoqc::BlasGemm(
-                autoqc::BlasOperation::kNone, autoqc::BlasOperation::kNone,
+        if (!mdgint::BlasGemm(
+                mdgint::BlasOperation::kNone, mdgint::BlasOperation::kNone,
                 spin_b, cols, orbital_b, WorkComplex(1), wb[t].data(),
                 orbital_b,
                 first.data() + static_cast<std::size_t>(i) * orbital_b * cols,
@@ -1377,8 +1377,8 @@ inline std::array<std::vector<std::complex<Real>>, 3> SpinorPairHermite(
       }
       // Compress real orbital coefficients before the sparse CG assembly.
       for (int v = 0; v < kChannels; ++v) {
-        if (!autoqc::BlasGemm(
-                autoqc::BlasOperation::kNone, autoqc::BlasOperation::kNone,
+        if (!mdgint::BlasGemm(
+                mdgint::BlasOperation::kNone, mdgint::BlasOperation::kNone,
                 sph_a, cart_b * span, cart_a, Real(1), wa.data(), cart_a,
                 coefficients.data() +
                     static_cast<std::size_t>(v) * cart_pairs * span,
@@ -1396,8 +1396,8 @@ inline std::array<std::vector<std::complex<Real>>, 3> SpinorPairHermite(
             }
           }
         }
-        if (!autoqc::BlasGemm(autoqc::BlasOperation::kNone,
-                              autoqc::BlasOperation::kTranspose, sph_a * span,
+        if (!mdgint::BlasGemm(mdgint::BlasOperation::kNone,
+                              mdgint::BlasOperation::kTranspose, sph_a * span,
                               sph_b, cart_b, Real(1), packed.data(), cart_b,
                               wb.data(), cart_b, decltype(Real(1)){},
                               projected.data(), sph_b)) {
@@ -1700,17 +1700,17 @@ inline std::vector<Complex> SmallTwoImpl(Operator op, const Shell& a,
                         prefactor);
           if constexpr (kHalf) {
             // Each real/imaginary row is contiguous for the SIMD GEMMs.
-            if (!autoqc::BlasGemm(
-                    autoqc::BlasOperation::kNone, autoqc::BlasOperation::kNone,
+            if (!mdgint::BlasGemm(
+                    mdgint::BlasOperation::kNone, mdgint::BlasOperation::kNone,
                     2 * pab, hcd, hab, Real(1),
                     reinterpret_cast<const Real*>(left_e.data()), hab,
                     rmatrix.data(), hcd, decltype(Real(1)){},
                     reinterpret_cast<Real*>(intermediate.data()), hcd)) {
               throw std::invalid_argument("mdgint BLAS dimensions");
             }
-            if (!autoqc::BlasGemm(
-                    autoqc::BlasOperation::kNone,
-                    autoqc::BlasOperation::kTranspose, 2 * pab, 2 * pcd, hcd,
+            if (!mdgint::BlasGemm(
+                    mdgint::BlasOperation::kNone,
+                    mdgint::BlasOperation::kTranspose, 2 * pab, 2 * pcd, hcd,
                     Real(1), reinterpret_cast<const Real*>(intermediate.data()),
                     hcd, reinterpret_cast<const Real*>(right_e.data()), hcd,
                     Real(1), reinterpret_cast<Real*>(result.data()), 2 * pcd)) {
@@ -2054,9 +2054,9 @@ inline std::vector<Complex> CartesianPauliTwoImpl(
                 }
               }
               if (tensor_batch > 1) {
-                if (!autoqc::BlasGemm(
-                        autoqc::BlasOperation::kNone,
-                        autoqc::BlasOperation::kNone, channels_a * ab_rows,
+                if (!mdgint::BlasGemm(
+                        mdgint::BlasOperation::kNone,
+                        mdgint::BlasOperation::kNone, channels_a * ab_rows,
                         tensor_batch * hcd, hab, Real(1), left_e.data(), hab,
                         kernel.data(), tensor_batch * hcd, decltype(Real(1)){},
                         intermediate.data(), tensor_batch * hcd)) {
@@ -2074,8 +2074,8 @@ inline std::vector<Complex> CartesianPauliTwoImpl(
                 }
               }
               if (!specialized) {
-                if (!autoqc::BlasGemm(autoqc::BlasOperation::kNone,
-                                      autoqc::BlasOperation::kTranspose, hab,
+                if (!mdgint::BlasGemm(mdgint::BlasOperation::kNone,
+                                      mdgint::BlasOperation::kTranspose, hab,
                                       cd_rows, hcd, Real(1), kernel.data(), hcd,
                                       right_e.data(), hcd, Real(0),
                                       ket_term.data(), cd_rows)) {
@@ -2089,9 +2089,9 @@ inline std::vector<Complex> CartesianPauliTwoImpl(
             }
             if (tensor_batch > 1) {
               // Each tensor is a strided view; the right H keeps its transpose.
-              if (!autoqc::BlasGemm(
-                      autoqc::BlasOperation::kNone,
-                      autoqc::BlasOperation::kTranspose, channels_a * ab_rows,
+              if (!mdgint::BlasGemm(
+                      mdgint::BlasOperation::kNone,
+                      mdgint::BlasOperation::kTranspose, channels_a * ab_rows,
                       channels_b * cd_rows, hcd, Real(1),
                       intermediate.data() + tensor * hcd, tensor_batch * hcd,
                       right_e.data(), hcd, Real(0), primitive.data(),
@@ -2147,8 +2147,8 @@ inline std::vector<Complex> CartesianPauliTwoImpl(
         for (std::size_t i = 0; i < ket_term.size(); ++i) {
           intermediate[i] += ket_error[i];
         }
-        if (!autoqc::BlasGemm(autoqc::BlasOperation::kNone,
-                              autoqc::BlasOperation::kNone,
+        if (!mdgint::BlasGemm(mdgint::BlasOperation::kNone,
+                              mdgint::BlasOperation::kNone,
                               channels_a * ab_rows, cd_rows, hab, Real(1),
                               left_e.data(), hab, intermediate.data(), cd_rows,
                               Real(0), primitive.data(), cd_rows)) {
@@ -2346,8 +2346,8 @@ inline std::vector<Complex> CartesianPauliTwoImpl(
           std::span<WorkComplex>(spin_intermediate)
               .first(static_cast<std::size_t>(spin_ab) * packed_cols),
           factor_work);
-    } else if (!autoqc::BlasGemm(
-                   autoqc::BlasOperation::kNone, autoqc::BlasOperation::kNone,
+    } else if (!mdgint::BlasGemm(
+                   mdgint::BlasOperation::kNone, mdgint::BlasOperation::kNone,
                    spin_ab, packed_cols, pauli_a * ab_rows, WorkComplex(1),
                    left_weights.data(), pauli_a * ab_rows, pauli_kernel.data(),
                    packed_cols, decltype(WorkComplex(1)){},
@@ -2374,9 +2374,9 @@ inline std::vector<Complex> CartesianPauliTwoImpl(
         ProjectPauliPair<Real>(right_transform, rows, input, output,
                                factor_work);
       }
-    } else if (!autoqc::BlasGemm(
-                   autoqc::BlasOperation::kNone,
-                   autoqc::BlasOperation::kTranspose, spin_ab * count, spin_cd,
+    } else if (!mdgint::BlasGemm(
+                   mdgint::BlasOperation::kNone,
+                   mdgint::BlasOperation::kTranspose, spin_ab * count, spin_cd,
                    ket_rows, WorkComplex(1), spin_intermediate.data(), ket_rows,
                    right_weights.data(), ket_rows, decltype(WorkComplex(1)){},
                    block.data(), spin_cd)) {
@@ -2602,18 +2602,18 @@ inline std::vector<Complex> MagneticTwoImpl(Operator op, const Shell& a,
               }
               const auto& current = left_e[u];
               if constexpr (kHalf) {
-                if (!autoqc::BlasGemm(
-                        autoqc::BlasOperation::kNone,
-                        autoqc::BlasOperation::kNone, 2 * pab, hcd, hab,
+                if (!mdgint::BlasGemm(
+                        mdgint::BlasOperation::kNone,
+                        mdgint::BlasOperation::kNone, 2 * pab, hcd, hab,
                         Real(1), reinterpret_cast<const Real*>(current.data()),
                         hab, kernel.data(), hcd, Real(fuse_currents && u != 0),
                         reinterpret_cast<Real*>(intermediate.data()), hcd)) {
                   throw std::invalid_argument("mdgint BLAS dimensions");
                 }
                 if (!fuse_currents || u == 2) {
-                  if (!autoqc::BlasGemm(
-                          autoqc::BlasOperation::kNone,
-                          autoqc::BlasOperation::kTranspose, 2 * pab, 2 * pcd,
+                  if (!mdgint::BlasGemm(
+                          mdgint::BlasOperation::kNone,
+                          mdgint::BlasOperation::kTranspose, 2 * pab, 2 * pcd,
                           hcd, Real(1),
                           reinterpret_cast<const Real*>(intermediate.data()),
                           hcd, reinterpret_cast<const Real*>(right_e[v].data()),

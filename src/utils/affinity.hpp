@@ -286,4 +286,4 @@ inline CpuBindingInfo BindCpuSocket(int socket, Allocator allocator,
 
 }  // namespace autoqc
 
-#endif
+#endif  // AUTOQC_AFFINITY_HPP

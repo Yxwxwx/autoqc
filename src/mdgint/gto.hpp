@@ -1,5 +1,5 @@
-#ifndef AUTOQC_MDGINT_SRC_GTO_HPP
-#define AUTOQC_MDGINT_SRC_GTO_HPP
+#ifndef MDGINT_GTO_HPP
+#define MDGINT_GTO_HPP
 
 #include <algorithm>
 #include <array>
@@ -20,14 +20,14 @@
 
 #include "boys.hpp"
 #include "core.hpp"
+#include "kernels.hpp"
 #include "mdgint.hpp"
-#include "utils/blas.hpp"
 
 namespace mdgint {
 
 // Adapted from LibintX ao/md/hermite.h and ao/md/md2.cc, commit
 // dd5bb8b9536c913a. Copyright (C) 2020-2023 Andrey Asadchev and Edward F.
-// Valeev. LGPL-3.0; see LibintX-LICENSE and LibintX-COPYING.
+// Valeev. LGPL-3.0; see licenses/LGPL-3.0.txt and licenses/GPL-3.0.txt.
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC push_options
 #pragma GCC optimize("fp-contract=fast")
@@ -169,7 +169,7 @@ inline constexpr auto kNativePureCoefficients = []() consteval {
 
 // Migrated from LibintX ao/md/basis.cc and pure.transform.h, dd5bb8b9536c913a.
 // Copyright (C) 2020-2023 Andrey Asadchev and Edward F. Valeev.
-// LGPL-3.0; see LibintX-LICENSE and LibintX-COPYING.
+// LGPL-3.0; see licenses/LGPL-3.0.txt and licenses/GPL-3.0.txt.
 template <typename T>
 struct NativeHermite {
   T exponent, coefficient;
@@ -360,7 +360,7 @@ inline void NativeMakePairBasis(const T& a1, const T& c1,
 
 // Migrated from LibintX ao/md/md4.kernel.cc and hermite.h, dd5bb8b9536c913a.
 // Copyright (C) 2020-2023 Andrey Asadchev and Edward F. Valeev.
-// LGPL-3.0; see LibintX-LICENSE and LibintX-COPYING.
+// LGPL-3.0; see licenses/LGPL-3.0.txt and licenses/GPL-3.0.txt.
 constexpr int NativeCartCount(int l) {
   return (l + 1) * (l + 2) / 2;
 }
@@ -531,8 +531,8 @@ struct NativeMD4 {
       if constexpr (!std::is_scalar_v<T>) {
         M *= kNativeLaneCount<T>;
       }
-      if (!autoqc::BlasGemm(
-              autoqc::BlasOperation::kTranspose, autoqc::BlasOperation::kNone,
+      if (!mdgint::BlasGemm(
+              mdgint::BlasOperation::kTranspose, mdgint::BlasOperation::kNone,
               ncd, M, nq, 1.0,
               reinterpret_cast<const double*>(pure_transform.data), ncd,
               reinterpret_cast<const double*>(pq), M, 1.0,
@@ -757,8 +757,8 @@ struct NativeMD4 {
           if (!std::is_scalar_v<T>) {
             M *= kNativeLaneCount<T>;
           }
-          if (!autoqc::BlasGemm(autoqc::BlasOperation::kTranspose,
-                                autoqc::BlasOperation::kNone, kNcd, M, kNq, 1.0,
+          if (!mdgint::BlasGemm(mdgint::BlasOperation::kTranspose,
+                                mdgint::BlasOperation::kNone, kNcd, M, kNq, 1.0,
                                 hcd, kNcd, reinterpret_cast<double*>(pq), M,
                                 1.0, reinterpret_cast<double*>(p_cd), M)) {
             throw std::invalid_argument("mdgint BLAS dimensions");
@@ -777,8 +777,8 @@ struct NativeMD4 {
 
     if constexpr (std::is_scalar_v<T> &&
                   (kNab >= 25 || (kBra > kOptimize.bra))) {
-      if (!autoqc::BlasGemm(
-              autoqc::BlasOperation::kNone, autoqc::BlasOperation::kNone, ncd,
+      if (!mdgint::BlasGemm(
+              mdgint::BlasOperation::kNone, mdgint::BlasOperation::kNone, ncd,
               kNab, kNp, 1.0, reinterpret_cast<const double*>(p_cd),
               std::size(p_cd[0]), reinterpret_cast<const double*>(E), kNab, 1.0,
               reinterpret_cast<double*>(abcd), kNab)) {
@@ -881,7 +881,7 @@ struct NativeMD4 {
 
 // Migrated from LibintX r1/kernel.h, r1/recurrence.h and md4.kernel.cc.
 // Copyright (C) 2020-2023 Andrey Asadchev and Edward F. Valeev.
-// LGPL-3.0; see LibintX-LICENSE and LibintX-COPYING.
+// LGPL-3.0; see licenses/LGPL-3.0.txt and licenses/GPL-3.0.txt.
 template <int kL>
 struct NativeRRecurrence {
   struct alignas(4) Index {
@@ -1445,7 +1445,7 @@ inline std::vector<double> NativePreparedQuartets(
       if constexpr (std::is_scalar_v<T>) {
         origin[axis] = bra.origins[ij].center[axis];
       } else {
-        origin[axis] = autoqc::SimdGenerate<T>([&](auto lane) {
+        origin[axis] = mdgint::SimdGenerate<T>([&](auto lane) {
           return bra.origins[ij + std::min<int>(lane, active - 1)].center[axis];
         });
       }

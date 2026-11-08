@@ -193,4 +193,4 @@ struct TermTraits<
 };
 
 }  // namespace autoqc
-#endif
+#endif  // AUTOQC_SCF_X2CAMF_HPP

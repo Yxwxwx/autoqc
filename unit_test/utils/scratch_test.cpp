@@ -1,4 +1,6 @@
 #include <stdlib.h>
+
+#include "utils/threading.hpp"
 #if defined(AUTOQC_USE_HDF5)
 #include <H5Fpublic.h>
 #endif
@@ -45,6 +47,13 @@ inline constexpr bool kScratchTestMpi = true;
 #else
 inline constexpr bool kScratchTestMpi = false;
 #endif
+
+static constexpr RuntimeOptions ScratchTestRuntime() {
+  return {.use_mpi = kScratchTestMpi,
+          .topology = {.max_ranks_per_node = 4,
+                       .node_threads = 8,
+                       .node_memory_bytes = 512UZ * 1024 * 1024}};
+}
 
 #if (defined(__unix__) || defined(__APPLE__)) && !defined(__EMSCRIPTEN__) && \
     !defined(__wasm__)
@@ -98,20 +107,13 @@ static ScratchPath ScratchTestRunPath(const ScratchTestRoot& root,
   return path;
 }
 static void RemoveScratchTestDirectories(const ScratchPath& module,
-                                         const ScratchPath& run,
-                                         bool rank_local) {
+                                         const ScratchPath& run) {
   ASSERT_EQ(rmdir(module.CStr()), 0);
-  if (rank_local) {
-    ScratchPath rank;
-    const auto slash = module.View().rfind('/');
-    rank.Assign(module.View().substr(0, slash));
-    ASSERT_EQ(rmdir(rank.CStr()), 0);
-  }
   ASSERT_EQ(rmdir(run.CStr()), 0);
 }
 
 TEST(Scratch, NamesCapacityAllocationAndForeignIds) {
-  Runtime runtime(kScratchTestMpi);
+  Runtime runtime(ScratchTestRuntime());
   ExecutionContext context(runtime);
   {
     ScratchTestRoot root(context);
@@ -134,6 +136,9 @@ TEST(Scratch, NamesCapacityAllocationAndForeignIds) {
       ScratchSession second(context, budget.GetAllocator(), root.Path(), "run",
                             "module", policy);
       EXPECT_NE(first.RunId(), second.RunId());
+      auto module_path = ScratchTestRunPath(root, first);
+      module_path.Component("module");
+      EXPECT_TRUE(first.Directory().ends_with(module_path.View()));
       const auto before = budget.Stats().allocations;
       const auto id = first.Register("array");
       EXPECT_EQ(id, first.Register("array"));
@@ -164,7 +169,7 @@ TEST(Scratch, NamesCapacityAllocationAndForeignIds) {
 }
 
 TEST(Scratch, RejectsSymlinksTraversalUnsafeParentsAndDiskAdmission) {
-  Runtime runtime(kScratchTestMpi);
+  Runtime runtime(ScratchTestRuntime());
   ExecutionContext context(runtime);
   {
     ScratchTestRoot root(context);
@@ -202,7 +207,7 @@ TEST(Scratch, RejectsSymlinksTraversalUnsafeParentsAndDiskAdmission) {
 }
 
 TEST(Scratch, CleanupLeavesUnregisteredFilesAndForeignSymlinksUntouched) {
-  Runtime runtime(kScratchTestMpi);
+  Runtime runtime(ScratchTestRuntime());
   ExecutionContext context(runtime);
   {
     ScratchTestRoot root(context);
@@ -229,7 +234,7 @@ TEST(Scratch, CleanupLeavesUnregisteredFilesAndForeignSymlinksUntouched) {
     EXPECT_TRUE(ScratchTestExists(link));
     ASSERT_EQ(unlink(link.CStr()), 0);
     ASSERT_EQ(unlink(foreign.CStr()), 0);
-    RemoveScratchTestDirectories(module, run, kScratchTestMpi);
+    RemoveScratchTestDirectories(module, run);
   }
   context.Close();
   runtime.Shutdown();
@@ -258,7 +263,7 @@ static void WriteScratchValue(ScratchSession& session, ScratchFileId id,
 }
 
 TEST(Scratch, ExplicitRetentionAndUnfinishedDestruction) {
-  Runtime runtime(kScratchTestMpi);
+  Runtime runtime(ScratchTestRuntime());
   ExecutionContext context(runtime);
   {
     ScratchTestRoot root(context);
@@ -299,7 +304,7 @@ TEST(Scratch, ExplicitRetentionAndUnfinishedDestruction) {
             ASSERT_EQ(unlink(path.CStr()), 0);
           }
         }
-        RemoveScratchTestDirectories(module, run, kScratchTestMpi);
+        RemoveScratchTestDirectories(module, run);
       }
     }
     ScratchPath module, run, path;
@@ -314,14 +319,14 @@ TEST(Scratch, ExplicitRetentionAndUnfinishedDestruction) {
     }
     EXPECT_TRUE(ScratchTestExists(path));
     ASSERT_EQ(unlink(path.CStr()), 0);
-    RemoveScratchTestDirectories(module, run, kScratchTestMpi);
+    RemoveScratchTestDirectories(module, run);
   }
   context.Close();
   runtime.Shutdown();
 }
 
 TEST(Scratch, FileLeasesCloseFailureCleanupRetryAndBoundedRegistry) {
-  Runtime runtime(kScratchTestMpi);
+  Runtime runtime(ScratchTestRuntime());
   ExecutionContext context(runtime);
   {
     ScratchTestRoot root(context);
@@ -369,7 +374,7 @@ TEST(Scratch, FileLeasesCloseFailureCleanupRetryAndBoundedRegistry) {
 }
 
 TEST(Scratch, SharedLeaseAndAtomicReplaceKeepOldFileOnExpectedFailures) {
-  Runtime runtime(kScratchTestMpi);
+  Runtime runtime(ScratchTestRuntime());
   ExecutionPolicy execution;
   execution.transfer_bytes = 16;
   ExecutionContext context(runtime, execution);
@@ -456,7 +461,7 @@ TEST(Scratch, SharedLeaseAndAtomicReplaceKeepOldFileOnExpectedFailures) {
       if (context.Rank() == 0) {
         EXPECT_TRUE(ScratchTestExists(formal_path));
         ASSERT_EQ(unlink(formal_path.CStr()), 0);
-        RemoveScratchTestDirectories(module, run, false);
+        RemoveScratchTestDirectories(module, run);
       }
     });
   }
@@ -465,7 +470,7 @@ TEST(Scratch, SharedLeaseAndAtomicReplaceKeepOldFileOnExpectedFailures) {
 }
 
 TEST(Scratch, OneRankWorkspaceFailureIsCoordinatedBeforeFiles) {
-  Runtime runtime(kScratchTestMpi);
+  Runtime runtime(ScratchTestRuntime());
   ExecutionContext context(runtime);
   BudgetAllocator budget(SystemAllocator(),
                          context.Rank() == 0 ? 0 : kMaxAllocation);
@@ -486,7 +491,7 @@ TEST(Scratch, OneRankWorkspaceFailureIsCoordinatedBeforeFiles) {
 }
 
 TEST(Scratch, CleanupRejectsReplacedInodesAndSymlinks) {
-  Runtime runtime(kScratchTestMpi);
+  Runtime runtime(ScratchTestRuntime());
   ExecutionContext context(runtime);
   {
     ScratchTestRoot root(context);
@@ -526,7 +531,7 @@ TEST(Scratch, UnsupportedFilesystemIsReported) {
 }  // namespace autoqc
 
 int main(int argc, char** argv) try {
-  autoqc::Runtime runtime(autoqc::kScratchTestMpi, &argc, &argv);
+  autoqc::Runtime runtime(autoqc::ScratchTestRuntime(), &argc, &argv);
   ::testing::InitGoogleTest(&argc, argv);
   ::testing::GTEST_FLAG(catch_exceptions) = false;
   int result = RUN_ALL_TESTS();

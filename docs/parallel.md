@@ -41,8 +41,10 @@
 Local 可仅由 root 调用，即使其他 ranks 已在 calculation context 等待。它没有全局
 communicator；校验、执行和关闭均不调用全局 collective，也不重复初始化/终结 MPI。
 其父 context 可以先关闭，但借用的 Runtime 必须持续存活。独立 Local 操作不能放入
-另一个 context 的 Validate callback；后者禁止重入 Runtime。root 局域准备应在普通
-try/catch 后，通过 calculation 的共同 Require/Validate 状态点报告。
+另一个 context 的 Validate callback；后者禁止重入 Runtime。root 局域准备应在
+`CollectivePhase(context, callback)` 中完成；它捕获本地异常后通过共同
+`Require` 汇合，允许 callback 创建 Local context，但不允许各 rank 执行不匹配的
+collective。传入空 context 指针时直接调用 callback，保留原异常。
 Runtime、context 不可复制或移动。runtime、allocator backend、ModuleResources plan
 及 backing 必须比借用者活得久。普通 context 析构只做本地登记释放；尚未显式 Close
 的 owning MPI context 或未 Shutdown 的 owning Runtime 析构直接 terminate，避免

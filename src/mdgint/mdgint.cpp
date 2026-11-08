@@ -457,8 +457,8 @@ static std::vector<double> NativeHigherGeneralBatch(
       std::pmr::vector<double> projected(block * cd * ab,
                                          NativePairMemoryResource());
       for (std::size_t column = 0; column < cd; ++column) {
-        autoqc::BlasNativeGemm<double, autoqc::BlasOperation::kTranspose,
-                               autoqc::BlasOperation::kNone>(
+        mdgint::BlasNativeGemm<double, mdgint::BlasOperation::kTranspose,
+                               mdgint::BlasOperation::kNone>(
             block, ab, np, 1., values.data() + column * np * block, block,
             bra[i].weights.data(), ab, 0.,
             projected.data() + column * block * ab, ab);
@@ -854,14 +854,14 @@ static std::vector<double> NativeGeneralBatch(const ShellBatchView& shells) {
                                            columns[1];
         for (std::size_t angular = 0; angular < kComponents;
              angular += kProjectionComponents) {
-          autoqc::BlasNativeGemm<double, autoqc::BlasOperation::kNone,
-                                 autoqc::BlasOperation::kNone>(
+          mdgint::BlasNativeGemm<double, mdgint::BlasOperation::kNone,
+                                 mdgint::BlasOperation::kNone>(
               count * kProjectionComponents, columns[0], np, 1.,
               rmatrix.data() + angular * count * np, np,
               weights[0].data() + offsets[0][p] * columns[0], columns[0], 0.,
               intermediate.data(), columns[0]);
-          autoqc::BlasNativeGemm<double, autoqc::BlasOperation::kTranspose,
-                                 autoqc::BlasOperation::kNone>(
+          mdgint::BlasNativeGemm<double, mdgint::BlasOperation::kTranspose,
+                                 mdgint::BlasOperation::kNone>(
               kProjectionComponents * columns[0], columns[1], count, 1.,
               intermediate.data(), kProjectionComponents * columns[0],
               weights[1].data() + (offsets[1][q] + begin) * columns[1],

@@ -710,20 +710,6 @@ class HartreeFock : public SCFIndependentOrbitals {
   }
 
  protected:
-  template <class JK, class DensityBlock>
-  static void FockWithJKInto(const AOFrame& integral_frame, JK& jk,
-                             std::span<Scalar> values,
-                             DensityBlock&& density_block,
-                             SCFStateView<Scalar> state,
-                             NDArray<const Scalar, 2> hcore,
-                             std::span<Scalar> effective,
-                             double interaction_scale = 1) {
-    SCFJKApplyInto<typename Derived::WaveFunctionType,
-                   SCFBackendSpace<Derived>>(
-        integral_frame, jk, values, std::forward<DensityBlock>(density_block),
-        state, hcore, effective, interaction_scale, DensitySymmetry::kGeneral,
-        &Derived::FockInto);
-  }
   template <SCFStabilityChannel channel = SCFStabilityChannel::kInternal,
             class RequestedSpace = void, class JK, class Consume>
   static auto ConsumeResponse(MoleView molecule, const BasisDigest& identity,
@@ -879,7 +865,7 @@ class HartreeFock : public SCFIndependentOrbitals {
     std::optional<decltype(owner->ReserveExternalBytes(0))> external;
     std::optional<Plan> plan;
     std::optional<Work> work;
-    SCFCollectivePhase(context, [&] {
+    CollectivePhase(context, [&] {
       if constexpr (kRkb) {
         constexpr auto physical = [] {
           if constexpr (requires { OneBody::kDiracOptions; }) {
@@ -1010,14 +996,10 @@ class HartreeFock : public SCFIndependentOrbitals {
     return Run(NonrelativisticOneBody{});
   }
   template <class OneBody>
-  SCFResult<Scalar> Run(const OneBody& hamiltonian) const {
-    return RunWithOptimizer(nullptr, hamiltonian);
-  }
+  SCFResult<Scalar> Run(const OneBody& hamiltonian) const;
   template <class OneBody = NonrelativisticOneBody>
   SCFResult<Scalar> Run(ExecutionContext& context,
-                        const OneBody& hamiltonian = {}) const {
-    return RunWithOptimizer(context, nullptr, hamiltonian);
-  }
+                        const OneBody& hamiltonian = {}) const;
   // prepare(owned_molecule, request, algorithm, context, rhs, consume) must
   // synchronously call consume(integral_frame, workspace) once. The workspace
   // supplies exact Coulomb Compute with the ordinary GetJKInto contract.
@@ -1669,7 +1651,7 @@ class HartreeFock : public SCFIndependentOrbitals {
     });
     AtomicPreparationReport preparation;
     const auto n = frame.dimension;
-    SCFCollectivePhase(context, [&] {
+    CollectivePhase(context, [&] {
       if (context.Rank() == 0) {
         preparation = prepare(
             result->Molecule(), NDArray<Scalar, 2>(result->Part(0), {n, n}),
@@ -1686,7 +1668,7 @@ class HartreeFock : public SCFIndependentOrbitals {
       ExecutionContext& context, SCFResult<Scalar>& result,
       std::span<const std::uint64_t> point_definition) const {
     SCFReportWire wire;
-    SCFCollectivePhase(context, [&] {
+    CollectivePhase(context, [&] {
       if (context.Rank() == 0) {
         wire.Encode(result.Report());
       }
@@ -1705,10 +1687,9 @@ class HartreeFock : public SCFIndependentOrbitals {
     context.Broadcast(result.payload_->point_group.Span(), 0);
     context.Validate([&] {
       if (!point_definition.empty()) {
-        ArrayRequire(
-            result.payload_->point_group.Span()[SCFPointGroupStorage::kRank] ==
-                result.report_.rank,
-            ArrayErrorCode::kLayout);
+        ArrayRequire(result.payload_->point_group.Span()[std::to_underlying(
+                         SCFPointGroupWord::kRank)] == result.report_.rank,
+                     ArrayErrorCode::kLayout);
       }
     });
   }
@@ -1831,5 +1812,18 @@ class SCFReferenceDriver : public HartreeFock<Derived, T> {
   }();
 };
 
+template <class Derived, LapackScalar T>
+template <class OneBody>
+SCFResult<T> HartreeFock<Derived, T>::Run(const OneBody& hamiltonian) const {
+  return RunWithOptimizer(nullptr, hamiltonian);
+}
+
+template <class Derived, LapackScalar T>
+template <class OneBody>
+SCFResult<T> HartreeFock<Derived, T>::Run(ExecutionContext& context,
+                                          const OneBody& hamiltonian) const {
+  return RunWithOptimizer(context, nullptr, hamiltonian);
+}
+
 }  // namespace autoqc
-#endif
+#endif  // AUTOQC_SCF_DRIVER_HPP

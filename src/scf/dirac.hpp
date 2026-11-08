@@ -257,4 +257,4 @@ struct DiracHamiltonian {
 };
 
 }  // namespace autoqc
-#endif
+#endif  // AUTOQC_SCF_DIRAC_HPP

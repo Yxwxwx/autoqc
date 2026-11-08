@@ -16,6 +16,44 @@
 #include "utils/simd.hpp"
 
 namespace autoqc {
+
+TEST(Blas, MixedRealComplexPaddingAndPreflight) {
+  const auto check = []<class R>() {
+    using C = std::complex<R>;
+    const std::array<R, 4> a{R{1}, R{2}, R{3}, R{4}};
+    const std::array<C, 6> b{C{1, 2},  C{3, 4},  C{99},
+                             C{2, -1}, C{4, -2}, C{99}};
+    std::array<C, 6> c{};
+    c.fill(C{99});
+    ASSERT_TRUE(BlasGemm(BlasOperation::kNone, BlasOperation::kNone, 2, 2, 2,
+                         C{1}, a.data(), 2, b.data(), 3, C{}, c.data(), 3));
+    EXPECT_EQ(c[0], C(5, 0));
+    EXPECT_EQ(c[1], C(11, 0));
+    EXPECT_EQ(c[3], C(11, 2));
+    EXPECT_EQ(c[4], C(25, 4));
+    EXPECT_EQ(c[2], C(99));
+    EXPECT_EQ(c[5], C(99));
+    const auto saved = c;
+    EXPECT_FALSE(BlasGemm(BlasOperation::kNone, BlasOperation::kAdjoint, 2, 2,
+                          2, C{1}, a.data(), 2, b.data(), 3, C{}, c.data(), 3));
+    EXPECT_FALSE(BlasGemm(BlasOperation::kNone, BlasOperation::kNone, 2, 2, 2,
+                          C{1}, a.data(), 2, b.data(), 3, C{0, 1}, c.data(),
+                          3));
+    EXPECT_FALSE(BlasGemm(BlasOperation::kNone, BlasOperation::kNone, 2, 2, 2,
+                          C{1}, a.data(), 2, b.data(),
+                          std::size_t(std::numeric_limits<int>::max()), C{},
+                          c.data(), 3));
+    EXPECT_EQ(c, saved);
+    ASSERT_TRUE(BlasGemm(BlasOperation::kNone, BlasOperation::kNone, 2, 2, 0,
+                         C{1}, a.data(), 2, b.data(), 3, C{}, c.data(), 3));
+    EXPECT_EQ(c[0], C{});
+    EXPECT_EQ(c[4], C{});
+    EXPECT_EQ(c[2], C{99});
+  };
+  check.template operator()<float>();
+  check.template operator()<double>();
+}
+
 TEST(Blas, DotcDotuNegativeLogicalIncrementsAndLp64Validation) {
   using C = std::complex<double>;
   std::array<C, 5> x{{{1, 2}, {2, -1}, {3, .2}, {-1, 4}, {2, 3}}};

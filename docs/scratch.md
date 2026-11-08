@@ -40,7 +40,8 @@ ScratchFile 的 lease 先于 HdfFile 构造，在文件构造失败时自动释�
 dataset/文件 I/O 失败需在转入下一 collective 前通过 `context.Validate` 协调；其
 callback 只能执行串行 HDF5，本身包含 collective 的 Shared I/O 不可放入 callback。
 
-Serial 要求单 rank。RankLocal 使用独立的 rank run 名及 `rank-N/module` 子空间，
+Serial 要求单 rank。RankLocal 使用包含 rank 的独立 run 名，module 直接位于该
+私有 run 下，不重复创建 rank 子目录；路径应通过 Directory/Path 查询。
 逻辑 run/module key 在各 rank 精确匹配；它不是共享 checkpoint，不承诺其他节点可
 访问本地 root。Shared 使用单个 writer 原子创建 run，广播实际名称，各 rank 验证
 共享目录可访问。

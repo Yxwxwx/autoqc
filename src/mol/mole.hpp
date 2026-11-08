@@ -401,4 +401,4 @@ inline void Mole::RequireLayout(BasisLayoutView expected) const {
 }
 
 }  // namespace autoqc
-#endif
+#endif  // AUTOQC_MOLE_HPP

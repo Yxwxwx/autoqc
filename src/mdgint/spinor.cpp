@@ -8,8 +8,8 @@
 #include <vector>
 
 #include "core.hpp"
+#include "kernels.hpp"
 #include "mdgint.hpp"
-#include "utils/blas.hpp"
 
 namespace mdgint {
 
@@ -152,8 +152,8 @@ std::vector<Complex> ComputeSpinorBatch(Operator op,
           } else {
             std::copy_n(input, real_block, kernel.data());
             if (first_rows) {
-              if (!autoqc::BlasGemm(autoqc::BlasOperation::kNone,
-                                    autoqc::BlasOperation::kNone, first_rows,
+              if (!mdgint::BlasGemm(mdgint::BlasOperation::kNone,
+                                    mdgint::BlasOperation::kNone, first_rows,
                                     scd, sab, Complex(1), left.dense.data(),
                                     sab, kernel.data(), scd,
                                     decltype(Complex(1)){}, target, scd)) {
@@ -161,9 +161,9 @@ std::vector<Complex> ComputeSpinorBatch(Operator op,
               }
             }
             if (pab > first_rows) {
-              if (!autoqc::BlasGemm(
-                      autoqc::BlasOperation::kNone,
-                      autoqc::BlasOperation::kNone, pab - first_rows, scd, sab,
+              if (!mdgint::BlasGemm(
+                      mdgint::BlasOperation::kNone,
+                      mdgint::BlasOperation::kNone, pab - first_rows, scd, sab,
                       Complex(1),
                       left.dense.data() +
                           2 * static_cast<std::size_t>(first_rows) * sab,
@@ -175,8 +175,8 @@ std::vector<Complex> ComputeSpinorBatch(Operator op,
             }
           }
         }
-        if (!autoqc::BlasGemm(autoqc::BlasOperation::kNone,
-                              autoqc::BlasOperation::kTranspose, count * pab,
+        if (!mdgint::BlasGemm(mdgint::BlasOperation::kNone,
+                              mdgint::BlasOperation::kTranspose, count * pab,
                               pcd, scd, Complex(1), intermediate.data(), scd,
                               right.dense.data(), scd, decltype(Complex(1)){},
                               output.data() + begin * block, pcd)) {

@@ -958,4 +958,4 @@ inline MemoryResult<BasisData> BasisData::Uncontract(BasisView source,
 }
 
 }  // namespace autoqc
-#endif
+#endif  // AUTOQC_BASIS_HPP

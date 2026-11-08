@@ -12,7 +12,7 @@
 #if MDGINT_SIMD_WIDTH > 1
 #include <stdexcept>
 
-#include "utils/simd.hpp"
+#include "kernels.hpp"
 #endif
 
 #include "boys.hpp"
@@ -59,13 +59,13 @@ FixedNuclearRInline(
         charge.value = packet.charge;
       } else {
         for (int axis = 0; axis < 3; ++axis) {
-          delta[axis] = autoqc::SimdGenerate<Vector>([&](auto lane) {
+          delta[axis] = mdgint::SimdGenerate<Vector>([&](auto lane) {
             const auto& nucleus =
                 nuclei[std::min(start + lane, nuclei.size() - 1)];
             return (origin[axis] - nucleus.center[axis]) + shift[axis];
           });
         }
-        charge.value = autoqc::SimdGenerate<Vector>([&](auto lane) {
+        charge.value = mdgint::SimdGenerate<Vector>([&](auto lane) {
           return start + lane < nuclei.size() ? nuclei[start + lane].charge
                                               : 0.;
         });

@@ -817,4 +817,4 @@ Buffer<T> ProjectInitialOrbitals(const Mole& target, const AOFrame& frame,
 }
 
 }  // namespace autoqc
-#endif
+#endif  // AUTOQC_SCF_GUESS_HPP

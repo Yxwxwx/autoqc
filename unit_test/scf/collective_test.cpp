@@ -516,7 +516,7 @@ TEST(CollectiveSCF, RkbStagingPreservesCoupledAndPauliTaskDomains) {
     request.memory_mode = GtoMemoryMode::kAllowExternal;
     // The large reference is transient and is gone before service admission.
     // Its full-domain physical contraction is independently checked in jk_test.
-    SCFCollectivePhase(context, [&] {
+    CollectivePhase(context, [&] {
       if (context.Rank() == 0) {
         const RkbJKPlan oracle_plan(molecule.View(), request,
                                     JKAlgorithm::kInCore, options, allocator,
@@ -537,7 +537,7 @@ TEST(CollectiveSCF, RkbStagingPreservesCoupledAndPauliTaskDomains) {
     });
     std::optional<RkbJKPlan> plan;
     std::optional<RkbJKWorkspace> work;
-    SCFCollectivePhase(context, [&] {
+    CollectivePhase(context, [&] {
       plan.emplace(molecule.View(), request, algorithm, options, allocator,
                    local, molecule.MaxMemoryBytes(), coulomb);
       work.emplace(
@@ -1165,7 +1165,7 @@ TEST(CollectiveSCF, CustomPreparationFailuresAndInputSnapshotAreCoordinated) {
                                 fail_optimizer),
                ArrayError);
   EXPECT_EQ(method.LatestResult().Density().data(), previous.Density().data());
-  SCFCollectivePhase(context, [&] {
+  CollectivePhase(context, [&] {
     const std::array input{DensityView<double>{
         previous.Frame(), previous.Density(), DensitySymmetry::kHermitian}};
     method.WithInitialDensity(input);
@@ -1355,14 +1355,14 @@ TEST(CollectiveSCF, CheckpointPublishesOneFileAndRestartsAllRepresentations) {
           EXPECT_THROW(restart.Coefficients(h), ArrayError);
         }
       }
-      SCFCollectivePhase(context, [&] { bound.WithRestart(restart); });
+      CollectivePhase(context, [&] { bound.WithRestart(restart); });
       const auto resumed = bound.Run(context);
       CompareSCF(resumed, reference);
     }
     const auto orbitals = LoadSCFOrbitals(context, bound, path.View(), 128);
     EXPECT_TRUE(std::ranges::equal(orbitals.Coefficients().shape(),
                                    reference.Coefficients().shape()));
-    SCFCollectivePhase(context, [&] {
+    CollectivePhase(context, [&] {
       if (context.Rank() == 0) {
         EXPECT_EQ(std::remove(path.CStr()), 0);
       }
@@ -1502,12 +1502,12 @@ TEST(CollectiveSCF, CheckpointFailuresKeepStateAndRestartOwnsItsMolecule) {
               reference.Density().data());
     {
       const auto restart = LoadSCFOrbitals(context, method, path.View(), 128);
-      SCFCollectivePhase(context, [&] { method.WithRestart(restart); });
+      CollectivePhase(context, [&] { method.WithRestart(restart); });
       CompareSCF(method.Run(context), reference);
     }
     retained.emplace(context, molecule, reference.Frame(), reference.Identity(),
                      reference.Channels(), path.View(), 128, false, true);
-    SCFCollectivePhase(context, [&] {
+    CollectivePhase(context, [&] {
       if (context.Rank() == 0) {
         EXPECT_EQ(std::remove(path.CStr()), 0);
       }

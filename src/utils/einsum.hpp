@@ -24,6 +24,70 @@
 
 namespace autoqc {
 
+// Prepared rank-four panel kernels. The caller validates distinct axis pairs,
+// matrix/packing/result capacities and non-aliasing before execution.
+// Load/store own signs and accumulation; these kernels impose no physical
+// symmetry.
+template <std::size_t step, class A, class T, class Load, class Store>
+void ContractPairPanelInto(const A* matrix, std::span<const std::size_t> shape,
+                           std::array<std::size_t, 2> rows,
+                           std::array<std::size_t, 2> cols,
+                           std::array<std::size_t, 2> free,
+                           std::array<std::size_t, 2> sum, T* packed, T* result,
+                           Load&& load, Store&& store) {
+  static_assert(step > 0);
+  const auto stride = shape[cols[0]] * shape[cols[1]];
+  const bool transpose = free[0] != rows[0] && free[0] != rows[1];
+  if (transpose) {
+    std::swap(rows, cols);
+  }
+  const auto m = shape[rows[0]] * shape[rows[1]],
+             k = shape[cols[0]] * shape[cols[1]];
+  for (std::size_t i = 0; i < shape[cols[0]]; ++i) {
+    for (std::size_t j = 0; j < shape[cols[1]]; ++j) {
+      packed[step * (i * shape[cols[1]] + j)] =
+          load(cols, i, j, sum[0] != cols[0]);
+    }
+  }
+  ArrayRequire(
+      BlasGemm(transpose ? BlasOperation::kTranspose : BlasOperation::kNone,
+               BlasOperation::kNone, m, 1, k, T{1}, matrix, stride, packed,
+               step, T{}, result, step),
+      ArrayErrorCode::kBackend);
+  for (std::size_t i = 0; i < shape[rows[0]]; ++i) {
+    for (std::size_t j = 0; j < shape[rows[1]]; ++j) {
+      store(rows, i, j, free[0] != rows[0],
+            result[step * (i * shape[rows[1]] + j)]);
+    }
+  }
+}
+template <class A>
+void PermutePairPanelInto(const A* block, std::span<const std::size_t> shape,
+                          std::size_t family, A* scratch) {
+  if (family) {
+    for (std::size_t i = 0; i < shape[0]; ++i) {
+      for (std::size_t k = 0; k < shape[2]; ++k) {
+        for (std::size_t j = 0; j < shape[1]; ++j) {
+          const auto offset = ((i * shape[1] + j) * shape[2] + k) * shape[3];
+          std::copy_n(block + offset, shape[3], scratch);
+          scratch += shape[3];
+        }
+      }
+    }
+  } else {
+    for (std::size_t i = 0; i < shape[0]; ++i) {
+      for (std::size_t l = 0; l < shape[3]; ++l) {
+        for (std::size_t j = 0; j < shape[1]; ++j) {
+          const auto offset = (i * shape[1] + j) * shape[2] * shape[3] + l;
+          for (std::size_t k = 0; k < shape[2]; ++k) {
+            *scratch++ = block[offset + k * shape[3]];
+          }
+        }
+      }
+    }
+  }
+}
+
 enum class EinsumOptimize : std::uint8_t {
   kAuto,
   kGreedy,

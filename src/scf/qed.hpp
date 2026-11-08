@@ -215,4 +215,4 @@ class QEDRadialPotential {
   double light_speed_;
 };
 }  // namespace autoqc
-#endif
+#endif  // AUTOQC_SCF_QED_HPP

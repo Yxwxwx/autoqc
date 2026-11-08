@@ -163,14 +163,14 @@ template <class T>
 struct StorageComplexPod {
   T r, i;
 };
-template <class T>
-struct StorageWire {
-  using Type = T;
-};
-template <class T>
-struct StorageWire<std::complex<T>> {
-  using Type = StorageComplexPod<T>;
-};
+template <StorageScalar T>
+using StorageWire = decltype([] {
+  if constexpr (kStorageComplex<T>) {
+    return StorageComplexPod<typename T::value_type>{};
+  } else {
+    return T{};
+  }
+}());
 enum class HdfIoMode : std::uint8_t {
   kSerial,
   kNoCollective,
@@ -199,7 +199,7 @@ template <StorageScalar T, std::size_t rank>
 class IOPlan {
  public:
   static_assert(rank > 0 && rank <= 32);
-  using Wire = typename StorageWire<T>::Type;
+  using Wire = StorageWire<T>;
   struct Requirements {
     std::size_t elements, packed_bytes, converted_bytes;
     std::size_t alignment = kDefaultAlignment;
@@ -1301,11 +1301,13 @@ class HdfDataset {
   template <bool read>
   void NativeTransfer(const Shape& offset, std::span<const std::size_t> shape,
                       std::size_t first, std::size_t width,
-                      IOPlan<T, rank>& plan) {
+                      IOPlan<T, rank>& plan, void* direct = nullptr) {
     Select(offset, shape, first, width);
     auto start = std::chrono::steady_clock::now();
     if constexpr (!read) {
-      plan.Encode(width);
+      if (!direct) {
+        plan.Encode(width);
+      }
     }
     plan.stats_.pack_seconds +=
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
@@ -1313,11 +1315,13 @@ class HdfDataset {
     start = std::chrono::steady_clock::now();
     if constexpr (read) {
       HdfCheck(H5Dread(dataset_.Get(), memory_type_.Get(), memory_space_.Get(),
-                       file_space_.Get(), transfer_.Get(), plan.WireData()),
+                       file_space_.Get(), transfer_.Get(),
+                       (direct ? direct : plan.WireData())),
                file_.guard_);
     } else {
       HdfCheck(H5Dwrite(dataset_.Get(), memory_type_.Get(), memory_space_.Get(),
-                        file_space_.Get(), transfer_.Get(), plan.WireData()),
+                        file_space_.Get(), transfer_.Get(),
+                        (direct ? direct : plan.WireData())),
                file_.guard_);
     }
     plan.stats_.io_seconds +=
@@ -1325,7 +1329,9 @@ class HdfDataset {
             .count();
     start = std::chrono::steady_clock::now();
     if constexpr (read) {
-      plan.Decode(width);
+      if (!direct) {
+        plan.Decode(width);
+      }
     }
     plan.stats_.pack_seconds +=
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
@@ -1431,6 +1437,20 @@ class HdfDataset {
     if (file_.backend_ == HdfBackend::kRootStreaming) {
       TransferRoot<read>(offset, view, plan);
     } else {
+      // Complex array access guarantees adjacent real/imaginary components.
+      // Match the existing wire offsets before borrowing native object bytes.
+      constexpr bool compatible = [] {
+        if constexpr (kStorageComplex<T>) {
+          using Wire = typename IOPlan<T, rank>::Wire;
+          return std::is_trivially_copyable_v<T> && sizeof(T) == sizeof(Wire) &&
+                 offsetof(Wire, r) == 0 &&
+                 offsetof(Wire, i) == sizeof(typename T::value_type);
+        } else {
+          return true;
+        }
+      }();
+      const bool direct =
+          compatible && view.IsContiguous() && !view.IsConjugated();
       const auto local_rounds = FragmentRounds(view.shape(), plan.Capacity());
       const auto rounds = file_.IsShared()
                               ? file_.context_.MaxCount(local_rounds)
@@ -1444,17 +1464,19 @@ class HdfDataset {
         file_.Validate([&] {
           file_.CheckTransfer(read);
           if constexpr (!read) {
-            if (width) {
+            if (width && !direct) {
               PackOrUnpack<false>(view, first, width, plan);
             }
           }
         });
         file_.Native([&] {
-          NativeTransfer<read>(offset, view.shape(), first, width, plan);
+          NativeTransfer<read>(
+              offset, view.shape(), first, width, plan,
+              direct && width ? const_cast<T*>(view.data() + first) : nullptr);
         });
         if constexpr (read) {
           file_.Validate([&] {
-            if (width) {
+            if (width && !direct) {
               PackOrUnpack<true>(view, first, width, plan);
             }
           });

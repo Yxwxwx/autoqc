@@ -13,7 +13,6 @@ struct FixedTotalSpin {};
 struct NoTimeReversalReduction {};
 struct RequireTimeReversal {};
 struct MatterAction {};
-struct JointMatterPhotonAction {};
 template <class Group, class Spin = NoSpinRestriction,
           class Antiunitary = NoTimeReversalReduction,
           class Action = MatterAction>

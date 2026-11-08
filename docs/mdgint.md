@@ -1,6 +1,8 @@
 # mdgint：AO 积分内核与批处理
 
-仓库内相对独立的积分模块，使用项目 `utils/blas.hpp`，通过共享 xsimd 层统一 SIMD。
+独立的 GTO 积分项目，数值实现、矩阵核、SIMD/ISA 分派、构表工具和 CMake 均位于
+`src/mdgint/` 内，不依赖 AutoQC 头文件、符号或构建脚本。默认使用 MKL LP64，
+可选 OpenBLAS LP64 或仅依赖 xsimd 的 Native 后端。
 公开 mdgint 命名保持既有约定，是项目命名规则的明确例外。autoqc 适配层要求
 `GtoMemoryMode::kAllowExternal`：内部返回容器、线程局部工作区和缓存不属于 autoqc 受控预算。
 
@@ -83,7 +85,8 @@ OpenBLAS、BLIS 也应使用单线程构建或对应的线程控制机制，避�
 
 可用 `cmake --install build/release --prefix /your/prefix` 安装。安装包含公共头文件、
 库和 `lib/cmake/mdgint/mdgintTargets.cmake`（具体目录取决于 `GNUInstallDirs`）；
-使用该 targets 文件前需找到 Threads，以及构建库时所用的 BLAS 依赖。
+推荐直接 `find_package(mdgint CONFIG REQUIRED)`，配置文件自动查找 Threads、xsimd
+以及所选 BLAS 后端。独立构建、测试和安装命令见模块 README。
 
 ## 保留的优化
 
@@ -126,7 +129,8 @@ OpenBLAS、BLIS 也应使用单线程构建或对应的线程控制机制，避�
   32 MiB 是部分局部缓存策略的阈值，不是全部 FP64 工作区、池容量或进程 RSS 上界。
 - 高阶补偿递推、核吸引批量收缩、s/p 伙伴的调和变换，以及 spinor 的 Kramers 对称性。
 
-生产代码按数值职责组织，并直接调用项目 BLAS：
+生产代码按数值职责组织，`kernels.hpp` 提供独立的矩阵/SIMD 辅助，
+`blas.cpp` 绑定 MKL/OpenBLAS，切换这两个后端不重编积分递推对象：
 `boys` 管理 Boys 函数，`core` 管理公共数值工具，`gto`/`basis` 管理 GTO 积分与原函数对，
 `one` 管理单电子积分，`spinor` 管理相对论投影，`mdgint.hpp`/`.cpp` 提供公共接口及分派。
 生产库不依赖 Eigen、LibintX 或 MKL JIT。
@@ -137,8 +141,8 @@ FP64 使用固定 Boys 插值表和渐近切换，Extended 使用扩展精度递
 `boys_tolerance` 约束扩展精度级数的相对余项，不是整个积分的总误差保证。
 高角动量、近中心及异号收缩会放大消减误差，应按实际问题验证 Extended。
 
-项目构建选择 `AUTOQC_MD_ISA=Portable|AVX2|AVX512|Runtime`。Runtime 需要启用
-`AUTOQC_RUNTIME_SIMD`，用独立对象隔离各 ISA，入口选择函数表，内部递推不重复分派。
+项目构建选择 `AUTOQC_MD_ISA=Portable|AVX2|AVX512|Runtime`。Runtime 由 mdgint 自行检测 CPU/OS 支持，
+用独立对象隔离各 ISA，入口选择函数表，内部递推不重复分派；不需要 AutoQC SIMD 组件。
 多版本增加编译和库体积，固定 ISA 适合已知硬件。无需 `-march=native` 或全局 fast-math。
 
 原生构建用项目编译器构建 `mdgint_boys_codegen`，生成数据只保存在构建目录中；数值执行
@@ -148,7 +152,12 @@ FP64 使用固定 Boys 插值表和渐近切换，Extended 使用扩展精度递
 归一化、AO 顺序和未缩放 RKB/Gaunt/Breit 约定见 [积分接口](gto-integrals.md)。
 AutoQC 的可选 `schwarz_cutoff` 在 `GtoPlan` 层筛选，默认关闭；它不是 mdgint 原生
 primitive 截断，也不用于 spinor/Breit。构表费用及数值裕量见同一接口文档。
-正式测试合并在 `unit_test/mol/mole_test.cpp`，性能及外部参考驱动位于 `tmp/`。
+独立模块测试位于 `src/mdgint/unit_test/mdgint_test.cpp`，AutoQC 侧集成测试保留在
+`unit_test/mol/mole_test.cpp`。本次解耦的构建／数值／性能证据保存在
+`tmp/mdgint-standalone-20261108/`。
+
+以下为解耦前的历史性能记录，不代表本次独立项目已复现全部历史测试。
+性能及外部参考驱动位于 `tmp/`。
 冻结的 shell-block 对照覆盖 `l=0…6`、1/9 个 bra pair、1/2 个原函数及异号收缩，
 另有紧／弥散指数、近重合和远中心，共 36 组；FP64、Extended 与 PySCF 均通过固定
 精度检查。该测试是单核部分积分批量，不能代替完整 AO 三种布局的性能结论。
@@ -191,4 +200,5 @@ worker 受控峰值为 42,880／5,824 字节；native 池、返回值和第三�
 已撤回，含不利结果的记录保留在 `tmp/md-coulomb-20261021/general-scratch-report.md`。
 构建期 Boys 表已通过完整 Runtime 重建和 23 项 GTO 测试；170,560 个系数与原构表
 逐位一致，294 组预热完整输出对照及 294 组冷调用对照均通过数值检查。
-许可与原来源文件保留在 `src/mdgint/`，共享 BLAS 的 Apache-2.0 声明见 `wick_qc.LICENSE`。
+原数值源码的 LGPL 来源声明与许可保留在 `src/mdgint/licenses/`；
+独立 Native 矩阵核的 Apache-2.0 说明亦在该目录。

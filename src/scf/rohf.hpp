@@ -20,4 +20,4 @@ class ROHF final
 };
 
 }  // namespace autoqc
-#endif
+#endif  // AUTOQC_SCF_ROHF_HPP

@@ -97,6 +97,14 @@ complex。零长度 dataset/block 合法。文件 CreateExclusive 不覆盖已�
 逻辑数组名最多 128 个 ASCII 字母/数字/下划线/短横线/点，拒绝空、`.`、`..` 和路径。
 完整 path 仍由调用方配置；安全 run 命名/登记/清理属于 ScratchSession。
 
+连续、未共轭的本地块直接借用调用方数据进行同步 HDF5 传输，保留相同的
+fragment 上限、别名预检和完成语义；不保存该指针。复数只有在标准数组表示
+与现有 wire POD 的大小及实/虚部偏移匹配、且可平凡复制时采用该路径。
+非连续视图、共轭输入及 RootStreaming 继续通过显式 pack/POD backing 转换；
+共轭可写输出仍按既有约定拒绝。
+IOPlan 仍保守预留原容量；`packed_bytes` 仅计实际拷贝，直接传输时为零，
+read/written bytes 仍计全部逻辑数据。HDF5 内部内存仍单独计费。
+
 缓存默认每 dataset 64 KiB raw chunk cache、每 file 1 MiB 固定 metadata cache、
 64 KiB sieve；多个打开的 file/dataset 分别计费。HDF5 transfer staging 请求限制为
 一个 wire element；其 background、selection、索引、句柄、MPI 和运行时内存仍属于

@@ -251,7 +251,7 @@ ScratchPath SaveSCFCheckpoint(ExecutionContext& context,
     ArrayRequire(result.Molecule().MaxMemoryBytes() <= context.MemoryLimit(),
                  ArrayErrorCode::kWorkspace);
   });
-  SCFCollectivePhase(context, [&] {
+  CollectivePhase(context, [&] {
     if (context.Rank() == 0) {
       StorageRequire(CheckpointWriteAvailable(),
                      StorageErrorCode::kUnavailable);
@@ -325,7 +325,7 @@ class SCFRestart {
         ArrayMpiTypeTag<T>(), frame.dimension, channels, io_bytes,
         energy_corrected, with_orbitals, point_definition.size()});
     context.MatchWords(point_definition);
-    SCFCollectivePhase(context, [&] {
+    CollectivePhase(context, [&] {
       ArrayRequire(channels > 0 && channels <= densities_.size(),
                    ArrayErrorCode::kShape);
       ArrayRequire(molecule.MaxMemoryBytes() <= context.MemoryLimit(),
@@ -336,7 +336,7 @@ class SCFRestart {
                                frame.layout, frame.small_component_scale),
           ArrayErrorCode::kLayout);
     });
-    SCFCollectivePhase(context, [&] {
+    CollectivePhase(context, [&] {
       if (context.Rank() == 0) {
         auto local = context.Local(context.Policy());
         ReadFrom(local, frame, path, io_bytes, energy_corrected, with_orbitals,
@@ -655,7 +655,7 @@ SCFRestart<T> LoadSCFCheckpoint(ExecutionContext& context,
   BasisDigest identity;
   bool corrected = false;
   decltype(SCFPointGroupDefinition(one_body)) definition{};
-  SCFCollectivePhase(context, [&] {
+  CollectivePhase(context, [&] {
     const auto& derived = static_cast<const Derived&>(method);
     corrected = SCFHasEnergyCorrection(derived, one_body);
     frame = method.FrameFor(one_body);
@@ -684,7 +684,7 @@ SCFRestart<typename Backend::Scalar> LoadSCFCheckpoint(
   BasisDigest identity;
   bool corrected = false;
   decltype(SCFPointGroupDefinition(method.HamiltonianModel())) definition{};
-  SCFCollectivePhase(context, [&] {
+  CollectivePhase(context, [&] {
     frame = method.Frame();
     identity = method.Identity();
     corrected = method.HasEnergyCorrection();
@@ -963,4 +963,4 @@ SCFRestart<typename Backend::Scalar> LoadSCFOrbitals(
 #endif
 
 }  // namespace autoqc
-#endif
+#endif  // AUTOQC_SCF_CHECKPOINT_HPP

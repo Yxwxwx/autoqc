@@ -28,6 +28,23 @@ static RuntimeOptions SharedNodeTestOptions() {
                        .node_memory_bytes = 512 * 1024 * 1024}};
 }
 
+TEST(ParallelMpi, PreparationPhaseCoordinatesFailureAfterLocalContext) {
+  Runtime runtime(SharedNodeTestOptions());
+  ExecutionContext context(runtime);
+  EXPECT_THROW(CollectivePhase(context,
+                               [&] {
+                                 auto local = context.Local();
+                                 EXPECT_EQ(local.Size(), 1);
+                                 if (context.Rank() == context.Size() - 1) {
+                                   throw std::bad_alloc();
+                                 }
+                               }),
+               ArrayError);
+  EXPECT_NO_THROW(CollectivePhase(context, [] {}));
+  context.Close();
+  runtime.Shutdown();
+}
+
 TEST(ParallelMpi, BorrowedHostAndPrivateCommunicatorLifetime) {
   Runtime runtime(SharedNodeTestOptions());
   EXPECT_FALSE(runtime.OwnsMpi());
@@ -923,6 +940,23 @@ TEST(Parallel, MissingMpiIsAnExplicitFailure) {
   EXPECT_THROW(Runtime(true), ArrayError);
 }
 #endif
+
+TEST(Parallel, PreparationPhaseSupportsLocalContextAndNullFacade) {
+  Runtime runtime;
+  ExecutionContext context(runtime);
+  EXPECT_NO_THROW(CollectivePhase(context, [&] {
+    auto local = context.Local();
+    EXPECT_EQ(local.Size(), 1);
+  }));
+  EXPECT_THROW(CollectivePhase(context, [] { throw std::bad_alloc(); }),
+               ArrayError);
+  EXPECT_THROW(CollectivePhase(static_cast<ExecutionContext*>(nullptr),
+                               [] { throw std::bad_alloc(); }),
+               std::bad_alloc);
+  EXPECT_NO_THROW(CollectivePhase(context, [] {}));
+  context.Close();
+  runtime.Shutdown();
+}
 
 }  // namespace autoqc
 #endif

@@ -491,4 +491,4 @@ NaturalOrbitals<T> MakeUNOs(const SCFResult<T>& result,
 }
 
 }  // namespace autoqc
-#endif
+#endif  // AUTOQC_ORBITALS_UNO_HPP

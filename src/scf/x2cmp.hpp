@@ -648,4 +648,4 @@ struct TermTraits<OneBody<ElectronSpecies, X2CMP<physical>>> {
 };
 
 }  // namespace autoqc
-#endif
+#endif  // AUTOQC_SCF_X2CMP_HPP

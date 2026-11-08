@@ -634,4 +634,4 @@ class MetricProjector {
 using NoPairMetricProjector = MetricProjector<std::complex<double>, true>;
 
 }  // namespace autoqc
-#endif
+#endif  // AUTOQC_ORBITALS_PROJECTION_HPP

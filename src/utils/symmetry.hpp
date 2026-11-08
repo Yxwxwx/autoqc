@@ -18,6 +18,7 @@
 #include "utils/einsum.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
+#include "utils/threading.hpp"
 
 #if defined(_OPENMP)
 #include <omp.h>
@@ -982,7 +983,6 @@ class SymmetryEinsumPlan {
     execute([](auto... args) { return BlasGemm(args...); });
   }
 
- private:
   static constexpr bool Has(const Labels& labels, int label) {
     return std::find(labels.begin(), labels.end(), label) != labels.end();
   }

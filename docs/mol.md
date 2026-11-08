@@ -129,6 +129,21 @@ build 不执行用户程序，run 在编译成功后执行一次并传播退出�
 缓存由 CMake 和编译器依赖机制验证；`AUTOQC_CACHE_DIR` 可指定可写位置。
 SDK、目录生成和命令行入口不依赖 Python。资源预算及冻结语义见 [allocator](allocator.md)。
 
+数值 SDK 默认在安装时准备 Clang PCH，并预编译默认 RHF/UHF 的本地和 collective
+`Run` 入口；分子、基组的 constexpr 接口与自定义 H/W/S 模板边界不变。
+`autoqc build/run` 自动调用 `autoqc_precompile_target(program)` 复用它们；普通 CMake
+消费者也可在链接 `autoqc::sdk`、`autoqc::native`、`autoqc::gto` 后调用该函数。
+`AUTOQC_BUILD_PCH` / `AUTOQC_BUILD_PRECOMPILED_SCF` 控制 SDK 的构建与安装成本。
+消费者可用 CMake 选项或 CLI 环境变量 `AUTOQC_USE_PCH=OFF`、
+`AUTOQC_USE_PRECOMPILED_SCF=OFF` 独立关闭两项。
+
+两项加速仅用于相同编译器、全局编译选项和构建类型；迁移安装前缀后均自动停用，
+避免预编译实现保留旧基组路径。重新安装可在新前缀生成加速文件。
+有额外 target 编译选项，或在源码包含头文件前设置配置宏的输入，应关闭 PCH；更改影响
+ABI/实现的宏时同时关闭预编译 SCF。未预编译的 Hamiltonian/方法继续正常实例化。
+PCH 不支持交叉编译或多配置生成器；不兼容时保留普通头文件路径。
+
+
 综合测试见 `unit_test/mol/mole_test.cpp`，覆盖解析、constexpr 布局、fluent/低层构建、
 单位、混合基组、ghost/Gaussian 核、输入所有权、失败释放及可选积分后端。
 

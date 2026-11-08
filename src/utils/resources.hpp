@@ -295,4 +295,4 @@ inline DefaultResourceLease AcquireDefaultResources() {
 }
 
 }  // namespace autoqc
-#endif
+#endif  // AUTOQC_RESOURCES_HPP

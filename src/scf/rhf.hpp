@@ -40,8 +40,6 @@ class RHF final
   }
 };
 
-struct SFX2C1ePolicy;
-
 // A single complex spatial orbital set with occupation two, still restricted.
 class ComplexRHF final
     : public SCFReferenceDriver<ComplexRHF, RhfWaveFunction, SpatialAo,
@@ -62,5 +60,14 @@ class ComplexRHF final
   using RealToComplexOrbitals = SCFRealToComplexOrbitals<false>;
 };
 
-}  // namespace autoqc
+#if defined(AUTOQC_PRECOMPILED_SCF)
+// Only the default Hamiltonian is precompiled; custom models stay templates.
+extern template SCFResult<double> HartreeFock<RHF, double>::Run<
+    NonrelativisticOneBody>(const NonrelativisticOneBody&) const;
+extern template SCFResult<double>
+HartreeFock<RHF, double>::Run<NonrelativisticOneBody>(
+    ExecutionContext&, const NonrelativisticOneBody&) const;
 #endif
+
+}  // namespace autoqc
+#endif  // AUTOQC_SCF_RHF_HPP

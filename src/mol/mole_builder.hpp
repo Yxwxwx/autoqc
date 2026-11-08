@@ -257,9 +257,9 @@ class MoleOwner {
   // allocated; both limits exclude the declared external capacity until reset.
   auto ReserveExternalBytes(std::size_t bytes) const {
     auto process = resources_->ReserveBytes(bytes);
-    ArrayRequire(bool(process), ArrayErrorCode::kWorkspace);
+    ArrayRequire(static_cast<bool>(process), ArrayErrorCode::kWorkspace);
     auto molecular = budget_.ReserveBytes(bytes);
-    ArrayRequire(bool(molecular), ArrayErrorCode::kWorkspace);
+    ArrayRequire(static_cast<bool>(molecular), ArrayErrorCode::kWorkspace);
     return std::pair{std::move(process).Value(), std::move(molecular).Value()};
   }
 
@@ -428,4 +428,4 @@ inline Mole Mole::WithGeometry(std::span<const NuclearCenter> centers,
 }
 
 }  // namespace autoqc
-#endif
+#endif  // AUTOQC_MOLE_BUILDER_HPP

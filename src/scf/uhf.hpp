@@ -14,8 +14,6 @@
 
 namespace autoqc {
 
-struct SFX2C1ePolicy;
-
 class UHF final
     : public SCFReferenceDriver<UHF, UhfWaveFunction, SpatialAo, double> {
  public:
@@ -38,5 +36,14 @@ class UHF final
   }
 };
 
-}  // namespace autoqc
+#if defined(AUTOQC_PRECOMPILED_SCF)
+// Only the default Hamiltonian is precompiled; custom models stay templates.
+extern template SCFResult<double> HartreeFock<UHF, double>::Run<
+    NonrelativisticOneBody>(const NonrelativisticOneBody&) const;
+extern template SCFResult<double>
+HartreeFock<UHF, double>::Run<NonrelativisticOneBody>(
+    ExecutionContext&, const NonrelativisticOneBody&) const;
 #endif
+
+}  // namespace autoqc
+#endif  // AUTOQC_SCF_UHF_HPP

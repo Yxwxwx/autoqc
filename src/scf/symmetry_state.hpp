@@ -177,15 +177,17 @@ auto SCFDoubleGroupOrbitalIdentity(std::size_t n, std::size_t rank,
                                    const Occupation& occupation,
                                    std::span<const std::uint64_t> definition,
                                    const Labels& label) {
-  ArrayRequire(definition.size() >= SCFPointGroupStorage::kDimension,
-               ArrayErrorCode::kShape);
+  ArrayRequire(
+      definition.size() >= std::to_underlying(SCFPointGroupWord::kDimension),
+      ArrayErrorCode::kShape);
   BasisHash hash;
   hash.Text("autoqc-double-group-orbitals-v1");
   for (auto word :
        SCFPointGroupOrbitalIdentity(n, 1, rank, coefficients, occupation)) {
     hash.Word(word);
   }
-  for (auto word : definition.first(SCFPointGroupStorage::kDimension)) {
+  for (auto word :
+       definition.first(std::to_underlying(SCFPointGroupWord::kDimension))) {
     hash.Word(word);
   }
   for (std::size_t j = 0; j < n; ++j) {
@@ -235,10 +237,13 @@ class SCFPointGroupStateView {
                 SCFPointGroupStorage::Words(frame.dimension, channels) &&
             SCFPointGroupStorage::ValidMagic(words[0]) &&
             words[1] <= static_cast<std::uint64_t>(PointGroup::kD2h) &&
-            words[SCFPointGroupStorage::kDimension] == frame.dimension &&
-            words[SCFPointGroupStorage::kChannels] == channels &&
-            words[SCFPointGroupStorage::kRank] == rank && rank > 0 &&
-            rank <= frame.dimension && channels > 0 && channels <= 2,
+            words[std::to_underlying(SCFPointGroupWord::kDimension)] ==
+                frame.dimension &&
+            words[std::to_underlying(SCFPointGroupWord::kChannels)] ==
+                channels &&
+            words[std::to_underlying(SCFPointGroupWord::kRank)] == rank &&
+            rank > 0 && rank <= frame.dimension && channels > 0 &&
+            channels <= 2,
         ArrayErrorCode::kLayout);
     if (IsDoubleGroup()) {
       ValidateDoubleMetadata();
@@ -371,11 +376,13 @@ class SCFPointGroupStateView {
   }
   std::size_t Rank() const {
     Require();
-    return static_cast<std::size_t>(words_[SCFPointGroupStorage::kRank]);
+    return static_cast<std::size_t>(
+        words_[std::to_underlying(SCFPointGroupWord::kRank)]);
   }
   std::size_t Channels() const {
     Require();
-    return static_cast<std::size_t>(words_[SCFPointGroupStorage::kChannels]);
+    return static_cast<std::size_t>(
+        words_[std::to_underlying(SCFPointGroupWord::kChannels)]);
   }
   std::span<const std::uint64_t> Irreps(std::size_t channel) const {
     ArrayRequire(!IsDoubleGroup(), ArrayErrorCode::kLayout);
@@ -386,7 +393,8 @@ class SCFPointGroupStateView {
   }
   std::span<const std::uint64_t, 4> OrbitalIdentity() const {
     Require();
-    return words_.subspan<SCFPointGroupStorage::kOrbitalIdentity, 4>();
+    return words_
+        .subspan<std::to_underlying(SCFPointGroupWord::kOrbitalIdentity), 4>();
   }
   PointGroupSCFRequest Request() const {
     Require();
@@ -410,11 +418,13 @@ class SCFPointGroupStateView {
   }
   void RequireDefinition(std::span<const std::uint64_t> definition) const {
     Require();
-    ArrayRequire(definition.size() == SCFPointGroupStorage::kHeaderWords &&
-                     std::ranges::equal(
-                         words_.first(SCFPointGroupStorage::kDimension),
-                         definition.first(SCFPointGroupStorage::kDimension)),
-                 ArrayErrorCode::kLayout);
+    ArrayRequire(
+        definition.size() == SCFPointGroupStorage::kHeaderWords &&
+            std::ranges::equal(
+                words_.first(std::to_underlying(SCFPointGroupWord::kDimension)),
+                definition.first(
+                    std::to_underlying(SCFPointGroupWord::kDimension))),
+        ArrayErrorCode::kLayout);
   }
   template <class Coefficients, class Occupation>
   void ValidateOrbitals(const Mole& molecule, const Coefficients& coefficients,
@@ -514,8 +524,9 @@ class SCFPointGroupStateView {
               : SCFDoubleGroupPackDefinition<group>(request);
       ArrayRequire(
           std::ranges::equal(
-              words_.first(SCFPointGroupStorage::kDimension),
-              std::span(expected).first(SCFPointGroupStorage::kDimension)),
+              words_.first(std::to_underlying(SCFPointGroupWord::kDimension)),
+              std::span(expected).first(
+                  std::to_underlying(SCFPointGroupWord::kDimension))),
           ArrayErrorCode::kLayout);
       std::array<std::size_t, G::kIrrepCount> counts{};
       std::size_t active = 0;
@@ -1018,7 +1029,7 @@ SCFResult<std::complex<double>> SCFRestrictDoubleGroupReference(
           words[SCFPointGroupStorage::kHeaderWords + j] =
               SCFEncodeDoubleGroupLabel(labels[j], snapshot.Active(root));
         }
-        words[SCFPointGroupStorage::kRank] = rank;
+        words[std::to_underlying(SCFPointGroupWord::kRank)] = rank;
         const auto digest = SCFDoubleGroupOrbitalIdentity(
             frame.dimension, rank,
             [&](std::size_t) { return state.Coefficients(0).AsConst(); },
@@ -1028,7 +1039,8 @@ SCFResult<std::complex<double>> SCFRestrictDoubleGroupReference(
               return words[SCFPointGroupStorage::kHeaderWords + j];
             });
         std::ranges::copy(
-            digest, words.begin() + SCFPointGroupStorage::kOrbitalIdentity);
+            digest, words.begin() + std::to_underlying(
+                                        SCFPointGroupWord::kOrbitalIdentity));
         SCFValidateTransportedReference(molecule, identity, overlap, hcore,
                                         state, report, words);
       },
@@ -1083,7 +1095,7 @@ SCFResult<T> SCFRestrictSymmetryReference(const Mole& molecule, AOFrame frame,
           std::ranges::copy(source.Energies(h),
                             state.energies.begin() + h * frame.dimension);
         }
-        words[SCFPointGroupStorage::kRank] = report.rank;
+        words[std::to_underlying(SCFPointGroupWord::kRank)] = report.rank;
         SCFVisitPointGroup(snapshot.Group(), [&]<PointGroup parent>() {
           SCFVisitPointGroup(
               static_cast<PointGroup>(to[1]), [&]<PointGroup child>() {
@@ -1104,7 +1116,8 @@ SCFResult<T> SCFRestrictSymmetryReference(const Mole& molecule, AOFrame frame,
               return state.occupations[h * frame.dimension + j];
             });
         std::ranges::copy(
-            digest, words.begin() + SCFPointGroupStorage::kOrbitalIdentity);
+            digest, words.begin() + std::to_underlying(
+                                        SCFPointGroupWord::kOrbitalIdentity));
         SCFValidateTransportedReference(molecule, identity, overlap, hcore,
                                         state, report, words);
       },

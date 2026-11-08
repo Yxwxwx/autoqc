@@ -10,7 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <memory_resource>
+#include <new>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -30,6 +30,7 @@
 #include "utils/resources.hpp"
 #include "utils/simd.hpp"
 #include "utils/symmetry.hpp"
+#include "utils/threading.hpp"
 #include "utils/timer.hpp"
 
 namespace autoqc {
@@ -683,6 +684,10 @@ class JKWorkspace {
     struct Restore {
       JKWorkspace& work;
       std::size_t rhs;
+      Restore(JKWorkspace& workspace, std::size_t size)
+          : work(workspace), rhs(size) {}
+      Restore(const Restore&) = delete;
+      Restore& operator=(const Restore&) = delete;
       ~Restore() {
         work.rhs_ = rhs;
         work.shape_[2] = rhs;
@@ -1576,7 +1581,6 @@ class JKWorkspace {
     return {batches, count};
   }
 
- private:
   template <std::size_t count>
   void MirrorJ() {
     const auto j = Values(1);
@@ -1585,65 +1589,6 @@ class JKWorkspace {
       for (std::size_t q = 0; q < p; ++q) {
         for (std::size_t h = 0; h < lanes; ++h) {
           j[(q * n + p) * lanes + h] = j[(p * n + q) * lanes + h];
-        }
-      }
-    }
-  }
-  template <std::size_t step, class Load, class Store>
-  static void ContractSpinorPanel(const A* matrix,
-                                  std::span<const std::size_t> shape,
-                                  std::array<std::size_t, 2> rows,
-                                  std::array<std::size_t, 2> cols,
-                                  std::array<std::size_t, 2> free,
-                                  std::array<std::size_t, 2> sum, T* packed,
-                                  T* result, Load&& load, Store&& store) {
-    const auto stride = shape[cols[0]] * shape[cols[1]];
-    const bool transpose = free[0] != rows[0] && free[0] != rows[1];
-    if (transpose) {
-      std::swap(rows, cols);
-    }
-    const auto m = shape[rows[0]] * shape[rows[1]],
-               k = shape[cols[0]] * shape[cols[1]];
-    for (std::size_t i = 0; i < shape[cols[0]]; ++i) {
-      for (std::size_t j = 0; j < shape[cols[1]]; ++j) {
-        packed[step * (i * shape[cols[1]] + j)] =
-            load(cols, i, j, sum[0] != cols[0]);
-      }
-    }
-    ArrayRequire(
-        BlasGemm(transpose ? BlasOperation::kTranspose : BlasOperation::kNone,
-                 BlasOperation::kNone, m, 1, k, T{1}, matrix, stride, packed,
-                 step, T{}, result, step),
-        ArrayErrorCode::kBackend);
-    for (std::size_t i = 0; i < shape[rows[0]]; ++i) {
-      for (std::size_t j = 0; j < shape[rows[1]]; ++j) {
-        store(rows, i, j, free[0] != rows[0],
-              result[step * (i * shape[rows[1]] + j)]);
-      }
-    }
-  }
-  static void PermuteSpinorPanel(const A* block,
-                                 std::span<const std::size_t> shape,
-                                 std::size_t family, A* scratch) {
-    if (family) {
-      for (std::size_t i = 0; i < shape[0]; ++i) {
-        for (std::size_t k = 0; k < shape[2]; ++k) {
-          for (std::size_t j = 0; j < shape[1]; ++j) {
-            const auto offset = ((i * shape[1] + j) * shape[2] + k) * shape[3];
-            std::copy_n(block + offset, shape[3], scratch);
-            scratch += shape[3];
-          }
-        }
-      }
-    } else {
-      for (std::size_t i = 0; i < shape[0]; ++i) {
-        for (std::size_t l = 0; l < shape[3]; ++l) {
-          for (std::size_t j = 0; j < shape[1]; ++j) {
-            const auto offset = (i * shape[1] + j) * shape[2] * shape[3] + l;
-            for (std::size_t k = 0; k < shape[2]; ++k) {
-              *scratch++ = block[offset + k * shape[3]];
-            }
-          }
         }
       }
     }
@@ -1740,7 +1685,7 @@ class JKWorkspace {
       const auto lane = coupled && exchange ? 1UZ : 0UZ;
       const auto density = Values(0, target.values.Span());
       auto output = Values(exchange ? 2 : 1, target.values.Span());
-      ContractSpinorPanel<lanes>(
+      ContractPairPanelInto<lanes>(
           matrix, shape, rows, cols, free, sum, packed, result,
           [&](auto axes, auto i, auto j, bool swap) {
             const auto [index, phase] = pair(axes, i, j, mask, swap);
@@ -1778,7 +1723,8 @@ class JKWorkspace {
       for (std::size_t family = 0; family < 2; ++family) {
         const std::array rows{0UZ, family ? 2UZ : 3UZ},
             cols{1UZ, family ? 3UZ : 2UZ};
-        PermuteSpinorPanel(worker.block.Data(), shape, family, scratch.data());
+        PermutePairPanelInto(worker.block.Data(), shape, family,
+                             scratch.data());
         for (std::size_t t = 0; t < spinor_orbit_; ++t) {
           if ((t == 0 || extra[t]) &&
               (((t & 3) == 1 || (t & 3) == 2) == (family == 1))) {
@@ -2635,4 +2581,4 @@ void WithJK(const Mole& molecule, GtoRequest request,
 }
 
 }  // namespace autoqc
-#endif
+#endif  // AUTOQC_SCF_JK_HPP

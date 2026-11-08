@@ -636,4 +636,4 @@ inline MoleFragment MakeFragment(const Mole& molecule,
 }
 
 }  // namespace autoqc
-#endif
+#endif  // AUTOQC_MOL_SELECTION_HPP

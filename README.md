@@ -1,7 +1,8 @@
 # autoqc
 
-C++23 量子化学基础库，尚未实现完整的电子结构方法。
-主库采用头文件实现；mdgint 独立编译，运行时 SIMD 和可选 AD 保留隔离编译。
+C++23 量子化学计算库，面向 CPU 和相对论 Hartree–Fock 计算。
+主库采用头文件实现；默认数值 SDK 预编译常用 RHF/UHF 并准备 Clang PCH。
+mdgint、运行时 SIMD 和可选 AD 保留隔离编译。
 
 ## 功能
 
@@ -10,7 +11,8 @@ C++23 量子化学基础库，尚未实现完整的电子结构方法。
   OpenMP、可选 MPI 和 HDF5 scratch/checkpoint。
 - `src/mol/`：分子、基组、编译期 AO 尺寸查询及 AO 积分接口。
 - `src/scf/`：HF、相对论模型及 [H/W/S 组合](docs/scf_modularity.md)，
-  包括普通有限群 NR SCF 及其对称标签 checkpoint；完整迁移仍在进行。
+  包括普通有限群 NR SCF 及其对称标签 checkpoint；支持范围见技术文档。
+- `src/ao2mo/`：[AO→MO 变换](docs/ao2mo.md)，支持内存计算和 HDF5 分块写盘。
 - `src/mdgint/`：独立积分模块，支持 Cartesian、球谐和 spinor 积分；
   项目还提供可选 libcint 后端。
 
@@ -18,7 +20,7 @@ C++23 量子化学基础库，尚未实现完整的电子结构方法。
 
 - C++23 编译器（主工具链 Clang/LLVM 21.1.8）、CMake 3.28+、Ninja。
 - xsimd 14.3.0；测试使用 GoogleTest。
-- 按功能启用 LLVM libomp、MPI、HDF5、MKL LP64 或 OpenBLAS；mdgint 使用 MKL。
+- 按功能启用 LLVM libomp、MPI、HDF5、MKL LP64 或 OpenBLAS；mdgint 默认 MKL，可选 OpenBLAS／Native。
 - 普通 C++ SDK 和 CLI 不依赖 Python。默认开启 KR（zquatev，需 MKL LP64），
   默认关闭 libcint；开启相应选项后，CMake 从 Git 获取固定版本并用项目工具链编译。
 

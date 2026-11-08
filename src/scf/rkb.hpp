@@ -11,7 +11,6 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
-#include <memory_resource>
 #include <new>
 #include <optional>
 #include <span>
@@ -25,9 +24,13 @@
 #include "mol/mole.hpp"
 #include "scf/jk.hpp"
 #include "utils/allocator.hpp"
+#include "utils/blas.hpp"
 #include "utils/einsum.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
+#include "utils/resources.hpp"
+#include "utils/symmetry.hpp"
+#include "utils/threading.hpp"
 #include "utils/timer.hpp"
 
 namespace autoqc {
@@ -621,11 +624,11 @@ class RkbJKWorkspace {
   TaskLayout Tasks(DiracCoulombLevel level) const;
   bool ActiveTerm(std::size_t i, DiracCoulombLevel level) const {
     const auto [a, b, c, d] = plan_.Contraction(i).components;
-    return !((level == DiracCoulombLevel::kLLLL && i != 0) ||
-             (level == DiracCoulombLevel::kSSLL &&
-              ((a == 1 && b == 1 && c == 1 && d == 1) ||
-               (a != b && plan_.Options().with_ssss &&
-                plan_.Options().interaction == DiracInteraction::kBreit))));
+    return (level != DiracCoulombLevel::kLLLL || i == 0) &&
+           (level != DiracCoulombLevel::kSSLL ||
+            ((a != 1 || b != 1 || c != 1 || d != 1) &&
+             (a == b || !plan_.Options().with_ssss ||
+              plan_.Options().interaction != DiracInteraction::kBreit)));
   }
   static bool PauliEligible(const RkbJKPlan& plan, ExecutionContext* context) {
     const auto request = plan.Kernel(0).Integrals().Request();
@@ -1190,10 +1193,9 @@ struct RkbJKWorkspace::Pauli {
       // all four components, with Pauli factors on the matching side.
       ArrayRequire(
           BlasGemm(transpose ? BlasOperation::kTranspose : BlasOperation::kNone,
-                   BlasOperation::kNone, m * (transpose ? 1 : 4), 2 * lanes,
-                   k * (transpose ? 4 : 1), plan_.Contraction(1).factor, matrix,
-                   stride, reinterpret_cast<const double*>(packed), 2 * lanes,
-                   0., reinterpret_cast<double*>(result), 2 * lanes),
+                   BlasOperation::kNone, m * (transpose ? 1 : 4), lanes,
+                   k * (transpose ? 4 : 1), C{plan_.Contraction(1).factor},
+                   matrix, stride, packed, lanes, C{}, result, lanes),
           ArrayErrorCode::kBackend);
       auto* output = worker.jk.Data() + (exchange ? square_ : 0);
       for (std::size_t i = 0; i < shape[rows[0]]; ++i) {
@@ -1252,9 +1254,8 @@ struct RkbJKWorkspace::Pauli {
         const std::array rows{0UZ, family ? 2UZ : 3UZ},
             cols{1UZ, family ? 3UZ : 2UZ};
         for (std::size_t component = 0; component < 4; ++component) {
-          JKWorkspace<double>::PermuteSpinorPanel(raw + component * cells,
-                                                  shape, family,
-                                                  scratch + component * cells);
+          PermutePairPanelInto(raw + component * cells, shape, family,
+                               scratch + component * cells);
         }
         for (std::size_t t = 0; t < 4; ++t) {
           if (keep[t] && ((t == 1 || t == 2) == (family == 1))) {
@@ -1383,18 +1384,19 @@ struct RkbJKWorkspace::Pauli {
             std::array<std::size_t, 2> input_slots,
             std::array<std::size_t, 2> output_slots, bool exchange) {
           auto* output = worker.jk.Data() + (exchange ? square_ : 0);
-          JKWorkspace<C>::ContractSpinorPanel<1>(
+          ContractPairPanelInto<1>(
               block, size, rows, cols, free, sum, packed, result,
               [&](auto axes, auto i, auto j, bool swap) {
                 const auto [index, phase] = pair(axes, i, j, mask, swap);
-                return double(phase) *
+                return static_cast<double>(phase) *
                        density[(index[0] + input_slots[0] * half) * full_ +
                                index[1] + input_slots[1] * half];
               },
               [&](auto axes, auto i, auto j, bool swap, C value) {
                 const auto [index, phase] = pair(axes, i, j, mask, swap);
                 output[(index[0] + output_slots[0] * half) * full_ + index[1] +
-                       output_slots[1] * half] += double(phase) * value;
+                       output_slots[1] * half] +=
+                    static_cast<double>(phase) * value;
               });
         };
     const auto apply = [&](const C* block, std::array<std::size_t, 2> rows,
@@ -1427,7 +1429,7 @@ struct RkbJKWorkspace::Pauli {
     for (std::size_t family = 0; family < 2; ++family) {
       const std::array rows{0UZ, family ? 2UZ : 3UZ},
           cols{1UZ, family ? 3UZ : 2UZ};
-      JKWorkspace<C>::PermuteSpinorPanel(matrix, size, family, scratch);
+      PermutePairPanelInto(matrix, size, family, scratch);
       for (std::size_t t = 0; t < (ssss ? 8U : 4U); ++t) {
         if (keep[t] && (((t & 3) == 1 || (t & 3) == 2) == (family == 1))) {
           apply(scratch, rows, cols, t, true);
@@ -1543,7 +1545,7 @@ inline std::size_t RkbJKWorkspace::TaskBatches(JKTaskRange range,
 inline BasisDigest RkbJKWorkspace::DirectTaskIdentity() const {
   BasisHash hash;
   hash.Text("autoqc-rkb-jk-tasks-v1");
-  hash.Word(bool(pauli_));
+  hash.Word(static_cast<bool>(pauli_));
   hash.Word(pauli_ && pauli_->HasSSSSCache());
   for (std::size_t i = 0; i < plan_.TermCount(); ++i) {
     for (auto byte : bindings_[i]->DirectTaskIdentity()) {
@@ -2044,4 +2046,4 @@ void WithJK(const Mole& molecule, GtoRequest request, JKAlgorithm algorithm,
 using RkbMOIntegralWorkspace = SpinorMOIntegralWorkspace<RkbJKPlan>;
 
 }  // namespace autoqc
-#endif
+#endif  // AUTOQC_SCF_RKB_HPP

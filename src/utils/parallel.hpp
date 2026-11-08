@@ -1019,6 +1019,36 @@ class ExecutionContext {
 #endif
 };
 
+// Local preparation may itself enter a local-only GTO context. Coordinate
+// after it returns, without marking the shared Runtime as inside Validate.
+template <class Work>
+void CollectivePhase(ExecutionContext& context, Work&& work) {
+  auto code = ArrayErrorCode::kBackend;
+  bool valid = true;
+  try {
+    std::forward<Work>(work)();
+  } catch (const ArrayError& error) {
+    valid = false;
+    code = error.Code();
+  } catch (const std::bad_alloc&) {
+    valid = false;
+    code = ArrayErrorCode::kWorkspace;
+  } catch (...) {
+    valid = false;
+  }
+  context.Require(valid, code);
+}
+
+// Shared orchestration also serves the original local facade.
+template <class Work>
+void CollectivePhase(ExecutionContext* context, Work&& work) {
+  if (context) {
+    CollectivePhase(*context, std::forward<Work>(work));
+  } else {
+    std::forward<Work>(work)();
+  }
+}
+
 #if defined(AUTOQC_USE_MPI)
 using MpiArrayContext = ExecutionContext;
 

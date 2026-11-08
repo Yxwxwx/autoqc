@@ -24,36 +24,6 @@
 
 namespace autoqc {
 
-// Local preparation may itself enter a local-only GTO context. Coordinate
-// after it returns, without marking the shared Runtime as inside Validate.
-template <class Work>
-void SCFCollectivePhase(ExecutionContext& context, Work&& work) {
-  auto code = ArrayErrorCode::kBackend;
-  bool valid = true;
-  try {
-    std::forward<Work>(work)();
-  } catch (const ArrayError& error) {
-    valid = false;
-    code = error.Code();
-  } catch (const std::bad_alloc&) {
-    valid = false;
-    code = ArrayErrorCode::kWorkspace;
-  } catch (...) {
-    valid = false;
-  }
-  context.Require(valid, code);
-}
-
-// Shared orchestration also serves the original local facade.
-template <class Work>
-void SCFCollectivePhase(ExecutionContext* context, Work&& work) {
-  if (context) {
-    SCFCollectivePhase(*context, std::forward<Work>(work));
-  } else {
-    std::forward<Work>(work)();
-  }
-}
-
 // Versioned fields, never padding or a byte image of a C++ report.
 inline auto SCFReportFields(SCFReport& r) {
   return std::tie(
@@ -142,6 +112,21 @@ struct SCFReportWireFor {
 };
 
 using SCFReportWire = SCFReportWireFor<SCFReport>;
+
+// Schema 2 has a fixed four-RHS capacity, independent of the JK backend.
+enum class SCFJKHeaderWord : std::uint8_t {
+  kSchema,
+  kSequence,
+  kOpcode,
+  kRepresentation,
+  kRightHandSides,
+  kElements,
+  kFlags,
+  kSymmetry,
+  kVersion = 11,
+  kLevel = 15,
+  kSize
+};
 
 // One collective service phase. Root runs the existing local SCF iterator;
 // peers only build partial JK. The caller prepares the same local JK plan on
@@ -251,7 +236,8 @@ class SCFJKService {
           } catch (...) {
           }
           Header(Opcode::kFail);
-          header_[kFlags] = static_cast<std::uint64_t>(code);
+          header_[std::to_underlying(kFlags)] =
+              static_cast<std::uint64_t>(code);
           Exchange();
         }
         throw;
@@ -319,15 +305,15 @@ class SCFJKService {
       }
     }
     Header(Opcode::kBuildJK);
-    header_[kFlags] = (with_j ? 1 : 0) | (with_k ? 2 : 0);
+    header_[std::to_underlying(kFlags)] = (with_j ? 1 : 0) | (with_k ? 2 : 0);
     if constexpr (!std::same_as<Level, std::nullptr_t>) {
-      header_[kLevel] = static_cast<std::uint64_t>(level);
+      header_[std::to_underlying(kLevel)] = static_cast<std::uint64_t>(level);
     }
     for (std::size_t h = 0; h < rhs_; ++h) {
       CopyInto(densities[h].matrix, Matrix(0, h));
-      header_[kSymmetry + h] =
+      header_[std::to_underlying(kSymmetry) + h] =
           static_cast<std::uint64_t>(densities[h].symmetry);
-      header_[kVersion + h] = densities[h].version;
+      header_[std::to_underlying(kVersion) + h] = densities[h].version;
     }
     Exchange();
     auto report = Request();
@@ -357,9 +343,15 @@ class SCFJKService {
     kFinished,
     kFailed
   };
-  static constexpr std::size_t kMaxRHS = 4, kFlags = 6, kSymmetry = 7,
-                               kVersion = kSymmetry + kMaxRHS,
-                               kLevel = kVersion + kMaxRHS;
+  using enum SCFJKHeaderWord;
+  static constexpr std::size_t kMaxRHS =
+      std::to_underlying(kVersion) - std::to_underlying(kSymmetry);
+  // Schema 2 is also consumed by already compiled ranks.
+  static_assert(std::to_underlying(kFlags) == 6 &&
+                std::to_underlying(kSymmetry) == 7 &&
+                std::to_underlying(kVersion) == 11 &&
+                std::to_underlying(kLevel) == 15 &&
+                std::to_underlying(kSize) == 16);
   static constexpr std::size_t kStages = [] {
     if constexpr (std::same_as<Level, std::nullptr_t>) {
       return 1UZ;
@@ -421,14 +413,15 @@ class SCFJKService {
   }
   Level RequestLevel() const {
     if constexpr (std::same_as<Level, std::nullptr_t>) {
-      ArrayRequire(header_[kLevel] == 0, ArrayErrorCode::kCommunication);
+      ArrayRequire(header_[std::to_underlying(kLevel)] == 0,
+                   ArrayErrorCode::kCommunication);
       return nullptr;
     } else {
       static_assert(std::is_enum_v<Level>);
-      ArrayRequire(
-          std::in_range<std::underlying_type_t<Level>>(header_[kLevel]),
-          ArrayErrorCode::kCommunication);
-      return static_cast<Level>(header_[kLevel]);
+      ArrayRequire(std::in_range<std::underlying_type_t<Level>>(
+                       header_[std::to_underlying(kLevel)]),
+                   ArrayErrorCode::kCommunication);
+      return static_cast<Level>(header_[std::to_underlying(kLevel)]);
     }
   }
   NDArray<T, 2> Matrix(std::size_t part, std::size_t h) {
@@ -452,34 +445,43 @@ class SCFJKService {
       context_.Broadcast(std::span(header_), 0);
       context_.Validate([&] {
         ArrayRequire(
-            header_[0] == 2 && header_[1] == sequence_ &&
-                header_[2] <= static_cast<std::uint64_t>(Opcode::kFail) &&
-                header_[3] ==
+            header_[std::to_underlying(kSchema)] == 2 &&
+                header_[std::to_underlying(kSequence)] == sequence_ &&
+                header_[std::to_underlying(kOpcode)] <=
+                    static_cast<std::uint64_t>(Opcode::kFail) &&
+                header_[std::to_underlying(kRepresentation)] ==
                     static_cast<std::uint64_t>(frame_.representation) &&
-                header_[4] == rhs_ && header_[5] == count_,
+                header_[std::to_underlying(kRightHandSides)] == rhs_ &&
+                header_[std::to_underlying(kElements)] == count_,
             ArrayErrorCode::kCommunication);
-        if (static_cast<Opcode>(header_[2]) == Opcode::kBuildJK) {
-          ArrayRequire(header_[kFlags] > 0 && header_[kFlags] <= 3,
+        if (static_cast<Opcode>(header_[std::to_underlying(kOpcode)]) ==
+            Opcode::kBuildJK) {
+          ArrayRequire(header_[std::to_underlying(kFlags)] > 0 &&
+                           header_[std::to_underlying(kFlags)] <= 3,
                        ArrayErrorCode::kCommunication);
           ArrayRequire(local_.DirectTaskIdentity() == identity_,
                        ArrayErrorCode::kLayout);
           Select(RequestLevel());
           for (std::size_t h = 0; h < rhs_; ++h) {
             ArrayRequire(
-                header_[kSymmetry + h] <=
+                header_[std::to_underlying(kSymmetry) + h] <=
                     static_cast<std::uint64_t>(DensitySymmetry::kHermitian),
                 ArrayErrorCode::kCommunication);
           }
-        } else if (static_cast<Opcode>(header_[2]) == Opcode::kFail) {
-          ArrayRequire(header_[kFlags] <= static_cast<std::uint64_t>(
-                                              ArrayErrorCode::kTopology),
-                       ArrayErrorCode::kCommunication);
+        } else if (static_cast<Opcode>(header_[std::to_underlying(kOpcode)]) ==
+                   Opcode::kFail) {
+          ArrayRequire(
+              header_[std::to_underlying(kFlags)] <=
+                  static_cast<std::uint64_t>(ArrayErrorCode::kTopology),
+              ArrayErrorCode::kCommunication);
         }
       });
       ++sequence_;
-      const auto opcode = static_cast<Opcode>(header_[2]);
+      const auto opcode =
+          static_cast<Opcode>(header_[std::to_underlying(kOpcode)]);
       if (opcode == Opcode::kFail) {
-        throw ArrayError(static_cast<ArrayErrorCode>(header_[kFlags]));
+        throw ArrayError(
+            static_cast<ArrayErrorCode>(header_[std::to_underlying(kFlags)]));
       }
       if (opcode == Opcode::kFinish) {
         state_ = State::kFinished;
@@ -492,11 +494,12 @@ class SCFJKService {
   }
   JKReport Request() {
     try {
-      const bool with_j = header_[kFlags] & 1, with_k = header_[kFlags] & 2;
+      const bool with_j = header_[std::to_underlying(kFlags)] & 1,
+                 with_k = header_[std::to_underlying(kFlags)] & 2;
       for (std::size_t h = 0; h < rhs_; ++h) {
-        densities_[h].symmetry =
-            static_cast<DensitySymmetry>(header_[kSymmetry + h]);
-        densities_[h].version = header_[kVersion + h];
+        densities_[h].symmetry = static_cast<DensitySymmetry>(
+            header_[std::to_underlying(kSymmetry) + h]);
+        densities_[h].version = header_[std::to_underlying(kVersion) + h];
       }
       context_.Broadcast(values_.Span().first(count_), 0);
       JKReport report;
@@ -540,7 +543,7 @@ class SCFJKService {
   std::array<Partition, kStages> partitions_{};
   std::array<DensityView<T>, kMaxRHS> densities_;
   std::array<JKOutput<T>, kMaxRHS> outputs_;
-  std::array<std::uint64_t, kLevel + 1> header_{};
+  std::array<std::uint64_t, std::to_underlying(kSize)> header_{};
   BasisDigest identity_{};
   std::uint64_t sequence_ = 0;
   double compute_seconds_ = 0;

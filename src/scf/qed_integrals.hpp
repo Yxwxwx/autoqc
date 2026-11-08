@@ -380,4 +380,4 @@ inline AOFrame QEDOneBodyInto(
   return frame;
 }
 }  // namespace autoqc
-#endif
+#endif  // AUTOQC_SCF_QED_INTEGRALS_HPP

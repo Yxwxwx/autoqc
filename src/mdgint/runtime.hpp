@@ -1,5 +1,5 @@
-#ifndef AUTOQC_MDGINT_SRC_RUNTIME_HPP
-#define AUTOQC_MDGINT_SRC_RUNTIME_HPP
+#ifndef MDGINT_RUNTIME_HPP
+#define MDGINT_RUNTIME_HPP
 
 #include <algorithm>
 #include <array>
