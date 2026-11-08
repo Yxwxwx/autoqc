@@ -837,7 +837,7 @@ inline void GtoEngine::ComputeBlocks(std::span<const MoleView> current,
                             axis < 2 ? 1 : bra_count);
       }
 #ifdef AUTOQC_MD_RUNTIME
-      const bool vector_pairs = SimdRuntimeIsa() != SimdIsa::kBaseline;
+      const bool vector_pairs = mdgint::SimdWidth() != 0;
 #elif defined(AUTOQC_MD_AVX2) || defined(AUTOQC_MD_AVX512)
       constexpr bool vector_pairs = true;
 #else

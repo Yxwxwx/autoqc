@@ -3256,6 +3256,22 @@ extern "C" const mdgint::IntegralKernelTable* MdgintBaseline();
 extern "C" const mdgint::IntegralKernelTable* MdgintAvx2();
 extern "C" const mdgint::IntegralKernelTable* MdgintAvx512();
 
+static std::size_t LastMdgintIsa() {
+  static const std::size_t isa = [] {
+    __builtin_cpu_init();
+    if (!(__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"))) {
+      return std::size_t{0};
+    }
+    return __builtin_cpu_supports("avx512f") &&
+                   __builtin_cpu_supports("avx512cd") &&
+                   __builtin_cpu_supports("avx512dq") &&
+                   __builtin_cpu_supports("avx512vl")
+               ? std::size_t{2}
+               : std::size_t{1};
+  }();
+  return isa;
+}
+
 TEST(GtoMd, RuntimeKernelsPreserveAnalyticValuesAndFailures) {
   const std::array getters{MdgintBaseline, MdgintAvx2, MdgintAvx512};
   const mdgint::Shell shell{{0, 0, 0}, 0, {.5}, {1}, 1};
@@ -3269,17 +3285,7 @@ TEST(GtoMd, RuntimeKernelsPreserveAnalyticValuesAndFailures) {
   const double eri = std::sqrt(2.) * std::pow(std::numbers::pi, 2.5);
   // Raw spherical/spinor s functions include Y_00 = 1 / sqrt(4*pi).
   constexpr double harmonic_pair = 1 / (4 * std::numbers::pi);
-  __builtin_cpu_init();
-  const std::size_t last_isa =
-      !(__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"))
-          ? 0
-          : (__builtin_cpu_supports("avx512f") &&
-                     __builtin_cpu_supports("avx512cd") &&
-                     __builtin_cpu_supports("avx512dq") &&
-                     __builtin_cpu_supports("avx512vl")
-                 ? 2
-                 : 1);
-  for (std::size_t isa = 0; isa <= last_isa; ++isa) {
+  for (std::size_t isa = 0; isa <= LastMdgintIsa(); ++isa) {
     const auto& kernels = *getters[isa]();
     for (const auto* spatial : {&kernels.cartesian, &kernels.spherical}) {
       const double factor = spatial == &kernels.cartesian ? 1 : harmonic_pair;
@@ -3741,8 +3747,7 @@ TEST(GtoMd, SparseContractionsPreserveSimdTailOrder) {
     };
 #ifdef MDGINT_RUNTIME_SIMD
     const std::array getters{MdgintBaseline, MdgintAvx2, MdgintAvx512};
-    for (std::size_t isa = 0; isa <= static_cast<std::size_t>(SimdRuntimeIsa());
-         ++isa) {
+    for (std::size_t isa = 0; isa <= LastMdgintIsa(); ++isa) {
       const auto& kernels = *getters[isa]();
       const auto& spatial = spherical ? kernels.spherical : kernels.cartesian;
       check(spatial.batch(mdgint::Operator::Coulomb, batch, {}));
@@ -3815,8 +3820,7 @@ TEST(GtoMd, HigherOrderContractionsReusePrimitives) {
           };
 #ifdef MDGINT_RUNTIME_SIMD
           const std::array getters{MdgintBaseline, MdgintAvx2, MdgintAvx512};
-          for (std::size_t isa = 0;
-               isa <= static_cast<std::size_t>(SimdRuntimeIsa()); ++isa) {
+          for (std::size_t isa = 0; isa <= LastMdgintIsa(); ++isa) {
             compare(getters[isa]()->spherical.batch(mdgint::Operator::Coulomb,
                                                     batch, {}));
           }
@@ -3914,8 +3918,7 @@ TEST(GtoMd, LowOrderRadialSeedsMatchExtendedAtScaleAndBoundary) {
               mdgint::ShellRange{batch[2], {}},
               mdgint::ShellRange{batch[3], {}}};
           const std::array getters{MdgintBaseline, MdgintAvx2, MdgintAvx512};
-          for (std::size_t isa = 0;
-               isa <= static_cast<std::size_t>(SimdRuntimeIsa()); ++isa) {
+          for (std::size_t isa = 0; isa <= LastMdgintIsa(); ++isa) {
             check(getters[isa]()->spherical.batch(mdgint::Operator::Coulomb,
                                                   borrowed, {}));
           }
@@ -3993,8 +3996,7 @@ TEST(GtoMd, LowOrderBatchesMatchExtendedAcrossKernels) {
             };
 #ifdef MDGINT_RUNTIME_SIMD
             const std::array getters{MdgintBaseline, MdgintAvx2, MdgintAvx512};
-            for (std::size_t isa = 0;
-                 isa <= static_cast<std::size_t>(SimdRuntimeIsa()); ++isa) {
+            for (std::size_t isa = 0; isa <= LastMdgintIsa(); ++isa) {
               check(getters[isa]()->spherical.batch(mdgint::Operator::Coulomb,
                                                     batch, {}),
                     expected);
@@ -4009,8 +4011,7 @@ TEST(GtoMd, LowOrderBatchesMatchExtendedAcrossKernels) {
                   mdgint::Operator::Coulomb, batch,
                   {mdgint::Arithmetic::Extended, 1e-18});
 #ifdef MDGINT_RUNTIME_SIMD
-              for (std::size_t isa = 0;
-                   isa <= static_cast<std::size_t>(SimdRuntimeIsa()); ++isa) {
+              for (std::size_t isa = 0; isa <= LastMdgintIsa(); ++isa) {
                 check(getters[isa]()->spinor.batch(mdgint::Operator::Coulomb,
                                                    batch, {}),
                       spinor);
@@ -4082,8 +4083,7 @@ TEST(GtoMd, SameShellPrimitivePairsPreserveDistinctContractionWeights) {
           for (const auto& batch : {shared, separate}) {
 #ifdef MDGINT_RUNTIME_SIMD
             const std::array getters{MdgintBaseline, MdgintAvx2, MdgintAvx512};
-            for (std::size_t isa = 0;
-                 isa <= static_cast<std::size_t>(SimdRuntimeIsa()); ++isa) {
+            for (std::size_t isa = 0; isa <= LastMdgintIsa(); ++isa) {
               check(getters[isa]()->spherical.batch(mdgint::Operator::Coulomb,
                                                     batch, {}));
             }
@@ -4145,8 +4145,7 @@ TEST(GtoMd, SingleColumnPrimitiveSymmetryAndFiniteFallback) {
       for (const auto& batch : {shared, separate}) {
 #ifdef MDGINT_RUNTIME_SIMD
         const std::array getters{MdgintBaseline, MdgintAvx2, MdgintAvx512};
-        for (std::size_t isa = 0;
-             isa <= static_cast<std::size_t>(SimdRuntimeIsa()); ++isa) {
+        for (std::size_t isa = 0; isa <= LastMdgintIsa(); ++isa) {
           const auto& kernels = *getters[isa]();
           const auto& spatial =
               spherical ? kernels.spherical : kernels.cartesian;
@@ -4195,8 +4194,7 @@ TEST(GtoMd, SingleColumnPrimitiveSymmetryAndFiniteFallback) {
     };
 #ifdef MDGINT_RUNTIME_SIMD
     const std::array getters{MdgintBaseline, MdgintAvx2, MdgintAvx512};
-    for (std::size_t isa = 0; isa <= static_cast<std::size_t>(SimdRuntimeIsa());
-         ++isa) {
+    for (std::size_t isa = 0; isa <= LastMdgintIsa(); ++isa) {
       check(getters[isa]()->spherical.batch(mdgint::Operator::Coulomb, batch,
                                             {}));
     }

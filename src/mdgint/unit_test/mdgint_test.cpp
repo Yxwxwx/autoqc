@@ -256,6 +256,7 @@ TEST(Integrals, EverySupportedRuntimeIsa) {
                       __builtin_cpu_supports("avx512dq") &&
                       __builtin_cpu_supports("avx512vl");
   const std::size_t count = avx512 ? 3 : avx2 ? 2 : 1;
+  EXPECT_EQ(SimdWidth(), count == 3 ? 8 : count == 2 ? 4 : 0);
   const Shell s{{.1, 0, 0}, 0, {.5}, {1}, 1};
   const auto expected = ComputeCart(Operator::Coulomb, s, s, s, s);
   for (std::size_t i = 0; i < count; ++i) {

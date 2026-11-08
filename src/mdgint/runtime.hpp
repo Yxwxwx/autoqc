@@ -12,6 +12,10 @@
 
 namespace mdgint {
 
+// Selected packet width (0, 4 or 8), local and allocation-free. Runtime builds
+// include CPU/OS checks; fixed-ISA builds report their configured width.
+int SimdWidth() noexcept;
+
 // Require room for preparation/projection costs after primitive reuse and
 // padding.
 inline bool NativeHigherGeneralWorthwhile(const ShellBatchView& batch) {

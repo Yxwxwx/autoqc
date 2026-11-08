@@ -3,6 +3,7 @@
 C++23 量子化学计算库，面向 CPU 和相对论 Hartree–Fock 计算。
 主库采用头文件实现；默认数值 SDK 预编译常用 RHF/UHF 并准备 Clang PCH。
 mdgint、运行时 SIMD 和可选 AD 保留隔离编译。
+主工具链下 AutoQC 与 mdgint 均默认开启 Runtime SIMD，各自独立分派。
 
 ## 功能
 

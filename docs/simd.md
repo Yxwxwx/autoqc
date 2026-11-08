@@ -16,14 +16,18 @@ mdgint 在独立 quartet 间向量化，低角动量短批通常使用四通道�
 
 ## 固定与运行时分派
 
-默认固定 ISA。`AUTOQC_RUNTIME_SIMD=ON` 在支持的 Clang/x86-64 Linux 配置中，
+主工具链 Clang/x86-64 Linux 默认开启 `AUTOQC_RUNTIME_SIMD=ON`；显式 OFF
+保留固定 ISA 路径，其他平台默认使用已支持的便携配置。在 Runtime 配置中，
 分别编译 baseline、AVX2/FMA、AVX-512 F/CD/DQ/VL 内核。`cmake/IsolateSimd.cmake`
 隔离内部符号，检查入口、启动初始化和指令边界；检测器与公共入口以基线指令编译。
 不支持的 CPU 不进入宽指令对象。静态 SDK 导出本机对象，普通消费者无需 LLVM LTO 插件。
 检测器由 `simd.hpp` 直接编译，GEMM 对象由 `blas.hpp` 按各 ISA 编译；不需要对应的 `.cpp`。
 
 数学分派放在完整矩阵节点入口，小节点及已有最高 ISA 内联路径避免重复选择。
-`AUTOQC_MD_ISA=Runtime` 使用同一 CPU 检测和独立函数表，积分内部递推不反复检测。
+mdgint 独立项目在同一工具链下默认 `MDGINT_SIMD=RUNTIME`，AutoQC 侧默认
+`AUTOQC_MD_ISA=Runtime`。它拥有自己的 CPU/OS 检测、隔离对象和函数表，
+不依赖 AutoQC SIMD。宿主通过 `mdgint::SimdWidth()` 查询实际选择的 0/4/8 通道，
+积分内部递推不反复检测。
 两种多版本都增加二进制体积，不保证每个尺寸都更快，也不取代显式线程预算。
 
 ## 验证范围

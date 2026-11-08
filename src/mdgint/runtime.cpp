@@ -11,6 +11,27 @@
 
 namespace mdgint {
 
+int SimdWidth() noexcept {
+#ifdef MDGINT_RUNTIME_SIMD
+  static const int width = [] {
+    __builtin_cpu_init();
+    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) {
+      if (__builtin_cpu_supports("avx512f") &&
+          __builtin_cpu_supports("avx512cd") &&
+          __builtin_cpu_supports("avx512dq") &&
+          __builtin_cpu_supports("avx512vl")) {
+        return 8;
+      }
+      return 4;
+    }
+    return 0;
+  }();
+  return width;
+#else
+  return MDGINT_COMPILED_WIDTH;
+#endif
+}
+
 int Components(int angular, Representation representation) {
   if (angular < 0 || angular > 6) {
     throw std::invalid_argument("Angular momentum must be between 0 and 6");
@@ -34,17 +55,14 @@ extern "C" const IntegralKernelTable* MdgintAvx512();
 
 static const IntegralKernelTable& SelectedIntegralKernels() noexcept {
   static const IntegralKernelTable* const kKernels = [] {
-    __builtin_cpu_init();
-    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) {
-      if (__builtin_cpu_supports("avx512f") &&
-          __builtin_cpu_supports("avx512cd") &&
-          __builtin_cpu_supports("avx512dq") &&
-          __builtin_cpu_supports("avx512vl")) {
+    switch (SimdWidth()) {
+      case 8:
         return MdgintAvx512();
-      }
-      return MdgintAvx2();
+      case 4:
+        return MdgintAvx2();
+      default:
+        return MdgintBaseline();
     }
-    return MdgintBaseline();
   }();
   return *kKernels;
 }

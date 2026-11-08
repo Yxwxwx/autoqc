@@ -2,7 +2,7 @@
 
 独立的 GTO 积分项目，数值实现、矩阵核、SIMD/ISA 分派、构表工具和 CMake 均位于
 `src/mdgint/` 内，不依赖 AutoQC 头文件、符号或构建脚本。默认使用 MKL LP64，
-可选 OpenBLAS LP64 或仅依赖 xsimd 的 Native 后端。
+可选 OpenBLAS LP64 或仅依赖 xsimd 的 Native 后端。主工具链默认开启独立 Runtime SIMD。
 公开 mdgint 命名保持既有约定，是项目命名规则的明确例外。autoqc 适配层要求
 `GtoMemoryMode::kAllowExternal`：内部返回容器、线程局部工作区和缓存不属于 autoqc 受控预算。
 

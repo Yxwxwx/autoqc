@@ -4,7 +4,7 @@
 
 - Cartesian、球谐和 spinor；单／双电子、SS、Gaunt/Breit 积分。
 - 点核与有限高斯核、FP64／Extended、壳层批处理与 SIMD。
-- 默认 **MKL LP64**；可选 OpenBLAS LP64 或 Native。
+- 默认 **MKL LP64**，可选 OpenBLAS LP64 或 Native；主工具链默认开启 Runtime SIMD。
 - 必需 xsimd 14.3.0 与标准 C++ 线程设施；Native 不需要 BLAS。
   不依赖 AutoQC、MPI、OpenMP、HDF5 或 Python。可选测试使用 GoogleTest。
 
@@ -17,7 +17,8 @@ cmake --install build --prefix /your/prefix
 
 `MDGINT_BLAS_BACKEND=MKL|OpenBLAS|Native`；`MDGINT_SIMD=NONE|AVX2|AVX512|RUNTIME`。
 Runtime 当前面向 Clang/x86-64 Linux，自动检测 CPU/OS 支持并选择 ISA；固定 ISA 构建
-须在匹配硬件上运行。BLAS 默认用单线程配置，不修改调用方线程设置。
+须在匹配硬件上运行。`runtime.hpp` 的 `SimdWidth()` 可查询实际 0/4/8 通道，
+不分配内存、不通信。BLAS 默认用单线程配置，不修改调用方线程设置。
 并发调用 OpenBLAS 需使用支持并发的单线程构建（`USE_LOCKING=ON`）。
 切换 MKL/OpenBLAS 只重编小型后端绑定，可复用昂贵的递推对象。
 `CMAKE_PREFIX_PATH` 指向 xsimd／BLAS 安装目录；不在配置时下载依赖。

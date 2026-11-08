@@ -31,7 +31,13 @@ else()
   message(FATAL_ERROR "Select MDGINT_BLAS_BACKEND=MKL, OpenBLAS or Native")
 endif()
 
-set(MDGINT_SIMD "NONE" CACHE STRING "mdgint ISA: NONE, AVX2, AVX512 or RUNTIME")
+set(mdgint_default_simd NONE)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+   CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$" AND
+   CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+  set(mdgint_default_simd RUNTIME)
+endif()
+set(MDGINT_SIMD "${mdgint_default_simd}" CACHE STRING "mdgint ISA: NONE, AVX2, AVX512 or RUNTIME")
 set_property(CACHE MDGINT_SIMD PROPERTY STRINGS NONE AVX2 AVX512 RUNTIME)
 if(NOT MDGINT_SIMD MATCHES "^(NONE|AVX2|AVX512|RUNTIME)$")
   message(FATAL_ERROR "Select MDGINT_SIMD=NONE, AVX2, AVX512 or RUNTIME")
@@ -185,6 +191,7 @@ else()
   add_library(mdgint_kernel OBJECT mdgint.cpp one.cpp spinor.cpp basis.cpp)
   mdgint_configure_kernel(mdgint_kernel ${width})
   target_sources(mdgint PRIVATE ${mdgint_kernel_objects})
+  target_compile_definitions(mdgint PRIVATE MDGINT_COMPILED_WIDTH=${width})
 endif()
 include(CMakePackageConfigHelpers)
 configure_package_config_file(cmake/mdgintConfig.cmake.in
