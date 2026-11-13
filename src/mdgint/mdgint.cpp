@@ -4,7 +4,6 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
-#include <memory_resource>
 #include <numbers>
 #include <span>
 #include <stdexcept>
@@ -127,8 +126,7 @@ std::vector<double> NativeSingleContractionBatch(
     return NativeHotBatch(shells, representation);
   }
 #if MDGINT_SIMD_WIDTH == 8
-  // LibintX I1 layout bounds the Hermite working set when most SIMD lanes are
-  // empty.
+  // Bound the Hermite working set when most SIMD lanes are empty.
   if (representation == Representation::Spherical && shells[0].size() < 4 &&
       shells[0][0].angular + shells[1][0].angular == 12 &&
       shells[2][0].angular + shells[3][0].angular == 12) {
@@ -336,6 +334,7 @@ static std::pmr::vector<double> NativeGeneralProject(
   constexpr int degree = kC + kD, nr = HermiteCount(kBra + degree);
   constexpr int nq = HermiteCount(degree), ncd = NativeAOCount<true>(kC, kD);
   using Kernel = NativeMD4<kBra, degree, true>;
+  const auto* gemm = Kernel::template PrepareTransform1<kC, kD, T>();
   using Row = std::array<T, np>;
   const int nab = n[0] * n[1];
   const auto& b = bra;
@@ -365,8 +364,9 @@ static std::pmr::vector<double> NativeGeneralProject(
                                           r.data(), table);
       std::array<Row, ncd> one{};
       std::array<Row, HermiteCount(degree - 1)> pq;
-      Kernel::template Transform1<kC, kD, T>(
-          r.data(), k.matrix.data() + q * nq * ncd, pq.data(), one.data());
+      Kernel::template Transform1<kC, kD, T>(r.data(),
+                                             k.matrix.data() + q * nq * ncd,
+                                             pq.data(), one.data(), gemm);
       for (std::size_t c = 0; c < columns; ++c) {
         const double w = ket.weights[q * columns + c];
         if (w == 0) {
@@ -1069,6 +1069,13 @@ static std::vector<double> ComputeTwo(Operator op, const Shell& a,
   Validate(d);
   Validate(accuracy);
   if (accuracy.arithmetic == Arithmetic::Extended) {
+    if (a.contractions != 1 || b.contractions != 1 || c.contractions != 1 ||
+        d.contractions != 1) {
+      const ShellBatchView shells{
+          ShellRange{std::span(&a, 1), {}}, ShellRange{std::span(&b, 1), {}},
+          ShellRange{std::span(&c, 1), {}}, ShellRange{std::span(&d, 1), {}}};
+      (void)BatchSize(shells, rep, accuracy);
+    }
     const auto result = TwoImpl<long double>(a, b, c, d, rep, accuracy);
     return {result.begin(), result.end()};
   }
@@ -1112,7 +1119,12 @@ extern "C" const IntegralKernelTable* MDGINT_SIMD_ENTRY() {
   static constexpr IntegralKernelTable kKernels{
       {ComputeCart, ComputeCart, ComputeCartBatch},
       {ComputeSph, ComputeSph, ComputeSphBatch},
-      {ComputeSpinor, ComputeSpinor, ComputeSpinorBatch}};
+      {ComputeSpinor, ComputeSpinor, ComputeSpinorBatch},
+      PauliWorkspaceBytes,
+      PreparePauli,
+      PauliBatchWorkspaceBytes,
+      QueryPauliBatch,
+      ComputePauliBatchInto};
   return &kKernels;
 }
 #endif

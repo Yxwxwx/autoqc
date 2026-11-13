@@ -37,14 +37,69 @@ spinor 积分；`Compute` 是 `ComputeSph` 的内联默认入口。各组通过�
 
 | 壳层数 | 空间轨道和 spinor 均支持 | 仅 spinor 支持 |
 | --- | --- | --- |
-| 2 | `Overlap`、`Kinetic`、`Nuclear` | `OverlapSS`、`NuclearSS` |
-| 4 | `Coulomb` | `CoulombSSLL`、`CoulombSSSS`、`GauntLSLS`、`GauntLSSL`、`BreitLSLS`、`BreitLSSL` |
+| 2 | `Overlap`、`Kinetic`、`Nuclear`、`ScalarNuclearSS` | `OverlapSS`、`NuclearSS` |
+| 4 | `Coulomb` | `CoulombSSLL`、`CoulombSSSS`、`ScalarCoulombSSLL`、`ScalarCoulombSSSS`、`GauntLSLS/LSSL/SLLS/SLSL`、`BreitLSLS/LSSL/SLLS/SLSL` |
 | 批量 | `Coulomb` | — |
 
 `Nuclear` 和 `NuclearSS` 的核列表作为第四个参数传入；其他两壳层算符也可传空列表，
 再指定 `Accuracy`。`L`/`S` 按 a、b、c、d 的次序表示大/小分量；`S` 为未乘入
 `1/(2c)` 的 `sigma.p` 作用。`OverlapSS` 对应两小分量重叠，即大分量动能的两倍。
 不支持的算符与重载组合抛出 `std::invalid_argument`。
+
+`ScalarNuclearSS` 为未缩放的 `p.V.p`，核列表与 `NuclearSS` 相同；
+`ScalarCoulombSSLL/SSSS` 为小分量 Coulomb 的 spin-free spinor 出口。
+前者在 Cartesian 导数上求迹，后两者在 CG 自旋耦合前选择 Pauli 的 I/I 系数，
+再复用原有投影；不能对已耦合的 spinor 数组直接取迹代替。
+FP64／Extended 均支持一般收缩；Extended 保持内部精度至最终输出转换。
+这些出口不包含 RKB 的 `1/(2c)` 因子，也不隐含选择其他后端。
+
+四种磁排列均支持单 quartet 的 FP64／Extended。SLLS／SLSL 借用既有
+LSSL／LSLS 数值核，以两对指标同时反转并取共轭恢复原轴顺序；不追加符号或物理缩放。
+这两个便利入口同时持有原始和恢复后的两份 complex 输出，适配层计入已知外部 payload；
+内部临时量仍按外部内存报告。complex spinor 的 `ShellBatch` 入口仍只接受 Coulomb。
+
+`PreparePauli(op, a, b, c, d, accuracy)` 接受 SSLL、SSSS 及四种 Gaunt/Breit 磁排列，
+提供实球谐 4／16 通道的单 quartet 借用计划；`ComputePauli(...)` 是调用同一核心的 vector 便利入口。
+输出顺序为 `[component][a][b][c][d]`，最后一轴连续，AO 为 contraction-major。
+分量基是 `(iσx,iσy,iσz,I)`，SSSS 分量下标为 `P+4*Q`；不含 `1/(2c)` 的 RKB 因子。
+
+单 primitive、单 contraction 的 Pauli 块复用 GEMM 结果作为累加缓冲，省去一块
+输出大小（含对齐）的 scratch；工作区查询已计入该复用，零权重仍写零。
+计划的 `Shape()`、`OutputSize()`、`WorkspaceBytes()` 和 `Alignment()` 用于预分配；
+`ComputeInto(output, workspace, WriteMode::Assign/Add)` 覆写或累加，空数值结果分别写零或
+保持输出。`PauliWorkspaceBytes(op, array<ShellShape,4>, accuracy)` 只按尺寸查询，
+不分配数值数组；查询依赖配置的矩阵后端，并非编译期资源保证。
+计划固定大小 metadata 另由 `MetadataBytes()` 报告，工作区包含 pair、导数、投影、
+累加和补偿缓冲；共享高阶 Boys 表由 `SharedTableBytes()` 单列，不按计划重复计费。
+32 MiB 只限制右侧 pair 缓存，不是全部工作区上限。
+
+所有输入及其数组在计划使用期间必须存活且保持不变。容量、对齐、别名和可检查的绑定变化
+在写出前拒绝；无法自动识别任意悬空或同址数值修改。并发执行共享只读计划时须分别提供
+输出和工作区。准备后该核心不创建自有数值容器；BLAS 内部内存仍属于第三方分配。
+新增 ISA 函数表与归档须同步重建。AutoQC worker／RKB Pauli 消费者及下述 batch 接口
+已通过 MKL 配置的非 MPI／MPI 配对构建、局部数值／资源检查、真实 Fock/AO2MO 和
+mu01 的 1／2 rank 同预算验证；不据此推断其他后端或跨节点扩展性。
+
+`QueryPauliBatch(span<const PreparedPauli>)` 返回 `output_size`、`workspace_bytes`、
+`active_tasks`、`issued_lanes` 与 `simd_width`。
+`PauliBatchWorkspaceBytes(op, shapes, tasks, accuracy)` 在借用实际 shell 前按尺寸给出保守容量，
+包括可能使用的 packet 工作区；不初始化数值缓存。`ComputePauliBatchInto(plans, out, work, mode)`
+将各计划的完整输出按调用者次序连接；它不分配新的数值容器。整批容量、绑定和跨任务别名
+在首次写出前检查。运行中后端异常可能留下部分结果，此时整批输出无效。
+输入可混合 shape、算符或精度，不能打包的组合逐计划调用既有核心；
+`simd_width=0` 表示该回退。每个并发调用独立持有输出和工作区。
+
+自动打包目前限于同一算符、单 primitive/单 contraction 的 ssss FP64 批次，至少
+12 个非零任务。Runtime 构建使用实测较好的 4 lane；固定 AVX512 构建使用 8 lane。
+零系数任务先压实，有限合法 dummy 只填最后一个包。极端指数、系数或坐标保留标量路径。
+工作区包含 pair staging、Boys、径向种子、保留层、GEMM、Pauli 合并、lane 索引和 scatter；
+描述符借用调用者已有数组，不建立全量映射缓存。固定控制对象和编译器栈帧、只读公式表、
+第三方 BLAS 内存不等于这项 scratch 查询；不得据此声称进程零 malloc。
+AutoQC 的有序 GTO 任务可组成最多 64 个任务的 packet，描述符、scratch 和 raw 输出均计入
+worker 容量，预算不足保留原布局。RKB direct DC 的 SSLL／SSSS 使用有界 worker 队列，
+SSSS 缓存命中保留原路径；磁积分的 RKB 消费仍使用既有 complex 路径。
+MKL／Native／OpenBLAS 已通过独立数值与模块测试，MKL／Native 也通过独立安装验证。
+AutoQC 消费者及实际 MPI 性能验收使用 MKL；尚未验证跨节点扩展。
 
 `Nucleus{center, charge, zeta}` 使用 Bohr 坐标和 Bohr⁻² 的核指数：默认 `zeta=0`
 为点核；正有限值表示归一化电荷密度
@@ -90,6 +145,17 @@ OpenBLAS、BLIS 也应使用单线程构建或对应的线程控制机制，避�
 
 ## 保留的优化
 
+- small-component／磁积分的 Hermite 路径在右侧 pair 缓存中保留指数和、Gaussian
+  振幅与相对位移，命中时直接复用，不再重建 E 表。超出容量时按右侧 pair 分片，
+  每片准备一次并供全部左侧 pair 使用；只有完整缓存才能借用同壳的左侧系数。
+  单个左侧 primitive pair、单行过大和需要完整 ket 补偿求和的分支保留原回退顺序。
+  缓存仅在本次调用内存活；32 MiB 启发式阈值包含缓存对象元数据，不包含输出、
+  其他中间量、TLS 或 BLAS 容量，也不承诺整个执行零分配或受控内存。
+- FP64／BLAS 的 Cartesian-Pauli 路由按提前球谐投影后的实际维数估算缓冲，
+  避免把可用的一般收缩快路径误判为超预算。64 MiB 仍仅是路由启发式，
+  不包含全部返回值、pair 缓存和外部库容量；Native／Extended 的选择保持原规则。
+- 导数轴表按 primitive pair 准备一次，Hermite tile 只读借用这些表；组装核通过
+  模板固定 pair mode。FP64／Extended、求和顺序和原有 Kramers 恢复保持不变。
 - native 的 0…25 阶 Boys 插值系数在构建期生成，各 ISA 共用只读表；其他阶数沿用运行期
   构表。构表仍只对最高阶求级数，低阶用扩展精度向下递推复用，插值和递推公式不变。
 - 四／八通道径向种子在总阶 3…8（八通道另含 2 阶）只插值最高阶，再用既有的正向相加
@@ -122,9 +188,24 @@ OpenBLAS、BLIS 也应使用单线程构建或对应的线程控制机制，避�
   完整 AO 调度只在直接 s8 写出时启用，s1/s4 和普通部分积分保留原调度。
   同一 Shell 的非对角原函数权重合并两列乘积；不缓存输入数值，不增加对称重数。
 - 小矩阵使用固定尺寸内核，选定形状将 R gather 与 GEMM 融合；其他形状使用通用 BLAS。
+- `MDGINT_MKL_JIT=ON` 可在 MKL 后端为 NativeMD4 的小型 Transform1 GEMM
+  准备并复用 JIT 代码。当前为待完成端到端验收的 opt-in；默认关闭。
+  只考虑不超过 128 Ki 次 scalar multiply-add 的既有 GEMM 分支，保留 fused/native
+  快路径与较大 CBLAS 核。固定形状在 primitive 循环前准备，句柄由进程寿命的 RAII
+  对象持有，全部 ISA 合计最多 128 个；容量满、生成失败或 `MKL_NO_JIT` 沿用 CBLAS。
+  MKL 代码和内部申请属于外部内存，句柄数量上界不是精确字节预算；首次创建计入准备成本。
+  OpenBLAS/Native 与普通 `BlasGemm`、Pauli `ComputeInto` 不自动创建 JIT 代码。
 - 实球谐 SIMD 的第一步投影在 bra 总角动量不超过 8、ket 为 2/3 时，按 Cartesian
   单项式支持集在编译期删除恒零项，保持剩余项的累加顺序。标量、Cartesian 和其他阶数
   保留原分支；不增加数值阈值、原函数缓存或 quartet 对称重数。
+- 最终 Hermite→AO 常量投影在 Clang 下显式完全展开，编译期删除零系数；
+  使用实际循环边界，兼容较大的 Cartesian pair，不增加映射表或运行期分支。
+- Runtime 在 AVX512、FP64、单 quartet/单原函数/单收缩且总角动量至少 10 时，
+  MKL/OpenBLAS 复用既有标量 GEMM 路线；保留 i⁴ 球谐专用核与 Native 原调度。
+  必要时交换 bra/ket 后恢复原输出顺序，不改变积分定义或阈值。
+  `CoulombOutputBufferCount(shapes, accuracy)` 给出此时同时存活的返回向量数（1 或 2）；
+  pair/R、投影、BLAS、保留池容量另计，不能把该查询当作完整工作区上界。
+  它只计费；实际构造与计算仍负责拒绝非法 shell 输入。
 - 分离原函数对准备与积分内核，复用线程局部 PMR 存储；每次按输入重算 pair 数值。
   32 MiB 是部分局部缓存策略的阈值，不是全部 FP64 工作区、池容量或进程 RSS 上界。
 - 高阶补偿递推、核吸引批量收缩、s/p 伙伴的调和变换，以及 spinor 的 Kramers 对称性。
@@ -133,7 +214,7 @@ OpenBLAS、BLIS 也应使用单线程构建或对应的线程控制机制，避�
 `blas.cpp` 绑定 MKL/OpenBLAS，切换这两个后端不重编积分递推对象：
 `boys` 管理 Boys 函数，`core` 管理公共数值工具，`gto`/`basis` 管理 GTO 积分与原函数对，
 `one` 管理单电子积分，`spinor` 管理相对论投影，`mdgint.hpp`/`.cpp` 提供公共接口及分派。
-生产库不依赖 Eigen、LibintX 或 MKL JIT。
+MKL JIT 由 `MDGINT_MKL_JIT` 显式启用，默认关闭。
 
 ## 精度和部署
 
@@ -200,5 +281,3 @@ worker 受控峰值为 42,880／5,824 字节；native 池、返回值和第三�
 已撤回，含不利结果的记录保留在 `tmp/md-coulomb-20261021/general-scratch-report.md`。
 构建期 Boys 表已通过完整 Runtime 重建和 23 项 GTO 测试；170,560 个系数与原构表
 逐位一致，294 组预热完整输出对照及 294 组冷调用对照均通过数值检查。
-原数值源码的 LGPL 来源声明与许可保留在 `src/mdgint/licenses/`；
-独立 Native 矩阵核的 Apache-2.0 说明亦在该目录。

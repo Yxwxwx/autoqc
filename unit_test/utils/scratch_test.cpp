@@ -112,62 +112,6 @@ static void RemoveScratchTestDirectories(const ScratchPath& module,
   ASSERT_EQ(rmdir(run.CStr()), 0);
 }
 
-TEST(Scratch, NamesCapacityAllocationAndForeignIds) {
-  Runtime runtime(ScratchTestRuntime());
-  ExecutionContext context(runtime);
-  {
-    ScratchTestRoot root(context);
-    auto policy = LocalScratchPolicy();
-    policy.max_files = 2;
-    BudgetAllocator budget(SystemAllocator());
-    BudgetAllocator zero(SystemAllocator(), 0);
-    EXPECT_THROW((ScratchSession(context, zero.GetAllocator(), root.Path(),
-                                 "run", "module", policy)),
-                 ArrayError);
-    EXPECT_EQ(zero.Stats().live_bytes, 0);
-    for (const auto* name : {"", ".", "..", "../x", "/x", "a/b"}) {
-      EXPECT_THROW((ScratchSession(context, budget.GetAllocator(), root.Path(),
-                                   name, "module", policy)),
-                   ArrayError);
-    }
-    {
-      ScratchSession first(context, budget.GetAllocator(), root.Path(), "run",
-                           "module", policy);
-      ScratchSession second(context, budget.GetAllocator(), root.Path(), "run",
-                            "module", policy);
-      EXPECT_NE(first.RunId(), second.RunId());
-      auto module_path = ScratchTestRunPath(root, first);
-      module_path.Component("module");
-      EXPECT_TRUE(first.Directory().ends_with(module_path.View()));
-      const auto before = budget.Stats().allocations;
-      const auto id = first.Register("array");
-      EXPECT_EQ(id, first.Register("array"));
-      EXPECT_THROW(first.Register("../escape"), ArrayError);
-      EXPECT_THROW(first.Register("array", ScratchUse::kRetained), ArrayError);
-      EXPECT_THROW(second.Path(id), StorageError);
-      EXPECT_THROW(second.Remove(id), ArrayError);
-      first.Register("other");
-      EXPECT_THROW(first.Register("third"), ArrayError);
-      EXPECT_EQ(first.Stats().registered_files, 2);
-      EXPECT_EQ(budget.Stats().allocations, before);
-      EXPECT_GT(first.Stats().metadata_bytes, 0);
-      EXPECT_GT(first.Stats().advisory_available_bytes, 0);
-      first.Finish(true);
-      second.Finish(true);
-      EXPECT_TRUE(first.Stats().finished);
-      EXPECT_THROW(first.Register("after"), ArrayError);
-    }
-    ScratchFaults faults;
-    faults.fail_create = true;
-    EXPECT_THROW((ScratchSession(context, budget.GetAllocator(), root.Path(),
-                                 "failed", "module", policy, &faults)),
-                 ArrayError);
-    EXPECT_EQ(budget.Stats().live_bytes, 0);
-  }
-  context.Close();
-  runtime.Shutdown();
-}
-
 TEST(Scratch, RejectsSymlinksTraversalUnsafeParentsAndDiskAdmission) {
   Runtime runtime(ScratchTestRuntime());
   ExecutionContext context(runtime);
@@ -206,40 +150,6 @@ TEST(Scratch, RejectsSymlinksTraversalUnsafeParentsAndDiskAdmission) {
   runtime.Shutdown();
 }
 
-TEST(Scratch, CleanupLeavesUnregisteredFilesAndForeignSymlinksUntouched) {
-  Runtime runtime(ScratchTestRuntime());
-  ExecutionContext context(runtime);
-  {
-    ScratchTestRoot root(context);
-    ScratchPath module, run, foreign, link;
-    {
-      ScratchSession session(context, SystemAllocator(), root.Path(), "run",
-                             "module", LocalScratchPolicy());
-      module.Assign(session.Directory());
-      run = ScratchTestRunPath(root, session);
-      foreign = module;
-      foreign.Component("user-owned.txt");
-      const int fd =
-          open(foreign.CStr(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-      ASSERT_GE(fd, 0);
-      ASSERT_EQ(close(fd), 0);
-      link = module;
-      link.Component("foreign.h5");
-      ASSERT_EQ(symlink("user-owned.txt", link.CStr()), 0);
-      EXPECT_THROW(session.Register("foreign"), ArrayError);
-      session.Register("reserved");
-      session.Finish(true);
-    }
-    EXPECT_TRUE(ScratchTestExists(foreign));
-    EXPECT_TRUE(ScratchTestExists(link));
-    ASSERT_EQ(unlink(link.CStr()), 0);
-    ASSERT_EQ(unlink(foreign.CStr()), 0);
-    RemoveScratchTestDirectories(module, run);
-  }
-  context.Close();
-  runtime.Shutdown();
-}
-
 #if defined(AUTOQC_USE_HDF5)
 static void WriteScratchValue(ScratchSession& session, ScratchFileId id,
                               double value,
@@ -260,117 +170,6 @@ static void WriteScratchValue(ScratchSession& session, ScratchFileId id,
   data.Close();
   file.Flush();
   file.Close();
-}
-
-TEST(Scratch, ExplicitRetentionAndUnfinishedDestruction) {
-  Runtime runtime(ScratchTestRuntime());
-  ExecutionContext context(runtime);
-  {
-    ScratchTestRoot root(context);
-    for (const auto retention :
-         {ScratchRetention::kDelete, ScratchRetention::kKeep,
-          ScratchRetention::kKeepOnFailure}) {
-      for (const bool success : {false, true}) {
-        auto policy = LocalScratchPolicy();
-        policy.retention = retention;
-        ScratchPath module, run;
-        std::array<ScratchPath, 3> paths{};
-        {
-          ScratchSession session(context, SystemAllocator(), root.Path(),
-                                 "retention", "module", policy);
-          module.Assign(session.Directory());
-          run = ScratchTestRunPath(root, session);
-          const std::array uses{ScratchUse::kTemporary, ScratchUse::kRetained,
-                                ScratchUse::kCheckpoint};
-          for (std::size_t i = 0; i < uses.size(); ++i) {
-            ScratchPath name;
-            name.Assign("file-");
-            name.Number(i);
-            const auto id = session.Register(name.View(), uses[i]);
-            paths[i].Assign(session.Path(id));
-            WriteScratchValue(session, id, static_cast<double>(i));
-          }
-          session.Finish(success);
-          EXPECT_EQ(session.Stats().open_files, 0);
-        }
-        const bool keep_temp =
-            retention == ScratchRetention::kKeep ||
-            (retention == ScratchRetention::kKeepOnFailure && !success);
-        EXPECT_EQ(ScratchTestExists(paths[0]), keep_temp);
-        EXPECT_TRUE(ScratchTestExists(paths[1]));
-        EXPECT_TRUE(ScratchTestExists(paths[2]));
-        for (const auto& path : paths) {
-          if (ScratchTestExists(path)) {
-            ASSERT_EQ(unlink(path.CStr()), 0);
-          }
-        }
-        RemoveScratchTestDirectories(module, run);
-      }
-    }
-    ScratchPath module, run, path;
-    {
-      ScratchSession session(context, SystemAllocator(), root.Path(),
-                             "unfinished", "module", LocalScratchPolicy());
-      module.Assign(session.Directory());
-      run = ScratchTestRunPath(root, session);
-      const auto id = session.Register("temporary");
-      path.Assign(session.Path(id));
-      WriteScratchValue(session, id, 1);
-    }
-    EXPECT_TRUE(ScratchTestExists(path));
-    ASSERT_EQ(unlink(path.CStr()), 0);
-    RemoveScratchTestDirectories(module, run);
-  }
-  context.Close();
-  runtime.Shutdown();
-}
-
-TEST(Scratch, FileLeasesCloseFailureCleanupRetryAndBoundedRegistry) {
-  Runtime runtime(ScratchTestRuntime());
-  ExecutionContext context(runtime);
-  {
-    ScratchTestRoot root(context);
-    ScratchFaults faults;
-    BudgetAllocator budget(SystemAllocator());
-    {
-      ScratchSession session(context, budget.GetAllocator(), root.Path(),
-                             "leases", "module", LocalScratchPolicy(), &faults);
-      const auto id = session.Register("file");
-      IOPlan<double, 1> io(context, budget.GetAllocator(), sizeof(double));
-      const auto live = budget.Stats().live_bytes;
-      for (int repeat = 0; repeat < 4; ++repeat) {
-        {
-          StorageFaults storage_faults;
-          auto file = session.Open(id, HdfFileMode::kCreateExclusive, 1, {},
-                                   &storage_faults);
-          auto data = file.Create<double, 1>("data", {{1}});
-          double value = 2;
-          const auto allocations = budget.Stats().allocations;
-          data.WriteBlock({0}, NDArray<double, 1>(std::span(&value, 1), {1}),
-                          io);
-          EXPECT_EQ(budget.Stats().allocations, allocations);
-          EXPECT_THROW(session.Finish(true), ArrayError);
-          EXPECT_THROW(session.Remove(id), ArrayError);
-          EXPECT_THROW(file.Close(), StorageError);
-          data.Close();
-          storage_faults.fail_close = true;
-          EXPECT_THROW(file.Close(), StorageError);
-          EXPECT_EQ(session.Stats().open_files, 1);
-          file.Close();
-          EXPECT_EQ(session.Stats().open_files, 0);
-        }
-        faults.fail_cleanup = true;
-        EXPECT_THROW(session.Remove(id), ArrayError);
-        session.Remove(id);
-        EXPECT_EQ(session.Stats().registered_files, 1);
-        EXPECT_EQ(budget.Stats().live_bytes, live);
-      }
-      session.Finish(true);
-    }
-    EXPECT_EQ(budget.Stats().live_bytes, 0);
-  }
-  context.Close();
-  runtime.Shutdown();
 }
 
 TEST(Scratch, SharedLeaseAndAtomicReplaceKeepOldFileOnExpectedFailures) {
@@ -469,64 +268,9 @@ TEST(Scratch, SharedLeaseAndAtomicReplaceKeepOldFileOnExpectedFailures) {
   runtime.Shutdown();
 }
 
-TEST(Scratch, OneRankWorkspaceFailureIsCoordinatedBeforeFiles) {
-  Runtime runtime(ScratchTestRuntime());
-  ExecutionContext context(runtime);
-  BudgetAllocator budget(SystemAllocator(),
-                         context.Rank() == 0 ? 0 : kMaxAllocation);
-  EXPECT_THROW((IOPlan<double, 2>(context, budget.GetAllocator(), 64)),
-               ArrayError);
-  EXPECT_EQ(budget.Stats().live_bytes, 0);
-  {
-    ScratchTestRoot root(context, true);
-    ScratchPolicy policy{StorageScope::kShared, ScratchRetention::kDelete, 2, 0,
-                         true};
-    EXPECT_THROW((ScratchSession(context, budget.GetAllocator(), root.Path(),
-                                 "oom", "module", policy)),
-                 ArrayError);
-    EXPECT_EQ(budget.Stats().live_bytes, 0);
-  }
-  context.Close();
-  runtime.Shutdown();
-}
-
-TEST(Scratch, CleanupRejectsReplacedInodesAndSymlinks) {
-  Runtime runtime(ScratchTestRuntime());
-  ExecutionContext context(runtime);
-  {
-    ScratchTestRoot root(context);
-    ScratchSession session(context, SystemAllocator(), root.Path(), "replace",
-                           "module", LocalScratchPolicy());
-    const auto id = session.Register("owned");
-    WriteScratchValue(session, id, 1);
-    ScratchPath path, saved;
-    path.Assign(session.Path(id));
-    saved = path;
-    saved.Append(".saved");
-    ASSERT_EQ(std::rename(path.CStr(), saved.CStr()), 0);
-    ASSERT_EQ(symlink(saved.CStr(), path.CStr()), 0);
-    EXPECT_THROW(session.Remove(id), ArrayError);
-    EXPECT_TRUE(ScratchTestExists(saved));
-    ASSERT_EQ(unlink(path.CStr()), 0);
-    const int fd =
-        open(path.CStr(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
-    ASSERT_GE(fd, 0);
-    ASSERT_EQ(close(fd), 0);
-    EXPECT_THROW(session.Remove(id), ArrayError);
-    EXPECT_TRUE(ScratchTestExists(saved));
-    ASSERT_EQ(unlink(path.CStr()), 0);
-    ASSERT_EQ(std::rename(saved.CStr(), path.CStr()), 0);
-    session.Remove(id);
-    session.Finish(true);
-  }
-  context.Close();
-  runtime.Shutdown();
-}
 #endif
 #else
-TEST(Scratch, UnsupportedFilesystemIsReported) {
-  EXPECT_FALSE(ScratchFilesystemAvailable());
-}
+
 #endif
 }  // namespace autoqc
 

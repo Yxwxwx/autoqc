@@ -453,18 +453,19 @@ constexpr Complex Pauli(int axis, int row, int column) {
 }
 
 // shortcut: loop alignment is calibrated on mu01 GCC; remeasure on other CPUs.
-template <typename Real>
+template <typename Real, bool scalar = false>
 #if defined(__GNUC__) && !defined(__clang__)
 [[gnu::optimize("align-loops=32")]]
 #endif
-inline std::vector<Complex> SmallNuclearOne(const Shell& a, const Shell& b,
-                                            const std::vector<Nucleus>& nuclei,
-                                            const Accuracy& accuracy) {
+inline auto SmallNuclearOne(
+    const Shell& a, const Shell& b, const std::vector<Nucleus>& nuclei,
+    const Accuracy& accuracy,
+    Representation representation = Representation::Spherical) {
   const auto ac = PowersFor(a.angular, true), bc = PowersFor(b.angular, true);
   const auto hermite = PowersFor(a.angular + b.angular + 2, false);
   const int na = static_cast<int>(ac.size()), nb = static_cast<int>(bc.size());
   const int rows = a.contractions * na, cols = b.contractions * nb;
-  std::array<std::vector<Real>, 9> cart;
+  std::array<std::vector<Real>, scalar ? 1 : 9> cart;
   for (auto& block : cart) {
     block.resize(static_cast<std::size_t>(rows) * cols);
   }
@@ -490,6 +491,10 @@ inline std::vector<Complex> SmallNuclearOne(const Shell& a, const Shell& b,
         for (int j = 0; j < nb; ++j) {
           for (int u = 0; u < 3; ++u) {
             for (int v = 0; v < 3; ++v) {
+              if constexpr (scalar) {
+                if (u != v)
+                  continue;
+              }
               Powers a_low = ac[i], a_high = ac[i];
               Powers b_low = bc[j], b_high = bc[j];
               --a_low[u];
@@ -518,8 +523,8 @@ inline std::vector<Complex> SmallNuclearOne(const Shell& a, const Shell& b,
                 const Real wa = a.coefficients[ca * a.exponents.size() + ia];
                 for (int cb = 0; cb < b.contractions; ++cb) {
                   const Real wb = b.coefficients[cb * b.exponents.size() + ib];
-                  cart[u * 3 + v][(ca * na + i) * cols + cb * nb + j] +=
-                      wa * wb * factor * value;
+                  cart[scalar ? 0 : u * 3 + v][(ca * na + i) * cols + cb * nb +
+                                               j] += wa * wb * factor * value;
                 }
               }
             }
@@ -528,61 +533,70 @@ inline std::vector<Complex> SmallNuclearOne(const Shell& a, const Shell& b,
       }
     }
   }
-  std::array<std::vector<Real>, 9> sph;
-  for (int uv = 0; uv < 9; ++uv) {
+  if constexpr (scalar) {
+    // Sum the derivative trace before C2S; no spin coupling or RKB scale.
+    if (representation == Representation::Cartesian)
+      return std::move(cart[0]);
     std::vector<int> dims{rows, cols};
-    const auto first = TransformAxis(cart[uv], dims, 0, a);
-    sph[uv] = TransformAxis(first, dims, 1, b);
-  }
-  using WorkComplex = std::complex<Real>;
-  static constexpr auto kPauliProducts = [] {
-    std::array<std::array<Complex, 9>, 4> products{};
-    for (int s = 0; s < 2; ++s) {
-      for (int t = 0; t < 2; ++t) {
-        for (int u = 0; u < 3; ++u) {
-          for (int v = 0; v < 3; ++v) {
-            for (int middle = 0; middle < 2; ++middle) {
-              const auto a = Pauli(u, s, middle), b = Pauli(v, middle, t);
-              auto& value = products[s * 2 + t][u * 3 + v];
-              value = Complex(
-                  value.real() + a.real() * b.real() - a.imag() * b.imag(),
-                  value.imag() + a.real() * b.imag() + a.imag() * b.real());
+    const auto first = TransformAxis(cart[0], dims, 0, a);
+    return TransformAxis(first, dims, 1, b);
+  } else {
+    std::array<std::vector<Real>, 9> sph;
+    for (int uv = 0; uv < 9; ++uv) {
+      std::vector<int> dims{rows, cols};
+      const auto first = TransformAxis(cart[uv], dims, 0, a);
+      sph[uv] = TransformAxis(first, dims, 1, b);
+    }
+    using WorkComplex = std::complex<Real>;
+    static constexpr auto kPauliProducts = [] {
+      std::array<std::array<Complex, 9>, 4> products{};
+      for (int s = 0; s < 2; ++s) {
+        for (int t = 0; t < 2; ++t) {
+          for (int u = 0; u < 3; ++u) {
+            for (int v = 0; v < 3; ++v) {
+              for (int middle = 0; middle < 2; ++middle) {
+                const auto a = Pauli(u, s, middle), b = Pauli(v, middle, t);
+                auto& value = products[s * 2 + t][u * 3 + v];
+                value = Complex(
+                    value.real() + a.real() * b.real() - a.imag() * b.imag(),
+                    value.imag() + a.real() * b.imag() + a.imag() * b.real());
+              }
             }
           }
         }
       }
-    }
-    return products;
-  }();
-  const auto& ua = SphericalSpinors(a.angular);
-  const auto& ub = SphericalSpinors(b.angular);
-  const std::array initial{a.contractions * ua.spherical,
-                           b.contractions * ub.spherical, 1, 1};
-  std::vector<WorkComplex> input(sph[0].size()), first,
-      work(static_cast<std::size_t>(a.contractions) * ua.spinor *
-           b.contractions * ub.spinor);
-  // Combine derivative channels before the sparse spinor transforms.
-  for (int s = 0; s < 2; ++s) {
-    for (int t = 0; t < 2; ++t) {
-      std::fill(input.begin(), input.end(), WorkComplex{});
-      for (int uv = 0; uv < 9; ++uv) {
-        const WorkComplex weight(kPauliProducts[s * 2 + t][uv]);
-        if (weight == WorkComplex{}) {
-          continue;
+      return products;
+    }();
+    const auto& ua = SphericalSpinors(a.angular);
+    const auto& ub = SphericalSpinors(b.angular);
+    const std::array initial{a.contractions * ua.spherical,
+                             b.contractions * ub.spherical, 1, 1};
+    std::vector<WorkComplex> input(sph[0].size()), first,
+        work(static_cast<std::size_t>(a.contractions) * ua.spinor *
+             b.contractions * ub.spinor);
+    // Combine derivative channels before the sparse spinor transforms.
+    for (int s = 0; s < 2; ++s) {
+      for (int t = 0; t < 2; ++t) {
+        std::fill(input.begin(), input.end(), WorkComplex{});
+        for (int uv = 0; uv < 9; ++uv) {
+          const WorkComplex weight(kPauliProducts[s * 2 + t][uv]);
+          if (weight == WorkComplex{}) {
+            continue;
+          }
+          for (std::size_t pq = 0; pq < input.size(); ++pq) {
+            input[pq] += weight * sph[uv][pq];
+          }
         }
-        for (std::size_t pq = 0; pq < input.size(); ++pq) {
-          input[pq] += weight * sph[uv][pq];
-        }
+        auto dims = initial;
+        SpinorAxis<0, true, false, Real>(input, dims, ua, s, first);
+        SpinorAxis<1, false, true, Real>(first, dims, ub, t, work);
       }
-      auto dims = initial;
-      SpinorAxis<0, true, false, Real>(input, dims, ua, s, first);
-      SpinorAxis<1, false, true, Real>(first, dims, ub, t, work);
     }
+    if constexpr (std::is_same_v<Real, double>) {
+      return work;
+    }
+    return std::vector<Complex>(work.begin(), work.end());
   }
-  if constexpr (std::is_same_v<Real, double>) {
-    return work;
-  }
-  return std::vector<Complex>(work.begin(), work.end());
 }
 
 // Relativistic two-electron operators.
@@ -644,6 +658,16 @@ inline constexpr auto kBreitTerms = []() consteval {
   }
   return result;
 }();
+template <typename Real>
+inline constexpr Representation CartesianPauliRepresentation(const Shell& a,
+                                                             const Shell& b,
+                                                             const Shell& c,
+                                                             const Shell& d) {
+  return kUseBlas && std::is_same_v<Real, double> &&
+                 a.angular + b.angular >= 4 && c.angular + d.angular >= 4
+             ? Representation::Spherical
+             : Representation::Cartesian;
+}
 template <typename Real, bool kHalf = false>
 inline bool CartPauliPreferred(const Shell& a, const Shell& b, const Shell& c,
                                const Shell& d, int channels_a, int channels_b) {
@@ -661,25 +685,31 @@ inline bool CartPauliPreferred(const Shell& a, const Shell& b, const Shell& c,
                                    b.contractions * c.contractions *
                                    d.contractions;
   constexpr bool kDenseBlas = kUseBlas && std::is_same_v<Real, double>;
-  const long double batch =
-      std::min(contractions,
-               static_cast<long double>(std::max(
-                   kDenseBlas ? 4 : 1,
-                   static_cast<int>(pauli_a * cart_ab / (pauli_b * cart_cd)))));
+  const auto representation = CartesianPauliRepresentation<Real>(a, b, c, d);
+  const long double stored_ab = Components(a.angular, representation) *
+                                Components(b.angular, representation);
+  const long double stored_cd = Components(c.angular, representation) *
+                                Components(d.angular, representation);
+  const long double batch = std::min(
+      contractions,
+      static_cast<long double>(std::max(
+          kDenseBlas ? 4 : 1,
+          static_cast<int>(pauli_a * stored_ab / (pauli_b * stored_cd)))));
   const auto extra = [](int channels) {
     return channels == 1 ? 0 : channels == 4 ? 2 : 1;
   };
   const int hab = HermiteCount(a.angular + b.angular + extra(channels_a));
   const int hcd = HermiteCount(c.angular + d.angular + extra(channels_b));
   const int tensor_batch = kDenseBlas && channels_b == 18 ? 6 : 1;
+  // The implementation projects eligible pairs before storing these buffers.
   const long double workspace =
       static_cast<std::size_t>(channels_a) * channels_b * sizeof(Real) *
-          cart_ab * cart_cd * contractions +
+          stored_ab * stored_cd * contractions +
       sizeof(std::complex<Real>) *
-          (4 * cart_ab * spin_ab + 4 * cart_cd * spin_cd +
-           batch * (pauli_a * pauli_b * cart_ab * cart_cd +
-                    pauli_b * spin_ab * cart_cd + spin_ab * spin_cd)) +
-      (tensor_batch - 1) * sizeof(Real) * hcd * (hab + channels_a * cart_ab);
+          (4 * stored_ab * spin_ab + 4 * stored_cd * spin_cd +
+           batch * (pauli_a * pauli_b * stored_ab * stored_cd +
+                    pauli_b * spin_ab * stored_cd + spin_ab * spin_cd)) +
+      (tensor_batch - 1) * sizeof(Real) * hcd * (hab + channels_a * stored_ab);
   if (workspace > 64u * 1024 * 1024) {
     return false;
   }
@@ -897,7 +927,119 @@ struct SpinorPairTransform {
     return *weights_;
   }
 
+  const std::array<std::vector<Real>, 2>& SphericalWeights() const {
+    if (spherical_weights_[1].empty()) {
+      for (int axis = 0; axis < 2; ++axis) {
+        const int angular = axis == 0 ? angular_a : angular_b;
+        const int cart = axis == 0 ? orbital_a : orbital_b;
+        const int sph = 2 * angular + 1;
+        const auto& source = Cart2Sph<Real>(angular);
+        auto& target = spherical_weights_[axis];
+        target.resize(sph * cart);
+        for (int p = 0; p < sph; ++p) {
+          for (int x = 0; x < cart; ++x) {
+            target[p * cart + x] = source[x * sph + p];
+          }
+        }
+      }
+    }
+    return spherical_weights_;
+  }
+
+  template <PairMode kMode>
+  const std::vector<ProjectionTerm<Real>>& ProjectionTerms(bool half) const {
+    if (projection_ready_ && projection_mode_ == kMode &&
+        projection_half_ == half) {
+      return projection_terms_;
+    }
+    constexpr int kChannels = kMode == PairMode::kScalar             ? 1
+                              : kMode == PairMode::kDoubleDerivative ? 4
+                                                                     : 3;
+    constexpr int kBlocks = kChannels == 3 ? 3 : 1;
+    const int spin_a = this->spin_a / (half ? 2 : 1);
+    const int spin_pairs = spin_a * spin_b;
+    const int sph_a = 2 * angular_a + 1, sph_b = 2 * angular_b + 1;
+    const auto& ua = SphericalSpinorTerms(angular_a);
+    const auto& ub = SphericalSpinorTerms(angular_b);
+    std::vector<ProjectionTerm<Real>> terms;
+    // Each Pauli matrix selects two spin pairs and at most four orbital pairs.
+    terms.reserve(static_cast<std::size_t>(spin_pairs) * kBlocks * kChannels *
+                  8);
+    for (int i = 0; i < spin_a; ++i) {
+      for (int j = 0; j < spin_b; ++j) {
+        for (int s = 0; s < 2; ++s) {
+          for (int t = 0; t < 2; ++t) {
+            if constexpr (kMode == PairMode::kScalar) {
+              if (s != t) {
+                continue;
+              }
+            }
+            const std::array<WorkComplex, 4> sigma{
+                Real(s == t), Real(s != t),
+                WorkComplex(0, s == t   ? 0
+                               : s == 0 ? -1
+                                        : 1),
+                Real(s == t ? (s == 0 ? 1 : -1) : 0)};
+            for (const auto& left :
+                 ua[s][half && i >= angular_a ? i + angular_a : i]) {
+              if (left.weight == Complex(0)) {
+                continue;
+              }
+              for (const auto& right : ub[t][j]) {
+                if (right.weight == Complex(0)) {
+                  continue;
+                }
+                const WorkComplex weight = std::conj(WorkComplex(left.weight)) *
+                                           WorkComplex(right.weight);
+                for (int u = 0; u < kBlocks; ++u) {
+                  for (int v = 0; v < kChannels; ++v) {
+                    WorkComplex factor;
+                    if constexpr (kMode == PairMode::kScalar) {
+                      factor = weight;
+                    } else if constexpr (kMode == PairMode::kDoubleDerivative) {
+                      factor = weight * sigma[v];
+                      if (v) {
+                        factor *= WorkComplex(0, 1);
+                      }
+                    } else {
+                      constexpr int kPhase =
+                          kMode == PairMode::kCurrentBra ? 1 : -1;
+                      factor =
+                          weight * (u == v ? WorkComplex(0, kPhase) * sigma[0]
+                                           : Real((u + 1) % 3 == v ? 1 : -1) *
+                                                 sigma[4 - u - v]);
+                    }
+                    if (factor == WorkComplex(0)) {
+                      continue;
+                    }
+                    assert(factor.real() == 0 || factor.imag() == 0);
+                    const bool imaginary = factor.real() == 0;
+                    terms.push_back(
+                        {(v * sph_a + left.index) * sph_b + right.index,
+                         2 * ((i * spin_b + j) * kBlocks + u) + imaginary,
+                         imaginary ? factor.imag() : factor.real()});
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    projection_terms_ = std::move(terms);
+    projection_mode_ = kMode;
+    projection_half_ = half;
+    projection_ready_ = true;
+    return projection_terms_;
+  }
+
  private:
+  // Invocation-local: geometry and primitive/contraction values are never
+  // cached.
+  mutable std::array<std::vector<Real>, 2> spherical_weights_;
+  mutable std::vector<ProjectionTerm<Real>> projection_terms_;
+  mutable PairMode projection_mode_ = PairMode::kScalar;
+  mutable bool projection_half_ = false, projection_ready_ = false;
   mutable std::vector<WorkComplex> owned_weights_;
   mutable const std::vector<WorkComplex>* weights_ = nullptr;
 
@@ -1007,6 +1149,273 @@ inline void ProjectPauliPair(const SpinorPairTransform<Real>& transform,
   }
 }
 
+template <PairMode kMode, typename Real>
+inline void CartesianOperatorAxesInto(const Pair<Real>& pair, const Shell& a,
+                                      int ia, const Shell& b, int ib,
+                                      std::span<const std::span<Real>> axes) {
+  static_assert(kMode != PairMode::kScalar);
+  constexpr bool kBoth = kMode == PairMode::kDoubleDerivative;
+  constexpr bool kBra = kMode == PairMode::kCurrentBra;
+  assert(axes.size() == 9);
+  const std::span<const std::span<Real>> da(axes.data(), 3),
+      db(axes.data() + 3, 3), dab(axes.data() + 6, 3);
+  for (int axis = 0; axis < 3; ++axis) {
+    if (kBoth || kBra) {
+      assert(da[axis].size() ==
+             static_cast<std::size_t>((a.angular + 1) * (b.angular + 1) *
+                                      pair.width));
+    }
+    if (kBoth || !kBra) {
+      assert(db[axis].size() ==
+             static_cast<std::size_t>((a.angular + 1) * (b.angular + 1) *
+                                      pair.width));
+    }
+    if (kBoth) {
+      assert(dab[axis].size() ==
+             static_cast<std::size_t>((a.angular + 1) * (b.angular + 1) *
+                                      pair.width));
+    }
+    // Pair axis rows are zero-padded to pair.width.
+    const auto e = [&](int i, int j, int t) -> Real {
+      if (i < 0 || j < 0) {
+        return 0;
+      }
+      return pair.axis[axis][(i * (pair.right + 1) + j) * pair.width + t];
+    };
+    const Real alpha = a.exponents[ia], beta = b.exponents[ib];
+    for (int i = 0; i <= a.angular; ++i) {
+      for (int j = 0; j <= b.angular; ++j) {
+        for (int t = 0; t < pair.width; ++t) {
+          const int index = (i * (b.angular + 1) + j) * pair.width + t;
+          if (kBoth || kBra) {
+            da[axis][index] = i * e(i - 1, j, t) - 2 * alpha * e(i + 1, j, t);
+          }
+          if (kBoth || !kBra) {
+            db[axis][index] = j * e(i, j - 1, t) - 2 * beta * e(i, j + 1, t);
+          }
+          if (kBoth) {
+            dab[axis][index] = i * j * e(i - 1, j - 1, t) -
+                               2 * alpha * j * e(i + 1, j - 1, t) -
+                               2 * beta * i * e(i - 1, j + 1, t) +
+                               4 * alpha * beta * e(i + 1, j + 1, t);
+          }
+        }
+      }
+    }
+  }
+}
+
+template <PairMode kMode, typename Real>
+inline std::array<std::vector<Real>, 9> CartesianOperatorAxes(
+    const Pair<Real>& pair, const Shell& a, int ia, const Shell& b, int ib) {
+  static_assert(kMode != PairMode::kScalar);
+  std::array<std::vector<Real>, 9> axes;
+  std::array<std::span<Real>, 9> views;
+  const auto size =
+      static_cast<std::size_t>(a.angular + 1) * (b.angular + 1) * pair.width;
+  for (std::size_t axis = 0; axis < 3; ++axis) {
+    if constexpr (kMode == PairMode::kDoubleDerivative ||
+                  kMode == PairMode::kCurrentBra) {
+      axes[axis].resize(size);
+    }
+    if constexpr (kMode == PairMode::kDoubleDerivative ||
+                  kMode == PairMode::kCurrentKet) {
+      axes[axis + 3].resize(size);
+    }
+    if constexpr (kMode == PairMode::kDoubleDerivative) {
+      axes[axis + 6].resize(size);
+    }
+  }
+  for (std::size_t i = 0; i < axes.size(); ++i) {
+    views[i] = axes[i];
+  }
+  CartesianOperatorAxesInto<kMode>(pair, a, ia, b, ib,
+                                   std::span<const std::span<Real>>(views));
+  return axes;
+}
+
+template <PairMode kMode, bool kClear = true, typename Real>
+inline void CartesianOperatorHermiteInto(
+    const Pair<Real>& pair, const Shell& a, const Shell& b,
+    std::span<const Powers> hermite,
+    std::span<const std::span<const Real>> axes, std::span<Real> result) {
+  static_assert(kMode != PairMode::kScalar);
+  const auto ac = PowersFor(a.angular, true), bc = PowersFor(b.angular, true);
+  const int cart_pairs = static_cast<int>(ac.size() * bc.size());
+  const int count = static_cast<int>(hermite.size());
+  constexpr bool kBoth = kMode == PairMode::kDoubleDerivative;
+  constexpr bool kBra = kMode == PairMode::kCurrentBra;
+  // Only exact zero shifts justify parity; a weighted center can differ by an
+  // ulp.
+  const bool coincident =
+      a.angular + b.angular >= 4 && a.center == b.center &&
+      std::equal(pair.center.begin(), pair.center.end(), a.center.begin());
+  assert(result.size() ==
+         static_cast<std::size_t>(kBoth ? 4 : 3) * cart_pairs * count);
+  // Sparse paths leave unsupported powers untouched; owning wrappers prezero.
+  if constexpr (kClear) {
+    std::fill(result.begin(), result.end(), Real(0));
+  }
+  assert(axes.size() == 9);
+  // Differentiate the one-dimensional E tables once, then form their
+  // products.
+  for (int i = 0; i < static_cast<int>(ac.size()); ++i) {
+    for (int j = 0; j < static_cast<int>(bc.size()); ++j) {
+      const int row = i * static_cast<int>(bc.size()) + j;
+      std::array<const Real*, 3> e_rows, left_rows, right_rows, diagonal_rows;
+      for (int u = 0; u < 3; ++u) {
+        const int p = ac[i][u], q = bc[j][u];
+        e_rows[u] =
+            pair.axis[u].data() + (p * (pair.right + 1) + q) * pair.width;
+        const int index = (p * (b.angular + 1) + q) * pair.width;
+        if constexpr (kBoth || kBra) {
+          left_rows[u] = axes[u].data() + index;
+        }
+        if constexpr (kBoth || !kBra) {
+          right_rows[u] = axes[3 + u].data() + index;
+        }
+        if constexpr (kBoth) {
+          diagonal_rows[u] = axes[6 + u].data() + index;
+        }
+      }
+      const auto form = [&]<int kChannel = -1>(int h, const Powers& power) {
+        Real e[3], left[3]{}, right[3]{}, diagonal[3]{};
+        for (int u = 0; u < 3; ++u) {
+          const int t = power[u];
+          e[u] = e_rows[u][t];
+          if (kBoth || kBra) {
+            left[u] = left_rows[u][t];
+          }
+          if (kBoth || !kBra) {
+            right[u] = right_rows[u][t];
+          }
+          if (kBoth) {
+            diagonal[u] = diagonal_rows[u][t];
+          }
+        }
+        if constexpr (kBoth) {
+          if constexpr (kChannel <= 0) {
+            result[static_cast<std::size_t>(row) * count + h] =
+                diagonal[0] * e[1] * e[2] + e[0] * diagonal[1] * e[2] +
+                e[0] * e[1] * diagonal[2];
+          }
+          if constexpr (kChannel < 0 || kChannel == 1) {
+            result[(static_cast<std::size_t>(cart_pairs) + row) * count + h] =
+                e[0] * (left[1] * right[2] - right[1] * left[2]);
+          }
+          if constexpr (kChannel < 0 || kChannel == 2) {
+            result[(static_cast<std::size_t>(2 * cart_pairs) + row) * count +
+                   h] = e[1] * (right[0] * left[2] - left[0] * right[2]);
+          }
+          if constexpr (kChannel < 0 || kChannel == 3) {
+            result[(static_cast<std::size_t>(3 * cart_pairs) + row) * count +
+                   h] = e[2] * (left[0] * right[1] - right[0] * left[1]);
+          }
+        } else {
+          const Real* derivative = kBra ? left : right;
+          for (int u = 0; u < 3; ++u) {
+            if (kChannel < 0 || kChannel == u) {
+              result[(static_cast<std::size_t>(u) * cart_pairs + row) * count +
+                     h] = derivative[u] * e[(u + 1) % 3] * e[(u + 2) % 3];
+            }
+          }
+        }
+      };
+      constexpr int kExtra = kBoth ? 2 : 1;
+      // Sparse indexing repays its cost only for larger complete pair blocks.
+      if (a.angular + b.angular >= 6 &&
+          count == HermiteCount(a.angular + b.angular + kExtra)) {
+        const int dx = ac[i][0] + bc[j][0];
+        const int dy = ac[i][1] + bc[j][1];
+        const int dz = ac[i][2] + bc[j][2];
+        // Derivatives flip their axis parity and add at most kExtra powers.
+        const auto visit = [&]<int kStride, int kChannel = -1>() {
+          constexpr Powers kOdd =
+              kBoth ? Powers{kChannel == 2 || kChannel == 3,
+                             kChannel == 1 || kChannel == 3,
+                             kChannel == 1 || kChannel == 2}
+                    : Powers{kChannel == 0, kChannel == 1, kChannel == 2};
+          constexpr bool kUnion = kChannel < 0 || (kBoth && kChannel == 0);
+          for (int x = kStride == 1 ? 0 : (dx + kOdd[0]) & 1;
+               x <= dx + (kUnion ? kExtra : kOdd[0]); x += kStride) {
+            for (int y = kStride == 1 ? 0 : (dy + kOdd[1]) & 1;
+                 y <= dy + (kUnion ? kExtra - std::max(0, x - dx) : kOdd[1]);
+                 y += kStride) {
+              const int start = kStride == 1 ? 0 : (dz + kOdd[2]) & 1;
+              const int degree = x + y + start, yz = y + start;
+              int h = HermiteCount(degree - 1) + yz * (yz + 1) / 2 + start;
+              int step = (degree + 1) * (degree + 2) / 2 + yz + 2;
+              int second = degree + 3;
+              if constexpr (kStride == 2) {
+                step = 2 * step + second;
+                second = 4 * (second + 1);
+              }
+              for (int z = start;
+                   z <= dz + (kUnion ? kExtra - std::max(0, x - dx) -
+                                           std::max(0, y - dy)
+                                     : kOdd[2]);
+                   z += kStride) {
+                form.template operator()<kChannel>(h, {x, y, z});
+                h += step;
+                step += second;
+                second += kStride * kStride * kStride;
+              }
+            }
+          }
+        };
+        if (coincident) {
+          visit.template operator()<2, 0>();
+          visit.template operator()<2, 1>();
+          visit.template operator()<2, 2>();
+          if constexpr (kBoth) {
+            visit.template operator()<2, 3>();
+          }
+        } else {
+          visit.template operator()<1>();
+        }
+      } else if (coincident) {
+        for (int h = 0; h < count;) {
+          const auto& power = hermite[h];
+          const int degree = power[0] + power[1] + power[2];
+          const int yz = power[1] + power[2];
+          const int end = std::min(count, h + (degree + 1) * (degree + 2) / 2 -
+                                              yz * (yz + 1) / 2 - power[2]);
+          if ((degree + a.angular + b.angular + kExtra) % 2 == 0) {
+            for (; h < end; ++h) {
+              form(h, hermite[h]);
+            }
+          } else {
+            h = end;
+          }
+        }
+      } else {
+        for (int h = 0; h < count; ++h) {
+          form(h, hermite[h]);
+        }
+      }
+    }
+  }
+}
+
+template <PairMode kMode, typename Real>
+inline std::vector<Real> CartesianOperatorHermite(
+    const Pair<Real>& pair, const Shell& a, const Shell& b,
+    std::span<const Powers> hermite, std::span<const std::vector<Real>> axes) {
+  constexpr int kChannels = kMode == PairMode::kDoubleDerivative ? 4 : 3;
+  std::vector<Real> result(static_cast<std::size_t>(kChannels) *
+                           PowersFor(a.angular, true).size() *
+                           PowersFor(b.angular, true).size() * hermite.size());
+  std::array<std::span<const Real>, 9> views;
+  assert(axes.size() == views.size());
+  for (std::size_t i = 0; i < views.size(); ++i) {
+    views[i] = axes[i];
+  }
+  CartesianOperatorHermiteInto<kMode, false>(
+      pair, a, b, hermite, std::span<const std::span<const Real>>(views),
+      std::span<Real>(result));
+  return result;
+}
+
 template <typename Real>
 inline std::vector<Real> CartesianOperatorHermite(
     const Pair<Real>& pair, const Shell& a, int ia, const Shell& b, int ib,
@@ -1015,200 +1424,9 @@ inline std::vector<Real> CartesianOperatorHermite(
     return pair.matrix;
   }
   const auto evaluate = [&]<PairMode kMode>() {
-    const auto ac = PowersFor(a.angular, true), bc = PowersFor(b.angular, true);
-    const int cart_pairs = static_cast<int>(ac.size() * bc.size());
-    const int count = static_cast<int>(hermite.size());
-    constexpr bool kBoth = kMode == PairMode::kDoubleDerivative;
-    constexpr bool kBra = kMode == PairMode::kCurrentBra;
-    const int kChannels = kBoth ? 4 : 3;
-    // Only exact zero shifts justify parity; a weighted center can differ by an
-    // ulp.
-    const bool coincident =
-        a.angular + b.angular >= 4 && a.center == b.center &&
-        std::equal(pair.center.begin(), pair.center.end(), a.center.begin());
-    std::vector<Real> result(static_cast<std::size_t>(kChannels) * cart_pairs *
-                             count);
-    std::array<std::vector<Real>, 3> da, db, dab;
-    const int size = (a.angular + 1) * (b.angular + 1) * pair.width;
-    for (int axis = 0; axis < 3; ++axis) {
-      if (kBoth || kBra) {
-        da[axis].resize(size);
-      }
-      if (kBoth || !kBra) {
-        db[axis].resize(size);
-      }
-      if (kBoth) {
-        dab[axis].resize(size);
-      }
-      // Pair axis rows are zero-padded to pair.width.
-      const auto e = [&](int i, int j, int t) -> Real {
-        if (i < 0 || j < 0) {
-          return 0;
-        }
-        return pair.axis[axis][(i * (pair.right + 1) + j) * pair.width + t];
-      };
-      const Real alpha = a.exponents[ia], beta = b.exponents[ib];
-      for (int i = 0; i <= a.angular; ++i) {
-        for (int j = 0; j <= b.angular; ++j) {
-          for (int t = 0; t < pair.width; ++t) {
-            const int index = (i * (b.angular + 1) + j) * pair.width + t;
-            if (kBoth || kBra) {
-              da[axis][index] = i * e(i - 1, j, t) - 2 * alpha * e(i + 1, j, t);
-            }
-            if (kBoth || !kBra) {
-              db[axis][index] = j * e(i, j - 1, t) - 2 * beta * e(i, j + 1, t);
-            }
-            if (kBoth) {
-              dab[axis][index] = i * j * e(i - 1, j - 1, t) -
-                                 2 * alpha * j * e(i + 1, j - 1, t) -
-                                 2 * beta * i * e(i - 1, j + 1, t) +
-                                 4 * alpha * beta * e(i + 1, j + 1, t);
-            }
-          }
-        }
-      }
-    }
-    // Differentiate the one-dimensional E tables once, then form their
-    // products.
-    for (int i = 0; i < static_cast<int>(ac.size()); ++i) {
-      for (int j = 0; j < static_cast<int>(bc.size()); ++j) {
-        const int row = i * static_cast<int>(bc.size()) + j;
-        std::array<const Real*, 3> e_rows, left_rows, right_rows, diagonal_rows;
-        for (int u = 0; u < 3; ++u) {
-          const int p = ac[i][u], q = bc[j][u];
-          e_rows[u] =
-              pair.axis[u].data() + (p * (pair.right + 1) + q) * pair.width;
-          const int index = (p * (b.angular + 1) + q) * pair.width;
-          if constexpr (kBoth || kBra) {
-            left_rows[u] = da[u].data() + index;
-          }
-          if constexpr (kBoth || !kBra) {
-            right_rows[u] = db[u].data() + index;
-          }
-          if constexpr (kBoth) {
-            diagonal_rows[u] = dab[u].data() + index;
-          }
-        }
-        const auto form = [&]<int kChannel = -1>(int h, const Powers& power) {
-          Real e[3], left[3]{}, right[3]{}, diagonal[3]{};
-          for (int u = 0; u < 3; ++u) {
-            const int t = power[u];
-            e[u] = e_rows[u][t];
-            if (kBoth || kBra) {
-              left[u] = left_rows[u][t];
-            }
-            if (kBoth || !kBra) {
-              right[u] = right_rows[u][t];
-            }
-            if (kBoth) {
-              diagonal[u] = diagonal_rows[u][t];
-            }
-          }
-          if constexpr (kBoth) {
-            if constexpr (kChannel <= 0) {
-              result[static_cast<std::size_t>(row) * count + h] =
-                  diagonal[0] * e[1] * e[2] + e[0] * diagonal[1] * e[2] +
-                  e[0] * e[1] * diagonal[2];
-            }
-            if constexpr (kChannel < 0 || kChannel == 1) {
-              result[(static_cast<std::size_t>(cart_pairs) + row) * count + h] =
-                  e[0] * (left[1] * right[2] - right[1] * left[2]);
-            }
-            if constexpr (kChannel < 0 || kChannel == 2) {
-              result[(static_cast<std::size_t>(2 * cart_pairs) + row) * count +
-                     h] = e[1] * (right[0] * left[2] - left[0] * right[2]);
-            }
-            if constexpr (kChannel < 0 || kChannel == 3) {
-              result[(static_cast<std::size_t>(3 * cart_pairs) + row) * count +
-                     h] = e[2] * (left[0] * right[1] - right[0] * left[1]);
-            }
-          } else {
-            const Real* derivative = kBra ? left : right;
-            for (int u = 0; u < 3; ++u) {
-              if (kChannel < 0 || kChannel == u) {
-                result[(static_cast<std::size_t>(u) * cart_pairs + row) *
-                           count +
-                       h] = derivative[u] * e[(u + 1) % 3] * e[(u + 2) % 3];
-              }
-            }
-          }
-        };
-        constexpr int kExtra = kBoth ? 2 : 1;
-        // Sparse indexing repays its cost only for larger complete pair blocks.
-        if (a.angular + b.angular >= 6 &&
-            count == HermiteCount(a.angular + b.angular + kExtra)) {
-          const int dx = ac[i][0] + bc[j][0];
-          const int dy = ac[i][1] + bc[j][1];
-          const int dz = ac[i][2] + bc[j][2];
-          // Derivatives flip their axis parity and add at most kExtra powers.
-          const auto visit = [&]<int kStride, int kChannel = -1>() {
-            constexpr Powers kOdd =
-                kBoth ? Powers{kChannel == 2 || kChannel == 3,
-                               kChannel == 1 || kChannel == 3,
-                               kChannel == 1 || kChannel == 2}
-                      : Powers{kChannel == 0, kChannel == 1, kChannel == 2};
-            constexpr bool kUnion = kChannel < 0 || (kBoth && kChannel == 0);
-            for (int x = kStride == 1 ? 0 : (dx + kOdd[0]) & 1;
-                 x <= dx + (kUnion ? kExtra : kOdd[0]); x += kStride) {
-              for (int y = kStride == 1 ? 0 : (dy + kOdd[1]) & 1;
-                   y <= dy + (kUnion ? kExtra - std::max(0, x - dx) : kOdd[1]);
-                   y += kStride) {
-                const int start = kStride == 1 ? 0 : (dz + kOdd[2]) & 1;
-                const int degree = x + y + start, yz = y + start;
-                int h = HermiteCount(degree - 1) + yz * (yz + 1) / 2 + start;
-                int step = (degree + 1) * (degree + 2) / 2 + yz + 2;
-                int second = degree + 3;
-                if constexpr (kStride == 2) {
-                  step = 2 * step + second;
-                  second = 4 * (second + 1);
-                }
-                for (int z = start;
-                     z <= dz + (kUnion ? kExtra - std::max(0, x - dx) -
-                                             std::max(0, y - dy)
-                                       : kOdd[2]);
-                     z += kStride) {
-                  form.template operator()<kChannel>(h, {x, y, z});
-                  h += step;
-                  step += second;
-                  second += kStride * kStride * kStride;
-                }
-              }
-            }
-          };
-          if (coincident) {
-            visit.template operator()<2, 0>();
-            visit.template operator()<2, 1>();
-            visit.template operator()<2, 2>();
-            if constexpr (kBoth) {
-              visit.template operator()<2, 3>();
-            }
-          } else {
-            visit.template operator()<1>();
-          }
-        } else if (coincident) {
-          for (int h = 0; h < count;) {
-            const auto& power = hermite[h];
-            const int degree = power[0] + power[1] + power[2];
-            const int yz = power[1] + power[2];
-            const int end =
-                std::min(count, h + (degree + 1) * (degree + 2) / 2 -
-                                    yz * (yz + 1) / 2 - power[2]);
-            if ((degree + a.angular + b.angular + kExtra) % 2 == 0) {
-              for (; h < end; ++h) {
-                form(h, hermite[h]);
-              }
-            } else {
-              h = end;
-            }
-          }
-        } else {
-          for (int h = 0; h < count; ++h) {
-            form(h, hermite[h]);
-          }
-        }
-      }
-    }
-    return result;
+    const auto axes = CartesianOperatorAxes<kMode>(pair, a, ia, b, ib);
+    return CartesianOperatorHermite<kMode>(
+        pair, a, b, hermite, std::span<const std::vector<Real>>(axes));
   };
   if (mode == PairMode::kDoubleDerivative) {
     return evaluate.template operator()<PairMode::kDoubleDerivative>();
@@ -1243,21 +1461,9 @@ inline std::array<std::vector<std::complex<Real>>, 3> SpinorPairHermite(
     const int hcount = static_cast<int>(hermite.size());
     const int rows = a.contractions * spin_a;
     const int cols = b.contractions * transform.spin_b;
-    const auto& ua = SphericalSpinorTerms(a.angular);
-    const auto& ub = SphericalSpinorTerms(b.angular);
-    const auto& spherical_a = Cart2Sph<Real>(a.angular);
-    const auto& spherical_b = Cart2Sph<Real>(b.angular);
-    std::vector<Real> wa(sph_a * cart_a), wb(sph_b * cart_b);
-    for (int p = 0; p < sph_a; ++p) {
-      for (int x = 0; x < cart_a; ++x) {
-        wa[p * cart_a + x] = spherical_a[x * sph_a + p];
-      }
-    }
-    for (int q = 0; q < sph_b; ++q) {
-      for (int y = 0; y < cart_b; ++y) {
-        wb[q * cart_b + y] = spherical_b[y * sph_b + q];
-      }
-    }
+    const auto& weights = transform.SphericalWeights();
+    const auto& wa = weights[0];
+    const auto& wb = weights[1];
     std::array<std::vector<WorkComplex>, 3> output;
     for (int u = 0; u < kBlocks; ++u) {
       output[u].resize(static_cast<std::size_t>(rows) * cols * hcount);
@@ -1293,72 +1499,14 @@ inline std::array<std::vector<std::complex<Real>>, 3> SpinorPairHermite(
                                      kChannels * projected_size);
     // Pure-phase CG terms update one contiguous real/imaginary plane each.
     auto base = scratch.last(base_size);
-    std::vector<ProjectionTerm<Real>> terms;
-    // Each Pauli matrix selects two spin pairs and at most four orbital pairs.
-    terms.reserve(static_cast<std::size_t>(spin_pairs) * kBlocks * kChannels *
-                  8);
-    for (int i = 0; i < spin_a; ++i) {
-      for (int j = 0; j < transform.spin_b; ++j) {
-        for (int s = 0; s < 2; ++s) {
-          for (int t = 0; t < 2; ++t) {
-            if constexpr (kMode == PairMode::kScalar) {
-              if (s != t) {
-                continue;
-              }
-            }
-            const std::array<WorkComplex, 4> sigma{
-                Real(s == t), Real(s != t),
-                WorkComplex(0, s == t   ? 0
-                               : s == 0 ? -1
-                                        : 1),
-                Real(s == t ? (s == 0 ? 1 : -1) : 0)};
-            for (const auto& left :
-                 ua[s][half && i >= a.angular ? i + a.angular : i]) {
-              if (left.weight == Complex(0)) {
-                continue;
-              }
-              for (const auto& right : ub[t][j]) {
-                if (right.weight == Complex(0)) {
-                  continue;
-                }
-                const WorkComplex weight = std::conj(WorkComplex(left.weight)) *
-                                           WorkComplex(right.weight);
-                for (int u = 0; u < kBlocks; ++u) {
-                  for (int v = 0; v < kChannels; ++v) {
-                    WorkComplex factor;
-                    if constexpr (kMode == PairMode::kScalar) {
-                      factor = weight;
-                    } else if constexpr (kMode == PairMode::kDoubleDerivative) {
-                      factor = weight * sigma[v];
-                      if (v) {
-                        factor *= WorkComplex(0, 1);
-                      }
-                    } else {
-                      constexpr int kPhase =
-                          kMode == PairMode::kCurrentBra ? 1 : -1;
-                      factor =
-                          weight * (u == v ? WorkComplex(0, kPhase) * sigma[0]
-                                           : Real((u + 1) % 3 == v ? 1 : -1) *
-                                                 sigma[4 - u - v]);
-                    }
-                    if (factor == WorkComplex(0)) {
-                      continue;
-                    }
-                    assert(factor.real() == 0 || factor.imag() == 0);
-                    const bool imaginary = factor.real() == 0;
-                    terms.push_back(
-                        {(v * sph_a + left.index) * sph_b + right.index,
-                         2 * ((i * transform.spin_b + j) * kBlocks + u) +
-                             imaginary,
-                         imaginary ? factor.imag() : factor.real()});
-                  }
-                }
-              }
-            }
-          }
-        }
+    const auto& terms = transform.template ProjectionTerms<kMode>(half);
+    const auto derivative_axes = [&] {
+      if constexpr (kMode == PairMode::kScalar) {
+        return std::array<std::vector<Real>, 9>{};
+      } else {
+        return CartesianOperatorAxes<kMode>(pair, a, ia, b, ib);
       }
-    }
+    }();
     for (int start = 0; start < hcount; start += kHermiteTileSize) {
       const int span = std::min(kHermiteTileSize, hcount - start);
       std::vector<Real> coefficients;
@@ -1372,8 +1520,9 @@ inline std::array<std::vector<std::complex<Real>>, 3> SpinorPairHermite(
               coefficients.data() + static_cast<std::size_t>(cart) * span);
         }
       } else {
-        coefficients = CartesianOperatorHermite(pair, a, ia, b, ib, kMode,
-                                                hermite.subspan(start, span));
+        coefficients = CartesianOperatorHermite<kMode>(
+            pair, a, b, hermite.subspan(start, span),
+            std::span<const std::vector<Real>>(derivative_axes));
       }
       // Compress real orbital coefficients before the sparse CG assembly.
       for (int v = 0; v < kChannels; ++v) {
@@ -1643,47 +1792,74 @@ inline std::vector<Complex> SmallTwoImpl(Operator op, const Shell& a,
                    : std::unique_ptr<Real[]>{};
   RTable<Real> rtable(a.angular + b.angular + c.angular + d.angular +
                       (right_derivatives ? 4 : 2));
-  std::vector<std::vector<WorkComplex>> right_cache;
+  struct CachedPair {
+    Real exponent, amplitude;
+    std::array<Real, 3> shift;
+    std::vector<WorkComplex> coefficients;
+  };
+  const auto make_right = [&](int ic, int id) {
+    const Pair<Real> pair(c, ic, d, id, right_derivatives ? 1 : 0,
+                          right_derivatives ? 1 : 0);
+    return CachedPair{pair.exponent, pair.amplitude, PairShift(pair, c, d, id),
+                      SpinorHermite(pair, c, ic, d, id, right_transform,
+                                    right_derivatives, cd_h, kHalf)};
+  };
   const std::size_t right_pairs = c.exponents.size() * d.exponents.size();
-  if (static_cast<long double>(right_pairs) * pcd * hcd * sizeof(WorkComplex) <=
-      kPairCacheLimit) {
-    right_cache.reserve(right_pairs);
-    for (int ic = 0; ic < static_cast<int>(c.exponents.size()); ++ic) {
-      for (int id = 0; id < static_cast<int>(d.exponents.size()); ++id) {
-        const Pair<Real> pair(c, ic, d, id, right_derivatives ? 1 : 0,
-                              right_derivatives ? 1 : 0);
-        right_cache.push_back(SpinorHermite(pair, c, ic, d, id, right_transform,
-                                            right_derivatives, cd_h, kHalf));
+  const long double right_bytes =
+      static_cast<long double>(pcd) * hcd * sizeof(WorkComplex) +
+      sizeof(CachedPair);
+  const auto bounded_pairs = std::min(
+      right_pairs, static_cast<std::size_t>(kPairCacheLimit / right_bytes));
+  // A single left pair has no cross-pair reuse to repay panel storage.
+  const bool single_left = a.exponents.size() == 1 && b.exponents.size() == 1;
+  const auto right_capacity = single_left && bounded_pairs != right_pairs
+                                  ? std::size_t{0}
+                                  : bounded_pairs;
+  std::vector<CachedPair> right_cache;
+  right_cache.reserve(right_capacity);
+  const bool reuse_left = right_derivatives && right_capacity != 0 &&
+                          right_capacity == right_pairs && SameShell(a, c) &&
+                          SameShell(b, d);
+  // Full-cache order is unchanged; partial panels never alias the left cache.
+  const auto panel_size = right_capacity == 0 ? right_pairs : right_capacity;
+  for (std::size_t panel_begin = 0; panel_begin < right_pairs;
+       panel_begin += std::min(panel_size, right_pairs - panel_begin)) {
+    const auto panel_end =
+        panel_begin + std::min(panel_size, right_pairs - panel_begin);
+    right_cache.clear();
+    if (right_capacity != 0) {
+      for (auto pair_index = panel_begin; pair_index < panel_end;
+           ++pair_index) {
+        right_cache.push_back(make_right(pair_index / d.exponents.size(),
+                                         pair_index % d.exponents.size()));
       }
     }
-  }
-  const bool reuse_left = right_derivatives && !right_cache.empty() &&
-                          SameShell(a, c) && SameShell(b, d);
-  for (int ia = 0; ia < static_cast<int>(a.exponents.size()); ++ia) {
-    for (int ib = 0; ib < static_cast<int>(b.exponents.size()); ++ib) {
-      const Pair<Real> left(a, ia, b, ib, 1, 1);
-      const auto left_shift = PairShift(left, a, b, ib);
-      auto local_left = reuse_left
-                            ? std::vector<WorkComplex>{}
-                            : SpinorHermite(left, a, ia, b, ib, left_transform,
-                                            true, ab_h, kHalf);
-      const auto& left_e =
-          reuse_left ? right_cache[ia * b.exponents.size() + ib] : local_left;
-      for (int ic = 0; ic < static_cast<int>(c.exponents.size()); ++ic) {
-        for (int id = 0; id < static_cast<int>(d.exponents.size()); ++id) {
-          const Pair<Real> right(c, ic, d, id, right_derivatives ? 1 : 0,
-                                 right_derivatives ? 1 : 0);
-          auto local_right =
-              right_cache.empty()
-                  ? SpinorHermite(right, c, ic, d, id, right_transform,
-                                  right_derivatives, cd_h, kHalf)
-                  : std::vector<WorkComplex>{};
-          const auto& right_e = right_cache.empty()
-                                    ? local_right
-                                    : right_cache[ic * d.exponents.size() + id];
+    for (int ia = 0; ia < static_cast<int>(a.exponents.size()); ++ia) {
+      for (int ib = 0; ib < static_cast<int>(b.exponents.size()); ++ib) {
+        const Pair<Real> left(a, ia, b, ib, 1, 1);
+        const auto left_shift = PairShift(left, a, b, ib);
+        auto local_left =
+            reuse_left ? std::vector<WorkComplex>{}
+                       : SpinorHermite(left, a, ia, b, ib, left_transform, true,
+                                       ab_h, kHalf);
+        const auto& left_e =
+            reuse_left ? right_cache[ia * b.exponents.size() + ib].coefficients
+                       : local_left;
+        for (auto pair_index = panel_begin; pair_index < panel_end;
+             ++pair_index) {
+          const int ic = static_cast<int>(pair_index / d.exponents.size());
+          const int id = static_cast<int>(pair_index % d.exponents.size());
+          CachedPair local_right{};
+          if (right_cache.empty()) {
+            local_right = make_right(ic, id);
+          }
+          const auto& right = right_cache.empty()
+                                  ? local_right
+                                  : right_cache[pair_index - panel_begin];
+          const auto& right_e = right.coefficients;
           const Real rho =
               left.exponent * right.exponent / (left.exponent + right.exponent);
-          const auto right_shift = PairShift(right, c, d, id);
+          const auto& right_shift = right.shift;
           std::array<Real, 3> delta{};
           for (int axis = 0; axis < 3; ++axis) {
             delta[axis] = (Real(a.center[axis]) - Real(c.center[axis])) +
@@ -1748,12 +1924,12 @@ inline std::array<std::vector<std::complex<Real>>, 3> SpinorCurrentHermite(
       hermite, half);
 }
 
-template <typename Real>
+template <typename Real, typename Storage>
 #if defined(__GNUC__)
 __attribute__((noinline))
 #endif
-inline Real TensorR(RTable<Real>& table, const Powers& order, auto u, auto v,
-                    const std::array<Real, 3>& delta, Real rho) {
+inline Real TensorR(RTable<Real, Storage>& table, const Powers& order, auto u,
+                    auto v, const std::array<Real, 3>& delta, Real rho) {
   const auto r = [&](Powers p, int n) -> Real {
     if (p[0] < 0 || p[1] < 0 || p[2] < 0) {
       return 0;
@@ -1785,11 +1961,8 @@ inline std::vector<Complex> CartesianPauliTwoImpl(
     PairMode left_mode, PairMode right_mode, const Shell& a, const Shell& b,
     const Shell& c, const Shell& d, const Accuracy& accuracy, bool swap_pairs) {
   using WorkComplex = std::complex<Real>;
-  const bool spherical = kUseBlas && std::is_same_v<Real, double> &&
-                         a.angular + b.angular >= 4 &&
-                         c.angular + d.angular >= 4;
-  const auto representation =
-      spherical ? Representation::Spherical : Representation::Cartesian;
+  const auto representation = CartesianPauliRepresentation<Real>(a, b, c, d);
+  const bool spherical = representation == Representation::Spherical;
   const bool gaunt = left_mode == PairMode::kCurrentKet;
   const bool right_bra = right_mode == PairMode::kCurrentBra;
   const int channels_a = left_mode == PairMode::kScalar             ? 1
@@ -1870,26 +2043,30 @@ inline std::vector<Complex> CartesianPauliTwoImpl(
                                                     right_mode, cd_h),
                      c, d, channels_b, hcd)};
   };
-  std::vector<CachedPair> right_cache;
-  if (static_cast<long double>(c.exponents.size()) * d.exponents.size() *
-          (static_cast<std::size_t>(channels_b) * cd_rows * hcd * sizeof(Real) +
-           sizeof(CachedPair)) <=
-      kPairCacheLimit) {
-    right_cache.reserve(c.exponents.size() * d.exponents.size());
-    for (int ic = 0; ic < static_cast<int>(c.exponents.size()); ++ic) {
-      for (int id = 0; id < static_cast<int>(d.exponents.size()); ++id) {
-        right_cache.push_back(make_right(ic, id));
-      }
-    }
-  }
-  const bool reuse_left = left_mode == right_mode && !right_cache.empty() &&
-                          SameShell(a, c) && SameShell(b, d);
   const bool contract_ket =
       kUseBlas && std::is_same_v<Real, double> && !kBreit &&
       left_mode == PairMode::kDoubleDerivative &&
       right_mode == PairMode::kScalar && contractions == 1 &&
       c.exponents.size() * d.exponents.size() > 1 &&
       static_cast<std::size_t>(hab) * cd_rows <= intermediate.size();
+  const std::size_t right_pairs = c.exponents.size() * d.exponents.size();
+  const long double right_bytes =
+      static_cast<long double>(channels_b) * cd_rows * hcd * sizeof(Real) +
+      sizeof(CachedPair);
+  const auto bounded_pairs = std::min(
+      right_pairs, static_cast<std::size_t>(kPairCacheLimit / right_bytes));
+  // Keep the compensated whole-ket reduction order unchanged.
+  const bool single_left = a.exponents.size() == 1 && b.exponents.size() == 1;
+  const auto right_capacity =
+      (contract_ket || single_left) && bounded_pairs != right_pairs
+          ? std::size_t{0}
+          : bounded_pairs;
+  std::vector<CachedPair> right_cache;
+  right_cache.reserve(right_capacity);
+  const bool reuse_left = left_mode == right_mode && right_capacity != 0 &&
+                          right_capacity == right_pairs && SameShell(a, c) &&
+                          SameShell(b, d);
+
   std::optional<RTable<long double>> precise_r;
   if (contract_ket) {
     precise_r.emplace(maximum);
@@ -1911,31 +2088,47 @@ inline std::vector<Complex> CartesianPauliTwoImpl(
       AccumulateProduct(term, sum, error, first, second);
     }
   };
-  for (int ia = 0; ia < static_cast<int>(a.exponents.size()); ++ia) {
-    for (int ib = 0; ib < static_cast<int>(b.exponents.size()); ++ib) {
-      const Pair<Real> left(a, ia, b, ib, extra_a, extra_b);
-      const auto left_shift = PairShift(left, a, b, ib);
-      const auto local_left =
-          reuse_left ? std::vector<Real>{}
-                     : project_pair(CartesianOperatorHermite(left, a, ia, b, ib,
-                                                             left_mode, ab_h),
-                                    a, b, channels_a, hab);
-      const auto& left_e =
-          reuse_left ? right_cache[ia * b.exponents.size() + ib].coefficients
-                     : local_left;
-      if (contract_ket) {
-        std::fill_n(intermediate.data(), ket_term.size(), Real(0));
-        std::fill(ket_error.begin(), ket_error.end(), Real(0));
+  // Full-cache order is unchanged; partial panels never alias the left cache.
+  const auto panel_size = right_capacity == 0 ? right_pairs : right_capacity;
+  for (std::size_t panel_begin = 0; panel_begin < right_pairs;
+       panel_begin += std::min(panel_size, right_pairs - panel_begin)) {
+    const auto panel_end =
+        panel_begin + std::min(panel_size, right_pairs - panel_begin);
+    right_cache.clear();
+    if (right_capacity != 0) {
+      for (auto pair_index = panel_begin; pair_index < panel_end;
+           ++pair_index) {
+        right_cache.push_back(make_right(pair_index / d.exponents.size(),
+                                         pair_index % d.exponents.size()));
       }
-      for (int ic = 0; ic < static_cast<int>(c.exponents.size()); ++ic) {
-        for (int id = 0; id < static_cast<int>(d.exponents.size()); ++id) {
+    }
+    for (int ia = 0; ia < static_cast<int>(a.exponents.size()); ++ia) {
+      for (int ib = 0; ib < static_cast<int>(b.exponents.size()); ++ib) {
+        const Pair<Real> left(a, ia, b, ib, extra_a, extra_b);
+        const auto left_shift = PairShift(left, a, b, ib);
+        const auto local_left =
+            reuse_left ? std::vector<Real>{}
+                       : project_pair(CartesianOperatorHermite(
+                                          left, a, ia, b, ib, left_mode, ab_h),
+                                      a, b, channels_a, hab);
+        const auto& left_e =
+            reuse_left ? right_cache[ia * b.exponents.size() + ib].coefficients
+                       : local_left;
+        if (contract_ket) {
+          std::fill_n(intermediate.data(), ket_term.size(), Real(0));
+          std::fill(ket_error.begin(), ket_error.end(), Real(0));
+        }
+        for (auto pair_index = panel_begin; pair_index < panel_end;
+             ++pair_index) {
+          const int ic = static_cast<int>(pair_index / d.exponents.size());
+          const int id = static_cast<int>(pair_index % d.exponents.size());
           CachedPair local_right{};
           if (right_cache.empty()) {
             local_right = make_right(ic, id);
           }
           const auto& right = right_cache.empty()
                                   ? local_right
-                                  : right_cache[ic * d.exponents.size() + id];
+                                  : right_cache[pair_index - panel_begin];
           const auto& right_e = right.coefficients;
           const Real rho =
               left.exponent * right.exponent / (left.exponent + right.exponent);
@@ -2141,21 +2334,22 @@ inline std::vector<Complex> CartesianPauliTwoImpl(
             }
           }
         }
-      }
-      if (contract_ket) {
-        // H_left is independent of the ket primitive; contract that sum first.
-        for (std::size_t i = 0; i < ket_term.size(); ++i) {
-          intermediate[i] += ket_error[i];
+        if (contract_ket) {
+          // H_left is independent of the ket primitive; contract that sum
+          // first.
+          for (std::size_t i = 0; i < ket_term.size(); ++i) {
+            intermediate[i] += ket_error[i];
+          }
+          if (!mdgint::BlasGemm(mdgint::BlasOperation::kNone,
+                                mdgint::BlasOperation::kNone,
+                                channels_a * ab_rows, cd_rows, hab, Real(1),
+                                left_e.data(), hab, intermediate.data(),
+                                cd_rows, Real(0), primitive.data(), cd_rows)) {
+            throw std::invalid_argument("mdgint BLAS dimensions");
+          }
+          accumulate(primitive, cart, bra_error, a.coefficients[ia],
+                     b.coefficients[ib]);
         }
-        if (!mdgint::BlasGemm(mdgint::BlasOperation::kNone,
-                              mdgint::BlasOperation::kNone,
-                              channels_a * ab_rows, cd_rows, hab, Real(1),
-                              left_e.data(), hab, intermediate.data(), cd_rows,
-                              Real(0), primitive.data(), cd_rows)) {
-          throw std::invalid_argument("mdgint BLAS dimensions");
-        }
-        accumulate(primitive, cart, bra_error, a.coefficients[ia],
-                   b.coefficients[ib]);
       }
     }
   }
@@ -2502,48 +2696,73 @@ inline std::vector<Complex> MagneticTwoImpl(Operator op, const Shell& a,
   RTable<Real> rtable(
       a.angular + b.angular + c.angular + d.angular + (breit ? 4 : 2),
       breit ? 2 : 0);
-  std::vector<std::array<std::vector<WorkComplex>, 3>> right_cache;
+  struct CachedPair {
+    Real exponent, amplitude;
+    std::array<Real, 3> shift;
+    std::array<std::vector<WorkComplex>, 3> coefficients;
+  };
+  const auto make_right = [&](int ic, int id) {
+    const Pair<Real> pair(c, ic, d, id, right_bra ? 1 : 0, right_bra ? 0 : 1);
+    return CachedPair{pair.exponent, pair.amplitude, PairShift(pair, c, d, id),
+                      SpinorCurrentHermite(pair, c, ic, d, id, right_transform,
+                                           right_bra, cd_h, kHalf)};
+  };
   const std::size_t right_pairs = c.exponents.size() * d.exponents.size();
-  if (static_cast<long double>(right_pairs) * pcd * hcd * 3 *
-          sizeof(WorkComplex) <=
-      kPairCacheLimit) {
-    right_cache.reserve(right_pairs);
-    for (int ic = 0; ic < static_cast<int>(c.exponents.size()); ++ic) {
-      for (int id = 0; id < static_cast<int>(d.exponents.size()); ++id) {
-        const Pair<Real> pair(c, ic, d, id, right_bra ? 1 : 0,
-                              right_bra ? 0 : 1);
-        right_cache.push_back(SpinorCurrentHermite(
-            pair, c, ic, d, id, right_transform, right_bra, cd_h, kHalf));
+  const long double right_bytes =
+      static_cast<long double>(pcd) * hcd * 3 * sizeof(WorkComplex) +
+      sizeof(CachedPair);
+  const auto bounded_pairs = std::min(
+      right_pairs, static_cast<std::size_t>(kPairCacheLimit / right_bytes));
+  // A single left pair has no cross-pair reuse to repay panel storage.
+  const bool single_left = a.exponents.size() == 1 && b.exponents.size() == 1;
+  const auto right_capacity = single_left && bounded_pairs != right_pairs
+                                  ? std::size_t{0}
+                                  : bounded_pairs;
+  std::vector<CachedPair> right_cache;
+  right_cache.reserve(right_capacity);
+  const bool reuse_left = !right_bra && right_capacity != 0 &&
+                          right_capacity == right_pairs && SameShell(a, c) &&
+                          SameShell(b, d);
+  // Full-cache order is unchanged; partial panels never alias the left cache.
+  const auto panel_size = right_capacity == 0 ? right_pairs : right_capacity;
+  for (std::size_t panel_begin = 0; panel_begin < right_pairs;
+       panel_begin += std::min(panel_size, right_pairs - panel_begin)) {
+    const auto panel_end =
+        panel_begin + std::min(panel_size, right_pairs - panel_begin);
+    right_cache.clear();
+    if (right_capacity != 0) {
+      for (auto pair_index = panel_begin; pair_index < panel_end;
+           ++pair_index) {
+        right_cache.push_back(make_right(pair_index / d.exponents.size(),
+                                         pair_index % d.exponents.size()));
       }
     }
-  }
-  const bool reuse_left =
-      !right_bra && !right_cache.empty() && SameShell(a, c) && SameShell(b, d);
-  for (int ia = 0; ia < static_cast<int>(a.exponents.size()); ++ia) {
-    for (int ib = 0; ib < static_cast<int>(b.exponents.size()); ++ib) {
-      const Pair<Real> left(a, ia, b, ib, 0, 1);
-      const auto left_shift = PairShift(left, a, b, ib);
-      auto local_left =
-          reuse_left ? std::array<std::vector<WorkComplex>, 3>{}
-                     : SpinorCurrentHermite(left, a, ia, b, ib, left_transform,
-                                            false, ab_h, kHalf);
-      const auto& left_e =
-          reuse_left ? right_cache[ia * b.exponents.size() + ib] : local_left;
-      for (int ic = 0; ic < static_cast<int>(c.exponents.size()); ++ic) {
-        for (int id = 0; id < static_cast<int>(d.exponents.size()); ++id) {
-          const Pair<Real> right(c, ic, d, id, right_bra ? 1 : 0,
-                                 right_bra ? 0 : 1);
-          auto local_right =
-              right_cache.empty()
-                  ? SpinorCurrentHermite(right, c, ic, d, id, right_transform,
-                                         right_bra, cd_h, kHalf)
-                  : std::array<std::vector<WorkComplex>, 3>{};
-          const auto& right_e = right_cache.empty()
-                                    ? local_right
-                                    : right_cache[ic * d.exponents.size() + id];
+    for (int ia = 0; ia < static_cast<int>(a.exponents.size()); ++ia) {
+      for (int ib = 0; ib < static_cast<int>(b.exponents.size()); ++ib) {
+        const Pair<Real> left(a, ia, b, ib, 0, 1);
+        const auto left_shift = PairShift(left, a, b, ib);
+        auto local_left = reuse_left ? std::array<std::vector<WorkComplex>, 3>{}
+                                     : SpinorCurrentHermite(left, a, ia, b, ib,
+                                                            left_transform,
+                                                            false, ab_h, kHalf);
+        const auto& left_e =
+            reuse_left ? right_cache[ia * b.exponents.size() + ib].coefficients
+                       : local_left;
+        for (auto pair_index = panel_begin; pair_index < panel_end;
+             ++pair_index) {
+          const int ic = static_cast<int>(pair_index / d.exponents.size());
+          const int id = static_cast<int>(pair_index % d.exponents.size());
+          CachedPair local_right{};
+          if (right_cache.empty()) {
+            local_right = make_right(ic, id);
+          }
+          const auto& right = right_cache.empty()
+                                  ? local_right
+                                  : right_cache[pair_index - panel_begin];
+          const auto& right_e = right.coefficients;
           const Real rho =
               left.exponent * right.exponent / (left.exponent + right.exponent);
-          const auto right_shift = PairShift(right, c, d, id);
+          const auto& right_shift = right.shift;
           std::array<Real, 3> delta{};
           for (int axis = 0; axis < 3; ++axis) {
             delta[axis] = (Real(a.center[axis]) - Real(c.center[axis])) +
@@ -2644,6 +2863,894 @@ inline std::vector<Complex> MagneticTwoImpl(Operator op, const Shell& a,
                         static_cast<double>(result[i].imag()));
   }
   return output;
+}
+
+inline std::size_t PauliProduct(std::size_t a, std::size_t b) {
+  if (b && a > std::numeric_limits<std::size_t>::max() / b)
+    throw std::length_error("Pauli capacity overflow");
+  return a * b;
+}
+inline std::size_t PauliSum(std::size_t a, std::size_t b) {
+  if (a > std::numeric_limits<std::size_t>::max() - b)
+    throw std::length_error("Pauli offset overflow");
+  return a + b;
+}
+template <class T>
+void PreparedPauli::Reserve(Buffer slot, std::size_t count) {
+  const auto offset = PauliSum(bytes_, Alignment() - 1) & ~(Alignment() - 1);
+  const auto size = PauliProduct(count, sizeof(T));
+  buffers_[static_cast<std::size_t>(slot)] = {offset, size};
+  bytes_ = PauliSum(offset, size);
+}
+template <class T>
+std::span<T> PreparedPauli::Get(Buffer slot,
+                                std::span<std::byte> storage) const {
+  const auto [offset, size] = buffers_[static_cast<std::size_t>(slot)];
+  return {reinterpret_cast<T*>(storage.data() + offset), size / sizeof(T)};
+}
+template <class Real, bool scalar = false>
+void ExecutePauli(const PreparedPauli&,
+                  std::span<std::conditional_t<scalar, Real, double>>,
+                  std::span<std::byte>, WriteMode);
+template <class Real>
+inline PreparedPauli MakePauliShape(Operator op,
+                                    const std::array<ShellShape, 4>& shapes,
+                                    Accuracy accuracy) {
+  using PauliBuffer = PreparedPauli::Buffer;
+  if (op != Operator::CoulombSSLL && op != Operator::CoulombSSSS)
+    throw std::invalid_argument("Real Pauli supports SSLL/SSSS");
+  Validate(accuracy);
+  PreparedPauli p;
+  p.op_ = op;
+  p.accuracy_ = accuracy;
+  p.channels_b_ = op == Operator::CoulombSSSS ? 4 : 1;
+  p.output_ = 4 * p.channels_b_;
+  for (std::size_t a = 0; a < 4; ++a) {
+    const auto s = shapes[a];
+    if (s.angular < 0 || s.angular > 6 || s.contractions <= 0 ||
+        !s.primitives || s.primitives > std::numeric_limits<int>::max())
+      throw std::invalid_argument("Invalid Pauli shell shape");
+    (void)PauliProduct(PauliProduct(s.primitives, s.contractions),
+                       sizeof(double));
+    p.primitives_[a] = s.primitives;
+    p.angular_[a] = s.angular;
+    p.contractions_[a] = s.contractions;
+    p.pure_[a] = 2 * s.angular + 1;
+    p.cart_[a] = (s.angular + 1) * (s.angular + 2) / 2;
+    p.shape_[a] = PauliProduct(s.contractions, p.pure_[a]);
+    p.ctrs_ = PauliProduct(p.ctrs_, s.contractions);
+    p.output_ = PauliProduct(p.output_, p.shape_[a]);
+  }
+  (void)PauliProduct(p.output_, sizeof(double));
+  const int lo = p.angular_[0] + p.angular_[1] + 2;
+  const int ro = p.angular_[2] + p.angular_[3] + (p.channels_b_ == 4 ? 2 : 0);
+  p.hab_ = HermiteCount(lo);
+  p.hcd_ = HermiteCount(ro);
+  p.maximum_ = lo + ro;
+  p.left_rows_ = 4 * p.pure_[0] * p.pure_[1];
+  p.right_rows_ = p.channels_b_ * p.pure_[2] * p.pure_[3];
+  p.right_pairs_ = PauliProduct(p.primitives_[2], p.primitives_[3]);
+  const auto right_size = PauliProduct(p.right_rows_, p.hcd_);
+  const auto row_bytes = PauliProduct(PauliSum(right_size, 5), sizeof(Real));
+  p.capacity_ = std::min(p.right_pairs_, kPairCacheLimit / row_bytes);
+  p.contract_ket_ = kUseBlas && std::is_same_v<Real, double> &&
+                    p.channels_b_ == 1 && p.ctrs_ == 1 && p.right_pairs_ > 1;
+  if ((p.contract_ket_ || (p.primitives_[0] == 1 && p.primitives_[1] == 1)) &&
+      p.capacity_ != p.right_pairs_)
+    p.capacity_ = 0;
+  const auto left_axis =
+      3 * (p.angular_[0] + 2) * (p.angular_[1] + 2) * (lo + 1);
+  const int extra = p.channels_b_ == 4;
+  const auto right_axis =
+      3 * (p.angular_[2] + extra + 1) * (p.angular_[3] + extra + 1) * (ro + 1);
+  const auto derivative_axis =
+      std::max((p.angular_[0] + 1) * (p.angular_[1] + 1) * (lo + 1),
+               (p.angular_[2] + 1) * (p.angular_[3] + 1) * (ro + 1));
+  const auto cartesian =
+      std::max(PauliProduct(4 * p.cart_[0] * p.cart_[1], p.hab_),
+               PauliProduct(p.channels_b_ * p.cart_[2] * p.cart_[3], p.hcd_));
+  p.Reserve<Real>(PauliBuffer::kLeftAxes, left_axis);
+  p.Reserve<Real>(PauliBuffer::kRightAxes, right_axis);
+  p.Reserve<Real>(PauliBuffer::kDerivativeAxes, 9 * derivative_axis);
+  p.Reserve<Real>(PauliBuffer::kCartesian, cartesian);
+  p.Reserve<Real>(PauliBuffer::kProjection, cartesian);
+  p.Reserve<Real>(PauliBuffer::kLeft, PauliProduct(p.left_rows_, p.hab_));
+  p.Reserve<Real>(
+      PauliBuffer::kRight,
+      PauliProduct(std::max(p.capacity_, std::size_t{1}), right_size));
+  p.Reserve<Real>(PauliBuffer::kGeometry,
+                  PauliProduct(std::max(p.capacity_, std::size_t{1}), 5));
+  p.Reserve<Real>(PauliBuffer::kRadial,
+                  p.contract_ket_ ? 0 : HermiteCount(p.maximum_));
+  p.Reserve<Real>(PauliBuffer::kKernel, PauliProduct(p.hab_, p.hcd_));
+  const auto intermediate = p.contract_ket_
+                                ? PauliProduct(p.hab_, p.right_rows_)
+                                : PauliProduct(p.left_rows_, p.hcd_);
+  p.Reserve<Real>(PauliBuffer::kIntermediate, intermediate);
+  p.Reserve<Real>(PauliBuffer::kPrimitive,
+                  PauliProduct(p.left_rows_, p.right_rows_));
+  const bool direct = p.ctrs_ == 1 && p.right_pairs_ == 1 &&
+                      p.primitives_[0] == 1 && p.primitives_[1] == 1;
+  p.Reserve<Real>(PauliBuffer::kAccumulation, direct ? 0 : p.output_);
+  p.Reserve<Real>(PauliBuffer::kError, p.contract_ket_ ? p.output_ : 0);
+  p.Reserve<Real>(PauliBuffer::kKetTerm, p.contract_ket_ ? intermediate : 0);
+  p.Reserve<Real>(PauliBuffer::kKetError, p.contract_ket_ ? intermediate : 0);
+  p.Reserve<long double>(PauliBuffer::kPreciseRadial,
+                         p.contract_ket_ ? HermiteCount(p.maximum_) : 0);
+  p.Reserve<double>(PauliBuffer::kScaledRadial,
+                    p.contract_ket_ ? HermiteCount(p.maximum_) : 0);
+  p.bytes_ = PauliSum(p.bytes_, 63) & ~std::size_t{63};
+  return p;
+}
+template <class Real>
+inline PreparedPauli BindPauli(Operator op,
+                               const std::array<const Shell*, 4>& shells,
+                               Accuracy accuracy) {
+  std::array<ShellShape, 4> shapes{};
+  for (std::size_t a = 0; a < 4; ++a) {
+    if (!shells[a])
+      throw std::invalid_argument("Null Pauli shell");
+    const auto& s = *shells[a];
+    if (s.contractions <= 0 ||
+        s.exponents.size() > std::numeric_limits<int>::max() ||
+        s.exponents.size() > std::numeric_limits<std::size_t>::max() /
+                                 static_cast<std::size_t>(s.contractions))
+      throw std::length_error("Pauli shell capacity overflow");
+    Validate(s);
+    shapes[a] = {s.angular, s.exponents.size(), s.contractions};
+  }
+  auto p = MakePauliShape<Real>(op, shapes, accuracy);
+  p.shells_ = shells;
+  p.execute_ = &ExecutePauli<Real>;
+  for (std::size_t a = 0; a < 4; ++a) {
+    const auto& s = *shells[a];
+    p.bindings_[2 * a] = s.exponents.data();
+    p.bindings_[2 * a + 1] = s.coefficients.data();
+    p.empty_ |= std::all_of(s.coefficients.begin(), s.coefficients.end(),
+                            [](double x) { return x == 0; });
+  }
+  if (p.empty_) {
+    p.bytes_ = 0;
+    p.buffers_ = {};
+    return p;
+  }
+  if constexpr (std::is_same_v<Real, double>) {
+    if (p.maximum_ > 25)
+      p.shared_bytes_ =
+          BoysInterpolationTable<28>().size() * sizeof(BoysPolynomial);
+  }
+  return p;
+}
+template <PairMode mode, class Real>
+void PauliPairInto(const Pair<Real>& pair, const Shell& a, int ia,
+                   const Shell& b, int ib, int count, std::span<Real> target,
+                   std::span<Real> axes, std::span<Real> cart,
+                   std::span<Real> projection) {
+  constexpr int channels = mode == PairMode::kScalar             ? 1
+                           : mode == PairMode::kDoubleDerivative ? 4
+                                                                 : 3;
+  const int nx = (a.angular + 1) * (a.angular + 2) / 2,
+            ny = (b.angular + 1) * (b.angular + 2) / 2;
+  const int sx = 2 * a.angular + 1, sy = 2 * b.angular + 1;
+  auto coefficients =
+      cart.first(static_cast<std::size_t>(channels) * nx * ny * count);
+  if constexpr (mode == PairMode::kScalar) {
+    pair.ScalarHermiteInto(a.angular, b.angular, coefficients);
+  } else {
+    const auto size =
+        static_cast<std::size_t>(a.angular + 1) * (b.angular + 1) * pair.width;
+    std::array<std::span<Real>, 9> write{};
+    std::array<std::span<const Real>, 9> read{};
+    if constexpr (mode == PairMode::kDoubleDerivative) {
+      for (std::size_t i = 0; i < 9; ++i)
+        read[i] = write[i] = axes.subspan(i * size, size);
+    } else {
+      for (std::size_t i = 0; i < 3; ++i) {
+        const auto index = (mode == PairMode::kCurrentBra ? 0 : 3) + i;
+        read[index] = write[index] = axes.subspan(i * size, size);
+      }
+    }
+    CartesianOperatorAxesInto<mode>(pair, a, ia, b, ib,
+                                    std::span<const std::span<Real>>(write));
+    CartesianOperatorHermiteInto<mode>(
+        pair, a, b, PowersFor(pair.left + pair.right, false),
+        std::span<const std::span<const Real>>(read), coefficients);
+  }
+  auto stage =
+      projection.first(static_cast<std::size_t>(channels) * sx * ny * count);
+  std::array<int, 4> dims{channels, nx, ny, count};
+  Shell unit;
+  unit.angular = a.angular;
+  TransformAxisInto(std::span<const Real>(coefficients),
+                    std::span<const int>(dims), 1, unit, stage,
+                    Cart2SphView<Real>(a.angular));
+  dims[1] = sx;
+  unit.angular = b.angular;
+  TransformAxisInto(std::span<const Real>(stage), std::span<const int>(dims), 2,
+                    unit, target, Cart2SphView<Real>(b.angular));
+  if (target.size() != static_cast<std::size_t>(channels) * sx * sy * count)
+    throw std::logic_error("pair packing shape");
+}
+
+template <class Real, bool scalar>
+inline void ExecutePauli(
+    const PreparedPauli& p,
+    std::span<std::conditional_t<scalar, Real, double>> out,
+    std::span<std::byte> work, WriteMode mode) {
+  using PauliBuffer = PreparedPauli::Buffer;
+  const bool add = mode == WriteMode::Add;
+  if (p.empty_) {
+    if (!add)
+      std::fill(out.begin(), out.end(), 0.);
+    return;
+  }
+  const auto& a = *p.shells_[0];
+  const auto& b = *p.shells_[1];
+  const auto& c = *p.shells_[2];
+  const auto& d = *p.shells_[3];
+  auto la = p.Get<Real>(PauliBuffer::kLeftAxes, work);
+  auto ra = p.Get<Real>(PauliBuffer::kRightAxes, work);
+  auto axes = p.Get<Real>(PauliBuffer::kDerivativeAxes, work);
+  auto cart = p.Get<Real>(PauliBuffer::kCartesian, work);
+  auto projection = p.Get<Real>(PauliBuffer::kProjection, work);
+  auto left = p.Get<Real>(PauliBuffer::kLeft, work);
+  auto right = p.Get<Real>(PauliBuffer::kRight, work);
+  auto geometry = p.Get<Real>(PauliBuffer::kGeometry, work);
+  auto kernel = p.Get<Real>(PauliBuffer::kKernel, work);
+  auto intermediate = p.Get<Real>(PauliBuffer::kIntermediate, work);
+  auto primitive = p.Get<Real>(PauliBuffer::kPrimitive, work);
+  const bool direct = p.ctrs_ == 1 && p.right_pairs_ == 1 &&
+                      p.primitives_[0] == 1 && p.primitives_[1] == 1;
+  // One primitive owns the complete block; GEMM overwrites its accumulator.
+  auto sum = direct ? primitive : p.Get<Real>(PauliBuffer::kAccumulation, work);
+  auto error = p.Get<Real>(PauliBuffer::kError, work);
+  auto ket = p.Get<Real>(PauliBuffer::kKetTerm, work);
+  auto ket_error = p.Get<Real>(PauliBuffer::kKetError, work);
+  auto scaled = p.Get<double>(PauliBuffer::kScaledRadial, work);
+  if (!direct)
+    std::fill(sum.begin(), sum.end(), Real(0));
+  std::fill(error.begin(), error.end(), Real(0));
+  std::optional<RTable<Real, std::span<Real>>> table;
+  std::optional<RTable<long double, std::span<long double>>> precise;
+  if (p.contract_ket_)
+    precise.emplace(p.maximum_, 0,
+                    p.Get<long double>(PauliBuffer::kPreciseRadial, work));
+  else
+    table.emplace(p.maximum_, 0, p.Get<Real>(PauliBuffer::kRadial, work));
+  const int lo = p.angular_[0] + p.angular_[1] + 2;
+  const int ro = p.angular_[2] + p.angular_[3] + (p.channels_b_ == 4 ? 2 : 0);
+  const auto lh = PowersFor(lo, false), rh = PowersFor(ro, false);
+  const auto prepare_pair = [&](const Pair<Real>& pair, const Shell& x, int ix,
+                                const Shell& y, int iy, bool derivative,
+                                int hcount, std::span<Real> target) {
+    if (derivative)
+      PauliPairInto<PairMode::kDoubleDerivative>(
+          pair, x, ix, y, iy, hcount, target, axes, cart, projection);
+    else
+      PauliPairInto<PairMode::kScalar>(pair, x, ix, y, iy, hcount, target, axes,
+                                       cart, projection);
+  };
+  const auto right_size = static_cast<std::size_t>(p.right_rows_) * p.hcd_;
+  const auto make_right = [&](std::size_t index, std::size_t slot) {
+    const int ic = static_cast<int>(index / d.exponents.size()),
+              id = static_cast<int>(index % d.exponents.size());
+    const int extra = p.channels_b_ == 4;
+    const Pair<Real> pair(c, ic, d, id, extra, extra, ra);
+    prepare_pair(pair, c, ic, d, id, extra, p.hcd_,
+                 right.subspan(slot * right_size, right_size));
+    geometry[slot * 5] = pair.exponent;
+    geometry[slot * 5 + 1] = pair.amplitude;
+    const auto shift = PairShift(pair, c, d, id);
+    std::copy(shift.begin(), shift.end(), geometry.begin() + slot * 5 + 2);
+  };
+  const auto exact_geometry = [](const Shell& x, int ix, const Shell& y,
+                                 int iy) {
+    std::array<long double, 5> data{};
+    const long double alpha = x.exponents[ix], beta = y.exponents[iy];
+    data[0] = alpha + beta;
+    const long double ratio = beta / data[0];
+    long double distance2 = 0;
+    for (int u = 0; u < 3; ++u) {
+      const long double delta =
+          static_cast<long double>(x.center[u]) - y.center[u];
+      distance2 += delta * delta;
+      data[u + 2] = -ratio * delta;
+    }
+    data[1] = std::exp(-alpha * beta / data[0] * distance2);
+    return data;
+  };
+  const auto gemm = [&](BlasOperation trans, int m, int n, int k, const Real* x,
+                        int ldx, const Real* y, int ldy, Real* z, int ldz) {
+    if (!BlasGemm(BlasOperation::kNone, trans, m, n, k, Real(1), x, ldx, y, ldy,
+                  Real(0), z, ldz))
+      throw std::runtime_error("Pauli BLAS dimensions/backend failure");
+  };
+  const auto panel = p.capacity_ ? p.capacity_ : p.right_pairs_;
+  for (std::size_t begin = 0; begin < p.right_pairs_;
+       begin += std::min(panel, p.right_pairs_ - begin)) {
+    const auto end = begin + std::min(panel, p.right_pairs_ - begin);
+    if (p.capacity_)
+      for (auto q = begin; q < end; ++q)
+        make_right(q, q - begin);
+    for (int ia = 0; ia < static_cast<int>(a.exponents.size()); ++ia) {
+      for (int ib = 0; ib < static_cast<int>(b.exponents.size()); ++ib) {
+        const Pair<Real> pair(a, ia, b, ib, 1, 1, la);
+        const auto shift = PairShift(pair, a, b, ib);
+        prepare_pair(pair, a, ia, b, ib, true, p.hab_, left);
+        if (p.contract_ket_) {
+          std::fill(intermediate.begin(), intermediate.end(), Real(0));
+          std::fill(ket_error.begin(), ket_error.end(), Real(0));
+        }
+        for (auto q = begin; q < end; ++q) {
+          const auto slot = p.capacity_ ? q - begin : 0;
+          if (!p.capacity_)
+            make_right(q, 0);
+          const int ic = static_cast<int>(q / d.exponents.size()),
+                    id = static_cast<int>(q % d.exponents.size());
+          const auto e = geometry.subspan(slot * 5, 5);
+          const auto re = right.subspan(slot * right_size, right_size);
+          if (p.contract_ket_) {
+            const auto pg = exact_geometry(a, ia, b, ib),
+                       qg = exact_geometry(c, ic, d, id);
+            std::array<long double, 3> delta{};
+            for (int u = 0; u < 3; ++u)
+              delta[u] = (static_cast<long double>(a.center[u]) - c.center[u]) +
+                         (pg[u + 2] - qg[u + 2]);
+            precise->Reset(
+                pg[0] * qg[0] / (pg[0] + qg[0]), delta,
+                std::min<long double>(p.accuracy_.boys_tolerance, 1e-18L));
+            const long double prefactor =
+                34.986836655249725692525643359743107557510223563488L * pg[1] *
+                qg[1] / (pg[0] * qg[0] * std::sqrt(pg[0] + qg[0]));
+            const auto compact = precise->Compact();
+            for (std::size_t i = 0; i < compact.size(); ++i)
+              scaled[i] = static_cast<double>(prefactor * compact[i]);
+            for (int i = 0; i < p.hab_; ++i)
+              for (int j = 0; j < p.hcd_; ++j) {
+                const auto index = RMapEntry(p.maximum_, lh[i], rh[j]);
+                kernel[static_cast<std::size_t>(i) * p.hcd_ + j] =
+                    (index & 0x8000 ? -1. : 1.) * scaled[index & 0x7fff];
+              }
+            gemm(BlasOperation::kTranspose, p.hab_, p.right_rows_, p.hcd_,
+                 kernel.data(), p.hcd_, re.data(), p.hcd_, ket.data(),
+                 p.right_rows_);
+            if constexpr (std::is_same_v<Real, double>)
+              AccumulateProduct(ket, intermediate, ket_error,
+                                c.coefficients[ic], d.coefficients[id]);
+            continue;
+          }
+          const Real rho = pair.exponent * e[0] / (pair.exponent + e[0]);
+          std::array<Real, 3> delta{};
+          for (int u = 0; u < 3; ++u)
+            delta[u] =
+                (Real(a.center[u]) - Real(c.center[u])) + (shift[u] - e[u + 2]);
+          table->template Reset<true>(rho, delta, p.accuracy_.boys_tolerance);
+          const Real prefactor =
+              Real(2) * std::pow(std::numbers::pi_v<Real>, Real(2.5)) *
+              pair.amplitude * e[1] /
+              (pair.exponent * e[0] * std::sqrt(pair.exponent + e[0]));
+          table->Expand(kernel, lo, ro, prefactor);
+          gemm(BlasOperation::kNone, p.left_rows_, p.hcd_, p.hab_, left.data(),
+               p.hab_, kernel.data(), p.hcd_, intermediate.data(), p.hcd_);
+          gemm(BlasOperation::kTranspose, p.left_rows_, p.right_rows_, p.hcd_,
+               intermediate.data(), p.hcd_, re.data(), p.hcd_, primitive.data(),
+               p.right_rows_);
+          for (int ca = 0; ca < a.contractions; ++ca)
+            for (int cb = 0; cb < b.contractions; ++cb) {
+              const Real ab = Real(a.coefficients[static_cast<std::size_t>(ca) *
+                                                      a.exponents.size() +
+                                                  ia]) *
+                              Real(b.coefficients[static_cast<std::size_t>(cb) *
+                                                      b.exponents.size() +
+                                                  ib]);
+              for (int cc = 0; cc < c.contractions; ++cc)
+                for (int dc = 0; dc < d.contractions; ++dc) {
+                  const Real cd =
+                      Real(c.coefficients[static_cast<std::size_t>(cc) *
+                                              c.exponents.size() +
+                                          ic]) *
+                      Real(d.coefficients[static_cast<std::size_t>(dc) *
+                                              d.exponents.size() +
+                                          id]);
+                  const Real weight = ab * cd;
+                  if (weight == 0) {
+                    if (direct)
+                      std::fill(primitive.begin(), primitive.end(), Real(0));
+                    continue;
+                  }
+                  const auto ctr =
+                      ((static_cast<std::size_t>(ca) * b.contractions + cb) *
+                           c.contractions +
+                       cc) *
+                          d.contractions +
+                      dc;
+                  auto dest =
+                      sum.subspan(ctr * primitive.size(), primitive.size());
+                  if (direct) {
+                    for (std::size_t i = 0; i < dest.size(); ++i)
+                      dest[i] = Real(0) + weight * primitive[i];
+                  } else {
+                    for (std::size_t i = 0; i < dest.size(); ++i)
+                      dest[i] += weight * primitive[i];
+                  }
+                }
+            }
+        }
+        if (p.contract_ket_) {
+          for (std::size_t i = 0; i < intermediate.size(); ++i)
+            intermediate[i] += ket_error[i];
+          gemm(BlasOperation::kNone, p.left_rows_, p.right_rows_, p.hab_,
+               left.data(), p.hab_, intermediate.data(), p.right_rows_,
+               primitive.data(), p.right_rows_);
+          if constexpr (std::is_same_v<Real, double>)
+            AccumulateProduct(primitive, sum, error, a.coefficients[ia],
+                              b.coefficients[ib]);
+        }
+      }
+    }
+  }
+  if (p.contract_ket_)
+    for (std::size_t i = 0; i < sum.size(); ++i)
+      sum[i] += error[i];
+  const auto spatial = p.output_ / (4 * p.channels_b_);
+  const auto merge = [&]<bool kAdd>() {
+    for (int ca = 0; ca < a.contractions; ++ca)
+      for (int cb = 0; cb < b.contractions; ++cb)
+        for (int cc = 0; cc < c.contractions; ++cc)
+          for (int dc = 0; dc < d.contractions; ++dc) {
+            const auto ctr =
+                ((static_cast<std::size_t>(ca) * b.contractions + cb) *
+                     c.contractions +
+                 cc) *
+                    d.contractions +
+                dc;
+            for (int u = 0; u < (scalar ? 1 : 4); ++u)
+              for (int v = 0; v < (scalar ? 1 : p.channels_b_); ++v)
+                for (int i = 0; i < p.pure_[0]; ++i)
+                  for (int j = 0; j < p.pure_[1]; ++j)
+                    for (int k = 0; k < p.pure_[2]; ++k)
+                      for (int l = 0; l < p.pure_[3]; ++l) {
+                        const auto row =
+                            (static_cast<std::size_t>(u) * p.pure_[0] + i) *
+                                p.pure_[1] +
+                            j;
+                        const auto col =
+                            (static_cast<std::size_t>(v) * p.pure_[2] + k) *
+                                p.pure_[3] +
+                            l;
+                        const auto component =
+                            (u + 3) % 4 +
+                            (p.channels_b_ == 4 ? 4 * ((v + 3) % 4) : 0);
+                        const auto offset =
+                            (((static_cast<std::size_t>(ca) * p.pure_[0] + i) *
+                                  p.shape_[1] +
+                              static_cast<std::size_t>(cb) * p.pure_[1] + j) *
+                                 p.shape_[2] +
+                             static_cast<std::size_t>(cc) * p.pure_[2] + k) *
+                                p.shape_[3] +
+                            static_cast<std::size_t>(dc) * p.pure_[3] + l;
+                        using Output = std::conditional_t<scalar, Real, double>;
+                        const Output value =
+                            static_cast<Output>(sum[ctr * primitive.size() +
+                                                    row * p.right_rows_ + col]);
+                        const auto index =
+                            scalar ? offset : component * spatial + offset;
+                        if constexpr (kAdd)
+                          out[index] += value;
+                        else
+                          out[index] = value;
+                      }
+          }
+  };
+  if (add)
+    merge.template operator()<true>();
+  else
+    merge.template operator()<false>();
+}
+
+constexpr bool MagneticPauli(Operator op) {
+  switch (op) {
+    case Operator::GauntLSLS:
+    case Operator::GauntLSSL:
+    case Operator::GauntSLLS:
+    case Operator::GauntSLSL:
+    case Operator::BreitLSLS:
+    case Operator::BreitLSSL:
+    case Operator::BreitSLLS:
+    case Operator::BreitSLSL:
+      return true;
+    default:
+      return false;
+  }
+}
+constexpr int MagneticPermutation(Operator op) {
+  switch (op) {
+    case Operator::GauntLSLS:
+    case Operator::BreitLSLS:
+      return 0;
+    case Operator::GauntLSSL:
+    case Operator::BreitLSSL:
+      return 1;
+    case Operator::GauntSLLS:
+    case Operator::BreitSLLS:
+      return 2;
+    case Operator::GauntSLSL:
+    case Operator::BreitSLSL:
+      return 3;
+    default:
+      throw std::invalid_argument("Magnetic Pauli operator");
+  }
+}
+constexpr bool MagneticBreit(Operator op) {
+  return op == Operator::BreitLSLS || op == Operator::BreitLSSL ||
+         op == Operator::BreitSLLS || op == Operator::BreitSLSL;
+}
+inline constexpr std::array<std::array<int, 2>, 6> kMagneticTensorAxes{
+    {{0, 0}, {0, 1}, {0, 2}, {1, 1}, {1, 2}, {2, 2}}};
+constexpr int MagneticEpsilon(int u, int v, int w) {
+  return u == v || u == w || v == w ? 0 : (v - u + 3) % 3 == 1 ? 1 : -1;
+}
+constexpr int MagneticCurrent(bool bra, int u, int a, int p) {
+  return p == 3 ? int(u == a) : (bra ? -1 : 1) * MagneticEpsilon(u, a, p);
+}
+struct MagneticMapTerm {
+  std::uint8_t component, a, b;
+  std::int8_t factor;
+};
+struct MagneticMap {
+  std::array<MagneticMapTerm, 144> terms{};
+  std::size_t size = 0;
+};
+// Last index0 is Gaunt delta_uv;1..6 are symmetric Breit tensor components.
+inline constexpr auto kMagneticMaps = []() consteval {
+  std::array<std::array<MagneticMap, 7>, 4> result{};
+  for (int mode = 0; mode < 4; ++mode) {
+    const bool bra_left = mode >= 2, bra_right = (mode % 2) != 0;
+    const int phase = -(bra_left ? 1 : -1) * (bra_right ? 1 : -1);
+    for (int tensor = 0; tensor < 7; ++tensor) {
+      auto& map = result[mode][tensor];
+      for (int q = 0; q < 4; ++q)
+        for (int p = 0; p < 4; ++p)
+          for (int a = 0; a < 3; ++a)
+            for (int b = 0; b < 3; ++b) {
+              int value = 0;
+              for (int u = 0; u < 3; ++u)
+                for (int v = 0; v < 3; ++v) {
+                  const bool active =
+                      tensor == 0
+                          ? u == v
+                          : ((u == kMagneticTensorAxes[tensor - 1][0] &&
+                              v == kMagneticTensorAxes[tensor - 1][1]) ||
+                             (v == kMagneticTensorAxes[tensor - 1][0] &&
+                              u == kMagneticTensorAxes[tensor - 1][1]));
+                  if (active)
+                    value += phase * MagneticCurrent(bra_left, u, a, p) *
+                             MagneticCurrent(bra_right, v, b, q);
+                }
+              if (value)
+                map.terms[map.size++] = {static_cast<std::uint8_t>(p + 4 * q),
+                                         static_cast<std::uint8_t>(a),
+                                         static_cast<std::uint8_t>(b),
+                                         static_cast<std::int8_t>(value)};
+            }
+    }
+  }
+  return result;
+}();
+
+template <class Real>
+void ExecuteMagneticPauli(const PreparedPauli&, std::span<double>,
+                          std::span<std::byte>, WriteMode);
+
+template <class Real>
+PreparedPauli MakeMagneticPauliShape(Operator op,
+                                     const std::array<ShellShape, 4>& shapes,
+                                     Accuracy accuracy) {
+  using Buffer = PreparedPauli::Buffer;
+  const int mode = MagneticPermutation(op);
+  const bool breit = MagneticBreit(op), bra_left = mode >= 2,
+             bra_right = mode % 2 != 0;
+  PreparedPauli p =
+      MakePauliShape<Real>(Operator::CoulombSSSS, shapes, accuracy);
+  p.op_ = op;
+  p.execute_ = &ExecuteMagneticPauli<Real>;
+  p.contract_ket_ = false;
+  p.bytes_ = 0;
+  p.buffers_ = {};
+  const int lo = p.angular_[0] + p.angular_[1] + 1;
+  const int ro = p.angular_[2] + p.angular_[3] + 1;
+  p.maximum_ = lo + ro + (breit ? 2 : 0);
+  p.hab_ = HermiteCount(lo);
+  p.hcd_ = HermiteCount(ro);
+  p.left_rows_ = 3 * p.pure_[0] * p.pure_[1];
+  p.right_rows_ = 3 * p.pure_[2] * p.pure_[3];
+  const auto right_size = PauliProduct(p.right_rows_, p.hcd_);
+  p.capacity_ = std::min(
+      p.right_pairs_,
+      kPairCacheLimit / PauliProduct(PauliSum(right_size, 5), sizeof(Real)));
+  if (p.primitives_[0] == 1 && p.primitives_[1] == 1 &&
+      p.capacity_ != p.right_pairs_)
+    p.capacity_ = 0;
+  const auto axis_size = [&](int side, bool bra, int order) {
+    return PauliProduct(3 * (p.angular_[side] + int(bra) + 1) *
+                            (p.angular_[side + 1] + int(!bra) + 1),
+                        order + 1);
+  };
+  const auto derivative_size =
+      std::max((p.angular_[0] + 1) * (p.angular_[1] + 1) * (lo + 1),
+               (p.angular_[2] + 1) * (p.angular_[3] + 1) * (ro + 1));
+  const auto cartesian =
+      std::max(PauliProduct(3 * p.cart_[0] * p.cart_[1], p.hab_),
+               PauliProduct(3 * p.cart_[2] * p.cart_[3], p.hcd_));
+  p.Reserve<Real>(Buffer::kLeftAxes, axis_size(0, bra_left, lo));
+  p.Reserve<Real>(Buffer::kRightAxes, axis_size(2, bra_right, ro));
+  p.Reserve<Real>(Buffer::kDerivativeAxes, 3 * derivative_size);
+  p.Reserve<Real>(Buffer::kCartesian, cartesian);
+  p.Reserve<Real>(Buffer::kProjection, cartesian);
+  p.Reserve<Real>(Buffer::kLeft, PauliProduct(p.left_rows_, p.hab_));
+  p.Reserve<Real>(
+      Buffer::kRight,
+      PauliProduct(std::max(p.capacity_, std::size_t{1}), right_size));
+  p.Reserve<Real>(Buffer::kGeometry, 5 * std::max(p.capacity_, std::size_t{1}));
+  p.Reserve<Real>(Buffer::kRadial, (breit ? 3 : 1) * HermiteCount(p.maximum_));
+  p.Reserve<Real>(Buffer::kKernel, PauliProduct(p.hab_, p.hcd_));
+  p.Reserve<Real>(Buffer::kIntermediate, PauliProduct(p.left_rows_, p.hcd_));
+  p.Reserve<Real>(Buffer::kPrimitive,
+                  PauliProduct(p.left_rows_, p.right_rows_));
+  p.Reserve<Real>(Buffer::kAccumulation, p.output_);
+  p.Reserve<std::uint16_t>(Buffer::kMapping, PauliProduct(p.hab_, p.hcd_));
+  p.Reserve<Real>(Buffer::kTensor, breit ? 6 * HermiteCount(lo + ro) : 0);
+  p.bytes_ = PauliSum(p.bytes_, 63) & ~std::size_t{63};
+  return p;
+}
+
+template <class Real>
+PreparedPauli BindMagneticPauli(Operator op,
+                                const std::array<const Shell*, 4>& shells,
+                                Accuracy accuracy) {
+  std::array<ShellShape, 4> shapes;
+  for (std::size_t a = 0; a < 4; ++a) {
+    if (!shells[a])
+      throw std::invalid_argument("Null magnetic shell");
+    Validate(*shells[a]);
+    shapes[a] = {shells[a]->angular, shells[a]->exponents.size(),
+                 shells[a]->contractions};
+  }
+  auto p = MakeMagneticPauliShape<Real>(op, shapes, accuracy);
+  p.shells_ = shells;
+  for (std::size_t a = 0; a < 4; ++a) {
+    const auto& s = *shells[a];
+    p.bindings_[2 * a] = s.exponents.data();
+    p.bindings_[2 * a + 1] = s.coefficients.data();
+    p.empty_ |= std::all_of(s.coefficients.begin(), s.coefficients.end(),
+                            [](double x) { return x == 0; });
+  }
+  if (p.empty_) {
+    p.bytes_ = 0;
+    p.buffers_ = {};
+  } else if constexpr (std::is_same_v<Real, double>) {
+    if (p.maximum_ > 25)
+      p.shared_bytes_ =
+          BoysInterpolationTable<28>().size() * sizeof(BoysPolynomial);
+  }
+  return p;
+}
+
+template <class Real>
+void ExecuteMagneticPauli(const PreparedPauli& p, std::span<double> out,
+                          std::span<std::byte> work, WriteMode mode) {
+  using Buffer = PreparedPauli::Buffer;
+  if (p.empty_) {
+    if (mode == WriteMode::Assign)
+      std::fill(out.begin(), out.end(), 0.);
+    return;
+  }
+  const int permutation = MagneticPermutation(p.op_);
+  const bool breit = MagneticBreit(p.op_), bra_left = permutation >= 2,
+             bra_right = permutation % 2 != 0;
+  const auto& a = *p.shells_[0];
+  const auto& b = *p.shells_[1];
+  const auto& c = *p.shells_[2];
+  const auto& d = *p.shells_[3];
+  const int lo = a.angular + b.angular + 1, ro = c.angular + d.angular + 1;
+  const int kernel_order = lo + ro, tensor_size = HermiteCount(kernel_order);
+  const int ab = p.pure_[0] * p.pure_[1], cd = p.pure_[2] * p.pure_[3];
+  const auto spatial = PauliProduct(ab, cd);
+  auto left_axes = p.Get<Real>(Buffer::kLeftAxes, work);
+  auto right_axes = p.Get<Real>(Buffer::kRightAxes, work);
+  auto axes = p.Get<Real>(Buffer::kDerivativeAxes, work);
+  auto cart = p.Get<Real>(Buffer::kCartesian, work);
+  auto projection = p.Get<Real>(Buffer::kProjection, work);
+  auto left = p.Get<Real>(Buffer::kLeft, work);
+  auto right = p.Get<Real>(Buffer::kRight, work);
+  auto geometry = p.Get<Real>(Buffer::kGeometry, work);
+  auto kernel = p.Get<Real>(Buffer::kKernel, work);
+  auto intermediate = p.Get<Real>(Buffer::kIntermediate, work);
+  auto primitive = p.Get<Real>(Buffer::kPrimitive, work);
+  auto sum = p.Get<Real>(Buffer::kAccumulation, work);
+  auto mapping = p.Get<std::uint16_t>(Buffer::kMapping, work);
+  auto tensors = p.Get<Real>(Buffer::kTensor, work);
+  RTable<Real, std::span<Real>> table(p.maximum_, breit ? 2 : 0,
+                                      p.Get<Real>(Buffer::kRadial, work));
+  const auto lh = PowersFor(lo, false), rh = PowersFor(ro, false);
+  for (int i = 0; i < p.hab_; ++i)
+    for (int j = 0; j < p.hcd_; ++j)
+      mapping[static_cast<std::size_t>(i) * p.hcd_ + j] =
+          RMapEntry(kernel_order, lh[i], rh[j]);
+  const auto dispatch_prepare =
+      [&](bool bra, const Pair<Real>& pair, const Shell& x, int ix,
+          const Shell& y, int iy, int hcount, std::span<Real> target) {
+        if (bra)
+          PauliPairInto<PairMode::kCurrentBra>(pair, x, ix, y, iy, hcount,
+                                               target, axes, cart, projection);
+        else
+          PauliPairInto<PairMode::kCurrentKet>(pair, x, ix, y, iy, hcount,
+                                               target, axes, cart, projection);
+      };
+  const auto right_size = static_cast<std::size_t>(p.right_rows_) * p.hcd_;
+  const auto make_right = [&](std::size_t index, std::size_t slot) {
+    const int ic = static_cast<int>(index / d.exponents.size()),
+              id = static_cast<int>(index % d.exponents.size());
+    const Pair<Real> pair(c, ic, d, id, bra_right, !bra_right, right_axes);
+    dispatch_prepare(bra_right, pair, c, ic, d, id, p.hcd_,
+                     right.subspan(slot * right_size, right_size));
+    geometry[slot * 5] = pair.exponent;
+    geometry[slot * 5 + 1] = pair.amplitude;
+    const auto shift = PairShift(pair, c, d, id);
+    std::copy(shift.begin(), shift.end(), geometry.begin() + slot * 5 + 2);
+  };
+  const auto gemm = [&](BlasOperation trans, int m, int n, int k, const Real* x,
+                        int ldx, const Real* y, int ldy, Real* z, int ldz) {
+    if (!BlasGemm(BlasOperation::kNone, trans, m, n, k, Real(1), x, ldx, y, ldy,
+                  Real(0), z, ldz))
+      throw std::runtime_error("Magnetic Pauli GEMM");
+  };
+  std::fill(sum.begin(), sum.end(), Real(0));
+  const auto panel = p.capacity_ ? p.capacity_ : p.right_pairs_;
+  for (std::size_t begin = 0; begin < p.right_pairs_;
+       begin += std::min(panel, p.right_pairs_ - begin)) {
+    const auto end = begin + std::min(panel, p.right_pairs_ - begin);
+    if (p.capacity_)
+      for (auto q = begin; q < end; ++q)
+        make_right(q, q - begin);
+    for (std::size_t ia = 0; ia < a.exponents.size(); ++ia)
+      for (std::size_t ib = 0; ib < b.exponents.size(); ++ib) {
+        const Pair<Real> pair(a, static_cast<int>(ia), b, static_cast<int>(ib),
+                              bra_left, !bra_left, left_axes);
+        const auto shift = PairShift(pair, a, b, static_cast<int>(ib));
+        dispatch_prepare(bra_left, pair, a, static_cast<int>(ia), b,
+                         static_cast<int>(ib), p.hab_, left);
+        for (auto q = begin; q < end; ++q) {
+          const auto slot = p.capacity_ ? q - begin : 0;
+          if (!p.capacity_)
+            make_right(q, 0);
+          const auto e = geometry.subspan(slot * 5, 5);
+          const auto re = right.subspan(slot * right_size, right_size);
+          std::array<Real, 3> delta;
+          for (int u = 0; u < 3; ++u)
+            delta[u] =
+                (Real(a.center[u]) - Real(c.center[u])) + (shift[u] - e[u + 2]);
+          const Real rho = pair.exponent * e[0] / (pair.exponent + e[0]);
+          table.template Reset<true>(rho, delta, p.accuracy_.boys_tolerance);
+          const Real prefactor =
+              Real(2) * std::pow(std::numbers::pi_v<Real>, Real(2.5)) *
+              pair.amplitude * e[1] /
+              (pair.exponent * e[0] * std::sqrt(pair.exponent + e[0]));
+          if (breit) {
+            for (int x = 0; x <= kernel_order; ++x)
+              for (int y = 0; y <= kernel_order - x; ++y)
+                for (int z = 0; z <= kernel_order - x - y; ++z) {
+                  const Powers powers{x, y, z};
+                  const auto index = RMapOffset(kernel_order, powers);
+                  [&]<std::size_t... t>(std::index_sequence<t...>) {
+                    ((tensors[t * tensor_size + index] =
+                          Real(-.5) *
+                          ((kMagneticTensorAxes[t][0] ==
+                                    kMagneticTensorAxes[t][1]
+                                ? table.Get(powers[0], powers[1], powers[2])
+                                : Real(0)) +
+                           TensorR(table, powers,
+                                   std::integral_constant<
+                                       int, kMagneticTensorAxes[t][0]>{},
+                                   std::integral_constant<
+                                       int, kMagneticTensorAxes[t][1]>{},
+                                   delta, rho))),
+                     ...);
+                  }(std::make_index_sequence<6>{});
+                }
+          }
+          for (int t = 0; t < (breit ? 6 : 1); ++t) {
+            const auto radial =
+                breit ? tensors.subspan(t * tensor_size, tensor_size)
+                      : table.Compact();
+            if constexpr (std::is_same_v<Real, double>)
+              ExpandRMatrix(mapping, radial.data(), kernel.data(), prefactor);
+            else
+              for (std::size_t i = 0; i < mapping.size(); ++i)
+                kernel[i] = (mapping[i] & 0x8000 ? -prefactor : prefactor) *
+                            radial[mapping[i] & 0x7fff];
+            gemm(BlasOperation::kNone, p.left_rows_, p.hcd_, p.hab_,
+                 left.data(), p.hab_, kernel.data(), p.hcd_,
+                 intermediate.data(), p.hcd_);
+            gemm(BlasOperation::kTranspose, p.left_rows_, p.right_rows_, p.hcd_,
+                 intermediate.data(), p.hcd_, re.data(), p.hcd_,
+                 primitive.data(), p.right_rows_);
+            const auto& map = kMagneticMaps[permutation][breit ? t + 1 : 0];
+            const auto ic = q / d.exponents.size(), id = q % d.exponents.size();
+            for (int ca = 0; ca < a.contractions; ++ca)
+              for (int cb = 0; cb < b.contractions; ++cb)
+                for (int cc = 0; cc < c.contractions; ++cc)
+                  for (int dc = 0; dc < d.contractions; ++dc) {
+                    const Real weight =
+                        (Real(a.coefficients[ca * a.exponents.size() + ia]) *
+                         Real(b.coefficients[cb * b.exponents.size() + ib])) *
+                        (Real(c.coefficients[cc * c.exponents.size() + ic]) *
+                         Real(d.coefficients[dc * d.exponents.size() + id]));
+                    if (weight == 0)
+                      continue;
+                    const auto ctr =
+                        ((static_cast<std::size_t>(ca) * b.contractions + cb) *
+                             c.contractions +
+                         cc) *
+                            d.contractions +
+                        dc;
+                    for (std::size_t m = 0; m < map.size; ++m) {
+                      const auto term = map.terms[m];
+                      auto dest = sum.subspan(
+                          (ctr * 16 + term.component) * spatial, spatial);
+                      const Real factor = weight * Real(term.factor);
+                      for (int i = 0; i < ab; ++i) {
+                        const auto* from = primitive.data() +
+                                           (term.a * ab + i) * p.right_rows_ +
+                                           term.b * cd;
+                        for (int j = 0; j < cd; ++j)
+                          dest[static_cast<std::size_t>(i) * cd + j] +=
+                              factor * from[j];
+                      }
+                    }
+                  }
+          }
+        }
+      }
+  }
+  const auto full_spatial = p.output_ / 16;
+  for (int ca = 0; ca < a.contractions; ++ca)
+    for (int cb = 0; cb < b.contractions; ++cb)
+      for (int cc = 0; cc < c.contractions; ++cc)
+        for (int dc = 0; dc < d.contractions; ++dc) {
+          const auto ctr =
+              ((static_cast<std::size_t>(ca) * b.contractions + cb) *
+                   c.contractions +
+               cc) *
+                  d.contractions +
+              dc;
+          for (int component = 0; component < 16; ++component)
+            for (int i = 0; i < p.pure_[0]; ++i)
+              for (int j = 0; j < p.pure_[1]; ++j)
+                for (int k = 0; k < p.pure_[2]; ++k)
+                  for (int l = 0; l < p.pure_[3]; ++l) {
+                    const auto local =
+                        ((static_cast<std::size_t>(i) * p.pure_[1] + j) *
+                             p.pure_[2] +
+                         k) *
+                            p.pure_[3] +
+                        l;
+                    const auto global =
+                        (((static_cast<std::size_t>(ca) * p.pure_[0] + i) *
+                              p.shape_[1] +
+                          cb * p.pure_[1] + j) *
+                             p.shape_[2] +
+                         cc * p.pure_[2] + k) *
+                            p.shape_[3] +
+                        dc * p.pure_[3] + l;
+                    const double value = static_cast<double>(
+                        sum[(ctr * 16 + component) * spatial + local]);
+                    if (mode == WriteMode::Add)
+                      out[component * full_spatial + global] += value;
+                    else
+                      out[component * full_spatial + global] = value;
+                  }
+        }
 }
 
 }  // namespace mdgint

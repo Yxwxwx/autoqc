@@ -5,6 +5,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -14,6 +15,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "mol/gto_types.hpp"
 #include "mol/mole.hpp"
 #include "scf/iteration.hpp"
 #include "scf/jk.hpp"
@@ -194,6 +196,7 @@ class SCFJKService {
   }
   SCFJKService(const SCFJKService&) = delete;
   SCFJKService& operator=(const SCFJKService&) = delete;
+  ~SCFJKService() = default;
 
   std::size_t PreparedBytes() const {
     return ArraySizeAdd(local_.PreparedBytes(),
@@ -234,6 +237,7 @@ class SCFJKService {
           } catch (const std::bad_alloc&) {
             code = ArrayErrorCode::kWorkspace;
           } catch (...) {
+            code = ArrayErrorCode::kBackend;
           }
           Header(Opcode::kFail);
           header_[std::to_underlying(kFlags)] =
@@ -335,7 +339,7 @@ class SCFJKService {
   }
 
  private:
-  enum class Opcode : std::uint64_t { kBuildJK, kFinish, kFail };
+  enum class Opcode : std::uint8_t { kBuildJK, kFinish, kFail };
   enum class State : std::uint8_t {
     kPrepared,
     kReady,

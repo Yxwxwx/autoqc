@@ -69,7 +69,8 @@ struct X2CAMF
                                NDArray<std::complex<double>, 2>,
                                Allocator allocator, ExecutionContext& context,
                                std::size_t byte_limit) const {
-    ArrayRequire(request.backend == GtoBackend::kLibcint &&
+    ArrayRequire((request.backend == GtoBackend::kLibcint ||
+                  request.backend == GtoBackend::kMd) &&
                      atomic_algorithm <= JKAlgorithm::kDirect,
                  ArrayErrorCode::kBackend);
     AtomicRkbOrbitals::ValidateOptions(atomic_options);

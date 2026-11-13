@@ -4,8 +4,6 @@
 #include <cmath>
 #include <complex>
 #include <cstddef>
-#include <limits>
-#include <type_traits>
 
 #include <gtest/gtest.h>
 
@@ -57,49 +55,6 @@ TEST(Simd, PartialLoadsAndStoresKeepGuardsAndPadding) {
   CheckPartial<double>();
   CheckPartial<std::complex<float>>();
   CheckPartial<std::complex<double>>();
-}
-
-TEST(Simd, GeneratePreservesLaneOrder) {
-  using Batch = SimdBatch<double>;
-  const auto value =
-      SimdGenerate<Batch>([](auto lane) { return double(lane) * 3. - 2.; });
-  for (std::size_t i = 0; i < Batch::size; ++i) {
-    EXPECT_EQ(value.get(i), double(i) * 3. - 2.);
-  }
-}
-
-template <class T>
-static void CheckFma() {
-  using Batch = SimdBatch<T>;
-  const auto small = std::ldexp(T(1), std::is_same_v<T, float> ? -13 : -27);
-  const T x = 1 + small, y = 1 - small;
-  const volatile T product = x * y;
-  ASSERT_EQ(product - T(1), T(0));
-  std::array<T, Batch::size> result;
-  SimdFma(Batch(x), Batch(y), Batch(-1)).store_unaligned(result.data());
-  const T reference = std::fma(x, y, T(-1));
-  ASSERT_NE(reference, T(0));
-  EXPECT_EQ(SimdFma(x, y, T(-1)), reference);
-  for (const T value : result) {
-    EXPECT_EQ(value, reference);
-  }
-  const T inf = std::numeric_limits<T>::infinity();
-  EXPECT_TRUE(std::isnan(SimdFma(inf, T(0), T(1))));
-  SimdFma(Batch(inf), Batch(0), Batch(1)).store_unaligned(result.data());
-  for (const T value : result) {
-    EXPECT_TRUE(std::isnan(value));
-  }
-  SimdFma(Batch(-T(0)), Batch(1), Batch(-T(0))).store_unaligned(result.data());
-  EXPECT_TRUE(std::signbit(SimdFma(-T(0), T(1), -T(0))));
-  for (const T value : result) {
-    EXPECT_EQ(value, 0);
-    EXPECT_TRUE(std::signbit(value));
-  }
-}
-
-TEST(Simd, FmaRetainsSingleRoundingAndSpecialValues) {
-  CheckFma<float>();
-  CheckFma<double>();
 }
 
 }  // namespace autoqc

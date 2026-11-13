@@ -13,6 +13,8 @@
         "BUILD_TESTING": "ON",
         "AUTOQC_ENABLE_ZQUATEV": "OFF",
         "AUTOQC_ENABLE_NUMERICS": "OFF",
+        "AUTOQC_GTO_BACKEND": "None",
+        "AUTOQC_ENABLE_MD": "OFF",
         "AUTOQC_ENABLE_LIBCINT": "OFF",
         "AUTOQC_ENABLE_MPI": "OFF"
       }
@@ -25,6 +27,8 @@
         "AUTOQC_ENABLE_MPI": "ON",
         "AUTOQC_ENABLE_STORAGE": "ON",
         "AUTOQC_ENABLE_NUMERICS": "ON",
+        "AUTOQC_GTO_BACKEND": "Md",
+        "AUTOQC_ENABLE_MD": "ON",
         "AUTOQC_NUMERICS_BACKEND": "MKL",
         "AUTOQC_ENABLE_ZQUATEV": "ON"
       },

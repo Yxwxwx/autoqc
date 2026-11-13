@@ -1,5 +1,3 @@
-// Native matrix kernels originate in AutoQC and the user's native GEMM,
-// including wick_qc adaptations (Apache-2.0; licenses/Apache-2.0.txt).
 #ifndef MDGINT_KERNELS_HPP
 #define MDGINT_KERNELS_HPP
 
@@ -87,6 +85,40 @@ SimdBatch<T, Arch> SimdFma(SimdBatch<T, Arch> x, SimdBatch<T, Arch> y,
 }
 
 enum class BlasOperation : std::uint8_t { kNone, kTranspose, kAdjoint };
+
+// Optional fixed-shape real GEMM code. Preparation may allocate inside MKL;
+// ComputeInto never creates code and leaves C unchanged when unavailable.
+// Inputs use the prepared row-major strides; C must not alias A or B. Destroy
+// only after all calls finish. Other backends keep their existing GEMM path.
+class BlasGemmKernel {
+ public:
+  static constexpr std::size_t kWorkLimit =
+      128 * 1024;  // Scalar multiply-adds.
+  static constexpr std::size_t kKernelLimit = 128;
+  BlasGemmKernel(BlasOperation op_a, BlasOperation op_b, std::size_t m,
+                 std::size_t n, std::size_t k, double alpha, std::size_t lda,
+                 std::size_t ldb, double beta, std::size_t ldc) noexcept;
+  BlasGemmKernel(const BlasGemmKernel&) = delete;
+  BlasGemmKernel& operator=(const BlasGemmKernel&) = delete;
+  ~BlasGemmKernel();
+  bool Ready() const noexcept {
+    return compute_ != nullptr;
+  }
+  static bool Enabled() noexcept;
+  static std::size_t ActiveKernels() noexcept;
+  bool ComputeInto(const double* a, const double* b, double* c) const noexcept {
+    if (!compute_ || !a || !b || !c) {
+      return false;
+    }
+    compute_(handle_, const_cast<double*>(a), const_cast<double*>(b), c);
+    return true;
+  }
+
+ private:
+  void* handle_ = nullptr;
+  void (*compute_)(void*, double*, double*, double*) = nullptr;
+};
+
 #if !defined(MDGINT_NATIVE_BLAS)
 void VendorGemm(BlasOperation op_a, BlasOperation op_b, std::size_t m,
                 std::size_t n, std::size_t k, float alpha, const float* a,
@@ -131,6 +163,19 @@ void VendorGemm(BlasOperation op_a, BlasOperation op_b, std::size_t m,
 #define MDGINT_BLAS_RESTRICT
 #endif
 
+template <class T>
+inline constexpr bool kBlasPacketReal = requires {
+  typename T::arch_type;
+  typename T::value_type;
+  requires std::is_floating_point_v<typename T::value_type>;
+};
+template <class T>
+inline bool BlasTileZero(T value) {
+  if constexpr (kBlasPacketReal<T>)
+    return xsimd::all(value == T(0));
+  else
+    return value == T{};
+}
 // Independent output lanes preserve each dot product's reduction order.
 template <class T, BlasOperation op_a, BlasOperation op_b, std::size_t rows,
           std::size_t cols>
@@ -139,25 +184,32 @@ inline void BlasNativeGemmTile(std::size_t k, T alpha,
                                const T* MDGINT_BLAS_RESTRICT b, std::size_t ldb,
                                T beta, T* MDGINT_BLAS_RESTRICT c,
                                std::size_t ldc) {
-  using Real =
-      std::conditional_t<std::is_arithmetic_v<T>, T, decltype(std::real(T{}))>;
+  using Real = decltype([] {
+    if constexpr (std::is_arithmetic_v<T> || kBlasPacketReal<T>)
+      return T{};
+    else
+      return std::real(T{});
+  }());
   Real real[rows * cols]{}, imag[rows * cols]{};
+  if constexpr (kBlasPacketReal<T>)
+    for (auto& value : real)
+      value = T(0);
   for (std::size_t q = 0; q < k; ++q) {
     MDGINT_BLAS_UNROLL
     for (std::size_t j = 0; j < cols; ++j) {
       T right = b[op_b == BlasOperation::kNone ? q * ldb + j : j * ldb + q];
-      if constexpr (!std::is_arithmetic_v<T> &&
+      if constexpr (!(std::is_arithmetic_v<T> || kBlasPacketReal<T>) &&
                     op_b == BlasOperation::kAdjoint) {
         right = std::conj(right);
       }
       MDGINT_BLAS_UNROLL
       for (std::size_t i = 0; i < rows; ++i) {
         T left = a[op_a == BlasOperation::kNone ? i * lda + q : q * lda + i];
-        if constexpr (!std::is_arithmetic_v<T> &&
+        if constexpr (!(std::is_arithmetic_v<T> || kBlasPacketReal<T>) &&
                       op_a == BlasOperation::kAdjoint) {
           left = std::conj(left);
         }
-        if constexpr (std::is_arithmetic_v<T>) {
+        if constexpr ((std::is_arithmetic_v<T> || kBlasPacketReal<T>)) {
           real[j * rows + i] += left * right;
         } else {
           Real re = left.real() * right.real() - left.imag() * right.imag();
@@ -173,7 +225,7 @@ inline void BlasNativeGemmTile(std::size_t k, T alpha,
     MDGINT_BLAS_UNROLL
     for (std::size_t j = 0; j < cols; ++j) {
       const T sum = [&] {
-        if constexpr (std::is_arithmetic_v<T>) {
+        if constexpr ((std::is_arithmetic_v<T> || kBlasPacketReal<T>)) {
           return T(real[j * rows + i]);
         } else {
           // A product needing complex infinity recovery makes both sums NaN.
@@ -199,8 +251,8 @@ inline void BlasNativeGemmTile(std::size_t k, T alpha,
           return T(real[j * rows + i], imag[j * rows + i]);
         }
       }();
-      c[i * ldc + j] =
-          beta == T{} ? alpha * sum : alpha * sum + beta * c[i * ldc + j];
+      c[i * ldc + j] = BlasTileZero(beta) ? alpha * sum
+                                          : alpha * sum + beta * c[i * ldc + j];
     }
   }
 }

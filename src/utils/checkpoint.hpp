@@ -8,6 +8,8 @@
 #include <H5Spublic.h>
 #include <H5Tpublic.h>
 #include <H5public.h>
+
+#include "utils/ga.hpp"
 #endif
 
 #include <algorithm>

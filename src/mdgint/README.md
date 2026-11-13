@@ -52,5 +52,3 @@ ctest --test-dir build --output-on-failure
 ```
 
 交叉编译需通过 `MDGINT_BOYS_CODEGEN` 提供主机上的构表程序。
-既有 LibintX 来源和 LGPL 署名保留在数值源码中；对应许可见 `licenses/`。
-Native 矩阵核的 Apache-2.0 来源说明见 `licenses/Apache-2.0.txt`。

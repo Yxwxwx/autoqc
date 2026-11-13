@@ -863,7 +863,6 @@ class RkbReferenceDriver
     return result;
   }
 
- private:
   friend Derived;
   RkbReferenceDriver(const RkbReferenceDriver&) = delete;
   RkbReferenceDriver& operator=(const RkbReferenceDriver&) = delete;

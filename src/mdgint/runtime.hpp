@@ -12,6 +12,13 @@
 
 namespace mdgint {
 
+// Shared metadata/alias preflight; these helpers do not enter an ISA kernel.
+PauliBatchRequirements PauliBatchBounds(std::span<const PreparedPauli> tasks);
+void CheckPauliBatch(std::span<const PreparedPauli> tasks,
+                     const PauliBatchRequirements& requirements,
+                     std::span<double> output, std::span<std::byte> workspace,
+                     WriteMode mode);
+
 // Selected packet width (0, 4 or 8), local and allocation-free. Runtime builds
 // include CPU/OS checks; fixed-ISA builds report their configured width.
 int SimdWidth() noexcept;
@@ -136,7 +143,18 @@ struct IntegralKernels {
 struct IntegralKernelTable {
   IntegralKernels<double> cartesian, spherical;
   IntegralKernels<std::complex<double>> spinor;
+  std::size_t (*pauli_workspace)(Operator, const std::array<ShellShape, 4>&,
+                                 Accuracy);
+  PreparedPauli (*prepare_pauli)(Operator, const Shell&, const Shell&,
+                                 const Shell&, const Shell&, Accuracy);
+  std::size_t (*pauli_batch_workspace)(Operator,
+                                       const std::array<ShellShape, 4>&,
+                                       std::size_t, Accuracy);
+  PauliBatchRequirements (*pauli_batch)(std::span<const PreparedPauli>);
+  void (*pauli_batch_into)(std::span<const PreparedPauli>, std::span<double>,
+                           std::span<std::byte>, WriteMode);
 };
+static_assert(std::is_trivially_copyable_v<PreparedPauli>);
 static_assert(std::is_standard_layout_v<IntegralKernelTable> &&
               std::is_trivially_copyable_v<IntegralKernelTable>);
 

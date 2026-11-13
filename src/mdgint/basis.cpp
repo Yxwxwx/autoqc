@@ -1,6 +1,5 @@
 #include <array>
 #include <cstddef>
-#include <span>
 #include <utility>
 
 #include "gto.hpp"
@@ -8,9 +7,6 @@
 
 namespace mdgint {
 
-// Based on LibintX ao/md/basis.cc, commit dd5bb8b9536c913a.
-// Copyright (C) 2020-2023 Andrey Asadchev and Edward F. Valeev.
-// LGPL-3.0; see LibintX-LICENSE and LibintX-COPYING.
 template <typename T, bool kPure>
 NativePairBatch<T> NativePreparePairDispatch(ShellRange a, ShellRange b,
                                              int phase, bool fold_pairs) {

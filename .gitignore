@@ -22,3 +22,6 @@ tmp/
 
 # Downloaded integral providers and their local installations.
 /external/
+
+# Local profiler/runtime state.
+/config/

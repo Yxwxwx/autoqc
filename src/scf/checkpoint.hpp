@@ -16,7 +16,6 @@
 #include "mol/gto_backend.hpp"
 #include "mol/mole.hpp"
 #include "mol/mole_io.hpp"
-#include "scf/collective.hpp"
 #include "scf/driver.hpp"
 #include "scf/iteration.hpp"
 #include "scf/jk.hpp"

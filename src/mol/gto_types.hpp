@@ -303,7 +303,7 @@ class GtoPlan {
           std::span<const GtoTask> tasks, Allocator planner_allocator,
           std::size_t execution_limit = kMaxAllocation);
   // Whole-molecule output, or explicit shell tasks via the constructor above.
-  // Libcint two-electron and real Md Coulomb plans store shell pairs;
+  // Native Md and libcint two-electron plans store shell pairs;
   // quartets are generated in bounded batches.
   GtoPlan(GtoRequest request, MoleView molecule, GtoSymmetry symmetry,
           Allocator planner_allocator,

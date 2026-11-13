@@ -1,8 +1,8 @@
 #ifndef AUTOQC_SCF_PRECOMPILED_HPP
 #define AUTOQC_SCF_PRECOMPILED_HPP
 
-#include "scf/rhf.hpp"
-#include "scf/uhf.hpp"
+#include "scf/rhf.hpp"  // IWYU pragma: keep
+#include "scf/uhf.hpp"  // IWYU pragma: keep
 
 namespace autoqc {
 

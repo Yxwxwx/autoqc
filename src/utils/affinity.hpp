@@ -12,12 +12,14 @@
 #include <new>
 #include <span>
 #include <string_view>
+#include <system_error>
 #include <utility>
 
 #include "utils/allocator.hpp"
 
 #if defined(__linux__)
 #include <fcntl.h>
+#include <stdlib.h>
 #include <unistd.h>
 
 #include <linux/mempolicy.h>

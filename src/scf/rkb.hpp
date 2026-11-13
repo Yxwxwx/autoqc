@@ -636,14 +636,15 @@ class RkbJKWorkspace {
            plan.Coulomb() == RkbCoulomb::kFull &&
            plan.Options().interaction == DiracInteraction::kCoulomb &&
            plan.Kernel(0).Algorithm() == JKAlgorithm::kDirect &&
-           request.backend == GtoBackend::kLibcint &&
+           (request.backend == GtoBackend::kLibcint ||
+            request.backend == GtoBackend::kMd) &&
            request.memory_mode == GtoMemoryMode::kAllowExternal &&
            request.precision == GtoPrecision::kBinary64;
   }
   static std::size_t PauliExternalBytes(const RkbJKPlan& plan) {
     std::size_t result = 0;
-    // The real/spinor driver shares the same operator-specific CINTOpt bound;
-    // its basis primitive/contraction/angular dimensions do not change.
+    // Real/spinor bindings share basis packing dimensions. libcint additionally
+    // reserves the same operator-specific optimizer bound.
     for (std::size_t k = 1; k < plan.KernelCount(); ++k) {
       result = ArraySizeAdd(
           result,
@@ -751,14 +752,15 @@ struct RkbJKWorkspace::Pauli {
             &resource_) {
     const auto& plan = plan_;
     context.CheckThread();
-    ArrayRequire(context.Size() == 1 && n_ > 0 &&
-                     plan.Contraction(1).factor == plan.Contraction(2).factor &&
-                     plan.Coulomb() == RkbCoulomb::kFull &&
-                     plan.Options().interaction == DiracInteraction::kCoulomb &&
-                     plan.Kernel(0).Algorithm() == JKAlgorithm::kDirect &&
-                     plan.Kernel(0).Integrals().Request().backend ==
-                         GtoBackend::kLibcint,
-                 ArrayErrorCode::kLayout);
+    ArrayRequire(
+        n_ > 0 && plan.Contraction(1).factor == plan.Contraction(2).factor &&
+            plan.Coulomb() == RkbCoulomb::kFull &&
+            plan.Options().interaction == DiracInteraction::kCoulomb &&
+            plan.Kernel(0).Algorithm() == JKAlgorithm::kDirect &&
+            (plan.Kernel(0).Integrals().Request().backend ==
+                 GtoBackend::kLibcint ||
+             plan.Kernel(0).Integrals().Request().backend == GtoBackend::kMd),
+        ArrayErrorCode::kLayout);
     values_ = GtoAllocate<C>(
         allocator_, ArraySizeAdd(ArrayMultiply(2, square_), square_ / 2));
     JKWorkspace<C>::PrepareSpinorTransform(molecule_, Angular(), allocator_);
@@ -802,6 +804,69 @@ struct RkbJKWorkspace::Pauli {
       worker.block = GtoAllocate<double>(allocator_, ArrayMultiply(block, 16));
       worker.jk = GtoAllocate<C>(allocator_, ArrayMultiply(square_, 2));
     }
+#ifdef AUTOQC_USE_MD
+#include <runtime.hpp>
+    if (plan.Kernel(0).Integrals().Request().backend == GtoBackend::kMd &&
+        mdgint::SimdWidth() >= 4) {
+      const auto eligible = [&](std::size_t id) {
+        const auto instance = molecule_.layout.shells[id];
+        const auto basis = molecule_.bases[instance.basis_slot];
+        const auto radial = basis.shells[instance.radial_shell];
+        if (radial.l != 0 || radial.nprim != 1 || radial.nctr != 1 ||
+            std::ranges::any_of(
+                molecule_.centers[instance.center].position,
+                [](double x) { return std::abs(x) > 0x1p32; })) {
+          return false;
+        }
+        const auto exponent = basis.exponents[radial.exponent_offset];
+        const auto coefficient =
+            std::abs(basis.coefficients[radial.coefficient_offset]);
+        return exponent >= 0x1p-32 && exponent <= 0x1p32 && coefficient != 0 &&
+               coefficient >= 0x1p-200 && coefficient <= 0x1p200;
+      };
+      std::size_t small = 0;
+      for (std::size_t id = 0; id < ns; ++id) {
+        small += eligible(id);
+      }
+      const auto pairs = PairCount(small, PairKind::kSymmetric);
+      if (ArrayMultiply(pairs, pairs) >= ArrayMultiply(12, workers_.size())) {
+        try {
+          packet_shells_ = GtoAllocate<std::uint8_t>(allocator_, ns);
+          for (std::size_t id = 0; id < ns; ++id) {
+            packet_shells_.Span()[id] = eligible(id);
+          }
+          for (auto& worker : workers_) {
+            for (std::size_t op = 0; op < (plan.Options().with_ssss ? 2U : 1U);
+                 ++op) {
+              worker.packets[op].emplace(&resource_);
+              worker.packets[op]->reserve(GtoEngine::kBatchLimit);
+            }
+            static constexpr std::array kEmptyShape{0UZ};
+            static constexpr std::array<std::ptrdiff_t, 1> kEmptyStrides{1};
+            worker.packet_views.emplace(
+                GtoEngine::kBatchLimit,
+                NDArray<double>(std::span<double>{}, kEmptyShape,
+                                kEmptyStrides),
+                &resource_);
+            // ContractSSLL uses block as permutation scratch between tasks.
+            worker.packet_values =
+                GtoAllocate<double>(allocator_, 16 * GtoEngine::kBatchLimit);
+          }
+        } catch (const std::bad_alloc&) {
+          // Optional packet storage must not discard the established Pauli
+          // path.
+          for (auto& worker : workers_) {
+            worker.packet_views.reset();
+            worker.packet_values = {};
+            for (auto& queue : worker.packets) {
+              queue.reset();
+            }
+          }
+          packet_shells_ = {};
+        }
+      }
+    }
+#endif
   }
   std::size_t ExternalPayloadBytes() const {
     return external_;
@@ -881,10 +946,12 @@ struct RkbJKWorkspace::Pauli {
       ArrayCheckScratch(pairs_.Span(), density.matrix);
       ArrayCheckScratch(cached_.Span(), density.matrix);
       ArrayCheckScratch(cache_index_.Span(), density.matrix);
+      ArrayCheckScratch(packet_shells_.Span(), density.matrix);
       for (const auto& worker : workers_) {
         ArrayCheckScratch(worker.block.Span(), density.matrix);
         ArrayCheckScratch(worker.jk.Span(), density.matrix);
         ArrayCheckScratch(worker.gemm.Span(), density.matrix);
+        CheckPackets(worker, density.matrix);
       }
     }
     const auto check = [&](auto output) {
@@ -895,10 +962,12 @@ struct RkbJKWorkspace::Pauli {
       ArrayCheckScratch(pairs_.Span(), output);
       ArrayCheckScratch(cached_.Span(), output);
       ArrayCheckScratch(cache_index_.Span(), output);
+      ArrayCheckScratch(packet_shells_.Span(), output);
       for (const auto& worker : workers_) {
         ArrayCheckScratch(worker.block.Span(), output);
         ArrayCheckScratch(worker.jk.Span(), output);
         ArrayCheckScratch(worker.gemm.Span(), output);
+        CheckPackets(worker, output);
       }
     };
     for (const auto& output : outputs) {
@@ -926,16 +995,19 @@ struct RkbJKWorkspace::Pauli {
       // Number of lower-triangular cells in a row-major pair-matrix prefix.
       const auto prefix = [&](std::size_t end) {
         const auto row = end / pairs_.Size(), column = end % pairs_.Size();
-        return ArraySizeAdd(PairCount(row, PairKind::kSymmetric),
-                            std::min(column, row + 1));
+        const auto start = pairs_.Size() - std::min(row + 1, pairs_.Size());
+        const auto partial = row % 2 ? (column > start ? column - start : 0)
+                                     : std::min(column, row + 1);
+        return ArraySizeAdd(PairCount(row, PairKind::kSymmetric), partial);
       };
       if (range.step == 1) {
         count = ArraySizeAdd(count, prefix(range.end) - prefix(range.begin));
       } else {
         const auto np = pairs_.Size();
         for (auto row = range.begin / np; row <= (range.end - 1) / np; ++row) {
+          const auto first = row % 2 ? row * np + np - row - 1 : row * np;
           count = ArraySizeAdd(
-              count, range.Intersect({row * np, row * np + row + 1}).Count());
+              count, range.Intersect({first, first + row + 1}).Count());
         }
       }
     }
@@ -963,6 +1035,12 @@ struct RkbJKWorkspace::Pauli {
     for (auto& worker : workers_) {
       std::ranges::fill(worker.jk.Span(), C{});
       worker.calls = 0;
+      worker.quartets = 0;
+      for (auto& queue : worker.packets) {
+        if (queue) {
+          queue->clear();
+        }
+      }
     }
     std::atomic<std::size_t> next{0};
     const auto pair_count = pairs_.Size();
@@ -978,7 +1056,9 @@ struct RkbJKWorkspace::Pauli {
           break;
         }
         const auto item = range.begin + ordinal * range.step;
-        const auto bra = item / pair_count, ket = item % pair_count;
+        const auto bra = item / pair_count, column = item % pair_count;
+        // Alternating rows spread unequal ket costs across cyclic MPI owners.
+        const auto ket = bra % 2 ? pair_count - 1 - column : column;
         const auto [i, j] = pairs_.Span()[bra];
         const auto [k, l] = pairs_.Span()[ket];
         const std::array shells{i, j, k, l};
@@ -986,10 +1066,19 @@ struct RkbJKWorkspace::Pauli {
         const std::array shape{loc[i + 1] - loc[i], loc[j + 1] - loc[j],
                                loc[k + 1] - loc[k], loc[l + 1] - loc[l]};
         const auto task = ((i * ns + j) * ns + k) * ns + l;
-        RunBlock<false>(worker, shells, first, shape, task, with_j, with_k);
+        const std::size_t multiplicity =
+            (i == j ? 1UZ : 2UZ) * (k == l ? 1UZ : 2UZ);
+        QueueBlock<false>(worker, shells, first, shape, task, with_j, with_k);
+        worker.quartets = ArraySizeAdd(worker.quartets, 2 * multiplicity);
         if (with_ssss && bra >= ket) {
-          RunBlock<true>(worker, shells, first, shape, task, with_j, with_k);
+          QueueBlock<true>(worker, shells, first, shape, task, with_j, with_k);
+          worker.quartets = ArraySizeAdd(worker.quartets,
+                                         multiplicity * (bra == ket ? 1U : 2U));
         }
+      }
+      FlushPackets<false>(worker, with_j, with_k);
+      if (with_ssss) {
+        FlushPackets<true>(worker, with_j, with_k);
       }
     });
     for (std::size_t out = 0; out < 2; ++out) {
@@ -1015,13 +1104,11 @@ struct RkbJKWorkspace::Pauli {
       }
     }
     for (const auto& worker : workers_) {
-      report.integral_batches += worker.calls;
+      report.integral_batches =
+          ArraySizeAdd(report.integral_batches, worker.calls);
+      report.shell_quartets =
+          ArraySizeAdd(report.shell_quartets, worker.quartets);
     }
-    const auto ns = molecule_.layout.shells.size();
-    const auto ordered =
-        ArrayMultiply(ArrayMultiply(ns, ns), ArrayMultiply(ns, ns));
-    report.shell_quartets = ArraySizeAdd(
-        report.shell_quartets, ArrayMultiply(ordered, with_ssss ? 3U : 2U));
     report.wall_seconds = timer.Elapsed().wall;
     return report;
   }
@@ -1031,8 +1118,84 @@ struct RkbJKWorkspace::Pauli {
     std::array<std::optional<GtoEngine>, 2> engines;
     Buffer<double> block;
     Buffer<C> jk, gemm;
-    std::size_t calls = 0;
+    std::array<std::optional<std::pmr::vector<GtoTask>>, 2> packets;
+    Buffer<double> packet_values;
+    std::optional<std::pmr::vector<NDArray<double>>> packet_views;
+    // Logical quartet requests, as required by TaskBatches for MPI ownership.
+    std::size_t calls = 0, quartets = 0;
   };
+  template <class T>
+  static void CheckPackets(const Worker& worker, NDArray<T, 2> output) {
+    ArrayCheckScratch(worker.packet_values.Span(), output);
+    if (worker.packet_views) {
+      const auto storage = std::span(
+          reinterpret_cast<const std::byte*>(worker.packet_views->data()),
+          ArrayMultiply(worker.packet_views->capacity(),
+                        sizeof(NDArray<double>)));
+      ArrayCheckScratch(storage, output);
+    }
+    for (const auto& queue : worker.packets) {
+      if (queue) {
+        const auto storage =
+            std::span(reinterpret_cast<const std::byte*>(queue->data()),
+                      ArrayMultiply(queue->capacity(), sizeof(GtoTask)));
+        ArrayCheckScratch(storage, output);
+      }
+    }
+  }
+  template <bool ssss>
+  void FlushPackets(Worker& worker, bool with_j, bool with_k) {
+    auto& optional = worker.packets[ssss ? 1 : 0];
+    if (!optional || optional->empty()) {
+      return;
+    }
+    auto& queue = *optional;
+    constexpr std::size_t components = ssss ? 16 : 4;
+    static constexpr std::array kDimensions{components, 1UZ, 1UZ, 1UZ, 1UZ};
+    static constexpr std::array<std::ptrdiff_t, 5> kStrides{1, 1, 1, 1, 1};
+    const auto raw = worker.packet_values.Span();
+    auto views = std::span(*worker.packet_views).first(queue.size());
+    for (std::size_t i = 0; i < queue.size(); ++i) {
+      views[i] = NDArray<double>(raw.subspan(i * components, components),
+                                 kDimensions, kStrides);
+    }
+    const std::array inputs{molecule_};
+    worker.engines[ssss ? 1 : 0]->ComputeTasksInto<double>(inputs, queue,
+                                                           views);
+    worker.calls = ArraySizeAdd(worker.calls, queue.size());
+    const auto loc = molecule_.layout.ao_loc[1];
+    for (std::size_t i = 0; i < queue.size(); ++i) {
+      std::array<std::size_t, 4> shells{}, first{};
+      for (std::size_t axis = 0; axis < 4; ++axis) {
+        shells[axis] = queue[i].axes[axis].shell;
+        first[axis] = loc[shells[axis]];
+      }
+      RunBlock<ssss>(worker, shells, first, {1, 1, 1, 1}, 0, with_j, with_k,
+                     raw.data() + i * components);
+    }
+    queue.clear();
+  }
+  template <bool ssss>
+  void QueueBlock(Worker& worker, const std::array<std::size_t, 4>& shells,
+                  const std::array<std::size_t, 4>& first,
+                  const std::array<std::size_t, 4>& shape, std::size_t task,
+                  bool with_j, bool with_k) {
+    auto& optional = worker.packets[ssss ? 1 : 0];
+    if (optional && (!ssss || !cached_.Size()) &&
+        std::ranges::all_of(
+            shells, [&](auto id) { return packet_shells_.Span()[id] != 0; })) {
+      GtoTask selected;
+      for (std::size_t axis = 0; axis < 4; ++axis) {
+        selected.axes[axis] = {0, shells[axis]};
+      }
+      optional->push_back(selected);
+      if (optional->size() == GtoEngine::kBatchLimit) {
+        FlushPackets<ssss>(worker, with_j, with_k);
+      }
+      return;
+    }
+    RunBlock<ssss>(worker, shells, first, shape, task, with_j, with_k);
+  }
   NDArray<C, 2> Angular() {
     return {values_.Span().subspan(2 * square_, square_ / 4), {2 * n_, 2 * n_}};
   }
@@ -1273,13 +1436,12 @@ struct RkbJKWorkspace::Pauli {
   void RunBlock(Worker& worker, const std::array<std::size_t, 4>& shells,
                 const std::array<std::size_t, 4>& first,
                 const std::array<std::size_t, 4>& shape, std::size_t task,
-                bool with_j, bool with_k) {
+                bool with_j, bool with_k, const double* raw = nullptr) {
     constexpr std::size_t components = ssss ? 16 : 4;
     const std::array dimensions{components, shape[0], shape[1], shape[2],
                                 shape[3]};
-    const double* raw = nullptr;
     if constexpr (ssss) {
-      if (cached_.Size()) {
+      if (!raw && cached_.Size()) {
         const auto p = PairIndex(shells[0], shells[1], PairKind::kSymmetric);
         const auto q = PairIndex(shells[2], shells[3], PairKind::kSymmetric);
         raw = cached_.Data() +
@@ -1450,6 +1612,7 @@ struct RkbJKWorkspace::Pauli {
   Buffer<C> values_;
   Buffer<std::array<std::size_t, 2>> pairs_;
   Buffer<double> cached_;
+  Buffer<std::uint8_t> packet_shells_;
   Buffer<std::array<std::size_t, 2>> cache_index_;
 };
 inline std::size_t RkbJKWorkspace::CacheSSSS(std::size_t byte_limit) {
@@ -1544,7 +1707,7 @@ inline std::size_t RkbJKWorkspace::TaskBatches(JKTaskRange range,
 }
 inline BasisDigest RkbJKWorkspace::DirectTaskIdentity() const {
   BasisHash hash;
-  hash.Text("autoqc-rkb-jk-tasks-v1");
+  hash.Text("autoqc-rkb-jk-tasks-v2-serpentine");
   hash.Word(static_cast<bool>(pauli_));
   hash.Word(pauli_ && pauli_->HasSSSSCache());
   for (std::size_t i = 0; i < plan_.TermCount(); ++i) {

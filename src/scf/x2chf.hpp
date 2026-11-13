@@ -12,6 +12,7 @@
 #include "scf/smh.hpp"
 #include "scf/x2camf.hpp"
 #include "utils/allocator.hpp"
+#include "utils/parallel.hpp"
 #include "wavefunction.hpp"
 
 namespace autoqc {

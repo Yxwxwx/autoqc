@@ -7,9 +7,11 @@
 #include <cstddef>
 #include <limits>
 #include <new>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "mol/basis.hpp"
 #include "mol/gto_types.hpp"
@@ -129,13 +131,28 @@ constexpr bool CintOptimizerSupported(GtoOperator op) {
          op == GtoOperator::kScalarCoulombSSSS;
 }
 
+constexpr bool GtoPauli(const GtoRequest& request) {
+  const bool coulomb = request.op == GtoOperator::kCoulombSSLL ||
+                       request.op == GtoOperator::kCoulombSSSS;
+  const bool magnetic = request.backend == GtoBackend::kMd &&
+                        (request.op == GtoOperator::kGauntLSLS ||
+                         request.op == GtoOperator::kGauntLSSL ||
+                         request.op == GtoOperator::kGauntSLLS ||
+                         request.op == GtoOperator::kGauntSLSL ||
+                         request.op == GtoOperator::kBreitLSLS ||
+                         request.op == GtoOperator::kBreitLSSL ||
+                         request.op == GtoOperator::kBreitSLLS ||
+                         request.op == GtoOperator::kBreitSLSL);
+  return (request.backend == GtoBackend::kLibcint ||
+          request.backend == GtoBackend::kMd) &&
+         request.representation == AoRepresentation::kSpherical &&
+         (coulomb || magnetic);
+}
+
 inline GtoCapability QueryGto(const GtoRequest& request,
                               std::span<const MoleView> inputs) {
   ValidateGtoInputs(inputs);
-  const bool pauli = request.backend == GtoBackend::kLibcint &&
-                     request.representation == AoRepresentation::kSpherical &&
-                     (request.op == GtoOperator::kCoulombSSLL ||
-                      request.op == GtoOperator::kCoulombSSSS);
+  const bool pauli = GtoPauli(request);
   const auto components =
       pauli ? (request.op == GtoOperator::kCoulombSSLL ? 4U : 16U)
             : (request.op == GtoOperator::kP1VXP1 ? 3U : 1U);
@@ -172,17 +189,19 @@ inline GtoCapability QueryGto(const GtoRequest& request,
   }
   std::string_view build;
   if (request.op == GtoOperator::kScalarPNuclearP &&
-      (request.backend != GtoBackend::kLibcint ||
+      ((request.backend != GtoBackend::kLibcint &&
+        request.backend != GtoBackend::kMd) ||
        request.representation != AoRepresentation::kSpherical)) {
     return {GtoSupport::kUnsupported,
-            "scalar p V p requires spherical libcint",
+            "scalar p V p requires spherical libcint/mdgint",
             {}};
   }
   if ((request.op == GtoOperator::kScalarCoulombSSLL ||
        request.op == GtoOperator::kScalarCoulombSSSS) &&
-      request.backend != GtoBackend::kLibcint) {
+      (request.backend != GtoBackend::kLibcint &&
+       request.backend != GtoBackend::kMd)) {
     return {GtoSupport::kUnsupported,
-            "spin-free RKB Coulomb kernels require libcint; no fallback",
+            "spin-free RKB Coulomb kernels require libcint/mdgint; no fallback",
             {}};
   }
   if (request.op > GtoOperator::kCoulomb &&
@@ -233,13 +252,6 @@ inline GtoCapability QueryGto(const GtoRequest& request,
 #else
     build = AUTOQC_MD_BUILD;
     max_l = 6;
-    if (request.op == GtoOperator::kGauntSLLS ||
-        request.op == GtoOperator::kGauntSLSL ||
-        request.op == GtoOperator::kBreitSLLS ||
-        request.op == GtoOperator::kBreitSLSL) {
-      return {GtoSupport::kUnsupported,
-              "mdgint exports LSLS/LSSL magnetic kernels", build, true};
-    }
 #if defined(AUTOQC_MD_AVX512) && (defined(__x86_64__) || defined(__i386__))
     if (!__builtin_cpu_supports("avx512f") ||
         !__builtin_cpu_supports("avx512cd") ||
@@ -616,6 +628,50 @@ inline void GtoPlan::PrepareCintOptimizer() {
 }
 
 #ifdef AUTOQC_USE_MD
+inline mdgint::Operator GtoMdOperator(GtoOperator op) {
+  switch (op) {
+    case GtoOperator::kOverlap:
+      return mdgint::Operator::Overlap;
+    case GtoOperator::kKinetic:
+      return mdgint::Operator::Kinetic;
+    case GtoOperator::kNuclear:
+      return mdgint::Operator::Nuclear;
+    case GtoOperator::kCoulomb:
+      return mdgint::Operator::Coulomb;
+    case GtoOperator::kSmallOverlap:
+      return mdgint::Operator::OverlapSS;
+    case GtoOperator::kSmallNuclear:
+      return mdgint::Operator::NuclearSS;
+    case GtoOperator::kScalarPNuclearP:
+      return mdgint::Operator::ScalarNuclearSS;
+    case GtoOperator::kScalarCoulombSSLL:
+      return mdgint::Operator::ScalarCoulombSSLL;
+    case GtoOperator::kScalarCoulombSSSS:
+      return mdgint::Operator::ScalarCoulombSSSS;
+    case GtoOperator::kCoulombSSLL:
+      return mdgint::Operator::CoulombSSLL;
+    case GtoOperator::kCoulombSSSS:
+      return mdgint::Operator::CoulombSSSS;
+    case GtoOperator::kGauntLSLS:
+      return mdgint::Operator::GauntLSLS;
+    case GtoOperator::kGauntLSSL:
+      return mdgint::Operator::GauntLSSL;
+    case GtoOperator::kGauntSLLS:
+      return mdgint::Operator::GauntSLLS;
+    case GtoOperator::kGauntSLSL:
+      return mdgint::Operator::GauntSLSL;
+    case GtoOperator::kBreitLSLS:
+      return mdgint::Operator::BreitLSLS;
+    case GtoOperator::kBreitLSSL:
+      return mdgint::Operator::BreitLSSL;
+    case GtoOperator::kBreitSLLS:
+      return mdgint::Operator::BreitSLLS;
+    case GtoOperator::kBreitSLSL:
+      return mdgint::Operator::BreitSLSL;
+    default:
+      throw ArrayError(ArrayErrorCode::kBackend);
+  }
+}
 // Public MD shells/nuclei own std::vectors. Their nested allocations are
 // explicitly external; the shell descriptors themselves use planned storage.
 struct GtoMdState {
@@ -626,8 +682,13 @@ struct GtoMdState {
     }
     return count;
   }
-  static std::size_t Capacity(GtoOperator op, std::size_t tasks) {
-    return op == GtoOperator::kCoulomb ? std::min(std::size_t{64}, tasks) : 1;
+  static std::size_t Capacity(const GtoRequest& request, std::size_t tasks) {
+    return request.op == GtoOperator::kCoulomb ||
+                   (GtoPauli(request) &&
+                    request.precision == GtoPrecision::kBinary64 &&
+                    mdgint::SimdWidth() >= 4)
+               ? std::min(std::size_t{64}, tasks)
+               : 1;
   }
   static std::size_t PreparedCount(const GtoRequest& request,
                                    std::span<const MoleView> inputs) {
@@ -660,16 +721,182 @@ struct GtoMdState {
     }
     return ArrayMultiply(64, ArrayMultiply(nctr, nctr));
   }
+  static std::size_t PauliPacketBytes(const GtoRequest& request,
+                                      std::size_t count) {
+    const std::array<mdgint::ShellShape, 4> shapes{
+        {{0, 1, 1}, {0, 1, 1}, {0, 1, 1}, {0, 1, 1}}};
+    const mdgint::Accuracy accuracy{request.precision == GtoPrecision::kBinary64
+                                        ? mdgint::Arithmetic::FP64
+                                        : mdgint::Arithmetic::Extended,
+                                    request.boys_tolerance};
+    const auto metadata =
+        ArraySizeAdd(ArrayMultiply(count, sizeof(mdgint::PreparedPauli)), 63) &
+        ~std::size_t{63};
+    return ArraySizeAdd(
+        metadata,
+        ArraySizeAdd(mdgint::PauliBatchWorkspaceBytes(GtoMdOperator(request.op),
+                                                      shapes, count, accuracy),
+                     ArrayMultiply(ArrayMultiply(count, request.components),
+                                   sizeof(double))));
+  }
+  static std::array<std::size_t, 2> PauliBytes(
+      const GtoPlan& plan, std::span<const MoleView> inputs) {
+    if (!GtoPauli(plan.Request())) {
+      return {};
+    }
+    const auto op = GtoMdOperator(plan.Request().op);
+    const mdgint::Accuracy accuracy{
+        plan.Request().precision == GtoPrecision::kBinary64
+            ? mdgint::Arithmetic::FP64
+            : mdgint::Arithmetic::Extended,
+        plan.Request().boys_tolerance};
+    const auto shape = [&](std::size_t id) {
+      for (const auto& input : inputs) {
+        if (id < input.layout.shells.size()) {
+          const auto instance = input.layout.shells[id];
+          const auto radial =
+              input.bases[instance.basis_slot].shells[instance.radial_shell];
+          return mdgint::ShellShape{GtoInteger(radial.l), radial.nprim,
+                                    GtoInteger(radial.nctr)};
+        }
+        id -= input.layout.shells.size();
+      }
+      throw ArrayError(ArrayErrorCode::kBounds);
+    };
+    std::size_t packet_bytes = 0;
+    const auto capacity = Capacity(plan.Request(), plan.Size());
+    if (capacity >= 12) {
+      const auto eligible = [](const mdgint::ShellShape& x) {
+        return x.angular == 0 && x.primitives == 1 && x.contractions == 1;
+      };
+      std::size_t candidates = 0;
+      std::array<bool, 4> axes{};
+      for (const auto& block : plan.blocks_.Span()) {
+        bool whole = true;
+        for (std::size_t axis = 0; axis < 4; ++axis) {
+          const bool keep =
+              eligible(shape(static_cast<std::size_t>(block.shells[axis])));
+          axes[axis] = axes[axis] || keep;
+          whole = whole && keep;
+        }
+        candidates += whole;
+      }
+      const bool possible =
+          plan.whole_ && plan.whole_->compact
+              ? std::ranges::all_of(axes, [](bool x) { return x; })
+              : candidates >= 12;
+      if (possible) {
+        packet_bytes = PauliPacketBytes(plan.Request(), capacity);
+      }
+    }
+
+    const auto finish = [&](std::size_t single) {
+      return std::array{single, std::max(single, packet_bytes)};
+    };
+    const auto bytes = [&](const std::array<mdgint::ShellShape, 4>& shapes) {
+      std::size_t count = plan.Request().components;
+      for (const auto& s : shapes) {
+        count = ArrayMultiply(
+            count, ArrayMultiply(static_cast<std::size_t>(s.contractions),
+                                 2 * s.angular + 1));
+      }
+      return ArraySizeAdd(mdgint::PauliWorkspaceBytes(op, shapes, accuracy),
+                          ArrayMultiply(count, sizeof(double)));
+    };
+    std::size_t result = 0;
+    if (!plan.whole_ || !plan.whole_->compact) {
+      for (const auto& block : plan.blocks_.Span()) {
+        std::array<mdgint::ShellShape, 4> shapes{};
+        for (std::size_t axis = 0; axis < 4; ++axis) {
+          shapes[axis] = shape(static_cast<std::size_t>(block.shells[axis]));
+        }
+        result = std::max(result, bytes(shapes));
+      }
+      return finish(result);
+    }
+    // Compact whole plans describe independent axis domains, not quartets.
+    std::array<std::array<mdgint::ShellShape, 7>, 4> maxima{};
+    for (const auto& block : plan.blocks_.Span()) {
+      for (std::size_t axis = 0; axis < 4; ++axis) {
+        const auto value = shape(static_cast<std::size_t>(block.shells[axis]));
+        auto& bound = maxima[axis][value.angular];
+        bound.angular = value.angular;
+        bound.primitives = std::max(bound.primitives, value.primitives);
+        bound.contractions = std::max(bound.contractions, value.contractions);
+      }
+    }
+    const auto envelope = [&](std::array<mdgint::ShellShape, 4> shapes) {
+      // A multi-pair bra bounds the single-pair cache bypass. Queries depend
+      // on dimensions only, so proxy counts do not allocate fake shells.
+      shapes[0].primitives = std::max(std::size_t{2}, shapes[0].primitives);
+      const auto pairs =
+          ArrayMultiply(shapes[2].primitives, shapes[3].primitives);
+      shapes[2].primitives = 1;
+      const auto at = [&](std::size_t n) {
+        shapes[3].primitives = n;
+        return bytes(shapes);
+      };
+      auto bound = std::max(at(1), at(pairs));
+      if (pairs > 1) {
+        const auto two = at(2);
+        bound = std::max(bound, two);
+        // Compensated SSLL requires the complete ket: exceeding its cache
+        // threshold drops the cache. Locate that peak instead of assuming
+        // scratch grows monotonically with primitive count.
+        if (at(pairs) < two) {
+          std::size_t low = 2, high = pairs;
+          while (low + 1 < high) {
+            const auto mid = low + (high - low) / 2;
+            if (at(mid) >= two) {
+              low = mid;
+            } else {
+              high = mid;
+            }
+          }
+          bound = std::max(bound, at(low));
+        }
+      }
+      return bound;
+    };
+    for (const auto& a : maxima[0]) {
+      for (const auto& b : maxima[1]) {
+        for (const auto& c : maxima[2]) {
+          for (const auto& d : maxima[3]) {
+            if (!a.primitives || !b.primitives || !c.primitives ||
+                !d.primitives) {
+              continue;
+            }
+            std::array shapes{a, b, c, d};
+            result = std::max(result, envelope(shapes));
+            if (std::any_of(shapes.begin(), shapes.end(), [](const auto& x) {
+                  return x.contractions != 1;
+                })) {
+              for (auto& x : shapes) {
+                x.contractions = 1;
+              }
+              result = std::max(result, envelope(shapes));
+            }
+          }
+        }
+      }
+    }
+    return finish(result);
+  }
   GtoMdState(const GtoPlan& plan, std::span<const MoleView> inputs,
              std::span<std::byte> descriptors, std::span<double> factors,
-             std::span<std::byte> order, std::span<std::byte> control)
+             std::span<std::byte> order, std::span<std::byte> control,
+             std::size_t pauli_bytes)
       : logical_(ShellCount(inputs)),
-        capacity_(Capacity(plan.Request().op, plan.Size())),
+        capacity_(Capacity(plan.Request(), plan.Size())),
         arena_(descriptors),
         resource_(arena_.GetAllocator()),
         shells_(&resource_),
         order_(reinterpret_cast<std::array<std::size_t, 3>*>(order.data()),
                order.size() / sizeof(std::array<std::size_t, 3>)) {
+    if (GtoPauli(plan.Request()) && capacity_ >= 12 &&
+        PauliPacketBytes(plan.Request(), capacity_) > pauli_bytes) {
+      capacity_ = 1;
+    }
     std::span indices(reinterpret_cast<std::size_t*>(control.data()),
                       control.size() / sizeof(std::size_t));
     std::uninitialized_default_construct_n(order_.data(), order_.size());
@@ -755,12 +982,64 @@ struct GtoMdState {
     ArrayRequire(
         offset == factors.size() && coefficient == plan.normalized_.Size(),
         ArrayErrorCode::kLayout);
+    if (GtoPauli(plan.Request()) && !plan.blocks_.Span().empty()) {
+      auto selected = plan.blocks_.Span()[0].shells;
+      int maximum = -1;
+      for (const auto& block : plan.blocks_.Span()) {
+        if (plan.whole_ && plan.whole_->compact) {
+          for (std::size_t a = 0; a < 4; ++a) {
+            if (shells_[block.shells[a]].angular >
+                shells_[selected[a]].angular) {
+              selected[a] = block.shells[a];
+            }
+          }
+        } else {
+          int order = 0;
+          for (const auto i : block.shells) {
+            order += shells_[i].angular;
+          }
+          if (order > maximum) {
+            maximum = order;
+            selected = block.shells;
+          }
+        }
+      }
+      const mdgint::Accuracy accuracy{
+          plan.Request().precision == GtoPrecision::kBinary64
+              ? mdgint::Arithmetic::FP64
+              : mdgint::Arithmetic::Extended,
+          plan.Request().boys_tolerance};
+      (void)mdgint::PreparePauli(GtoMdOperator(plan.Request().op),
+                                 shells_[selected[0]], shells_[selected[1]],
+                                 shells_[selected[2]], shells_[selected[3]],
+                                 accuracy);
+    }
   }
   GtoMdState(const GtoMdState&) = delete;
   GtoMdState& operator=(const GtoMdState&) = delete;
   ~GtoMdState() = default;
   bool CanBatch(std::size_t count) const {
     return count <= capacity_;
+  }
+  bool PauliPacket(const GtoPlan::Block& block) const {
+    for (const auto index : block.shells) {
+      const auto& shell = shells_[static_cast<std::size_t>(index)];
+      if (shell.angular != 0 || shell.contractions != 1 ||
+          shell.exponents.size() != 1 || shell.coefficients.size() != 1) {
+        return false;
+      }
+      // Reject here as well as in mdgint, so conservative fallback never
+      // prepares the same unpacketizable group again for each single task.
+      const auto exponent = shell.exponents[0],
+                 coefficient = std::abs(shell.coefficients[0]);
+      if (exponent < 0x1p-32 || exponent > 0x1p32 || coefficient == 0 ||
+          coefficient < 0x1p-200 || coefficient > 0x1p200 ||
+          std::ranges::any_of(shell.center,
+                              [](double x) { return std::abs(x) > 0x1p32; })) {
+        return false;
+      }
+    }
+    return true;
   }
   mdgint::ShellRange Axis(std::span<const GtoPlan::Block> blocks,
                           std::size_t first, std::size_t count,
@@ -846,6 +1125,15 @@ struct GtoMdState {
   const std::vector<mdgint::Nucleus>& Nuclei() const {
     return nuclei_;
   }
+  const mdgint::PreparedPauli& PreparePauli(mdgint::Operator op,
+                                            const mdgint::Shell& a,
+                                            const mdgint::Shell& b,
+                                            const mdgint::Shell& c,
+                                            const mdgint::Shell& d,
+                                            mdgint::Accuracy accuracy) {
+    pauli_.emplace(mdgint::PreparePauli(op, a, b, c, d, accuracy));
+    return *pauli_;
+  }
 
  private:
   std::size_t logical_, capacity_;
@@ -854,38 +1142,54 @@ struct GtoMdState {
   PmrResource resource_;
   std::pmr::vector<mdgint::Shell> shells_;
   std::vector<mdgint::Nucleus> nuclei_;
+  std::optional<mdgint::PreparedPauli> pauli_;
   std::span<std::array<std::size_t, 3>> order_;
   std::span<std::size_t> offsets_, position_;
   std::array<std::span<std::size_t>, 4> expanded_{};
 };
-inline ModuleMemoryPlan<6> MdMemory(const GtoRequest& request,
+inline ModuleMemoryPlan<6> MdMemory(const GtoPlan& plan,
                                     std::span<const MoleView> inputs,
                                     std::size_t factors, std::size_t limit) {
+  const auto& request = plan.Request();
   const auto shells = GtoMdState::ShellCount(inputs);
   const auto prepared = GtoMdState::PreparedCount(request, inputs);
   const auto capacity =
       prepared == 0 ? 0 : GtoMdState::ExpandedCapacity(inputs);
-  return ModuleMemoryPlan<6>::Prepare(
-      {ModuleMemorySlot::For<std::byte>(
-           sizeof(GtoMdState), 0, 1, MemoryPurpose::kControl,
-           std::max(kDefaultAlignment, alignof(GtoMdState))),
-       ModuleMemorySlot::For<std::byte>(
-           ArrayMultiply(ArraySizeAdd(shells, prepared), sizeof(mdgint::Shell)),
-           0, 1, MemoryPurpose::kPersistent,
-           std::max(kDefaultAlignment, alignof(mdgint::Shell))),
-       ModuleMemorySlot::For<std::byte>(
-           ArrayMultiply(capacity, sizeof(std::array<std::size_t, 3>)), 0, 1,
-           MemoryPurpose::kWorker),
-       ModuleMemorySlot::For<double>(factors, 0, 1, MemoryPurpose::kPersistent),
-       ModuleMemorySlot::For<std::byte>(
-           ArrayMultiply(
-               prepared == 0
-                   ? 0
-                   : ArraySizeAdd(shells + 1, ArrayMultiply(5, capacity)),
-               sizeof(std::size_t)),
-           0, 1, MemoryPurpose::kWorker),
-       ModuleMemorySlot::For<double>(0, 0, 1, MemoryPurpose::kWorker)},
-      false, limit);
+  const auto pauli = GtoMdState::PauliBytes(plan, inputs);
+  std::array<ModuleMemorySlot, 6> slots{
+      ModuleMemorySlot::For<std::byte>(
+          sizeof(GtoMdState), 0, 1, MemoryPurpose::kControl,
+          std::max(kDefaultAlignment, alignof(GtoMdState))),
+      ModuleMemorySlot::For<std::byte>(
+          ArrayMultiply(ArraySizeAdd(shells, prepared), sizeof(mdgint::Shell)),
+          0, 1, MemoryPurpose::kPersistent,
+          std::max(kDefaultAlignment, alignof(mdgint::Shell))),
+      ModuleMemorySlot::For<std::byte>(
+          ArrayMultiply(capacity, sizeof(std::array<std::size_t, 3>)), 0, 1,
+          MemoryPurpose::kWorker),
+      ModuleMemorySlot::For<double>(factors, 0, 1, MemoryPurpose::kPersistent),
+      ModuleMemorySlot::For<std::byte>(
+          ArrayMultiply(
+              prepared == 0
+                  ? 0
+                  : ArraySizeAdd(shells + 1, ArrayMultiply(5, capacity)),
+              sizeof(std::size_t)),
+          0, 1, MemoryPurpose::kWorker),
+      ModuleMemorySlot::For<std::byte>(
+          pauli[0], 0, 1, MemoryPurpose::kWorker,
+          std::max(kDefaultAlignment, mdgint::PreparedPauli::Alignment()))};
+  const auto result = ModuleMemoryPlan<6>::Prepare(slots, false, limit);
+  if (pauli[1] > pauli[0]) {
+    slots[5] = ModuleMemorySlot::For<std::byte>(
+        pauli[1], 0, 1, MemoryPurpose::kWorker,
+        std::max(kDefaultAlignment, mdgint::PreparedPauli::Alignment()));
+    auto packet = ModuleMemoryPlan<6>::Prepare(
+        slots, false, std::numeric_limits<std::size_t>::max());
+    if (packet.Bytes() <= limit) {
+      return packet;
+    }
+  }
+  return result;
 }
 #endif
 

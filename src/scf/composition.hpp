@@ -20,6 +20,7 @@
 #include "scf/reference.hpp"
 #include "spaces.hpp"
 #include "utils/allocator.hpp"
+#include "utils/parallel.hpp"
 #include "wavefunction.hpp"
 
 namespace autoqc {

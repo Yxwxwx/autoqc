@@ -27,6 +27,7 @@
 #include "utils/allocator.hpp"
 #include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
+#include "utils/parallel.hpp"
 #include "wavefunction.hpp"
 
 namespace autoqc {

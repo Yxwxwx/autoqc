@@ -21,6 +21,7 @@
 #include "mol/basis.hpp"
 #include "mol/mole.hpp"
 #include "utils/allocator.hpp"
+#include "utils/blas.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
 #include "utils/threading.hpp"
@@ -30,6 +31,7 @@
 #endif
 #ifdef AUTOQC_USE_MD
 #include <mdgint.hpp>
+#include <runtime.hpp>
 #endif
 
 #include "mol/gto_backend.hpp"
@@ -169,9 +171,34 @@ inline void GtoPlan::Prepare(std::span<const MoleView> inputs,
       const auto capacity = request.op == GtoOperator::kCoulomb
                                 ? std::min(std::size_t{64}, tasks.size())
                                 : 1;
+      std::size_t buffers = request.op == GtoOperator::kGauntSLLS ||
+                                    request.op == GtoOperator::kGauntSLSL ||
+                                    request.op == GtoOperator::kBreitSLLS ||
+                                    request.op == GtoOperator::kBreitSLSL
+                                ? 2
+                                : 1;
+      if (Rank() == 4 && capacity == 1 && request.op == GtoOperator::kCoulomb &&
+          request.representation != AoRepresentation::kSpinor) {
+        std::array<mdgint::ShellShape, 4> shapes;
+        for (std::size_t axis = 0; axis < 4; ++axis) {
+          const auto selected = tasks[t].axes[axis];
+          const auto& input = inputs[selected.slot];
+          const auto instance = input.layout.shells[selected.shell];
+          const auto shell =
+              input.bases[instance.basis_slot].shells[instance.radial_shell];
+          shapes[axis] = {GtoInteger(shell.l), shell.nprim,
+                          GtoInteger(shell.nctr)};
+        }
+        buffers = mdgint::CoulombOutputBufferCount(
+            shapes, {request.precision == GtoPrecision::kBinary64
+                         ? mdgint::Arithmetic::FP64
+                         : mdgint::Arithmetic::Extended,
+                     request.boys_tolerance});
+      }
       external_.batch_payload_bytes = std::max(
           external_.batch_payload_bytes,
-          ArrayMultiply(ArrayMultiply(capacity, ArrayProduct(block.shape)),
+          ArrayMultiply(ArrayMultiply(ArrayMultiply(buffers, capacity),
+                                      ArrayProduct(block.shape)),
                         request.representation == AoRepresentation::kSpinor
                             ? sizeof(std::complex<double>)
                             : sizeof(double)));
@@ -241,7 +268,9 @@ inline void GtoPlan::Prepare(std::span<const MoleView> inputs,
           factors, input.layout.counts
                        .nao[static_cast<std::size_t>(request.representation)]);
     }
-    memory_.emplace(MdMemory(request, inputs, factors, execution_limit));
+    if (GtoPauli(request)) {
+      external_.batch_payload_bytes = 0;
+    }
     const bool prepared_shells =
         GtoMdState::PreparedCount(request, inputs) != 0;
     for (const auto& input : inputs) {
@@ -266,6 +295,11 @@ inline void GtoPlan::Prepare(std::span<const MoleView> inputs,
                      ArrayMultiply(inputs[request.nuclear_slot].centers.size(),
                                    sizeof(mdgint::Nucleus)));
     external_.unbounded_internal = true;
+    const auto reserved = ArraySizeAdd(external_.packing_payload_bytes,
+                                       external_.batch_payload_bytes);
+    ArrayRequire(reserved <= execution_limit, ArrayErrorCode::kWorkspace);
+    memory_.emplace(
+        MdMemory(*this, inputs, factors, execution_limit - reserved));
     ArrayRequire(ArraySizeAdd(memory_->Bytes(),
                               ArraySizeAdd(external_.packing_payload_bytes,
                                            external_.batch_payload_bytes)) <=
@@ -337,7 +371,8 @@ inline GtoEngine::GtoEngine(const GtoPlan& plan,
     md_ = std::construct_at(
         reinterpret_cast<GtoMdState*>(resources_.Get<std::byte>(0).data()),
         plan, inputs, resources_.Get<std::byte>(1), resources_.Get<double>(3),
-        resources_.Get<std::byte>(2), resources_.Get<std::byte>(4));
+        resources_.Get<std::byte>(2), resources_.Get<std::byte>(4),
+        resources_.Get<std::byte>(5).size());
   }
 #endif
 #ifdef AUTOQC_USE_LIBINTX
@@ -497,7 +532,8 @@ inline void GtoEngine::Compute(std::span<const MoleView> current,
   if (plan_.whole_) {
     ArrayRequire(outputs.size() <= kBatchLimit, ArrayErrorCode::kBounds);
     if (plan_.whole_->compact) {
-      std::array<GtoPlan::Block, kBatchLimit> blocks{};
+      // Only the fully assigned prefix is passed to the kernel.
+      std::array<GtoPlan::Block, kBatchLimit> blocks;
       for (std::size_t i = 0; i < outputs.size(); ++i) {
         blocks[i] = plan_.Quartet(first + i);
       }
@@ -527,7 +563,8 @@ inline void GtoEngine::ComputeTasksInto(std::span<const MoleView> current,
   plan_.RequireInputs(current);
   const auto offsets = current[0].layout.ao_loc[static_cast<std::size_t>(
       plan_.Request().representation)];
-  std::array<GtoPlan::Block, kBatchLimit> blocks{};
+  // Only the fully assigned prefix is passed to the kernel.
+  std::array<GtoPlan::Block, kBatchLimit> blocks;
   for (std::size_t t = 0; t < tasks.size(); ++t) {
     for (std::size_t axis = 0; axis < 4; ++axis) {
       const auto shell = tasks[t].axes[axis];
@@ -788,6 +825,114 @@ inline void GtoEngine::ComputeBlocks(std::span<const MoleView> current,
         ++t;
         continue;
       }
+      if constexpr (std::is_same_v<T, double> && !kDirectS8) {
+        if (GtoPauli(request)) {
+          if (md_->CanBatch(12) && md_->PauliPacket(blocks[t])) {
+            std::size_t count = 1;
+            while (t + count < blocks.size() && md_->CanBatch(count + 1) &&
+                   plan_.Keep(blocks[t + count]) &&
+                   md_->PauliPacket(blocks[t + count])) {
+              ++count;
+            }
+            if (count >= 12) {
+              auto storage = resources_.Get<std::byte>(5);
+              const auto metadata =
+                  ArraySizeAdd(
+                      ArrayMultiply(count, sizeof(mdgint::PreparedPauli)), 63) &
+                  ~std::size_t{63};
+              if (metadata <= storage.size()) {
+                auto* prepared =
+                    reinterpret_cast<mdgint::PreparedPauli*>(storage.data());
+                static_assert(
+                    std::is_trivially_destructible_v<mdgint::PreparedPauli>);
+                for (std::size_t j = 0; j < count; ++j) {
+                  const auto a = md_->Axis(blocks, t + j, 1, 0),
+                             b = md_->Axis(blocks, t + j, 1, 1),
+                             c = md_->Axis(blocks, t + j, 1, 2),
+                             d = md_->Axis(blocks, t + j, 1, 3);
+                  std::construct_at(
+                      prepared + j,
+                      mdgint::PreparePauli(GtoMdOperator(request.op), a[0],
+                                           b[0], c[0], d[0], accuracy));
+                }
+                const std::span<const mdgint::PreparedPauli> tasks(prepared,
+                                                                   count);
+                const auto need = mdgint::QueryPauliBatch(tasks);
+                const auto raw_offset =
+                    ArraySizeAdd(metadata, need.workspace_bytes);
+                if (ArraySizeAdd(raw_offset, ArrayMultiply(need.output_size,
+                                                           sizeof(double))) <=
+                    storage.size()) {
+                  const auto raw = std::span(
+                      reinterpret_cast<double*>(storage.data() + raw_offset),
+                      need.output_size);
+                  mdgint::ComputePauliBatchInto(
+                      tasks, raw,
+                      storage.subspan(metadata, need.workspace_bytes));
+                  std::destroy_n(prepared, count);
+                  for (std::size_t j = 0; j < count; ++j) {
+                    const auto& output = outputs[t + j];
+                    for (std::size_t component = 0;
+                         component < request.components; ++component) {
+                      const auto origin =
+                          ArrayAdd(static_cast<std::ptrdiff_t>(output.Origin()),
+                                   ArrayStrideProduct(
+                                       output.strides()[0],
+                                       static_cast<std::ptrdiff_t>(component)));
+                      const NDArray<double> selected(
+                          output.Storage(), output.shape().subspan(1),
+                          output.strides().subspan(1),
+                          static_cast<std::size_t>(origin));
+                      CopyIntegralOutput<double, 4, false>(
+                          std::span<const double>(raw).subspan(
+                              j * request.components + component, 1),
+                          selected, blocks[t + j].shape, blocks[t + j].factors,
+                          factors, write);
+                    }
+                  }
+                  t += count;
+                  continue;
+                }
+                std::destroy_n(prepared, count);
+              }
+            }
+          }
+          const auto a = md_->Axis(blocks, t, 1, 0),
+                     b = md_->Axis(blocks, t, 1, 1),
+                     c = md_->Axis(blocks, t, 1, 2),
+                     d = md_->Axis(blocks, t, 1, 3);
+          const auto& prepared = md_->PreparePauli(
+              GtoMdOperator(request.op), a[0], b[0], c[0], d[0], accuracy);
+          auto storage = resources_.Get<std::byte>(5);
+          const auto size =
+              ArrayMultiply(prepared.OutputSize(), sizeof(double));
+          ArrayRequire(
+              ArraySizeAdd(prepared.WorkspaceBytes(), size) <= storage.size(),
+              ArrayErrorCode::kWorkspace);
+          const auto raw =
+              std::span(reinterpret_cast<double*>(storage.data() +
+                                                  prepared.WorkspaceBytes()),
+                        prepared.OutputSize());
+          prepared.ComputeInto(raw, storage.first(prepared.WorkspaceBytes()));
+          const auto& output = outputs[t];
+          const auto count = ArrayProduct(blocks[t].shape);
+          for (std::size_t component = 0; component < request.components;
+               ++component) {
+            const auto origin = ArrayAdd(
+                static_cast<std::ptrdiff_t>(output.Origin()),
+                ArrayStrideProduct(output.strides()[0],
+                                   static_cast<std::ptrdiff_t>(component)));
+            const NDArray<double> selected(
+                output.Storage(), output.shape().subspan(1),
+                output.strides().subspan(1), static_cast<std::size_t>(origin));
+            CopyIntegralOutput<double, 4, false>(
+                std::span<const double>(raw).subspan(component * count, count),
+                selected, blocks[t].shape, blocks[t].factors, factors, write);
+          }
+          ++t;
+          continue;
+        }
+      }
       const auto index = t;
       const auto run = [&](bool fixed_bra) {
         std::size_t count = 1;
@@ -868,10 +1013,7 @@ inline void GtoEngine::ComputeBlocks(std::span<const MoleView> current,
       const bool prepared = md_->PrepareBatch(batch, vector_pairs, kDirectS8);
       // The library owns these returned values and all of its hidden scratch;
       // this path is available only with explicit kAllowExternal admission.
-      auto op = static_cast<mdgint::Operator>(
-          request.op >= GtoOperator::kBreitLSLS
-              ? static_cast<unsigned>(request.op) - 2
-              : static_cast<unsigned>(request.op));
+      const auto op = GtoMdOperator(request.op);
       const auto values = [&] {
         if constexpr (std::is_same_v<T, std::complex<double>>) {
           if (request.op == GtoOperator::kCoulomb) {
@@ -1211,8 +1353,8 @@ inline GtoPlan::GtoPlan(GtoRequest request, MoleView molecule,
                                          ArrayMultiply(shells, shells));
   whole.count = count;
   whole.compact =
-      (symmetric && request.backend == GtoBackend::kMd) ||
-      (GtoRank(request.op) == 4 && request.backend == GtoBackend::kLibcint);
+      GtoRank(request.op) == 4 && (request.backend == GtoBackend::kMd ||
+                                   request.backend == GtoBackend::kLibcint);
   auto tasks = GtoAllocate<GtoTask>(
       allocator, whole.compact
                      ? (symmetric ? pairs : ArrayMultiply(shells, shells))
@@ -1246,7 +1388,7 @@ inline GtoPlan::GtoPlan(GtoRequest request, MoleView molecule,
     whole_ = whole;
   }
   Prepare(inputs, tasks.Span(), allocator, execution_limit);
-  if (whole.compact && request.backend == GtoBackend::kMd) {
+  if (whole.compact && request.backend == GtoBackend::kMd && symmetric) {
     for (const auto& block : blocks_.Span()) {
       external_.batch_payload_bytes =
           std::max(external_.batch_payload_bytes,

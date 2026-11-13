@@ -33,11 +33,6 @@
 
 namespace mdgint {
 
-// Adapted from LibintX src/libintx/ao/md/r1.h, commit dd5bb8b9536c913a.
-// Copyright (C) 2020-2023 Andrey Asadchev and Edward F. Valeev.
-// LGPL-3.0; see licenses/LGPL-3.0.txt and licenses/GPL-3.0.txt.
-// Adaptation: mdgint names/layout, CPU-only breadth-first traversal.
-
 template <int kX, int kY, int kZ, int kN, typename Real>
 struct RState {
   static constexpr std::array<int, 3> kPowers{kX, kY, kZ};
@@ -245,6 +240,27 @@ struct Pair {
       : left(a.angular + extra_left),
         right(b.angular + extra_right),
         width(left + right + 1) {
+    axis_data.assign(3 * (left + 1) * (right + 1) * width, Real(0));
+    ResetAxes<false>(a, ia, b, ib, axis_data);
+    if (cartesian && extra_left == 0 && extra_right == 0) {
+      matrix.resize(PowersFor(a.angular, true).size() *
+                    PowersFor(b.angular, true).size() *
+                    PowersFor(a.angular + b.angular, false).size());
+      ScalarHermiteInto<false>(a.angular, b.angular, matrix);
+    }
+  }
+
+  Pair(const Shell& a, int ia, const Shell& b, int ib, int extra_left,
+       int extra_right, std::span<Real> storage)
+      : left(a.angular + extra_left),
+        right(b.angular + extra_right),
+        width(left + right + 1) {
+    ResetAxes<true>(a, ia, b, ib, storage);
+  }
+
+  template <bool kClear = true>
+  void ResetAxes(const Shell& a, int ia, const Shell& b, int ib,
+                 std::span<Real> storage) {
     const Real alpha = a.exponents[ia], beta = b.exponents[ib];
     exponent = alpha + beta;
     const Real alpha_ratio = alpha / exponent, beta_ratio = beta / exponent;
@@ -256,10 +272,12 @@ struct Pair {
     }
     amplitude = std::exp(-alpha * beta / exponent * distance2);
     const int size = (left + 1) * (right + 1) * width;
-    axis_data.assign(3 * size, Real(0));
+    assert(storage.size() == static_cast<std::size_t>(3 * size));
+    if constexpr (kClear) {
+      std::fill(storage.begin(), storage.end(), Real(0));
+    }
     for (int d = 0; d < 3; ++d) {
-      axis[d] = std::span<Real>(axis_data).subspan(
-          static_cast<std::size_t>(d) * size, size);
+      axis[d] = storage.subspan(static_cast<std::size_t>(d) * size, size);
       auto& e = axis[d];
       e[0] = 1;
       // Relative shifts avoid subtracting nearly equal absolute centers.
@@ -269,31 +287,35 @@ struct Pair {
       FillPairAxis(left, right, width, exponent, shift_a, shift_b,
                    [&](int i) -> Real& { return e[i]; });
     }
-    if (cartesian && extra_left == 0 && extra_right == 0) {
-      const auto lc = PowersFor(a.angular, true),
-                 rc = PowersFor(b.angular, true);
-      const auto h = PowersFor(a.angular + b.angular, false);
-      matrix.resize(lc.size() * rc.size() * h.size());
-      for (std::size_t i = 0; i < lc.size(); ++i) {
-        for (std::size_t j = 0; j < rc.size(); ++j) {
-          std::array<const Real*, 3> e;
-          Powers degree;
-          for (int axis_id = 0; axis_id < 3; ++axis_id) {
-            e[axis_id] =
-                axis[axis_id].data() +
-                (lc[i][axis_id] * (right + 1) + rc[j][axis_id]) * width;
-            degree[axis_id] = lc[i][axis_id] + rc[j][axis_id];
-          }
-          Real* row = matrix.data() + (i * rc.size() + j) * h.size();
-          // Unsupported Hermite powers retain the zero from resize.
-          for (int x = 0; x <= degree[0]; ++x) {
-            for (int y = 0; y <= degree[1]; ++y) {
-              for (int z = 0; z <= degree[2]; ++z) {
-                const int t = x + y + z;
-                const int index =
-                    HermiteCount(t - 1) + (y + z) * (y + z + 1) / 2 + z;
-                row[index] = e[0][x] * e[1][y] * e[2][z];
-              }
+  }
+
+  template <bool kClear = true>
+  void ScalarHermiteInto(int angular_a, int angular_b,
+                         std::span<Real> output) const {
+    const auto lc = PowersFor(angular_a, true), rc = PowersFor(angular_b, true);
+    const auto h = PowersFor(angular_a + angular_b, false);
+    assert(output.size() == lc.size() * rc.size() * h.size());
+    if constexpr (kClear) {
+      std::fill(output.begin(), output.end(), Real(0));
+    }
+    for (std::size_t i = 0; i < lc.size(); ++i) {
+      for (std::size_t j = 0; j < rc.size(); ++j) {
+        std::array<const Real*, 3> e;
+        Powers degree;
+        for (int axis_id = 0; axis_id < 3; ++axis_id) {
+          e[axis_id] = axis[axis_id].data() +
+                       (lc[i][axis_id] * (right + 1) + rc[j][axis_id]) * width;
+          degree[axis_id] = lc[i][axis_id] + rc[j][axis_id];
+        }
+        Real* row = output.data() + (i * rc.size() + j) * h.size();
+        // Unsupported Hermite powers retain the zero from resize.
+        for (int x = 0; x <= degree[0]; ++x) {
+          for (int y = 0; y <= degree[1]; ++y) {
+            for (int z = 0; z <= degree[2]; ++z) {
+              const int t = x + y + z;
+              const int index =
+                  HermiteCount(t - 1) + (y + z) * (y + z + 1) / 2 + z;
+              row[index] = e[0][x] * e[1][y] * e[2][z];
             }
           }
         }
@@ -488,15 +510,16 @@ template <int kOrder, typename Step, typename Finish>
   }(std::make_index_sequence<kOrder + 1>{});
 }
 
-template <typename Real>
+template <typename Real, typename Storage>
 inline void FillRTable(int maximum, int retained,
                        const std::array<Real, 3>& delta, const Real* boys,
-                       std::array<std::vector<Real>, 3>& values);
+                       std::array<Storage, 3>& values);
 
-template <typename Real>
+template <typename Real, typename Storage = std::vector<Real>>
 class RTable {
  public:
   explicit RTable(int maximum, int retained = 0)
+    requires std::is_same_v<Storage, std::vector<Real>>
       : maximum_(maximum),
         retained_(retained),
         offsets_(kROffsets[maximum].data()) {
@@ -507,6 +530,22 @@ class RTable {
     }
   }
 
+  RTable(int maximum, int retained, std::span<Real> storage)
+    requires std::is_same_v<Storage, std::span<Real>>
+      : maximum_(maximum),
+        retained_(retained),
+        offsets_(kROffsets[maximum].data()) {
+    assert(maximum >= 0 && maximum <= kMaxROrder && retained >= 0 &&
+           retained <= 2);
+    const auto count = static_cast<std::size_t>(HermiteCount(maximum));
+    assert(storage.size() == (retained + 1) * count);
+    // Retained snapshots also copy padding, so initialize it once on binding.
+    std::fill(storage.begin(), storage.end(), Real(0));
+    for (int n = 0; n <= retained; ++n) {
+      values_[n] = storage.subspan(n * count, count);
+    }
+  }
+
   template <bool kCoulomb = false>
   void Reset(Real exponent, std::array<Real, 3> delta, Real tolerance) {
     const Real argument =
@@ -514,8 +553,7 @@ class RTable {
         (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]);
     std::array<Real, kMaxROrder + 1> f;
     if constexpr (kCoulomb && std::is_same_v<Real, double>) {
-      // LibintX MD4 uses the full 4*LMAX+1 Boys table even for low-order
-      // blocks.
+      // Reuse the full 4*LMAX+1 Boys table for low-order blocks.
       if (maximum_ <= 25) {
         ChebyshevBoys<25>(argument, std::span<double>(f.data(), maximum_ + 1));
       } else {
@@ -575,7 +613,7 @@ class RTable {
   }
   int maximum_, retained_;
   const std::uint16_t* offsets_;
-  std::array<std::vector<Real>, 3> values_;
+  std::array<Storage, 3> values_;
 };
 
 #if MDGINT_SIMD_WIDTH > 1
@@ -642,13 +680,13 @@ inline void SumNuclearHermite(const Pair<Real>& pair, const Shell& a,
   }
 }
 
-template <typename Real>
-inline std::vector<Real> TransformAxis(const std::vector<Real>& input,
-                                       std::vector<int>& dims, int axis,
-                                       const Shell& shell) {
+template <bool kClear = true, typename Real>
+inline void TransformAxisInto(std::span<const Real> input,
+                              std::span<const int> dims, int axis,
+                              const Shell& shell, std::span<Real> result,
+                              std::span<const decltype(std::real(Real{}))> t) {
   const int nc = (shell.angular + 1) * (shell.angular + 2) / 2;
   const int ns = 2 * shell.angular + 1;
-  const auto& t = Cart2Sph<decltype(std::real(Real{}))>(shell.angular);
   std::size_t inner = 1, outer = 1;
   for (int i = axis + 1; i < static_cast<int>(dims.size()); ++i) {
     inner *= dims[i];
@@ -656,7 +694,12 @@ inline std::vector<Real> TransformAxis(const std::vector<Real>& input,
   for (int i = 0; i < axis; ++i) {
     outer *= dims[i];
   }
-  std::vector<Real> result(outer * shell.contractions * ns * inner);
+  assert(t.size() == static_cast<std::size_t>(nc) * ns);
+  assert(input.size() == outer * shell.contractions * nc * inner);
+  assert(result.size() == outer * shell.contractions * ns * inner);
+  if constexpr (kClear) {
+    std::fill(result.begin(), result.end(), Real{});
+  }
   for (std::size_t o = 0; o < outer; ++o) {
     for (int ctr = 0; ctr < shell.contractions; ++ctr) {
       for (int c = 0; c < nc; ++c) {
@@ -684,6 +727,20 @@ inline std::vector<Real> TransformAxis(const std::vector<Real>& input,
       }
     }
   }
+}
+
+template <typename Real>
+inline std::vector<Real> TransformAxis(const std::vector<Real>& input,
+                                       std::vector<int>& dims, int axis,
+                                       const Shell& shell) {
+  using Weight = decltype(std::real(Real{}));
+  const auto& t = Cart2Sph<Weight>(shell.angular);
+  const int nc = (shell.angular + 1) * (shell.angular + 2) / 2;
+  const int ns = 2 * shell.angular + 1;
+  std::vector<Real> result(input.size() / nc * ns);
+  TransformAxisInto<false>(std::span<const Real>(input),
+                           std::span<const int>(dims), axis, shell,
+                           std::span<Real>(result), std::span<const Weight>(t));
   dims[axis] = shell.contractions * ns;
   return result;
 }
@@ -975,13 +1032,12 @@ inline constexpr auto kRRows = []() consteval {
 
 // Keep the expanded six-order kernel out of the generic loop's register
 // allocation.
-template <typename Real>
+template <typename Real, typename Storage>
 #if defined(__GNUC__) || defined(__clang__)
 [[gnu::noinline]]
 #endif
 inline void FillRSix(int retained, const std::array<Real, 3>& delta,
-                     const Real* boys,
-                     std::array<std::vector<Real>, 3>& values) {
+                     const Real* boys, std::array<Storage, 3>& values) {
   Real* work = values[0].data();
   const auto finish = [&](int n) {
     work[0] = boys[n];
@@ -1024,10 +1080,10 @@ inline void FillRLocal(const std::array<Real, 3>& delta, const Real* boys,
                        std::make_index_sequence<kOrder + 1>{});
 }
 
-template <typename Real>
+template <typename Real, typename Storage>
 inline void FillRTable(int maximum, int retained,
                        const std::array<Real, 3>& delta, const Real* boys,
-                       std::array<std::vector<Real>, 3>& values) {
+                       std::array<Storage, 3>& values) {
   Real* work = values[0].data();
   const auto finish = [&](int n) {
     work[0] = boys[n];
@@ -1257,13 +1313,14 @@ inline void ExpandRMatrix(int left, int right, const double* values,
 
 inline void Validate(Operator op, int centers, bool spinor) {
   if (centers == 2) {
-    if (op <= Operator::Nuclear ||
+    if (op <= Operator::Nuclear || op == Operator::ScalarNuclearSS ||
         (spinor && (op == Operator::OverlapSS || op == Operator::NuclearSS))) {
       return;
     }
   } else if (op == Operator::Coulomb ||
              (spinor && op >= Operator::CoulombSSLL &&
-              op <= Operator::BreitLSSL)) {
+              (op <= Operator::BreitSLSL || op == Operator::ScalarCoulombSSLL ||
+               op == Operator::ScalarCoulombSSSS))) {
     return;
   }
   throw std::invalid_argument(
@@ -1273,6 +1330,11 @@ inline void Validate(Operator op, int centers, bool spinor) {
 inline void Validate(const Shell& shell) {
   if (shell.angular < 0 || shell.angular > kMaxAngular ||
       shell.contractions <= 0 || shell.exponents.empty() ||
+      shell.exponents.size() >
+          static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
+      shell.exponents.size() >
+          std::numeric_limits<std::size_t>::max() /
+              static_cast<std::size_t>(shell.contractions) ||
       shell.coefficients.size() !=
           shell.exponents.size() *
               static_cast<std::size_t>(shell.contractions)) {
@@ -1514,9 +1576,6 @@ inline constexpr auto kSphericalEntries = std::to_array<SphericalCoefficient>({
     {6, 27, 6, 0x1.046123cc5b3b5p+0},
 });
 
-// Adapted from LibintX pure.transform.h (Libint2 formula), dd5bb8b9536c913a.
-// LGPL-3.0; see licenses/LGPL-3.0.txt and licenses/GPL-3.0.txt.
-// Explicit extended arithmetic keeps coefficient precision.
 template <typename Real>
 constexpr Real NativeCoefficientSqrt(Real y) {
   Real x = 1;
@@ -1606,6 +1665,20 @@ inline constexpr auto kSphericalCoefficients = []() consteval {
   }
   return values;
 }();
+
+template <typename Real>
+inline std::span<const Real> Cart2SphView(int angular) {
+  static constexpr auto kMatrices = []<std::size_t... kL>(
+                                        std::index_sequence<kL...>) {
+    if constexpr (std::is_same_v<Real, double>) {
+      return std::array{std::span<const Real>(kSphericalCoefficients<kL>)...};
+    } else {
+      return std::array{
+          std::span<const Real>(kAccurateSphericalCoefficients<Real, kL>)...};
+    }
+  }(std::make_index_sequence<kMaxAngular + 1>{});
+  return kMatrices[angular];
+}
 
 inline const std::vector<double>& Cart2Sph(int angular) {
   static const std::array kMatrices{

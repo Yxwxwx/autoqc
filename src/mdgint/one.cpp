@@ -19,12 +19,9 @@
 #include "core.hpp"
 #include "gto.hpp"
 #include "mdgint.hpp"
+#include "spinor.hpp"
 
 namespace mdgint {
-
-// One-electron MD kernels adapted from LibintX ao/md/md2.cc, dd5bb8b9536c913a.
-// Copyright (C) 2020-2023 Andrey Asadchev and Edward F. Valeev.
-// LGPL-3.0; see LibintX-LICENSE and LibintX-COPYING.
 
 template <int kOrder, typename Real = double>
 [[gnu::always_inline]] static inline std::array<Real, HermiteCount(kOrder)>
@@ -280,9 +277,6 @@ static void FixedCartesianToPure(const Real* cartesian, int cartesian_stride,
   }
 }
 
-// Adapted from LibintX ao/md/md2.cc, commit dd5bb8b9536c913a.
-// Copyright (C) 2020-2023 Andrey Asadchev and Edward F. Valeev.
-// LGPL-3.0; see LibintX-LICENSE and LibintX-COPYING.
 template <int kA, int kB, Operator kOp, typename Real>
 static void FixedMetricPrimitive(Real alpha, Real beta,
                                  const std::array<Real, 3>& difference,
@@ -1047,6 +1041,9 @@ std::vector<Real> OneImpl(Operator op, const Shell& a, const Shell& b,
                           const std::vector<Nucleus>& nuclei,
                           Representation representation,
                           const Accuracy& accuracy) {
+  if (op == Operator::ScalarNuclearSS) {
+    return SmallNuclearOne<Real, true>(a, b, nuclei, accuracy, representation);
+  }
   const bool gaussian_nuclei =
       op == Operator::Nuclear &&
       std::any_of(nuclei.begin(), nuclei.end(),

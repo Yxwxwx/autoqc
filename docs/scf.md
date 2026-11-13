@@ -3,6 +3,11 @@
 按方法包含 `scf/rhf.hpp`、`scf/uhf.hpp`、`scf/rohf.hpp`、`scf/ghf.hpp` 或 `scf/dhf.hpp`，使用相应的 `RHF(mol)`、`UHF(mol)`、`ROHF(mol)`、`GHF(mol)`、`DHF(mol)`：默认 atom 球平均原子密度初猜、
 canonical metric 正交化/删秩、CDIIS、密度/Fock damping、level shift、in-core/direct J/K。
 方法驱动默认单线程，可通过 `WithExecution` 配置节点内并行。残差与轨道正交性诊断直接使用通用 `MatmulInto(policy, ...)`，与 JK 共用 `threading.hpp` 的阶段预算契约。小矩阵按成本估计保留串行路径，已有 OpenMP team 内不再创建线程组。独立 `SCFWorkspace` 可通过末参数 `ExecutionPolicy` 显式传入同一预算，默认串行；非串行策略要求 BLAS 能力快照支持单线程执行。第三方 BLAS/OpenMP 内部内存仍须另计。DHF 已有完整 RKB 精确 Fock 的基本自洽路径；UNO 独立后处理见下文。已有 SFX2C1e、SO-X2C1e、X2CAMF 原子嵌入、KRHF、EDIIS/ADIIS、原生 SOSCF、AH/CIAH/TRAH 及显式自动后备；已有显式 KDIIS 轨道优化入口；完整相对论方法矩阵和困难体系验收等仍待完成。
+默认 GTO 后端为 mdgint；主打 RHF/UHF/GHF、对应 SFX2C1e、DHF 和 X2CAMF-HF。
+SFX2C 的 `p.V.p` 与 X2CAMF 的 spin-free SSLL/SSSS 均由 mdgint 提供；
+这些路径不要求 libcint。可显式 `.WithBackend(GtoBackend::kLibcint)` 选择 libcint；
+SAP 等额外功能仍遵循各自的后端限制。
+
 DHF 的完整验收以 PySCF `scf/dhf.py` 为功能基线，包含其委托接口；下述
 RKB J/K、单电子组装和基本自洽路径尚不代表 PySCF DHF 的全部功能已覆盖。
 
@@ -13,8 +18,7 @@ RKB J/K、单电子组装和基本自洽路径尚不代表 PySCF DHF 的全部�
 
 const auto mol = autoqc::Mole::Create().Atom("H", 0, 0, 0)
     .Atom("H", 0, 0, 1.4).Bohr().Basis("sto-3g").MaxMemory(32).Build();
-const auto result = autoqc::RHF(mol)
-    .WithBackend(autoqc::GtoBackend::kLibcint).Run();
+const auto result = autoqc::RHF(mol).Run();
 autoqc::msg::println("E = {:.12f}, converged = {}",
                      result.Report().energy, result.Report().converged);
 ```
@@ -587,8 +591,9 @@ consume 返回的迭代报告仅在 root 有效；最终 `RunWithJK` 返回结�
 `DiracOptions` 明确光速（默认 137.03599967994）和 Coulomb/Gaunt/Breit；
 底层 `GtoRequest` 必须显式指定 spinor、backend、外部内存策略。
 
-显式 context、单 RHS、至少 64 个 4C AO 的 libcint direct/full-Coulomb
-工作区可在准备期选择实 Pauli 分量路径。SSLL/LLSS 共享四个实积分分量，
+显式 context、单 RHS、至少 64 个 4C AO 的 libcint／mdgint direct/full-Coulomb
+工作区可在准备期选择实 Pauli 分量路径；mdgint 路径已通过配对构建与局部／小规模 MPI 验证。
+mdgint 的 4／16 实通道及工作区由既有 GtoEngine 提供，不经完整 native spinor ERI 中转。SSLL/LLSS 共享四个实积分分量，
 直接与复密度的实部/虚部面板做实 GEMM，再合并固定的 2×2 自旋系数；
 四个分量及 J/K、LL/SS 收缩通道在编译期分派；分量维并入 GEMM 的行维或求和维，
 每个 shell 方向和通道用一次 GEMM 完成四个分量，再统一归并输出，
@@ -602,8 +607,14 @@ SSSS 保留编译期非零项展开及独立的合法 shell 轨道；
 均在准备期计费；可选准备的预算或分配失败会释放部分状态并准备原生路径。
 `Compute` 不临时分配或切换资源，任意 stride/共轭密度复用已有缓冲区打包。
 `ForEachIntegralBlock` 始终返回原生未缩放 spinor 块；多 RHS、Gaunt/Breit、
-spin-free、其他后端和无 context 的调用保留原生路径。静态外部容量查询是保守
-上界，实例查询反映实际准备内容；libcint/BLAS/OpenMP 的其他内部内存仍单列。
+spin-free、其他后端和无 context 的调用保留原生路径。MPI 使用已有阶段任务区间和
+SCFJKService 归约；积分 worker 不调用 MPI，单 rank 不再是 Pauli 构造限制。
+Pauli pair 矩阵按相邻行交替正反方向遍历，降低循环 MPI 分工与角动量排列的相关性，
+不新增任务映射表；SSSS 仍只执行实际 bra pair ≥ ket pair 的代表。
+`DirectTaskBatches` 按相同遍历计算任意步长区间和缓存后的调用数，
+`DirectTaskIdentity` 包含遍历版本；缓存的规范 pair 次序保持不变。
+静态外部容量查询是保守上界，实例查询反映实际准备内容；
+libcint/BLAS/OpenMP 的其他内部内存仍单列。
 
 固定分子可在上述 Pauli 工作区显式调用 `workspace.CacheSSSS(byte_limit)`，
 一次生成并保存原始 16 分量 SSSS shell 代表块；返回新增 payload 与索引的总字节数。
@@ -670,9 +681,9 @@ Fock 串联，返回 active-vacuum Hamiltonian。
 （原始 Breit 已含 `-1/2`）。Breit 选项表示 DC+Breit，不再加一次 Gaunt。
 
 高级构造器末尾可显式传 `RkbCoulomb::kSpinFree`（在 `byte_limit` 后），只把
-SSLL/SSSS 换成 libcint 的 scalar `p·p` 核；LLLL 和所选磁项不变。
+SSLL/SSSS 换成所选 libcint/mdgint 的 scalar `p·p` 核；LLLL 和所选磁项不变。
 `plan.Coulomb()` 查询该选择，默认 `kFull`，现有 DHF/KRHF 不改变 Hamiltonian。
-spin-free 导数核目前仅支持 libcint spinor；其他后端/表示明确拒绝，不自动回退。
+spin-free 导数核支持 libcint/mdgint spinor；其他后端/表示明确拒绝，不自动回退。
 对同一密度，`V_full(Coulomb+magnetic) - V_spin_free(Coulomb)` 给出参考 X2CAMF
 使用的两电子自旋相关 Coulomb 加完整磁平均场，其中 `V=J-K`。
 两个计划必须使用相同 frame、光速与 SSSS 选项；不能对已经收缩的总 Fock 做
@@ -694,6 +705,8 @@ plan/workspace 对象、调用方数值和描述符、各底层已知外部 payl
 BLAS/libcint/OpenMP 内部缓存、allocator 元数据和未界定的第三方分配仍需单列。
 构造期间 transient peak 也不等于稳态 `AdmittedBytes()`。
 
+mdgint 的四中心 native／磁积分计划也采用 O(nshell²) 成对描述，按需生成有界 quartet，
+不为大基组常驻展开整个四重 shell 域；这项扩展尚待本轮配对验证。
 direct 可借用 ExecutionContext 按 shell quartet 并行，SSLL/LLSS 共享一次积分遍历。
 libcint 和 mdgint 的 native spinor Coulomb/SSLL/SSSS 直接枚举规范 shell quartet，
 复用整数 pair 反解和带符号的 Kramers 伴随关系；允许一般复数密度，不要求密度
@@ -1240,7 +1253,7 @@ autoqc::msg::println("SFX2C1e E = {:.12f}", result.Report().energy);
 模型、光速、去收缩和截断选项全部进入结果的 Hamiltonian 身份。
 
 标量核 `GtoOperator::kScalarPNuclearP` 表示未缩放的 `p V p`，目前只接受
-libcint spherical；其他后端/表示明确拒绝。给定 S、T、V、W，独立
+libcint/mdgint spherical；其他后端/表示明确拒绝。给定 S、T、V、W，独立
 `SFX2CWorkspace(n, allocator, byte_limit).Compute(S,T,V,W,H,c,cutoff)`
 求解 `H_RKB=[[V,T],[T,W/(4c²)-T]]`、`S_RKB=diag(S,T/(2c²))`。
 先将小分量坐标乘 `2c`，再正交化 `diag(S,2T)`；恰好选择高于 `-c²`

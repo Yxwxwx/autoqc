@@ -18,6 +18,7 @@
 
 #include "mol/basis.hpp"
 #include "mol/mole.hpp"
+#include "scf/collective.hpp"
 #include "scf/composition.hpp"
 #include "scf/dirac.hpp"
 #include "scf/driver.hpp"
@@ -35,6 +36,7 @@
 #include "utils/mixing.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/newton.hpp"
+#include "utils/parallel.hpp"
 #include "utils/solver.hpp"
 #include "wavefunction.hpp"
 

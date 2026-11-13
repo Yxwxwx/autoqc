@@ -1,9 +1,19 @@
+#if defined(AUTOQC_USE_MPI)
+#include <mpi.h>
+#endif
+
+#include <string_view>
+
 #include <gtest/gtest.h>
 
+#include "mol/gto_types.hpp"
 #include "mol/mole_builder.hpp"
+#include "scf/mean_field.hpp"
 #include "scf/rhf.hpp"
 #include "scf/uhf.hpp"
 #include "utils/msg.hpp"
+#include "utils/parallel.hpp"
+#include "wavefunction.hpp"
 
 namespace autoqc {
 
@@ -17,7 +27,7 @@ static RuntimeOptions PrecompiledTestRuntime() {
   RuntimeOptions options;
 #if defined(AUTOQC_USE_MPI)
   options.use_mpi = true;
-  options.topology = {2, 2, std::size_t{256} * 1000 * 1000};
+  options.topology = {2, 2, 256UZ * 1000 * 1000};
 #endif
   return options;
 }
@@ -68,13 +78,15 @@ int main(int argc, char** argv) try {
   runtime.Shutdown();
   return result;
 } catch (...) {
-  autoqc::msg::println<0>(stderr, "precompiled SCF test failed");
+  constexpr std::string_view message = "precompiled SCF test failed\n";
+  const int code =
+      autoqc::msg::write(stderr, message) == message.size() ? 3 : 4;
 #if defined(AUTOQC_USE_MPI)
   int initialized = 0;
   MPI_Initialized(&initialized);
   if (initialized) {
-    MPI_Abort(MPI_COMM_WORLD, 3);
+    MPI_Abort(MPI_COMM_WORLD, code);
   }
 #endif
-  return 3;
+  return code;
 }

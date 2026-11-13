@@ -25,9 +25,6 @@
 
 namespace mdgint {
 
-// Adapted from LibintX ao/md/hermite.h and ao/md/md2.cc, commit
-// dd5bb8b9536c913a. Copyright (C) 2020-2023 Andrey Asadchev and Edward F.
-// Valeev. LGPL-3.0; see licenses/LGPL-3.0.txt and licenses/GPL-3.0.txt.
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC push_options
 #pragma GCC optimize("fp-contract=fast")
@@ -167,9 +164,6 @@ inline constexpr auto kNativePureCoefficients = []() consteval {
   return values;
 }();
 
-// Migrated from LibintX ao/md/basis.cc and pure.transform.h, dd5bb8b9536c913a.
-// Copyright (C) 2020-2023 Andrey Asadchev and Edward F. Valeev.
-// LGPL-3.0; see licenses/LGPL-3.0.txt and licenses/GPL-3.0.txt.
 template <typename T>
 struct NativeHermite {
   T exponent, coefficient;
@@ -358,9 +352,6 @@ inline void NativeMakePairBasis(const T& a1, const T& c1,
   }
 }
 
-// Migrated from LibintX ao/md/md4.kernel.cc and hermite.h, dd5bb8b9536c913a.
-// Copyright (C) 2020-2023 Andrey Asadchev and Edward F. Valeev.
-// LGPL-3.0; see licenses/LGPL-3.0.txt and licenses/GPL-3.0.txt.
 constexpr int NativeCartCount(int l) {
   return (l + 1) * (l + 2) / 2;
 }
@@ -542,17 +533,71 @@ struct NativeMD4 {
     }
   }
 
+  enum class Transform1Mode : std::uint8_t {
+    kEmpty,
+    kTiled,
+    kPureRow,
+    kFused,
+    kGemm
+  };
+  template <int kC, int kD, typename T>
+  static constexpr Transform1Mode SelectTransform1() {
+    constexpr int nq = HermiteCount(kKet - 1);
+    constexpr int ncd = NativeAOCount<kPure>(kC, kD);
+    if constexpr (nq == 0) {
+      return Transform1Mode::kEmpty;
+    } else if constexpr (kBra <= kOptimize.bra && 16 - nq - 1 >= 5) {
+      return Transform1Mode::kTiled;
+    } else if constexpr (kPure && !std::is_scalar_v<T> && kBra == 0 &&
+                         kKet >= 5 && kKet <= 6 && ncd <= 49) {
+      return Transform1Mode::kPureRow;
+    } else if constexpr (!std::is_scalar_v<T> && kBra <= kOptimize.bra &&
+                         ncd <= 49 &&
+                         (kKet == 4 ||
+                          (kNativeLaneCount<T> == 8 &&
+                           ((kBra == 2 && kKet == 5 && ncd == 35) ||
+                            ((kBra == 2 || kBra == 4) && kKet == 6 &&
+                             ncd == 49))))) {
+      return Transform1Mode::kFused;
+    } else {
+      return Transform1Mode::kGemm;
+    }
+  }
+  template <int kC, int kD, typename T>
+  static const BlasGemmKernel* PrepareTransform1() {
+#if !defined(MDGINT_NATIVE_BLAS)
+    constexpr int m = NativeAOCount<kPure>(kC, kD);
+    constexpr int n = kNativeLaneCount<T> * HermiteCount(kBra);
+    constexpr int k = HermiteCount(kKet - 1);
+    if constexpr (SelectTransform1<kC, kD, T>() == Transform1Mode::kGemm &&
+                  std::size_t{m} * n * k <= BlasGemmKernel::kWorkLimit) {
+      if (!BlasGemmKernel::Enabled()) {
+        return nullptr;
+      }
+      // Each fixed shape has one process-lifetime owner. The backend bounds
+      // the total number of live code handles; execution only borrows it.
+      static const BlasGemmKernel kernel(BlasOperation::kTranspose,
+                                         BlasOperation::kNone, m, n, k, 1., m,
+                                         n, 1., n);
+      return kernel.Ready() ? &kernel : nullptr;
+    }
+#endif
+    return nullptr;
+  }
+
   template <int kC, int kD, typename T>
   [[gnu::always_inline]]
   static void Transform1(const auto* __restrict__ r1,
-                         const auto* __restrict__ hcd, auto&& pq, auto&& p_cd) {
+                         const auto* __restrict__ hcd, auto&& pq, auto&& p_cd,
+                         const BlasGemmKernel* gemm) {
     static_assert(kKet == kC + kD);
     static constexpr int kNp = HermiteCount(kBra);
     static constexpr int kNq = HermiteCount(kKet - 1);
     static constexpr int kNcd = NativeAOCount<kPure>(kC, kD);
 
-    if constexpr (kNq > 0) {
-      if constexpr (kBra <= kOptimize.bra && 16 - kNq - 1 >= 5) {
+    constexpr auto mode = SelectTransform1<kC, kD, T>();
+    if constexpr (mode != Transform1Mode::kEmpty) {
+      if constexpr (mode == Transform1Mode::kTiled) {
         constexpr int tile = std::min(kNp, 16 - kNq - 1);
         static constexpr auto kIndices = GatherIndices<kNp, kNq>();
 
@@ -642,8 +687,7 @@ struct NativeMD4 {
 
       }  // (NCD < 25)
 
-      else if constexpr (kPure && !std::is_scalar_v<T> && kBra == 0 &&
-                         kKet >= 5 && kKet <= 6 && kNcd <= 49) {
+      else if constexpr (mode == Transform1Mode::kPureRow) {
         // Fixed one-row SIMD GEMM consumes R directly, without packing or JIT.
         constexpr int tile = 16;
         const auto block = [&]<int kCount>(int cd) {
@@ -666,13 +710,7 @@ struct NativeMD4 {
         }
       }
 
-      else if constexpr (!std::is_scalar_v<T> && kBra <= kOptimize.bra &&
-                         kNcd <= 49 &&
-                         (kKet == 4 ||
-                          (kNativeLaneCount<T> == 8 &&
-                           ((kBra == 2 && kKet == 5 && kNcd == 35) ||
-                            ((kBra == 2 || kBra == 4) && kKet == 6 &&
-                             kNcd == 49))))) {
+      else if constexpr (mode == Transform1Mode::kFused) {
         // Fuse the small GEMM with the R gather instead of materializing [p|q].
         static constexpr auto kIndices = GatherIndices<kNp, kNq>();
         constexpr bool wide_tile = kNativeLaneCount<T> == 8 && kNcd >= 21;
@@ -757,7 +795,9 @@ struct NativeMD4 {
           if (!std::is_scalar_v<T>) {
             M *= kNativeLaneCount<T>;
           }
-          if (!mdgint::BlasGemm(mdgint::BlasOperation::kTranspose,
+          if (!(gemm && gemm->ComputeInto(hcd, reinterpret_cast<double*>(pq),
+                                          reinterpret_cast<double*>(p_cd))) &&
+              !mdgint::BlasGemm(mdgint::BlasOperation::kTranspose,
                                 mdgint::BlasOperation::kNone, kNcd, M, kNq, 1.0,
                                 hcd, kNcd, reinterpret_cast<double*>(pq), M,
                                 1.0, reinterpret_cast<double*>(p_cd), M)) {
@@ -850,16 +890,21 @@ struct NativeMD4 {
 
   [[maybe_unused]] ProjectKet:
 
+    // Full unrolling lets Clang remove the constant zero coefficients.
     if constexpr (use_project_ket) {
       constexpr auto pure_transform = NativePurePairTransform<kA, kB, kPure>();
       for (int icd = 0; icd < ncd; ++icd) {
-#if defined(__GNUC__) && !defined(__clang__)
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#elif defined(__GNUC__)
 #pragma GCC unroll 169
 #endif
         for (int iab = 0; iab < kNab; ++iab) {
           T v = {};
           constexpr int n = NativeCartCount(kA + kB);
-#if defined(__GNUC__) && !defined(__clang__)
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#elif defined(__GNUC__)
 #pragma GCC unroll 91
 #endif
           for (std::size_t ip = 0; ip < n; ++ip) {
@@ -879,9 +924,6 @@ struct NativeMD4 {
   }
 };
 
-// Migrated from LibintX r1/kernel.h, r1/recurrence.h and md4.kernel.cc.
-// Copyright (C) 2020-2023 Andrey Asadchev and Edward F. Valeev.
-// LGPL-3.0; see licenses/LGPL-3.0.txt and licenses/GPL-3.0.txt.
 template <int kL>
 struct NativeRRecurrence {
   struct alignas(4) Index {
@@ -1436,6 +1478,7 @@ inline std::vector<double> NativePreparedQuartets(
       NativeMD4Scratch<kBra, ket_order, ncd, T>>();
   auto& pq = scratch->pq;
   auto& pcd = scratch->pcd;
+  const auto* gemm = Kernel::template PrepareTransform1<kC, kD, T>();
   for (std::size_t group = 0; group + 1 < bra.offsets.size(); ++group) {
     const auto ij = group * width;
     const int active =
@@ -1487,7 +1530,7 @@ inline std::vector<double> NativePreparedQuartets(
             }
             Kernel::template Transform1<kC, kD, T>(
                 r.data(), ket.matrix.data() + kcd * nq * ncd, pq.data(),
-                pcd.data() + kl * ncd);
+                pcd.data() + kl * ncd, gemm);
           }
           Kernel::template ProjectKet<T, kC, kD>(rk.data(),
                                                  pcd.data() + kl * ncd);
@@ -1564,6 +1607,7 @@ inline std::vector<double> NativeQuartetsKernel(const ShellBatchView& shells,
   constexpr int nab = na * nb, ncd = nc * nd;
   constexpr int ket_batch = std::max(64 / ncd, 1);
   using Kernel = NativeMD4<kA + kB, kC + kD, kPure>;
+  const auto* gemm = Kernel::template PrepareTransform1<kC, kD, T>();
   const auto* boys_table = BoysInterpolationTable<25>().data();
   const auto bra_count = shells[0].size(), ket_count = shells[2].size();
   std::vector<double> output(bra_count * ket_count * nab * ncd);
@@ -1707,7 +1751,7 @@ inline std::vector<double> NativeQuartetsKernel(const ShellBatchView& shells,
             }
             Kernel::template Transform1<kC, kD, T>(
                 r.data(), ket_e.data() + kcd * nq * ncd, pq.data(),
-                pcd.data() + kl * ncd);
+                pcd.data() + kl * ncd, gemm);
           }
           Kernel::template ProjectKet<T, kC, kD>(rk.data(),
                                                  pcd.data() + kl * ncd);
@@ -2223,15 +2267,17 @@ inline std::size_t BatchSize(const ShellBatchView& shells,
   std::size_t quartet = 1;
   for (const auto axis : shells) {
     const auto& shell = axis[0];
-    const auto count = static_cast<std::size_t>(shell.contractions) *
-                       (spinor ? SpinorComponents(shell.angular)
-                               : Components(shell.angular, representation));
-    if (count >
-        static_cast<std::size_t>(std::numeric_limits<int>::max()) / quartet) {
+    const auto components = static_cast<std::size_t>(
+        spinor ? SpinorComponents(shell.angular)
+               : Components(shell.angular, representation));
+    const auto contractions = static_cast<std::size_t>(shell.contractions);
+    if (contractions >
+        static_cast<std::size_t>(std::numeric_limits<int>::max()) / quartet /
+            components) {
       throw std::length_error(
           "Quartet dimensions exceed integer kernel limits");
     }
-    quartet *= count;
+    quartet *= contractions * components;
   }
   const auto limit = spinor ? std::vector<Complex>().max_size()
                             : std::vector<double>().max_size();

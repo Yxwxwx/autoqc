@@ -22,11 +22,6 @@
 
 namespace mdgint {
 
-// Adapted from LibintX boys/chebyshev.h and math/interpolate/chebyshev.h,
-// Copyright (C) 2020-2023 Andrey Asadchev and Edward F. Valeev.
-// Commit dd5bb8b9536c913a; LGPL-3.0, see licenses/LGPL-3.0.txt and
-// licenses/GPL-3.0.txt. Preserve native long-double nodes and full-pivot LU
-// without an Eigen dependency.
 struct BoysInterpolation {
   std::array<long double, 8> nodes;
   std::array<std::array<long double, 8>, 8> polynomial{}, lu{};
@@ -214,7 +209,7 @@ struct QuartetPacket {
   }
 };
 
-// LibintX uses paired AVX2 loads even when the integral packet has eight lanes.
+// Use paired AVX2 loads even when the integral packet has eight lanes.
 template <int kWidth, int kOrder, int kMaximum = (kOrder <= 25 ? 25 : 28)>
 [[gnu::always_inline]] inline void QuartetBoys(
     const QuartetPacket<kWidth>& argument, [[maybe_unused]] double tolerance,

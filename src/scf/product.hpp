@@ -29,11 +29,11 @@
 #include "spaces.hpp"
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
-#include "utils/einsum.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/mixing.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/solver.hpp"
+#include "utils/threading.hpp"
 #include "wavefunction.hpp"
 
 namespace autoqc {

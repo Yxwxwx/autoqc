@@ -11,7 +11,8 @@ mdgint、运行时 SIMD 和可选 AD 保留隔离编译。
   NDArray/einsum、BLAS/LAPACK、[点群/双群代数](docs/point_group.md)、[矩阵无关 solver](docs/solvers.md)、xsimd、
   OpenMP、可选 MPI 和 HDF5 scratch/checkpoint。
 - `src/mol/`：分子、基组、编译期 AO 尺寸查询及 AO 积分接口。
-- `src/scf/`：HF、相对论模型及 [H/W/S 组合](docs/scf_modularity.md)，
+- `src/scf/`：默认 mdgint；主打 RHF/UHF/GHF、对应 SFX2C、DHF、X2CAMF-HF，
+  提供 [H/W/S 组合](docs/scf_modularity.md)，
   包括普通有限群 NR SCF 及其对称标签 checkpoint；支持范围见技术文档。
 - `src/ao2mo/`：[AO→MO 变换](docs/ao2mo.md)，支持内存计算和 HDF5 分块写盘。
 - `src/mdgint/`：独立积分模块，支持 Cartesian、球谐和 spinor 积分；

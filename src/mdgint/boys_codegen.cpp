@@ -27,8 +27,7 @@ static int Run(int argc, char** argv) {
     }
   };
   write(
-      "// Generated mathematical constants; existing mdgint interpolation "
-      "and LGPL attribution remain in boys.hpp.\n"
+      "// Generated mathematical constants.\n"
       "#include <array>\n#include \"boys.hpp\"\nnamespace mdgint {\n"
       "extern constinit const std::array<BoysPolynomial,820*26> "
       "kBoys25 = {{\n");

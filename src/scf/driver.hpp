@@ -33,6 +33,7 @@
 #include "utils/mixing.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
+#include "utils/threading.hpp"
 #include "wavefunction.hpp"
 
 namespace autoqc {
@@ -1712,7 +1713,7 @@ class HartreeFock : public SCFIndependentOrbitals {
 #ifdef AUTOQC_GTO_BACKEND
   GtoBackend backend_ = kGtoBackend;
 #else
-  GtoBackend backend_ = GtoBackend::kLibcint;
+  GtoBackend backend_ = GtoBackend::kMd;
 #endif
 };
 

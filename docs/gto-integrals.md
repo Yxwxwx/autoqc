@@ -3,18 +3,30 @@
 ## Backends and whole-molecule planning
 
 `AUTOQC_GTO_BACKEND=None|Libcint|Libint2|Libintx|Md` selects the default at
-configuration time and exports `autoqc::kGtoBackend`. `None` retains explicit
+configuration time and exports `autoqc::kGtoBackend`; the default is `Md`.
+The reduced core-only presets explicitly select `None`. Existing CMake caches
+retain their selection; use `-DAUTOQC_GTO_BACKEND=Md` to update one. `None` retains explicit
 backend requests for existing batch clients. Missing capabilities never select
 another library. The current cluster configurations use Clang 21.1.8, C++23,
 MKL 2025 LP64 and LLVM libomp, with one integral kernel per OpenMP worker.
 MPI is not involved in assembling these local NDArrays.
+
+mdgint supplies spherical `kScalarPNuclearP` and spinor
+`kScalarCoulombSSLL/kScalarCoulombSSSS`, using raw unscaled representatives
+compatible with libcint. RHF/UHF/GHF, their SFX2C1e variants, DHF and
+X2CAMF-HF can use mdgint throughout. X2CAMF retains its full-minus-spin-free
+atomic Fock definition. Explicit libcint selection remains available.
+Optional SAP/Gaussian-potential adapters and operators such as `int2e_p1vxp1`
+retain their explicit libcint requirement; unsupported requests fail without
+switching libraries. The mdgint adapter retains its existing maximum shell
+angular momentum of 6 and requires external-memory admission.
 
 | Provider | Cartesian S/T/V/ERI | Spherical S/T/V/ERI | Scalar spinor S/T/V/ERI | RKB/Gaunt/Breit |
 | --- | --- | --- | --- | --- |
 | libcint | Yes | Yes | Native | All listed kernels |
 | Libint2 | Yes | Yes | Spherical integrals plus explicit spin projection | Unsupported |
 | LibintX CPU | Unsupported by its pure-spherical CPU kernel | Yes | Spherical integrals plus explicit spin projection | Unsupported |
-| `src/mdgint` | Yes | Yes | Native | Small-component Coulomb; LSLS/LSSL magnetic kernels |
+| `src/mdgint` | Yes | Yes | Native | Small-component Coulomb; LSLS/LSSL/SLLS/SLSL magnetic kernels |
 
 libcint and mdgint support point and Gaussian nuclear charge distributions for
 both ordinary nuclear attraction and native-spinor small-component attraction.
@@ -41,13 +53,18 @@ No implicit file access, whole-ERI allocation or backend fallback occurs.
 The overload with just `V` omits the momentum kernel/cache at compile time.
 
 `Md` builds the in-repository module, not the old installed mdgint archive.
-Its GEMM calls directly use `utils/blas.hpp`; there is no legacy BLAS file or
-adapter wrapper. Module-owned vectors/caches remain outside the autoqc allocator
+Its GEMM uses the independent module's `kernels.hpp` / `blas.cpp`, with
+MKL, OpenBLAS or Native selected when building mdgint; it does not include
+AutoQC's `utils/blas.hpp`. Module-owned vectors/caches remain outside the autoqc allocator
 and require explicit `GtoMemoryMode::kAllowExternal` admission. Libint2 and
 LibintX also require this mode. libcint's official Breit convenience functions
 allocate a temporary, so Breit requires it as well; the library is unmodified.
 Known external payload, controlled worker backing and opaque internal memory
 are reported separately. An execution limit is not a bound on opaque caches/RSS.
+For a single real MD Coulomb quartet, the plan also admits both output vectors
+when the module selects a bra/ket exchange followed by output restoration.
+The module's shape-only `CoulombOutputBufferCount` query describes this payload;
+it does not bound the module's pair/R, projection, BLAS or retained pool memory.
 
 The AutoQC adapter is header-defined in `gto.hpp`, with its types and provider
 bindings in `gto_types.hpp` and `gto_backend.hpp`. mdgint remains independently
@@ -89,9 +106,9 @@ ordering, and copy directly into contraction slices of the caller's output.
 This removes per-batch shell copies and the extra contraction reorder buffer.
 Index scratch uses planned storage; column vectors and native scratch remain
 external memory, with the additional column payload included in admission. The current
-whole-molecule real Md Coulomb and libcint two-electron plans store
+whole-molecule Md and libcint two-electron plans store
 O(nshell²) self-pair descriptors and generate at most 64 quartet descriptors
-per worker. Real Coulomb uses canonical pairs; spinor and other libcint
+per worker. Real Coulomb uses canonical pairs; native spinor, Pauli and other
 two-electron operators use ordered pairs. Other backends retain explicit tasks.
 Libcint preparation queries the cache requirement of every generated quartet
 (O(nshell⁴) queries, O(nshell²) metadata); it never assumes self-pair cache
@@ -298,7 +315,7 @@ certify arbitrary bases. H2O retains every quartet at `1e-14`, and table setup
 slows the full call; screening remains optional and disabled by default.
 
 The scalar `kScalarPNuclearP` operator exposes `int1e_pnucp_sph` for spin-free
-X2C: rank two, spherical libcint only, unscaled real `p V p`; it is distinct
+X2C: rank two, spherical libcint/mdgint, unscaled real `p V p`; it is distinct
 from the spinor small-nuclear operator below. Other backends and representations
 are explicitly rejected.
 
@@ -332,24 +349,53 @@ Additional operators follow the **unscaled PySCF kernel** conventions:
 | `kSmallOverlap` | `int1e_spsp_spinor` (= twice spinor kinetic) |
 | `kSmallNuclear` | `int1e_spnucsp_spinor` |
 | `kCoulombSSLL`, `kCoulombSSSS` | `int2e_spsp1_spinor`, `int2e_spsp1spsp2_spinor` |
-| `kScalarCoulombSSLL`, `kScalarCoulombSSSS` | `int2e_pp1_spinor`, `int2e_pp1pp2_spinor` (libcint only) |
+| `kScalarCoulombSSLL`, `kScalarCoulombSSSS` | `int2e_pp1_spinor`, `int2e_pp1pp2_spinor`; mdgint scalar outlets |
 | `kGauntLSLS/LSSL/SLLS/SLSL` | `int2e_ssp1ssp2/ssp1sps2/sps1ssp2/sps1sps2_spinor` |
 | `kBreitLSLS/LSSL/SLLS/SLSL` | the same four suffixes with `int2e_breit_` |
 
-For libcint, spherical `kCoulombSSLL` and `kCoulombSSSS` also expose the
-real component kernels `int2e_spsp1_sph` and `int2e_spsp1spsp2_sph`, with
+For libcint and mdgint, spherical `kCoulombSSLL` and `kCoulombSSSS` expose
+real components matching `int2e_spsp1_sph` and `int2e_spsp1spsp2_sph`, with
 `components=4` and `16` respectively. These are component-first s1 blocks,
 not scalar ERIs or native spinor tensors. SSLL components multiply
 `[iσx,iσy,iσz,I]`; SSSS component `a+4*b` multiplies the corresponding
 first- and second-electron matrices. Values contain no RKB scaling. Other
-component counts, Cartesian requests and mdgint requests for this component
-layout are rejected. The existing one-component native spinor interface is
+component counts and Cartesian requests for this component layout are rejected. The existing one-component native spinor interface is
 unchanged.
 
 Each S axis omits the RKB factor `1/(2c)`. Raw Gaunt omits the physical minus
 sign; Breit includes its `-1/2` combination. These are integral kernels for a
-subsequent 4C method, not a Dirac Hamiltonian/SCF implementation. mdgint currently
-exports only LSLS/LSSL magnetic kernels and rejects the other two requests.
+subsequent 4C method, not a Dirac Hamiltonian/SCF implementation. mdgint supports
+all four single-quartet magnetic permutations in binary64 and Extended. SLLS/SLSL
+reuse the corresponding LSSL/LSLS kernel with both pairs reversed, followed by
+complex conjugation and restoration of the original axis order. These entries
+retain two full complex buffers; the plan charges both as known external payload.
+Internal allocations remain external/unbounded, so controlled-memory requests
+are still rejected. The native complex spinor batch interface remains Coulomb-only.
+For mdgint, real spherical Gaunt/Breit requests additionally accept 16 Pauli
+components in the same `(iσx,iσy,iσz,I)` product basis, with index `a+4*b`.
+This is distinct from libcint's spherical magnetic component layouts.
+
+Md real-Pauli workers use `PreparedPauli` with planned 64-byte-aligned scratch
+and a separate real output panel in the existing worker allocation. Compact
+plans admit the full-cache/compensated-fallback boundary as well as maximum
+shell dimensions; primitive count alone is not a monotone workspace bound.
+Prepared metadata is part of each worker's control storage; nested shell
+vectors and BLAS/shared tables remain external. The MKL adapter and RKB
+consumer passed paired builds, numerical/resource checks and same-host 1/2-rank
+Fock/AO2MO validation; Native/OpenBLAS release and cross-node scaling remain
+unverified.
+Ordered `ComputeTasksInto` calls can group up to 64 eligible single-primitive,
+single-contraction ssss binary64 tasks through `ComputePauliBatchInto`. At least
+12 live tasks are needed; general/high-angular/Extended requests retain the
+existing single-task path. Descriptors, packet scratch and raw output all occupy
+the admitted worker slot. If the optional larger slot exceeds the net budget,
+planning retains the original scalar layout. RKB direct DC Pauli workspaces may
+prepare bounded perworker SSLL/SSSS queues; queue allocation failure retains the
+existing Pauli route, and SSSS cache hits retain their established path. MPI
+logical task ownership/counts remain unchanged. These queues passed the MKL
+numerical, whole-consumer timing and paired MPI gates above. RKB magnetic
+contractions retain their existing complex route; the module's magnetic Pauli
+output does not imply a new magnetic RKB consumer.
 
 4C comparisons retain unscaled maximum absolute errors and the original
 `1e-11 + 1e-10*abs(reference)` diagnostic, including its failures. Acceptance
