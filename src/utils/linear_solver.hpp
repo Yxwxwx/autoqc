@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <limits>
 #include <new>
+#include <optional>
 #include <type_traits>
 #include <utility>
 
@@ -59,26 +60,36 @@ auto MinresWorkspace(const Space& space,
   return SolverWorkspacePlan<Space>::Prepare(space, 10, 0, 0, 0, {}, limit);
 }
 template <class Space>
-auto GmresWorkspace(const Space& space, const LinearSolverOptions& options = {},
-                    std::size_t limit = kMaxAllocation) {
+static auto GmresWorkspaceWithVectors(const Space& space,
+                                      const LinearSolverOptions& options,
+                                      std::size_t vectors, std::size_t limit) {
   options.Validate();
   if (!space.Dimension()) {
     return SolverWorkspacePlan<Space>::Prepare(space, 0, 0, 0, 0, {}, limit);
   }
   const auto m = options.restart;
   return SolverWorkspacePlan<Space>::Prepare(
-      space, ArraySizeAdd(ArrayMultiply(2, m), 5),
+      space, vectors,
       ArraySizeAdd(ArrayMultiply(ArraySizeAdd(m, 1), m),
                    ArraySizeAdd(ArrayMultiply(5, m), 1)),
       m, 0, {}, limit);
 }
 
+template <class Space>
+auto GmresWorkspace(const Space& space, const LinearSolverOptions& options = {},
+                    std::size_t limit = kMaxAllocation,
+                    bool identity_preconditioner = false) {
+  return GmresWorkspaceWithVectors(
+      space, options,
+      ArraySizeAdd(
+          ArrayMultiply(identity_preconditioner ? 1 : 2, options.restart), 5),
+      limit);
+}
+
 template <class Space, class B, class X>
-SolverReport PrepareLinearSolve(const Space& space, B b, X x,
-                                const LinearSolverOptions& options,
-                                SolverWorkspace<Space>& workspace,
+void ValidateLinearSolverInputs(const Space& space, B b, X x,
+                                const SolverWorkspace<Space>& workspace,
                                 const SolverWorkspacePlan<Space>& needed) {
-  options.Validate();
   space.ValidateVector(b);
   space.ValidateVector(x);
   ArrayRequire(!space.Overlaps(b, x), ArrayErrorCode::kAliasing);
@@ -90,6 +101,12 @@ SolverReport PrepareLinearSolve(const Space& space, B b, X x,
           workspace.Real().size() >=
               needed.Memory().Slot(2).bytes / sizeof(double),
       ArrayErrorCode::kWorkspace);
+}
+
+template <class Space, class B, class Workspace>
+static SolverReport LinearSolveReport(const Space& space, B b,
+                                      const LinearSolverOptions& options,
+                                      Workspace& workspace) {
   SolverReport report;
   report.profile = options.profile;
   report.backing_bytes = workspace.Plan().Bytes();
@@ -104,17 +121,26 @@ SolverReport PrepareLinearSolve(const Space& space, B b, X x,
   }
   return report;
 }
-template <class Space, class Operator, class B, class X, class R, class W>
-bool VerifyLinearResidual(const Space& space, Operator& op, B b, X x,
-                          R residual, W ax, const LinearSolverOptions& options,
-                          SolverReport& report) {
+template <class Space, class B, class X>
+SolverReport PrepareLinearSolve(const Space& space, B b, X x,
+                                const LinearSolverOptions& options,
+                                SolverWorkspace<Space>& workspace,
+                                const SolverWorkspacePlan<Space>& needed) {
+  options.Validate();
+  ValidateLinearSolverInputs(space, b, x, workspace, needed);
+  return LinearSolveReport(space, b, options, workspace);
+}
+template <class Space, class Operator, class X, class R, class W, class Form>
+static bool VerifyLinearResidualFrom(const Space& space, Operator& op, X x,
+                                     R residual, W ax,
+                                     const LinearSolverOptions& options,
+                                     SolverReport& report, Form&& form) {
   const SolverTimingScope timing(report.profile ? &report.timings.verification
                                                 : nullptr);
   if (!SolverApply(space, op, x, ax, report, options.max_matvecs, true)) {
     return false;
   }
-  space.Copy(b, residual);
-  space.Axpy(typename Space::Scalar{-1}, ax, residual);
+  form(residual, ax);
   const double norm = SolverNorm(space, residual, &report.work);
   if (!std::isfinite(norm)) {
     report.status = SolverStatus::kNonfinite;
@@ -122,6 +148,16 @@ bool VerifyLinearResidual(const Space& space, Operator& op, B b, X x,
   }
   report.Verify(norm);
   return true;
+}
+template <class Space, class Operator, class B, class X, class R, class W>
+bool VerifyLinearResidual(const Space& space, Operator& op, B b, X x,
+                          R residual, W ax, const LinearSolverOptions& options,
+                          SolverReport& report) {
+  return VerifyLinearResidualFrom(
+      space, op, x, residual, ax, options, report, [&](auto out, auto image) {
+        space.Copy(b, out);
+        space.Axpy(typename Space::Scalar{-1}, image, out);
+      });
 }
 template <class Space, class X, class Y>
 bool PositiveSolverDot(const Space& space, X x, Y y, double& value,
@@ -401,29 +437,20 @@ SolverReport MinresInto(const Space& space, Operator&& op, P&& preconditioner,
   return report;
 }
 
-// Both variants retain the actual Z_j=P_j(V_j). GMRES requires a fixed linear
-// P; the flexible entry point relaxes only that mathematical precondition.
-template <class Space, class Operator, class P, class B, class X,
-          class Monitor = SolverContinue>
-SolverReport FgmresInto(const Space& space, Operator&& op, P&& preconditioner,
-                        B b, X x, const LinearSolverOptions& options,
-                        SolverWorkspace<Space>& workspace,
-                        Monitor monitor = {}) {
+// Restart, the Hessenberg solve, and true residual checks are independent
+// of where the basis columns are stored.
+template <bool shared_solution = false, class Space, class X, class W,
+          class Workspace, class Monitor, class Verify, class Begin,
+          class Advance, class Combine>
+static SolverReport GmresIterationsInto(const Space& space, X x,
+                                        const LinearSolverOptions& options,
+                                        Workspace& workspace,
+                                        SolverReport report, W r, W candidate,
+                                        W base, Monitor&& monitor,
+                                        Verify&& verify, Begin&& begin,
+                                        Advance&& advance, Combine&& combine) {
   using Scalar = typename Space::Scalar;
-  const auto needed = GmresWorkspace(space, options);
-  auto report = PrepareLinearSolve(space, b, x, options, workspace, needed);
-  const BlasThreadScope threads(SolverThreads(options.execution));
-  ValidateSolverPreconditioner(preconditioner, space, x, workspace);
-  if (space.Dimension() == 0) {
-    return report;
-  }
   const auto m = options.restart;
-  const auto vectors = workspace.Vectors();
-  auto v = space.Slice(vectors, 0, m + 1), z = space.Slice(vectors, m + 1, m);
-  auto r = space.Column(vectors, 2 * m + 1),
-       ax = space.Column(vectors, 2 * m + 2);
-  auto candidate = space.Column(vectors, 2 * m + 3),
-       base = space.Column(vectors, 2 * m + 4);
   auto small = workspace.Small();
   auto h = ArrayColumnMatrix(small.first((m + 1) * m), m + 1, m);
   auto g = small.subspan((m + 1) * m, m + 1);
@@ -437,7 +464,7 @@ SolverReport FgmresInto(const Space& space, Operator&& op, P&& preconditioner,
     report.status = SolverStatus::kNonfinite;
     return report;
   }
-  if (!VerifyLinearResidual(space, op, b, x, r, ax, options, report)) {
+  if (!verify(report)) {
     return report;
   }
   report.initial_residual = report.true_residual;
@@ -452,9 +479,7 @@ SolverReport FgmresInto(const Space& space, Operator&& op, P&& preconditioner,
       const SolverTimingScope timing(report.profile && report.restarts
                                          ? &report.timings.restart
                                          : nullptr);
-      space.Copy(x, base);
-      space.Copy(r, space.Column(v, 0));
-      SolverNormalize(space, space.Column(v, 0), initial);
+      begin(x, base, r, initial);
       FillInto(h, Scalar{});
       std::fill(g.begin(), g.end(), Scalar{});
       g[0] = Scalar(initial);
@@ -465,21 +490,12 @@ SolverReport FgmresInto(const Space& space, Operator&& op, P&& preconditioner,
         report.status = SolverStatus::kUserStop;
         return report;
       }
-      auto zj = space.Column(z, j), w = space.Column(v, j + 1);
-      if (!SolverPrecondition(space, preconditioner, space.Column(v, j), zj,
-                              {report.iterations}, report)) {
+      const auto step =
+          advance(j, coefficients.first(j + 1), temporary.first(j + 1), report);
+      if (!step) {
         return report;
       }
-      if (!SolverApply(space, op, zj, w, report, options.max_matvecs)) {
-        return report;
-      }
-      const auto orth = [&] {
-        const SolverTimingScope timing(
-            report.profile ? &report.timings.orthogonalization : nullptr);
-        return OrthogonalizeVectorInto(
-            space, space.Slice(v, 0, j + 1), w, coefficients.first(j + 1),
-            temporary.first(j + 1), options.orthogonalization, &report.work);
-      }();
+      const auto& orth = *step;
       if (orth.status != SolverStatus::kConverged) {
         report.status = orth.status;
         return report;
@@ -538,19 +554,17 @@ SolverReport FgmresInto(const Space& space, Operator&& op, P&& preconditioner,
       {
         const SolverTimingScope timing(
             report.profile ? &report.timings.projection : nullptr);
-        space.Copy(base, candidate);
-        space.CombineInto(space.Slice(z, 0, j + 1),
-                          ArrayColumnMatrix(y.first(j + 1), j + 1, 1),
-                          space.Slice(vectors, 2 * m + 3, 1), Scalar{1},
-                          Scalar{1});
+        combine(base, y.first(j + 1), candidate);
       }
       if (!std::isfinite(SolverNorm(space, candidate, &report.work))) {
         report.status = SolverStatus::kNonfinite;
         return report;
       }
-      space.Copy(candidate, x);
+      if constexpr (!shared_solution) {
+        space.Copy(candidate, x);
+      }
       report.InvalidateResidual();
-      if (!VerifyLinearResidual(space, op, b, x, r, ax, options, report)) {
+      if (!verify(report)) {
         return report;
       }
       if (report.true_residual <= report.threshold) {
@@ -560,6 +574,11 @@ SolverReport FgmresInto(const Space& space, Operator&& op, P&& preconditioner,
       if (happy) {
         report.status = SolverStatus::kBreakdown;
         return report;
+      }
+      // Verification alone does not replace the Arnoldi relation or its base.
+      if (j + 1 < m && report.iterations < options.max_iterations &&
+          report.estimated_residual > report.threshold) {
+        continue;
       }
       ++report.restarts;
       if (report.true_residual >= initial * (1 - options.breakdown_cutoff)) {
@@ -577,6 +596,68 @@ SolverReport FgmresInto(const Space& space, Operator&& op, P&& preconditioner,
   report.status = SolverStatus::kIterationLimit;
   return report;
 }
+// Z_j=P_j(V_j). Under the identity, V and Z share storage.
+template <class Space, class Operator, class P, class B, class X,
+          class Monitor = SolverContinue>
+SolverReport FgmresInto(const Space& space, Operator&& op, P&& preconditioner,
+                        B b, X x, const LinearSolverOptions& options,
+                        SolverWorkspace<Space>& workspace,
+                        Monitor monitor = {}) {
+  using Scalar = typename Space::Scalar;
+  constexpr bool identity =
+      std::same_as<std::remove_cvref_t<P>, IdentityPreconditioner>;
+  const auto needed = GmresWorkspace(space, options, kMaxAllocation, identity);
+  auto report = PrepareLinearSolve(space, b, x, options, workspace, needed);
+  const BlasThreadScope threads(SolverThreads(options.execution));
+  ValidateSolverPreconditioner(preconditioner, space, x, workspace);
+  if (space.Dimension() == 0) {
+    return report;
+  }
+  const auto m = options.restart;
+  const auto vectors = workspace.Vectors();
+  auto v = space.Slice(vectors, 0, m + 1);
+  auto z = space.Slice(vectors, identity ? 0 : m + 1, m);
+  const auto fixed = (identity ? m : 2 * m) + 1;
+  const auto r = space.Column(vectors, fixed);
+  const auto ax = space.Column(vectors, fixed + 1);
+  return GmresIterationsInto(
+      space, x, options, workspace, report, r, space.Column(vectors, fixed + 2),
+      space.Column(vectors, fixed + 3), monitor,
+      [&](SolverReport& status) {
+        return VerifyLinearResidual(space, op, b, x, r, ax, options, status);
+      },
+      [&](auto x, auto base, auto r, double initial) {
+        space.Copy(x, base);
+        auto first = space.Column(v, 0);
+        space.Copy(r, first);
+        SolverNormalize(space, first, initial);
+      },
+      [&](std::size_t j, auto h, auto temporary,
+          SolverReport& status) -> std::optional<OrthogonalizationReport> {
+        auto zj = space.Column(z, j), w = space.Column(v, j + 1);
+        if constexpr (!identity) {
+          if (!SolverPrecondition(space, preconditioner, space.Column(v, j), zj,
+                                  {status.iterations}, status)) {
+            return std::nullopt;
+          }
+        }
+        if (!SolverApply(space, op, zj, w, status, options.max_matvecs)) {
+          return std::nullopt;
+        }
+        const SolverTimingScope timing(
+            status.profile ? &status.timings.orthogonalization : nullptr);
+        return OrthogonalizeVectorInto(space, space.Slice(v, 0, j + 1), w, h,
+                                       temporary, options.orthogonalization,
+                                       &status.work);
+      },
+      [&](auto base, std::span<Scalar> y, auto candidate) {
+        space.Copy(base, candidate);
+        space.CombineInto(
+            space.Slice(z, 0, y.size()), ArrayColumnMatrix(y, y.size(), 1),
+            space.Slice(vectors, fixed + 2, 1), Scalar{1}, Scalar{1});
+      });
+}
+
 template <class Space, class Operator, class P, class B, class X,
           class Monitor = SolverContinue>
 SolverReport GmresInto(const Space& space, Operator&& op, P&& preconditioner,

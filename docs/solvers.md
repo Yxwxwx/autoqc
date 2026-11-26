@@ -83,6 +83,22 @@ Combine 实现 `Y=alpha*Q*C+beta*Y`，beta=0 不读旧输出。
 对角权重 1、非对角权重 2，不能改变 symmetry 原始 payload 或直接用普通 dot。
 自定义 Space 的 Validate 还应检查它所需的科学身份/映射，不能以长度替代身份。
 
+### MPI owner-local FGMRES
+
+`utils/ga_solver.hpp` 提供 `GlobalArraySolverSpace<T, C>::Prepare(context, layout)`
+和 `GlobalArrayFgmresInto`。准备阶段集体验证 GA 布局具有唯一 owner 和完整的数值状态。
+求解器以逻辑全局维数控制收敛，每个 rank 只为其紧凑的本地 tile 顺序分配长向量。
+调用方提供 RHS、输出和由 `GmresWorkspace` 规划的本地工作区，并保持 context 存活。
+每个 rank 参与求解和归约，包括没有本地 tile 的 rank。
+
+内积对每个元素计数一次。CGS2 将一遍投影的系数合并归约。
+准备阶段会共同检查求解设置、视图和工作区。任一 rank 的局部算子或预条件失败会成为
+共同的求解状态。算子如需通信，应在自己的 collective 前协调局部错误。
+底层范数和内积是 collective，调用时各 rank 的视图须已验证。
+复数数据可选择复数系数或实化空间，后者使用内积实部。
+紧凑 tile 向量与 [FCI Davidson 的 GA 向量银行](fcisolver.md#distributed-davidson-workspace)
+共用 NDArray 的内积、Gram 乘法和正交化。向量银行额外支持在求解过程中显式读取远程系数。
+
 ## 正交化与白化
 
 MGS2/CGS2 累加两遍投影。块函数先 Gram/Combine 投影旧基底，再正交化新块并压紧。
@@ -111,7 +127,8 @@ MGS2/CGS2 累加两遍投影。块函数先 Gram/Combine 投影旧基底，再�
 ## 本征与线性算法
 
 Davidson 缓存 V/AV，仅新增方向做 A；Ritz 后对所有 wanted 根软锁定复核。
-厚重启同时旋转 V、AV；容量、保留方向和暂存均计费。
+厚重启对 V 和 AV 使用同一组 Ritz 系数。NDArray 和 GA 的同标量空间
+复用已完成投影的矩阵工作区，逐块旋转并写回各自的本地系数行。
 Lanczos 使用完整再正交的 Hermitian Arnoldi/Krylov–Schur 表达：重启前保留最后 Arnoldi
 列的 outside residual，旋转后的缓存 AV 保留 residual coupling，不随意重置三项递推。
 相关扩展、全零初猜或空间耗尽受控退出，不自动随机生成方向。
@@ -130,6 +147,8 @@ GMRES/FGMRES 均右预条件，保存实际 `Z_j=P_j(V_j)` 并以 Z 更新解。
 
 线性真实 residual 为 `||b-Ax||`，阈值 `max(atol,rtol*||b||)`。
 检查点/疑似收敛/重启重新验证，residual replacement 重启整个相关递推。
+GMRES 的周期性真实残差检查保留当前 Arnoldi 基底，不缩短 `restart` 指定的周期；
+达到容量或疑似收敛但验证失败时才重启。
 `max_iterations` 是内步数，restart 数另列；`max_matvecs` 严格包含初始和最终验证。
 无验证预算时不标记成功。`final_verified=false` 时 true_residual 为 NaN，
 last_verified_residual 单独保留，不把旧 residual 贴到新解上。
@@ -176,8 +195,10 @@ history 与 output 仍显式。所有借用 workspace/snapshot 都必须在 cont
 
 ## 资源、线程与边界
 
-Workspace plan 使用现有 ModuleMemoryPlan，完整计费 basis/AV/Z、restart 双份暂存、
+Workspace plan 使用现有 ModuleMemoryPlan，完整计费 basis/AV/Z、restart 暂存、
 残差/候选/fresh-check、历史、索引、实/复/整数 LAPACK work 和对齐。
+支持原地厚重启的空间用 `2*m + 3*nroots + 1` 个长向量槽。其他 Space
+的本征工作区另计两个 `restart_keep` 列块。
 Bytes 是 backing，不能再加其子 slot 峰值。固定 plan/workspace 元数据与 caller-owned 输入/输出
 分开；自动结果 report.result_bytes 单列。不隐藏转换、basis spill、SystemAllocator 回退或扩容。
 绑定 workspace 会建立 typed 对象生命周期；其 backing 不得覆盖活跃输入/输出或 Space/plan。
@@ -194,7 +215,7 @@ ExecutionContext/通信仍要求 owner 在线程 region 外；local solver 不�
 
 `options.profile=true` 单独采样 action、P、正交化、投影/组合、小矩阵、restart 和 fresh-check；
 默认关闭，不读时钟。分项采样会扰动微秒核，应与默认端到端时间分开报告。
-work.reductions 计逻辑 Dotc/Gram/Norm 请求，norms 单列；不是底层 MPI collective 次数。
+`work.reductions` 计逻辑 Dotc、Gram 和范数归约请求。多 rank Davidson 的一组范数算一次请求，`work.norms` 计该组测量的向量数。底层 MPI collective 次数由运行时另行统计。
 
 大本征值可显式对负算子求较小根，再对本征值取负；不提供内部谱或 shift-invert。
 

@@ -27,7 +27,7 @@
 | ExecutionContext(runtime, policy, scratch, bytes_per_worker) | MPI 时 Collective，否则 Local | 协调预检后 dup 私有 communicator；借用 runtime 和 scratch |
 | ExecutionContext(MPI_Comm, topology) | Collective，专家边界 | 借用并检查 intracommunicator、FUNNELED 与拓扑；不 dup/free、不修改宿主 error handler |
 | context.Local(policy, scratch, bytes_per_worker) | Local | 借用同一 Runtime，空 communicator，rank=0/size=1；继承预算，不执行全局 collective |
-| Rank / Size / NodeRank / NodeSize / ThreadLimit / MemoryLimit / Policy / Stats | Local | 不通信；Stats 仅在同步执行之外读取 |
+| Rank / Size / NodeRank / NodeSize / MaxNodeSize / ThreadLimit / MemoryLimit / Policy / Stats | Local | 不通信；Stats 仅在同步执行之外读取 |
 | Require / Validate / MatchWords / Match | Collective | 固定协议头、精确结构比较、错误协调；无短 hash 代替结构验证 |
 | ForEach | Local | 有界同步任务循环；callback 仅使用局部输入和 WorkerContext |
 | Execute | Collective | 允许不同本地任务数/空 rank；先协调预检，再执行并协调 worker 失败 |
@@ -37,6 +37,9 @@
 | Duplicate / Split / NewIdentity | Collective | 显式子组生命周期；不接受排除 rank 的负 color |
 | RetainResource / ReleaseResource | Local | 资源登记阻止尚有借用者的 context 关闭 |
 | Close | owned communicator 时 Collective，否则 Local | 显式释放；对象析构不进入 MPI collective |
+
+`Require` 在固定协议头内协调错误。`MatchWords` 在同一协议头内检查长度，
+各 rank 同意操作、序号和长度后，再逐段精确比较内容。
 
 Local 可仅由 root 调用，即使其他 ranks 已在 calculation context 等待。它没有全局
 communicator；校验、执行和关闭均不调用全局 collective，也不重复初始化/终结 MPI。
@@ -148,7 +151,12 @@ scratch 来自显式 ModuleResources byte slot 或等价 caller storage。用
 第三方 MPI、HDF5、BLAS、OpenMP 和异常运行时的内部申请另计，不声称进程零 malloc。
 Stats 记录本地 task 次数、实际外层 team、scratch backing、payload 消息/字节、
 计算/通信时间；预检协议调用与耗时单列。字节计数只表示 Broadcast 的逻辑发送/接收，
-不包括 reduction 或底层 NIC 流量；payload messages 包括广播分块与 reduction 调用。
+不包括 reduction 或底层 NIC 流量；payload messages 记录逻辑广播及归约分块。
+
+`SumNodeGroupedPreparedPanels` 提供分层归约。跨多个节点且存在
+同节点多 rank 时，面板预检和载荷先在共享内存节点内归约，再由各节点首 rank
+交换并在本节点广播。每次调用结束或返回协调后的准备错误前释放 MPI 通信组。
+这些临时 MPI 组的内部内存由 MPI 管理，算符复用调用者提供的面板。
 
 Serial 与 Outer 均限制每次 BLAS 为 1；Outer 使用唯一 OpenMP team，Inner 没有并行
 外层任务。MKL scope 恢复线程局部设置；固定线程库必须匹配声明。调度预算不意味着

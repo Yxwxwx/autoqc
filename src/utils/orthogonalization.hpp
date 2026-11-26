@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <limits>
 #include <span>
+#include <type_traits>
 
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
@@ -56,6 +57,70 @@ void SolverNormalize(const Space& space, Vector vector, double norm) {
   }
 }
 
+// The projection callbacks can read a bounded segment of a stored Q column.
+template <class Space, class W, class Project, class Dot, class Subtract,
+          class SubtractSet = std::nullptr_t>
+static OrthogonalizationReport OrthogonalizeProjectionsInto(
+    const Space& space, W w, std::span<typename Space::Scalar> h,
+    std::span<typename Space::Scalar> scratch, std::size_t n,
+    const OrthogonalizationOptions& options, SolverWorkCounts* counts,
+    Project&& project, Dot&& dot, Subtract&& subtract,
+    SubtractSet&& subtract_set = nullptr) {
+  using Scalar = typename Space::Scalar;
+  OrthogonalizationReport report;
+  report.original_norm = SolverNorm(space, w, counts);
+  if (!std::isfinite(report.original_norm)) {
+    report.status = SolverStatus::kNonfinite;
+    return report;
+  }
+  report.threshold = std::max(options.absolute_cutoff,
+                              options.relative_cutoff * report.original_norm);
+  std::fill_n(h.begin(), n, Scalar{});
+  for (int pass = 0; pass < 2; ++pass) {
+    const bool projected =
+        options.method == GramSchmidt::kCgs2 && n && project(scratch.first(n));
+    if (projected && counts) {
+      ++counts->reductions;
+    }
+    for (std::size_t j = 0; j < n; ++j) {
+      if (!projected) {
+        scratch[j] = dot(j);
+        if (counts) {
+          ++counts->reductions;
+        }
+      }
+      if (!SolverFinite(scratch[j])) {
+        report.status = SolverStatus::kNonfinite;
+        return report;
+      }
+      h[j] += scratch[j];
+      if (options.method == GramSchmidt::kMgs2) {
+        subtract(j, scratch[j]);
+      }
+    }
+    if (options.method == GramSchmidt::kCgs2) {
+      if constexpr (std::is_same_v<SubtractSet, std::nullptr_t>) {
+        for (std::size_t j = 0; j < n; ++j) {
+          subtract(j, scratch[j]);
+        }
+      } else {
+        subtract_set(scratch.first(n));
+      }
+    }
+  }
+  report.reorthogonalized = true;
+  report.remaining_norm = SolverNorm(space, w, counts);
+  if (!std::isfinite(report.remaining_norm)) {
+    report.status = SolverStatus::kNonfinite;
+  } else if (report.remaining_norm <= report.threshold) {
+    report.dropped = 1;
+  } else {
+    SolverNormalize(space, w, report.remaining_norm);
+    report.rank = 1;
+  }
+  return report;
+}
+
 // Q must already be orthonormal. h accumulates BOTH passes. A dropped vector
 // remains the unnormalised residual; no random replacement is performed.
 template <class Space, class Q, class W>
@@ -78,47 +143,19 @@ OrthogonalizationReport OrthogonalizeVectorInto(
   ArrayRequire(!ArrayRangesOverlap(h.data(), h.size_bytes(), scratch.data(),
                                    scratch.size_bytes()),
                ArrayErrorCode::kAliasing);
-  OrthogonalizationReport report;
-  report.original_norm = SolverNorm(space, w, counts);
-  if (!std::isfinite(report.original_norm)) {
-    report.status = SolverStatus::kNonfinite;
-    return report;
-  }
-  report.threshold = std::max(options.absolute_cutoff,
-                              options.relative_cutoff * report.original_norm);
-  std::fill_n(h.begin(), n, Scalar{});
-  for (int pass = 0; pass < 2; ++pass) {
-    for (std::size_t j = 0; j < n; ++j) {
-      scratch[j] = space.Dotc(space.Column(q, j), w);
-      if (counts) {
-        ++counts->reductions;
-      }
-      if (!SolverFinite(scratch[j])) {
-        report.status = SolverStatus::kNonfinite;
-        return report;
-      }
-      h[j] += scratch[j];
-      if (options.method == GramSchmidt::kMgs2) {
-        space.Axpy(-scratch[j], space.Column(q, j), w);
-      }
-    }
-    if (options.method == GramSchmidt::kCgs2) {
-      for (std::size_t j = 0; j < n; ++j) {
-        space.Axpy(-scratch[j], space.Column(q, j), w);
-      }
-    }
-  }
-  report.reorthogonalized = true;
-  report.remaining_norm = SolverNorm(space, w, counts);
-  if (!std::isfinite(report.remaining_norm)) {
-    report.status = SolverStatus::kNonfinite;
-  } else if (report.remaining_norm <= report.threshold) {
-    report.dropped = 1;
-  } else {
-    SolverNormalize(space, w, report.remaining_norm);
-    report.rank = 1;
-  }
-  return report;
+  return OrthogonalizeProjectionsInto(
+      space, w, h, scratch, n, options, counts,
+      [&](std::span<Scalar> out) {
+        if constexpr (requires { space.ProjectVectorInto(q, w, out); }) {
+          space.ProjectVectorInto(q, w, out);
+          return true;
+        }
+        return false;
+      },
+      [&](std::size_t j) { return space.Dotc(space.Column(q, j), w); },
+      [&](std::size_t j, Scalar value) {
+        space.Axpy(-value, space.Column(q, j), w);
+      });
 }
 
 // Q_old H + W_new R reconstructs the original W up to the explicitly dropped
@@ -341,6 +378,16 @@ int QrInto(const A& a, NDArray<T, 2> q, NDArray<T, 2> r) {
 struct HermitianCheck {
   double scale = 0, defect = 0;
   bool finite = true;
+
+  template <class T>
+  void ObservePair(T first, T second) {
+    const auto a = std::abs(first), b = std::abs(second);
+    const auto delta = std::abs(first - SolverConjugate(second));
+    finite &= SolverFinite(first) && SolverFinite(second) && std::isfinite(a) &&
+              std::isfinite(b) && std::isfinite(delta);
+    scale = std::max({scale, a, b});
+    defect = std::max(defect, delta);
+  }
 };
 template <class A>
 HermitianCheck CheckSolverHermitian(const A& a) {
@@ -348,14 +395,7 @@ HermitianCheck CheckSolverHermitian(const A& a) {
   HermitianCheck check;
   for (std::size_t i = 0; i < a.shape()[0]; ++i) {
     for (std::size_t j = 0; j <= i; ++j) {
-      const auto first = a.At({i, j}), second = a.At({j, i});
-      check.finite &= SolverFinite(first) && SolverFinite(second) &&
-                      std::isfinite(std::abs(first)) &&
-                      std::isfinite(std::abs(second)) &&
-                      std::isfinite(std::abs(first - SolverConjugate(second)));
-      check.scale = std::max({check.scale, std::abs(first), std::abs(second)});
-      check.defect =
-          std::max(check.defect, std::abs(first - SolverConjugate(second)));
+      check.ObservePair(a.At({i, j}), a.At({j, i}));
     }
   }
   return check;

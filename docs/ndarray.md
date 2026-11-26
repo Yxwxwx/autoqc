@@ -22,7 +22,23 @@ origin 和可访问范围，复用已有 shape/stride 边界。它不搬运元�
 
 `CopyInto`、`MatmulInto`、`EinsumPlan::Execute` 使用调用方输出；后两者的工作区分别由 `MatmulWorkspace`、`WorkspaceElements` 查询。Matmul 和 einsum 实现 `output = alpha * result + beta * output`，`beta=0` 不读取旧输出。输入与输出的非受支持重叠会提前拒绝，不能默认任意原地计算都安全。
 
+排列复制沿可合并的 affine 尾段执行，只在起点解码一次外层坐标，之后按进位更新源与目标偏移；不增加 rank 映射表或工作区，保留负 stride、共轭、缩放和并行分段的语义。
+
+`EinsumPlan::ValidateExecution` 提供不写数值输出的同一执行预检，供多项生成方程
+在任何写出前验证全部项；返回的后端能力快照供普通 Execute 复用。运行中的后端失败
+仍可能留下部分结果，此预检不是事务回滚。
+
 `EinsumPlan<T>` 用显式 `Allocator` 保存规划元数据；执行期间借用输入、输出、工作区，不向上游申请数值临时内存。后端已确认并发安全时，同一个只读 plan 可用于独立输出和工作区的并发调用。`TensorMemoryPlan<T, Slots>` 在编译期或运行期计算对齐偏移，随后用调用方 allocator 一次分配 backing。
+
+`EinsumPlan::ExecuteRepeated` 在首次回调前预检固定的输入、输出和工作区。
+`next()` 每次填好同一输入缓冲后返回 true 以执行一轮，返回 false 结束。
+每轮使用传入的 alpha/beta。描述符、缓冲区寿命、线程团队和 BLAS 设置
+须在调用期间保持有效且一致。
+`ExecuteRepeatedInStorageOrder` 将重复结果直接累加到调用方提供的缓冲，
+使用计划根节点的存储顺序并返回以元素为单位的 stride。该 span 借用计划，
+只支持有实际计算节点的根，仍须提供 `WorkspaceElements()` 指定的空间。
+传入非零 beta 时，旧输出按返回的 stride 排布。常规 `ExecuteRepeated`
+继续检查构造时绑定的输出布局。
 
 `TensorMemoryPlan::Add` 默认要求 `max(64, alignof(T))`，也可显式指定每个 slot
 的 alignment，至少提升至 alignof(T)；Allocate 使用所有 slot 的最大要求。
@@ -111,7 +127,18 @@ pack 缓冲区不得与源物理范围重叠；unpack 缓冲区不得与目标�
 仍按它自己的 alias 规则工作。空区间可位于 Size()，越界/重叠在任何写入前拒绝。
 这些 helper 不调用 MPI/HDF5，也不做 dtype 自动转换。
 
-`EinsumExecutionPolicy` 指定最大线程数和 Auto / Serial / Batch / Gemm 策略。Gemm 调度下，至少 256 KiB 的单个打包操作也使用该步的线程预算，打包结束后才进入 GEMM；Batch worker 内的打包保持串行。已有 OpenMP 团队内调用时不另建团队。调度成本和打包阈值是启发式，并非所有 CPU 上的最优配置。末级收缩的两个操作数原本都需打包且输出轴仍按 batch/M/N 分组时，可在各组内调整打包顺序，直接写入匹配的输出布局，省去最后的重排；非匹配输出仍走通用复制；通用计划保留工作区上界，输出绑定计划按声明的布局准备准确工作区。
+`EinsumExecutionPolicy` 指定最大线程数和 Auto / Serial / Batch / Gemm 策略。Gemm 调度下，至少 256 KiB 的单个打包操作也使用该步的线程预算，打包结束后才进入 GEMM。Batch worker 内的打包保持串行。已有 OpenMP 团队内调用时沿用当前团队。调度成本和打包阈值是启发式。
+
+末级收缩的输出轴仍按 batch/M/N 分组时，输出绑定计划可按输出次序打包，直接写入匹配的布局。直接进入 BLAS 的操作数保留自由轴组内的次序。有两个求和轴时，计划也会比较两种求和顺序，采用需要打包的元素更少的布局。要求其他轴序的输出通过通用复制写入，工作区按绑定的布局计费。
+
+Einsum 的打包将能按固定步长读取的行轴和求和轴各合并为一段。每个行段只解码
+一次外层行坐标，段内沿固定 stride 读取。多行共用且求和段数不超过 32 时，
+每个打包 worker 在栈上预解码一次这些段的偏移，更大的面板按段解码。调用方
+工作区容量和打包后的矩阵布局保持一致。
+
+显式绑定行主序输出时，实数末级收缩可以按完整的 N/M 轴组交换两个
+操作数，直接写出矩阵乘的转置结果。每组轴的顺序、批次顺序及 K 求和
+顺序保持不变。输出工作区无需保留这一临时矩阵。
 
 最终布局复制达到 256 KiB 时也可按连续行块并行，使用执行策略的最大线程预算；Serial 策略或已有 OpenMP 团队内调用仍串行。`Schedule()` 描述收缩步骤，最终复制是其后的独立阶段。该复制复用普通 `CopyInto` 的元素循环，支持共轭读取、负 stride 和 alpha/beta，无额外数值临时区。
 
@@ -133,6 +160,13 @@ static_assert(plan.WorkspaceBytes() == 0);
 最多 12 个输入，路径搜索成本随输入数指数增长。静态计划冻结次序，预算不足时拒绝；
 运行期计划可在有界搜索中恢复可行路径。普通 ellipsis、对角、广播、单目归约和空标签标量
 可用；不支持标量省略号 `...->...`。stride、共轭、alias 和后端整型范围仍须检查。
+
+生成器可通过 `EinsumPlan(allocator, labels, output_labels, order, inputs,
+limit, execution, output_strides)` 导入紧凑的冻结路径，避免为每一项生成不同的 C++
+路径类型。`order` 中的二元组使用输入集合的位掩码；n 个输入必须提供 n−1 步，
+单输入为零步，位掩码宽度不得超过 `size_t`。准备期复制标签并建立既有节点，
+调用方的 recipe 随后可释放；数值数据仍是借用视图。缺步、非法合并或预算不足直接
+拒绝，不重新搜索路径。执行、导数、输出绑定和线程策略继续使用同一 einsum 内核。
 
 ## SIMD 与数值语义
 
@@ -179,6 +213,9 @@ Copy/Axpy 不隐式改变贡献状态。可预检错误保留输出；执行期�
 ## 显式远程访问
 
 GlobalArrayView 的 shape/Size/Bytes 是全局逻辑尺寸；没有全局 data/strides/Storage/At，也没有隐式 gather。
+
+远程整 tile 访问在准备期识别等尺寸分块。Block 与 Cyclic 布局使用 owner 内的编号
+直接计算位移。带不等尺寸边界的分块仍按目标 rank 的前序 tile 尺寸求和。
 `LocalTile()` 返回只读租约；`WriteLocalTile()` 显式返回可写的本地 NDArray。
 
     auto array = storage.Handle();
@@ -199,6 +236,14 @@ GetInto/PutFrom 按 tile 交集和连续末轴片段流式传输，workspace 由
 支持负 stride 本地缓冲区和共轭读取，空块可用空 workspace。Get 从 replicated 的
 canonical rank0 读取，Put 显式更新所有副本。输入/输出和 workspace 不得与目标数组
 本 rank payload 重叠；可预检错误在开始传输前拒绝。
+
+`StageTileFrom` 写入完整 tile，返回时调用方可复用源缓冲。该写入阶段
+每个 tile 由唯一 rank 写入。所有参与 rank 调用 `Sync` 后才可读取结果。
+
+二维 GA 的 `GetRowElementsInto` 在同一远程访问阶段读取一行中严格递增的列地址，
+按请求次序写入等长输出 span。批读只传输所选元素，连续片段直接读取，
+离散片段通过有界的 MPI 索引类型读取，受 `transfer_bytes` 限制。
+支持从共轭 GA 视图读取。输出不能与索引或 GA 存储重叠，调用返回时本 rank 的读取已完成。
 
 Open/Close/Sync 仅允许 MPI 初始化线程、OpenMP 区域外；普通 Get/Put 同样遵守
 FUNNELED。不自动开启远程窗口，不在析构中偷偷通信；所有窗口必须在 storage 析构前
@@ -263,8 +308,22 @@ GEMM 输出支持 block/cyclic；replicated 输出在准备阶段明确拒绝。
 时选并发，否则共同选择 Streaming；不会让各 rank 独立决定不同通信次序。
 
 广播 count 的 byte 上限独立于 panel 上限；不能把 count 分块说成全 tensor packing
-已有界。没有 Allgather、默认 root gather 或完整输入缓存。新路径组织计算并发，
-仍会重复广播 panels，不声称已减少输入通信量或达到 SUMMA 的通信效率。
+已有界。`kStreaming` 和 `kConcurrentOwners` 按输出组广播输入 panels。
+
+`kOwnerRows` 用于 rank 2。A 和输出分布相同，且每个 tile 持有完整的行；B 按 K 行
+独立分块。每个 B 面板广播一次，由本地各输出行复用。单 rank 已连续的 B 可直接传给 GEMM。
+该布局支持 `OwnerRowsVjpInto` 按实内积累加到 A、B 的伴随张量。A 的伴随在其 owner
+直接更新，B 的伴随面板归约到其 owner。调用者另提供一个 `k_block * n_block` 的工作区。
+复数 A 的显式共轭视图不适用于该布局，VJP 的 B 必须有唯一 owner。
+`OwnerRowsInto` 接收两个独立的紧凑本地向量，分别沿用准备期 A 和输出的本地 tile
+顺序。此入口复用 B 面板与 GEMM 调度，可在方形右乘的情况下加入实对角项。
+`OwnerRowsInto<true>` 交换本地输入和输出布局，并右乘 `Bᴴ`。
+
+`GlobalArrayLeftMultiplyPlan` 将行分布的方阵左乘到紧凑本地向量。方阵和向量的
+行边界、owner 必须一致，tile 保存完整列。前向逐面板广播向量，`Execute<true>`
+将同一面板的伴随按行归约至唯一 owner。`CoefficientVjpInto` 在系数的 owner
+累加复数实内积下的伴随。多 rank 每个计划只需一个有界面板，单 rank 直接使用 GEMM。
+
 输出直接写入 owner tile，Outer 模式按 worker 划分不重叠连续行块，Inner 模式外层
 独占并使用同一 BLAS 线程预算。beta=0 不读取旧输出，alpha=0/零 K 不读取输入。
 
@@ -276,6 +335,28 @@ Stats 的 compute_rounds 是 GEMM 派发轮次，local_panels/local_gemm_calls �
 
 分布式 payload 由显式 allocator 或调用方外部 backing 提供；handle 只借用。
 动态 rank 分布式描述符和任意多输入分布式 einsum 尚未实现。NDArray 不再含分布式指针或入口判断。
+
+`ReadTileInto` 把一个完整 tile 读到调用方的连续缓冲。远程读要求已发布的访问 epoch。
+MPI 构建可用 `TryReadRemoteTile` 和 `GlobalArrayReadBatch` 批量读取能一次传输的远程
+原始 tile。返回 `false` 时目标缓冲保持原样。调用方在 `Wait()` 完成前保持读取 epoch
+和互不重叠的目标缓冲有效，并只在 MPI 初始化线程操作批次。批次离开作用域时等待
+尚未完成的请求。
+`GlobalArrayReadPattern<T>` 在准备期把同一 tile 内有序、互不重叠的子段
+编成 MPI indexed datatype。`TryReadRemoteTilePattern` 把这些子段按序读入连续缓冲，
+受执行上下文的单次传输大小限制。模式、源窗口和接收缓冲至少保留到批次结束；
+MPI datatype 的内部容量属于第三方内存。
+下一阶段仅供远端读取时，可以用 `PublishLocalWrites` 集合发布本地写入。
+调用方须在修改缓冲前完成上一轮远程读取。涉及远程写入的阶段使用 `Sync`。
+
+`GlobalArrayRemoteGroup` 可为多个借用同一显式 arena 的 GA 发布一个 MPI 窗口。
+每个数组保留独立的 tile 序列和 owner。各 rank 使用相同的数组起始偏移，
+调用方为不同 rank 的局部长度预留间距，并保持 arena 与数组描述符有效。
+组统一执行 `Open`、`Sync` 和 `Close`，使用者在 `Close` 前完成所有远程访问。
+
+`AddTileFrom` 向单一 owner 的 tile 累加连续面板。在多 rank 时使用同一窗口的 MPI 归约
+操作，包括目标 tile 位于当前 rank 的情况。开始前发布初始值，正常直接写入与累加 epoch
+分开，读取结果前执行 `Sync`。`ReadTileInto` 和 `AddTileFrom` 都是本地发起、同步完成的
+调用，传输层不会收集完整数组。
 本地测试位于 `unit_test/utils/ndarray_test.cpp`，GA 测试位于 `unit_test/utils/ga_test.cpp`；
 同节点 1/2/3/4 rank 正确性测试不能替代跨节点性能验收。
 
@@ -320,6 +401,30 @@ Stats 的 compute_rounds 是 GEMM 派发轮次，local_panels/local_gemm_calls �
 `(Xijab-Xjiab-Xijba+Xjiba)/4` 与不除 4 的表达式。转换覆盖目的全部物理元素，
 空间由调用方准备，输入输出不得 alias；它不是 Execute 的隐藏全量 fallback。
 
+### 显式转换的线性导数
+
+`ConvertSymmetryJvpInto(input, output, direction, tangent, mode)` 与
+`ConvertSymmetryVjpInto(input, output, seed, adjoint, mode)` 使用与原转换相同的
+布局、空间和模式。它们支持浮点及 `complex<float/double>`，无需 Enzyme 链接。
+`direction` / `adjoint` 对应 input 的整个原始 `Storage()`，包括 padding、
+负 stride 和广播的重复地址；`tangent` / `seed` 对应 output 的逻辑 row-major
+**物理 payload**，不是完整展开张量，也不是输出的原始 backing。JVP 覆盖，
+VJP 在实内积 `Re sum(conj(x)*y)` 下累加并保留 seed；输入共轭视图的反向
+正确返回到原始未共轭 storage。调用不分配 scratch、metadata 或数值内存。
+
+规范取样、归一化投影和展开的伴随不同。两个反对称 pair 的展开将一个原始
+坐标写入四个带符号的逻辑位置，其 VJP 求这四项的带符号和；规范取样的
+VJP 只注入一个规范位置；`kProject` 的 VJP 分别注入带符号的 1/4。
+RCC 联合交换的非对角展开有两个位置，对角只有一个。方程中的 1/4 等系数
+仍由方程定义，不能把展开的 multiplicity 再当成能量系数。
+
+受信任 dense 声明只是构造者对 primal 数值的承诺；导数跟随所选转换的实际
+取样/投影映射，不会默默将任意 raw direction 投影到对称子空间。准备完整残差
+之后才可声明其对称性并规范取样，或者对任意输入显式选择归一化投影。
+写出前检查域、容量、模式、可写布局和 alias；两个导数输出均须与原输入、
+原输出、描述符和各自的只读导数输入分离。可复用只读描述符，并发调用必须
+提供独立的输出/adjoint；这里不提供通用含共轭的半线性对称群。
+
 ### 计划、数学系数与调用
 
 `SymmetryEinsumPlan<T,A=T,B=T>` 支持两个输入、每个至多四轴的显式字母表达式。
@@ -344,8 +449,9 @@ Stats 的 compute_rounds 是 GEMM 派发轮次，local_panels/local_gemm_calls �
   系数为 1。hole ladder 同理；RCC 联合交换不授权这种 1/2 消去。
 - 实 s8 与复数 MO 系数可以通过 `SymmetryEinsumPlan<complex<double>,double,
   complex<double>>` 生成 dense 中间量，再继续四组系数的有界变换。四个输出域
-  分别标识系数组/切片；不能从源 s8 推出目标 s8。复数对称 packed 声明当前
-  明确拒绝，普通 complex dense transpose/conjugate/adjoint 语义保留。
+  分别标识系数组/切片；不能从源 s8 推出目标 s8。复数 Coulomb 八重对称声明
+  明确拒绝；复数振幅的纯置换/符号 pair 与联合交换可以压缩，它们不隐含
+  Hermitian 共轭。普通 complex dense transpose/conjugate/adjoint 语义保留。
 
 ```cpp
 // t: [choose(no,2), choose(nv,2)], w: [choose(nv,2), choose(nv,2)]
@@ -442,3 +548,7 @@ double/complex<double>）。实左矩阵可转置；复数右矩阵与输出必�
 并提供 packing/result 工作区；load/store 回调负责相位、重数与输出累加。
 `step` 是 packed/result 的元素间距；重排 family=0 对应 (0,3,1,2)，
 family=1 对应 (0,2,1,3)。这些核不推断积分、spinor 或 CC 的对称性。
+
+`CopyInto` 分别识别源与目标的连续性：其中一端是排列视图时，连续的一端仍直接使用
+线性偏移，避免重复逐行解码。负 stride、广播源、共轭、alpha/beta 和同视图原地
+缩放保持原契约；零 beta 不读旧输出，非安全重叠仍拒绝。该局部核不申请工作区。

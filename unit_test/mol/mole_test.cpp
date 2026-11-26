@@ -16,6 +16,10 @@
 #include <utility>
 #include <vector>
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 #include <gtest/gtest.h>
 
 #include "CcPvdz.hpp"
@@ -45,7 +49,7 @@
 #include <optional>
 #include <vector>
 #endif
-#if defined(AUTOQC_TEST_SDK) && !defined(AUTOQC_TEST_MPI)
+#if defined(AUTOQC_TEST_SDK)
 #include <type_traits>
 
 #include "mol/mole_builder.hpp"
@@ -1168,6 +1172,82 @@ TEST(MoleFluent, HeaderResourcesAreSharedAcrossTranslationUnits) {
     EXPECT_EQ(remote->Stats().live_bytes, before + 4 * sizeof(double));
   }
   EXPECT_EQ(remote->Stats().live_bytes, before);
+}
+
+TEST(MoleFluent, SharedProgramAdmissionRollbackAndConcurrentOwners) {
+  static const std::array<int, 2> identity{};
+  struct Program {
+    static constexpr std::size_t StaticBytes() {
+      return 4096;
+    }
+    static const void* StaticIdentity() {
+      return &identity[0];
+    }
+  };
+  struct NoProgram {};
+  const auto process = AcquireDefaultResources();
+  const auto process_bytes = process->ProgramBytes();
+  const auto initial_allocations = process->Stats().allocations;
+  const std::shared_ptr<const MoleOwner> no_owner;
+  {
+    auto empty = ReserveProgramBytes<NoProgram>(no_owner);
+    EXPECT_EQ(empty.first.Bytes(), 0U);
+    EXPECT_EQ(empty.second.Bytes(), 0U);
+  }
+  EXPECT_THROW(ReserveProgramBytes<Program>(no_owner), ArrayError);
+  EXPECT_EQ(process->Stats().allocations, initial_allocations);
+  constexpr auto spec =
+      Mole::Create().Atom("He", 0, 0, 0).Basis("sto-3g").MaxMemory(1);
+  const auto first = spec.Build(), second = spec.Build();
+  const auto a = first.ResourceOwner(), b = second.ResourceOwner();
+  const auto live = process->Stats().live_bytes;
+  EXPECT_THROW(a->ReserveProgramBytes(&identity[1], first.MaxMemoryBytes()),
+               ArrayError);
+  EXPECT_EQ(a->ProgramBytes(), 0U);
+  EXPECT_EQ(process->ProgramBytes(), process_bytes);
+  EXPECT_EQ(process->Stats().live_bytes, live);
+  {
+    auto provisional = ReserveProgramBytes<Program>(a);
+    const auto count = process->Stats().allocations;
+    auto same = a->ReserveProgramBytes(&identity[0], 4096);
+    EXPECT_EQ(process->Stats().allocations, count);
+    auto other = ReserveProgramBytes<Program>(b);
+    EXPECT_EQ(a->ProgramBytes(), 4096U);
+    EXPECT_EQ(b->ProgramBytes(), 4096U);
+    EXPECT_EQ(process->ProgramBytes(), process_bytes + 4096);
+  }
+  EXPECT_EQ(a->ProgramBytes(), 0U);
+  EXPECT_EQ(b->ProgramBytes(), 0U);
+  EXPECT_EQ(process->ProgramBytes(), process_bytes);
+  EXPECT_EQ(process->Stats().live_bytes, live);
+#ifdef _OPENMP
+#pragma omp parallel num_threads(4)
+#endif
+  {
+    const auto& owner =
+#ifdef _OPENMP
+        omp_get_thread_num() % 2 ? a : b;
+#else
+        a;
+#endif
+    auto held = ReserveProgramBytes<Program>(owner);
+#ifdef _OPENMP
+#pragma omp barrier
+#endif
+    EXPECT_EQ(process->ProgramBytes(), process_bytes + 4096);
+    held.first.Commit();
+    held.second.Commit();
+  }
+  EXPECT_EQ(a->ProgramBytes(), 4096U);
+#ifdef _OPENMP
+  EXPECT_EQ(b->ProgramBytes(), 4096U);
+#endif
+  const auto allocations = process->Stats().allocations;
+  {
+    auto hit = ReserveProgramBytes<Program>(a);
+    EXPECT_EQ(process->Stats().allocations, allocations);
+  }
+  EXPECT_EQ(process->ProgramBytes(), process_bytes + 4096);
 }
 }  // namespace autoqc
 #endif

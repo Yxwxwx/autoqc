@@ -286,6 +286,7 @@ class EinsumPlan {
 
  public:
   using Input = NDArray<const T>;
+
   EinsumPlan(Allocator allocator, std::string_view expression,
              std::span<const Input> inputs,
              std::size_t workspace_limit = kMaxAllocation,
@@ -306,13 +307,28 @@ class EinsumPlan {
              std::optional<std::span<const std::ptrdiff_t>> output_strides = {})
     requires(n_inputs == 0)
       : EinsumPlan(allocator, inputs, execution) {
-    ArrayRequire(labels.size() == inputs.size(), ArrayErrorCode::kExpression);
-    for (std::size_t i = 0; i < inputs.size(); ++i) {
-      nodes_[i].input_labels.assign(labels[i].begin(), labels[i].end());
-    }
-    output_.assign(output.begin(), output.end());
+    ImportLabels(labels, output);
     BindOutput(output_strides);
     Build(workspace_limit, optimize);
+  }
+  // Frozen numeric recipes can vary in arity without instantiating one C++
+  // path type per term. Missing steps never request a new path search.
+  EinsumPlan(Allocator allocator, std::span<const std::span<const int>> labels,
+             std::span<const int> output,
+             std::span<const std::pair<std::size_t, std::size_t>> order,
+             std::span<const Input> inputs,
+             std::size_t workspace_limit = kMaxAllocation,
+             EinsumExecutionPolicy execution = {},
+             std::optional<std::span<const std::ptrdiff_t>> output_strides = {})
+    requires(n_inputs == 0)
+      : EinsumPlan(allocator, inputs, execution) {
+    ArrayRequire(inputs.size() <= std::numeric_limits<std::size_t>::digits,
+                 ArrayErrorCode::kOverflow);
+    ArrayRequire(order.size() == inputs.size() - 1,
+                 ArrayErrorCode::kExpression);
+    ImportLabels(labels, output);
+    BindOutput(output_strides);
+    Build(workspace_limit, EinsumOptimize::kGreedy, order);
   }
   template <std::size_t n, std::size_t axes>
   EinsumPlan(Allocator allocator, const StaticEinsumPath<T, n, axes>& path,
@@ -392,14 +408,28 @@ class EinsumPlan {
     return nodes_[inputs_ + step].schedule;
   }
 
+  // Side-effect-free preflight lets generated multi-term equations reject all
+  // predictable errors before the first output write. Backend faults during
+  // execution can still invalidate a partially written result.
   template <std::size_t r>
-  void Execute(std::span<const Input> inputs, NDArray<T, r> output,
-               std::span<T> workspace, T alpha = T{1}, T beta = T{}) const {
+  BlasCapabilities ValidateExecution(std::span<const Input> inputs,
+                                     NDArray<T, r> output,
+                                     std::span<T> workspace,
+                                     T alpha = T{1}) const {
+    return ValidateBuffers(inputs, output, workspace, alpha);
+  }
+
+ private:
+  template <std::size_t r>
+  BlasCapabilities ValidateBuffers(std::span<const Input> inputs,
+                                   NDArray<T, r> output, std::span<T> workspace,
+                                   T alpha, bool storage_order = false) const {
     ArrayRequire(inputs.size() == inputs_);
     ArrayRequire(std::ranges::equal(output.shape(), output_shape_));
-    ArrayRequire(!output_bound_ || std::ranges::equal(output.strides(),
-                                                      bound_output_strides_),
-                 ArrayErrorCode::kLayout);
+    ArrayRequire(
+        storage_order || !output_bound_ ||
+            std::ranges::equal(output.strides(), bound_output_strides_),
+        ArrayErrorCode::kLayout);
     ArrayRequire(output.IsNonOverlapping(), ArrayErrorCode::kAliasing);
     ArrayRequire(workspace.size() >= WorkspaceElements(),
                  ArrayErrorCode::kWorkspace);
@@ -415,12 +445,8 @@ class EinsumPlan {
       ArrayRequire(!output.Overlaps(inputs[i]), ArrayErrorCode::kAliasing);
       ArrayCheckScratch(workspace, inputs[i]);
     }
-    if (output.Size() == 0) {
-      return;
-    }
-    if (alpha == T{}) {
-      CopyInto(output, output, T{}, beta);
-      return;
+    if (output.Size() == 0 || alpha == T{}) {
+      return {};
     }
     const auto backend = BackendCapabilities();
     for (std::size_t s = inputs_; s < nodes_.size(); ++s) {
@@ -435,6 +461,96 @@ class EinsumPlan {
                        openblas_get_num_threads() == backend.fixed_threads,
                    ArrayErrorCode::kBackend);
 #endif
+    }
+    return backend;
+  }
+
+ public:
+  template <std::size_t r>
+  void Execute(std::span<const Input> inputs, NDArray<T, r> output,
+               std::span<T> workspace, T alpha = T{1}, T beta = T{}) const {
+    const auto backend = ValidateExecution(inputs, output, workspace, alpha);
+    ExecuteValidated(inputs, output, workspace, backend, alpha, beta);
+  }
+
+  // Validate one fixed binding before executing a sequence of contractions.
+  // next() populates the numeric payload, then returns true, or ends the
+  // sequence with false. It keeps descriptors, thread team and BLAS state
+  // fixed.
+  template <std::size_t r, class Next>
+  void ExecuteRepeated(std::span<const Input> inputs, NDArray<T, r> output,
+                       std::span<T> workspace, T alpha, T beta,
+                       Next&& next) const {
+    const auto backend = ValidateExecution(inputs, output, workspace, alpha);
+    ExecuteRepeatedValidated(inputs, output, workspace, backend, alpha, beta,
+                             next);
+  }
+
+  // The callback supplies operands, and output is consumed after it finishes.
+  template <std::size_t r, class Next>
+  void AccumulateRepeated(std::span<const Input> inputs, NDArray<T, r> output,
+                          std::span<T> workspace, T alpha, Next&& next) const {
+    const auto backend = ValidateExecution(inputs, output, workspace, alpha);
+    const auto& root = nodes_[root_];
+    bool keep_root = root_ >= inputs_ && output.Size() && alpha != T{} &&
+                     !std::ranges::equal(output.strides(), output_strides_);
+    // The root may reuse scratch from earlier nodes during a single execution.
+    for (std::size_t i = inputs_; keep_root && i < root_; ++i) {
+      const auto& node = nodes_[i];
+      keep_root = !node.size || node.offset >= root.offset + root.size ||
+                  root.offset >= node.offset + node.size;
+    }
+    if (!keep_root) {
+      ExecuteRepeatedValidated(inputs, output, workspace, backend, alpha, T{1},
+                               next);
+      return;
+    }
+    if (!next()) {
+      return;
+    }
+    const NDArray<T> sum(workspace.subspan(root.offset, root.size),
+                         output_shape_, output_strides_);
+    ExecuteValidated(inputs, sum, workspace, backend, T{1}, T{});
+    ExecuteRepeatedValidated(inputs, sum, workspace, backend, T{1}, T{1}, next);
+    CopyInto(sum.AsConst(), output, alpha, T{1});
+  }
+
+  // Accumulate directly into the computed root layout, including for a plan
+  // bound to another output layout. The returned strides borrow this plan.
+  template <class Next>
+  std::span<const std::ptrdiff_t> ExecuteRepeatedInStorageOrder(
+      std::span<const Input> inputs, std::span<T> output,
+      std::span<T> workspace, T alpha, T beta, Next&& next) const {
+    ArrayRequire(root_ >= inputs_, ArrayErrorCode::kLayout);
+    const NDArray<T> view(output, output_shape_, output_strides_);
+    const auto backend = ValidateBuffers(inputs, view, workspace, alpha, true);
+    ExecuteRepeatedValidated(inputs, view, workspace, backend, alpha, beta,
+                             next);
+    return output_strides_;
+  }
+
+ private:
+  template <std::size_t r, class Next>
+  void ExecuteRepeatedValidated(std::span<const Input> inputs,
+                                NDArray<T, r> output, std::span<T> workspace,
+                                BlasCapabilities backend, T alpha, T beta,
+                                Next& next) const {
+    while (next()) {
+      ExecuteValidated(inputs, output, workspace, backend, alpha, beta);
+    }
+  }
+
+  template <std::size_t r>
+  void ExecuteValidated(std::span<const Input> inputs, NDArray<T, r> output,
+                        std::span<T> workspace, BlasCapabilities backend,
+                        T alpha, T beta) const {
+    workspace = workspace.first(WorkspaceElements());
+    if (output.Size() == 0) {
+      return;
+    }
+    if (alpha == T{}) {
+      CopyInto(output, output, T{}, beta);
+      return;
     }
     const bool direct = root_ >= inputs_ &&
                         std::ranges::equal(output.strides(), output_strides_);
@@ -578,7 +694,6 @@ class EinsumPlan {
     CopyInto(source, output, alpha, beta);
   }
 
- private:
   EinsumPlan(Allocator allocator, std::span<const Input> inputs,
              EinsumExecutionPolicy execution)
       : EinsumPlan(allocator, execution) {
@@ -620,6 +735,14 @@ class EinsumPlan {
       }
     }
     return true;
+  }
+  void ImportLabels(std::span<const std::span<const int>> labels,
+                    std::span<const int> output) {
+    ArrayRequire(labels.size() == inputs_, ArrayErrorCode::kExpression);
+    for (std::size_t i = 0; i < inputs_; ++i) {
+      nodes_[i].input_labels.assign(labels[i].begin(), labels[i].end());
+    }
+    output_.assign(output.begin(), output.end());
   }
   template <std::size_t n, std::size_t axes>
   constexpr void ImportPath(const StaticEinsumPath<T, n, axes>& path) {
@@ -676,14 +799,20 @@ class EinsumPlan {
   }
   static std::ptrdiff_t Offset(const Node& node, std::size_t begin,
                                std::size_t end, std::size_t index, bool right) {
+    if (begin == end) {
+      return 0;
+    }
     std::ptrdiff_t offset = 0;
-    while (end > begin) {
+    while (end > begin + 1) {
       const auto& axis = node.axes[--end];
       offset += (right ? axis.b : axis.a) *
                 static_cast<std::ptrdiff_t>(index % axis.extent);
       index /= axis.extent;
     }
-    return offset;
+    // All callers bound the ordinal by the product of the axis extents.
+    const auto& axis = node.axes[begin];
+    return offset +
+           (right ? axis.b : axis.a) * static_cast<std::ptrdiff_t>(index);
   }
   static constexpr std::size_t Count(const Node& node, std::size_t begin,
                                      std::size_t end) {
@@ -698,27 +827,77 @@ class EinsumPlan {
     }
     return count;
   }
-  template <bool conjugated>
-  static void PackRows(const Node& node, const T* source, T* dest, bool right,
-                       std::size_t first, std::size_t last) {
+  struct TransferRun {
+    std::size_t prefix_end, length = 1;
+    std::ptrdiff_t step = 0;
+  };
+  static TransferRun FoldTransferRun(const Node& node, std::size_t begin,
+                                     std::size_t end, bool right) {
+    TransferRun run{end};
+    for (; run.prefix_end > begin; --run.prefix_end) {
+      const auto& axis = node.axes[run.prefix_end - 1];
+      if (axis.extent == 1) {
+        continue;
+      }
+      const auto stride = right ? axis.b : axis.a;
+      const auto width = static_cast<std::ptrdiff_t>(run.length);
+      if (run.length == 1) {
+        run.step = stride;
+      } else if (stride % width || stride / width != run.step) {
+        break;
+      }
+      run.length *= axis.extent;
+    }
+    return run;
+  }
+  template <bool conjugated, bool scatter = false>
+  static void TransferRows(const Node& node, const T* source, T* dest,
+                           bool right, std::size_t first, std::size_t last) {
     const auto begin = right ? node.m_end : node.batch_end;
     const auto end = right ? node.n_end : node.m_end;
-    const bool reduction = node.n_end != node.axes.size();
-    const auto run = reduction ? node.axes.back().extent : std::size_t{1};
-    const auto step =
-        reduction ? (right ? node.axes.back().b : node.axes.back().a) : 0;
-    for (std::size_t i = first; i < last; ++i) {
-      const auto base = Offset(node, begin, end, i, right);
-      for (std::size_t k = 0; k < node.k; k += run) {
-        const auto offset =
-            base + Offset(node, node.n_end, node.axes.size(), k, right);
-        T* output = dest + i * node.k + k;
-        for (std::size_t j = 0; j < run; ++j) {
-          const T value =
-              source[offset + static_cast<std::ptrdiff_t>(j) * step];
-          output[j] = conjugated ? ArrayConjugate(value) : value;
+    const auto rows = FoldTransferRun(node, begin, end, right);
+    const auto cols =
+        FoldTransferRun(node, node.n_end, node.axes.size(), right);
+    std::array<std::ptrdiff_t, 32> group_offsets;
+    const auto groups = cols.prefix_end > node.n_end && last - first > 1
+                            ? node.k / cols.length
+                            : 0UZ;
+    const bool cache_offsets = groups > 1 && groups <= group_offsets.size();
+    if (cache_offsets) {
+      for (std::size_t group = 0; group < groups; ++group) {
+        group_offsets[group] =
+            Offset(node, node.n_end, cols.prefix_end, group, right);
+      }
+    }
+    auto row_group = first / rows.length;
+    auto row = first % rows.length;
+    for (auto i = first; i < last;) {
+      const auto prefix =
+          Offset(node, begin, rows.prefix_end, row_group, right);
+      const auto stop = i + std::min(last - i, rows.length - row);
+      for (; i < stop; ++i, ++row) {
+        const auto base = prefix + static_cast<std::ptrdiff_t>(row) * rows.step;
+        for (std::size_t k = 0, group = 0; k < node.k;
+             k += cols.length, ++group) {
+          const auto offset =
+              base + (cache_offsets ? group_offsets[group]
+                                    : Offset(node, node.n_end, cols.prefix_end,
+                                             group, right));
+          const auto packed = i * node.k + k;
+          for (std::size_t j = 0; j < cols.length; ++j) {
+            const auto at = offset + static_cast<std::ptrdiff_t>(j) * cols.step;
+            const T value = scatter ? source[packed + j] : source[at];
+            const auto mapped = conjugated ? ArrayConjugate(value) : value;
+            if constexpr (scatter) {
+              dest[at] += mapped;
+            } else {
+              dest[packed + j] = mapped;
+            }
+          }
         }
       }
+      ++row_group;
+      row = 0;
     }
   }
   static void Pack(const Node& node, const T* source, T* dest, bool right,
@@ -726,9 +905,9 @@ class EinsumPlan {
     const auto rows = right ? node.n : node.m;
     const auto pack = [&](std::size_t first, std::size_t last) {
       if (conjugated) {
-        PackRows<true>(node, source, dest, right, first, last);
+        TransferRows<true>(node, source, dest, right, first, last);
       } else {
-        PackRows<false>(node, source, dest, right, first, last);
+        TransferRows<false>(node, source, dest, right, first, last);
       }
     };
 #ifdef _OPENMP
@@ -1216,11 +1395,51 @@ class EinsumPlan {
           size <= static_cast<std::size_t>(std::numeric_limits<int>::max()),
           ArrayErrorCode::kOverflow);
     }
-    node.la = Layout(node, false, nodes_[ai].conjugated);
-    node.lb = Layout(node, true, nodes_[bi].conjugated);
-    // Already-packed operands can adopt the final axis order without extra
-    // packing, often removing the entire output permutation.
-    if (active.size() == 2 && !node.la.leading && !node.lb.leading) {
+    if constexpr (std::is_arithmetic_v<T>) {
+      if (active.size() == 2 && output_bound_ && node.n_end == output_.size() &&
+          node.m > 1 && node.n > 1 && node.batches) {
+        const auto labels = std::span<const int>(node.labels);
+        const auto output = std::span<const int>(output_);
+        const auto m = node.m_end - node.batch_end;
+        const auto n = node.n_end - node.m_end;
+        std::size_t stride = 1;
+        bool dense = true;
+        for (auto axis = output.size(); axis-- > 0;) {
+          dense &= bound_output_strides_[axis] ==
+                   static_cast<std::ptrdiff_t>(stride);
+          stride *= output_shape_[axis];
+        }
+        if (dense &&
+            std::ranges::equal(output.first(node.batch_end),
+                               labels.first(node.batch_end)) &&
+            std::ranges::equal(output.subspan(node.batch_end, n),
+                               labels.subspan(node.m_end, n)) &&
+            std::ranges::equal(output.last(m),
+                               labels.subspan(node.batch_end, m))) {
+          // Keep the batch and K axes in order while computing B^T A^T.
+          const auto transpose = [&](auto& values) {
+            std::rotate(values.begin() + node.batch_end,
+                        values.begin() + node.m_end,
+                        values.begin() + node.n_end);
+          };
+          transpose(node.axes);
+          transpose(node.labels);
+          for (auto& axis : node.axes) {
+            std::swap(axis.a, axis.b);
+          }
+          std::swap(node.a, node.b);
+          std::swap(node.m, node.n);
+          node.m_end = node.batch_end + n;
+        }
+      }
+    }
+    node.la = Layout(node, false, nodes_[node.a].conjugated);
+    node.lb = Layout(node, true, nodes_[node.b].conjugated);
+    // Packed rows can adopt the requested output order. Leave row groups
+    // that already map to BLAS unchanged.
+    if (active.size() == 2 &&
+        ((!node.la.leading && !node.lb.leading) ||
+         (output_bound_ && (!node.la.leading || !node.lb.leading)))) {
       bool grouped = true;
       std::size_t begin = 0;
       for (auto end : {node.batch_end, node.m_end, node.n_end}) {
@@ -1229,6 +1448,9 @@ class EinsumPlan {
               std::find(node.labels.begin(), node.labels.end(), output_[i]) -
               node.labels.begin());
           grouped &= pos >= begin && pos < end;
+          if (i >= node.batch_end && pos != i) {
+            grouped &= i < node.m_end ? !node.la.leading : !node.lb.leading;
+          }
         }
         begin = end;
       }
@@ -1243,6 +1465,25 @@ class EinsumPlan {
           std::rotate(node.axes.begin() + i, node.axes.begin() + pos,
                       node.axes.begin() + pos + 1);
         }
+      }
+    }
+    if (output_bound_ && node.axes.size() - node.n_end == 2 && node.k > 1 &&
+        (!node.la.leading || !node.lb.leading)) {
+      const auto packing_rows = [&](MatrixLayout left, MatrixLayout right) {
+        return (left.leading ? 0UZ : node.m) + (right.leading ? 0UZ : node.n);
+      };
+      // Both operands must follow the same reduction order. Try the alternate
+      // order only if it reduces the number of values to pack.
+      auto& first = node.axes[node.n_end];
+      auto& last = node.axes.back();
+      std::swap(first, last);
+      const auto la = Layout(node, false, nodes_[node.a].conjugated);
+      const auto lb = Layout(node, true, nodes_[node.b].conjugated);
+      if (packing_rows(la, lb) < packing_rows(node.la, node.lb)) {
+        node.la = la;
+        node.lb = lb;
+      } else {
+        std::swap(first, last);
       }
     }
     for (auto leading : {node.la.leading, node.lb.leading}) {
@@ -1446,6 +1687,8 @@ class EinsumPlan {
   friend consteval auto MakeEinsumPath(
       std::string_view equation,
       const std::array<std::size_t, ranks>&... shapes);
+  template <class, std::size_t, std::size_t>
+  friend struct EinsumDerivative;
   Resource resource_;
   Vector<Node, 3 * n_inputs> nodes_;
   Vector<int> ids_;

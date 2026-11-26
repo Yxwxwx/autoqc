@@ -520,6 +520,10 @@ class ComposedElectronicHamiltonian {
   explicit ComposedElectronicHamiltonian(const H& hamiltonian)
       : h_(hamiltonian) {}
   ComposedElectronicHamiltonian(const H&&) = delete;
+  const H& HamiltonianDefinition() const& {
+    return h_;
+  }
+  const H& HamiltonianDefinition() const&& = delete;
   template <class Consume>
   void VisitSymmetrySources(Consume&& consume) const {
     h_.Visit([&](const auto& term) {

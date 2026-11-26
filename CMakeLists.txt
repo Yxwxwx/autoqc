@@ -27,6 +27,7 @@ if(AUTOQC_REQUIRE_PARALLEL_HDF5 AND
 endif()
 option(AUTOQC_ENABLE_ZQUATEV "Enable KR support: fetch and build zquatev" ON)
 option(AUTOQC_ENABLE_NUMERICS "Enable BLAS/LAPACK LP64 in the native component" ${AUTOQC_ENABLE_ZQUATEV})
+option(AUTOQC_ENABLE_BLOCK2 "Enable the optional native block2 DMRG component" OFF)
 set(AUTOQC_NUMERICS_BACKEND "MKL" CACHE STRING "Numerical backend: MKL or OpenBLAS")
 set_property(CACHE AUTOQC_NUMERICS_BACKEND PROPERTY STRINGS MKL OpenBLAS)
 if(NOT AUTOQC_NUMERICS_BACKEND MATCHES "^(MKL|OpenBLAS)$")
@@ -133,6 +134,7 @@ endif()
 option(AUTOQC_ENABLE_AUTODIFF "Build precompiled Enzyme numerical derivatives" OFF)
 set(AUTOQC_ENZYME_PLUGIN "" CACHE FILEPATH "ClangEnzyme plugin for the configured compiler")
 set(autoqc_enzyme_hash "")
+set(autoqc_mp_autodiff_available OFF)
 if(AUTOQC_ENABLE_AUTODIFF)
   if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR
      NOT CMAKE_CXX_COMPILER_VERSION VERSION_EQUAL "21.1.8")
@@ -144,14 +146,14 @@ if(AUTOQC_ENABLE_AUTODIFF)
   file(SHA256 "${AUTOQC_ENZYME_PLUGIN}" autoqc_enzyme_hash)
   set_source_files_properties(src/utils/autodiff.hpp PROPERTIES LANGUAGE CXX HEADER_FILE_ONLY FALSE)
   add_library(autoqc_autodiff STATIC src/utils/autodiff.hpp)
-  target_compile_definitions(autoqc_autodiff PRIVATE AUTOQC_AUTODIFF_COMPILE=1)
+  target_compile_definitions(autoqc_autodiff PRIVATE AUTOQC_AUTODIFF_COMPILE=1 AUTOQC_ENZYME_COMPILE=1)
   add_library(autoqc::autodiff ALIAS autoqc_autodiff)
   set_target_properties(autoqc_autodiff PROPERTIES
     EXPORT_NAME autodiff POSITION_INDEPENDENT_CODE ON)
   target_link_libraries(autoqc_autodiff PUBLIC autoqc::core)
   target_compile_options(autoqc_autodiff PRIVATE
     "-fpass-plugin=${AUTOQC_ENZYME_PLUGIN}" -Xclang=-load
-    "-Xclang=${AUTOQC_ENZYME_PLUGIN}" -ffp-contract=off
+    "-Xclang=${AUTOQC_ENZYME_PLUGIN}" -mllvm=-enzyme-fast-math=false -ffp-contract=off
     -Wall -Wextra -Wpedantic -Werror)
   install(TARGETS autoqc_autodiff EXPORT autoqcCoreTargets)
 endif()
@@ -176,6 +178,79 @@ add_library(autoqc_mole INTERFACE)
 add_library(autoqc::mole ALIAS autoqc_mole)
 set_target_properties(autoqc_mole PROPERTIES EXPORT_NAME mole)
 target_link_libraries(autoqc_mole INTERFACE autoqc::basis)
+if(NOT CMAKE_CROSSCOMPILING)
+  add_executable(autoqc_wick_codegen tools/wick_codegen.cpp)
+  add_executable(autoqc::wick_codegen ALIAS autoqc_wick_codegen)
+  set_target_properties(autoqc_wick_codegen PROPERTIES EXPORT_NAME wick_codegen)
+  target_link_libraries(autoqc_wick_codegen PRIVATE autoqc::core)
+  install(TARGETS autoqc_wick_codegen EXPORT autoqcCoreTargets)
+  set(autoqc_mp2_generated "${PROJECT_BINARY_DIR}/generated/mp/kernels.hpp")
+  set(autoqc_cc_generated "${PROJECT_BINARY_DIR}/generated/cc/kernels.hpp")
+  set(autoqc_orbital_generated "${PROJECT_BINARY_DIR}/generated/wick/orbital_kernels.hpp")
+  add_custom_command(OUTPUT "${autoqc_mp2_generated}" "${autoqc_cc_generated}" "${autoqc_orbital_generated}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${PROJECT_BINARY_DIR}/generated/mp"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${PROJECT_BINARY_DIR}/generated/cc"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${PROJECT_BINARY_DIR}/generated/wick"
+    COMMAND $<TARGET_FILE:autoqc_wick_codegen> "${autoqc_mp2_generated}.pending" "${autoqc_cc_generated}.pending" "${autoqc_orbital_generated}.pending"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${autoqc_mp2_generated}.pending" "${autoqc_mp2_generated}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${autoqc_cc_generated}.pending" "${autoqc_cc_generated}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${autoqc_orbital_generated}.pending" "${autoqc_orbital_generated}"
+    BYPRODUCTS "${autoqc_mp2_generated}.pending" "${autoqc_cc_generated}.pending" "${autoqc_orbital_generated}.pending"
+    DEPENDS autoqc_wick_codegen src/cc/equations.hpp src/mp/equations.hpp src/wick/wick.hpp
+      src/wick/graph.hpp src/wick/scalar.hpp src/wick/codegen.hpp src/wick/orbital_equations.hpp
+    VERBATIM)
+  add_custom_target(autoqc_mp2_kernels DEPENDS "${autoqc_mp2_generated}" "${autoqc_cc_generated}" "${autoqc_orbital_generated}")
+  set(autoqc_mp_series_generated "${PROJECT_BINARY_DIR}/generated/mp/series_kernels.hpp")
+  set(autoqc_mp_series_order 6)
+  add_custom_command(OUTPUT "${autoqc_mp_series_generated}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${PROJECT_BINARY_DIR}/generated/mp"
+    COMMAND $<TARGET_FILE:autoqc_wick_codegen> --mp-order ${autoqc_mp_series_order} MPGenerated "${autoqc_mp_series_generated}"
+    DEPENDS autoqc_wick_codegen src/mp/equations.hpp src/cc/equations.hpp src/wick/codegen.hpp
+    VERBATIM)
+  add_custom_target(autoqc_mp_series_kernels DEPENDS "${autoqc_mp_series_generated}")
+  set(autoqc_cc_hierarchy_generated "${PROJECT_BINARY_DIR}/generated/cc/ccsdt.hpp")
+  add_custom_command(OUTPUT "${autoqc_cc_hierarchy_generated}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${PROJECT_BINARY_DIR}/generated/cc"
+    COMMAND $<TARGET_FILE:autoqc_wick_codegen> --cc-ranks 1,2,3 CanonicalCCSDT "${autoqc_cc_hierarchy_generated}"
+    DEPENDS autoqc_wick_codegen src/cc/equations.hpp src/wick/codegen.hpp
+    VERBATIM)
+  set(autoqc_psa_generated)
+  set(autoqc_cc_quadruples_generated "${PROJECT_BINARY_DIR}/generated/cc/ccsdtq.hpp")
+  add_custom_command(OUTPUT "${autoqc_cc_quadruples_generated}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${PROJECT_BINARY_DIR}/generated/cc"
+    COMMAND $<TARGET_FILE:autoqc_wick_codegen> --cc-tile-ranks 1,2,3,4 CanonicalCCSDTQ "${autoqc_cc_quadruples_generated}"
+    DEPENDS autoqc_wick_codegen src/cc/equations.hpp src/wick/codegen.hpp
+    VERBATIM)
+  foreach(rank RANGE 1 4)
+    set(header "${PROJECT_BINARY_DIR}/generated/cc/psa${rank}.hpp")
+    add_custom_command(OUTPUT "${header}"
+      COMMAND ${CMAKE_COMMAND} -E make_directory "${PROJECT_BINARY_DIR}/generated/cc"
+      COMMAND $<TARGET_FILE:autoqc_wick_codegen> --psa-rank ${rank} PSARank${rank} "${header}"
+      DEPENDS autoqc_wick_codegen src/cc/coupling.hpp src/cc/equations.hpp
+      VERBATIM)
+    list(APPEND autoqc_psa_generated "${header}")
+  endforeach()
+  add_custom_target(autoqc_cc_hierarchy_kernels
+    DEPENDS "${autoqc_cc_hierarchy_generated}" "${autoqc_cc_quadruples_generated}" ${autoqc_psa_generated})
+  if(AUTOQC_ENABLE_AUTODIFF)
+    set_source_files_properties(src/mp/response.hpp PROPERTIES LANGUAGE CXX HEADER_FILE_ONLY FALSE)
+    add_library(autoqc_mp_autodiff STATIC src/mp/response.hpp)
+    add_library(autoqc::mp_autodiff ALIAS autoqc_mp_autodiff)
+    set_target_properties(autoqc_mp_autodiff PROPERTIES
+      EXPORT_NAME mp_autodiff POSITION_INDEPENDENT_CODE ON)
+    target_compile_definitions(autoqc_mp_autodiff PRIVATE AUTOQC_MP_AUTODIFF_COMPILE=1
+      AUTOQC_FINITE_KERNELS_COMPILE=1 AUTOQC_ENZYME_COMPILE=1)
+    target_compile_options(autoqc_mp_autodiff PRIVATE
+      "-fpass-plugin=${AUTOQC_ENZYME_PLUGIN}" -Xclang=-load
+      "-Xclang=${AUTOQC_ENZYME_PLUGIN}" -mllvm=-enzyme-fast-math=false -ffp-contract=off
+      -Wall -Wextra -Wpedantic -Werror)
+    target_link_libraries(autoqc_mp_autodiff PUBLIC autoqc::autodiff)
+    target_include_directories(autoqc_mp_autodiff PRIVATE "${PROJECT_BINARY_DIR}/generated")
+    add_dependencies(autoqc_mp_autodiff autoqc_mp2_kernels)
+    install(TARGETS autoqc_mp_autodiff EXPORT autoqcCoreTargets)
+    set(autoqc_mp_autodiff_available ON)
+  endif()
+endif()
 option(AUTOQC_BUILD_SDK "Build the fluent facade, offline basis catalog and CLI" ON)
 if(AUTOQC_BUILD_SDK)
   find_package(Threads REQUIRED)
@@ -210,8 +285,58 @@ if(AUTOQC_BUILD_SDK)
   add_library(autoqc::sdk ALIAS autoqc_sdk)
   set_target_properties(autoqc_sdk PROPERTIES EXPORT_NAME sdk)
   add_dependencies(autoqc_sdk autoqc_catalog)
+  if(TARGET autoqc_mp2_kernels)
+    add_dependencies(autoqc_sdk autoqc_mp2_kernels)
+    add_dependencies(autoqc_sdk autoqc_mp_series_kernels)
+    set(mp_distributed_recipes "${PROJECT_BINARY_DIR}/generated/mp/distributed_kernels.hpp")
+    add_custom_command(OUTPUT "${mp_distributed_recipes}" "${mp_distributed_recipes}.cpp"
+      COMMAND ${CMAKE_COMMAND} -E make_directory "${PROJECT_BINARY_DIR}/generated/mp"
+      COMMAND $<TARGET_FILE:autoqc_wick_codegen> --mp-compact-order
+        ${autoqc_mp_series_order} MPDistributed "${mp_distributed_recipes}" --split
+      DEPENDS autoqc_wick_codegen src/mp/equations.hpp src/cc/equations.hpp src/wick/codegen.hpp
+      VERBATIM)
+    add_library(autoqc_mp_distributed_recipes STATIC "${mp_distributed_recipes}.cpp")
+    set_target_properties(autoqc_mp_distributed_recipes PROPERTIES
+      EXPORT_NAME mp_distributed_recipes POSITION_INDEPENDENT_CODE ON)
+    target_link_libraries(autoqc_mp_distributed_recipes PRIVATE autoqc::core)
+    add_dependencies(autoqc_sdk autoqc_mp_distributed_recipes)
+    target_link_libraries(autoqc_sdk INTERFACE autoqc_mp_distributed_recipes)
+    install(TARGETS autoqc_mp_distributed_recipes EXPORT autoqcCoreTargets)
+    install(FILES "${mp_distributed_recipes}" DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/mp)
+    function(autoqc_cc_distributed_recipe output ranks symbol)
+      add_custom_command(OUTPUT "${output}" "${output}.cpp"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${PROJECT_BINARY_DIR}/generated/cc"
+        COMMAND $<TARGET_FILE:autoqc_wick_codegen> --cc-compact-tile-ranks
+          "${ranks}" "${symbol}" "${output}" --split
+        DEPENDS autoqc_wick_codegen src/cc/equations.hpp src/wick/codegen.hpp
+        VERBATIM)
+    endfunction()
+    set(cc_distributed_recipes "${PROJECT_BINARY_DIR}/generated/cc/distributed_kernels.hpp")
+    set(cc_distributed_quadruples "${PROJECT_BINARY_DIR}/generated/cc/distributed_quadruples.hpp")
+    autoqc_cc_distributed_recipe("${cc_distributed_recipes}" "1,2,3" CCDistributed)
+    autoqc_cc_distributed_recipe("${cc_distributed_quadruples}" "1,2,3,4" CCDistributedQuadruples)
+    add_library(autoqc_cc_distributed_recipes STATIC "${cc_distributed_recipes}.cpp"
+      "${cc_distributed_quadruples}.cpp")
+    set_target_properties(autoqc_cc_distributed_recipes PROPERTIES
+      EXPORT_NAME cc_distributed_recipes POSITION_INDEPENDENT_CODE ON)
+    target_link_libraries(autoqc_cc_distributed_recipes PRIVATE autoqc::core)
+    add_dependencies(autoqc_sdk autoqc_cc_distributed_recipes)
+    target_link_libraries(autoqc_sdk INTERFACE autoqc_cc_distributed_recipes)
+    install(TARGETS autoqc_cc_distributed_recipes EXPORT autoqcCoreTargets)
+    install(FILES "${cc_distributed_recipes}" "${cc_distributed_quadruples}"
+      DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/cc)
+    add_dependencies(autoqc_sdk autoqc_cc_hierarchy_kernels)
+    install(FILES "${autoqc_cc_hierarchy_generated}" "${autoqc_cc_quadruples_generated}" ${autoqc_psa_generated}
+      DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/cc)
+    install(FILES "${autoqc_mp2_generated}" DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/mp)
+    install(FILES "${autoqc_mp_series_generated}" DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/mp)
+    install(FILES "${autoqc_cc_generated}" DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/cc)
+    install(FILES "${autoqc_orbital_generated}" DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/wick)
+  endif()
   target_link_libraries(autoqc_sdk INTERFACE autoqc::mole Threads::Threads)
-  if(AUTOQC_ENABLE_AUTODIFF)
+  if(TARGET autoqc_mp_autodiff)
+    target_link_libraries(autoqc_sdk INTERFACE autoqc::mp_autodiff)
+  elseif(AUTOQC_ENABLE_AUTODIFF)
     target_link_libraries(autoqc_sdk INTERFACE autoqc::autodiff)
   endif()
   target_include_directories(autoqc_sdk INTERFACE $<BUILD_INTERFACE:${PROJECT_BINARY_DIR}/generated>)
@@ -282,6 +407,32 @@ if(AUTOQC_ENABLE_STORAGE)
   if(HDF5_IS_PARALLEL)
     target_compile_definitions(autoqc_native INTERFACE AUTOQC_HDF5_PARALLEL=1)
   endif()
+endif()
+if(AUTOQC_ENABLE_BLOCK2)
+  if(NOT AUTOQC_ENABLE_NUMERICS)
+    message(FATAL_ERROR "The block2 DMRG component requires native numerics")
+  endif()
+  find_package(block2 CONFIG REQUIRED)
+  get_target_property(autoqc_block2_flags block2::block2 INTERFACE_COMPILE_OPTIONS)
+  foreach(flag _USE_DMRG _USE_SU2SZ _USE_SG _USE_COMPLEX)
+    if(NOT "-D${flag}" IN_LIST autoqc_block2_flags)
+      message(FATAL_ERROR "block2::block2 is missing ${flag}")
+    endif()
+  endforeach()
+  if((AUTOQC_ENABLE_MPI AND NOT "-D_HAS_MPI" IN_LIST autoqc_block2_flags) OR
+     (NOT AUTOQC_ENABLE_MPI AND "-D_HAS_MPI" IN_LIST autoqc_block2_flags))
+    message(FATAL_ERROR "The block2 and AutoQC MPI build options must agree")
+  endif()
+  add_library(autoqc_dmrg INTERFACE)
+  add_library(autoqc::dmrg ALIAS autoqc_dmrg)
+  set_target_properties(autoqc_dmrg PROPERTIES EXPORT_NAME dmrg)
+  target_include_directories(autoqc_dmrg SYSTEM INTERFACE
+    $<BUILD_INTERFACE:${block2_INCLUDE_DIR}>)
+  target_compile_definitions(autoqc_dmrg INTERFACE AUTOQC_USE_BLOCK2=1 _USE_GLOBAL_VARIABLE)
+  target_link_libraries(autoqc_dmrg INTERFACE autoqc::core autoqc::native block2::block2)
+  install(TARGETS autoqc_dmrg EXPORT autoqcDMRGTargets)
+  install(EXPORT autoqcDMRGTargets NAMESPACE autoqc::
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/autoqc)
 endif()
 if(AUTOQC_ENABLE_NUMERICS)
   if(AUTOQC_NUMERICS_BACKEND STREQUAL "MKL")
@@ -614,10 +765,11 @@ set(autoqc_utils_headers
   src/utils/allocator.hpp src/utils/ndarray.hpp src/utils/einsum.hpp
   src/utils/symmetry.hpp src/utils/point_group.hpp src/utils/double_group.hpp src/utils/group_action.hpp src/utils/symmetry_basis.hpp src/utils/ga.hpp src/utils/blas.hpp src/utils/simd.hpp
   src/utils/timer.hpp src/utils/resources.hpp src/utils/solver.hpp
-  src/utils/orthogonalization.hpp src/utils/linear_solver.hpp
-  src/utils/eigensolver.hpp src/utils/kramers.hpp src/utils/mixing.hpp src/utils/mixing_lbfgs.hpp src/utils/newton.hpp
+  src/utils/orthogonalization.hpp src/utils/linear_solver.hpp src/utils/ga_solver.hpp src/utils/linear_solver_storage.hpp
+  src/utils/eigensolver.hpp src/utils/ga_space.hpp src/utils/kramers.hpp src/utils/mixing.hpp src/utils/mixing_storage.hpp src/utils/mixing_lbfgs.hpp src/utils/newton.hpp
   src/utils/msg.hpp
   src/utils/autodiff.hpp
+  src/utils/einsum_response.hpp
   src/utils/lapack.hpp src/utils/memory_plan.hpp src/utils/threading.hpp src/utils/parallel.hpp src/utils/affinity.hpp
   src/utils/storage.hpp src/utils/scratch.hpp src/utils/checkpoint.hpp)
 set(autoqc_mol_headers
@@ -626,14 +778,32 @@ if(AUTOQC_BUILD_SDK)
   list(APPEND autoqc_mol_headers src/mol/selection.hpp)
 endif()
 install(FILES ${autoqc_utils_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/utils)
+set(autoqc_wick_headers src/wick/optimize.hpp src/wick/program.hpp src/wick/distributed.hpp src/wick/distributed_program.hpp src/wick/packed.hpp src/wick/contraction.hpp src/wick/scalar.hpp src/wick/wick.hpp src/wick/graph.hpp src/wick/codegen.hpp src/wick/reference.hpp src/wick/integrals.hpp src/wick/orbital.hpp src/wick/orbital_equations.hpp src/wick/oo.hpp)
+install(FILES ${autoqc_wick_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/wick)
+set(autoqc_cc_headers src/cc/quadruples.hpp src/cc/hierarchy_orbital.hpp src/cc/hierarchy.hpp src/cc/coupling.hpp src/cc/equations.hpp src/cc/cc.hpp src/cc/rocc.hpp src/cc/response.hpp src/cc/distributed_rocc.hpp src/cc/orbital.hpp src/cc/storage.hpp src/cc/checkpoint.hpp src/cc/distributed.hpp src/cc/distributed_ccsd.hpp src/cc/distributed_uccsd.hpp src/cc/distributed_hierarchy.hpp src/cc/distributed_coupling.hpp src/cc/distributed_psa.hpp src/cc/distributed_psa_response.hpp src/cc/uccsd_storage.hpp src/cc/molecular_distributed.hpp src/cc/distributed_orbital.hpp src/cc/iteration.hpp)
+list(APPEND autoqc_cc_headers src/cc/iteration_storage.hpp)
+install(FILES ${autoqc_cc_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/cc)
+set(autoqc_mp_headers src/mp/equations.hpp src/mp/mp.hpp src/mp/distributed.hpp src/mp/distributed_response.hpp src/mp/distributed_series.hpp src/mp/molecular_distributed.hpp src/mp/series.hpp src/mp/response.hpp src/mp/orbital.hpp src/mp/series_orbital.hpp src/mp/checkpoint.hpp)
+install(FILES ${autoqc_mp_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/mp)
 install(FILES src/hamiltonian.hpp src/wavefunction.hpp src/spaces.hpp src/method.hpp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc)
+install(FILES src/ci/fcisolver.hpp src/ci/integrals.hpp src/ci/sigma.hpp src/ci/rdm.hpp
+  src/ci/dmrg.hpp src/ci/casci.hpp
+  src/ci/space.hpp src/ci/abelian_space.hpp src/ci/relativistic.hpp src/ci/stp_space.hpp
+  src/ci/stp_sigma.hpp src/ci/spatial_space.hpp src/ci/double_group_space.hpp
+  src/ci/csf_space.hpp src/ci/csf_sigma.hpp src/ci/pair_storage.hpp
+  src/ci/checkpoint.hpp src/ci/relativistic_eri.hpp
+  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/ci)
 install(FILES examples/scf_composition.cpp examples/custom_one_body.cpp
   examples/x2c_composition.cpp
   examples/dirac_composition.cpp
   examples/frozen_x2c_composition.cpp
+  examples/fcisolver_h2.cpp
+  examples/fcisolver_x2c.cpp
+  examples/fcisolver_dirac.cpp
+  examples/fcisolver_odd_dirac.cpp
   DESTINATION ${CMAKE_INSTALL_DATADIR}/autoqc/examples)
 install(FILES ${autoqc_mol_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/mol)
-set(autoqc_ao2mo_headers src/ao2mo/factors.hpp src/ao2mo/plan.hpp src/ao2mo/kernels.hpp src/ao2mo/distributed.hpp src/ao2mo/relativistic.hpp src/ao2mo/gto.hpp src/ao2mo/storage.hpp)
+set(autoqc_ao2mo_headers src/ao2mo/factors.hpp src/ao2mo/plan.hpp src/ao2mo/kernels.hpp src/ao2mo/response.hpp src/ao2mo/distributed.hpp src/ao2mo/relativistic.hpp src/ao2mo/gto.hpp src/ao2mo/storage.hpp)
 install(FILES src/ao2mo.hpp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc)
 install(FILES ${autoqc_ao2mo_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/ao2mo)
 set(autoqc_scf_headers src/scf/openorbitaloptimizer.hpp src/scf/opentrustregion.hpp src/scf/x2csap.hpp src/scf/x2csnso.hpp src/scf/kdiis.hpp src/scf/qed_integrals.hpp src/scf/qed.hpp src/scf/x2cmp.hpp src/scf/x2ccorr.hpp src/scf/x2cmmf.hpp src/scf/x2chf.hpp src/scf/x2camf.hpp src/scf/atomic.hpp src/scf/rkb.hpp src/scf/krhf.hpp src/scf/iteration.hpp src/scf/guess.hpp src/scf/newton.hpp src/scf/response.hpp src/scf/soscf.hpp src/scf/x2c.hpp src/scf/jk.hpp src/scf/dirac.hpp src/scf/dhf.hpp src/scf/driver.hpp src/scf/rhf.hpp src/scf/uhf.hpp src/scf/rohf.hpp src/scf/ghf.hpp src/scf/checkpoint.hpp)
@@ -667,16 +837,16 @@ install(EXPORT autoqcCoreTargets NAMESPACE autoqc:: DESTINATION ${CMAKE_INSTALL_
 install(EXPORT autoqcNativeTargets NAMESPACE autoqc:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/autoqc)
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/autoqcConfig.cmake
   ${CMAKE_CURRENT_BINARY_DIR}/autoqcConfigVersion.cmake cmake/AutoqcNative.cmake
-  cmake/AutoqcBasis.cmake cmake/FindLibintx.cmake cmake/AutoqcNumerics.cmake
+  cmake/AutoqcBasis.cmake cmake/AutoqcWick.cmake cmake/FindLibintx.cmake cmake/AutoqcNumerics.cmake
   cmake/AutoqcMixingLBFGS.cmake cmake/AutoqcOpenTrustRegion.cmake cmake/AutoqcOpenOrbitalOptimizer.cmake
   DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/autoqc)
 
 # Identifies source/configuration content; not an ABI compatibility claim.
 set(autoqc_header_hashes)
-set(autoqc_sdk_sources ${autoqc_utils_headers} ${autoqc_mol_headers} ${autoqc_scf_headers} ${autoqc_orbitals_headers} ${autoqc_ao2mo_headers} src/ao2mo.hpp
+set(autoqc_sdk_sources ${autoqc_utils_headers} ${autoqc_mol_headers} ${autoqc_scf_headers} ${autoqc_orbitals_headers} ${autoqc_ao2mo_headers} ${autoqc_wick_headers} ${autoqc_mp_headers} ${autoqc_cc_headers} src/ao2mo.hpp
   src/hamiltonian.hpp src/wavefunction.hpp src/spaces.hpp src/method.hpp
-  cmake/AutoqcPrecompile.cmake.in
-  tools/basis_codegen.cpp cmake/AutoqcBasis.cmake cmake/AutoqcLibcint.cmake
+  cmake/AutoqcPrecompile.cmake.in cmake/autoqcConfig.cmake.in
+  tools/basis_codegen.cpp tools/wick_codegen.cpp cmake/AutoqcBasis.cmake cmake/AutoqcWick.cmake cmake/AutoqcLibcint.cmake
   cmake/FindLibintx.cmake cmake/AutoqcNumerics.cmake cmake/AutoqcMixingLBFGS.cmake cmake/AutoqcOpenTrustRegion.cmake cmake/AutoqcOpenOrbitalOptimizer.cmake cmake/AutoqcKramers.cmake)
 if(AUTOQC_RUNTIME_SIMD)
   list(APPEND autoqc_sdk_sources cmake/IsolateSimd.cmake)
@@ -691,9 +861,9 @@ foreach(header IN LISTS autoqc_sdk_sources)
   list(APPEND autoqc_header_hashes ${autoqc_header_sha256})
 endforeach()
 string(SHA256 autoqc_sdk_fingerprint
-  "${PROJECT_VERSION};precompiled-scf-${AUTOQC_BUILD_PRECOMPILED_SCF};pch-${AUTOQC_BUILD_PCH};xsimd-${xsimd_VERSION};runtime-simd-${AUTOQC_RUNTIME_SIMD};zquatev-${AUTOQC_ENABLE_ZQUATEV}-1c9249f554fc749e27ed510bf54e168db6d0277b;autodiff-${AUTOQC_ENABLE_AUTODIFF}-${autoqc_enzyme_hash};${autoqc_header_hashes};${CMAKE_CXX_COMPILER};${CMAKE_CXX_COMPILER_VERSION};${CMAKE_CXX_COMPILER_TARGET};${CMAKE_CXX_STANDARD};${CMAKE_CXX_FLAGS};${CMAKE_CXX_FLAGS_DEBUG};${CMAKE_CXX_FLAGS_RELEASE};${CMAKE_CXX_FLAGS_RELWITHDEBINFO};${CMAKE_SHARED_LINKER_FLAGS};${CMAKE_EXE_LINKER_FLAGS};${CMAKE_SYSTEM_NAME};${CMAKE_SYSTEM_PROCESSOR};${AUTOQC_BUILD_SDK};${AUTOQC_BUILD_CLI};${CMAKE_BUILD_TYPE};${AUTOQC_THREAD_BACKEND};${AUTOQC_ENABLE_MPI};${AUTOQC_ENABLE_STORAGE};${AUTOQC_REQUIRE_PARALLEL_HDF5};${HDF5_IS_PARALLEL};${AUTOQC_ENABLE_NUMERICS};${AUTOQC_NUMERICS_BACKEND};${autoqc_numerics_version};${AUTOQC_ENABLE_LIBCINT};${autoqc_libcint_hash};${AUTOQC_LIBCINT_ISA};${AUTOQC_ENABLE_MD};${autoqc_md_hash};${AUTOQC_MD_ISA};${MDGINT_BLAS_BACKEND};${autoqc_md_blas_version};${AUTOQC_ENABLE_LIBINTX};${Libintx_FINGERPRINT};${AUTOQC_LIBINTX_ISA};${AUTOQC_GTO_BACKEND};${AUTOQC_ENABLE_LIBINT2};${autoqc_libint2_hash};${AUTOQC_OPENBLAS_HAS_CONCURRENT_CALLS};${HDF5_VERSION};${MPI_CXX_VERSION}")
+  "${PROJECT_VERSION};mp-series-${autoqc_mp_series_order};precompiled-scf-${AUTOQC_BUILD_PRECOMPILED_SCF};pch-${AUTOQC_BUILD_PCH};xsimd-${xsimd_VERSION};runtime-simd-${AUTOQC_RUNTIME_SIMD};zquatev-${AUTOQC_ENABLE_ZQUATEV}-1c9249f554fc749e27ed510bf54e168db6d0277b;autodiff-${AUTOQC_ENABLE_AUTODIFF}-${autoqc_enzyme_hash}-strict-fp;mp2-autodiff-${autoqc_mp_autodiff_available};${autoqc_header_hashes};${CMAKE_CXX_COMPILER};${CMAKE_CXX_COMPILER_VERSION};${CMAKE_CXX_COMPILER_TARGET};${CMAKE_CXX_STANDARD};${CMAKE_CXX_FLAGS};${CMAKE_CXX_FLAGS_DEBUG};${CMAKE_CXX_FLAGS_RELEASE};${CMAKE_CXX_FLAGS_RELWITHDEBINFO};${CMAKE_SHARED_LINKER_FLAGS};${CMAKE_EXE_LINKER_FLAGS};${CMAKE_SYSTEM_NAME};${CMAKE_SYSTEM_PROCESSOR};${AUTOQC_BUILD_SDK};${AUTOQC_BUILD_CLI};${CMAKE_BUILD_TYPE};${AUTOQC_THREAD_BACKEND};${AUTOQC_ENABLE_MPI};${AUTOQC_ENABLE_STORAGE};${AUTOQC_REQUIRE_PARALLEL_HDF5};${HDF5_IS_PARALLEL};${AUTOQC_ENABLE_NUMERICS};${AUTOQC_NUMERICS_BACKEND};${autoqc_numerics_version};${AUTOQC_ENABLE_LIBCINT};${autoqc_libcint_hash};${AUTOQC_LIBCINT_ISA};${AUTOQC_ENABLE_MD};${autoqc_md_hash};${AUTOQC_MD_ISA};${MDGINT_BLAS_BACKEND};${autoqc_md_blas_version};${AUTOQC_ENABLE_LIBINTX};${Libintx_FINGERPRINT};${AUTOQC_LIBINTX_ISA};${AUTOQC_GTO_BACKEND};${AUTOQC_ENABLE_LIBINT2};${autoqc_libint2_hash};${AUTOQC_OPENBLAS_HAS_CONCURRENT_CALLS};${HDF5_VERSION};${MPI_CXX_VERSION}")
 file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/autoqc-build-info.txt
-  "autoqc=${PROJECT_VERSION}\nfingerprint=${autoqc_sdk_fingerprint}\nsimd=xsimd\nxsimd_version=${xsimd_VERSION}\nruntime_simd=${AUTOQC_RUNTIME_SIMD}\nzquatev=${AUTOQC_ENABLE_ZQUATEV}\nzquatev_revision=1c9249f554fc749e27ed510bf54e168db6d0277b\nautodiff=${AUTOQC_ENABLE_AUTODIFF}\nenzyme_plugin_sha256=${autoqc_enzyme_hash}\nallocator=System, explicit Allocator value API\ncompiler=${CMAKE_CXX_COMPILER}\ncompiler_version=${CMAKE_CXX_COMPILER_VERSION}\nbuild_type=${CMAKE_BUILD_TYPE}\nthread_backend=${AUTOQC_THREAD_BACKEND}\nmpi=${AUTOQC_ENABLE_MPI}\nhdf5=${AUTOQC_ENABLE_STORAGE}\nnumerics=${AUTOQC_ENABLE_NUMERICS}\nnumerics_backend=${AUTOQC_NUMERICS_BACKEND}\nnumerics_version=${autoqc_numerics_version}\nopenblas_concurrent_query=${AUTOQC_OPENBLAS_HAS_CONCURRENT_CALLS}\nhdf5_version=${HDF5_VERSION}\nhdf5_parallel=${HDF5_IS_PARALLEL}\nrequire_parallel_hdf5=${AUTOQC_REQUIRE_PARALLEL_HDF5}\nlibcint=${AUTOQC_ENABLE_LIBCINT}\nlibcint_revision=${autoqc_libcint_revision}\nlibcint_source_config_sha256=${autoqc_libcint_hash}\nlibcint_isa=${AUTOQC_LIBCINT_ISA}\nmpi_standard_version=${MPI_CXX_VERSION}\n")
+  "autoqc=${PROJECT_VERSION}\nfingerprint=${autoqc_sdk_fingerprint}\nsimd=xsimd\nxsimd_version=${xsimd_VERSION}\nruntime_simd=${AUTOQC_RUNTIME_SIMD}\nzquatev=${AUTOQC_ENABLE_ZQUATEV}\nzquatev_revision=1c9249f554fc749e27ed510bf54e168db6d0277b\nautodiff=${AUTOQC_ENABLE_AUTODIFF}\nmp2_autodiff=${autoqc_mp_autodiff_available}\nenzyme_plugin_sha256=${autoqc_enzyme_hash}\nenzyme_fast_math=OFF\nallocator=System, explicit Allocator value API\ncompiler=${CMAKE_CXX_COMPILER}\ncompiler_version=${CMAKE_CXX_COMPILER_VERSION}\nbuild_type=${CMAKE_BUILD_TYPE}\nthread_backend=${AUTOQC_THREAD_BACKEND}\nmpi=${AUTOQC_ENABLE_MPI}\nhdf5=${AUTOQC_ENABLE_STORAGE}\nnumerics=${AUTOQC_ENABLE_NUMERICS}\nnumerics_backend=${AUTOQC_NUMERICS_BACKEND}\nnumerics_version=${autoqc_numerics_version}\nopenblas_concurrent_query=${AUTOQC_OPENBLAS_HAS_CONCURRENT_CALLS}\nhdf5_version=${HDF5_VERSION}\nhdf5_parallel=${HDF5_IS_PARALLEL}\nrequire_parallel_hdf5=${AUTOQC_REQUIRE_PARALLEL_HDF5}\nlibcint=${AUTOQC_ENABLE_LIBCINT}\nlibcint_revision=${autoqc_libcint_revision}\nlibcint_source_config_sha256=${autoqc_libcint_hash}\nlibcint_isa=${AUTOQC_LIBCINT_ISA}\nmpi_standard_version=${MPI_CXX_VERSION}\n")
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/autoqc-build-info.txt DESTINATION ${CMAKE_INSTALL_DATADIR}/autoqc)
 
 configure_file(cmake/AutoqcPrecompile.cmake.in AutoqcPrecompile.cmake @ONLY)

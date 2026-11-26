@@ -4,12 +4,16 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
 #include <span>
+#include <type_traits>
+#include <utility>
+#include <variant>
 
 #include "ao2mo/factors.hpp"
 #include "ao2mo/kernels.hpp"
@@ -24,6 +28,7 @@
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
+#include "utils/solver.hpp"
 #include "utils/threading.hpp"
 #include "utils/timer.hpp"
 
@@ -217,29 +222,48 @@ void MatchAO2MORequest(ExecutionContext& context, AO2MODataVersion source,
     ArrayRequire(source.revision != 0, ArrayErrorCode::kLayout);
     request.Validate(frames);
   });
-  const auto match_version = [&](AO2MODataVersion version) {
-    std::array<std::uint64_t, 1 + sizeof(BasisDigest)> words{};
-    words[0] = version.revision;
-    for (std::size_t i = 0; i < version.identity.size(); ++i) {
-      words[i + 1] = version.identity[i];
+  constexpr std::size_t version_words = 1 + sizeof(BasisDigest) / 8;
+  static_assert(sizeof(BasisDigest) % 8 == 0);
+  std::array<std::uint64_t, version_words + 4 * (2 * version_words + 8)> header;
+  auto word = header.begin();
+  const auto append_version = [&](const AO2MODataVersion& version) {
+    *word++ = version.revision;
+    for (std::size_t i = 0; i < version.identity.size(); i += 8) {
+      std::uint64_t packed = 0;
+      for (std::size_t j = 0; j < 8; ++j) {
+        packed = (packed << 8) | version.identity[i + j];
+      }
+      *word++ = packed;
     }
-    context.MatchWords(words);
   };
-  match_version(source);
+  append_version(source);
   std::apply(
       [&](const auto&... slot) {
-        const auto match = [&](const auto& selection) {
+        const auto append = [&](const auto& selection) {
           using T = typename decltype(selection.coefficients)::ValueType;
-          match_version({selection.frame.identity, 1});
-          match_version(selection.version);
-          context.MatchWords(std::array<std::uint64_t, 8>{
-              std::same_as<T, double> ? 0U : 1U,
-              static_cast<std::uint64_t>(selection.frame.representation),
-              static_cast<std::uint64_t>(selection.frame.layout),
-              std::bit_cast<std::uint64_t>(
-                  selection.frame.small_component_scale),
-              selection.frame.dimension, selection.coefficients.shape()[1],
-              selection.columns.size(), selection.channel});
+          append_version({selection.frame.identity, 1});
+          append_version(selection.version);
+          word = std::ranges::copy(
+                     std::array<std::uint64_t, 8>{
+                         std::same_as<T, double> ? 0U : 1U,
+                         static_cast<std::uint64_t>(
+                             selection.frame.representation),
+                         static_cast<std::uint64_t>(selection.frame.layout),
+                         std::bit_cast<std::uint64_t>(
+                             selection.frame.small_component_scale),
+                         selection.frame.dimension,
+                         selection.coefficients.shape()[1],
+                         selection.columns.size(), selection.channel},
+                     word)
+                     .out;
+        };
+        (append(slot), ...);
+      },
+      request.coefficients);
+  context.MatchWords(header);
+  std::apply(
+      [&](const auto&... slot) {
+        const auto match_columns = [&](const auto& selection) {
           std::array<std::uint64_t, 64> columns{};
           for (std::size_t begin = 0; begin < selection.columns.size();) {
             const auto count =
@@ -250,7 +274,7 @@ void MatchAO2MORequest(ExecutionContext& context, AO2MODataVersion source,
             begin += count;
           }
         };
-        (match(slot), ...);
+        (match_columns(slot), ...);
       },
       request.coefficients);
 }
@@ -381,23 +405,20 @@ struct AO2MOHalfRelayReport {
   double produce_seconds = 0, transfer_seconds = 0, consume_seconds = 0;
   double sync_seconds = 0, wall_seconds = 0;
   bool complete = false;
+  std::size_t get_calls = 0, mpi_get_flushes = 0;
 };
 
-// Bounded relay [MO rows, ranks*panel columns], with cyclic row-tile owners.
-// Produce(ao_begin, panel) fills all valid columns; Consume(global_row,
-// compact_local_row, ao_begin, block) consumes a borrowed owner block locally.
-// Callbacks must not enter shared collectives or retain borrowed views. A
-// consumer may perform RankLocal dataset writes, not collective file lifecycle.
-// Only successful return publishes this generation; failure invalidates it.
-template <AO2MOScalar T, class Produce, class Consume>
-AO2MOHalfRelayReport RelayAO2MOHalfInto(
+enum class AO2MOHalfRelayDirection : std::uint8_t { kForward, kAdjoint };
+
+template <AO2MOHalfRelayDirection direction, AO2MOScalar T, class Produce,
+          class Consume>
+AO2MOHalfRelayReport AO2MOHalfRelay(
     ExecutionContext& context, GlobalArrayView<T, 2> relay,
     std::size_t ao_columns, NDArray<T, 2> panel, std::span<T> transfer,
     std::uint64_t generation, Produce&& produce, Consume&& consume,
     std::size_t byte_limit = kMaxAllocation,
     std::span<const std::size_t> boundaries = {}) {
-  std::size_t rows = 0, width = 0, stripe = 0, local_rows = 0,
-              fragment_width = 0;
+  std::size_t rows = 0, width = 0, stripe = 0, local_rows = 0;
   context.Validate([&] {
     ArrayRequire(relay.IsBound() && &relay.Descriptor().Context() == &context &&
                      generation != 0,
@@ -431,11 +452,10 @@ AO2MOHalfRelayReport RelayAO2MOHalfInto(
                      ArrayErrorCode::kBounds);
       }
     }
-    fragment_width =
-        std::min({transfer.size(), context.Policy().transfer_bytes / sizeof(T),
-                  static_cast<std::size_t>(std::numeric_limits<int>::max())});
-    ArrayRequire(rows == 0 || ao_columns == 0 || fragment_width > 0,
-                 ArrayErrorCode::kWorkspace);
+    ArrayRequire(
+        rows == 0 || ao_columns == 0 ||
+            (!transfer.empty() && context.Policy().transfer_bytes >= sizeof(T)),
+        ArrayErrorCode::kWorkspace);
     const auto bytes = ArraySizeAdd(
         ArraySizeAdd(panel.Storage().size_bytes(), transfer.size_bytes()),
         ArraySizeAdd(layout.LocalBytes(), layout.MetadataBytes()));
@@ -446,9 +466,10 @@ AO2MOHalfRelayReport RelayAO2MOHalfInto(
           ArraySizeAdd(local_rows, layout.TileShape(layout.LocalTileId(t))[0]);
     }
   });
-  context.MatchWords(
-      std::array<std::uint64_t, 6>{relay.Descriptor().Identity(), generation,
-                                   rows, width, ao_columns, boundaries.size()});
+  constexpr bool adjoint = direction == AO2MOHalfRelayDirection::kAdjoint;
+  context.MatchWords(std::array<std::uint64_t, 7>{
+      relay.Descriptor().Identity(), generation, rows, width, ao_columns,
+      boundaries.size(), static_cast<std::uint64_t>(direction)});
   if (!boundaries.empty()) {
     context.Match(boundaries, 0x414f504e, 0);
   }
@@ -489,76 +510,104 @@ AO2MOHalfRelayReport RelayAO2MOHalfInto(
       const NDArray<T, 2> valid(panel.Storage(), {rows, count},
                                 {panel.strides()[0], panel.strides()[1]},
                                 panel.Origin());
+      const auto owners = [&] {
+        std::size_t compact_row = 0;
+        for (std::size_t t = 0; t < layout.LocalTileCount(); ++t) {
+          const auto id = layout.LocalTileId(t);
+          const auto row = layout.TileOrigin(id)[0];
+          const auto lease = [&] {
+            if constexpr (adjoint) {
+              return relay.WriteLocalTile(id);
+            } else {
+              return relay.LocalTile(id);
+            }
+          }();
+          const auto tile = lease.View();
+          for (std::size_t rank = 0; rank < ranks; ++rank) {
+            const auto [first, size] = range(round, rank);
+            if (size == 0) {
+              continue;
+            }
+            const auto column = rank * width;
+            const NDArray<std::conditional_t<adjoint, T, const T>, 2> block(
+                tile.Storage(), {tile.shape()[0], size},
+                {tile.strides()[0], tile.strides()[1]}, tile.Origin() + column);
+            if constexpr (adjoint) {
+              produce(row, compact_row, first, block);
+            } else {
+              consume(row, compact_row, first, block);
+            }
+          }
+          compact_row += tile.shape()[0];
+        }
+      };
+      const auto synchronize = [&] {
+        const Timer<> timer;
+        relay.Sync();
+        report.sync_seconds += timer.Elapsed().wall;
+      };
       CollectivePhase(context, [&] {
-        if (count != 0) {
+        if constexpr (adjoint) {
+          const Timer<> timer;
+          owners();
+          report.produce_seconds += timer.Elapsed().wall;
+        } else if (count != 0) {
           const Timer<> timer;
           produce(begin, valid);
           report.produce_seconds += timer.Elapsed().wall;
         }
       });
-      bool put_ok = true;
+      if constexpr (adjoint) {
+        synchronize();
+      }
+      bool transfer_ok = true;
       auto code = ArrayErrorCode::kBackend;
       try {
         if (count != 0) {
           const Timer<> timer;
           const std::array<std::size_t, 2> origin{0, slot};
-          relay.PutFrom(origin, valid.AsConst(), transfer);
+          GlobalArrayTransferCounts transferred;
+          if constexpr (adjoint) {
+            transferred =
+                relay.template TransferRows<true>(origin, valid, transfer);
+            ++report.get_calls;
+            report.mpi_get_flushes += transferred.flushes;
+          } else {
+            transferred = relay.template TransferRows<false>(
+                origin, valid.AsConst(), transfer);
+            ++report.put_calls;
+            report.mpi_put_flushes += transferred.flushes;
+          }
+          report.transfer_fragments += transferred.fragments;
           report.transfer_seconds += timer.Elapsed().wall;
-          ++report.put_calls;
           const auto bytes = rows * count * sizeof(T);
           const auto local = local_rows * count * sizeof(T);
           report.logical_bytes += bytes;
           report.local_bytes += local;
           report.remote_bytes += bytes - local;
-          const auto fragments =
-              rows * (count / fragment_width + (count % fragment_width != 0));
-          report.transfer_fragments += fragments;
-          if (context.Size() > 1) {
-            report.mpi_put_flushes += fragments;
-          }
         }
       } catch (const ArrayError& error) {
-        put_ok = false;
+        transfer_ok = false;
         code = error.Code();
       } catch (...) {
-        put_ok = false;
+        transfer_ok = false;
       }
-      {
-        const Timer<> timer;
-        relay.Sync();
-        report.sync_seconds += timer.Elapsed().wall;
+      if constexpr (!adjoint) {
+        synchronize();
       }
-      context.Require(put_ok, code);
+      context.Require(transfer_ok, code);
       context.Validate([&] {
         const Timer<> timer;
-        std::size_t compact_row = 0;
-        for (std::size_t t = 0; t < layout.LocalTileCount(); ++t) {
-          const auto id = layout.LocalTileId(t);
-          const auto row = layout.TileOrigin(id)[0];
-          const auto lease = relay.LocalTile(id);
-          const auto tile = lease.View();
-          for (std::size_t producer = 0;
-               producer < static_cast<std::size_t>(context.Size());
-               ++producer) {
-            const auto column = producer * width;
-            const auto [first, size] = range(round, producer);
-            if (size == 0) {
-              continue;
-            }
-            const NDArray<const T, 2> block(
-                tile.Storage(), {tile.shape()[0], size},
-                {tile.strides()[0], tile.strides()[1]}, tile.Origin() + column);
-            consume(row, compact_row, first, block);
+        if constexpr (adjoint) {
+          if (count != 0) {
+            consume(begin, valid.AsConst());
           }
-          compact_row += tile.shape()[0];
+        } else {
+          owners();
         }
         report.consume_seconds += timer.Elapsed().wall;
       });
-      {
-        const Timer<> timer;
-        relay.Sync();
-        report.sync_seconds += timer.Elapsed().wall;
-      }
+      synchronize();
       ++report.rounds;
     }
   } catch (...) {
@@ -569,6 +618,38 @@ AO2MOHalfRelayReport RelayAO2MOHalfInto(
   report.complete = true;
   report.wall_seconds = total.Elapsed().wall;
   return report;
+}
+
+// Bounded relay [MO rows, ranks*panel columns], with cyclic row-tile owners.
+// Produce(ao_begin, panel) fills all valid columns; Consume(global_row,
+// compact_local_row, ao_begin, block) consumes a borrowed owner block locally.
+// Callbacks cannot enter shared collectives or retain borrowed views. Failure
+// invalidates the generation.
+template <AO2MOScalar T, class Produce, class Consume>
+AO2MOHalfRelayReport RelayAO2MOHalfInto(
+    ExecutionContext& context, GlobalArrayView<T, 2> relay,
+    std::size_t ao_columns, NDArray<T, 2> panel, std::span<T> transfer,
+    std::uint64_t generation, Produce&& produce, Consume&& consume,
+    std::size_t byte_limit = kMaxAllocation,
+    std::span<const std::size_t> boundaries = {}) {
+  return AO2MOHalfRelay<AO2MOHalfRelayDirection::kForward>(
+      context, relay, ao_columns, panel, transfer, generation, produce, consume,
+      byte_limit, boundaries);
+}
+
+// Adjoint of the owner relay under the real inner product. The MO owner
+// supplies each block once, already summed over its local consumers. The
+// original AO producer receives the corresponding panel with values unchanged.
+template <AO2MOScalar T, class Produce, class Consume>
+AO2MOHalfRelayReport RelayAO2MOHalfAdjointInto(
+    ExecutionContext& context, GlobalArrayView<T, 2> relay,
+    std::size_t ao_columns, NDArray<T, 2> panel, std::span<T> transfer,
+    std::uint64_t generation, Produce&& produce, Consume&& consume,
+    std::size_t byte_limit = kMaxAllocation,
+    std::span<const std::size_t> boundaries = {}) {
+  return AO2MOHalfRelay<AO2MOHalfRelayDirection::kAdjoint>(
+      context, relay, ao_columns, panel, transfer, generation, produce, consume,
+      byte_limit, boundaries);
 }
 
 // Prepared streaming executor. Coefficients are owned snapshots; source
@@ -835,6 +916,517 @@ class AO2MOStreamWorkspace {
   std::optional<GlobalArray<T, 2>> relay_;
   Buffer<T> panels_, half_;
 };
+
+// Convert a completed spin-stacked Coulomb panel into antisymmetric MO
+// tiles (pq||rs). Every transform owner publishes only its designated rows.
+template <LapackScalar T>
+static void PublishAntisymmetricAO2MOTiles(
+    std::array<std::optional<GlobalArray<T, 4>>, 16>& fields, std::size_t no,
+    std::size_t n, std::size_t width, std::size_t first, std::size_t q0,
+    std::size_t s0, NDArray<const T, 3> block, T scale, std::span<T> stage,
+    std::span<T> tile) {
+  const auto rows = block.shape()[0], nq = block.shape()[1],
+             ns = block.shape()[2];
+  ArrayRequire(first % n == 0 && rows % n == 0, ArrayErrorCode::kLayout);
+  const NDArray<T, 3> panel(stage, {rows, nq, n});
+  CopyInto(block, panel.SliceAxis(2, NDArraySlice::Range(s0, s0 + ns)));
+  if (s0 + ns != n) {
+    return;
+  }
+  const auto domain_index = [&](std::size_t i) { return i < no ? i : i - no; };
+  const auto tail = [&](std::size_t i) {
+    return std::min(width - domain_index(i) % width, (i < no ? no : n) - i);
+  };
+  const auto first_p = first / n, last_p = first_p + rows / n;
+  const auto g = panel.AsConst();
+  for (std::size_t p = first_p; p < last_p;) {
+    const auto np = std::min(tail(p), last_p - p);
+    for (std::size_t q = q0; q < q0 + nq;) {
+      const auto count_q = std::min(tail(q), q0 + nq - q);
+      for (std::size_t r = 0; r < n; r += tail(r)) {
+        for (std::size_t s = 0; s < n; s += tail(s)) {
+          const auto mask = (p >= no ? 1U : 0U) | (q >= no ? 2U : 0U) |
+                            (r >= no ? 4U : 0U) | (s >= no ? 8U : 0U);
+          const auto out = fields[mask]->Handle();
+          const auto id = out.Descriptor().TileId(
+              {domain_index(p) / width, domain_index(q) / width,
+               domain_index(r) / width, domain_index(s) / width});
+          const auto extents = out.Descriptor().TileShape(id);
+          const auto p_offset = domain_index(p) % width;
+          const auto q_offset = domain_index(q) % width;
+          // A partial q interval is contiguous only within one p plane.
+          const auto step = count_q == extents[1] ? np : 1UZ;
+          for (std::size_t i = 0; i < np; i += step) {
+            std::size_t at = 0;
+            for (std::size_t j = 0; j < step; ++j) {
+              const auto row = (p + i + j - first_p) * n;
+              for (std::size_t k = 0; k < count_q; ++k) {
+                for (std::size_t l = r; l < r + extents[2]; ++l) {
+                  for (std::size_t m = s; m < s + extents[3]; ++m) {
+                    tile[at++] = p + i + j == q + k || l == m
+                                     ? T{}
+                                     : scale * (g.At({row + l, q + k - q0, m}) -
+                                                g.At({row + m, q + k - q0, l}));
+                  }
+                }
+              }
+            }
+            const auto offset = ((p_offset + i) * extents[1] + q_offset) *
+                                extents[2] * extents[3];
+            out.PutTileRangeFrom(id, offset, tile.first(at));
+          }
+        }
+      }
+      q += count_q;
+    }
+    p += np;
+  }
+}
+
+template <std::size_t rank, LapackScalar T, class Consume>
+static void WithDistributedMOTile(GlobalArrayView<const T, rank> view,
+                                  const std::array<std::size_t, rank>& at,
+                                  std::span<T> panel, Consume&& consume) {
+  const auto& layout = view.Descriptor();
+  const auto id = layout.TileId(at);
+  if (layout.IsLocal(id)) {
+    const auto tile = view.LocalTile(id);
+    consume(tile.View());
+  } else {
+    const auto shape = layout.TileShape(id);
+    const auto values = panel.first(ArrayProduct(shape));
+    view.ReadTileInto(id, values);
+    consume(NDArray<const T, rank>(values, shape));
+  }
+}
+
+// Spin-orbital antisymmetrized fields, with occupied/virtual mask in increasing
+// axis order. K = C† S dC is anti-Hermitian in the current orthonormal MO
+// frame. Inputs are published; each output tile is assigned by its owner.
+template <LapackScalar T>
+static T DistributedMOFieldsJvpInto(ExecutionContext& context, const auto& one,
+                                    const auto& two, auto& one_direction,
+                                    auto& two_direction, std::size_t occupied,
+                                    std::size_t width,
+                                    NDArray<const T, 2> rotation,
+                                    std::span<T> panel) {
+  const auto m = rotation.shape()[0];
+  const std::array domains{occupied, m >= occupied ? m - occupied : 0};
+  std::array<std::uint64_t, 44> words{0x4d4f464a5650ULL, occupied, m, width};
+  context.Validate([&] {
+    ArrayRequire(width && occupied <= m && rotation.shape()[1] == m,
+                 ArrayErrorCode::kLayout);
+    if (context.Size() > 1) {
+      ArrayRequire(
+          panel.size() >= ArrayProduct(std::array{width, width, width, width}),
+          ArrayErrorCode::kWorkspace);
+    }
+    ArrayCheckScratch(panel, rotation);
+    std::uint64_t hash = 14695981039346656037ULL;
+    double scale = 0., defect = 0.;
+    for (std::size_t p = 0; p < m; ++p) {
+      for (std::size_t q = 0; q < m; ++q) {
+        const auto value = rotation.At({p, q});
+        ArrayRequire(SolverFinite(value), ArrayErrorCode::kNumeric);
+        scale = std::max(scale, std::abs(value));
+        defect = std::max(
+            defect, std::abs(value + ArrayConjugate(rotation.At({q, p}))));
+        for (const auto word : GlobalArrayScalarWords(value)) {
+          hash = (hash ^ word) * 1099511628211ULL;
+        }
+      }
+    }
+    ArrayRequire(defect <= 1e-11 * std::max(1., scale),
+                 ArrayErrorCode::kNumeric);
+    std::array<std::span<const std::byte>, 20> reads{}, writes{};
+    const auto check = [&]<std::size_t rank>(GlobalArrayView<const T, rank> src,
+                                             GlobalArrayView<T, rank> dst,
+                                             std::size_t slot) {
+      const auto& source = src.Descriptor();
+      const auto& target = dst.Descriptor();
+      ArrayRequire(
+          &source.Context() == &context && &target.Context() == &context &&
+              source.State() == GlobalArrayState::kComplete &&
+              target.State() == GlobalArrayState::kComplete &&
+              source.HasPayload() && target.HasPayload() &&
+              !src.IsConjugated() && !target.RemoteAccessOpen() &&
+              source.Distribution() != GlobalArrayDistribution::kReplicated &&
+              (context.Size() == 1 || source.RemoteAccessOpen()),
+          ArrayErrorCode::kLayout);
+      GlobalArrayMatchLayout(dst, src);
+      const auto mask = rank == 2 ? slot : slot - 4;
+      for (std::size_t axis = 0; axis < rank; ++axis) {
+        const auto extent = domains[(mask >> axis) & 1];
+        ArrayRequire(source.Shape()[axis] == extent, ArrayErrorCode::kShape);
+        const auto edges = source.Boundaries(axis);
+        for (std::size_t k = 1; k < edges.size(); ++k) {
+          ArrayRequire(
+              edges[k] - edges[k - 1] == std::min(width, extent - edges[k - 1]),
+              ArrayErrorCode::kLayout);
+        }
+      }
+      source.CheckScratch(std::as_bytes(panel));
+      target.CheckScratch(std::as_bytes(panel));
+      target.CheckScratch(std::as_bytes(rotation.Storage()));
+      reads[slot] = std::as_bytes(source.LocalStorage());
+      writes[slot] = std::as_bytes(target.LocalStorage());
+      words[4 + slot] = source.Identity();
+      words[24 + slot] = target.Identity();
+    };
+    for (std::size_t i = 0; i < 4; ++i) {
+      check(one[i]->Handle(), one_direction[i]->Handle(), i);
+    }
+    for (std::size_t i = 0; i < 16; ++i) {
+      check(two[i]->Handle(), two_direction[i]->Handle(), i + 4);
+    }
+    words[0] ^= hash;
+    const auto disjoint = [](auto a, auto b) {
+      return !ArrayRangesOverlap(a.data(), a.size_bytes(), b.data(),
+                                 b.size_bytes());
+    };
+    for (std::size_t i = 0; i < writes.size(); ++i) {
+      for (std::size_t j = 0; j < reads.size(); ++j) {
+        ArrayRequire(
+            words[24 + i] != words[4 + j] && disjoint(writes[i], reads[j]),
+            ArrayErrorCode::kAliasing);
+      }
+      for (std::size_t j = 0; j < i; ++j) {
+        ArrayRequire(
+            words[24 + i] != words[24 + j] && disjoint(writes[i], writes[j]),
+            ArrayErrorCode::kAliasing);
+      }
+    }
+  });
+  context.MatchWords(words);
+
+  double trace = 0.;
+  CollectivePhase(context, [&] {
+    const auto visit = [&]<std::size_t rank>(const auto& fields,
+                                             GlobalArrayView<T, rank> out,
+                                             std::size_t mask) {
+      const auto& layout = out.Descriptor();
+      for (std::size_t l = 0; l < layout.LocalTileCount(); ++l) {
+        const auto id = layout.LocalTileId(l);
+        auto at = layout.Coordinates(id);
+        const auto origin = layout.TileOrigin(id);
+        const auto lease = out.WriteLocalTile(id);
+        const auto tile = lease.View();
+        std::ranges::fill(tile.Storage(), T{});
+        for (std::size_t axis = 0; axis < rank; ++axis) {
+          const auto bit = 1UZ << axis;
+          const auto p0 = origin[axis] + ((mask & bit) ? occupied : 0);
+          const auto p_extent = tile.shape()[axis];
+          const auto stride = static_cast<std::size_t>(tile.strides()[axis]);
+          const auto blocks = tile.Size() / (p_extent * stride);
+          const auto saved = at[axis];
+          for (std::size_t spin = 0; spin < domains.size(); ++spin) {
+            const auto from = (mask & ~bit) | (spin << axis);
+            for (std::size_t base = 0; base < domains[spin]; base += width) {
+              const auto q0 = base + (spin ? occupied : 0);
+              const auto q_extent = std::min(width, domains[spin] - base);
+              bool active = false;
+              for (std::size_t p = 0; p < p_extent; ++p) {
+                for (std::size_t q = 0; q < q_extent; ++q) {
+                  active |= rotation.At({q0 + q, p0 + p}) != T{};
+                }
+              }
+              if (!active) {
+                continue;
+              }
+              at[axis] = base / width;
+              WithDistributedMOTile(
+                  fields[from]->Handle(), at, panel, [&](auto value) {
+                    for (std::size_t p = 0; p < p_extent; ++p) {
+                      for (std::size_t q = 0; q < q_extent; ++q) {
+                        auto factor = rotation.At({q0 + q, p0 + p});
+                        if (axis < rank / 2) {
+                          factor = ArrayConjugate(factor);
+                        }
+                        if (factor != T{}) {
+                          for (std::size_t b = 0; b < blocks; ++b) {
+                            auto* destination =
+                                tile.data() + (b * p_extent + p) * stride;
+                            const auto* source =
+                                value.data() + (b * q_extent + q) * stride;
+                            for (std::size_t k = 0; k < stride; ++k) {
+                              destination[k] += factor * source[k];
+                            }
+                          }
+                        }
+                      }
+                    }
+                  });
+            }
+          }
+          at[axis] = saved;
+        }
+        if constexpr (rank == 2) {
+          const auto fixed = (mask & 1UZ) | ((mask & 2UZ) << 1);
+          // Physical Fock also changes through dD_ai=K_ai, dD_ia=conj(K_ai).
+          for (std::size_t i = 0; i < domains[0]; i += width) {
+            for (std::size_t a = 0; a < domains[1]; a += width) {
+              for (const bool transpose : {false, true}) {
+                const auto r = transpose ? a : i, s = transpose ? i : a;
+                WithDistributedMOTile(
+                    two[fixed | (transpose ? 2UZ : 8UZ)]->Handle(),
+                    std::array{at[0], r / width, at[1], s / width}, panel,
+                    [&](auto value) {
+                      for (std::size_t p = 0; p < tile.shape()[0]; ++p) {
+                        for (std::size_t q = 0; q < tile.shape()[1]; ++q) {
+                          for (std::size_t b = 0; b < value.shape()[1]; ++b) {
+                            for (std::size_t d = 0; d < value.shape()[3]; ++d) {
+                              const auto factor =
+                                  transpose
+                                      ? ArrayConjugate(rotation.At(
+                                            {occupied + a + b, i + d}))
+                                      : rotation.At({occupied + a + d, i + b});
+                              tile.At({p, q}) +=
+                                  value.At({p, b, q, d}) * factor;
+                            }
+                          }
+                        }
+                      }
+                    });
+              }
+            }
+          }
+          if (mask == 1) {
+            const auto primal = one[1]->Handle().LocalTile(id);
+            const auto fock = primal.View();
+            for (std::size_t a = 0; a < tile.shape()[0]; ++a) {
+              for (std::size_t i = 0; i < tile.shape()[1]; ++i) {
+                trace +=
+                    2 *
+                    std::real(fock.At({a, i}) *
+                              ArrayConjugate(rotation.At(
+                                  {occupied + origin[0] + a, origin[1] + i})));
+              }
+            }
+          }
+        }
+        ArrayRequire(
+            std::ranges::all_of(tile.Storage(),
+                                [](T value) { return SolverFinite(value); }),
+            ArrayErrorCode::kNumeric);
+      }
+    };
+    for (std::size_t i = 0; i < 16; ++i) {
+      visit(two, two_direction[i]->Handle(), i);
+    }
+    for (std::size_t i = 0; i < 4; ++i) {
+      visit(one, one_direction[i]->Handle(), i);
+    }
+  });
+  return T(context.Sum(trace));
+}
+
+// Pull physical Fock, two-electron fields and the reference determinant
+// back through K[a,i]=z in the active MO basis, including the Fock density
+// response. Shared collinear modes map each spin orbital to (spin, spatial).
+template <bool restricted, LapackScalar T, bool shared = false>
+static void DistributedMOOrbitalGradient(
+    ExecutionContext& context, const auto& one, const auto& two,
+    const auto& gradients, std::size_t width, NDArray<T, 2> output,
+    std::span<T> panel, T reference_seed = T{1},
+    std::span<const std::array<std::size_t, 2>> shared_modes = {},
+    std::array<std::size_t, 3> shared_domains = {}) {
+  static_assert(!shared || !restricted);
+  const auto shape = one[1]->Descriptor().Shape();
+  const std::array domains{shape[1], shape[0]};
+  [[maybe_unused]] const auto sector = [&](std::size_t p) {
+    return p < shared_domains[0]                       ? 0
+           : p < shared_domains[0] + shared_domains[1] ? 1
+                                                       : 2;
+  };
+  const auto add_density_pair = [&](std::size_t i, std::size_t a, T value) {
+    if constexpr (shared) {
+      const auto [is, p] = shared_modes[i];
+      const auto [as, q] = shared_modes[domains[0] + a];
+      if (is == as) {
+        output.At({p, q}) += value;
+      }
+    } else {
+      output.At({i, a}) += value;
+    }
+  };
+  const auto visit_local = [&](auto view, auto&& visit) {
+    const auto& layout = view.Descriptor();
+    for (std::size_t local = 0; local < layout.LocalTileCount(); ++local) {
+      const auto id = layout.LocalTileId(local);
+      const auto lease = view.LocalTile(id);
+      visit(layout.TileOrigin(id), lease.View());
+    }
+  };
+  const auto with_tile = [&]<std::size_t rank>(
+                             const auto& fields, std::size_t slot,
+                             const std::array<std::size_t, rank>& at,
+                             auto&& use) {
+    WithDistributedMOTile(fields[slot]->Handle(), at, panel,
+                          std::forward<decltype(use)>(use));
+  };
+  CollectivePhase(context, [&] {
+    std::ranges::fill(output.Storage(), T{});
+    visit_local(one[1]->Handle(), [&](auto origin, auto fock) {
+      for (std::size_t a = 0; a < fock.shape()[0]; ++a) {
+        for (std::size_t i = 0; i < fock.shape()[1]; ++i) {
+          add_density_pair(
+              origin[1] + i, origin[0] + a,
+              reference_seed * (restricted ? T{4} : T{2}) * fock.At({a, i}));
+        }
+      }
+    });
+    for (std::size_t slot = 0; slot < gradients.size(); ++slot) {
+      std::visit(
+          [&]<std::size_t rank>(GlobalArrayView<T, rank> view) {
+            const auto mask = rank == 2 ? slot : slot - 4;
+            const auto& fields = [&]() -> const auto& {
+              if constexpr (rank == 2) {
+                return one;
+              } else {
+                return two;
+              }
+            }();
+            visit_local(view, [&](auto origin, auto bar) {
+              auto at = origin;
+              for (auto& index : at) {
+                index /= width;
+              }
+              for (std::size_t axis = 0; axis < rank; ++axis) {
+                const auto flip = 1UZ << axis;
+                const bool is_virtual = (mask & flip) != 0;
+                const auto extent = bar.shape()[axis];
+                const auto stride =
+                    static_cast<std::size_t>(bar.strides()[axis]);
+                const auto blocks = bar.Size() / (extent * stride);
+                const auto saved = at[axis];
+                const auto leg = [&](bool virtual_target) {
+                  [[maybe_unused]] const auto offset =
+                      virtual_target ? domains[0] : 0;
+                  const auto source =
+                      (mask & ~flip) | (virtual_target ? flip : 0);
+                  for (std::size_t base = 0; base < domains[virtual_target];
+                       base += width) {
+                    at[axis] = base / width;
+                    with_tile(fields, source, at, [&](auto primal) {
+                      const auto other = primal.shape()[axis];
+                      for (std::size_t p = 0; p < extent; ++p) {
+                        for (std::size_t q = 0; q < other; ++q) {
+                          auto here = origin[axis] + p, away = base + q;
+                          auto reverse = is_virtual;
+                          if constexpr (shared) {
+                            const auto [hs, h] =
+                                shared_modes[here +
+                                             (is_virtual ? domains[0] : 0)];
+                            const auto [as, a] = shared_modes[away + offset];
+                            if (hs != as || sector(h) == sector(a)) {
+                              continue;
+                            }
+                            here = h;
+                            away = a;
+                            reverse = here > away;
+                          }
+                          T product{};
+                          for (std::size_t block = 0; block < blocks; ++block) {
+                            const auto* b =
+                                bar.data() + (block * extent + p) * stride;
+                            const auto* x =
+                                primal.data() + (block * other + q) * stride;
+                            for (std::size_t k = 0; k < stride; ++k) {
+                              product += ArrayConjugate(b[k]) * x[k];
+                            }
+                          }
+                          // K[a,i]=z and K[i,a]=-conj(z). Bra legs conjugate K.
+                          const bool bra = restricted && rank == 4
+                                               ? axis % 2 == 0
+                                               : axis < rank / 2;
+                          const auto value = bra != reverse
+                                                 ? product
+                                                 : ArrayConjugate(product);
+                          if (reverse) {
+                            output.At({away, here}) -= value;
+                          } else {
+                            output.At({here, away}) += value;
+                          }
+                        }
+                      }
+                    });
+                  }
+                };
+                leg(!is_virtual);
+                if constexpr (shared) {
+                  leg(is_virtual);
+                }
+                at[axis] = saved;
+              }
+              if constexpr (rank == 2) {
+                const auto fixed = (mask & 1UZ) | ((mask & 2UZ) << 1U);
+                for (std::size_t i = 0; i < domains[0]; i += width) {
+                  for (std::size_t a = 0; a < domains[1]; a += width) {
+                    for (const bool second : {true, false}) {
+                      const auto bra = second ? a : i, ket = second ? i : a;
+                      const std::array source{at[0], bra / width, at[1],
+                                              ket / width};
+                      const auto accumulate = [&](auto primal, T scale) {
+                        for (std::size_t b = 0; b < primal.shape()[1]; ++b) {
+                          for (std::size_t d = 0; d < primal.shape()[3]; ++d) {
+                            T product{};
+                            for (std::size_t p = 0; p < bar.shape()[0]; ++p) {
+                              for (std::size_t q = 0; q < bar.shape()[1]; ++q) {
+                                product += ArrayConjugate(bar.At({p, q})) *
+                                           primal.At({p, b, q, d});
+                              }
+                            }
+                            // Fock also depends on the rotating
+                            // density.
+                            if (second) {
+                              add_density_pair(i + d, a + b, scale * product);
+                            } else {
+                              add_density_pair(i + b, a + d,
+                                               scale * ArrayConjugate(product));
+                            }
+                          }
+                        }
+                      };
+                      const auto canonical_slot = fixed | (second ? 2UZ : 8UZ);
+                      if constexpr (restricted) {
+                        // The spatial Fock responds to 2J-K in raw Coulomb
+                        // order. The accumulators use antisymmetrized order.
+                        const auto use = [&](const auto& order,
+                                             const auto& inverse, T scale) {
+                          std::array<std::size_t, 4> raw{};
+                          std::size_t slot = 0;
+                          for (std::size_t k = 0; k < raw.size(); ++k) {
+                            raw[k] = source[order[k]];
+                            slot |= ((canonical_slot >> order[k]) & 1U) << k;
+                          }
+                          with_tile(two, slot, raw, [&](auto primal) {
+                            accumulate(primal.TransposeView(inverse), scale);
+                          });
+                        };
+                        use(std::array{0, 2, 1, 3}, std::array{0, 2, 1, 3},
+                            T{2});
+                        use(std::array{0, 3, 1, 2}, std::array{0, 2, 3, 1},
+                            T{-1});
+                      } else {
+                        with_tile(
+                            two, canonical_slot, source,
+                            [&](auto primal) { accumulate(primal, T{1}); });
+                      }
+                    }
+                  }
+                }
+              }
+            });
+          },
+          gradients[slot]);
+    }
+  });
+  context.Sum(output.Storage());
+  context.Require(
+      std::ranges::all_of(output.Storage(),
+                          [](T value) { return SolverFinite(value); }),
+      ArrayErrorCode::kNumeric);
+}
 
 }  // namespace autoqc
 #endif  // AUTOQC_AO2MO_DISTRIBUTED_HPP

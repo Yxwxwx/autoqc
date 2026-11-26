@@ -131,6 +131,215 @@ class SCFOrbitalChart {
     }
   }
 
+  std::size_t RotateJvpWorkspaceElements(std::size_t rows) const {
+    const auto matrix = ArrayMultiply(rows, orbitals_);
+    return Coordinates() && rows ? matrix : 0;
+  }
+  std::size_t RotateVjpWorkspaceElements(std::size_t rows) const {
+    const auto matrix = RotateJvpWorkspaceElements(rows);
+    return matrix ? ArraySizeAdd(ArrayMultiply(2, matrix), Coordinates()) : 0;
+  }
+  std::size_t RotateVjpJvpWorkspaceElements(std::size_t rows) const {
+    const auto matrix = RotateJvpWorkspaceElements(rows);
+    return matrix ? ArraySizeAdd(ArrayMultiply(4, matrix), Coordinates()) : 0;
+  }
+
+  // Fixed Cbase; direction addresses the complete original coordinate Storage.
+  // Only logical output entries are overwritten; output padding is preserved.
+  template <LapackScalar T>
+  void RotateJvpInto(NDArray<const T, 2> base, NDArray<const T, 1> coordinates,
+                     std::span<const std::type_identity_t<T>> direction,
+                     NDArray<T, 2> output,
+                     std::span<std::type_identity_t<T>> scratch) const {
+    CheckRotationBase(base, coordinates);
+    ArrayRequire(direction.size() == coordinates.Storage().size() &&
+                     std::ranges::equal(output.shape(), base.shape()),
+                 ArrayErrorCode::kShape);
+    const auto d = coordinates.Rebind(direction, coordinates.Origin());
+    CheckCoordinates(d);
+    const auto count = RotateJvpWorkspaceElements(base.shape()[0]);
+    ArrayRequire(scratch.size() >= count, ArrayErrorCode::kWorkspace);
+    CheckWritable(output);
+    CheckRotationBuffers<T>(
+        std::array{base.Storage(), coordinates.Storage(), direction},
+        std::array{output.Storage(), scratch});
+    FillInto(output, T{});
+    if (!count) {
+      return;
+    }
+    NDArray<T, 2> c(scratch.first(count), {base.shape()[0], base.shape()[1]});
+    CopyInto(base, c);
+    for (std::size_t k = 0; k < Coordinates(); ++k) {
+      const auto pair = pairs_.Span()[k];
+      const auto z = coordinates.At({k});
+      const auto [dc, off] = PairDifferential(z, d.At({k}));
+      RotatePair(output, pair, z);
+      for (std::size_t i = 0; i < base.shape()[0]; ++i) {
+        const auto cp = c.At({i, pair[0]}), cq = c.At({i, pair[1]});
+        output.At({i, pair[0]}) += dc * cp + off * cq;
+        output.At({i, pair[1]}) += -ArrayConjugate(off) * cp + dc * cq;
+      }
+      RotatePair(c, pair, z);
+    }
+  }
+
+  // Real-inner-product pullback to complete coordinate Storage, with add-to
+  // semantics. Repeated/conjugated coordinate addresses scatter with their true
+  // adjoint. Reverse rotations reconstruct prefixes instead of keeping a tape.
+  template <LapackScalar T>
+  void RotateVjpInto(NDArray<const T, 2> base, NDArray<const T, 1> coordinates,
+                     NDArray<const T, 2> seed,
+                     std::span<std::type_identity_t<T>> adjoint,
+                     std::span<std::type_identity_t<T>> scratch) const {
+    CheckRotationBase(base, coordinates);
+    ArrayRequire(std::ranges::equal(seed.shape(), base.shape()) &&
+                     adjoint.size() == coordinates.Storage().size(),
+                 ArrayErrorCode::kShape);
+    for (std::size_t i = 0; i < seed.Size(); ++i) {
+      ArrayRequire(SolverFinite(seed.Read(seed.LinearOffset(i))),
+                   ArrayErrorCode::kNumeric);
+    }
+    const auto count = RotateVjpWorkspaceElements(base.shape()[0]);
+    ArrayRequire(scratch.size() >= count, ArrayErrorCode::kWorkspace);
+    CheckRotationBuffers<T>(
+        std::array{base.Storage(), coordinates.Storage(), seed.Storage()},
+        std::array{adjoint, scratch});
+    if (!count) {
+      return;
+    }
+    const auto matrix = ArrayMultiply(base.shape()[0], orbitals_);
+    const std::array shape{base.shape()[0], base.shape()[1]};
+    NDArray<T, 2> c(scratch.first(matrix), shape),
+        a(scratch.subspan(matrix, matrix), shape);
+    const auto gradient = scratch.subspan(2 * matrix, Coordinates());
+    CopyInto(base, c);
+    CopyInto(seed, a);
+    for (std::size_t k = 0; k < Coordinates(); ++k) {
+      RotatePair(c, pairs_.Span()[k], coordinates.At({k}));
+    }
+    for (std::size_t k = Coordinates(); k-- > 0;) {
+      const auto pair = pairs_.Span()[k];
+      const auto z = coordinates.At({k});
+      RotatePair(c, pair, -z);
+      const auto component = [&](T unit) {
+        const auto [dc, off] = PairDifferential(z, unit);
+        double value = 0;
+        for (std::size_t i = 0; i < base.shape()[0]; ++i) {
+          const auto cp = c.At({i, pair[0]}), cq = c.At({i, pair[1]});
+          value += std::real(ArrayConjugate(a.At({i, pair[0]})) *
+                                 (dc * cp + off * cq) +
+                             ArrayConjugate(a.At({i, pair[1]})) *
+                                 (-ArrayConjugate(off) * cp + dc * cq));
+        }
+        return value;
+      };
+      if constexpr (std::same_as<T, double>) {
+        gradient[k] = component(T{1});
+      } else {
+        gradient[k] = T(component(T{1, 0}), component(T{0, 1}));
+      }
+      ArrayRequire(SolverFinite(gradient[k]), ArrayErrorCode::kNumeric);
+      RotatePair(a, pair, -z);
+    }
+    for (std::size_t k = 0; k < Coordinates(); ++k) {
+      const auto offset =
+          ArrayAdd(static_cast<std::ptrdiff_t>(coordinates.Origin()),
+                   coordinates.LinearOffset(k));
+      adjoint[static_cast<std::size_t>(offset)] +=
+          coordinates.IsConjugated() ? ArrayConjugate(gradient[k])
+                                     : gradient[k];
+    }
+  }
+
+  // D[J_chart(x)* seed][direction, seed_direction], with fixed Cbase.
+  // Prefixes and their tangents are reconstructed by inverse pair rotations;
+  // the real-coordinate result is scattered only after the complete sweep.
+  template <LapackScalar T>
+  void RotateVjpJvpInto(NDArray<const T, 2> base,
+                        NDArray<const T, 1> coordinates,
+                        std::span<const std::type_identity_t<T>> direction,
+                        NDArray<const T, 2> seed,
+                        NDArray<const T, 2> seed_direction,
+                        std::span<std::type_identity_t<T>> adjoint,
+                        std::span<std::type_identity_t<T>> scratch) const {
+    CheckRotationBase(base, coordinates);
+    ArrayRequire(direction.size() == coordinates.Storage().size() &&
+                     adjoint.size() == coordinates.Storage().size() &&
+                     std::ranges::equal(seed.shape(), base.shape()) &&
+                     std::ranges::equal(seed_direction.shape(), base.shape()),
+                 ArrayErrorCode::kShape);
+    const auto d = coordinates.Rebind(direction, coordinates.Origin());
+    CheckCoordinates(d);
+    for (const auto input : {seed, seed_direction}) {
+      for (std::size_t i = 0; i < input.Size(); ++i) {
+        ArrayRequire(SolverFinite(input.Read(input.LinearOffset(i))),
+                     ArrayErrorCode::kNumeric);
+      }
+    }
+    const auto count = RotateVjpJvpWorkspaceElements(base.shape()[0]);
+    ArrayRequire(scratch.size() >= count, ArrayErrorCode::kWorkspace);
+    CheckRotationBuffers<T>(
+        std::array{base.Storage(), coordinates.Storage(), direction,
+                   seed.Storage(), seed_direction.Storage()},
+        std::array{adjoint, scratch});
+    if (!count) {
+      return;
+    }
+    const auto matrix = ArrayMultiply(base.shape()[0], orbitals_);
+    const std::array shape{base.shape()[0], base.shape()[1]};
+    NDArray<T, 2> c(scratch.first(matrix), shape),
+        dc(scratch.subspan(matrix, matrix), shape),
+        a(scratch.subspan(2 * matrix, matrix), shape),
+        da(scratch.subspan(3 * matrix, matrix), shape);
+    auto gradient = scratch.subspan(4 * matrix, Coordinates());
+    CopyInto(base, c);
+    FillInto(dc, T{});
+    CopyInto(seed, a);
+    CopyInto(seed_direction, da);
+    for (std::size_t k = 0; k < Coordinates(); ++k) {
+      RotatePairJvp(c, dc, pairs_.Span()[k], coordinates.At({k}), d.At({k}));
+    }
+    for (std::size_t k = Coordinates(); k-- > 0;) {
+      const auto pair = pairs_.Span()[k];
+      const auto z = coordinates.At({k}), dz = d.At({k});
+      RotatePairJvp(c, dc, pair, -z, -dz);
+      const auto component = [&](T unit) {
+        const auto [cosine, off] = PairDifferential(z, unit);
+        const auto [dcosine, doff] = PairSecondDifferential(z, unit, dz);
+        double value = 0;
+        for (std::size_t i = 0; i < base.shape()[0]; ++i) {
+          const auto cp = c.At({i, pair[0]}), cq = c.At({i, pair[1]}),
+                     dp = dc.At({i, pair[0]}), dq = dc.At({i, pair[1]});
+          value += std::real(
+              ArrayConjugate(da.At({i, pair[0]})) * (cosine * cp + off * cq) +
+              ArrayConjugate(da.At({i, pair[1]})) *
+                  (-ArrayConjugate(off) * cp + cosine * cq) +
+              ArrayConjugate(a.At({i, pair[0]})) *
+                  (cosine * dp + off * dq + dcosine * cp + doff * cq) +
+              ArrayConjugate(a.At({i, pair[1]})) *
+                  (-ArrayConjugate(off) * dp + cosine * dq -
+                   ArrayConjugate(doff) * cp + dcosine * cq));
+        }
+        return value;
+      };
+      if constexpr (std::same_as<T, double>) {
+        gradient[k] = component(T{1});
+      } else {
+        gradient[k] = T(component(T{1, 0}), component(T{0, 1}));
+      }
+      ArrayRequire(SolverFinite(gradient[k]), ArrayErrorCode::kNumeric);
+      RotatePairJvp(a, da, pair, -z, -dz);
+    }
+    for (std::size_t k = 0; k < Coordinates(); ++k) {
+      const auto offset =
+          ArrayAdd(static_cast<std::ptrdiff_t>(coordinates.Origin()),
+                   coordinates.LinearOffset(k));
+      adjoint[static_cast<std::size_t>(offset)] +=
+          coordinates.IsConjugated() ? ArrayConjugate(gradient[k])
+                                     : gradient[k];
+    }
+  }
+
   // physical_fock[h] is C(x)^dagger F_h C(x), never a damped/effective Fock.
   // The output is the exact derivative in this fixed chart, including at x!=0.
   template <LapackScalar T>
@@ -325,6 +534,90 @@ class SCFOrbitalChart {
   }
 
  private:
+  template <LapackScalar T>
+  void CheckRotationBase(NDArray<const T, 2> base,
+                         NDArray<const T, 1> coordinates) const {
+    CheckCoordinates(coordinates);
+    ArrayRequire(base.shape()[1] == orbitals_, ArrayErrorCode::kShape);
+    for (std::size_t i = 0; i < base.Size(); ++i) {
+      ArrayRequire(SolverFinite(base.Read(base.LinearOffset(i))),
+                   ArrayErrorCode::kNumeric);
+    }
+  }
+  template <LapackScalar T, std::size_t reads, std::size_t writes>
+  void CheckRotationBuffers(
+      const std::array<std::span<const T>, reads>& inputs,
+      const std::array<std::span<T>, writes>& outputs) const {
+    for (std::size_t i = 0; i < writes; ++i) {
+      const auto out = outputs[i];
+      CheckWritable(NDArray<T, 1>(out, {out.size()}));
+      const auto check = [&](auto in) {
+        ArrayRequire(!ArrayRangesOverlap(
+                         out.data(), ArrayMultiply(out.size(), sizeof(T)),
+                         in.data(), ArrayMultiply(in.size(), sizeof(T))),
+                     ArrayErrorCode::kAliasing);
+      };
+      for (auto in : inputs) {
+        check(in);
+      }
+      for (std::size_t j = 0; j < i; ++j) {
+        check(outputs[j]);
+      }
+    }
+  }
+  template <LapackScalar T>
+  static std::array<T, 2> PairDifferential(T z, T direction) {
+    const auto radius = std::abs(z), sinc = Sinc(radius);
+    if (radius < 1e-4) {
+      const auto component = std::real(ArrayConjugate(direction) * z);
+      return {
+          T(-sinc * component),
+          sinc * direction + (-1. / 3 + radius * radius / 30) * component * z};
+    }
+    // Normalize before the dot product: large finite z need not form |z|^2.
+    const auto radial = z / radius;
+    const auto component = std::real(ArrayConjugate(direction) * radial);
+    return {T(-std::sin(radius) * component),
+            sinc * direction + (std::cos(radius) - sinc) * component * radial};
+  }
+  template <LapackScalar T>
+  static std::array<T, 2> PairSecondDifferential(T z, T u, T v) {
+    const auto r = std::abs(z), sinc = Sinc(r);
+    const auto uv = std::real(ArrayConjugate(u) * v);
+    if (r < .01) {
+      const auto r2 = r * r;
+      const auto f = -1. / 3 + r2 * (1. / 30 + r2 * (-1. / 840 + r2 / 45360));
+      const auto h = 1. / 15 + r2 * (-1. / 210 + r2 / 7560);
+      const auto a = std::real(ArrayConjugate(u) * z),
+                 b = std::real(ArrayConjugate(v) * z);
+      return {T(-sinc * uv - f * a * b),
+              f * (b * u + uv * z + a * v) + h * a * b * z};
+    }
+    // Normalized radial components avoid forming |z|^2 or |z|^3.
+    const auto radial = z / r;
+    const auto a = std::real(ArrayConjugate(u) * radial),
+               b = std::real(ArrayConjugate(v) * radial);
+    const auto difference = std::cos(r) - sinc;
+    return {T(-sinc * uv - difference * a * b),
+            (difference / r) * (b * u + a * v + (uv - 3 * a * b) * radial) -
+                std::sin(r) * a * b * radial};
+  }
+  template <LapackScalar T>
+  static void RotatePairJvp(NDArray<T, 2> value, NDArray<T, 2> tangent,
+                            Pair pair, T z, T dz) {
+    const auto radius = std::abs(z), cosine = std::cos(radius);
+    const auto off = Sinc(radius) * z;
+    const auto [dc, db] = PairDifferential(z, dz);
+    for (std::size_t i = 0; i < value.shape()[0]; ++i) {
+      const auto p = value.At({i, pair[0]}), q = value.At({i, pair[1]}),
+                 dp = tangent.At({i, pair[0]}), dq = tangent.At({i, pair[1]});
+      tangent.At({i, pair[0]}) = (cosine * dp + off * dq) + (dc * p + db * q);
+      tangent.At({i, pair[1]}) = (-ArrayConjugate(off) * dp + cosine * dq) +
+                                 (-ArrayConjugate(db) * p + dc * q);
+      value.At({i, pair[0]}) = cosine * p + off * q;
+      value.At({i, pair[1]}) = -ArrayConjugate(off) * p + cosine * q;
+    }
+  }
   static std::size_t PairCapacity(std::size_t orbitals, std::size_t channels) {
     ArrayRequire(channels > 0 && channels <= BlasCapabilities::kIntegerLimit &&
                      orbitals <= BlasCapabilities::kIntegerLimit,

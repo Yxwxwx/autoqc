@@ -130,6 +130,8 @@ class ModuleMemoryPlan {
       const std::array<ModuleMemorySlot, slots>& requests, bool reuse = true,
       std::size_t backing_limit = kMaxAllocation) {
     ModuleMemoryPlan plan(requests, reuse);
+    std::array<std::size_t, slots> ordered{};
+    std::size_t placed = 0;
     for (std::size_t i = 0; i < slots; ++i) {
       const auto& request = requests[i];
       const auto [size, alignment] = TypeLayout(request.type);
@@ -141,27 +143,34 @@ class ModuleMemoryPlan {
       ArrayRequire(ValidAlignment(request.alignment), ArrayErrorCode::kLayout);
       std::size_t offset = reuse ? 0 : plan.layout_.elements;
       if (reuse && request.bytes) {
-        bool conflict;
-        do {
-          offset = ArraySizeAdd(
-              offset, (request.alignment - offset % request.alignment) %
-                          request.alignment);
-          conflict = false;
-          for (std::size_t j = 0; j < i; ++j) {
-            const auto& prior = requests[j];
-            if (!prior.bytes || request.first_phase >= prior.last_phase ||
-                prior.first_phase >= request.last_phase) {
-              continue;
-            }
-            const auto end = ArraySizeAdd(plan.layout_.offsets[j], prior.bytes);
-            if (offset < end &&
-                plan.layout_.offsets[j] < ArraySizeAdd(offset, request.bytes)) {
-              offset = end;
-              conflict = true;
-              break;
+        // Visit physical intervals in address order. Once the current gap
+        // fits, later intervals cannot overlap it.
+        for (std::size_t j = 0; j < placed; ++j) {
+          const auto index = ordered[j];
+          const auto start = plan.layout_.offsets[index];
+          if (start >= offset && start - offset >= request.bytes) {
+            break;
+          }
+          const auto& prior = requests[index];
+          if (request.first_phase < prior.last_phase &&
+              prior.first_phase < request.last_phase) {
+            const auto end = start + prior.bytes;
+            if (offset < end) {
+              offset = ArraySizeAdd(
+                  end, (request.alignment - end % request.alignment) %
+                           request.alignment);
             }
           }
-        } while (conflict);
+        }
+        auto* end = ordered.data() + placed;
+        const auto pos =
+            std::upper_bound(ordered.data(), end, offset,
+                             [&](std::size_t at, std::size_t index) {
+                               return at < plan.layout_.offsets[index];
+                             });
+        std::move_backward(pos, end, end + 1);
+        *pos = i;
+        ++placed;
       }
       const auto high_water = plan.layout_.elements;
       plan.layout_.elements = offset;

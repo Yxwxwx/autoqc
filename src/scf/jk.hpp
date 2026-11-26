@@ -53,6 +53,8 @@ struct JKOutput {
 // Half-open canonical task sequence; disjoint sequences sum to the full JK.
 struct JKTaskRange {
   std::size_t begin = 0, end = 0, step = 1;
+  bool operator==(const JKTaskRange&) const = default;
+
   std::size_t Count() const {
     ArrayRequire(begin <= end && step > 0, ArrayErrorCode::kShape);
     return (end - begin) / step + ((end - begin) % step != 0);
@@ -77,6 +79,45 @@ struct JKTaskRange {
 struct JKReport {
   std::size_t integral_batches = 0, shell_quartets = 0;
   double wall_seconds = 0;
+};
+
+// A prefix of one fixed shell stream. BeginSweep and FinishSweep bracket
+// the complete stream, including all RKB kernels in their visitation order.
+template <class A>
+class JKShellBlockCache {
+ public:
+  explicit JKShellBlockCache(Buffer<A> values) : values_(std::move(values)) {}
+
+  void BeginSweep() {
+    cursor_ = 0;
+    limit_ = ready_ ? used_ : values_.Size();
+  }
+
+  std::span<A> Next(std::size_t elements) {
+    if (elements > limit_ - cursor_) {
+      limit_ = cursor_;
+      return {};
+    }
+    auto block = values_.Span().subspan(cursor_, elements);
+    cursor_ += elements;
+    return block;
+  }
+
+  bool Ready() const {
+    return ready_;
+  }
+
+  void FinishSweep() {
+    if (!ready_) {
+      used_ = cursor_;
+      ready_ = true;
+    }
+  }
+
+ private:
+  Buffer<A> values_;
+  std::size_t cursor_ = 0, limit_ = 0, used_ = 0;
+  bool ready_ = false;
 };
 
 // Common caller-boundary validation; implementation scratch is checked by the
@@ -1510,12 +1551,62 @@ class JKWorkspace {
   // The callback must not retain views or reenter this binding. Shell storage
   // keeps the plan's symmetry convention; this visitor does not expand real s8.
   template <class Consumer>
-  JKReport ForEachIntegralBlock(Consumer&& consume) {
-    return IntegralBlocks({0, plan_.Integrals().Size()}, main_,
-                          std::forward<Consumer>(consume));
+  JKReport ForEachIntegralBlock(Consumer&& consume,
+                                JKTaskRange tasks = {0, kMaxAllocation},
+                                JKShellBlockCache<A>* cache = nullptr) {
+    return IntegralBlocks(tasks.Intersect({0, plan_.Integrals().Size()}), main_,
+                          std::forward<Consumer>(consume), cache);
+  }
+
+  // For identical density operators, one raw shell block serves both
+  // orientations of distinct shell pairs. The consumer applies the order.
+  template <class Consumer>
+  JKReport ForEachSpinorMOPairBlock(Consumer&& consume,
+                                    JKTaskRange tasks = {0, kMaxAllocation}) {
+    return ForEachSpinorMOPairOrbit(
+        [&](const auto& first, const auto& shells, auto block, bool paired) {
+          consume(first, shells, block, JKIntegralOrder::kNative);
+          if (paired) {
+            consume(first, shells, block, JKIntegralOrder::kPairExchange);
+          }
+        },
+        tasks);
+  }
+
+  // For a self-exchanged shell quartet the complete block is already present.
+  template <class Consumer>
+  JKReport ForEachSpinorMOPairOrbit(Consumer&& consume,
+                                    JKTaskRange tasks = {0, kMaxAllocation},
+                                    JKShellBlockCache<A>* cache = nullptr) {
+    if constexpr (std::same_as<A, std::complex<double>>) {
+      const auto request = plan_.Integrals().Request();
+      const auto op = request.op;
+      if (request.representation == AoRepresentation::kSpinor &&
+          (spinor_orbit_ == 8 || op == GtoOperator::kGauntLSLS ||
+           op == GtoOperator::kGauntSLSL || op == GtoOperator::kBreitLSLS ||
+           op == GtoOperator::kBreitSLSL)) {
+        const auto n = plan_.Molecule().layout.shells.size();
+        const auto pairs = ArrayMultiply(n, n);
+        ArrayRequire(plan_.Integrals().Size() == ArrayMultiply(pairs, pairs),
+                     ArrayErrorCode::kLayout);
+        return IntegralBlocks<IntegralVisit::kPairExchange>(
+            tasks.Intersect({0, PairCount(pairs, PairKind::kSymmetric)}), main_,
+            [&](const auto& first, const auto& shells, auto block) {
+              consume(first, shells, block,
+                      shells[0] != shells[2] || shells[1] != shells[3]);
+            },
+            cache);
+      }
+    }
+    return ForEachIntegralBlock(
+        [&](const auto& first, const auto& shells, auto block) {
+          consume(first, shells, block, false);
+        },
+        tasks, cache);
   }
 
  private:
+  enum class IntegralVisit { kNative, kKramers, kPairExchange };
   static auto SpinorOrbit(std::array<std::size_t, 4> index) {
     const auto [p, q, r, s] = index;
     return std::array{index,
@@ -1527,11 +1618,18 @@ class JKWorkspace {
                       std::array{s, r, p, q},
                       std::array{s, r, q, p}};
   }
-  std::size_t IntegralTaskIndex(std::size_t task, bool reduce_spinor) const {
+  template <IntegralVisit visit>
+  std::size_t IntegralTaskIndex(std::size_t task) const {
     const auto molecule = plan_.Molecule();
     auto source_task = task;
-    if constexpr (std::same_as<A, std::complex<double>>) {
-      if (reduce_spinor && spinor_orbit_ > 1) {
+    if constexpr (visit == IntegralVisit::kPairExchange) {
+      const auto n = molecule.layout.shells.size();
+      const auto pairs = n * n;
+      const auto pq = PairCoordinates(task, pairs, PairKind::kSymmetric);
+      return pq[0] * pairs + pq[1];
+    } else if constexpr (visit == IntegralVisit::kKramers &&
+                         std::same_as<A, std::complex<double>>) {
+      if (spinor_orbit_ > 1) {
         const auto n = molecule.layout.shells.size();
         const auto pairs = PairCount(n, PairKind::kSymmetric);
         const auto pq = spinor_orbit_ == 8
@@ -1549,9 +1647,9 @@ class JKWorkspace {
     }
     return source_task;
   }
-  template <class Consumer>
+  template <IntegralVisit visit = IntegralVisit::kNative, class Consumer>
   JKReport IntegralBlocks(JKTaskRange range, Worker& worker, Consumer&& consume,
-                          bool reduce_spinor = false) {
+                          JKShellBlockCache<A>* cache = nullptr) {
     ArrayRequire(plan_.Algorithm() == JKAlgorithm::kDirect,
                  ArrayErrorCode::kLayout);
     const auto& integrals = plan_.Integrals();
@@ -1564,7 +1662,7 @@ class JKWorkspace {
     const auto count = range.Count();
     for (std::size_t ordinal = 0; ordinal < count; ++ordinal) {
       const auto task = range.begin + ordinal * range.step;
-      const auto source_task = IntegralTaskIndex(task, reduce_spinor);
+      const auto source_task = IntegralTaskIndex<visit>(task);
       const auto quartet = integrals.ShellTask(source_task);
       std::array<std::size_t, 4> shape{}, first{}, shells{};
       for (std::size_t axis = 0; axis < 4; ++axis) {
@@ -1572,10 +1670,15 @@ class JKWorkspace {
         first[axis] = offsets[shells[axis]];
         shape[axis] = offsets[shells[axis] + 1] - first[axis];
       }
-      const NDArray<A, 4> block(worker.block.Span(), shape);
-      const std::array outputs{block.AsDynamic()};
-      worker.engine->ComputeBatch(inputs, source_task, outputs);
-      ++batches;
+      const auto cached =
+          cache ? cache->Next(ArrayProduct(shape)) : std::span<A>{};
+      const NDArray<A, 4> block(cached.empty() ? worker.block.Span() : cached,
+                                shape);
+      if (cached.empty() || !cache->Ready()) {
+        const std::array outputs{block.AsDynamic()};
+        worker.engine->ComputeBatch(inputs, source_task, outputs);
+        ++batches;
+      }
       consume(first, shells, block.AsConst());
     }
     return {batches, count};
@@ -1754,7 +1857,7 @@ class JKWorkspace {
       }
     }();
     const bool coulomb = plan_.RealCoulomb();
-    const auto report = IntegralBlocks(
+    const auto report = IntegralBlocks<IntegralVisit::kKramers>(
         range, worker,
         [&](const auto& first, const auto& shells, NDArray<const A, 4> block) {
           // A fixed shell block already contains its internal AO permutations.
@@ -1876,8 +1979,7 @@ class JKWorkspace {
           } else {
             run.template operator()<false>();
           }
-        },
-        true);
+        });
     return report;
   }
   std::size_t NativeTaskCount() const {

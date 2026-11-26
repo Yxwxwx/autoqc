@@ -520,7 +520,8 @@ static int Cli(std::span<const char* const> arguments) {
       "  find_package(autoqc CONFIG REQUIRED COMPONENTS native gto)\n"
       "  target_link_libraries(program PRIVATE autoqc::native autoqc::gto)\n"
       "endif()\n"
-      "autoqc_precompile_target(program)\n";
+      "autoqc_precompile_target(program)\n"
+      "autoqc_prepare_wick_target(program)\n";
   for (const char* property :
        {"RUNTIME_OUTPUT_DIRECTORY", "RUNTIME_OUTPUT_DIRECTORY_DEBUG",
         "RUNTIME_OUTPUT_DIRECTORY_RELEASE",

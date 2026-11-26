@@ -79,6 +79,37 @@ class AO2MOReference {
   AO2MOSelection<T> Select(std::span<const std::size_t>,
                            std::size_t = 0) const&& = delete;
 
+  // Scalar GHF rows are alpha then beta in one shared MO family. Return
+  // spatial-AO component views without duplicating or gathering coefficients.
+  std::array<AO2MOSelection<T>, 2> SelectScalarSpin(
+      std::span<const std::size_t> columns) const& {
+    const auto frame =
+        MakeAOFrame(result_.Molecule().View(), AoRepresentation::kSpherical);
+    ArrayRequire(result_.Frame() == MakeAOFrame(result_.Molecule().View(),
+                                                AoRepresentation::kSpherical,
+                                                AOFrameLayout::kSpinStacked),
+                 ArrayErrorCode::kLayout);
+    const auto full = result_.Coefficients();
+    const auto rank = result_.Report().rank;
+    ArrayRequire(full.shape()[0] == ArrayMultiply(frame.dimension, 2) &&
+                     rank <= full.shape()[1],
+                 ArrayErrorCode::kShape);
+    const auto valid = full.SliceAxis(1, NDArraySlice::Range(0, rank));
+    const auto select = [&](std::size_t spin) {
+      const auto first = ArrayMultiply(spin, frame.dimension);
+      AO2MOSelection<T> component{
+          frame, version_,
+          valid.SliceAxis(0, NDArraySlice::Range(
+                                 first, ArraySizeAdd(first, frame.dimension))),
+          columns, spin};
+      component.Validate(frame);
+      return component;
+    };
+    return {select(0), select(1)};
+  }
+  std::array<AO2MOSelection<T>, 2> SelectScalarSpin(
+      std::span<const std::size_t>) const&& = delete;
+
  private:
   SCFResult<T> result_;
   AO2MODataVersion version_;

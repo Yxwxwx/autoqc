@@ -715,6 +715,20 @@ class ArenaAllocator {
   std::size_t PeakCapacity() const noexcept {
     return peak_capacity_;
   }
+  bool Overlaps(std::span<const std::byte> memory) const noexcept {
+    if (memory.empty()) {
+      return false;
+    }
+    const std::less<> less;
+    for (const auto* block = head_; block; block = block->next) {
+      const auto* begin = reinterpret_cast<const std::byte*>(block);
+      if (less(memory.data(), begin + block->bytes) &&
+          less(begin, memory.data() + memory.size())) {
+        return true;
+      }
+    }
+    return false;
+  }
   std::size_t Used() const noexcept {
     std::size_t total = 0;
     for (auto* block = head_; block; block = block->next) {

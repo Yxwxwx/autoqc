@@ -42,7 +42,10 @@ enum class SolverStatus : std::uint8_t {
   kOperatorFailure,
   kPreconditionerFailure,
   kBackendFailure,
-  kUserStop
+  kUserStop,
+  kRestartCapacity,
+  kImageCapacity,
+  kTrialCapacity
 };
 enum class SolverResidualKind : std::uint8_t {
   kEuclidean,
@@ -135,6 +138,11 @@ struct SolverReport {
   std::size_t iterations = 0, restarts = 0;
   std::size_t backing_bytes = 0, result_bytes = 0, metadata_bytes = 0,
               capacity = 0;
+  std::size_t scratch_read_bytes = 0, scratch_written_bytes = 0;
+  std::size_t scratch_external_bytes = 0;
+  std::size_t scratch_rhs_read_bytes = 0, scratch_rhs_written_bytes = 0;
+  std::size_t scratch_solution_read_bytes = 0,
+              scratch_solution_written_bytes = 0;
   std::size_t last_verified_iteration = 0;
   double initial_residual = std::numeric_limits<double>::quiet_NaN();
   double true_residual = std::numeric_limits<double>::quiet_NaN();
@@ -197,6 +205,31 @@ bool SolverInvoke(F&& function, Args&&... args) {
   }
 }
 
+template <class Space, class F>
+void SolverLocalPhase(const Space& space, F&& work) {
+  if constexpr (requires { space.LocalPhase(std::forward<F>(work)); }) {
+    space.LocalPhase(std::forward<F>(work));
+  } else {
+    work();
+  }
+}
+
+// A collective callback must already coordinate its own internal stages.
+// This check joins the return/exception paths before the next solver phase.
+template <class Space, class F>
+bool SolverCallback(const Space& space, F&& callback) {
+  bool success = false;
+  try {
+    success = SolverInvoke(std::forward<F>(callback));
+  } catch (...) {
+    success = false;
+  }
+  if constexpr (requires { space.SolverAllTrue(success); }) {
+    return space.SolverAllTrue(success);
+  }
+  return success;
+}
+
 struct SolverStep {
   std::size_t iteration = 0;
   double shift = 0;
@@ -222,16 +255,12 @@ bool SolverApply(const Space& space, Operator& op, X x, Y y,
   ++report.work.a_calls;
   ++report.work.a_vectors;
   report.work.verification_vectors += verification ? 1 : 0;
-  try {
-    if (SolverInvoke(op, space.ReadOnly(x), y)) {
-      return true;
-    }
-  } catch (...) {
+  if (!SolverCallback(space,
+                      [&] { return SolverInvoke(op, space.ReadOnly(x), y); })) {
     report.status = SolverStatus::kOperatorFailure;
     return false;
   }
-  report.status = SolverStatus::kOperatorFailure;
-  return false;
+  return true;
 }
 template <class Space, class P, class X, class Y>
 bool SolverPrecondition(const Space& space, P& preconditioner, X x, Y y,
@@ -241,15 +270,16 @@ bool SolverPrecondition(const Space& space, P& preconditioner, X x, Y y,
   ++report.work.p_calls;
   ++report.work.p_vectors;
   step.denominator_corrections = &report.work.denominator_corrections;
-  try {
-    bool success = false;
+  const auto success = SolverCallback(space, [&] {
     if constexpr (requires {
                     preconditioner(space, space.ReadOnly(x), y, step);
                   }) {
-      success = SolverInvoke(preconditioner, space, space.ReadOnly(x), y, step);
+      return SolverInvoke(preconditioner, space, space.ReadOnly(x), y, step);
     } else {
-      success = SolverInvoke(preconditioner, space.ReadOnly(x), y, step);
+      return SolverInvoke(preconditioner, space.ReadOnly(x), y, step);
     }
+  });
+  try {
     if (success) {
       if (!std::isfinite(SolverNorm(space, y, &report.work))) {
         report.status = SolverStatus::kNonfinite;
@@ -283,30 +313,39 @@ bool SolverApplyBlock(const Space& space, Operator& op, X x, Y y,
     report.status = SolverStatus::kMatvecLimit;
     return false;
   }
-  try {
-    if constexpr (requires { op.ApplyBlock(space.ReadOnly(x), y); }) {
+  if constexpr (requires { op.ApplyBlock(space.ReadOnly(x), y); }) {
+    ++report.work.a_calls;
+    report.work.a_vectors += columns;
+    report.work.verification_vectors += verification ? columns : 0;
+    if (!SolverCallback(space, [&] {
+          if constexpr (requires {
+                          op.ApplyVerificationBlock(space.ReadOnly(x), y);
+                        }) {
+            if (verification) {
+              return SolverInvoke([&] {
+                return op.ApplyVerificationBlock(space.ReadOnly(x), y);
+              });
+            }
+          }
+          return SolverInvoke(
+              [&] { return op.ApplyBlock(space.ReadOnly(x), y); });
+        })) {
+      report.status = SolverStatus::kOperatorFailure;
+      return false;
+    }
+  } else {
+    for (std::size_t j = 0; j < columns; ++j) {
       ++report.work.a_calls;
-      report.work.a_vectors += columns;
-      report.work.verification_vectors += verification ? columns : 0;
-      if (!SolverInvoke([&] { return op.ApplyBlock(space.ReadOnly(x), y); })) {
+      ++report.work.a_vectors;
+      report.work.verification_vectors += verification ? 1 : 0;
+      if (!SolverCallback(space, [&] {
+            return SolverInvoke(op, space.ReadOnly(space.Column(x, j)),
+                                space.Column(y, j));
+          })) {
         report.status = SolverStatus::kOperatorFailure;
         return false;
       }
-    } else {
-      for (std::size_t j = 0; j < columns; ++j) {
-        ++report.work.a_calls;
-        ++report.work.a_vectors;
-        report.work.verification_vectors += verification ? 1 : 0;
-        if (!SolverInvoke(op, space.ReadOnly(space.Column(x, j)),
-                          space.Column(y, j))) {
-          report.status = SolverStatus::kOperatorFailure;
-          return false;
-        }
-      }
     }
-  } catch (...) {
-    report.status = SolverStatus::kOperatorFailure;
-    return false;
   }
   return true;
 }
@@ -388,10 +427,28 @@ class SolverWorkspace {
                   std::span<std::byte>) = delete;
   SolverWorkspace(const SolverWorkspacePlan<Space>&, const Space&&,
                   std::span<std::byte>) = delete;
+  // Distributed preparation is separate so callers can coordinate backing
+  // allocation and ModuleResources construction before any GA collective.
+  void PrepareVectorBank(Allocator allocator, std::size_t metadata_limit)
+    requires requires { typename Space::WorkspaceBank; }
+  {
+    std::span<typename Space::StorageScalar> storage;
+    SolverLocalPhase(space_, [&] {
+      ArrayRequire(!bank_, ArrayErrorCode::kLayout);
+      storage = resources_.template Get<typename Space::StorageScalar>(0);
+    });
+    bank_.emplace(
+        space_.BorrowBank(storage, plan_.Vectors(), allocator, metadata_limit));
+  }
   auto Vectors() const {
-    return space_.Bind(
-        resources_.template Get<typename Space::StorageScalar>(0),
-        plan_.Vectors());
+    if constexpr (requires { typename Space::WorkspaceBank; }) {
+      ArrayRequire(bank_.has_value(), ArrayErrorCode::kWorkspace);
+      return space_.Bind(*bank_);
+    } else {
+      return space_.Bind(
+          resources_.template Get<typename Space::StorageScalar>(0),
+          plan_.Vectors());
+    }
   }
   std::span<Scalar> Small() const {
     return resources_.template Get<Scalar>(1);
@@ -419,10 +476,19 @@ class SolverWorkspace {
   }
 
  private:
+  struct NoBank {};
+  static auto BankStorage() {
+    if constexpr (requires { typename Space::WorkspaceBank; }) {
+      return std::optional<typename Space::WorkspaceBank>{};
+    } else {
+      return NoBank{};
+    }
+  }
   const SolverWorkspacePlan<Space>& plan_;
   const Space& space_;
   ModuleResources<7> resources_;
   std::span<std::byte> storage_;
+  [[no_unique_address]] mutable decltype(BankStorage()) bank_{};
 };
 
 template <class P, class Space, class Output>

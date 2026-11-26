@@ -2,12 +2,15 @@
 #define AUTOQC_RESOURCES_HPP
 
 #include <atomic>
+#include <cassert>
 #include <charconv>
 #include <cstddef>
 #include <cstdlib>
 #include <exception>
 #include <limits>
+#include <list>
 #include <memory>
+#include <memory_resource>
 #include <mutex>
 #include <new>
 #include <optional>
@@ -92,6 +95,157 @@ class ResourceAllocator {
   Lease lease_;
 };
 
+class ResourceRegistryLock {
+ public:
+  // BasicLockable spelling; this only protects short lease/registry updates.
+  // NOLINTNEXTLINE(readability-identifier-naming)
+  void lock() noexcept {
+    while (flag_.test_and_set(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+  }
+  // NOLINTNEXTLINE(readability-identifier-naming)
+  void unlock() noexcept {
+    flag_.clear(std::memory_order_release);
+  }
+
+ private:
+  std::atomic_flag flag_;
+};
+
+// Admission for immutable storage outside this allocator (e.g. compiled data).
+// Provisional users share one charge. Commit retains it until this owner dies;
+// releasing a guard never claims to unmap executable/static pages.
+class SharedMemoryReservations {
+  struct Entry {
+    Entry(const void* key, BudgetAllocator<true>::Reservation memory)
+        : identity(key), capacity(std::move(memory)) {}
+    const void* identity;
+    BudgetAllocator<true>::Reservation capacity;
+    std::size_t users = 1;
+    bool committed = false;
+  };
+
+ public:
+  // The registry and its budget must outlive every guard.
+  class Reservation {
+   public:
+    Reservation() = default;
+    Reservation(const Reservation&) = delete;
+    Reservation& operator=(const Reservation&) = delete;
+    Reservation(Reservation&& other) noexcept
+        : owner_(std::exchange(other.owner_, nullptr)), entry_(other.entry_) {}
+    Reservation& operator=(Reservation&& other) noexcept {
+      if (this != &other) {
+        Reset();
+        owner_ = std::exchange(other.owner_, nullptr);
+        entry_ = other.entry_;
+      }
+      return *this;
+    }
+    ~Reservation() {
+      Reset();
+    }
+    std::size_t Bytes() const noexcept {
+      return owner_ ? entry_->capacity.Bytes() : 0;
+    }
+    void Commit() const noexcept {
+      if (owner_) {
+        const std::lock_guard guard(owner_->mutex_);
+        entry_->committed = true;
+      }
+    }
+    void Reset() noexcept {
+      if (owner_) {
+        const std::lock_guard guard(owner_->mutex_);
+        assert(entry_->users > 0);
+        if (--entry_->users == 0 && !entry_->committed) {
+          owner_->bytes_ -= entry_->capacity.Bytes();
+          for (auto at = owner_->entries_.begin(); at != owner_->entries_.end();
+               ++at) {
+            if (&*at == entry_) {
+              owner_->entries_.erase(at);
+              break;
+            }
+          }
+        }
+        owner_ = nullptr;
+      }
+    }
+
+   private:
+    friend class SharedMemoryReservations;
+    Reservation(SharedMemoryReservations* owner, Entry* entry) noexcept
+        : owner_(owner), entry_(entry) {}
+    SharedMemoryReservations* owner_ = nullptr;
+    Entry* entry_ = nullptr;
+  };
+
+  explicit SharedMemoryReservations(BudgetAllocator<true>& budget) noexcept
+      : budget_(budget),
+        metadata_(budget.GetAllocator()),
+        entries_(&metadata_) {}
+  SharedMemoryReservations(const SharedMemoryReservations&) = delete;
+  SharedMemoryReservations& operator=(const SharedMemoryReservations&) = delete;
+  ~SharedMemoryReservations() {
+#ifndef NDEBUG
+    for (const auto& entry : entries_) {
+      assert(entry.users == 0);
+    }
+#endif
+  }
+  Reservation Reserve(const void* identity, std::size_t bytes) {
+    ArrayRequire(bytes <= kMaxAllocation, ArrayErrorCode::kOverflow);
+    ArrayRequire(identity != nullptr || bytes == 0, ArrayErrorCode::kLayout);
+    const std::lock_guard guard(mutex_);
+    for (auto& entry : entries_) {
+      if (entry.identity == identity) {
+        ArrayRequire(entry.capacity.Bytes() == bytes, ArrayErrorCode::kLayout);
+        ArrayRequire(entry.users < std::numeric_limits<std::size_t>::max(),
+                     ArrayErrorCode::kOverflow);
+        ++entry.users;
+        return Reservation(this, &entry);
+      }
+    }
+    if (bytes == 0) {
+      return {};
+    }
+    ArrayRequire(bytes <= kMaxAllocation - bytes_, ArrayErrorCode::kOverflow);
+    auto memory = budget_.ReserveBytes(bytes);
+    ArrayRequire(static_cast<bool>(memory), ArrayErrorCode::kWorkspace);
+    // If metadata allocation fails, the provisional capacity rolls back too.
+    entries_.emplace_front(identity, std::move(memory).Value());
+    bytes_ += bytes;
+    return Reservation(this, &entries_.front());
+  }
+  std::size_t Bytes() const noexcept {
+    const std::lock_guard guard(mutex_);
+    return bytes_;
+  }
+
+ private:
+  BudgetAllocator<true>& budget_;
+  PmrResource metadata_;
+  std::pmr::list<Entry> entries_;
+  mutable ResourceRegistryLock mutex_;
+  std::size_t bytes_ = 0;
+};
+
+// Compiled tables share admission with their owner; guards do not own its
+// lifetime. Providers without tables leave the existing resource path intact.
+template <class Program, class Owner>
+auto ReserveProgramBytes(const std::shared_ptr<const Owner>& owner) {
+  if constexpr (requires { Program::StaticBytes(); }) {
+    static_assert(requires { Program::StaticIdentity(); });
+    ArrayRequire(static_cast<bool>(owner), ArrayErrorCode::kWorkspace);
+    return owner->ReserveProgramBytes(Program::StaticIdentity(),
+                                      Program::StaticBytes());
+  } else {
+    return std::pair<SharedMemoryReservations::Reservation,
+                     SharedMemoryReservations::Reservation>{};
+  }
+}
+
 // Automatic facade resources. Kernels still receive explicit allocator and
 // workspace values; acquiring a lease does not initialize MPI or OpenMP.
 class DefaultResources {
@@ -109,6 +263,12 @@ class DefaultResources {
   auto ReserveBytes(std::size_t bytes) {
     return budget_.ReserveBytes(bytes);
   }
+  auto ReserveProgramBytes(const void* identity, std::size_t bytes) {
+    return programs_.Reserve(identity, bytes);
+  }
+  std::size_t ProgramBytes() const noexcept {
+    return programs_.Bytes();
+  }
   std::size_t Limit() const {
     return limit_;
   }
@@ -123,6 +283,7 @@ class DefaultResources {
   std::size_t references_ = 1, limit_;
   int threads_;
   BudgetAllocator<true> budget_;
+  SharedMemoryReservations programs_;
 };
 
 // AUTOQC_MEMORY (default 256MiB), AUTOQC_THREADS (default 1) freeze on the
@@ -174,7 +335,8 @@ inline DefaultResources::DefaultResources(std::size_t limit,
                                           int threads) noexcept
     : limit_(limit),
       threads_(threads),
-      budget_(SystemAllocator(), limit - sizeof(DefaultResources)) {}
+      budget_(SystemAllocator(), limit - sizeof(DefaultResources)),
+      programs_(budget_) {}
 
 inline MemoryStats DefaultResources::Stats() const {
   auto stats = budget_.Stats();
@@ -185,23 +347,6 @@ inline MemoryStats DefaultResources::Stats() const {
   return stats;
 }
 
-class ResourceRegistryLock {
- public:
-  // BasicLockable spelling; this only protects short lease/registry updates.
-  // NOLINTNEXTLINE(readability-identifier-naming)
-  void lock() noexcept {
-    while (flag_.test_and_set(std::memory_order_acquire)) {
-      std::this_thread::yield();
-    }
-  }
-  // NOLINTNEXTLINE(readability-identifier-naming)
-  void unlock() noexcept {
-    flag_.clear(std::memory_order_release);
-  }
-
- private:
-  std::atomic_flag flag_;
-};
 struct DefaultRegistry {
   ResourceRegistryLock mutex;
   DefaultResources* resource = nullptr;

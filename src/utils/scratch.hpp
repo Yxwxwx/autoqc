@@ -397,6 +397,8 @@ class ScratchSession {
                    HdfBackend backend = HdfBackend::kAuto,
                    bool allow_root_streaming = false,
                    HdfFileState state = HdfFileState::kOrdinary);
+  ScratchFile Open(ScratchFileId id, HdfFileMode mode, std::uint64_t generation,
+                   HdfCacheLimits limits, Allocator file_allocator);
 #endif
   void Remove(ScratchFileId id) {
     Enter(2, id);
@@ -504,6 +506,9 @@ class ScratchSession {
   }
   const ScratchStats& Stats() const noexcept {
     return stats_;
+  }
+  bool SharedPath() const noexcept {
+    return policy_.shared_path;
   }
   StorageScope Scope() const noexcept {
     return policy_.scope;
@@ -741,9 +746,10 @@ class ScratchFile {
   ScratchFile(ScratchSession& session, ScratchFileId id, HdfFileMode mode,
               std::uint64_t generation, HdfCacheLimits limits,
               StorageFaults* faults, HdfBackend backend,
-              bool allow_root_streaming, HdfFileState state)
+              bool allow_root_streaming, HdfFileState state,
+              Allocator file_allocator)
       : lease_(session, id, mode),
-        file_(session.context_, session.allocator_, session.Path(id), mode,
+        file_(session.context_, file_allocator, session.Path(id), mode,
               generation, limits, faults,
               {session.policy_.scope, backend, allow_root_streaming,
                session.policy_.shared_path, session.policy_.root},
@@ -763,7 +769,15 @@ inline ScratchFile ScratchSession::Open(
     HdfCacheLimits limits, StorageFaults* faults, HdfBackend backend,
     bool allow_root_streaming, HdfFileState state) {
   return ScratchFile(*this, id, mode, generation, limits, faults, backend,
-                     allow_root_streaming, state);
+                     allow_root_streaming, state, allocator_);
+}
+inline ScratchFile ScratchSession::Open(ScratchFileId id, HdfFileMode mode,
+                                        std::uint64_t generation,
+                                        HdfCacheLimits limits,
+                                        Allocator file_allocator) {
+  return ScratchFile(*this, id, mode, generation, limits, nullptr,
+                     HdfBackend::kAuto, false, HdfFileState::kOrdinary,
+                     file_allocator);
 }
 #endif
 

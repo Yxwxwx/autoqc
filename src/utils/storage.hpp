@@ -381,12 +381,18 @@ enum class HdfBackend : std::uint8_t {
   kParallel,
   kRootStreaming
 };
+struct HdfRankShard {
+  int rank = 0, writers = 0;
+};
 struct HdfStoragePolicy {
   StorageScope scope = StorageScope::kSerial;
   HdfBackend backend = HdfBackend::kAuto;
   bool allow_root_streaming = false;
   bool shared_path = false;
   int root = 0;
+  // An immutable rank-local shard may be opened by another process using a
+  // private serial context after the writer closes that generation.
+  HdfRankShard read_shard{};
 };
 constexpr bool HdfParallelAvailable() noexcept {
 #if defined(AUTOQC_HDF5_PARALLEL)
@@ -672,14 +678,16 @@ class HdfFile {
         generation_(generation),
         faults_(faults),
         policy_(policy) {
-    context_.MatchWords(std::array<std::uint64_t, 14>{
+    context_.MatchWords(std::array<std::uint64_t, 16>{
         static_cast<std::uint64_t>(StorageOperation::kCreateFile),
         static_cast<std::uint64_t>(mode),
         static_cast<std::uint64_t>(policy.scope),
         static_cast<std::uint64_t>(policy.backend), policy.allow_root_streaming,
         policy.shared_path, static_cast<std::uint64_t>(policy.root), generation,
         limits.chunk_bytes, limits.metadata_bytes, limits.sieve_bytes,
-        context.Policy().transfer_bytes, 1, static_cast<std::uint64_t>(state)});
+        context.Policy().transfer_bytes, 1, static_cast<std::uint64_t>(state),
+        static_cast<std::uint64_t>(policy.read_shard.rank),
+        static_cast<std::uint64_t>(policy.read_shard.writers)});
     context_.Validate([&] {
       StorageRequire(!path.empty() && path.find('\0') == path.npos,
                      StorageErrorCode::kName);
@@ -688,6 +696,12 @@ class HdfFile {
                    ArrayErrorCode::kWorkspace);
       ArrayRequire(mode <= HdfFileMode::kReadWrite, ArrayErrorCode::kLayout);
       ArrayRequire(state <= HdfFileState::kComplete, ArrayErrorCode::kLayout);
+      const auto shard = policy.read_shard;
+      ArrayRequire((!shard.writers && !shard.rank) ||
+                       (policy.scope == StorageScope::kRankLocal &&
+                        mode == HdfFileMode::kReadOnly && context.Size() == 1 &&
+                        shard.rank >= 0 && shard.rank < shard.writers),
+                   ArrayErrorCode::kLayout);
       backend_ = SelectHdfBackend(context_, policy);
       if (IsShared()) {
         ArrayRequire(context.Policy().transfer_bytes >= sizeof(std::uint64_t),
@@ -910,13 +924,16 @@ class HdfFile {
           stored_scope <= static_cast<std::uint64_t>(StorageScope::kShared),
           StorageErrorCode::kSchema);
       if (policy_.scope == StorageScope::kRankLocal) {
+        const auto shard = policy_.read_shard.writers
+                               ? policy_.read_shard
+                               : HdfRankShard{context_.Rank(), context_.Size()};
         guard_.Require(
             stored_scope ==
                     static_cast<std::uint64_t>(StorageScope::kRankLocal) &&
                 HdfReadInteger(file_.Get(), "writer_rank", guard_) ==
-                    static_cast<std::uint64_t>(context_.Rank()) &&
+                    static_cast<std::uint64_t>(shard.rank) &&
                 HdfReadInteger(file_.Get(), "writer_ranks", guard_) ==
-                    static_cast<std::uint64_t>(context_.Size()),
+                    static_cast<std::uint64_t>(shard.writers),
             StorageErrorCode::kSchema);
       } else {
         guard_.Require(stored_scope !=
@@ -960,6 +977,10 @@ class HdfDataset {
   }
   const HdfDescription<rank>& Describe() const noexcept {
     return description_;
+  }
+  bool IsLocalReadOnly() const noexcept {
+    return retained_ && !file_.IsShared() &&
+           file_.mode_ == HdfFileMode::kReadOnly;
   }
   // Shared calls are Collective, with arbitrary nonoverlapping per-rank blocks.
   // Serial/RankLocal calls are Local. The view shape is the logical block size.

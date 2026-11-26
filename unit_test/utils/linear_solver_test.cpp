@@ -160,4 +160,68 @@ TEST(LinearSolver, InvalidAssumptionsNonfiniteFailuresAndUserStop) {
   EXPECT_EQ(report.work.a_calls, 0);
 }
 
+template <class T>
+static void CheckGmresPeriodicResiduals() {
+  constexpr std::size_t kN = 8;
+  const NDArraySpace<T> space(kN);
+  std::array<T, kN * kN> matrix{};
+  std::array<T, kN> rhs{}, solution{}, truth{};
+  const auto scalar = [](double real, double imaginary) -> T {
+    if constexpr (std::same_as<T, double>)
+      return real;
+    else
+      return {real, imaginary};
+  };
+  for (std::size_t i = 0; i < kN; ++i) {
+    truth[i] = scalar(std::cos(double(i + 1)), std::sin(double(i + 2)));
+    matrix[i * kN + i] = T(i + 1);
+    if (i + 1 < kN) {
+      matrix[i * kN + i + 1] = scalar(.4, .2);
+      matrix[(i + 1) * kN + i] = scalar(-.15, .1);
+    }
+  }
+  const auto action = [&](auto x, auto y) {
+    for (std::size_t i = 0; i < kN; ++i) {
+      T value{};
+      for (std::size_t j = 0; j < kN; ++j)
+        value += matrix[i * kN + j] * x.At({j});
+      y.At({i}) = value;
+    }
+  };
+  const NDArray<T, 1> b(rhs, {kN}), x(solution, {kN});
+  action(NDArray<const T, 1>(truth, {kN}), b);
+  LinearSolverOptions options;
+  options.restart = options.max_iterations = kN;
+  options.residual_check_interval = 1;
+  options.tolerance.absolute = options.tolerance.relative = 1e-12;
+  const auto plan = GmresWorkspace(space, options);
+  BudgetAllocator budget(SystemAllocator(), plan.Bytes());
+  auto backing = plan.Allocate(budget.GetAllocator());
+  ASSERT_TRUE(backing);
+  SolverWorkspace work(plan, space, backing.Value().Span());
+  const auto allocations = budget.Stats().allocations;
+  const auto report = GmresInto(space, action, IdentityPreconditioner{},
+                                b.AsConst(), x, options, work);
+  ASSERT_EQ(report.status, SolverStatus::kConverged)
+      << "residual=" << report.true_residual;
+  EXPECT_EQ(report.restarts, 0);
+  EXPECT_LE(report.iterations, kN);
+  EXPECT_TRUE(report.final_verified);
+  EXPECT_EQ(budget.Stats().allocations, allocations);
+  double residual = 0;
+  for (std::size_t i = 0; i < kN; ++i) {
+    T value = -rhs[i];
+    for (std::size_t j = 0; j < kN; ++j)
+      value += matrix[i * kN + j] * solution[j];
+    residual = std::hypot(residual, std::abs(value));
+    EXPECT_LT(std::abs(solution[i] - truth[i]), 1e-10);
+  }
+  EXPECT_LE(residual, report.threshold);
+}
+
+TEST(LinearSolver, PeriodicResidualChecksPreserveArnoldiBasis) {
+  CheckGmresPeriodicResiduals<double>();
+  CheckGmresPeriodicResiduals<std::complex<double>>();
+}
+
 }  // namespace autoqc

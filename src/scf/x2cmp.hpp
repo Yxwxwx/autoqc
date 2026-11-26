@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <tuple>
 
@@ -28,6 +29,7 @@
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
+#include "utils/symmetry.hpp"
 #include "wavefunction.hpp"
 
 namespace autoqc {
@@ -319,6 +321,7 @@ template <DiracOptions physical = DiracOptions{}>
 class X2CMP {
  public:
   using Scalar = std::complex<double>;
+  static constexpr auto kDiracOptions = physical;
   explicit X2CMP(
       const Mole& molecule, JKAlgorithm algorithm = JKAlgorithm::kDirect,
       SCFOptions atomic_options =
@@ -454,29 +457,37 @@ class X2CMP {
 };
 
 // Wang section 2.1.2 in the inactive-reference, active-vacuum convention:
-// Ecore + hactive + g4active, with raw chemists' integrals (not
-// antisymmetrized). This prepares an active Hamiltonian, not a CASSCF solver.
+// Ecore + hactive + g4active, with raw chemists' integrals by default.
 // All selections are explicit indices of the converged MP result; their order
 // defines the output.
 class X2CCorrActiveSpace {
  public:
   using Scalar = std::complex<double>;
   template <class Method, DiracOptions physical>
-  X2CCorrActiveSpace(const Method& method, const SCFResult<Scalar>& reference,
-                     const X2CMP<physical>& model,
-                     std::span<const std::size_t> inactive,
-                     std::span<const std::size_t> active,
-                     JKAlgorithm algorithm = JKAlgorithm::kDirect)
+  X2CCorrActiveSpace(
+      const Method& method, const SCFResult<Scalar>& reference,
+      const X2CMP<physical>& model, std::span<const std::size_t> inactive,
+      std::span<const std::size_t> active,
+      JKAlgorithm algorithm = JKAlgorithm::kDirect,
+      SpinorMOIntegralLayout layout = SpinorMOIntegralLayout::kRowMajor,
+      ExecutionContext* local = nullptr,
+      std::optional<SpinorMOPairRowSink> sink = {})
       : owner_(reference.Molecule().ResourceOwner()),
         frame_(reference.Frame()),
         ncore_(inactive.size()),
-        nactive_(active.size()) {
+        nactive_(active.size()),
+        canonical_pairs_(layout == SpinorMOIntegralLayout::kCanonicalPairs),
+        streamed_(sink.has_value()) {
     const auto& molecule = reference.Molecule();
-    ArrayRequire(reference.Report().converged && reference.Channels() == 1 &&
-                     model.MakeFrame(molecule.View()) == frame_ &&
-                     reference.Identity() == SCFModelIdentity(method, model) &&
-                     algorithm <= JKAlgorithm::kDirect,
-                 ArrayErrorCode::kLayout);
+    ArrayRequire(
+        reference.Report().converged && reference.Channels() == 1 &&
+            model.MakeFrame(molecule.View()) == frame_ &&
+            reference.Identity() == SCFModelIdentity(method, model) &&
+            algorithm <= JKAlgorithm::kDirect &&
+            (layout == SpinorMOIntegralLayout::kRowMajor ||
+             (canonical_pairs_ && algorithm == JKAlgorithm::kDirect)) &&
+            (!streamed_ || canonical_pairs_) && (!local || local->Size() == 1),
+        ArrayErrorCode::kLayout);
     for (auto selected : {inactive, active}) {
       for (std::size_t i = 0; i < selected.size(); ++i) {
         ArrayRequire(selected[i] < reference.Report().rank,
@@ -499,7 +510,13 @@ class X2CCorrActiveSpace {
     }
     const auto n = frame_.dimension, m = ArrayMultiply(2, n);
     const auto pairs = ArrayMultiply(nactive_, nactive_);
-    const auto fourth = ArrayMultiply(pairs, pairs);
+    const auto two_body_dimension =
+        canonical_pairs_ ? PairCount(nactive_, PairKind::kAntisymmetric)
+                         : pairs;
+    const auto rows =
+        sink ? sink->Rows(two_body_dimension) : two_body_dimension;
+    const auto two_body_size = ArrayMultiply(rows, two_body_dimension);
+    const auto payload = ArraySizeAdd(pairs, sink ? 0 : two_body_size);
     const auto selected = ArraySizeAdd(ncore_, nactive_);
     ArrayRequire(
         molecule.View().electrons >= 0 &&
@@ -508,14 +525,16 @@ class X2CCorrActiveSpace {
     electrons_ = static_cast<std::size_t>(molecule.View().electrons) - ncore_;
     const auto fixed = ArraySizeAdd(
         sizeof(*this) + sizeof(BudgetAllocator<true>) +
-            sizeof(TensorMemoryPlan<Scalar, 5>) + sizeof(Buffer<Scalar>),
-        ArraySizeAdd(ArrayMultiply(ArraySizeAdd(pairs, fourth), sizeof(Scalar)),
+            sizeof(TensorMemoryPlan<Scalar, 6>) + sizeof(Buffer<Scalar>),
+        ArraySizeAdd(ArrayMultiply(payload, sizeof(Scalar)),
                      ArrayMultiply(selected, sizeof(std::size_t))));
-    const auto initial =
+    const auto available_in_molecule =
         owner_ ? owner_->AvailableBytes() : molecule.MaxMemoryBytes();
+    const auto initial =
+        local ? std::min(available_in_molecule, local->MemoryLimit())
+              : available_in_molecule;
     ArrayRequire(fixed <= initial, ArrayErrorCode::kWorkspace);
-    data_ = GtoAllocate<Scalar>(molecule.GetAllocator(),
-                                ArraySizeAdd(pairs, fourth));
+    data_ = GtoAllocate<Scalar>(molecule.GetAllocator(), payload);
     indices_ = GtoAllocate<std::size_t>(molecule.GetAllocator(), selected);
     std::ranges::copy(inactive, indices_.Span().begin());
     std::ranges::copy(
@@ -525,12 +544,13 @@ class X2CCorrActiveSpace {
     const auto available = [&] {
       return initial - fixed - budget.Stats().live_bytes;
     };
-    TensorMemoryPlan<Scalar, 5> memory;
+    TensorMemoryPlan<Scalar, 6> memory;
     memory.Add(std::array{m, n});
     memory.Add(std::array{m, selected});
     for (int i = 0; i < 3; ++i) {
       memory.Add(std::array{m, m});
     }
+    const auto tile = sink ? memory.Add(std::array{two_body_size}) : 0;
     auto scratch = GtoAllocate<Scalar>(resource, memory.elements);
     const NDArray<Scalar, 2> c4(memory.Bind(scratch.Span(), 0), {m, n}),
         chosen(memory.Bind(scratch.Span(), 1), {m, selected}),
@@ -546,39 +566,61 @@ class X2CCorrActiveSpace {
     const auto core = chosen.SliceAxis(1, NDArraySlice::Range(0, ncore_));
     const auto ca = chosen.SliceAxis(1, NDArraySlice::Range(ncore_, selected));
     MatmulInto(core, core.Adjoint(), density);
-    Runtime runtime;
-    ExecutionContext context(runtime);
+    std::optional<Runtime> runtime;
+    std::optional<ExecutionContext> context;
+    if (!local) {
+      runtime.emplace();
+      local = &context.emplace(*runtime);
+    }
     GtoRequest request{GtoBackend::kLibcint, GtoOperator::kOverlap,
                        AoRepresentation::kSpinor};
     request.memory_mode = GtoMemoryMode::kAllowExternal;
     const auto square4 = ArrayMultiply(m, m);
     const auto four = RkbOneBodyInto(
-        molecule.View(), request, physical, metric, h4, resource, context,
+        molecule.View(), request, physical, metric, h4, resource, *local,
         ArraySizeAdd(available(), ArrayMultiply(2 * square4, sizeof(Scalar))));
     request.op = GtoOperator::kCoulomb;
     // The transform's admission includes these already-live caller arrays.
     const auto caller = ArrayMultiply(
-        ArraySizeAdd(ArraySizeAdd(ArrayMultiply(m, nactive_), fourth),
-                     ArraySizeAdd(2 * square4, pairs)),
+        ArraySizeAdd(ArraySizeAdd(ArrayMultiply(m, nactive_), two_body_size),
+                     ArraySizeAdd(ArrayMultiply(2, square4), pairs)),
         sizeof(Scalar));
     {
       const RkbJKPlan plan(molecule.View(), request, algorithm,
-                           RkbHamiltonian<physical>{}, resource, context,
+                           RkbHamiltonian<physical>{}, resource, *local,
                            ArraySizeAdd(available(), caller));
-      RkbMOIntegralWorkspace workspace(plan, nactive_, 1, resource);
-      const auto [energy, report] = workspace.FrozenCoreAndIntegralsInto(
-          DensityView<Scalar>{four, density.AsConst(),
-                              DensitySymmetry::kHermitian},
-          h4.AsConst(), ca.AsConst(),
-          NDArray<Scalar, 2>(data_.Span().first(pairs), {nactive_, nactive_}),
-          NDArray<Scalar, 4>(data_.Span().subspan(pairs),
-                             {nactive_, nactive_, nactive_, nactive_}),
-          NuclearRepulsion(molecule.View()));
-      energy_ = energy;
-      report_ = report;
+      RkbMOIntegralWorkspace workspace(
+          plan, nactive_, 1, resource,
+          JKContractionPolicy(algorithm, GtoSymmetry::kS1, 1, local->Policy()),
+          1., layout, sink ? rows : 0);
+      const DensityView<Scalar> frozen{four, density.AsConst(),
+                                       DensitySymmetry::kHermitian};
+      const NDArray<Scalar, 2> hactive(data_.Span().first(pairs),
+                                       {nactive_, nactive_});
+      const auto two = data_.Span().subspan(pairs);
+      const auto nuclear_energy = NuclearRepulsion(molecule.View());
+      const auto result = [&] {
+        if (sink) {
+          return workspace.StreamFrozenCoreAndPairRows(
+              frozen, h4.AsConst(), ca.AsConst(), hactive,
+              memory.Bind(scratch.Span(), tile), *sink, nuclear_energy);
+        }
+        if (canonical_pairs_) {
+          return workspace.FrozenCoreAndPairIntegralsInto(
+              frozen, h4.AsConst(), ca.AsConst(), hactive,
+              {two, {two_body_dimension, two_body_dimension}}, nuclear_energy);
+        }
+        return workspace.FrozenCoreAndIntegralsInto(
+            frozen, h4.AsConst(), ca.AsConst(), hactive,
+            {two, {nactive_, nactive_, nactive_, nactive_}}, nuclear_energy);
+      }();
+      energy_ = result.first;
+      report_ = result.second;
     }
-    context.Close();
-    runtime.Shutdown();
+    if (context) {
+      context->Close();
+      runtime->Shutdown();
+    }
     BasisHash hash;
     hash.Text("autoqc-x2ccorr-inactive-reference-active-hamiltonian-v1");
     for (auto byte : reference.Identity()) {
@@ -614,8 +656,17 @@ class X2CCorrActiveSpace {
     return {data_.Span().first(nactive_ * nactive_), {nactive_, nactive_}};
   }
   NDArray<const Scalar, 4> TwoBody() const& {
+    ArrayRequire(!canonical_pairs_, ArrayErrorCode::kLayout);
     return {data_.Span().subspan(nactive_ * nactive_),
             {nactive_, nactive_, nactive_, nactive_}};
+  }
+  bool HasPairIntegrals() const {
+    return canonical_pairs_ && !streamed_;
+  }
+  NDArray<const Scalar, 2> PairIntegrals() const& {
+    ArrayRequire(HasPairIntegrals(), ArrayErrorCode::kLayout);
+    const auto count = PairCount(nactive_, PairKind::kAntisymmetric);
+    return {data_.Span().subspan(nactive_ * nactive_), {count, count}};
   }
   std::span<const std::size_t> InactiveOrbitals() const& {
     return indices_.Span().first(ncore_);
@@ -625,6 +676,7 @@ class X2CCorrActiveSpace {
   }
   NDArray<const Scalar, 2> OneBody() const&& = delete;
   NDArray<const Scalar, 4> TwoBody() const&& = delete;
+  NDArray<const Scalar, 2> PairIntegrals() const&& = delete;
   std::span<const std::size_t> InactiveOrbitals() const&& = delete;
   std::span<const std::size_t> ActiveOrbitals() const&& = delete;
 
@@ -632,6 +684,7 @@ class X2CCorrActiveSpace {
   std::shared_ptr<const MoleOwner> owner_;
   AOFrame frame_;
   std::size_t ncore_, nactive_, electrons_ = 0;
+  bool canonical_pairs_, streamed_;
   Buffer<Scalar> data_;
   Buffer<std::size_t> indices_;
   BasisDigest identity_{};

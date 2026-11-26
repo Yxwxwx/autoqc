@@ -624,7 +624,9 @@ void FillInto(NDArray<T, r> output, T value)
   requires(!std::is_const_v<T>)
 {
   ArrayRequire(output.IsNonOverlapping(), ArrayErrorCode::kAliasing);
-  if (output.IsContiguous()) {
+  if (output.IsContiguous() ||
+      (std::is_trivially_copy_assignable_v<T> &&
+       output.IsContiguous(ArrayOrder::kColumnMajor))) {
     std::fill_n(output.data(), output.Size(), value);
     return;
   }
@@ -697,14 +699,17 @@ static void ArrayCopyRange(const Source& source, NDArray<T, r> output, T alpha,
   if (first == last) {
     return;
   }
-  const bool dense = source.IsContiguous() && output.IsContiguous();
+  const bool source_dense = source.IsContiguous();
+  const bool output_dense = output.IsContiguous();
+  const bool dense = source_dense && output_dense;
+  auto outer_axes = output.shape().empty() ? 0 : output.shape().size() - 1;
   auto run =
       dense ? last - first
             : (output.shape().empty() ? std::size_t{1} : output.shape().back());
   const auto in_step =
-      dense || source.shape().empty() ? 1 : source.strides().back();
+      source_dense || source.shape().empty() ? 1 : source.strides().back();
   const auto out_step =
-      dense || output.shape().empty() ? 1 : output.strides().back();
+      output_dense || output.shape().empty() ? 1 : output.strides().back();
   if (!dense) {
     const auto inner = run;
     const auto folds = [&](std::ptrdiff_t outer, std::ptrdiff_t step) {
@@ -713,6 +718,7 @@ static void ArrayCopyRange(const Source& source, NDArray<T, r> output, T alpha,
     };
     for (auto axis = output.shape().size(); axis > 1; --axis) {
       if (output.shape()[axis - 2] == 1) {
+        --outer_axes;
         continue;
       }
       if (!folds(source.strides()[axis - 2], in_step) ||
@@ -720,20 +726,23 @@ static void ArrayCopyRange(const Source& source, NDArray<T, r> output, T alpha,
         break;
       }
       run *= output.shape()[axis - 2];
+      --outer_axes;
     }
     // Parallel ranges may split a larger contiguous suffix.
     if (first % run || last % run) {
       run = inner;
+      outer_axes = output.shape().size() - 1;
     }
   }
-  // Decode only the outer coordinates; the inner affine loop can vectorize.
+  std::ptrdiff_t in =
+      alpha == T{}
+          ? 0
+          : (source_dense ? std::ptrdiff_t(first) : source.LinearOffset(first));
+  std::ptrdiff_t out =
+      output_dense ? std::ptrdiff_t(first) : output.LinearOffset(first);
+  auto row = first / run;
+  // Decode once, then advance the outer coordinates without a rank-sized map.
   for (std::size_t base = first; base < last; base += run) {
-    const std::ptrdiff_t in = alpha == T{}
-                                  ? 0
-                                  : (dense ? static_cast<std::ptrdiff_t>(base)
-                                           : source.LinearOffset(base));
-    const std::ptrdiff_t out =
-        dense ? static_cast<std::ptrdiff_t>(base) : output.LinearOffset(base);
     std::size_t j = 0;
     if constexpr (requires {
                     source.IsConjugated();
@@ -752,6 +761,32 @@ static void ArrayCopyRange(const Source& source, NDArray<T, r> output, T alpha,
               : alpha *
                     source.Read(in + static_cast<std::ptrdiff_t>(j) * in_step);
       y = beta == T{} ? value : (alpha == T{} ? beta * y : value + beta * y);
+    }
+    if (base + run == last) {
+      break;
+    }
+    if (source_dense && alpha != T{}) {
+      in += static_cast<std::ptrdiff_t>(run);
+    }
+    if (output_dense) {
+      out += static_cast<std::ptrdiff_t>(run);
+    }
+    auto next = ++row;
+    for (auto axis = outer_axes; axis-- > 0;) {
+      const auto extent = output.shape()[axis];
+      const bool carry = next % extent == 0;
+      const auto delta =
+          carry ? -static_cast<std::ptrdiff_t>(extent - 1) : std::ptrdiff_t{1};
+      if (!source_dense && alpha != T{}) {
+        in += delta * source.strides()[axis];
+      }
+      if (!output_dense) {
+        out += delta * output.strides()[axis];
+      }
+      if (!carry) {
+        break;
+      }
+      next /= extent;
     }
   }
 }
@@ -1245,6 +1280,19 @@ NDArray<T, 2> ArrayColumnMatrix(std::span<T> memory, std::size_t m,
           {m, n},
           {1, static_cast<std::ptrdiff_t>(m)}};
 }
+// Pack the new columns and the remaining new rows of a square Gram matrix.
+template <class T>
+auto ArrayGramBorder(std::span<T> storage, std::size_t columns,
+                     std::size_t previous) {
+  ArrayRequire(previous <= columns, ArrayErrorCode::kShape);
+  const auto added = columns - previous;
+  const auto right = ArrayMultiply(columns, added);
+  ArrayRequire(
+      storage.size() == ArraySizeAdd(right, ArrayMultiply(added, previous)),
+      ArrayErrorCode::kWorkspace);
+  return std::array{ArrayColumnMatrix(storage.first(right), columns, added),
+                    ArrayColumnMatrix(storage.subspan(right), added, previous)};
+}
 template <class Source, class T>
 void ArrayPackFinite(const Source& source, NDArray<T, 2> output,
                      bool lower = false) {
@@ -1616,6 +1664,22 @@ class NDArraySpace {
       const auto b = q.Conjugate();
       auto output = h.TransposeView({1, 0});
       if (MatmulWorkspace(a, b, output) == 0) {
+        if constexpr (std::same_as<T, std::complex<double>>) {
+          // Shorter inner sums limit cancellation error in complex Gram
+          // matrices.
+          constexpr auto kRows = 32768UZ;
+          const auto rows = q.shape()[0];
+          if (rows > kRows && output.Size()) {
+            for (auto first = 0UZ; first < rows;) {
+              const auto end = first + std::min(kRows, rows - first);
+              const auto range = NDArraySlice::Range(first, end);
+              MatmulInto(a.SliceAxis(1, range), b.SliceAxis(0, range), output,
+                         {}, T{1}, T(first != 0));
+              first = end;
+            }
+            return;
+          }
+        }
         MatmulInto(a, b, output);
         return;
       }
@@ -1623,6 +1687,40 @@ class NDArraySpace {
     for (std::size_t j = 0; j < Columns(w); ++j) {
       for (std::size_t i = 0; i < Columns(q); ++i) {
         h.At({i, j}) = Dotc(Column(q, i), Column(w, j));
+      }
+    }
+  }
+  template <class Q, class W>
+  void GramBorderInto(Q q, W w, std::size_t previous,
+                      std::span<Scalar> storage) const {
+    const auto columns = Columns(q);
+    ArrayRequire(Columns(w) == columns, ArrayErrorCode::kShape);
+    // The new columns must not overwrite images needed for the lower block.
+    ArrayCheckScratch(storage, q, w);
+    const auto [right, lower] = ArrayGramBorder(storage, columns, previous);
+    const auto added = columns - previous;
+    GramInto(q, Slice(w, previous, added), right);
+    if (previous) {
+      GramInto(Slice(q, previous, added), Slice(w, 0, previous), lower);
+    }
+  }
+  template <class Q, class W>
+  void ProjectVectorInto(NDArray<Q, 2> q, NDArray<W, 1> w,
+                         std::span<Scalar> coefficients) const {
+    const auto columns = Columns(q);
+    ArrayRequire(coefficients.size() >= columns, ArrayErrorCode::kWorkspace);
+    const auto output = ArrayColumnMatrix(coefficients, columns, 1);
+    if constexpr (std::same_as<T, double>) {
+      const NDArray<W, 2> column(w.Storage(), {w.Size(), 1},
+                                 {w.strides()[0], 0}, w.Origin());
+      GramInto(q, column, output);
+    } else {
+      Validate(q);
+      Validate(w);
+      ArrayCheckOutput(output, q, w);
+      // Use the complex dot kernel directly for the single right-hand side.
+      for (std::size_t j = 0; j < columns; ++j) {
+        coefficients[j] = Dotc(Column(q, j), w);
       }
     }
   }
@@ -1653,23 +1751,66 @@ class NDArraySpace {
     }
   }
 
+  // Multiply a column-major basis on the right and write the result to its
+  // first columns. One tile of output rows suffices because rows are
+  // independent.
+  void CombinePrefixInPlace(Block basis, NDArray<const Scalar, 2> coefficients,
+                            std::span<Scalar> scratch) const
+    requires std::same_as<T, Scalar>
+  {
+    ValidateBlock(basis);
+    const auto columns = coefficients.shape()[1];
+    ArrayRequire(coefficients.shape()[0] == Columns(basis) &&
+                 columns <= Columns(basis));
+    if (!dimension_ || !columns) {
+      return;
+    }
+    ArrayRequire(
+        basis.IsContiguous(ArrayOrder::kColumnMajor) && !basis.IsConjugated(),
+        ArrayErrorCode::kLayout);
+    ArrayCheckOutput(basis, coefficients);
+    ArrayCheckScratch(scratch, basis, coefficients);
+    const auto capacity = scratch.size() / columns;
+    ArrayRequire(capacity != 0, ArrayErrorCode::kWorkspace);
+    const auto transform = coefficients.TransposeView({1, 0});
+    for (auto first = 0UZ; first < dimension_;) {
+      const auto rows = std::min(dimension_ - first, capacity);
+      const auto source =
+          basis.SliceAxis(0, NDArraySlice::Range(first, first + rows));
+      const auto result = ArrayColumnMatrix(scratch, rows, columns);
+      MatmulInto(transform, source.AsConst().TransposeView({1, 0}),
+                 result.TransposeView({1, 0}));
+      for (auto j = 0UZ; j < columns; ++j) {
+        std::copy_n(result.data() + j * rows, rows,
+                    basis.data() + j * dimension_ + first);
+      }
+      first += rows;
+    }
+  }
+
  private:
   std::size_t dimension_;
 };
 
+enum class DiagonalShiftMode : std::uint8_t { kSigned, kPositive };
+
 // P(shift) r approximates (diag(d)-shift I)^-1 r. Davidson applies its own
-// minus sign. Regularisation preserves the denominator's sign, including -0.
+// minus sign. Signed regularisation preserves the denominator's sign.
 class DiagonalPreconditioner {
  public:
-  explicit DiagonalPreconditioner(std::span<const double> diagonal,
-                                  double absolute_cutoff = 1e-12,
-                                  double relative_cutoff = 1e-8)
+  explicit DiagonalPreconditioner(
+      std::span<const double> diagonal, double absolute_cutoff = 1e-12,
+      double relative_cutoff = 1e-8,
+      DiagonalShiftMode mode = DiagonalShiftMode::kSigned)
       : diagonal_(diagonal),
         absolute_(absolute_cutoff),
-        relative_(relative_cutoff) {
+        relative_(relative_cutoff),
+        mode_(mode) {
     ArrayRequire(std::isfinite(absolute_) && absolute_ > 0 &&
                      std::isfinite(relative_) && relative_ >= 0,
                  ArrayErrorCode::kNumeric);
+    ArrayRequire(mode_ <= DiagonalShiftMode::kPositive,
+                 ArrayErrorCode::kLayout);
     for (double value : diagonal_) {
       ArrayRequire(std::isfinite(value), ArrayErrorCode::kNumeric);
       scale_ = std::max(scale_, std::abs(value));
@@ -1691,10 +1832,11 @@ class DiagonalPreconditioner {
     ArrayCheckScratch(diagonal_, z);
     const auto cutoff =
         std::max(absolute_, relative_ * std::max(scale_, std::abs(step.shift)));
+    const bool positive = mode_ == DiagonalShiftMode::kPositive;
     for (std::size_t i = 0; i < diagonal_.size(); ++i) {
       double denominator = diagonal_[i] - step.shift;
-      if (std::abs(denominator) < cutoff) {
-        denominator = std::copysign(cutoff, denominator);
+      if ((positive ? denominator : std::abs(denominator)) < cutoff) {
+        denominator = positive ? cutoff : std::copysign(cutoff, denominator);
         if (step.denominator_corrections) {
           ++*step.denominator_corrections;
         }
@@ -1706,6 +1848,7 @@ class DiagonalPreconditioner {
  private:
   std::span<const double> diagonal_;
   double absolute_, relative_, scale_ = 0;
+  DiagonalShiftMode mode_;
 };
 
 }  // namespace autoqc

@@ -305,6 +305,7 @@ class AO2MODenseWorkspace {
                       const AO2MORequest<C...>& request, Allocator allocator,
                       std::size_t byte_limit, std::size_t panel_rows = 64)
       : shape_(request.Shape()),
+        frames_(frames),
         panel_rows_(panel_rows),
         memory_(Query(frames, request, panel_rows)) {
     ArrayRequire(Bytes() <= byte_limit, ArrayErrorCode::kWorkspace);
@@ -337,6 +338,126 @@ class AO2MODenseWorkspace {
   template <AO2MOScalar A>
   void ExecuteInto(NDArray<const A, 4> source, NDArray<T, 4> output,
                    const EinsumExecutionPolicy& execution = {}) {
+    CheckExecution(source, output, execution);
+    ExecuteChecked(source, output, execution);
+  }
+
+  // Read current coefficients on every call. No address/version-based numeric
+  // cache: the caller still advances revisions and retains the borrowed data.
+  template <AO2MOScalar A, AO2MOScalar... C>
+  void ExecuteInto(NDArray<const A, 4> source,
+                   const AO2MORequest<C...>& request, NDArray<T, 4> output,
+                   const EinsumExecutionPolicy& execution = {}) {
+    static_assert((std::is_convertible_v<C, T> && ...));
+    CheckExecution(source, output, execution);
+    CheckCurrentRequest(request, output);
+    PackRequest(request);
+    ExecuteChecked(source, output, execution);
+  }
+
+  // Scalar GHF spin sum, in (alpha,alpha), (alpha,beta), (beta,alpha),
+  // (beta,beta) order. One prepared numerical workspace and one caller panel
+  // are reused; no 2n-AO integral tensor or implicit allocation is introduced.
+  void ExecuteInto(NDArray<const double, 4> source,
+                   const std::array<AO2MORequest<T, T, T, T>, 2>& components,
+                   NDArray<T, 4> output, std::span<T> panel,
+                   const EinsumExecutionPolicy& execution = {}) {
+    CheckExecution(source, output, execution);
+    for (const auto& frame : frames_) {
+      ArrayRequire(frame == frames_[0], ArrayErrorCode::kLayout);
+    }
+    const auto channels = ScalarSpinAO2MOChannels(frames_[0], components);
+    ArrayCheckScratch(std::span(&components, 1), output);
+    const auto panel_bytes = ArrayMultiply(panel.size(), sizeof(T));
+    ArrayCheckScratch(panel, source, output);
+    ArrayRequire(
+        !ArrayRangesOverlap(&components, sizeof(components),
+                            values_.Span().data(),
+                            values_.Span().size_bytes()) &&
+            !ArrayRangesOverlap(&components, sizeof(components), panel.data(),
+                                panel_bytes) &&
+            !ArrayRangesOverlap(panel.data(), panel_bytes,
+                                values_.Span().data(),
+                                values_.Span().size_bytes()) &&
+            !ArrayRangesOverlap(panel.data(), panel_bytes, this, sizeof(*this)),
+        ArrayErrorCode::kAliasing);
+    for (const auto& request : components) {
+      CheckCurrentRequest(request, output);
+    }
+    if (output.Size() == 0 || source.Size() == 0) {
+      FillInto(output, T{});
+      return;
+    }
+    ArrayRequire(panel.size() >= output.Size(), ArrayErrorCode::kWorkspace);
+    const NDArray<T, 4> temporary(panel.first(output.Size()), shape_);
+    CheckExecution(source, temporary, execution);
+    for (const auto& request : components) {
+      CheckCurrentRequest<false>(request, temporary);
+    }
+    FillInto(output, T{});
+    const bool contiguous = output.IsContiguous();
+    for (const auto& request : channels) {
+      PackRequest(request);
+      ExecuteChecked(source, temporary, execution);
+      if (contiguous) {
+        // Injectivity and every alias were already checked for both buffers.
+        for (std::size_t i = 0; i < output.Size(); ++i) {
+          output.data()[i] += panel[i];
+        }
+      } else {
+        CopyInto(temporary.AsConst(), output, T{1}, T{1});
+      }
+    }
+  }
+
+ private:
+  // A secondary destination needs only its own aliases checked: the same
+  // immutable request and workspace have already passed complete validation.
+  template <bool validate = true, AO2MOScalar... C>
+  void CheckCurrentRequest(const AO2MORequest<C...>& request,
+                           NDArray<T, 4> output) const {
+    if constexpr (validate) {
+      request.Validate(frames_);
+      ArrayRequire(request.Shape() == shape_, ArrayErrorCode::kShape);
+    }
+    ArrayCheckScratch(std::span(&request, 1), output);
+    ArrayRequire(
+        !ArrayRangesOverlap(&request, sizeof(request), values_.Span().data(),
+                            values_.Span().size_bytes()),
+        ArrayErrorCode::kAliasing);
+    std::apply(
+        [&](const auto&... slot) {
+          const auto check = [&](const auto& selection) {
+            // CheckExecution already proved output's injective layout.
+            ArrayRequire(!output.Overlaps(selection.coefficients),
+                         ArrayErrorCode::kAliasing);
+            ArrayCheckScratch(selection.columns, output);
+            if constexpr (validate) {
+              ArrayRequire(!ArrayRangesOverlap(selection.columns.data(),
+                                               selection.columns.size_bytes(),
+                                               values_.Span().data(),
+                                               values_.Span().size_bytes()),
+                           ArrayErrorCode::kAliasing);
+              ArrayCheckScratch(values_.Span(), selection.coefficients);
+            }
+          };
+          (check(slot), ...);
+          // Validate every slot before replacing any prepared numerical pack.
+          if constexpr (validate) {
+            (slot.ValidateValues(), ...);
+          }
+        },
+        request.coefficients);
+  }
+  template <AO2MOScalar... C>
+  void PackRequest(const AO2MORequest<C...>& request) {
+    [&]<std::size_t... i>(std::index_sequence<i...>) {
+      (Pack(i, std::get<i>(request.coefficients)), ...);
+    }(std::make_index_sequence<4>{});
+  }
+  template <AO2MOScalar A>
+  void CheckExecution(NDArray<const A, 4> source, NDArray<T, 4> output,
+                      const EinsumExecutionPolicy& execution) const {
     static_assert(std::is_convertible_v<A, T>);
     ArrayRequire(std::equal(source.shape().begin(), source.shape().end(),
                             ao_shape_.begin()) &&
@@ -351,6 +472,11 @@ class AO2MODenseWorkspace {
     ArrayCheckOutput(output, source);
     ArrayCheckScratch(values_.Span(), source, output);
     ArrayCheckScratch(std::span(this, 1), source, output);
+  }
+
+  template <AO2MOScalar A>
+  void ExecuteChecked(NDArray<const A, 4> source, NDArray<T, 4> output,
+                      const EinsumExecutionPolicy& execution) {
     if (output.Size() == 0) {
       return;
     }
@@ -425,7 +551,6 @@ class AO2MODenseWorkspace {
     }
   }
 
- private:
   template <AO2MOScalar C>
   void Pack(std::size_t slot, const AO2MOSelection<C>& source) {
     auto target = memory_.Bind(values_.Span(), slot);
@@ -442,6 +567,7 @@ class AO2MODenseWorkspace {
     }
   }
   std::array<std::size_t, 4> ao_shape_{}, shape_{};
+  std::array<AOFrame, 4> frames_;
   std::size_t panel_rows_;
   TensorMemoryPlan<T, 8> memory_;
   Buffer<T> values_;

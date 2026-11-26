@@ -80,6 +80,21 @@ TEST(Orthogonalization, ComplexMgs2Cgs2RankAndReconstruction) {
   CheckSolverOrthogonalization<std::complex<double>>();
 }
 
+TEST(Orthogonalization, RealProjectionAcceptsStridedInput) {
+  NDArraySpace<double> space(3);
+  std::array<double, 6> basis{1., 2., 3., 4., 5., 6.};
+  std::array<double, 5> data{2., 0., 3., 0., 4.};
+  const auto q = space.Bind(basis, 2);
+  const NDArray<const double, 1> direction(data, {3}, {-2}, 4);
+  std::array<double, 3> coefficients{0., 0., -1.};
+  space.ProjectVectorInto(q, direction, coefficients);
+  EXPECT_DOUBLE_EQ(coefficients[0], 16.);
+  EXPECT_DOUBLE_EQ(coefficients[1], 43.);
+  EXPECT_DOUBLE_EQ(coefficients[2], -1.);
+  EXPECT_THROW(space.ProjectVectorInto(q, direction, std::span(basis).first(2)),
+               ArrayError);
+}
+
 #if defined(AUTOQC_USE_MKL) || defined(AUTOQC_USE_CBLAS)
 template <class T>
 void CheckHouseholderQr() {

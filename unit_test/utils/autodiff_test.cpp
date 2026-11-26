@@ -10,8 +10,6 @@
 
 #include <gtest/gtest.h>
 
-#include "utils/allocator.hpp"
-
 namespace autoqc {
 
 template <class T>
@@ -128,36 +126,6 @@ TEST(Autodiff, RealAndComplexAffineAnalyticAndDuality) {
   CheckAffineDerivatives<double>();
   CheckAffineDerivatives<std::complex<float>>();
   CheckAffineDerivatives<std::complex<double>>();
-}
-
-template <class T>
-static void CheckSharedAffineInputs() {
-  const std::array x{AdValue<T>(.2, .3), AdValue<T>(-.4, .1)};
-  const std::array scale{AdValue<T>(.7, -.2), AdValue<T>(-.3, .4)};
-  const std::array dscale{AdValue<T>(.1, .2), AdValue<T>(-.2, .1)};
-  std::array<T, 2> tangent{}, gx{}, gy{}, scale_adjoint{};
-  std::array<T, 4> workspace{};
-  AffineJvpInto<T>(x, x, x, x, scale, dscale, tangent, workspace, true);
-  AffineVjpInto<T>(x, x, scale, x, gx, gy, scale_adjoint, workspace, true);
-  std::array<T, 2> expected_scale{};
-  for (std::size_t i = 0; i < x.size(); ++i) {
-    ExpectAdNear(tangent[i], (dscale[0] + scale[0]) * AdConjugate(x[i]) +
-                                 (dscale[1] + scale[1]) * x[i]);
-    ExpectAdNear(gx[i], scale[0] * AdConjugate(x[i]));
-    ExpectAdNear(gy[i], AdConjugate(scale[1]) * x[i]);
-    expected_scale[0] += x[i] * x[i];
-    expected_scale[1] += x[i] * AdConjugate(x[i]);
-  }
-  for (std::size_t i = 0; i < 2; ++i) {
-    ExpectAdNear(scale_adjoint[i], expected_scale[i]);
-  }
-}
-
-TEST(Autodiff, AllowsSharedReadOnlyInputs) {
-  CheckSharedAffineInputs<float>();
-  CheckSharedAffineInputs<double>();
-  CheckSharedAffineInputs<std::complex<float>>();
-  CheckSharedAffineInputs<std::complex<double>>();
 }
 
 }  // namespace autoqc

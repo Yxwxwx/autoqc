@@ -152,3 +152,18 @@ TensorMemoryPlan 的每-slot 对齐字段会改变对象布局；所有混用头
 线程安全预算，不能通过再次 Build 绕过限制。预算包含受控 metadata、文本和结果，不等于 RSS。
 
 测试见 `unit_test/utils/allocator_test.cpp` 与 `unit_test/mol/mole_test.cpp`。
+
+`SharedMemoryReservations` 为 allocator 外的不可变存储（如编译产物中的大型配方表）
+做预算 admission，不分配或释放这些数据。每个 registry 显式绑定一个线程安全 BudgetAllocator；
+索引节点也由这个预算分配。同一非空 identity、同一容量共享一次计费，容量变化须使用
+新的 identity。identity 必须稳定并保护相应数据的寿命，registry/budget 必须比 guard 长寿。
+零容量不建节点；失败的首次登记及未提交 guard 的最后一次释放撤销容量和 metadata。
+`Commit()` 在成功准备后保留登记到资源所有者销毁，后续命中不再分配节点。
+
+`MoleOwner::ReserveProgramBytes(identity, bytes)` 同时登记进程和分子两层预算，返回的
+两个 guard 都须在准备成功后 Commit。不同 Mole 可共享进程计费，各自仍执行独立分子限额。
+`ReserveProgramBytes<Provider>(owner)` 复用该协议；有静态配方的 provider 须提供
+`StaticBytes()` / `StaticIdentity()`，无静态表时返回空 guard，不访问 owner。
+`ProgramBytes()` 单列相应 registry 的容量；节点已计入受控 live bytes，不能重复相加。
+进程与分子是两层约束，也不能将二者的同一静态容量相加当作进程占用。
+已提交表计费不会因临时方法对象销毁而消失；它不表示 OS 解除映射、RSS 回落或实际释放页面。

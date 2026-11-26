@@ -7,6 +7,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <type_traits>
 
@@ -415,6 +416,516 @@ void CheckOrbitalChart(std::array<double, channels * 4> occupations,
   EXPECT_LE(reports[0].residual, reports[0].threshold);
   EXPECT_EQ(budget.Stats().allocations, eigen_allocations);
 #endif
+}
+
+template <class T, std::size_t channels>
+static void CheckCoefficientPullback(
+    std::array<double, channels * 4> occupations,
+    std::array<std::uint8_t, 4> active = {1, 1, 1, 1}) {
+  constexpr std::size_t kRows = 5, kColumns = 4, kStorage = 20;
+  const auto scalar = [](double re, double im = 0) -> T {
+    if constexpr (std::same_as<T, double>) {
+      return re;
+    } else {
+      return {re, im};
+    }
+  };
+  const auto conjugate = [](T x) -> T {
+    if constexpr (std::same_as<T, double>) {
+      return x;
+    } else {
+      return std::conj(x);
+    }
+  };
+  BudgetAllocator budget(SystemAllocator());
+  const SCFOrbitalChart chart(
+      NDArray<const double, 2>(occupations, {channels, kColumns}),
+      budget.GetAllocator(), active);
+  std::array<std::array<std::size_t, 2>, 6> pairs{};
+  std::size_t count = 0;
+  for (std::size_t p = 0; p < kColumns; ++p) {
+    for (std::size_t q = p + 1; q < kColumns; ++q) {
+      bool different = false;
+      for (std::size_t h = 0; h < channels; ++h) {
+        different |=
+            occupations[h * kColumns + p] != occupations[h * kColumns + q];
+      }
+      if (active[p] && active[q] && different) {
+        pairs[count++] = {p, q};
+      }
+    }
+  }
+  ASSERT_EQ(count, chart.Coordinates());
+  std::array<T, 40> base_storage{}, output_storage{};
+  std::array<T, 80> seed_storage{}, seed_direction_storage{};
+  std::array<T, kRows * kColumns> base_dense{}, seed_dense{},
+      seed_direction_dense{};
+  constexpr bool kConjugate = !std::same_as<T, double>;
+  const NDArray<const T, 2> base(base_storage, {kRows, kColumns}, {-7, 1}, 28,
+                                 kConjugate);
+  const NDArray<T, 2> output(output_storage, {kRows, kColumns}, {-7, 1}, 28);
+  const NDArray<const T, 2> seed(seed_storage, {kRows, kColumns}, {7, 1}, 0,
+                                 kConjugate);
+  const NDArray<const T, 2> seed_direction(
+      seed_direction_storage, {kRows, kColumns}, {-7, 1}, 28, kConjugate);
+  for (std::size_t p = 0; p < kColumns; ++p) {
+    const T phase = [&] {
+      if constexpr (std::same_as<T, double>) {
+        return T{1};
+      } else {
+        return scalar(std::cos(.2 * double(p + 1)),
+                      std::sin(.2 * double(p + 1)));
+      }
+    }();
+    base_dense[p * kColumns + p] = phase * (p ? 1. : std::cos(.3));
+    if (!p) {
+      base_dense[4 * kColumns] = phase * std::sin(.3);
+    }
+  }
+  for (std::size_t i = 0; i < kRows; ++i) {
+    for (std::size_t p = 0; p < kColumns; ++p) {
+      base_storage[28 - 7 * i + p] = conjugate(base_dense[i * kColumns + p]);
+      seed_dense[i * kColumns + p] =
+          scalar(.07 * std::sin(double(i * kColumns + p + 1)),
+                 .04 * std::cos(double(i + 2 * p + 3)));
+      seed_storage[7 * i + p] = conjugate(seed_dense[i * kColumns + p]);
+      seed_direction_dense[i * kColumns + p] =
+          scalar(.013 * std::cos(double(i + p + 1)),
+                 -.007 * std::sin(double(i + 3 * p + 2)));
+      seed_direction_storage[28 - 7 * i + p] =
+          conjugate(seed_direction_dense[i * kColumns + p]);
+    }
+  }
+  const auto saved_seed = seed_storage;
+  const auto saved_seed_direction = seed_direction_storage;
+  std::array<T, kStorage> point{}, direction{}, adjoint{}, expected{},
+      second_adjoint{}, expected_second{};
+  for (std::size_t i = 0; i < kStorage; ++i) {
+    direction[i] =
+        scalar(.03 * std::sin(double(i + 1)), .02 * std::cos(double(i + 2)));
+  }
+  std::array<T, 256> scratch{};
+  const auto j = chart.RotateJvpWorkspaceElements(kRows),
+             v = chart.RotateVjpWorkspaceElements(kRows),
+             hessian = chart.RotateVjpJvpWorkspaceElements(kRows);
+  EXPECT_EQ(j, count ? kRows * kColumns : 0);
+  EXPECT_EQ(v, count ? 2 * kRows * kColumns + count : 0);
+  EXPECT_EQ(hessian, count ? 4 * kRows * kColumns + count : 0);
+  EXPECT_THROW(chart.RotateJvpWorkspaceElements(kMaxAllocation), ArrayError);
+  EXPECT_THROW(chart.RotateVjpWorkspaceElements(kMaxAllocation), ArrayError);
+  EXPECT_THROW(chart.RotateVjpJvpWorkspaceElements(kMaxAllocation), ArrayError);
+  const auto allocations = budget.Stats().allocations;
+  double worst_fd = 0, worst_duality = 0, worst_basis = 0, worst_second = 0,
+         worst_second_fd = 0, worst_symmetry = 0;
+  for (int layout = 0; layout < 3; ++layout) {
+    const std::ptrdiff_t stride = layout == 0 ? 2 : layout == 1 ? -2 : 0;
+    const std::size_t origin = layout == 1 && count ? 1 + 2 * (count - 1) : 1;
+    const NDArray<const T, 1> x(point, {count}, {stride}, origin, kConjugate);
+    // Independent dense matrix product; pair enumeration does not use chart.
+    const auto oracle = [&](const auto& raw) {
+      auto c = base_dense;
+      for (std::size_t k = 0; k < count; ++k) {
+        const auto index = static_cast<std::size_t>(
+            static_cast<std::ptrdiff_t>(origin) + stride * std::ptrdiff_t(k));
+        const T z = kConjugate ? conjugate(raw[index]) : raw[index];
+        const double radius = std::abs(z);
+        const T b = (radius == 0 ? 1. : std::sin(radius) / radius) * z;
+        std::array<T, kColumns * kColumns> u{};
+        std::array<T, kRows * kColumns> next{};
+        for (std::size_t p = 0; p < kColumns; ++p) {
+          u[p * kColumns + p] = T{1};
+        }
+        const auto [p, q] = pairs[k];
+        u[p * kColumns + p] = u[q * kColumns + q] = std::cos(radius);
+        u[q * kColumns + p] = b;
+        u[p * kColumns + q] = -conjugate(b);
+        for (std::size_t i = 0; i < kRows; ++i) {
+          for (std::size_t a = 0; a < kColumns; ++a) {
+            for (std::size_t b = 0; b < kColumns; ++b) {
+              next[i * kColumns + a] +=
+                  c[i * kColumns + b] * u[b * kColumns + a];
+            }
+          }
+        }
+        c = next;
+      }
+      return c;
+    };
+    const auto objective = [&](const auto& raw) {
+      const auto c = oracle(raw);
+      double value = 0;
+      for (std::size_t i = 0; i < c.size(); ++i) {
+        value += std::real(conjugate(seed_dense[i]) * c[i]);
+      }
+      return value;
+    };
+    // Independent exp(K) jets: coefficients of 1, u, v, uv. Dense matrix
+    // products do not use production pair derivatives, rotations or indexing.
+    const auto mixed_oracle = [&](std::size_t address, T unit) {
+      std::array<std::array<T, kRows * kColumns>, 4> c{};
+      c[0] = base_dense;
+      const auto multiply = [](const auto& left, const auto& right) {
+        auto product = left;
+        for (auto& values : product)
+          values.fill(T{});
+        for (std::size_t mask = 0; mask < 4; ++mask) {
+          for (auto sub = mask;; sub = (sub - 1) & mask) {
+            for (std::size_t i = 0; i < left[0].size() / kColumns; ++i)
+              for (std::size_t p = 0; p < kColumns; ++p)
+                for (std::size_t q = 0; q < kColumns; ++q)
+                  product[mask][i * kColumns + q] +=
+                      left[sub][i * kColumns + p] *
+                      right[mask ^ sub][p * kColumns + q];
+            if (!sub)
+              break;
+          }
+        }
+        return product;
+      };
+      for (std::size_t k = 0; k < count; ++k) {
+        const auto index = static_cast<std::size_t>(
+            static_cast<std::ptrdiff_t>(origin) + stride * std::ptrdiff_t(k));
+        const T z = kConjugate ? conjugate(point[index]) : point[index];
+        const T u =
+            index == address ? (kConjugate ? conjugate(unit) : unit) : T{};
+        const T v = kConjugate ? conjugate(direction[index]) : direction[index];
+        std::array<std::array<T, kColumns * kColumns>, 4> generator{}, term{},
+            rotation{};
+        const auto [p, q] = pairs[k];
+        const std::array values{z, u, v};
+        for (std::size_t part = 0; part < 3; ++part) {
+          generator[part][q * kColumns + p] = values[part];
+          generator[part][p * kColumns + q] = -conjugate(values[part]);
+        }
+        for (std::size_t p = 0; p < kColumns; ++p)
+          term[0][p * kColumns + p] = T{1};
+        rotation = term;
+        for (std::size_t order = 1; order <= 24; ++order) {
+          term = multiply(term, generator);
+          for (std::size_t part = 0; part < 4; ++part)
+            for (std::size_t i = 0; i < term[part].size(); ++i) {
+              term[part][i] /= double(order);
+              rotation[part][i] += term[part][i];
+            }
+        }
+        c = multiply(c, rotation);
+      }
+      double value = 0;
+      for (std::size_t i = 0; i < c[0].size(); ++i)
+        value += std::real(conjugate(seed_dense[i]) * c[3][i] +
+                           conjugate(seed_direction_dense[i]) * c[1][i]);
+      return value;
+    };
+    for (double amplitude : {0., 1e-10, .00011, .009, .011, .31}) {
+      for (std::size_t i = 0; i < point.size(); ++i) {
+        point[i] = amplitude *
+                   scalar(std::sin(double(i + 1)), std::cos(double(i + 2)));
+      }
+      output_storage.fill(scalar(9, -2));
+      adjoint.fill(scalar(.2, -.1));
+      second_adjoint.fill(scalar(.2, -.1));
+      chart.RotateJvpInto(base, x, direction, output,
+                          std::span(scratch).first(j));
+      chart.RotateVjpInto(base, x, seed, adjoint, std::span(scratch).first(v));
+      chart.RotateVjpJvpInto(base, x, direction, seed, seed_direction,
+                             second_adjoint, std::span(scratch).first(hessian));
+      EXPECT_EQ(seed_storage, saved_seed);
+      EXPECT_EQ(seed_direction_storage, saved_seed_direction);
+      double lhs = 0, rhs = 0;
+      for (std::size_t i = 0; i < kRows; ++i) {
+        for (std::size_t p = 0; p < kColumns; ++p) {
+          lhs += std::real(conjugate(seed_dense[i * kColumns + p]) *
+                           output.At({i, p}));
+        }
+      }
+      for (std::size_t i = 0; i < point.size(); ++i) {
+        rhs +=
+            std::real(conjugate(adjoint[i] - scalar(.2, -.1)) * direction[i]);
+      }
+      worst_duality = std::max(worst_duality, std::abs(lhs - rhs));
+      EXPECT_NEAR(lhs, rhs, 1e-12);
+      double best = 1, second_best = 1;
+      for (double h : {1e-3, 1e-4, 1e-5, 1e-6}) {
+        auto plus = point, minus = point;
+        for (std::size_t i = 0; i < point.size(); ++i) {
+          plus[i] += h * direction[i];
+          minus[i] -= h * direction[i];
+        }
+        const auto positive = oracle(plus), negative = oracle(minus);
+        std::array<T, kStorage> plus_adjoint{}, minus_adjoint{};
+        auto ps = seed_dense, ms = seed_dense;
+        for (std::size_t i = 0; i < ps.size(); ++i) {
+          ps[i] += h * seed_direction_dense[i];
+          ms[i] -= h * seed_direction_dense[i];
+        }
+        chart.RotateVjpInto(base, x.Rebind(plus, origin),
+                            NDArray<const T, 2>(ps, {kRows, kColumns}),
+                            plus_adjoint, scratch);
+        chart.RotateVjpInto(base, x.Rebind(minus, origin),
+                            NDArray<const T, 2>(ms, {kRows, kColumns}),
+                            minus_adjoint, scratch);
+        double second_error = 0;
+        for (std::size_t i = 0; i < kStorage; ++i)
+          second_error = std::hypot(
+              second_error,
+              std::abs((plus_adjoint[i] - minus_adjoint[i]) / (2 * h) -
+                       (second_adjoint[i] - scalar(.2, -.1))));
+        second_best = std::min(second_best, second_error);
+        double error = 0;
+        for (std::size_t i = 0; i < kRows; ++i) {
+          for (std::size_t p = 0; p < kColumns; ++p) {
+            error = std::hypot(error, std::abs((positive[i * kColumns + p] -
+                                                negative[i * kColumns + p]) /
+                                                   (2 * h) -
+                                               output.At({i, p})));
+          }
+        }
+        best = std::min(best, error);
+      }
+      worst_fd = std::max(worst_fd, best);
+      worst_second_fd = std::max(worst_second_fd, second_best);
+      EXPECT_LT(best, 1e-9);
+      EXPECT_LT(second_best, 1e-9);
+      for (std::size_t i = 0; i < point.size(); ++i) {
+        T value{};
+        for (int part = 0; part < (kConjugate ? 2 : 1); ++part) {
+          const T unit = part ? scalar(0, 1) : T{1};
+          constexpr double kStep = 1e-5;
+          auto plus = point, minus = point;
+          plus[i] += kStep * unit;
+          minus[i] -= kStep * unit;
+          value += unit * ((objective(plus) - objective(minus)) / (2 * kStep));
+        }
+        expected[i] = value;
+        T second{};
+        for (int part = 0; part < (kConjugate ? 2 : 1); ++part) {
+          const T unit = part ? scalar(0, 1) : T{1};
+          second += unit * mixed_oracle(i, unit);
+        }
+        expected_second[i] = second;
+        const auto second_error =
+            std::abs(second_adjoint[i] - scalar(.2, -.1) - second);
+        worst_second = std::max(worst_second, second_error);
+        EXPECT_LT(second_error, 1e-12);
+        const auto error = std::abs(adjoint[i] - scalar(.2, -.1) - value);
+        worst_basis = std::max(worst_basis, error);
+        EXPECT_LT(error, 1e-9);
+      }
+      chart.RotateVjpInto(base, x, seed, adjoint, std::span(scratch).first(v));
+      chart.RotateVjpJvpInto(base, x, direction, seed, seed_direction,
+                             second_adjoint, std::span(scratch).first(hessian));
+      for (std::size_t i = 0; i < point.size(); ++i) {
+        EXPECT_NEAR(std::abs(adjoint[i] - scalar(.2, -.1) - T{2} * expected[i]),
+                    0, 2e-9);
+        EXPECT_NEAR(std::abs(second_adjoint[i] - scalar(.2, -.1) -
+                             T{2} * expected_second[i]),
+                    0, 2e-12);
+      }
+      std::array<T, kStorage> other{}, other_bar{}, seed_bar{};
+      std::array<T, kRows * kColumns> zero_seed{};
+      for (std::size_t i = 0; i < kStorage; ++i)
+        other[i] = scalar(.017 * std::cos(double(i + 2)),
+                          .011 * std::sin(double(i + 3)));
+      chart.RotateVjpInto(base, x, seed_direction, seed_bar, scratch);
+      chart.RotateVjpJvpInto(base, x, other, seed,
+                             NDArray<const T, 2>(zero_seed, {kRows, kColumns}),
+                             other_bar, scratch);
+      double uv = 0, vu = 0;
+      for (std::size_t i = 0; i < kStorage; ++i) {
+        uv += std::real(
+            conjugate(other[i]) *
+            ((second_adjoint[i] - scalar(.2, -.1)) / T{2} - seed_bar[i]));
+        vu += std::real(conjugate(direction[i]) * other_bar[i]);
+      }
+      worst_symmetry = std::max(worst_symmetry, std::abs(uv - vu));
+      EXPECT_NEAR(uv, vu, 1e-12);
+      for (std::size_t i = 0; i < output_storage.size(); ++i) {
+        bool logical = false;
+        for (std::size_t mu = 0; mu < kRows; ++mu)
+          for (std::size_t p = 0; p < kColumns; ++p)
+            logical |= i == 28 - 7 * mu + p;
+        if (!logical)
+          EXPECT_EQ(output_storage[i], scalar(9, -2));
+      }
+#if defined(_OPENMP)
+      if (layout == 0 && amplitude == .31) {
+        std::array<std::array<T, 40>, 2> parallel_output{};
+        std::array<std::array<T, kStorage>, 2> parallel_adjoint{};
+        std::array<std::array<T, kStorage>, 2> parallel_second{};
+        std::array<std::array<T, 256>, 2> parallel_scratch{};
+#pragma omp parallel for num_threads(2) schedule(static)
+        for (int worker = 0; worker < 2; ++worker) {
+          chart.RotateJvpInto(base, x, direction,
+                              NDArray<T, 2>(parallel_output[worker],
+                                            {kRows, kColumns}, {-7, 1}, 28),
+                              parallel_scratch[worker]);
+          chart.RotateVjpInto(base, x, seed, parallel_adjoint[worker],
+                              parallel_scratch[worker]);
+          chart.RotateVjpJvpInto(base, x, direction, seed, seed_direction,
+                                 parallel_second[worker],
+                                 parallel_scratch[worker]);
+        }
+        for (std::size_t worker = 0; worker < 2; ++worker) {
+          for (std::size_t i = 0; i < kRows; ++i)
+            for (std::size_t p = 0; p < kColumns; ++p)
+              EXPECT_NEAR(std::abs(parallel_output[worker][28 - 7 * i + p] -
+                                   output.At({i, p})),
+                          0, 1e-14);
+          for (std::size_t i = 0; i < kStorage; ++i)
+            EXPECT_NEAR(std::abs(parallel_adjoint[worker][i] -
+                                 (adjoint[i] - scalar(.2, -.1)) / T{2}),
+                        0, 1e-14);
+          for (std::size_t i = 0; i < kStorage; ++i)
+            EXPECT_NEAR(
+                std::abs(parallel_second[worker][i] - expected_second[i]), 0,
+                1e-14);
+        }
+      }
+#endif
+      const auto saved_output = output_storage;
+      const auto saved_adjoint = adjoint;
+      const auto saved_second = second_adjoint;
+      if (j)
+        EXPECT_THROW(chart.RotateJvpInto(base, x, direction, output,
+                                         std::span(scratch).first(j - 1)),
+                     ArrayError);
+      if (v)
+        EXPECT_THROW(chart.RotateVjpInto(base, x, seed, adjoint,
+                                         std::span(scratch).first(v - 1)),
+                     ArrayError);
+      if (hessian)
+        EXPECT_THROW(chart.RotateVjpJvpInto(
+                         base, x, direction, seed, seed_direction,
+                         second_adjoint, std::span(scratch).first(hessian - 1)),
+                     ArrayError);
+      EXPECT_THROW(
+          chart.RotateVjpJvpInto(base, x, direction, seed, seed_direction,
+                                 std::span(point), scratch),
+          ArrayError);
+      EXPECT_THROW(chart.RotateVjpJvpInto(
+                       base, x, std::span(direction).first(kStorage - 1), seed,
+                       seed_direction, second_adjoint, scratch),
+                   ArrayError);
+      EXPECT_THROW(
+          chart.RotateVjpJvpInto(base, x, direction, seed,
+                                 NDArray<const T, 2>(seed_direction_storage,
+                                                     {kRows, kColumns - 1}),
+                                 second_adjoint, scratch),
+          ArrayError);
+      EXPECT_THROW(chart.RotateVjpJvpInto(base, x, direction, seed,
+                                          seed_direction.Rebind(scratch, 28),
+                                          second_adjoint, scratch),
+                   ArrayError);
+      EXPECT_THROW(chart.RotateJvpInto(base, x, direction, output,
+                                       std::span(output_storage)),
+                   ArrayError);
+      EXPECT_THROW(
+          chart.RotateVjpInto(base, x, seed, std::span(point), scratch),
+          ArrayError);
+      EXPECT_THROW(
+          chart.RotateJvpInto(base, x, std::span(direction).first(kStorage - 1),
+                              output, scratch),
+          ArrayError);
+      EXPECT_EQ(output_storage, saved_output);
+      EXPECT_EQ(adjoint, saved_adjoint);
+      EXPECT_EQ(second_adjoint, saved_second);
+      const auto old_seed_direction = seed_direction_storage[28];
+      seed_direction_storage[28] = T(std::numeric_limits<double>::quiet_NaN());
+      EXPECT_THROW(
+          chart.RotateVjpJvpInto(base, x, direction, seed, seed_direction,
+                                 second_adjoint, scratch),
+          ArrayError);
+      seed_direction_storage[28] = old_seed_direction;
+      EXPECT_EQ(second_adjoint, saved_second);
+      if (count) {
+        const auto old = point[origin];
+        point[origin] = T(std::numeric_limits<double>::quiet_NaN());
+        EXPECT_THROW(chart.RotateJvpInto(base, x, direction, output, scratch),
+                     ArrayError);
+        EXPECT_THROW(chart.RotateVjpInto(base, x, seed, adjoint, scratch),
+                     ArrayError);
+        EXPECT_THROW(
+            chart.RotateVjpJvpInto(base, x, direction, seed, seed_direction,
+                                   second_adjoint, scratch),
+            ArrayError);
+        point[origin] = old;
+        EXPECT_EQ(output_storage, saved_output);
+        EXPECT_EQ(adjoint, saved_adjoint);
+        EXPECT_EQ(second_adjoint, saved_second);
+        const auto old_direction = direction[origin];
+        direction[origin] = T(std::numeric_limits<double>::quiet_NaN());
+        EXPECT_THROW(
+            chart.RotateVjpJvpInto(base, x, direction, seed, seed_direction,
+                                   second_adjoint, scratch),
+            ArrayError);
+        direction[origin] = old_direction;
+        EXPECT_EQ(second_adjoint, saved_second);
+      }
+    }
+  }
+  EXPECT_EQ(budget.Stats().allocations, allocations);
+  const NDArray<const T, 1> empty_point(point, {count}, {0}, 1, kConjugate);
+  const NDArray<const T, 2> empty_base({}, {0, kColumns});
+  const NDArray<T, 2> empty_output({}, {0, kColumns});
+  const auto saved_empty_adjoint = adjoint;
+  EXPECT_EQ(chart.RotateJvpWorkspaceElements(0), 0);
+  EXPECT_EQ(chart.RotateVjpWorkspaceElements(0), 0);
+  EXPECT_EQ(chart.RotateVjpJvpWorkspaceElements(0), 0);
+  chart.RotateJvpInto(empty_base, empty_point, direction, empty_output, {});
+  chart.RotateVjpInto(empty_base, empty_point, empty_base, adjoint, {});
+  chart.RotateVjpJvpInto(empty_base, empty_point, direction, empty_base,
+                         empty_base, adjoint, {});
+  EXPECT_EQ(adjoint, saved_empty_adjoint);
+  msg::println(
+      "orbital chart AD complex={} channels={} pairs={} FD_abs={:.6e} "
+      "basis_abs={:.6e} duality={:.6e} jvp_elements={} vjp_elements={} "
+      "second_abs={:.6e} second_fd={:.6e} symmetry={:.6e} second_elements={}",
+      kConjugate, channels, count, worst_fd, worst_basis, worst_duality, j, v,
+      worst_second, worst_second_fd, worst_symmetry, hessian);
+}
+
+TEST(SOSCF, FixedChartCoefficientPullbacksMatchIndependentProducts) {
+  CheckCoefficientPullback<double, 1>({2, 2, 0, 0});
+  CheckCoefficientPullback<std::complex<double>, 1>({1, 1, 0, 0});
+  CheckCoefficientPullback<double, 2>({1, 0, 1, 0, 0, 0, 1, 0});
+  CheckCoefficientPullback<std::complex<double>, 2>({1, 0, 1, 0, 0, 0, 1, 0});
+  CheckCoefficientPullback<double, 1>({2, 2, 2, 2});
+  CheckCoefficientPullback<std::complex<double>, 1>({0, 0, 1, 0}, {0, 0, 1, 1});
+  const auto large = []<class T>() {
+    const auto scalar = [](double re, double im = 0) -> T {
+      if constexpr (std::same_as<T, double>)
+        return re;
+      else
+        return {re, im};
+    };
+    BudgetAllocator budget(SystemAllocator());
+    const std::array occupations{1., 0.};
+    const SCFOrbitalChart chart(NDArray<const double, 2>(occupations, {1, 2}),
+                                budget.GetAllocator());
+    const std::array<T, 4> base{T{1}, T{}, T{}, T{1}},
+        seed{T{1}, T{}, T{}, T{}}, dseed{T{.07}, T{}, T{}, T{}};
+    std::array<T, 1> point{}, direction{scalar(.3, .2)}, bar{};
+    std::array<T, 17> scratch{};
+    for (T z : {T{}, scalar(1e150), scalar(-1e150), scalar(0, 1e150),
+                scalar(1e150, 1e150)}) {
+      point[0] = z;
+      bar.fill(T{});
+      chart.RotateVjpJvpInto(NDArray<const T, 2>(base, {2, 2}),
+                             NDArray<const T, 1>(point, {1}), direction,
+                             NDArray<const T, 2>(seed, {2, 2}),
+                             NDArray<const T, 2>(dseed, {2, 2}), bar, scratch);
+      const auto radius = std::abs(z);
+      const auto sinc = radius == 0 ? 1. : std::sin(radius) / radius;
+      const auto radial = radius == 0 ? T{} : z / radius;
+      const auto expected =
+          -sinc * direction[0] - .07 * sinc * z -
+          (std::cos(radius) - sinc) *
+              std::real(ArrayConjugate(direction[0]) * radial) * radial;
+      EXPECT_NEAR(std::abs(bar[0] - expected), 0, 1e-12);
+    }
+  };
+  large.template operator()<double>();
+  large.template operator()<std::complex<double>>();
 }
 
 TEST(SOSCF, FixedChartPhysicalGradientMatchesFiniteDifferences) {

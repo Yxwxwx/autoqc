@@ -39,6 +39,26 @@ struct UNOReport {
   double spin_squared = std::numeric_limits<double>::quiet_NaN();
   BasisDigest density_identity{};
 };
+
+template <LapackScalar T>
+BasisDigest UNODensityIdentity(
+    const AOFrame& frame, const std::array<NDArray<const T, 2>, 3>& matrices) {
+  BasisHash hash;
+  hash.Text("autoqc-spin-summed-spatial-density-v1");
+  for (auto byte : frame.identity) {
+    hash.Byte(byte);
+  }
+  for (auto matrix : matrices) {
+    for (std::size_t i = 0; i < matrix.Size(); ++i) {
+      const auto value = matrix.Read(matrix.LinearOffset(i));
+      for (double component : {std::real(value), std::imag(value)}) {
+        hash.Word(
+            std::bit_cast<std::uint64_t>(component == 0 ? 0. : component));
+      }
+    }
+  }
+  return hash.Finish();
+}
 template <class T>
 struct UNOOutput {
   NDArray<T, 2> coefficients, spin_density;
@@ -81,21 +101,8 @@ class UNOWorkspace {
     options.Validate();
     Validate(frame, overlap, densities, output);
     UNOReport report;
-    BasisHash hash;
-    hash.Text("autoqc-spin-summed-spatial-density-v1");
-    for (auto byte : frame.identity) {
-      hash.Byte(byte);
-    }
-    for (auto matrix : {overlap, densities[0].matrix, densities[1].matrix}) {
-      for (std::size_t i = 0; i < matrix.Size(); ++i) {
-        const auto value = matrix.Read(matrix.LinearOffset(i));
-        for (double component : {std::real(value), std::imag(value)}) {
-          hash.Word(
-              std::bit_cast<std::uint64_t>(component == 0 ? 0. : component));
-        }
-      }
-    }
-    report.density_identity = hash.Finish();
+    report.density_identity = UNODensityIdentity<T>(
+        frame, {overlap, densities[0].matrix, densities[1].matrix});
     if (!n_) {
       return report;
     }
@@ -433,6 +440,9 @@ class NaturalOrbitals {
   }
   bool SourceConverged() const {
     return converged_;
+  }
+  std::size_t Bytes() const {
+    return ArraySizeAdd(values_.Bytes(), occupations_.Bytes());
   }
   NDArray<const T, 2> Overlap() const& {
     return Read(0);

@@ -15,6 +15,8 @@
 
 #include <gtest/gtest.h>
 
+#include "utils/resources.hpp"
+
 namespace autoqc {
 struct alignas(256) AlignedValue {
   double value;
@@ -224,6 +226,11 @@ TEST(ArenaAllocator, GrowthFailureRetainedReuseAndFreeAll) {
     auto a = allocator.AllocBytes(128, 1), b = allocator.AllocBytes(128, 1);
     ASSERT_TRUE(a && b);
     EXPECT_EQ(arena.Capacity(), 512);
+    EXPECT_TRUE(arena.Overlaps(a.Value()));
+    EXPECT_TRUE(arena.Overlaps(b.Value().last(1)));
+    EXPECT_FALSE(arena.Overlaps({}));
+    const std::array<std::byte, 8> external{};
+    EXPECT_FALSE(arena.Overlaps(external));
     EXPECT_EQ(backing.Stats().live_bytes, 512);
     auto failed = allocator.AllocBytes(512);
     EXPECT_FALSE(failed);
@@ -273,6 +280,76 @@ TEST(Buffer, MoveCloneEmptyAndFailurePreserveOwnership) {
   }
   EXPECT_EQ(first.Stats().live_bytes, 0);
   EXPECT_EQ(second.Stats().live_bytes, 0);
+}
+
+TEST(SharedMemoryReservations, OneChargeRollbackMoveAndPersistentCommit) {
+  static const std::array<int, 2> identities{};
+  BudgetAllocator<true> budget(SystemAllocator(), 8192);
+  {
+    SharedMemoryReservations memory(budget);
+    auto first = memory.Reserve(&identities[0], 64);
+    const auto allocations = budget.Stats().allocations;
+    auto same = memory.Reserve(&identities[0], 64);
+    EXPECT_EQ(budget.Stats().allocations, allocations);
+    EXPECT_EQ(memory.Bytes(), 64U);
+    EXPECT_EQ(budget.ReservedBytes(), 64U);
+    EXPECT_THROW(memory.Reserve(&identities[0], 65), ArrayError);
+    EXPECT_THROW(memory.Reserve(&identities[0], 0), ArrayError);
+    EXPECT_THROW(memory.Reserve(nullptr, 1), ArrayError);
+    EXPECT_THROW(
+        memory.Reserve(&identities[1], std::numeric_limits<std::size_t>::max()),
+        ArrayError);
+    auto moved = std::move(same);
+    EXPECT_EQ(same.Bytes(), 0U);
+    first.Reset();
+    EXPECT_EQ(memory.Bytes(), 64U);
+    moved.Reset();
+    EXPECT_EQ(memory.Bytes(), 0U);
+    EXPECT_EQ(budget.ReservedBytes(), 0U);
+    EXPECT_EQ(budget.Stats().live_bytes, 0U);
+    auto retained = memory.Reserve(&identities[1], 128);
+    retained.Commit();
+    retained.Reset();
+    EXPECT_EQ(memory.Bytes(), 128U);
+    const auto committed_allocations = budget.Stats().allocations;
+    {
+      auto reuse = memory.Reserve(&identities[1], 128);
+      EXPECT_EQ(budget.Stats().allocations, committed_allocations);
+      auto pending = memory.Reserve(&identities[0], 64);
+      reuse = std::move(pending);
+      EXPECT_EQ(memory.Bytes(), 192U);
+    }
+    EXPECT_EQ(memory.Bytes(), 128U);
+    EXPECT_EQ(budget.ReservedBytes(), 128U);
+    EXPECT_EQ(memory.Reserve(nullptr, 0).Bytes(), 0U);
+  }
+  EXPECT_EQ(budget.ReservedBytes(), 0U);
+  EXPECT_EQ(budget.Stats().live_bytes, 0U);
+  EXPECT_EQ(budget.AvailableBytes(), budget.Limit());
+}
+
+TEST(SharedMemoryReservations, CapacityAndMetadataFailureCanRetry) {
+  static const int identity = 0;
+  TestBackend origin;
+  BudgetAllocator<true> budget(origin.GetAllocator(), 8192);
+  SharedMemoryReservations memory(budget);
+  origin.fail = true;
+  EXPECT_THROW(memory.Reserve(&identity, 256), std::bad_alloc);
+  EXPECT_EQ(memory.Bytes(), 0U);
+  EXPECT_EQ(budget.ReservedBytes(), 0U);
+  EXPECT_EQ(budget.Stats().live_bytes, 0U);
+  origin.fail = false;
+  {
+    auto accepted = memory.Reserve(&identity, 256);
+    const auto live = budget.Stats().live_bytes;
+    EXPECT_THROW(memory.Reserve(&origin, budget.Limit()), ArrayError);
+    EXPECT_EQ(memory.Bytes(), 256U);
+    EXPECT_EQ(budget.Stats().live_bytes, live);
+  }
+  EXPECT_EQ(memory.Bytes(), 0U);
+  EXPECT_EQ(budget.ReservedBytes(), 0U);
+  EXPECT_EQ(budget.Stats().live_bytes, 0U);
+  EXPECT_EQ(origin.frees, 1);
 }
 
 TEST(PmrResource, NestedContainersExplicitCopyWithoutDefaultResource) {

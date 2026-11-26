@@ -1814,6 +1814,7 @@ class DoubleGroupSCFModel : public Base {
                          RkbSCFOrbitals, SCFIndependentOrbitals>;
 
  public:
+  using SymmetryType = SymmetrySpec<G, NoSpinRestriction, Antiunitary>;
   static constexpr bool kSupportsSMH = true;
   explicit DoubleGroupSCFModel(Base physical) : Base(std::move(physical)) {}
   void SetSymmetry(const DoubleGroupSCFRequest& request) {

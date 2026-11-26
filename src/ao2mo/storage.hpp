@@ -33,21 +33,66 @@
 
 namespace autoqc {
 
+// Caller admits the rectangular AO window against a complete stored row.
+template <AO2MOScalar T>
+static void ReadAO2MOPackedPairPanel(const T* values, std::size_t k,
+                                     std::size_t l, NDArray<T, 2> panel) {
+  auto* target = panel.data();
+  const auto strides = panel.strides();
+  // Prepared rectangles are in bounds; use triangular row
+  // intervals, as in the local symmetry packer.
+  for (std::size_t i = 0; i < panel.shape()[0]; ++i) {
+    const auto a = k + i;
+    const auto lower = l <= a ? std::min(panel.shape()[1], a - l + 1) : 0;
+    auto* strip = target + i * strides[0];
+    auto address = PairCount(a, PairKind::kSymmetric) + l;
+    for (std::size_t j = 0; j < lower; ++j) {
+      strip[j * strides[1]] = values[address + j];
+    }
+    address = PairCount(l + lower, PairKind::kSymmetric) + a;
+    for (std::size_t j = lower; j < panel.shape()[1]; ++j) {
+      strip[j * strides[1]] = values[address];
+      address += l + j + 1;
+    }
+  }
+}
+
 #if defined(AUTOQC_USE_HDF5)
-// Synchronous disposable half, not a checkpoint or a reusable scientific cache.
-// Caller admits source/workspace/IOPlan/cache and aggregate shard disk bytes,
-// and matches the scientific request before entering on all ranks. Produce is
-// collective (e.g. a relay); consume is owner-local. Neither retains dataset
-// views. Publish only a successfully flushed and closed generation; reopen it
-// read-only and validate its schema before consumption. The session owns paths
-// and resources and applies its explicit Finish policy.
-template <AO2MOScalar T, class Produce, class Consume>
-void WithAO2MOHalfFile(ScratchSession& session, ScratchFileId id,
-                       std::array<std::size_t, 2> shape,
-                       std::uint64_t generation, IOPlan<T, 2>& io,
-                       Produce&& produce, Consume&& consume,
-                       HdfCacheLimits cache = {},
-                       StorageFaults* faults = nullptr) {
+template <AO2MOScalar T>
+static void ReadAO2MOPackedPairPanel(HdfDataset<T, 2>& half, std::size_t row,
+                                     std::size_t k, std::size_t l,
+                                     NDArray<T, 2> panel, IOPlan<T, 2>& io) {
+  for (std::size_t i = 0; i < panel.shape()[0]; ++i) {
+    const auto lower =
+        l <= k + i ? std::min(panel.shape()[1], k + i - l + 1) : 0;
+    if (lower != 0) {
+      auto strip = panel.SliceAxis(0, NDArraySlice::Range(i, i + 1))
+                       .SliceAxis(1, NDArraySlice::Range(0, lower));
+      half.ReadBlockInto({row, PairIndex(k + i, l, PairKind::kSymmetric)},
+                         strip, io);
+    }
+  }
+  const auto transposed = panel.TransposeView({1, 0});
+  for (std::size_t j = 0; j < panel.shape()[1]; ++j) {
+    const auto upper = k < l + j ? std::min(panel.shape()[0], l + j - k) : 0;
+    if (upper != 0) {
+      auto strip = transposed.SliceAxis(0, NDArraySlice::Range(j, j + 1))
+                       .SliceAxis(1, NDArraySlice::Range(0, upper));
+      half.ReadBlockInto({row, PairIndex(l + j, k, PairKind::kSymmetric)},
+                         strip, io);
+    }
+  }
+}
+
+// Handle one phase of a disposable RankLocal half. A collective callback
+// may relay blocks, while a local callback sees only its own shard.
+template <AO2MOScalar T, class Work>
+void WithAO2MOHalfDataset(ScratchSession& session, ScratchFileId id,
+                          std::array<std::size_t, 2> shape,
+                          std::uint64_t generation, HdfFileMode mode,
+                          bool collective, IOPlan<T, 2>& io, Work&& work,
+                          HdfCacheLimits cache = {},
+                          StorageFaults* faults = nullptr) {
   StorageRequire(session.Scope() == StorageScope::kRankLocal,
                  StorageErrorCode::kSchema);
   struct Dataset {
@@ -57,10 +102,9 @@ void WithAO2MOHalfFile(ScratchSession& session, ScratchFileId id,
         : data(create ? file.Create<T, 2>("half", {dimensions})
                       : file.Open<T, 2>("half")) {}
   };
-  const auto phase = [&](bool create) {
-    auto file = session.Open(
-        id, create ? HdfFileMode::kCreateExclusive : HdfFileMode::kReadOnly,
-        create ? generation : 0, cache, faults);
+  {
+    const bool create = mode == HdfFileMode::kCreateExclusive;
+    auto file = session.Open(id, mode, create ? generation : 0, cache, faults);
     auto& context = file.File().Context();
     std::optional<Dataset> dataset;
     const auto close = [&](bool flush) {
@@ -86,26 +130,47 @@ void WithAO2MOHalfFile(ScratchSession& session, ScratchFileId id,
         ArrayRequire(dataset->data.Describe().shape == shape,
                      ArrayErrorCode::kShape);
       });
-      if (create) {
-        CollectivePhase(context, [&] { produce(dataset->data, io); });
+      if (collective) {
+        CollectivePhase(context, [&] { work(dataset->data, io); });
       } else {
-        context.Validate([&] { consume(dataset->data, io); });
+        context.Validate([&] { work(dataset->data, io); });
       }
-      close(create);
+      close(mode != HdfFileMode::kReadOnly);
     } catch (...) {
       const auto failure = std::current_exception();
       close(false);
       std::rethrow_exception(failure);
     }
-  };
-  phase(true);
-  // Only the successful closed write generation can reach the reader.
-  phase(false);
+  }
 }
+
+// Complete, flush and close the primal before the consuming phase. The
+// optional writable phase may replace a row only after its last primal read.
+template <AO2MOScalar T, class Produce, class Consume>
+void WithAO2MOHalfFile(ScratchSession& session, ScratchFileId id,
+                       std::array<std::size_t, 2> shape,
+                       std::uint64_t generation, IOPlan<T, 2>& io,
+                       Produce&& produce, Consume&& consume,
+                       HdfCacheLimits cache = {},
+                       StorageFaults* faults = nullptr, bool replace = false) {
+  WithAO2MOHalfDataset<T>(session, id, shape, generation,
+                          HdfFileMode::kCreateExclusive, true, io, produce,
+                          cache, faults);
+  WithAO2MOHalfDataset<T>(
+      session, id, shape, generation,
+      replace ? HdfFileMode::kReadWrite : HdfFileMode::kReadOnly, false, io,
+      consume, cache, faults);
+}
+#endif  // AUTOQC_USE_HDF5
+
 struct AO2MOGtoOutcoreOptions {
   std::size_t tile = 64, ao_panel = 128, row_tile = 32;
   std::size_t half_cache_bytes = 1024UZ * 1024, io_bytes = 8UZ * 1024 * 1024;
   HdfCacheLimits cache{};
+  bool allow_spill = HdfStorageAvailable(), fixed_row_tile = false;
+  // Publish canonical p>=q rows in triangular order for identical real
+  // bra selections. The request shape remains the full logical shape.
+  bool symmetric_bra = false, require_half_cache = false;
 };
 
 // Prepared exact scalar-Coulomb source -> owner-local half -> bounded MO
@@ -124,9 +189,10 @@ class AO2MOGtoOutcoreWorkspace {
     TensorMemoryPlan<T, 3> panels;
     std::array<std::size_t, 4> shape{};
     std::size_t n = 0, pairs = 0, local_rows = 0, controlled_bytes = 0;
-    std::size_t external_bytes = 0, source_bytes = 0, pair_bytes = 0;
+    std::size_t external_bytes = 0, source_external_bytes = 0;
+    std::size_t source_bytes = 0, pair_bytes = 0;
     std::size_t boundary_count = 0;
-    bool caches_rows = false;
+    bool caches_rows = false, unbounded_external = false;
   };
   static Layout Query(const ExecutionContext& context, const GtoPlan& plan,
                       MoleView molecule,
@@ -148,16 +214,24 @@ class AO2MOGtoOutcoreWorkspace {
     ArrayRequire(
         options.tile > 0 && options.ao_panel > 0 && options.row_tile > 0,
         ArrayErrorCode::kBounds);
-    ArrayRequire(options.cache.metadata_bytes >= 1024 &&
-                     options.cache.chunk_bytes > 0 &&
-                     options.cache.sieve_bytes > 0,
-                 ArrayErrorCode::kWorkspace);
+    ArrayRequire(
+        !options.allow_spill ||
+            (options.cache.metadata_bytes >= 1024 &&
+             options.cache.chunk_bytes > 0 && options.cache.sieve_bytes > 0),
+        ArrayErrorCode::kWorkspace);
+    ArrayRequire(!options.allow_spill || HdfStorageAvailable(),
+                 ArrayErrorCode::kBackend);
     Layout layout;
     layout.options = options;
     layout.shape = shape;
     layout.n = frame.dimension;
     layout.pairs = PairCount(layout.n, PairKind::kSymmetric);
-    const auto rows = ArrayMultiply(shape[0], shape[1]);
+    const auto source =
+        Source::Query(plan, molecule, left, right, options.ao_panel,
+                      options.tile, options.symmetric_bra);
+    const auto rows = options.symmetric_bra
+                          ? PairCount(shape[0], PairKind::kSymmetric)
+                          : ArrayMultiply(shape[0], shape[1]);
     const auto stripe = ArrayMultiply(static_cast<std::size_t>(context.Size()),
                                       options.ao_panel);
     layout.relay = {.shape = {rows, stripe},
@@ -165,9 +239,9 @@ class AO2MOGtoOutcoreWorkspace {
                     .distribution = GlobalArrayDistribution::kCyclic};
     const auto ga = GlobalArray<T, 2>::Query(context, layout.relay);
     layout.local_rows = ga.elements / stripe;
-    layout.source_bytes = Source::Query(plan, molecule, left, right,
-                                        options.ao_panel, options.tile)
-                              .Bytes();
+    layout.source_bytes = source.Bytes();
+    layout.source_external_bytes = source.external_bytes;
+    layout.unbounded_external = source.unbounded_external;
     layout.pair_bytes =
         Pair::Query(ket_left, ket_right, options.tile, options.row_tile)
             .Bytes();
@@ -175,9 +249,14 @@ class AO2MOGtoOutcoreWorkspace {
 
     layout.panels.Add(std::array{rows, options.ao_panel});
     layout.panels.Add(std::array{context.Size() == 1 ? 0UZ : options.ao_panel});
-    const auto cache_elements = ArrayMultiply(layout.pairs, options.row_tile);
+    const auto cache_rows = options.require_half_cache
+                                ? std::min(layout.local_rows, options.row_tile)
+                                : options.row_tile;
+    const auto cache_elements = ArrayMultiply(layout.pairs, cache_rows);
     layout.caches_rows =
-        ArrayMultiply(cache_elements, sizeof(T)) <= options.half_cache_bytes;
+        options.allow_spill &&
+        (options.require_half_cache ||
+         ArrayMultiply(cache_elements, sizeof(T)) <= options.half_cache_bytes);
     layout.panels.Add(std::array{layout.caches_rows ? cache_elements : 0UZ});
     // IO bytes are a ceiling; retain capacity for every planned transfer.
     const auto batch = std::min(rows, options.row_tile);
@@ -191,31 +270,37 @@ class AO2MOGtoOutcoreWorkspace {
         sizeof(T) +
         (kStorageComplex<T> ? sizeof(typename IOPlan<T, 2>::Wire) : 0);
     layout.options.io_bytes =
-        std::min(options.io_bytes, ArrayMultiply(io_elements, kIoWordBytes));
-    const auto io = IOPlan<T, 2>::Query(layout.options.io_bytes);
+        options.allow_spill ? std::min(options.io_bytes,
+                                       ArrayMultiply(io_elements, kIoWordBytes))
+                            : 0;
     layout.controlled_bytes = ArraySizeAdd(
         sizeof(AO2MOGtoOutcoreWorkspace),
         ArraySizeAdd(
             layout.source_bytes - sizeof(Source),
             ArraySizeAdd(
                 layout.pair_bytes,
-                ArraySizeAdd(
-                    layout.panels.Bytes(),
-                    ArraySizeAdd(
-                        (context.Size() == 1 ? 0UZ : ga.TotalBytes()),
-                        ArraySizeAdd(io.packed_bytes, io.converted_bytes))))));
+                ArraySizeAdd(layout.panels.Bytes(),
+                             context.Size() == 1 ? 0UZ : ga.TotalBytes()))));
     layout.controlled_bytes =
         ArraySizeAdd(layout.controlled_bytes,
                      ArrayMultiply(layout.boundary_count, sizeof(std::size_t)));
     layout.controlled_bytes =
         ArraySizeAdd(layout.controlled_bytes, other_controlled_bytes);
+    std::size_t cache = 0;
+    if (options.allow_spill) {
+      cache = ArraySizeAdd(options.cache.chunk_bytes,
+                           ArraySizeAdd(options.cache.metadata_bytes,
+                                        options.cache.sieve_bytes));
+      const auto io = IOPlan<T, 2>::Query(layout.options.io_bytes);
+      layout.controlled_bytes =
+          ArraySizeAdd(layout.controlled_bytes,
+                       ArraySizeAdd(io.packed_bytes, io.converted_bytes));
+    }
     layout.external_bytes = ArraySizeAdd(
-        external_bytes, ArraySizeAdd(options.cache.chunk_bytes,
-                                     ArraySizeAdd(options.cache.metadata_bytes,
-                                                  options.cache.sieve_bytes)));
+        ArraySizeAdd(external_bytes, layout.source_external_bytes), cache);
     return layout;
   }
-  template <class Plan>
+  template <class Plan, class Additional = std::size_t>
     requires(std::same_as<std::remove_cvref_t<Plan>, GtoPlan> &&
              std::is_lvalue_reference_v<Plan &&>)
   AO2MOGtoOutcoreWorkspace(ExecutionContext& context, Plan&& plan,
@@ -223,7 +308,7 @@ class AO2MOGtoOutcoreWorkspace {
                            const std::array<Request, spins>& requests,
                            Allocator allocator, std::size_t byte_limit,
                            AO2MOGtoOutcoreOptions options = {},
-                           std::size_t other_controlled_bytes = 0,
+                           Additional additional = {},
                            std::size_t external_bytes = 0,
                            EinsumExecutionPolicy execution = {})
       : budget_(allocator, byte_limit),
@@ -240,18 +325,28 @@ class AO2MOGtoOutcoreWorkspace {
       MatchAO2MORequest(context_, source_, {frame, frame, frame, frame},
                         request);
     }
-    context_.MatchWords(std::array<std::uint64_t, 9>{
+    context_.MatchWords(std::array<std::uint64_t, 13>{
         spins, options.tile, options.ao_panel, options.row_tile,
         options.half_cache_bytes, options.io_bytes, options.cache.chunk_bytes,
-        options.cache.metadata_bytes, options.cache.sieve_bytes});
+        options.cache.metadata_bytes, options.cache.sieve_bytes,
+        options.allow_spill, options.fixed_row_tile, options.symmetric_bra,
+        options.require_half_cache});
     constexpr auto minimum_io =
         sizeof(T) +
         (kStorageComplex<T> ? sizeof(typename IOPlan<T, 2>::Wire) : 0);
+    std::size_t other_controlled_bytes = 0;
     for (;;) {
       std::size_t deficit = 0;
       context_.Validate([&] {
-        layout_ = Query(context_, plan, molecule, requests, options,
-                        other_controlled_bytes, external_bytes);
+        layout_ = Query(context_, plan, molecule, requests, options, 0,
+                        external_bytes);
+        if constexpr (std::convertible_to<Additional, std::size_t>) {
+          other_controlled_bytes = additional;
+        } else {
+          other_controlled_bytes = additional(layout_);
+        }
+        layout_.controlled_bytes =
+            ArraySizeAdd(layout_.controlled_bytes, other_controlled_bytes);
         const auto total =
             ArraySizeAdd(layout_.controlled_bytes, layout_.external_bytes);
         deficit = total > byte_limit ? total - byte_limit : 0;
@@ -260,20 +355,22 @@ class AO2MOGtoOutcoreWorkspace {
       if (excess == 0) {
         break;
       }
-      const auto io = IOPlan<T, 2>::Query(layout_.options.io_bytes);
-      const auto io_bytes = ArraySizeAdd(io.packed_bytes, io.converted_bytes);
-      if (options.half_cache_bytes > 0) {
+      const auto io_bytes = layout_.options.io_bytes / minimum_io * minimum_io;
+      if (options.allow_spill && !options.require_half_cache &&
+          options.half_cache_bytes > 0) {
         options.half_cache_bytes = 0;
-      } else if (excess <= io_bytes - minimum_io) {
+      } else if (io_bytes >= minimum_io && excess <= io_bytes - minimum_io) {
         // Keep the numerical layout: smaller tiles can need more GA metadata.
         options.io_bytes = io_bytes - excess;
       } else {
-        context_.Require(
-            options.tile > 1 || options.ao_panel > 1 || options.row_tile > 1,
-            ArrayErrorCode::kWorkspace);
+        context_.Require(options.tile > 1 || options.ao_panel > 1 ||
+                             (!options.fixed_row_tile && options.row_tile > 1),
+                         ArrayErrorCode::kWorkspace);
         options.tile = std::max(1UZ, options.tile / 2);
         options.ao_panel = std::max(1UZ, options.ao_panel / 2);
-        options.row_tile = std::max(1UZ, options.row_tile / 2);
+        if (!options.fixed_row_tile) {
+          options.row_tile = std::max(1UZ, options.row_tile / 2);
+        }
       }
     }
     context_.Validate([&] {
@@ -290,14 +387,17 @@ class AO2MOGtoOutcoreWorkspace {
         ket_right[spin] = std::get<3>(requests[spin].coefficients);
       }
       const auto resource = budget_.GetAllocator();
-      first_.emplace(plan, molecule, left, right, resource,
-                     layout_.source_bytes, options.ao_panel, options.tile,
-                     execution_);
+      first_.emplace(
+          plan, molecule, left, right, resource,
+          ArraySizeAdd(layout_.source_bytes, layout_.source_external_bytes),
+          options.ao_panel, options.tile, execution_, options.symmetric_bra);
       second_.emplace(ket_left, ket_right, resource,
                       ArraySizeAdd(sizeof(Pair), layout_.pair_bytes),
                       options.tile, options.row_tile);
       panels_ = GtoAllocate<T>(resource, layout_.panels.elements);
-      io_.emplace(resource, layout_.options.io_bytes);
+      if (layout_.options.io_bytes) {
+        io_.emplace(resource, layout_.options.io_bytes);
+      }
       boundaries_ = GtoAllocate<std::size_t>(resource, layout_.boundary_count);
       (void)PlanBoundaries(molecule, options.ao_panel, boundaries_.Span());
     });
@@ -311,6 +411,7 @@ class AO2MOGtoOutcoreWorkspace {
   }
   const Layout& Memory() const&& = delete;
   IOPlan<T, 2>& IO() & {
+    ArrayRequire(io_.has_value(), ArrayErrorCode::kWorkspace);
     return *io_;
   }
   std::size_t SourceQuartets() const {
@@ -319,19 +420,218 @@ class AO2MOGtoOutcoreWorkspace {
   MemoryStats Stats() const {
     return budget_.Stats();
   }
-  // Sink is synchronous and owner-local. It must preflight its output/aliases
-  // and resources, and cannot retain blocks or enter collective file calls.
-  template <class Write>
-  AO2MOHalfRelayReport Execute(ScratchSession& session, ScratchFileId id,
-                               std::uint64_t generation, Write&& write,
-                               StorageFaults* faults = nullptr) {
+  typename Source::ShellCache PrepareSourceCache(Allocator allocator,
+                                                 std::size_t bytes) const {
+    return typename Source::ShellCache(*first_, allocator, bytes);
+  }
+  // Recompute the Coulomb values for the AO producer's reverse interval.
+  std::size_t ReadCoulombPairsInto(std::size_t first, NDArray<double, 2> out) {
+    ArrayCheckScratch(panels_.Span(), out);
+    return first_->ReadCoulombPairsInto(first, out);
+  }
+  // Owner supplies each cotangent half block; the original AO producer receives
+  // its whole MO-row panel. Both callbacks are synchronous and owner-local.
+  // The caller retains/recomputes the half values needed by the numerical VJP.
+  template <class Produce, class Consume>
+  AO2MOHalfRelayReport RelayAdjointInto(std::uint64_t generation,
+                                        Produce&& produce, Consume&& consume) {
     context_.Validate([&] {
       ValidateExecution();
+      ArrayRequire(generation != 0, ArrayErrorCode::kLayout);
+    });
+    if (ArrayProduct(layout_.shape) == 0) {
+      return {.generation = generation, .complete = true};
+    }
+    const auto rows = layout_.relay.shape[0];
+    const auto width = layout_.options.ao_panel;
+    auto values = layout_.panels.Bind(panels_.Span(), 0);
+    const auto boundaries = boundaries_.Span();
+    if (relay_) {
+      return RelayAO2MOHalfAdjointInto(
+          context_, relay_->Handle(), layout_.pairs,
+          NDArray<T, 2>(values, {rows, width}),
+          layout_.panels.Bind(panels_.Span(), 1), generation, produce, consume,
+          kMaxAllocation, boundaries);
+    }
+    AO2MOHalfRelayReport report{.generation = generation};
+    const Timer<> total;
+    for (std::size_t first = 0; rows != 0 && first < layout_.pairs;) {
+      const auto count = boundaries.empty()
+                             ? std::min(width, layout_.pairs - first)
+                             : boundaries[report.rounds + 1] - first;
+      const NDArray<T, 2> panel(values, {rows, count});
+      Timer<> phase;
+      produce(0UZ, 0UZ, first, panel);
+      report.produce_seconds += phase.Elapsed().wall;
+      phase.Reset();
+      consume(first, panel.AsConst());
+      report.consume_seconds += phase.Elapsed().wall;
+      ++report.rounds;
+      first += count;
+    }
+    report.wall_seconds = total.Elapsed().wall;
+    report.complete = true;
+    return report;
+  }
+  // Sink is synchronous and owner-local. It must preflight its output/aliases
+  // and resources, and cannot retain blocks or enter collective file calls.
+  // Each owner row tile receives all its ket panels before the next tile.
+  // In replace mode the sink receives the writable half tile as a fifth
+  // argument. It may replace the values on the last ket panel only.
+  template <bool replace = false, class Write>
+  AO2MOHalfRelayReport ExecuteResident(
+      std::uint64_t generation, Write&& write, std::span<T> resident_half,
+      typename Source::ShellCache* cache = nullptr) {
+    context_.Validate([&] {
+      ArrayRequire(resident_half.size() ==
+                       ArrayMultiply(layout_.local_rows, layout_.pairs),
+                   ArrayErrorCode::kWorkspace);
+    });
+    return ExecuteHalf<replace>(generation, write, resident_half, kNoHalfFile,
+                                cache);
+  }
+
+  template <class Consume>
+  AO2MOHalfRelayReport RelayReplacedHalfInto(std::uint64_t generation,
+                                             std::span<const T> resident,
+                                             Consume&& consume) {
+    context_.Validate([&] {
+      ArrayRequire(
+          resident.size() == ArrayMultiply(layout_.local_rows, layout_.pairs),
+          ArrayErrorCode::kShape);
+    });
+    return RelayReplacedHalf(generation, resident, kNoHalfFile, consume);
+  }
+
+#if defined(AUTOQC_USE_HDF5)
+  // Caller-owned resident_half holds complete leading rows of this rank.
+  template <bool replace = false, class Write>
+  AO2MOHalfRelayReport Execute(ScratchSession& session, ScratchFileId id,
+                               std::uint64_t generation, Write&& write,
+                               StorageFaults* faults = nullptr,
+                               std::span<T> resident_half = {}) {
+    context_.Validate([&] {
+      ArrayRequire(&session.Context() == &context_ &&
+                       session.Scope() == StorageScope::kRankLocal,
+                   ArrayErrorCode::kLayout);
+    });
+    const auto disk = [&](std::size_t stored, auto& produce, auto& consume) {
+      context_.Validate([&] {
+        ArrayRequire(layout_.options.allow_spill, ArrayErrorCode::kWorkspace);
+        (void)session.Path(id);
+      });
+      WithAO2MOHalfFile<T>(
+          session, id, {stored, layout_.pairs}, generation, IO(),
+          [&](auto& half, auto& io) {
+            produce([&](std::size_t row, std::size_t first, auto block) {
+              half.WriteBlock({row, first}, block, io);
+            });
+          },
+          [&](auto& half, auto& io) {
+            consume(
+                [&](std::size_t row, auto block) {
+                  half.ReadBlockInto({row, 0}, block, io);
+                },
+                [&](std::size_t row, std::size_t k, std::size_t l, auto panel) {
+                  ReadAO2MOPackedPairPanel(half, row, k, l, panel, io);
+                },
+                [&](std::size_t row, auto block) {
+                  half.WriteBlock({row, 0}, block, io);
+                });
+          },
+          layout_.options.cache, faults, replace);
+    };
+    return ExecuteHalf<replace>(generation, write, resident_half, disk);
+  }
+
+  // The preceding writable half execution must have finished and closed its
+  // file on every rank. The reopened suffix and resident prefix now hold bars.
+  template <class Consume>
+  AO2MOHalfRelayReport RelayReplacedHalfInto(ScratchSession& session,
+                                             ScratchFileId id,
+                                             std::uint64_t file_generation,
+                                             std::uint64_t relay_generation,
+                                             std::span<const T> resident,
+                                             Consume&& consume) {
+    std::size_t stored = 0;
+    context_.Validate([&] {
       ArrayRequire(&session.Context() == &context_ &&
                        session.Scope() == StorageScope::kRankLocal &&
-                       generation != 0,
+                       layout_.pairs && resident.size() % layout_.pairs == 0 &&
+                       resident.size() / layout_.pairs <= layout_.local_rows,
                    ArrayErrorCode::kLayout);
-      (void)session.Path(id);
+      stored = layout_.local_rows - resident.size() / layout_.pairs;
+    });
+    AO2MOHalfRelayReport report;
+    WithAO2MOHalfDataset<T>(
+        session, id, {stored, layout_.pairs}, file_generation,
+        HdfFileMode::kReadOnly, true, IO(),
+        [&](auto& half, auto& io) {
+          report = RelayReplacedHalf(
+              relay_generation, resident,
+              [&](std::size_t row, std::size_t first, auto block) {
+                half.ReadBlockInto({row, first}, block, io);
+              },
+              consume);
+        },
+        layout_.options.cache);
+    return report;
+  }
+#endif
+
+ private:
+  static constexpr auto kNoHalfFile = [](auto&&...) {
+    ArrayRequire(false, ArrayErrorCode::kLayout);
+  };
+
+  template <class Read, class Consume>
+  AO2MOHalfRelayReport RelayReplacedHalf(std::uint64_t generation,
+                                         std::span<const T> resident,
+                                         Read&& read, Consume& consume) {
+    const auto pairs = layout_.pairs;
+    const auto retained = pairs ? resident.size() / pairs : 0;
+    return RelayAdjointInto(
+        generation,
+        [&](std::size_t, std::size_t row, std::size_t first,
+            NDArray<T, 2> out) {
+          const auto count = out.shape()[0];
+          const auto keep =
+              row < retained ? std::min(count, retained - row) : 0UZ;
+          if (keep) {
+            const NDArray<const T, 2> values(
+                resident, {keep, out.shape()[1]},
+                {static_cast<std::ptrdiff_t>(pairs), 1}, row * pairs + first);
+            CopyInto(values, out.SliceAxis(0, NDArraySlice::Range(0, keep)));
+          }
+          if (keep < count) {
+            read(row + keep - retained, first,
+                 out.SliceAxis(0, NDArraySlice::Range(keep, count)));
+          }
+        },
+        consume);
+  }
+
+  template <bool replace, class Write, class File>
+  AO2MOHalfRelayReport ExecuteHalf(
+      std::uint64_t generation, Write& write, std::span<T> resident_half,
+      File&& file, typename Source::ShellCache* source_cache = nullptr) {
+    context_.Validate([&] {
+      ValidateExecution();
+      ArrayRequire(generation != 0, ArrayErrorCode::kLayout);
+      ArrayRequire(
+          resident_half.empty() ||
+              (layout_.pairs > 0 && resident_half.size() % layout_.pairs == 0 &&
+               resident_half.size() / layout_.pairs <= layout_.local_rows),
+          ArrayErrorCode::kShape);
+      ArrayCheckScratch(resident_half,
+                        NDArray<T, 1>(panels_.Span(), {panels_.Span().size()}));
+      if constexpr (replace) {
+        ArrayRequire(layout_.pairs != 0 &&
+                         (layout_.caches_rows ||
+                          resident_half.size() ==
+                              ArrayMultiply(layout_.local_rows, layout_.pairs)),
+                     ArrayErrorCode::kWorkspace);
+      }
     });
     context_.MatchWords(std::array<std::uint64_t, 1>{generation});
     quartets_ = 0;
@@ -341,14 +641,19 @@ class AO2MOGtoOutcoreWorkspace {
     AO2MOHalfRelayReport report;
     const Timer<> total;
     const auto publish = [&](std::size_t local, std::size_t r, std::size_t s,
-                             NDArray<const T, 3> block) {
+                             NDArray<const T, 3> block,
+                             NDArray<T, 2> half = {}) {
       const auto width = layout_.options.row_tile;
       const auto global =
           (local / width * static_cast<std::size_t>(context_.Size()) +
            static_cast<std::size_t>(context_.Rank())) *
               width +
           local % width;
-      write(global, r, s, block);
+      if constexpr (replace) {
+        write(global, r, s, block, half);
+      } else {
+        write(global, r, s, block);
+      }
     };
     if (layout_.pairs == 0) {
       context_.Validate([&] {
@@ -363,101 +668,146 @@ class AO2MOGtoOutcoreWorkspace {
               .wall_seconds = total.Elapsed().wall,
               .complete = true};
     }
-    WithAO2MOHalfFile<T>(
-        session, id, {layout_.local_rows, layout_.pairs}, generation, *io_,
-        [&](auto& half, auto& io) {
-          if (!relay_) {
-            report.generation = generation;
-            const auto rows = layout_.local_rows;
-            const auto capacity = layout_.options.ao_panel;
-            const auto boundaries = boundaries_.Span();
-            std::size_t window = 0;
-            for (std::size_t first = 0; rows != 0 && first < layout_.pairs;
-                 ++window) {
-              const auto count = boundaries.empty()
-                                     ? std::min(capacity, layout_.pairs - first)
-                                     : boundaries[window + 1] - first;
-              const NDArray<T, 2> panel(layout_.panels.Bind(panels_.Span(), 0),
-                                        {rows, count});
-              Timer<> phase;
-              quartets_ += first_->ReadInto(first, panel);
-              report.produce_seconds += phase.Elapsed().wall;
-              phase.Reset();
-              half.WriteBlock({0, first}, panel.AsConst(), io);
-              report.consume_seconds += phase.Elapsed().wall;
-              first += count;
+    const auto retained =
+        resident_half.empty() ? 0 : resident_half.size() / layout_.pairs;
+    const auto stored = layout_.local_rows - retained;
+    const bool spills =
+        context_.Size() == 1 ? stored != 0 : context_.MaxCount(stored) != 0;
+    const NDArray<T, 2> memory(resident_half, {retained, layout_.pairs});
+    const auto produce = [&](auto&& write_disk) {
+      const auto store = [&](std::size_t row, std::size_t first,
+                             NDArray<const T, 2> block) {
+        const auto keep =
+            row < retained ? std::min(retained - row, block.shape()[0]) : 0UZ;
+        if (keep) {
+          auto target =
+              memory.SliceAxis(0, NDArraySlice::Range(row, row + keep))
+                  .SliceAxis(
+                      1, NDArraySlice::Range(first, first + block.shape()[1]));
+          CopyInto(block.SliceAxis(0, NDArraySlice::Range(0, keep)), target);
+        }
+        if (keep < block.shape()[0]) {
+          write_disk(
+              row + keep - retained, first,
+              block.SliceAxis(0, NDArraySlice::Range(keep, block.shape()[0])));
+        }
+      };
+      if (!relay_) {
+        report.generation = generation;
+        const auto rows = layout_.local_rows;
+        const auto capacity = layout_.options.ao_panel;
+        const auto boundaries = boundaries_.Span();
+        std::size_t window = 0;
+        for (std::size_t first = 0; rows != 0 && first < layout_.pairs;
+             ++window) {
+          const auto count = boundaries.empty()
+                                 ? std::min(capacity, layout_.pairs - first)
+                                 : boundaries[window + 1] - first;
+          const NDArray<T, 2> panel(layout_.panels.Bind(panels_.Span(), 0),
+                                    {rows, count});
+          Timer<> phase;
+          quartets_ += first_->ReadInto(first, panel, source_cache);
+          report.produce_seconds += phase.Elapsed().wall;
+          phase.Reset();
+          store(0, first, panel.AsConst());
+          report.consume_seconds += phase.Elapsed().wall;
+          first += count;
+        }
+        report.complete = true;
+        return;
+      }
+      report = RelayAO2MOHalfInto(
+          context_, relay_->Handle(), layout_.pairs,
+          NDArray<T, 2>(layout_.panels.Bind(panels_.Span(), 0),
+                        {layout_.relay.shape[0], layout_.options.ao_panel}),
+          layout_.panels.Bind(panels_.Span(), 1), generation,
+          [&](std::size_t first, NDArray<T, 2> target) {
+            quartets_ += first_->ReadInto(first, target, source_cache);
+          },
+          [&](std::size_t, std::size_t row, std::size_t first,
+              NDArray<const T, 2> block) { store(row, first, block); },
+          kMaxAllocation, boundaries_.Span());
+    };
+    const auto consume = [&](auto&& read_rows, auto&& read_panel,
+                             auto&& write_rows) {
+      const Timer<> consume;
+      auto cache = layout_.panels.Bind(panels_.Span(), 2);
+      const auto width = layout_.options.row_tile;
+      for (std::size_t begin = 0; begin < layout_.local_rows; begin += width) {
+        const auto count = std::min(width, layout_.local_rows - begin);
+        const auto keep =
+            begin < retained ? std::min(count, retained - begin) : 0UZ;
+        NDArray<T, 2> tile;
+        if constexpr (replace) {
+          if (keep == count) {
+            tile =
+                memory.SliceAxis(0, NDArraySlice::Range(begin, begin + count));
+          } else {
+            tile = NDArray<T, 2>(cache, {count, layout_.pairs});
+            if (keep) {
+              CopyInto(
+                  memory.SliceAxis(0, NDArraySlice::Range(begin, begin + keep))
+                      .AsConst(),
+                  tile.SliceAxis(0, NDArraySlice::Range(0, keep)));
             }
-            report.complete = true;
-            return;
+            read_rows(begin + keep - retained,
+                      tile.SliceAxis(0, NDArraySlice::Range(keep, count)));
           }
-          report = RelayAO2MOHalfInto(
-              context_, relay_->Handle(), layout_.pairs,
-              NDArray<T, 2>(layout_.panels.Bind(panels_.Span(), 0),
-                            {layout_.relay.shape[0], layout_.options.ao_panel}),
-              layout_.panels.Bind(panels_.Span(), 1), generation,
-              [&](std::size_t first, NDArray<T, 2> target) {
-                quartets_ += first_->ReadInto(first, target);
-              },
-              [&](std::size_t, std::size_t row, std::size_t first,
-                  NDArray<const T, 2> block) {
-                half.WriteBlock({row, first}, block, io);
-              },
-              kMaxAllocation, boundaries_.Span());
-        },
-        [&](auto& half, auto& io) {
-          const Timer<> consume;
-          auto cache = layout_.panels.Bind(panels_.Span(), 2);
-          const auto width = layout_.options.row_tile;
-          for (std::size_t begin = 0; begin < layout_.local_rows;
-               begin += width) {
-            const auto count = std::min(width, layout_.local_rows - begin);
-            if (layout_.caches_rows) {
-              half.ReadBlockInto(
-                  {begin, 0}, NDArray<T, 2>(cache, {count, layout_.pairs}), io);
-            }
-            second_->ExecuteBatches(
-                count,
-                [&](std::size_t row, std::size_t k, std::size_t l,
-                    NDArray<T, 2> panel) {
-                  if (layout_.caches_rows) {
-                    const auto* values = cache.data() + row * layout_.pairs;
-                    auto* target = panel.data();
-                    const auto strides = panel.strides();
-                    // Prepared rectangles are in bounds; use triangular row
-                    // intervals, as in the local symmetry packer.
-                    for (std::size_t i = 0; i < panel.shape()[0]; ++i) {
-                      const auto a = k + i;
-                      const auto lower =
-                          l <= a ? std::min(panel.shape()[1], a - l + 1) : 0;
-                      auto* strip = target + i * strides[0];
-                      auto address = PairCount(a, PairKind::kSymmetric) + l;
-                      for (std::size_t j = 0; j < lower; ++j) {
-                        strip[j * strides[1]] = values[address + j];
-                      }
-                      address = PairCount(l + lower, PairKind::kSymmetric) + a;
-                      for (std::size_t j = lower; j < panel.shape()[1]; ++j) {
-                        strip[j * strides[1]] = values[address];
-                        address += l + j + 1;
-                      }
-                    }
-                  } else {
-                    ReadPacked(half, begin + row, k, l, panel, io);
+        } else if (layout_.caches_rows && keep < count) {
+          read_rows(begin + keep - retained,
+                    NDArray<T, 2>(cache, {count - keep, layout_.pairs}));
+        }
+        second_->ExecuteBatches(
+            count,
+            [&](std::size_t row, std::size_t k, std::size_t l,
+                NDArray<T, 2> panel) {
+              if (row < keep || layout_.caches_rows) {
+                const auto* values = [&] {
+                  if constexpr (replace) {
+                    return tile.data() + row * layout_.pairs;
                   }
-                },
-                [&](std::size_t row, std::size_t r, std::size_t s,
-                    NDArray<const T, 3> block) {
-                  publish(begin + row, r, s, block);
-                },
-                execution_);
+                  return row < keep
+                             ? resident_half.data() +
+                                   (begin + row) * layout_.pairs
+                             : cache.data() + (row - keep) * layout_.pairs;
+                }();
+                ReadAO2MOPackedPairPanel(values, k, l, panel);
+              } else {
+                read_panel(begin + row - retained, k, l, panel);
+              }
+            },
+            [&](std::size_t row, std::size_t r, std::size_t s,
+                NDArray<const T, 3> block) {
+              publish(begin + row, r, s, block, tile);
+            },
+            execution_);
+        if constexpr (replace) {
+          if (keep < count) {
+            if (keep) {
+              CopyInto(
+                  tile.SliceAxis(0, NDArraySlice::Range(0, keep)).AsConst(),
+                  memory.SliceAxis(0,
+                                   NDArraySlice::Range(begin, begin + keep)));
+            }
+            write_rows(
+                begin + keep - retained,
+                tile.SliceAxis(0, NDArraySlice::Range(keep, count)).AsConst());
           }
-          report.consume_seconds += consume.Elapsed().wall;
-        },
-        layout_.options.cache, faults);
+        }
+      }
+      report.consume_seconds += consume.Elapsed().wall;
+    };
+    if (spills) {
+      file(stored, produce, consume);
+    } else {
+      CollectivePhase(context_, [&] { produce(kNoHalfFile); });
+      context_.Validate(
+          [&] { consume(kNoHalfFile, kNoHalfFile, kNoHalfFile); });
+    }
     report.wall_seconds = total.Elapsed().wall;
     return report;
   }
 
- private:
   void ValidateExecution() const {
     ArrayRequire(execution_.max_threads > 0 &&
                      execution_.max_threads <= context_.ThreadLimit(),
@@ -504,29 +854,6 @@ class AO2MOGtoOutcoreWorkspace {
     }
     return count;
   }
-  static void ReadPacked(HdfDataset<T, 2>& half, std::size_t row, std::size_t k,
-                         std::size_t l, NDArray<T, 2> panel, IOPlan<T, 2>& io) {
-    for (std::size_t i = 0; i < panel.shape()[0]; ++i) {
-      const auto lower =
-          l <= k + i ? std::min(panel.shape()[1], k + i - l + 1) : 0;
-      if (lower != 0) {
-        auto strip = panel.SliceAxis(0, NDArraySlice::Range(i, i + 1))
-                         .SliceAxis(1, NDArraySlice::Range(0, lower));
-        half.ReadBlockInto({row, PairIndex(k + i, l, PairKind::kSymmetric)},
-                           strip, io);
-      }
-    }
-    const auto transposed = panel.TransposeView({1, 0});
-    for (std::size_t j = 0; j < panel.shape()[1]; ++j) {
-      const auto upper = k < l + j ? std::min(panel.shape()[0], l + j - k) : 0;
-      if (upper != 0) {
-        auto strip = transposed.SliceAxis(0, NDArraySlice::Range(j, j + 1))
-                         .SliceAxis(1, NDArraySlice::Range(0, upper));
-        half.ReadBlockInto({row, PairIndex(l + j, k, PairKind::kSymmetric)},
-                           strip, io);
-      }
-    }
-  }
   BudgetAllocator<> budget_;
   ExecutionContext& context_;
   AO2MODataVersion source_;
@@ -542,6 +869,7 @@ class AO2MOGtoOutcoreWorkspace {
   std::size_t quartets_ = 0;
 };
 
+#if defined(AUTOQC_USE_HDF5)
 // Mole-resource entry; borrowed source/C and final sink remain caller-owned.
 // Declare only live capacity not already charged to this Mole's resources.
 template <AO2MOScalar T, std::size_t spins, class Plan, class Work>
@@ -564,12 +892,18 @@ void WithAO2MOGtoOutcoreWorkspace(
         std::min(molecule.MaxMemoryBytes(), context.MemoryLimit());
     ArrayRequire(used <= ceiling, ArrayErrorCode::kWorkspace);
     limit = std::min(owner->AvailableBytes(), ceiling - used);
-    const auto cache = ArraySizeAdd(
-        options.cache.chunk_bytes,
-        ArraySizeAdd(options.cache.metadata_bytes, options.cache.sieve_bytes));
+    const auto cache =
+        options.allow_spill
+            ? ArraySizeAdd(options.cache.chunk_bytes,
+                           ArraySizeAdd(options.cache.metadata_bytes,
+                                        options.cache.sieve_bytes))
+            : 0UZ;
+    const auto source_external = Workspace::Source::ExternalPayloadBytes(plan);
     reservation.emplace(owner->ReserveExternalBytes(ArraySizeAdd(
-        sizeof(Workspace), ArraySizeAdd(other_controlled_bytes,
-                                        ArraySizeAdd(external_bytes, cache)))));
+        sizeof(Workspace),
+        ArraySizeAdd(other_controlled_bytes,
+                     ArraySizeAdd(source_external,
+                                  ArraySizeAdd(external_bytes, cache))))));
   });
   Workspace workspace(context, plan, molecule.View(), requests,
                       molecule.GetAllocator(), limit, options,

@@ -75,6 +75,7 @@ ScratchSession 文件系统后端。
 缺少数组或错误形状的预检拒绝不修改正式文件，允许补齐后重试。写入/flush/close/
 rename 失败使 transaction 不可继续写或提交；调用者显式 Abort。Abort 关闭资源但保留
 staging，随后由 Session 的失败保留政策处理，或显式 DiscardStaging 后重新 Begin。
+若 Begin 在创建 manifest 时失败，它会关闭并移除本次 staging，调用者可以重试同一代。
 不能依赖 Shared 对象的异常展开析构来关闭文件；未知/不安全 MPIO 失败仍 fail-fast。
 
 ```mermaid

@@ -623,6 +623,162 @@ static std::size_t SplitRkbTasks(
   return calls;
 }
 
+TEST(JK, NativeSpinorTransformScalesActiveAndFrozenCoulomb) {
+  using C = std::complex<double>;
+  const auto molecule =
+      Mole::Create().Atom("He", 0., 0., 0.).Basis("sto-3g").Build();
+  const auto allocator = molecule.GetAllocator();
+  const auto frame = MakeAOFrame(molecule.View(), AoRepresentation::kSpinor);
+  constexpr std::size_t n = 2;
+  ASSERT_EQ(frame.dimension, n);
+  std::array<C, n * n> c_mem{1., 0., 0., 1.}, d_mem{1., 0., 0., 1.},
+      h_mem{-1., C(.1, .2), C(.1, -.2), -.9}, h_eff_mem{}, h_ref_mem{};
+  std::array<C, n * n * n * n> g_mem{}, g_ref_mem{};
+  const NDArray<const C, 2> c(c_mem, {n, n}), h(h_mem, {n, n});
+  const DensityView<C> core{frame, NDArray<const C, 2>(d_mem, {n, n}),
+                            DensitySymmetry::kHermitian};
+  const NDArray<C, 2> h_eff(h_eff_mem, {n, n}), h_ref(h_ref_mem, {n, n});
+  const NDArray<C, 4> g(g_mem, {n, n, n, n}), g_ref(g_ref_mem, {n, n, n, n});
+  Runtime runtime;
+  ExecutionContext context(runtime);
+  const GtoRequest request(GtoBackend::kLibcint, GtoOperator::kCoulomb,
+                           AoRepresentation::kSpinor);
+  constexpr double scale = .37, constant = .2;
+  {
+    const JKPlan<C> plan(molecule.View(), request, JKAlgorithm::kDirect,
+                         GtoSymmetry::kS1, allocator, context);
+    SpinorMOIntegralWorkspace<JKPlan<C>> workspace(plan, n, 1, allocator);
+    (void)workspace.FrozenCoreAndIntegralsInto(core, h, c, h_ref, g_ref,
+                                               constant);
+  }
+  const auto one_energy = constant + std::real(h.At({0, 0}) + h.At({1, 1}));
+  const auto core_coulomb =
+      std::real(g_ref.At({0, 0, 1, 1}) - g_ref.At({0, 1, 1, 0}));
+  EXPECT_GT(std::abs(core_coulomb), .1);
+  for (const auto algorithm : {JKAlgorithm::kInCore, JKAlgorithm::kDirect}) {
+    const JKPlan<C> plan(molecule.View(), request, algorithm, GtoSymmetry::kS1,
+                         allocator, context);
+    SpinorMOIntegralWorkspace<JKPlan<C>> workspace(plan, n, 1, allocator, {},
+                                                   scale);
+    const auto [energy, report] =
+        workspace.FrozenCoreAndIntegralsInto(core, h, c, h_eff, g, constant);
+    EXPECT_NEAR(energy, one_energy + scale * core_coulomb, 1e-12);
+    for (std::size_t i = 0; i < h_eff_mem.size(); ++i) {
+      const auto expected = h_mem[i] + scale * (h_ref_mem[i] - h_mem[i]);
+      EXPECT_NEAR(std::abs(h_eff_mem[i] - expected), 0., 1e-12);
+    }
+    for (std::size_t i = 0; i < g_mem.size(); ++i) {
+      EXPECT_NEAR(std::abs(g_mem[i] - scale * g_ref_mem[i]), 0., 1e-12);
+    }
+    if (algorithm == JKAlgorithm::kDirect) {
+      SpinorMOIntegralWorkspace<JKPlan<C>> direct(
+          plan, n, 1, allocator, {}, scale, SpinorMOIntegralLayout::kRowMajor);
+      EXPECT_EQ(workspace.AdmittedBytes() - direct.AdmittedBytes(),
+                g.Size() * sizeof(C));
+      std::array<C, n * n * n * n + 2> buffer;
+      const C sentinel(std::numeric_limits<double>::quiet_NaN(), 0.);
+      buffer.fill(sentinel);
+      const NDArray<C, 4> contiguous(buffer, {n, n, n, n}, {8, 4, 2, 1}, 1);
+      const auto [row_energy, row_report] = direct.FrozenCoreAndIntegralsInto(
+          core, h, c, h_eff, contiguous, constant);
+      EXPECT_NEAR(row_energy, energy, 1e-12);
+      EXPECT_EQ(row_report.integral_batches, report.integral_batches);
+      for (std::size_t i = 0; i < g_mem.size(); ++i) {
+        EXPECT_NEAR(std::abs(buffer[i + 1] - g_mem[i]), 0., 1e-12);
+      }
+      EXPECT_TRUE(std::isnan(buffer.front().real()));
+      EXPECT_TRUE(std::isnan(buffer.back().real()));
+      const NDArray<C, 4> reversed(buffer, {n, n, n, n}, {-8, 4, 2, 1}, 9);
+      EXPECT_THROW(direct.Into(frame, c, reversed), ArrayError);
+      EXPECT_THROW(direct.FrozenCoreAndIntegralsInto(core, h, c, h_eff,
+                                                     reversed, constant),
+                   ArrayError);
+      for (std::size_t i = 0; i < g_mem.size(); ++i) {
+        EXPECT_NEAR(std::abs(buffer[i + 1] - g_mem[i]), 0., 1e-12);
+      }
+      SpinorMOIntegralWorkspace<JKPlan<C>> packed(
+          plan, n, 1, allocator, {}, scale,
+          SpinorMOIntegralLayout::kCanonicalPairs);
+      std::array<C, 1> pair_storage{};
+      const NDArray<C, 2> pair(pair_storage, {1, 1});
+      const auto [pair_energy, pair_report] =
+          packed.FrozenCoreAndPairIntegralsInto(core, h, c, h_eff, pair,
+                                                constant);
+      EXPECT_NEAR(pair_energy, energy, 1e-12);
+      EXPECT_EQ(pair_report.integral_batches, report.integral_batches);
+      EXPECT_NEAR(
+          std::abs(pair.At({0, 0}) - (g.At({0, 0, 1, 1}) - g.At({0, 1, 1, 0}))),
+          0., 1e-12);
+      const auto single_row = pair.At({0, 0});
+      EXPECT_EQ(packed.PairRowsInto(frame, c, 0, pair).integral_batches,
+                pair_report.integral_batches);
+      EXPECT_EQ(pair.At({0, 0}), single_row);
+      EXPECT_THROW(packed.PairRowsInto(frame, c, 1, pair), ArrayError);
+      EXPECT_EQ(pair.At({0, 0}), single_row);
+      EXPECT_THROW(packed.Into(frame, c, contiguous), ArrayError);
+      EXPECT_THROW(direct.FrozenCoreAndPairIntegralsInto(core, h, c, h_eff,
+                                                         pair, constant),
+                   ArrayError);
+
+      const std::array densities{SpinorMOPair{0, 0, 0}};
+      std::array<double, 1> representative{};
+      const std::array blocks{SpinorMOPairBlockOf<double>{
+          densities, densities, NDArray<double, 2>(representative, {1, 1}),
+          SpinorMOPairComponent::kCoulomb}};
+      BudgetAllocator<true> budget(allocator, 1UZ << 20);
+      {
+        SpinorMOIntegralWorkspace<JKPlan<C>, double> real(
+            plan, n, 1, budget.GetAllocator(), {}, scale,
+            SpinorMOIntegralLayout::kDensityPairs, 1, 1,
+            {{densities, densities}, {}});
+        const auto mandatory = budget.Stats().live_bytes;
+        const auto check = [&] {
+          const auto [real_energy, real_report] =
+              real.FrozenCoreAndPairBlocksInto(core, h, c, h_eff, blocks,
+                                               constant);
+          EXPECT_NEAR(real_energy, energy, 1e-12);
+          EXPECT_EQ(real_report.integral_batches, report.integral_batches);
+          EXPECT_NEAR(representative[0], scale * g_ref.At({0, 0, 0, 0}).real(),
+                      1e-12);
+        };
+        {
+          auto held =
+              budget.ReserveBytes(budget.AvailableBytes() - sizeof(double));
+          ASSERT_TRUE(held);
+          EXPECT_FALSE(real.TryPrepareRealPairCompensation(1));
+          EXPECT_FALSE(real.TryCacheDensityPanels());
+          EXPECT_EQ(budget.Stats().live_bytes, mandatory);
+          check();
+        }
+        ASSERT_TRUE(real.TryPrepareRealPairCompensation(1));
+        EXPECT_EQ(budget.Stats().live_bytes,
+                  mandatory + sizeof(double) + sizeof(float));
+        check();
+        const auto uncached_pair = representative[0];
+        const auto compensated = budget.Stats().live_bytes;
+        ASSERT_TRUE(real.TryCacheDensityPanels());
+        const auto cached = budget.Stats().live_bytes;
+        EXPECT_GT(cached, compensated);
+        ASSERT_TRUE(real.TryCacheDensityPanels());
+        EXPECT_EQ(budget.Stats().live_bytes, cached);
+        check();
+        EXPECT_EQ(representative[0], uncached_pair);
+        auto scaled_coefficients = c_mem;
+        for (auto& value : scaled_coefficients) {
+          value *= .5;
+        }
+        (void)real.FrozenCoreAndPairBlocksInto(
+            core, h, NDArray<const C, 2>(scaled_coefficients, {n, n}), h_eff,
+            blocks, constant);
+        EXPECT_NEAR(representative[0], uncached_pair / 16., 1e-12);
+      }
+      EXPECT_EQ(budget.Stats().live_bytes, 0U);
+    }
+  }
+  context.Close();
+  runtime.Shutdown();
+}
+
 TEST(JK, PhysicalRkbBlocksMatchFullFourComponentOracle) {
   using C = std::complex<double>;
   const auto allocator = SystemAllocator();
@@ -935,6 +1091,131 @@ TEST(JK, PhysicalRkbBlocksMatchFullFourComponentOracle) {
             }
           }
           const auto saved_h = hactive;
+          if (algorithm == JKAlgorithm::kDirect) {
+            constexpr std::size_t kModes = 4, kPairs = 6, kRows = 4;
+            constexpr auto kLayout = SpinorMOIntegralLayout::kCanonicalPairs;
+            auto coefficients = GtoAllocate<C>(allocator, n * kModes);
+            const NDArray<C, 2> selected(coefficients.Span(), {n, kModes});
+            for (std::size_t i = 0; i < n; ++i) {
+              for (std::size_t j = 0; j < kModes; ++j) {
+                const auto x = static_cast<double>(1 + i * kModes + j);
+                selected.At({i, j}) = C{std::sin(x), std::cos(2 * x)};
+              }
+            }
+            RkbMOIntegralWorkspace dense(plan, kModes, 1, allocator, {}, 1.,
+                                         kLayout);
+            std::array<C, kPairs * kPairs> full{};
+            const NDArray<C, 2> all(full, {kPairs, kPairs});
+            std::array<C, kModes * kModes> h_dense{}, h_panel{};
+            const NDArray<C, 2> dense_h(h_dense, {kModes, kModes});
+            const NDArray<C, 2> panel_h(h_panel, {kModes, kModes});
+            const auto [full_energy, full_report] =
+                dense.FrozenCoreAndPairIntegralsInto(frozen, core_h.AsConst(),
+                                                     selected.AsConst(),
+                                                     dense_h, all, .7);
+            RkbMOIntegralWorkspace raw(plan, kModes, 1, allocator, {}, 1.,
+                                       SpinorMOIntegralLayout::kRowMajor);
+            std::array<C, kModes * kModes * kModes * kModes> chemists{};
+            const NDArray<C, 4> raw_eri(chemists,
+                                        {kModes, kModes, kModes, kModes});
+            const auto [raw_energy, raw_report] =
+                raw.FrozenCoreAndIntegralsInto(frozen, core_h.AsConst(),
+                                               selected.AsConst(), panel_h,
+                                               raw_eri, .7);
+            EXPECT_LT(full_report.integral_batches,
+                      raw_report.integral_batches);
+            EXPECT_NEAR(full_energy, raw_energy, 2e-12);
+            for (auto i = 0UZ; i < h_dense.size(); ++i) {
+              EXPECT_NEAR(std::abs(h_dense[i] - h_panel[i]), 0., 2e-12);
+            }
+            for (auto i = 0UZ; i < kPairs; ++i) {
+              const auto [q, p] =
+                  PairCoordinates(i, kModes, PairKind::kAntisymmetric);
+              for (auto j = 0UZ; j < kPairs; ++j) {
+                const auto [s, r] =
+                    PairCoordinates(j, kModes, PairKind::kAntisymmetric);
+                const auto expected =
+                    raw_eri.At({p, r, q, s}) - raw_eri.At({p, s, q, r});
+                EXPECT_NEAR(std::abs(all.At({i, j}) - expected), 0., 2e-12);
+              }
+            }
+            BudgetAllocator panel_budget(allocator);
+            RkbMOIntegralWorkspace panel(plan, kModes, 1,
+                                         panel_budget.GetAllocator(), {}, 1.,
+                                         kLayout, kRows);
+            const auto tile_bytes = panel.ControlledBytes();
+            const auto tile_admitted = panel.FrozenCoreAdmittedBytes();
+            EXPECT_EQ(dense.ControlledBytes() - tile_bytes,
+                      (kPairs - kRows) * panel.CanonicalRowScratchBytes());
+            EXPECT_LT(tile_admitted, dense.FrozenCoreAdmittedBytes());
+            constexpr auto kCacheBytes = 4096UZ;
+            EXPECT_EQ(panel.CacheCanonicalShellBlocks({0, kMaxAllocation},
+                                                      kCacheBytes),
+                      kCacheBytes);
+            EXPECT_EQ(panel.ControlledBytes(), tile_bytes + kCacheBytes);
+            EXPECT_EQ(panel.FrozenCoreAdmittedBytes(),
+                      tile_admitted + kCacheBytes);
+            const auto panel_allocations = panel_budget.Stats().allocations;
+            constexpr C kSentinel(22., -17.);
+            std::array<C, kRows * kPairs + 2> tile_storage;
+            tile_storage.fill(kSentinel);
+            const auto tile = [&](std::size_t rows) {
+              return NDArray<C, 2>(tile_storage, {rows, kPairs}, {kPairs, 1},
+                                   1);
+            };
+            const auto first = tile(kRows);
+            EXPECT_THROW(
+                panel.PairRowsInto(frame, selected.AsConst(), 3, first),
+                ArrayError);
+            EXPECT_THROW(panel.PairRowsInto(frame, selected.AsConst(), 0, all),
+                         ArrayError);
+            EXPECT_EQ(tile_storage[1], kSentinel);
+            const auto check = [&](auto block, std::size_t begin) {
+              for (std::size_t r = 0; r < block.shape()[0]; ++r) {
+                for (std::size_t s = 0; s < kPairs; ++s) {
+                  EXPECT_NEAR(
+                      std::abs(block.At({r, s}) - all.At({begin + r, s})), 0.,
+                      2e-12);
+                }
+              }
+            };
+            struct PairSinkState {
+              const decltype(check)& check_block;
+              std::size_t next = 0;
+            } state{check};
+            const SpinorMOPairRowSink sink{
+                kRows, &state,
+                [](void* context, std::size_t begin,
+                   NDArray<const C, 2> block) {
+                  auto& received = *static_cast<PairSinkState*>(context);
+                  EXPECT_EQ(begin, received.next);
+                  EXPECT_EQ(block.shape()[0],
+                            std::min(std::size_t{kRows}, kPairs - begin));
+                  received.check_block(block, begin);
+                  received.next += block.shape()[0];
+                }};
+            const auto [tile_energy, tile_report] =
+                panel.StreamFrozenCoreAndPairRows(
+                    frozen, core_h.AsConst(), selected.AsConst(), panel_h,
+                    std::span(tile_storage).subspan(1, kRows * kPairs), sink,
+                    .7);
+            EXPECT_EQ(state.next, kPairs);
+            EXPECT_EQ(tile_energy, full_energy);
+            EXPECT_EQ(h_panel, h_dense);
+            EXPECT_LT(tile_report.integral_batches,
+                      2 * full_report.integral_batches);
+            EXPECT_GT(tile_report.integral_batches,
+                      full_report.integral_batches);
+            EXPECT_EQ(tile_report.shell_quartets,
+                      2 * full_report.shell_quartets);
+            EXPECT_EQ(
+                panel.PairRowsInto(frame, selected.AsConst(), kPairs, tile(0))
+                    .integral_batches,
+                0U);
+            EXPECT_EQ(tile_storage.front(), kSentinel);
+            EXPECT_EQ(tile_storage.back(), kSentinel);
+            EXPECT_EQ(panel_budget.Stats().allocations, panel_allocations);
+          }
           const auto saved_h00 = core_h.At({0, 0});
           core_h.At({0, 0}) += C{0, 1};
           EXPECT_THROW(transform.FrozenCoreInto(frozen, core_h.AsConst(),
@@ -969,7 +1250,9 @@ TEST(JK, PhysicalRkbBlocksMatchFullFourComponentOracle) {
                                     {2, 2, 2, 2});
           EXPECT_THROW(transform.Into(frame, mo.AsConst(), alias), ArrayError);
           EXPECT_EQ(tracked.Stats().allocations, allocations);
-          RkbMOIntegralWorkspace no_active(plan, 0, 1, tracked.GetAllocator());
+          RkbMOIntegralWorkspace no_active(plan, 0, 1, tracked.GetAllocator(),
+                                           {}, 1.,
+                                           SpinorMOIntegralLayout::kRowMajor);
           no_active.Into(frame, NDArray<const C, 2>({}, {n, 0}),
                          NDArray<C, 4>({}, {0, 0, 0, 0}));
           EXPECT_NEAR(no_active.FrozenCoreInto(frozen, core_h.AsConst(),

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <complex>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -55,30 +56,49 @@ struct MixingReport {
   int backend_info = 0;
 };
 
+static inline std::size_t DistributedMixingFactorElements(std::size_t history,
+                                                          std::size_t ranks) {
+  return ArrayMultiply(
+      history, ArraySizeAdd(ArrayMultiply(history, ArraySizeAdd(ranks, 3)), 2));
+}
+
 template <class StateSpace, class ErrorSpace>
 class MixingWorkspacePlan {
  public:
   using Scalar = typename ErrorSpace::Scalar;
   static_assert(std::is_convertible_v<Scalar, typename StateSpace::Scalar>,
                 "The state space must accept the fitted coefficient field");
-  static MixingWorkspacePlan Prepare(const StateSpace& states,
-                                     const ErrorSpace& errors,
-                                     std::size_t history_capacity,
-                                     std::size_t limit = kMaxAllocation) {
+  static MixingWorkspacePlan Prepare(
+      const StateSpace& states, const ErrorSpace& errors,
+      std::size_t history_capacity, std::size_t limit = kMaxAllocation,
+      std::size_t resident_history = kMaxAllocation, bool full_fit = true,
+      bool full_candidate = true) {
     ArrayRequire(history_capacity > 0 &&
                  history_capacity <= BlasCapabilities::kIntegerLimit);
     const auto h = history_capacity;
+    const auto resident = std::min(h, resident_history);
     auto lapack = LeastSquaresWorkspace<Scalar>(h, h, 1);
+    if constexpr (std::same_as<Scalar, double> &&
+                  std::same_as<typename ErrorSpace::StorageScalar, double> &&
+                  requires { errors.Context(); }) {
+      const auto ranks = static_cast<std::size_t>(errors.Context().Size());
+      if (full_fit && resident == h && ranks > 1 && ranks <= h) {
+        lapack.scalar =
+            std::max(lapack.scalar, DistributedMixingFactorElements(h, ranks));
+      }
+    }
     const auto small = ArraySizeAdd(ArrayMultiply(h, h), ArrayMultiply(5, h));
     const std::array requests{
         ModuleMemorySlot::For<typename StateSpace::StorageScalar>(
-            states.StorageElements(h), 0, 1, MemoryPurpose::kPersistent),
+            states.StorageElements(resident), 0, 1, MemoryPurpose::kPersistent),
         ModuleMemorySlot::For<typename StateSpace::StorageScalar>(
-            states.StorageElements(1), 0, 1, MemoryPurpose::kPhase),
+            states.StorageElements(full_candidate ? 1 : 0), 0, 1,
+            MemoryPurpose::kPhase),
         ModuleMemorySlot::For<typename ErrorSpace::StorageScalar>(
-            errors.StorageElements(h), 0, 1, MemoryPurpose::kPersistent),
+            errors.StorageElements(resident), 0, 1, MemoryPurpose::kPersistent),
         ModuleMemorySlot::For<typename ErrorSpace::StorageScalar>(
-            errors.StorageElements(h + 1), 0, 1, MemoryPurpose::kPhase),
+            errors.StorageElements(full_fit ? h + 1 : 0), 0, 1,
+            MemoryPurpose::kPhase),
         ModuleMemorySlot::For<Scalar>(small, 0, 1, MemoryPurpose::kPhase),
         ModuleMemorySlot::For<double>(h, 0, 1, MemoryPurpose::kPhase),
         ModuleMemorySlot::For<int>(h, 0, 1, MemoryPurpose::kControl),
@@ -87,13 +107,16 @@ class MixingWorkspacePlan {
         ModuleMemorySlot::For<double>(lapack.real, 0, 1, MemoryPurpose::kPhase),
         ModuleMemorySlot::For<int>(lapack.integer, 0, 1,
                                    MemoryPurpose::kPhase)};
-    return {ModuleMemoryPlan<10>::Prepare(requests, false, limit), h};
+    return {ModuleMemoryPlan<10>::Prepare(requests, false, limit), h, resident};
   }
   const ModuleMemoryPlan<10>& Memory() const {
     return memory_;
   }
   std::size_t Capacity() const {
     return capacity_;
+  }
+  std::size_t ResidentHistory() const {
+    return resident_;
   }
   std::size_t Bytes() const {
     return memory_.Bytes();
@@ -103,30 +126,41 @@ class MixingWorkspacePlan {
   }
 
  private:
-  MixingWorkspacePlan(ModuleMemoryPlan<10> memory, std::size_t capacity)
-      : memory_(memory), capacity_(capacity) {}
+  MixingWorkspacePlan(ModuleMemoryPlan<10> memory, std::size_t capacity,
+                      std::size_t resident)
+      : memory_(memory), capacity_(capacity), resident_(resident) {}
   ModuleMemoryPlan<10> memory_;
-  std::size_t capacity_;
+  std::size_t capacity_, resident_;
 };
 
 template <class StateSpace, class ErrorSpace>
 class MixingWorkspace {
  public:
   using Scalar = typename ErrorSpace::Scalar;
+  static constexpr bool kExternalHistory = false;
+  static constexpr bool kBlockedFit = false;
   MixingWorkspace(const MixingWorkspacePlan<StateSpace, ErrorSpace>& plan,
                   const StateSpace& states, const ErrorSpace& errors,
                   std::span<std::byte> storage)
+      : MixingWorkspace(plan, states, errors, storage, false) {}
+
+ protected:
+  MixingWorkspace(const MixingWorkspacePlan<StateSpace, ErrorSpace>& plan,
+                  const StateSpace& states, const ErrorSpace& errors,
+                  std::span<std::byte> storage, bool external_history)
       : plan_(plan),
         states_(states),
         errors_(errors),
         resources_(plan.Memory(), storage),
         storage_(storage.first(plan.Bytes())) {
+    ArrayRequire(external_history || plan.Capacity() == plan.ResidentHistory(),
+                 ArrayErrorCode::kLayout);
     ArrayRequire(
         plan.Memory().Slot(0).bytes ==
-            ArrayMultiply(states.StorageElements(plan.Capacity()),
+            ArrayMultiply(states.StorageElements(plan.ResidentHistory()),
                           sizeof(typename StateSpace::StorageScalar)) &&
         plan.Memory().Slot(2).bytes ==
-            ArrayMultiply(errors.StorageElements(plan.Capacity()),
+            ArrayMultiply(errors.StorageElements(plan.ResidentHistory()),
                           sizeof(typename ErrorSpace::StorageScalar)));
     for (const auto& region :
          {std::pair<const void*, std::size_t>{&plan, sizeof(plan)},
@@ -138,6 +172,8 @@ class MixingWorkspace {
     }
     resources_.BeginPhase(0);
   }
+
+ public:
   MixingWorkspace(MixingWorkspacePlan<StateSpace, ErrorSpace>&&,
                   const StateSpace&, const ErrorSpace&,
                   std::span<std::byte>) = delete;
@@ -162,7 +198,7 @@ class MixingWorkspace {
   auto StateStorage() const {
     return states_.Bind(
         resources_.template Get<typename StateSpace::StorageScalar>(0),
-        plan_.Capacity());
+        plan_.ResidentHistory());
   }
   auto Candidate() const {
     return states_.Column(
@@ -173,7 +209,18 @@ class MixingWorkspace {
   auto ErrorStorage() const {
     return errors_.Bind(
         resources_.template Get<typename ErrorSpace::StorageScalar>(2),
-        plan_.Capacity());
+        plan_.ResidentHistory());
+  }
+  auto StateSnapshot(std::size_t index) const {
+    return states_.Column(StateStorage(), index);
+  }
+  auto ErrorSnapshot(std::size_t index) const {
+    return errors_.Column(ErrorStorage(), index);
+  }
+  template <class X, class F>
+  void StoreSnapshot(std::size_t index, X state, F error) {
+    states_.Copy(state, StateSnapshot(index));
+    errors_.Copy(error, ErrorSnapshot(index));
   }
   auto FitStorage() const {
     return errors_.Bind(
@@ -244,60 +291,167 @@ auto AndersonWorkspace(const Space& space, const MixingOptions& options = {},
   return MixingWorkspacePlan<Space, Space>::Prepare(
       space, space, ArraySizeAdd(options.history, 1), limit);
 }
-template <class S, class E, class X, class F>
-MixingHistory PushMixingHistoryInto(MixingWorkspace<S, E>& workspace,
-                                    MixingHistory history, X state, F error) {
+template <class Workspace>
+static auto AdvanceMixingHistory(const Workspace& workspace,
+                                 MixingHistory history) {
   workspace.Validate(history);
-  workspace.CheckState(state);
-  workspace.CheckError(error);
-  ArrayRequire(std::isfinite(workspace.States().Norm(state)) &&
-                   std::isfinite(workspace.Errors().Norm(error)),
-               ArrayErrorCode::kNumeric);
   const auto capacity = workspace.Plan().Capacity();
   const auto index = (history.first + history.size) % capacity;
-  workspace.States().Copy(
-      state, workspace.States().Column(workspace.StateStorage(), index));
-  workspace.Errors().Copy(
-      error, workspace.Errors().Column(workspace.ErrorStorage(), index));
   if (history.size == capacity) {
     history.first = (history.first + 1) % capacity;
   } else {
     ++history.size;
   }
-  return history;
+  return std::pair{index, history};
+}
+
+template <class Workspace, class X, class F>
+static MixingHistory CommitMixingHistory(Workspace& workspace,
+                                         MixingHistory history, X state,
+                                         F error) {
+  const auto [index, next] = AdvanceMixingHistory(workspace, history);
+  workspace.CheckError(error);
+  ArrayRequire(std::isfinite(workspace.States().Norm(state)) &&
+                   std::isfinite(workspace.Errors().Norm(error)),
+               ArrayErrorCode::kNumeric);
+  workspace.StoreSnapshot(index, state, error);
+  return next;
+}
+
+template <class Workspace, class X, class F>
+MixingHistory PushMixingHistoryInto(Workspace& workspace, MixingHistory history,
+                                    X state, F error) {
+  workspace.CheckState(state);
+  return CommitMixingHistory(workspace, history, state, error);
+}
+
+// The method may form its update in Candidate before the fit starts. The fit
+// can reuse this storage as soon as the history snapshot has been committed.
+template <class Workspace, class F>
+MixingHistory PushStagedMixingHistoryInto(Workspace& workspace,
+                                          MixingHistory history, F error) {
+  return CommitMixingHistory(workspace, history, workspace.Candidate(), error);
+}
+
+// Factor the vertically stacked previous triangle and incoming rows.
+// Keeping the augmented RHS column retains the least-squares residual.
+template <class Load>
+static void FoldMixingRows(std::span<double> factor, std::span<double> work,
+                           std::size_t n, std::size_t incoming, Load&& load) {
+  const auto rows = ArraySizeAdd(n, incoming);
+  const auto count = ArrayMultiply(rows, n);
+  ArrayRequire(rows <= BlasCapabilities::kIntegerLimit &&
+                   work.size() >= ArraySizeAdd(count, 2 * n),
+               ArrayErrorCode::kWorkspace);
+  auto matrix = work.first(count);
+  for (std::size_t c = 0; c < n; ++c) {
+    auto column = matrix.subspan(c * rows, rows);
+    std::ranges::copy(factor.subspan(c * n, n), column.begin());
+    load(column.subspan(n), c);
+  }
+  auto tau = work.subspan(count, n);
+  auto scratch = work.subspan(count + n, n);
+  ArrayRequire(LapackQr(static_cast<int>(rows), static_cast<int>(n),
+                        matrix.data(), tau.data(), scratch.data(),
+                        static_cast<int>(scratch.size())) == 0,
+               ArrayErrorCode::kNumeric);
+  std::ranges::fill(factor, 0.);
+  for (std::size_t c = 0; c < n; ++c) {
+    std::ranges::copy(matrix.subspan(c * rows, c + 1),
+                      factor.subspan(c * n, c + 1).begin());
+  }
+}
+
+template <class Workspace>
+static MixingReport SolveMixingFactorsInto(
+    Workspace& workspace, NDArray<typename Workspace::Scalar, 2> active_r,
+    std::span<typename Workspace::Scalar> projected, MixingReport report,
+    const MixingOptions& options) {
+  const auto h = workspace.Plan().Capacity(), columns = active_r.shape()[1];
+  auto gamma = workspace.Small().subspan(h * h, h);
+  const auto fit_small = [&] {
+    const SolverTimingScope timing(
+        options.profile ? &report.timings.small_matrix : nullptr);
+    return LeastSquaresInto(
+        active_r,
+        ArrayColumnMatrix(projected.first(active_r.shape()[0]),
+                          active_r.shape()[0], 1),
+        ArrayColumnMatrix(gamma.first(columns), columns, 1),
+        NDArray<double, 1>(
+            workspace.SingularValues().first(active_r.shape()[0]),
+            {active_r.shape()[0]}),
+        workspace.Lapack(), options.rank_cutoff);
+  };
+  LeastSquaresResult ls;
+  if constexpr (requires { workspace.Errors().Context(); }) {
+    auto& context = workspace.Errors().Context();
+    if (context.Size() > 1) {
+      using Scalar = typename Workspace::Scalar;
+      // The projected RHS is dead after the fit. Reuse its space to send the
+      // coefficients and LAPACK integer status in one broadcast.
+      auto payload = workspace.Small().subspan(h * h, columns + 2);
+      auto status = payload.last(2);
+      context.Validate([&] {
+        if (context.Rank() == 0) {
+          ls = fit_small();
+          if (ls.info || !ls.rank) {
+            std::ranges::fill(gamma.first(columns), Scalar{});
+          }
+          status[0] = Scalar(static_cast<double>(ls.info));
+          status[1] = Scalar(static_cast<double>(ls.rank));
+        }
+      });
+      context.Broadcast(payload, 0);
+      ls = {static_cast<int>(std::real(status[0])),
+            static_cast<std::size_t>(std::real(status[1]))};
+    } else {
+      ls = fit_small();
+    }
+  } else {
+    ls = fit_small();
+  }
+  report.backend_info = ls.info;
+  report.rank = ls.rank;
+  if (ls.info) {
+    report.status = SolverStatus::kBackendFailure;
+    return report;
+  }
+  if (!ls.rank) {
+    report.status = SolverStatus::kBreakdown;
+    return report;
+  }
+  double coefficient_norm = 0;
+  for (auto value : gamma.first(columns)) {
+    if (!SolverFinite(value)) {
+      report.status = SolverStatus::kNonfinite;
+      return report;
+    }
+    coefficient_norm = std::hypot(coefficient_norm, std::abs(value));
+  }
+  report.coefficient_norm = coefficient_norm;
+  if (coefficient_norm > options.coefficient_limit) {
+    report.status = SolverStatus::kStagnation;
+    return report;
+  }
+  report.status = SolverStatus::kConverged;
+  return report;
 }
 
 // D is built from original error snapshots, orthogonalized in ErrorSpace, then
 // solved through its small R by SVD. Dependent-column R coefficients survive;
 // neither an error Gram matrix nor a normal equation is formed.
-template <class S, class E>
-MixingReport FitMixingDifferencesInto(MixingWorkspace<S, E>& workspace,
-                                      MixingHistory history,
-                                      const MixingOptions& options,
-                                      bool consecutive) {
-  using Scalar = typename E::Scalar;
-  const auto& space = workspace.Errors();
+template <class Workspace, class Space, class Matrix, class Vector>
+static MixingReport FitMixingMatrixInto(Workspace& workspace,
+                                        const Space& space, Matrix fit,
+                                        Vector latest, MixingHistory history,
+                                        const MixingOptions& options,
+                                        bool consecutive) {
+  using Scalar = typename Workspace::Scalar;
   const auto h = workspace.Plan().Capacity(), columns = history.size - 1;
-  auto fit = workspace.FitStorage(), errors = workspace.ErrorStorage();
   auto small = workspace.Small();
   auto r = ArrayColumnMatrix(small.first(columns * columns), columns, columns);
-  auto gamma = small.subspan(h * h, h);
   auto projected = small.subspan(h * h + h, h);
   auto scratch = small.subspan(h * h + 2 * h, 3 * h);
-  const auto latest =
-      space.Column(errors, workspace.Position(history, history.size - 1));
-  for (std::size_t j = 0; j < columns; ++j) {
-    auto difference = space.Column(fit, j);
-    const auto left = space.Column(errors, workspace.Position(history, j));
-    if (consecutive) {
-      space.Copy(space.Column(errors, workspace.Position(history, j + 1)),
-                 difference);
-      space.Axpy(Scalar{-1}, left, difference);
-    } else {
-      space.Copy(left, difference);
-      space.Axpy(Scalar{-1}, latest, difference);
-    }
-  }
   NDArray<Scalar, 2> empty({}, {0, columns});
   MixingReport report;
   const auto qr = [&] {
@@ -326,73 +480,180 @@ MixingReport FitMixingDifferencesInto(MixingWorkspace<S, E>& workspace,
   }
   auto active_r = NDArray<Scalar, 2>(r.Storage(), {qr.rank, columns},
                                      {1, static_cast<std::ptrdiff_t>(columns)});
-  const auto ls = [&] {
+  return SolveMixingFactorsInto(workspace, active_r, projected, report,
+                                options);
+}
+
+// Reduce the rank-local augmented QR factors in rank order. Empty and thin
+// ranks contribute zero-padded triangles. Only the small factor is exchanged.
+template <class Workspace, class Space, class Vector>
+static MixingReport FitDistributedDIISInto(Workspace& workspace,
+                                           const Space& space,
+                                           NDArray<double, 2> fit,
+                                           Vector latest, MixingHistory history,
+                                           const MixingOptions& options) {
+  auto& context = space.Context();
+  const auto n = history.size, columns = n - 1;
+  const auto square = ArrayMultiply(n, n);
+  auto backing = workspace.Lapack().scalar;
+  const auto ranks = static_cast<std::size_t>(context.Size());
+  auto factors = backing.first(ArrayMultiply(ranks, square));
+  auto local = factors.subspan(
+      static_cast<std::size_t>(context.Rank()) * square, square);
+  auto merged = backing.subspan(factors.size(), square);
+  auto work = backing.subspan(factors.size() + square);
+  MixingReport report;
+  report.history_size = n;
+  report.backing_bytes = workspace.Plan().Bytes();
+  {
     const SolverTimingScope timing(
-        options.profile ? &report.timings.small_matrix : nullptr);
-    return LeastSquaresInto(
-        active_r, ArrayColumnMatrix(projected.first(qr.rank), qr.rank, 1),
-        ArrayColumnMatrix(gamma.first(columns), columns, 1),
-        NDArray<double, 1>(workspace.SingularValues().first(qr.rank),
-                           {qr.rank}),
-        workspace.Lapack(), options.rank_cutoff);
-  }();
-  report.backend_info = ls.info;
-  report.rank = ls.rank;
-  if (ls.info) {
-    report.status = SolverStatus::kBackendFailure;
-    return report;
+        options.profile ? &report.timings.orthogonalization : nullptr);
+    context.Validate([&] {
+      std::ranges::fill(factors, 0.);
+      ArrayRequire(fit.IsContiguous(ArrayOrder::kColumnMajor),
+                   ArrayErrorCode::kLayout);
+      const auto rows = fit.shape()[0];
+      if (rows == 0) {
+        return;
+      }
+      space.Copy(latest, space.Column(fit, columns));
+      ArrayRequire(
+          std::ranges::all_of(fit.Storage().first(rows * n),
+                              [](double x) { return std::isfinite(x); }),
+          ArrayErrorCode::kNumeric);
+      ArrayRequire(
+          LapackQr(static_cast<int>(rows), static_cast<int>(n), fit.data(),
+                   work.data(), work.data() + n, static_cast<int>(n)) == 0,
+          ArrayErrorCode::kNumeric);
+      for (std::size_t c = 0; c < n; ++c) {
+        std::ranges::copy_n(fit.data() + c * rows, std::min(rows, c + 1),
+                            local.begin() + c * n);
+      }
+      ArrayRequire(
+          std::ranges::all_of(local, [](double x) { return std::isfinite(x); }),
+          ArrayErrorCode::kNumeric);
+    });
+    // Each compact slot has exactly one nonzero contributor.
+    context.Sum(factors);
+    context.Validate([&] {
+      std::ranges::fill(merged, 0.);
+      for (std::size_t rank = 0; rank < ranks; ++rank) {
+        const auto remote = factors.subspan(rank * square, square);
+        FoldMixingRows(merged, work, n, n, [&](auto panel, std::size_t c) {
+          std::ranges::copy(remote.subspan(c * n, n), panel.begin());
+        });
+      }
+    });
   }
-  if (!ls.rank) {
-    report.status = SolverStatus::kBreakdown;
-    return report;
+  // The augmented triangle's final row is zero in every difference column.
+  // Its RHS entry adds a constant to the objective and cannot affect the fit.
+  const auto h = workspace.Plan().Capacity();
+  auto small = workspace.Small();
+  auto triangle = small.first(columns * columns);
+  auto rhs = small.subspan(h * h + h, columns);
+  for (std::size_t c = 0; c < columns; ++c) {
+    std::ranges::copy_n(merged.begin() + c * n, columns,
+                        triangle.begin() + c * columns);
+    rhs[c] = -merged[columns * n + c];
   }
-  double coefficient_norm = 0;
-  for (auto value : gamma.first(columns)) {
-    if (!SolverFinite(value)) {
-      report.status = SolverStatus::kNonfinite;
-      return report;
-    }
-    coefficient_norm = std::hypot(coefficient_norm, std::abs(value));
-  }
-  report.coefficient_norm = coefficient_norm;
-  if (coefficient_norm > options.coefficient_limit) {
-    report.status = SolverStatus::kStagnation;
-    return report;
-  }
-  report.status = SolverStatus::kConverged;
+  report = SolveMixingFactorsInto(workspace,
+                                  ArrayColumnMatrix(triangle, columns, columns),
+                                  rhs, report, options);
+  report.dropped = columns - report.rank;
   return report;
 }
 
-template <class S, class E, class Output>
-MixingReport DIISInto(MixingWorkspace<S, E>& workspace, MixingHistory history,
-                      Output output, const MixingOptions& options = {}) {
-  using Scalar = typename E::Scalar;
-  options.Validate();
+template <class Workspace>
+MixingReport FitMixingDifferencesInto(Workspace& workspace,
+                                      MixingHistory history,
+                                      const MixingOptions& options,
+                                      bool consecutive) {
+  using Scalar = typename Workspace::Scalar;
+  const auto& space = workspace.Errors();
+  const auto h = workspace.Plan().Capacity(), columns = history.size - 1;
+  auto fit = workspace.FitStorage();
+  const auto latest = [&] {
+    const auto current =
+        workspace.ErrorSnapshot(workspace.Position(history, history.size - 1));
+    if constexpr (Workspace::kExternalHistory) {
+      const auto copy = space.Column(fit, h);
+      space.Copy(current, copy);
+      return copy;
+    } else {
+      return current;
+    }
+  }();
+  for (std::size_t j = 0; j < columns; ++j) {
+    auto difference = space.Column(fit, j);
+    if (consecutive) {
+      space.Copy(workspace.ErrorSnapshot(workspace.Position(history, j + 1)),
+                 difference);
+      space.Axpy(Scalar{-1},
+                 workspace.ErrorSnapshot(workspace.Position(history, j)),
+                 difference);
+    } else {
+      space.Copy(workspace.ErrorSnapshot(workspace.Position(history, j)),
+                 difference);
+      space.Axpy(Scalar{-1}, latest, difference);
+    }
+  }
+  if constexpr (!Workspace::kExternalHistory &&
+                std::same_as<decltype(fit), NDArray<double, 2>> &&
+                requires { space.Context(); }) {
+    const auto n = history.size;
+    const auto processes = static_cast<std::size_t>(space.Context().Size());
+    // One compact factor per rank replaces the per-column reductions.
+    if (!consecutive && processes > 1 && processes <= n &&
+        workspace.Lapack().scalar.size() >=
+            DistributedMixingFactorElements(n, processes)) {
+      try {
+        return FitDistributedDIISInto(workspace, space, fit, latest, history,
+                                      options);
+      } catch (const ArrayError& error) {
+        if (error.Code() != ArrayErrorCode::kNumeric) {
+          throw;
+        }
+        MixingReport report;
+        report.status = SolverStatus::kNonfinite;
+        report.history_size = n;
+        report.backing_bytes = workspace.Plan().Bytes();
+        return report;
+      }
+    }
+  }
+  return FitMixingMatrixInto(workspace, space, fit, latest, history, options,
+                             consecutive);
+}
+
+// Fits the original error snapshots. State materialization is independent of
+// the least-squares calculation, so callers may consume one output block.
+template <class Workspace>
+static MixingReport FitDIISCoefficients(Workspace& workspace,
+                                        MixingHistory history,
+                                        const MixingOptions& options,
+                                        typename Workspace::Scalar& last) {
+  using Scalar = typename Workspace::Scalar;
   workspace.Validate(history);
-  workspace.CheckState(output);
-  const BlasThreadScope threads(SolverThreads(options.execution));
-  ArrayRequire(history.size > 0 &&
-               options.history == workspace.Plan().Capacity());
-  const auto& states = workspace.States();
-  const auto& errors = workspace.Errors();
-  const auto latest = workspace.Position(history, history.size - 1),
-             h = workspace.Plan().Capacity();
-  const auto fallback = [&](MixingReport report) {
-    states.Copy(states.Column(workspace.StateStorage(), latest), output);
-    return report;
-  };
+  const auto h = workspace.Plan().Capacity();
+  ArrayRequire(history.size > 0 && options.history == h);
   if (history.size < options.minimum_history || history.size < 2) {
     MixingReport report;
     report.history_size = history.size;
     report.backing_bytes = workspace.Plan().Bytes();
-    return fallback(report);
+    return report;
   }
-  auto report = FitMixingDifferencesInto(workspace, history, options, false);
+  auto report = [&] {
+    if constexpr (requires { workspace.FitBlocks(history, options); }) {
+      return workspace.FitBlocks(history, options);
+    } else {
+      return FitMixingDifferencesInto(workspace, history, options, false);
+    }
+  }();
   if (report.status != SolverStatus::kConverged) {
-    return fallback(report);
+    return report;
   }
   auto gamma = workspace.Small().subspan(h * h, h);
-  Scalar last{1};
+  last = Scalar{1};
   for (std::size_t i = 0; i + 1 < history.size; ++i) {
     last -= gamma[i];
   }
@@ -403,23 +664,57 @@ MixingReport DIISInto(MixingWorkspace<S, E>& workspace, MixingHistory history,
   report.coefficient_norm = coefficient_norm;
   if (!SolverFinite(last) || coefficient_norm > options.coefficient_limit) {
     report.status = SolverStatus::kStagnation;
+    return report;
+  }
+  return report;
+}
+
+template <class Workspace, class Output>
+MixingReport DIISInto(Workspace& workspace, MixingHistory history,
+                      Output output, const MixingOptions& options = {}) {
+  using Scalar = typename Workspace::Scalar;
+  options.Validate();
+  workspace.CheckState(output);
+  const BlasThreadScope threads(SolverThreads(options.execution));
+  Scalar last{};
+  auto report = FitDIISCoefficients(workspace, history, options, last);
+  const auto& states = workspace.States();
+  const auto& errors = workspace.Errors();
+  const auto h = workspace.Plan().Capacity();
+  const auto latest = workspace.Position(history, history.size - 1);
+  const auto fallback = [&](MixingReport report) {
+    if constexpr (requires { workspace.CopyLatestState(latest, output); }) {
+      workspace.CopyLatestState(latest, output);
+    } else {
+      states.Copy(workspace.StateSnapshot(latest), output);
+    }
+    return report;
+  };
+  if (report.status != SolverStatus::kConverged) {
     return fallback(report);
   }
+  const auto gamma = workspace.Small().subspan(h * h, history.size - 1);
   auto candidate = workspace.Candidate();
-  auto fitted = errors.Column(workspace.FitStorage(), h);
-  states.Copy(states.Column(workspace.StateStorage(), latest), candidate);
-  states.Scale(Scalar(1 - options.damping) + Scalar(options.damping) * last,
-               candidate);
-  errors.Copy(errors.Column(workspace.ErrorStorage(), latest), fitted);
-  errors.Scale(last, fitted);
-  for (std::size_t i = 0; i + 1 < history.size; ++i) {
-    const auto index = workspace.Position(history, i);
-    states.Axpy(Scalar(options.damping) * gamma[i],
-                states.Column(workspace.StateStorage(), index), candidate);
-    errors.Axpy(gamma[i], errors.Column(workspace.ErrorStorage(), index),
-                fitted);
+  if constexpr (requires {
+                  workspace.ApplyBlocks(history, options, gamma, last);
+                }) {
+    report.fitted_residual =
+        workspace.ApplyBlocks(history, options, gamma, last);
+  } else {
+    auto fitted = errors.Column(workspace.FitStorage(), h);
+    states.Copy(workspace.StateSnapshot(latest), candidate);
+    states.Scale(Scalar(1 - options.damping) + Scalar(options.damping) * last,
+                 candidate);
+    errors.Copy(workspace.ErrorSnapshot(latest), fitted);
+    errors.Scale(last, fitted);
+    for (std::size_t i = 0; i + 1 < history.size; ++i) {
+      const auto index = workspace.Position(history, i);
+      states.Axpy(Scalar(options.damping) * gamma[i],
+                  workspace.StateSnapshot(index), candidate);
+      errors.Axpy(gamma[i], workspace.ErrorSnapshot(index), fitted);
+    }
+    report.fitted_residual = errors.Norm(fitted);
   }
-  report.fitted_residual = errors.Norm(fitted);
   if (!std::isfinite(report.fitted_residual) ||
       !std::isfinite(states.Norm(candidate))) {
     report.status = SolverStatus::kNonfinite;

@@ -650,9 +650,27 @@ SSLL/LLSS 共享原始块。两次 pair-matrix GEMM 将块贡献累加到活性�
 in-core 路径仍按轨道对分批构造 `D=C_s C_r†`，用 J 后做 `C†JC`；支持系数的
 负 stride/共轭视图和非连续输出。direct 模式无完整 AO 四指标展开，数值工作区
 包括 O(batch·nao² + nao·nactive + nactive²) 的共享 JK 工作区。
-direct 另有三个 O(max_shell²·nactive²) 连续面板和一个 nactive⁴ 输出暂存，
-均在准备期计费；调用方输出仍为 nactive⁴，不能将两个输出容量算成一个。
-direct 的活性积分在完成计算和有限性检查后写回，算术溢出明确拒绝。
+direct 另有三个 O(max_shell²·nactive²) 连续面板。默认的通用输出布局在
+准备期另计一个 nactive⁴ 暂存，积分通过有限性检查后写回。准备时指定
+`SpinorMOIntegralLayout::kRowMajor` 可直接向调用者的连续行主序张量
+累加，省去暂存和复制。非连续输出会在预检时拒绝，运行中的数值或后端
+错误可能使直接累加的输出无效。两种布局都需要调用者提供 nactive⁴ 容量。
+相对论 CI 可用 `SpinorMOIntegralLayout::kCanonicalPairs` 准备 direct
+工作区，再通过 `FrozenCoreAndPairIntegralsInto` 输出连续行主序的
+`<pq||rs>` 矩阵。两对轨道均按较大索引优先的严格三角顺序枚举，每对内部
+按升序排列。调用者提供 `C(nactive,2)²` 个元素。壳块按 bra/ket 重新组合
+后与轨道对面板相乘，ket 面板含交换差，直接累加到输出。
+最后一个构造参数 `max_pair_rows` 可限制轨道对输出的驻留行数。此时由
+`FrozenCoreAndPairRowsInto` 一次写出冻结核结果和首个块，再用
+`PairRowsInto` 写出其余块。每块地址为 `first_row`，输出是连续行主序，
+列宽为 `C(nactive,2)`。准备预算包括一块输出以及两个按块行数缩小的
+壳层变换面板。每个非空块遍历一次壳四元组，可由调用者逐块交给存储层。
+`X2CCorrActiveSpace` 可在 `JKAlgorithm::kDirect` 后接同一布局选项，
+再用 `PairIntegrals()` 借用该矩阵。构造时可传入调用者持有的本地
+`ExecutionContext*`，其内存上限参与准备阶段预算。
+若构造时同时传入 `SpinorMOPairRowSink`，分子投影只保留活性一体矩阵和轨道
+元数据，双电子积分经由一个临时行块发送给调用方。`Report()` 统计所有行块的
+壳积分遍历。回调须在返回前消费当前行块，存储的验证与封存由上层适配器负责。
 计划、系数、输出、描述符、全部 worker scratch 和已知外部 payload 均纳入
 准备期预算；`AdmittedBytes()` 是容量计费，不是进程 RSS。第三方其他内部分配
 沿用 JK 的边界。重复 `Into` 不增加 AutoQC 分配；独立调用须有独立工作区。
@@ -1628,6 +1646,41 @@ chart 元数据不能重叠；支持只读负 stride/共轭输入，输出不得
 再发布，旋转中的数值溢出则可能使输出无效。raw view 的 AO 身份和
 `Cbase†S Cbase=I` 由调用方保证；高层方法仍须检查科学身份与生命周期。
 chart 可只读共享，调用必须有独立输出/scratch，源占据数组不必继续存活。
+
+`RotateJvpInto(Cbase,x,dx,dC,scratch)` 和
+`RotateVjpInto(Cbase,x,Cseed,xbar,scratch)` 提供同一有序乘积的系数导数，
+可接收 MP/CC 的任意系数 cotangent，不要求它具有物理 Fock 的形式。
+Cbase 在此边界固定；复数仍按实内积，不能按全纯函数处理。
+dx/xbar 对应 x 的完整原始 Storage，支持 origin、padding、负 stride、
+重复地址和 conjugate 标记；VJP 对重复地址归并并应用共轭映射的真实伴随。
+dC 只覆盖输出矩阵的逻辑元素，保留 padding；Cseed 是逻辑矩阵视图且保持不变。
+JVP overwrite，VJP add-to。所有可写 backing spans 与输入、chart metadata、
+其他输出和 scratch 都必须分离；无须调用方提供 tape。
+
+`RotateJvpWorkspaceElements(rows)` 为 rows*norb 个 T，
+`RotateVjpWorkspaceElements(rows)` 为 2*rows*norb+npair 个 T；
+没有坐标或 rows=0 时两者都为零。反向扫描用逆旋转重建前缀，
+不保存每个 pair 的完整矩阵。形状、非有限输入、容量和 alias 在写出前检查；
+数值运算溢出可能使结果无效。规则是该 chart 的解析一阶微分，不需要链接
+Enzyme，也不意味着已提供 relaxed HVP 或相关方法的轨道优化器。
+
+`RotateVjpJvpInto(Cbase,x,dx,Cseed,dCseed,xbar,scratch)` 提供同一实际
+有序旋转的方向 pullback：`D[J_chart(x)* Cseed][dx,dCseed]`。
+Cbase 固定，xbar 仍是原始坐标 Storage 上的 add-to 结果；复数以实内积解释。
+Cseed/dCseed 可各自具有不同 stride/origin/conjugation，均保持只读。
+它同时包含前缀方向、反向系数方向和每个 pair 的真实二阶导数，不用原点
+Hessian 或另一种指数 chart 的二阶导数代替非零 x 的几何项。
+
+`RotateVjpJvpWorkspaceElements(rows)` 为 `4*rows*norb+npair` 个 T；无坐标或
+rows=0 时为零。一组 C/dC、另一组反向状态/方向和最终坐标结果均由调用方
+显式提供 scratch；逆旋转重建前缀，不保存逐 pair tape，不新增数值分配。
+近零径向函数使用稳定级数，大半径计算避免形成半径平方/立方。适用数值域
+要求输入及所需中间值有限；非法 shape/alias、非有限输入和短 scratch 先于
+输出写入失败，方向结果先在 scratch 完成后再归并。已有一阶查询和执行不变。
+独立测试采用小矩阵指数的混合方向展开，并检查方向差分、双线性对称性、
+重复/共轭坐标、并发 scratch 和超大有限半径。该接口不依赖 Enzyme；它只是
+完整 relaxed HVP 的 chart 部分，尚不等于振幅/伴随响应和物理 AO2MO/Fock
+依赖已经接通。
 
 当前测试覆盖非正交度量、有限位置的实/复梯度、ROHF 共同轨道、UHF 耦合和
 冻结轨道。`Reserve(n,channels,allocator)` 可预留全部 pair；`Reset(occupations,active)`

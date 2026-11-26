@@ -1,6 +1,7 @@
 #ifndef AUTOQC_AO2MO_PLAN_HPP
 #define AUTOQC_AO2MO_PLAN_HPP
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <complex>
@@ -69,6 +70,17 @@ struct AO2MOSelection {
     return ArrayMultiply(ArrayMultiply(frame.dimension, columns.size()),
                          sizeof(T));
   }
+  void ValidateValues() const {
+    Validate(frame);
+    for (std::size_t i = 0; i < frame.dimension; ++i) {
+      for (const auto column : columns) {
+        const auto value = coefficients.At({i, column});
+        ArrayRequire(
+            std::isfinite(std::real(value)) && std::isfinite(std::imag(value)),
+            ArrayErrorCode::kNumeric);
+      }
+    }
+  }
   void PackInto(NDArray<T, 2> output) const {
     Validate(frame);
     ArrayRequire(output.shape()[0] == frame.dimension &&
@@ -77,19 +89,7 @@ struct AO2MOSelection {
     ArrayCheckOutput(output, coefficients);
     ArrayCheckScratch(columns, output);
     // Reject non-finite selected values before touching the caller's output.
-    for (std::size_t i = 0; i < frame.dimension; ++i) {
-      for (const auto column : columns) {
-        const auto value =
-            coefficients.Read(coefficients.Offset(std::array{i, column}));
-        if constexpr (std::same_as<T, double>) {
-          ArrayRequire(std::isfinite(value), ArrayErrorCode::kNumeric);
-        } else {
-          ArrayRequire(
-              std::isfinite(value.real()) && std::isfinite(value.imag()),
-              ArrayErrorCode::kNumeric);
-        }
-      }
-    }
+    ValidateValues();
     for (std::size_t i = 0; i < frame.dimension; ++i) {
       for (std::size_t j = 0; j < columns.size(); ++j) {
         output.At({i, j}) =
@@ -139,6 +139,41 @@ template <AO2MOScalar C1, AO2MOScalar C2, AO2MOScalar C3, AO2MOScalar C4>
 auto GeneralAO2MO(AO2MOSelection<C1> c1, AO2MOSelection<C2> c2,
                   AO2MOSelection<C3> c3, AO2MOSelection<C4> c4) {
   return AO2MORequest<C1, C2, C3, C4>{{c1, c2, c3, c4}};
+}
+
+// Components of each MO family in a common scalar AO frame. They are not
+// independent alpha/beta orbital families as in UHF. Identity, revision and
+// ordered selections must agree slot by slot; numerical values may differ.
+template <AO2MOScalar T>
+auto ScalarSpinAO2MOChannels(
+    const AOFrame& frame,
+    const std::array<AO2MORequest<T, T, T, T>, 2>& components) {
+  ArrayRequire(frame.layout == AOFrameLayout::kNative &&
+                   frame.representation == AoRepresentation::kSpherical &&
+                   frame.small_component_scale == 1,
+               ArrayErrorCode::kLayout);
+  const std::array frames{frame, frame, frame, frame};
+  for (const auto& request : components) {
+    request.Validate(frames);
+  }
+  [&]<std::size_t... i>(std::index_sequence<i...>) {
+    const auto check = [](const auto& alpha, const auto& beta) {
+      ArrayRequire(alpha.channel == 0 && beta.channel == 1 &&
+                       alpha.version == beta.version &&
+                       std::ranges::equal(alpha.columns, beta.columns),
+                   ArrayErrorCode::kLayout);
+    };
+    (check(std::get<i>(components[0].coefficients),
+           std::get<i>(components[1].coefficients)),
+     ...);
+  }(std::make_index_sequence<4>{});
+  const auto channel = [&](std::size_t sigma, std::size_t tau) {
+    return GeneralAO2MO(std::get<0>(components[sigma].coefficients),
+                        std::get<1>(components[sigma].coefficients),
+                        std::get<2>(components[tau].coefficients),
+                        std::get<3>(components[tau].coefficients));
+  };
+  return std::array{channel(0, 0), channel(0, 1), channel(1, 0), channel(1, 1)};
 }
 
 }  // namespace autoqc

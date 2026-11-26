@@ -19,6 +19,15 @@ struct SpatialAo {};
 struct Spinor2C {};
 struct Rkb4C {};
 
+struct SpatialDeterminantBasis {};
+struct SpinOrbitalDeterminantBasis {};
+struct SpinorDeterminantBasis {};
+struct SpinAdaptedCSFBasis {};
+struct DoubleGroupCSFBasis {};
+struct NoOccupationRestriction {};
+template <class Basis>
+struct FullCI {};
+
 // Scientific descriptors own neither orbital coefficients nor solver state.
 template <class Species, class Ansatz, class Constraint>
 struct WaveFunction {};
@@ -69,6 +78,16 @@ using GhfWaveFunction =
     WaveFunction<ElectronSpecies, SlaterDeterminant, GeneralSpinor>;
 using KrWaveFunction =
     WaveFunction<ElectronSpecies, SlaterDeterminant, KramersPaired>;
+using SpatialFCI =
+    WaveFunction<ElectronSpecies, FullCI<SpatialDeterminantBasis>,
+                 NoOccupationRestriction>;
+using SpinCSFFCI = WaveFunction<ElectronSpecies, FullCI<SpinAdaptedCSFBasis>,
+                                NoOccupationRestriction>;
+using SpinOrbitalFCI =
+    WaveFunction<ElectronSpecies, FullCI<SpinOrbitalDeterminantBasis>,
+                 NoOccupationRestriction>;
+using SpinorFCI = WaveFunction<ElectronSpecies, FullCI<SpinorDeterminantBasis>,
+                               NoOccupationRestriction>;
 
 }  // namespace autoqc
 #endif  // AUTOQC_WAVEFUNCTION_HPP

@@ -239,6 +239,7 @@ class MoleOwner {
   explicit MoleOwner(DefaultResourceLease resources, std::size_t max_memory)
       : resources_(std::move(resources)),
         budget_(resources_->GetAllocator(), MoleMemoryBytes(max_memory)),
+        programs_(budget_),
         max_memory_(max_memory),
         resource_(budget_.GetAllocator()),
         payloads_(&resource_),
@@ -261,6 +262,16 @@ class MoleOwner {
     auto molecular = budget_.ReserveBytes(bytes);
     ArrayRequire(static_cast<bool>(molecular), ArrayErrorCode::kWorkspace);
     return std::pair{std::move(process).Value(), std::move(molecular).Value()};
+  }
+  // Same immutable buffer is charged once at each independent policy level.
+  // Commit both guards after preparation; neither guard owns the static data.
+  auto ReserveProgramBytes(const void* identity, std::size_t bytes) const {
+    auto process = resources_->ReserveProgramBytes(identity, bytes);
+    auto molecular = programs_.Reserve(identity, bytes);
+    return std::pair{std::move(process), std::move(molecular)};
+  }
+  std::size_t ProgramBytes() const noexcept {
+    return programs_.Bytes();
   }
 
   static std::shared_ptr<MoleOwner> Create(std::size_t max_memory) {
@@ -393,6 +404,7 @@ class MoleOwner {
   }
   DefaultResourceLease resources_;
   mutable BudgetAllocator<true> budget_;
+  mutable SharedMemoryReservations programs_;
   std::size_t max_memory_;
   PmrResource resource_;
   std::pmr::vector<BasisData> payloads_;

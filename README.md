@@ -14,7 +14,11 @@ mdgint、运行时 SIMD 和可选 AD 保留隔离编译。
 - `src/scf/`：默认 mdgint；主打 RHF/UHF/GHF、对应 SFX2C、DHF、X2CAMF-HF，
   提供 [H/W/S 组合](docs/scf_modularity.md)，
   包括普通有限群 NR SCF 及其对称标签 checkpoint；支持范围见技术文档。
+- `src/wick/`、`src/mp/`、`src/cc/`：构建期精确方程；无点群 R/U/G 的
+  [MP2](docs/mp.md)（含 ROHF singles）与 RHF/ComplexRHF、ROHF PSA、UHF、标量 GHF
+  [CCSD](docs/cc.md) 内存计算。
 - `src/ao2mo/`：[AO→MO 变换](docs/ao2mo.md)，支持内存计算和 HDF5 分块写盘。
+- `src/ci/`：[FCI](docs/fcisolver.md) 支持空间轨道、spinor 与双群计算。[CASCI](docs/casci.md) 可使用可选的 block2 DMRG 后端。
 - `src/mdgint/`：独立积分模块，支持 Cartesian、球谐和 spinor 积分；
   项目还提供可选 libcint 后端。
 

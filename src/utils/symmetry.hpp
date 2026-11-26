@@ -127,6 +127,12 @@ constexpr auto ArraySymmetryPermutations(ArraySymmetry symmetry) {
   return result;
 }
 
+enum class SymmetryConversion : std::uint8_t {
+  kCopy,
+  kProject,
+  kPermutationSum
+};
+
 // Value metadata over borrowed NDArray storage. Ordinary dense NDArray access
 // has no symmetry branch; raw views and tile leases retain their usual
 // lifetime.
@@ -194,6 +200,7 @@ class SymmetryView {
     requires(!std::is_const_v<T>)
   {
     CheckIndices(indices);
+    ArrayRequire(payload_.IsNonOverlapping(), ArrayErrorCode::kLayout);
     ArrayRequire(
         layout_ != SymmetryLayout::kDense || symmetry_ == ArraySymmetry::kNone,
         ArrayErrorCode::kLayout);
@@ -261,6 +268,11 @@ class SymmetryView {
  private:
   template <class, class, class>
   friend class SymmetryEinsumPlan;
+  template <class V>
+  friend void ConvertSymmetryVjpInto(
+      const SymmetryView<const V>& input, const SymmetryView<const V>& output,
+      std::span<const std::type_identity_t<V>> seed,
+      std::span<std::type_identity_t<V>> adjoint, SymmetryConversion mode);
   template <std::size_t r>
   constexpr SymmetryView(NDArray<T, r> payload,
                          std::span<const IndexSpace> spaces,
@@ -273,10 +285,13 @@ class SymmetryView {
                      symmetry <= ArraySymmetry::kJointExchange &&
                      layout <= SymmetryLayout::kCompositeTriangle,
                  ArrayErrorCode::kLayout);
-    ArrayRequire(
-        std::is_arithmetic_v<ValueType> || (symmetry == ArraySymmetry::kNone &&
-                                            layout == SymmetryLayout::kDense),
-        ArrayErrorCode::kLayout);
+    ArrayRequire(std::is_arithmetic_v<ValueType> ||
+                     ((std::is_same_v<ValueType, std::complex<float>> ||
+                       std::is_same_v<ValueType, std::complex<double>>) &&
+                      symmetry != ArraySymmetry::kCoulomb) ||
+                     (symmetry == ArraySymmetry::kNone &&
+                      layout == SymmetryLayout::kDense),
+                 ArrayErrorCode::kLayout);
     std::copy(spaces.begin(), spaces.end(), spaces_.begin());
     for (auto space : spaces) {
       ArrayRequire(space.identity != 0 && space.step != 0,
@@ -427,11 +442,6 @@ class SymmetryView {
   SymmetryLayout layout_;
 };
 
-enum class SymmetryConversion : std::uint8_t {
-  kCopy,
-  kProject,
-  kPermutationSum
-};
 template <class A, class T>
 void ConvertSymmetryInto(const SymmetryView<A>& input,
                          const SymmetryView<T>& output,
@@ -486,15 +496,131 @@ void ConvertSymmetryInto(const SymmetryView<A>& input,
         for (std::size_t axis = 0; axis < input.Rank(); ++axis) {
           transformed[axis] = index[permutation.axes[axis]];
         }
-        value += static_cast<T>(permutation.sign) *
-                 static_cast<T>(
-                     input.Read(std::span(transformed).first(input.Rank())));
+        const T term = static_cast<T>(
+            input.Read(std::span(transformed).first(input.Rank())));
+        value += permutation.sign == 1 ? term : -term;
       }
       if (mode == SymmetryConversion::kProject) {
-        value /= static_cast<T>(permutations.size());
+        if constexpr (std::is_arithmetic_v<T>) {
+          value /= static_cast<T>(permutations.size());
+        } else {
+          value /= static_cast<ArrayReal<T>>(permutations.size());
+        }
       }
     }
     destination.data()[destination.LinearOffset(linear)] = value;
+  }
+}
+
+template <class T>
+static void CheckSymmetryDerivativeBuffers(const SymmetryView<const T>& input,
+                                           const SymmetryView<const T>& output,
+                                           std::span<const T> read,
+                                           std::span<T> write) {
+  static_assert(std::is_floating_point_v<T> ||
+                std::is_same_v<T, std::complex<float>> ||
+                std::is_same_v<T, std::complex<double>>);
+  const auto source = input.Payload(), destination = output.Payload();
+  ArrayRequire(!destination.IsConjugated(), ArrayErrorCode::kLayout);
+  ArrayCheckOutput(destination, source);
+  const auto check = [&](const void* p, std::size_t n) {
+    ArrayRequire(
+        !ArrayRangesOverlap(write.data(),
+                            ArrayMultiply(write.size(), sizeof(T)), p, n),
+        ArrayErrorCode::kAliasing);
+  };
+  check(&input, sizeof(input));
+  check(&output, sizeof(output));
+  check(source.Storage().data(),
+        ArrayMultiply(source.Storage().size(), sizeof(T)));
+  check(destination.Storage().data(),
+        ArrayMultiply(destination.Storage().size(), sizeof(T)));
+  check(read.data(), ArrayMultiply(read.size(), sizeof(T)));
+}
+
+// Linear coordinate transport: direction/adjoint address full input Storage;
+// tangent/seed use row-major logical output-payload order, not its backing.
+// Raw input derivatives follow the numeric sampling/projection map; a trusted
+// symmetry declaration does not silently project its dense raw directions.
+template <class T>
+void ConvertSymmetryJvpInto(
+    const SymmetryView<const T>& input, const SymmetryView<const T>& output,
+    std::span<const std::type_identity_t<T>> direction,
+    std::span<std::type_identity_t<T>> tangent,
+    SymmetryConversion mode = SymmetryConversion::kCopy) {
+  const auto source = input.Payload(), destination = output.Payload();
+  ArrayRequire(direction.size() == source.Storage().size() &&
+                   tangent.size() == destination.Size(),
+               ArrayErrorCode::kShape);
+  CheckSymmetryDerivativeBuffers<T>(input, output, direction, tangent);
+  const auto dx = SymmetryView<const T>::Trusted(
+      source.Rebind(direction, source.Origin()), input.Spaces(),
+      input.Symmetry(), input.Layout());
+  std::array<std::ptrdiff_t, 4> strides{};
+  auto layout = std::span(strides).first(destination.Rank());
+  ContiguousStrides(destination.shape(), layout);
+  const auto dy = SymmetryView<T>::Trusted(
+      NDArray<T>(tangent, destination.shape(), layout), output.Spaces(),
+      output.Symmetry(), output.Layout());
+  ConvertSymmetryInto(dx, dy, mode);
+}
+
+// True real-inner-product transpose, add-to and seed-preserving. Canonical
+// sampling, normalized projection and expansion have different adjoints.
+// No numeric/metadata allocation, map growth or implicit dense restore.
+template <class T>
+void ConvertSymmetryVjpInto(
+    const SymmetryView<const T>& input, const SymmetryView<const T>& output,
+    std::span<const std::type_identity_t<T>> seed,
+    std::span<std::type_identity_t<T>> adjoint,
+    SymmetryConversion mode = SymmetryConversion::kCopy) {
+  const auto source = input.Payload(), destination = output.Payload();
+  ArrayRequire(std::ranges::equal(input.Spaces(), output.Spaces()),
+               ArrayErrorCode::kLayout);
+  ArrayRequire(mode <= SymmetryConversion::kPermutationSum,
+               ArrayErrorCode::kLayout);
+  ArrayRequire(seed.size() == destination.Size() &&
+                   adjoint.size() == source.Storage().size(),
+               ArrayErrorCode::kShape);
+  CheckSymmetryDerivativeBuffers<T>(input, output, seed, adjoint);
+  const auto permutations = ArraySymmetryPermutations(output.Symmetry());
+  if (mode == SymmetryConversion::kCopy) {
+    const auto available = ArraySymmetryPermutations(input.Symmetry());
+    for (const auto& permutation : permutations) {
+      ArrayRequire(std::find(available.begin(), available.end(), permutation) !=
+                       available.end(),
+                   ArrayErrorCode::kLayout);
+    }
+  }
+  const auto add = [&](const auto& index, T value) {
+    const auto mapped = input.Map(index);
+    if (mapped.sign) {
+      const auto offset =
+          ArrayAdd(static_cast<std::ptrdiff_t>(source.Origin()), mapped.offset);
+      if (mapped.sign < 0) {
+        value = -value;
+      }
+      adjoint[static_cast<std::size_t>(offset)] +=
+          source.IsConjugated() ? ArrayConjugate(value) : value;
+    }
+  };
+  for (std::size_t linear = 0; linear < destination.Size(); ++linear) {
+    const auto index = output.Coordinates(linear);
+    if (mode == SymmetryConversion::kCopy) {
+      add(index, seed[linear]);
+    } else {
+      const T value =
+          mode == SymmetryConversion::kProject
+              ? seed[linear] / static_cast<ArrayReal<T>>(permutations.size())
+              : seed[linear];
+      for (const auto& permutation : permutations) {
+        auto transformed = index;
+        for (std::size_t axis = 0; axis < input.Rank(); ++axis) {
+          transformed[axis] = index[permutation.axes[axis]];
+        }
+        add(transformed, permutation.sign == 1 ? value : -value);
+      }
+    }
   }
 }
 

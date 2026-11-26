@@ -1,5 +1,6 @@
 #include "utils/mixing.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <complex>
@@ -10,6 +11,9 @@
 
 #include "utils/allocator.hpp"
 #include "utils/ndarray.hpp"
+#if defined(AUTOQC_USE_HDF5)
+#include "utils/mixing_storage.hpp"
+#endif
 #ifdef AUTOQC_TEST_WEIGHT_LBFGS
 #include "utils/mixing_lbfgs.hpp"
 #endif
@@ -58,6 +62,170 @@ TEST(Mixing, DIISIndependentStateErrorShapesAndCopiedBoundedHistory) {
   EXPECT_THROW(DIISWorkspace(states, errors, options, plan.Bytes() - 1),
                ArrayError);
 }
+
+#if defined(AUTOQC_USE_HDF5)
+TEST(Mixing, DiskHistoryPreservesTheResidentFit) {
+  constexpr auto n = 1024UZ;
+  const auto allocator = SystemAllocator();
+  const NDArraySpace<double> space(n);
+  MixingOptions options;
+  options.history = 6;
+  options.damping = .85;
+  const auto full = DIISWorkspace(space, space, options);
+  const auto partial =
+      decltype(full)::Prepare(space, space, options.history, kMaxAllocation, 2);
+  const auto capacity =
+      partial.Bytes() + n * sizeof(double) + 4096 + sizeof(ScratchPath);
+  const auto minimum =
+      DiskDIISWorkspace<double, NDArraySpace<double>>::MinimumBytes(space,
+                                                                    full);
+  EXPECT_LT(minimum, capacity);
+  BudgetAllocator budget(allocator, capacity);
+  auto memory = full.Allocate(allocator);
+  ASSERT_TRUE(bool(memory));
+  MixingWorkspace resident(full, space, space, memory.Value().Span());
+  std::array<double, n> states{}, errors{}, result{}, expected{};
+  const NDArray<double, 1> state(states, {n}), error(errors, {n}),
+      actual(result, {n}), comparison(expected, {n});
+
+  Runtime runtime(false);
+  ExecutionContext context(runtime, {1, ExecutionMode::kSerial});
+  {
+    ScratchSession scratch(context, allocator, AUTOQC_TEST_TMP_DIR, "mixing",
+                           "diis",
+                           {.scope = StorageScope::kRankLocal, .max_files = 1});
+    EXPECT_THROW((void)WithDiskDIISWorkspace<double>(
+                     space, options, scratch, "diis", budget.GetAllocator(),
+                     minimum - 1, [](auto&) {}),
+                 ArrayError);
+    EXPECT_EQ(scratch.Stats().created_files, 0U);
+    const auto stats = WithDiskDIISWorkspace<double>(
+        space, options, scratch, "diis", budget.GetAllocator(), capacity,
+        [&](auto& disk) {
+          MixingHistory a, b;
+          for (std::size_t step = 1; step <= 15; ++step) {
+            for (std::size_t i = 0; i < n; ++i) {
+              const auto x = static_cast<double>((i + 1) * step);
+              states[i] = std::sin(.0013 * x);
+              errors[i] = std::cos(.0017 * x);
+            }
+            a = PushMixingHistoryInto(resident, a, state.AsConst(),
+                                      error.AsConst());
+            space.Copy(state.AsConst(), disk.Candidate());
+            const auto [slot, updated] = AdvanceMixingHistory(disk, b);
+            for (std::size_t begin = 0; begin < n; begin += 137) {
+              disk.StoreErrorBlock(
+                  slot, begin,
+                  std::span(errors).subspan(begin, std::min(n - begin, 137UZ)));
+            }
+            EXPECT_THROW(
+                disk.StoreErrorBlock(slot, n, std::span(errors).first(1)),
+                ArrayError);
+            disk.StoreStagedState(slot);
+            b = updated;
+            const auto first = DIISInto(resident, a, comparison, options);
+            const auto second = DIISInto(disk, b, actual, options);
+            EXPECT_EQ(first.status, second.status);
+            EXPECT_EQ(first.extrapolated, second.extrapolated);
+            EXPECT_TRUE(
+                std::equal(result.begin(), result.end(), expected.begin()));
+          }
+        });
+    EXPECT_EQ(stats.resident_bytes, 4 * n * sizeof(double));
+    EXPECT_GT(stats.written_bytes, 0U);
+    EXPECT_GT(stats.read_bytes, 0U);
+    EXPECT_EQ(budget.Stats().live_bytes, 0U);
+    EXPECT_EQ(scratch.Stats().created_files, scratch.Stats().deleted_files);
+    scratch.Finish(true);
+  }
+  context.Close();
+  runtime.Shutdown();
+}
+template <class T>
+static void CheckBlockedDIIS() {
+  constexpr auto n = 1027UZ;
+  const auto allocator = SystemAllocator();
+  using Space = NDArraySpace<T, double>;
+  const Space space(n);
+  MixingOptions options;
+  options.history = 6;
+  options.damping = .85;
+  const auto full = DIISWorkspace(space, space, options);
+  using Disk = DiskDIISWorkspace<T, Space, true>;
+  const auto minimum = Disk::MinimumBytes(space, full);
+  EXPECT_LT(minimum, full.Bytes() / 2);
+  const auto limit = minimum + 2 * n * sizeof(T) + 4 * kDefaultAlignment;
+  BudgetAllocator budget(allocator, limit);
+  auto memory = full.Allocate(allocator);
+  ASSERT_TRUE(bool(memory));
+  MixingWorkspace resident(full, space, space, memory.Value().Span());
+  std::array<T, n> states{}, errors{}, result{}, expected{};
+  const NDArray<T, 1> state(states, {n}), error(errors, {n}),
+      actual(result, {n}), comparison(expected, {n});
+  const auto from_parts = [](double r, double i) {
+    if constexpr (std::is_arithmetic_v<T>) {
+      (void)i;
+      return r;
+    } else {
+      return T(r, i);
+    }
+  };
+  Runtime runtime(false);
+  ExecutionContext context(runtime, {1, ExecutionMode::kSerial});
+  {
+    ScratchSession scratch(context, allocator, AUTOQC_TEST_TMP_DIR, "mixing",
+                           "blocked",
+                           {.scope = StorageScope::kRankLocal, .max_files = 1});
+    EXPECT_THROW(((void)WithDiskDIISWorkspace<T, true>(
+                     space, options, scratch, "blocked", budget.GetAllocator(),
+                     minimum - 1, [](auto&) {})),
+                 ArrayError);
+    EXPECT_EQ(scratch.Stats().created_files, 0U);
+    const auto stats = WithDiskDIISWorkspace<T, true>(
+        space, options, scratch, "blocked", budget.GetAllocator(), limit,
+        [&](auto& disk) {
+          MixingHistory a, b;
+          for (std::size_t step = 1; step <= 16; ++step) {
+            for (std::size_t i = 0; i < n; ++i) {
+              const double x = (i + 1) * step, e = (i + 1) * ((step + 1) / 2);
+              states[i] = from_parts(std::sin(.0013 * x), std::cos(.0015 * x));
+              errors[i] = from_parts(std::cos(.0017 * e), std::sin(.0011 * e));
+            }
+            a = PushMixingHistoryInto(resident, a, state.AsConst(),
+                                      error.AsConst());
+            b = PushMixingHistoryInto(disk, b, state.AsConst(),
+                                      error.AsConst());
+            const auto first = DIISInto(resident, a, comparison, options);
+            const auto second = DIISInto(disk, b, actual, options);
+            EXPECT_EQ(first.status, second.status) << step;
+            EXPECT_EQ(first.rank, second.rank) << step;
+            EXPECT_EQ(first.extrapolated, second.extrapolated) << step;
+            if (std::isnan(first.fitted_residual)) {
+              EXPECT_TRUE(std::isnan(second.fitted_residual));
+            } else {
+              EXPECT_NEAR(first.fitted_residual, second.fitted_residual, 1e-10);
+            }
+            for (std::size_t i = 0; i < n; ++i) {
+              EXPECT_NEAR(std::abs(result[i] - expected[i]), 0., 1e-10) << step;
+            }
+          }
+        });
+    EXPECT_EQ(stats.resident_bytes, 2 * n * sizeof(T));
+    EXPECT_GT(stats.written_bytes, 0U);
+    EXPECT_GT(stats.read_bytes, 0U);
+    EXPECT_EQ(budget.Stats().live_bytes, 0U);
+    EXPECT_EQ(scratch.Stats().created_files, scratch.Stats().deleted_files);
+    scratch.Finish(true);
+  }
+  context.Close();
+  runtime.Shutdown();
+}
+
+TEST(Mixing, BlockedDIISPreservesTheResidentFit) {
+  CheckBlockedDIIS<double>();
+  CheckBlockedDIIS<std::complex<double>>();
+}
+#endif
 
 TEST(Mixing, KDIISExtrapolatesAnglesAndPerturbativeStepsWithTheSameWeights) {
   using C = std::complex<double>;

@@ -197,6 +197,71 @@ static void ReadCheckpointPair(ExecutionContext& context, Allocator allocator,
   reader.Close();
 }
 
+static void CheckCheckpointLargerThanBudget(ExecutionContext& context) {
+  constexpr std::size_t kBudget = 128UZ << 10;
+  constexpr std::size_t kElements = (512UZ << 10) / sizeof(double) + 17;
+  constexpr HdfCacheLimits kCache{1, 8UZ << 10, 4UZ << 10};
+  constexpr std::string_view kName = "t3";
+  CheckpointTestRoot root(context);
+  BudgetAllocator budget(SystemAllocator(), kBudget);
+  const auto allocator = budget.GetAllocator();
+  const auto external = budget.ReserveBytes(
+      kCache.chunk_bytes + kCache.metadata_bytes + kCache.sieve_bytes);
+  ASSERT_TRUE(bool(external));
+  EXPECT_GT(kElements * sizeof(double), kBudget * context.Size());
+  const auto policy = CheckpointTestStoragePolicy(context);
+  ScratchSession session(context, allocator, root.Path(), "run", "module",
+                         CheckpointTestScratchPolicy(context));
+  {
+    const std::array specs{CheckpointArray<double, 1>(kName, {kElements})};
+    CheckpointPlan plan(session, allocator, "bounded", specs, policy.backend,
+                        false, kCache);
+    root.Remember(session, plan.Path());
+    auto tile = Buffer<double>::CreateForOverwrite(allocator, 1536);
+    ASSERT_TRUE(bool(tile));
+    IOPlan<double, 1> io(context, allocator, 4096);
+    const auto expected = [](std::size_t i) { return double(i) / 32 - 7; };
+    {
+      const auto model = GlobalArray<double, 1>::Layout(context, allocator,
+                                                        {{kElements}, {1024}});
+      auto writer = plan.Begin(1);
+      writer.WriteTiles<double, 1>(
+          kName, model.Handle().AsConst(), tile.Value().Span(), io,
+          [&](std::size_t id, std::span<double> out) {
+            const auto first = model.Descriptor().TileOrigin(id)[0];
+            for (std::size_t i = 0; i < out.size(); ++i) {
+              out[i] = expected(first + i);
+            }
+          });
+      writer.Commit();
+    }
+    {
+      const auto model = GlobalArray<double, 1>::Layout(context, allocator,
+                                                        {{kElements}, {1536}});
+      CheckpointReader reader(context, allocator, plan.Path(), specs, policy, 1,
+                              kCache);
+      std::size_t checked = 0;
+      bool valid = true;
+      reader.ReadTilesInto<double, 1>(
+          kName, model.Handle().AsConst(), tile.Value().Span(), io,
+          [&](std::size_t id, NDArray<const double, 1> values) {
+            const auto first = model.Descriptor().TileOrigin(id)[0];
+            const auto tile_values = values.Storage();
+            for (std::size_t i = 0; i < tile_values.size(); ++i) {
+              valid &= tile_values[i] == expected(first + i);
+            }
+            checked += tile_values.size();
+          });
+      reader.Close();
+      EXPECT_TRUE(valid);
+      EXPECT_EQ(context.Sum(double(checked)), double(kElements));
+    }
+    EXPECT_LE(budget.Stats().peak_bytes + budget.ReservedBytes(), kBudget);
+  }
+  session.Finish(true);
+  root.Cleanup();
+}
+
 TEST(Checkpoint, MultiarrayCommitRetilingAndRepeatedBoundedGenerations) {
   Runtime runtime(TestRuntimeOptions());
   ExecutionContext context(runtime, CheckpointTestExecution());
@@ -252,6 +317,7 @@ TEST(Checkpoint, MultiarrayCommitRetilingAndRepeatedBoundedGenerations) {
     EXPECT_EQ(budget.Stats().live_bytes, 0);
     root.Cleanup();
   }
+  CheckCheckpointLargerThanBudget(context);
   context.Close();
   runtime.Shutdown();
 }

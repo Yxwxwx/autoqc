@@ -65,12 +65,50 @@ template <AO2MOScalar T, std::size_t spins = 1>
 class AO2MOGtoHalfWorkspace {
  public:
   using Selections = std::array<AO2MOSelection<T>, spins>;
+  // Cache whole ket shell pairs so the same GTO values can serve other MO
+  // selections without depending on their panel width or visit order.
+  class ShellCache {
+   public:
+    ShellCache(const AO2MOGtoHalfWorkspace& source, Allocator allocator,
+               std::size_t bytes)
+        : key_(source.plan_.Key()), state_(source.molecule_.state_hash) {
+      const auto loc = source.molecule_.layout.ao_loc[1];
+      for (std::size_t i = 1; i < loc.size(); ++i) {
+        bra_ = ArraySizeAdd(bra_, ArrayMultiply(loc[i] - loc[i - 1], loc[i]));
+      }
+      const auto pairs = PairCount(loc.size() - 1, PairKind::kSymmetric);
+      const auto metadata = ArrayMultiply(pairs, sizeof(std::size_t));
+      if (!bra_ || bytes < metadata ||
+          (bytes - metadata) / sizeof(double) < bra_) {
+        return;
+      }
+      const auto count =
+          std::min(bra_, (bytes - metadata) / sizeof(double) / bra_);
+      auto offsets = Buffer<std::size_t>::CreateForOverwrite(allocator, pairs);
+      auto values = Buffer<double>::CreateForOverwrite(allocator, count * bra_);
+      if (offsets && values) {
+        offsets_ = std::move(offsets).Value();
+        values_ = std::move(values).Value();
+        std::ranges::fill(offsets_.Span(), kMissing);
+      }
+    }
+
+   private:
+    friend class AO2MOGtoHalfWorkspace;
+    static constexpr std::size_t kMissing =
+        std::numeric_limits<std::size_t>::max();
+    BasisDigest key_, state_;
+    Buffer<std::size_t> offsets_;
+    Buffer<double> values_;
+    std::size_t bra_ = 0, used_ = 0;
+  };
   struct Layout {
     TensorMemoryPlan<T, 5> values;
     TensorMemoryPlan<double, 3> integrals;
     TensorMemoryPlan<std::size_t, 2> indices;
     std::size_t n = 0, p = 0, q = 0, largest = 0, columns = 0, tile = 0;
-    std::size_t engine_bytes = 0;
+    std::size_t engine_bytes = 0, external_bytes = 0;
+    bool unbounded_external = false;
     std::size_t Bytes() const {
       return ArraySizeAdd(
           sizeof(AO2MOGtoHalfWorkspace),
@@ -80,11 +118,18 @@ class AO2MOGtoHalfWorkspace {
                            ArraySizeAdd(integrals.Bytes(), indices.Bytes()))));
     }
   };
+  static std::size_t ExternalPayloadBytes(const GtoPlan& plan) {
+    const auto external = plan.ExternalMemory();
+    return ArraySizeAdd(external.packing_payload_bytes,
+                        external.batch_payload_bytes);
+  }
   static Layout Query(const GtoPlan& plan, MoleView molecule,
                       const Selections& left, const Selections& right,
-                      std::size_t columns = 32, std::size_t tile = 64) {
+                      std::size_t columns = 32, std::size_t tile = 64,
+                      bool symmetric_bra = false) {
     const auto& source = plan.Request();
-    ArrayRequire(source.backend == GtoBackend::kLibcint &&
+    ArrayRequire((source.backend == GtoBackend::kLibcint ||
+                  source.backend == GtoBackend::kMd) &&
                      source.op == GtoOperator::kCoulomb &&
                      source.representation == AoRepresentation::kSpherical &&
                      source.components == 1 && source.derivative_order == 0 &&
@@ -95,6 +140,22 @@ class AO2MOGtoHalfWorkspace {
     const auto frame = MakeAOFrame(molecule, AoRepresentation::kSpherical);
     const auto n = frame.dimension, p = left[0].columns.size(),
                q = right[0].columns.size();
+    if (symmetric_bra) {
+      ArrayRequire(std::same_as<T, double>, ArrayErrorCode::kLayout);
+      for (std::size_t spin = 0; spin < spins; ++spin) {
+        const auto& a = left[spin];
+        const auto& b = right[spin];
+        ArrayRequire(a.frame == b.frame && a.version == b.version &&
+                         a.channel == b.channel &&
+                         a.coefficients.data() == b.coefficients.data() &&
+                         std::ranges::equal(a.coefficients.shape(),
+                                            b.coefficients.shape()) &&
+                         std::ranges::equal(a.coefficients.strides(),
+                                            b.coefficients.strides()) &&
+                         std::ranges::equal(a.columns, b.columns),
+                     ArrayErrorCode::kLayout);
+      }
+    }
     ArrayRequire(
         plan.Shape().size() == 4 &&
             std::ranges::all_of(plan.Shape(),
@@ -126,6 +187,8 @@ class AO2MOGtoHalfWorkspace {
     memory.q = q;
     memory.tile = tile;
     memory.engine_bytes = plan.Memory().Bytes();
+    memory.external_bytes = ExternalPayloadBytes(plan);
+    memory.unbounded_external = plan.ExternalMemory().unbounded_internal;
     std::size_t shell_batch = 1;
     for (std::size_t s = 1; s < loc.size(); ++s) {
       ArrayRequire(loc[s] >= loc[s - 1], ArrayErrorCode::kLayout);
@@ -183,15 +246,18 @@ class AO2MOGtoHalfWorkspace {
                         const Selections& right, Allocator allocator,
                         std::size_t byte_limit, std::size_t columns = 32,
                         std::size_t tile = 64,
-                        EinsumExecutionPolicy execution = {})
-      : memory_(Query(plan, molecule, left, right, columns, tile)),
+                        EinsumExecutionPolicy execution = {},
+                        bool symmetric_bra = false)
+      : memory_(
+            Query(plan, molecule, left, right, columns, tile, symmetric_bra)),
         plan_(plan),
         molecule_(molecule),
-        execution_(execution) {
+        execution_(execution),
+        symmetric_bra_(symmetric_bra) {
     ValidateExecution();
-    ArrayRequire(
-        Bytes() <= std::min(byte_limit, MoleMemoryBytes(molecule.max_memory)),
-        ArrayErrorCode::kWorkspace);
+    ArrayRequire(ArraySizeAdd(Bytes(), memory_.external_bytes) <=
+                     std::min(byte_limit, MoleMemoryBytes(molecule.max_memory)),
+                 ArrayErrorCode::kWorkspace);
     const std::array inputs{molecule_};
     engine_.emplace(plan_, inputs, allocator);
     values_ = GtoAllocate<T>(allocator, memory_.values.elements);
@@ -235,14 +301,16 @@ class AO2MOGtoHalfWorkspace {
   std::size_t Bytes() const {
     return memory_.Bytes();
   }
-  // Complete [selected bra pair, canonical remaining AO-pair window], suitable
-  // for RelayAO2MOHalfInto. Layout, aliases and the whole range are
-  // preflighted.
-  std::size_t ReadInto(std::size_t first, NDArray<T, 2> output) {
+  // Bra rows use p*q_extent+q, or PairIndex(p,q) with p>=q when prepared
+  // for identical real selections. Columns are canonical remaining AO pairs.
+  std::size_t ReadInto(std::size_t first, NDArray<T, 2> output,
+                       ShellCache* cache = nullptr) {
     ValidateExecution();
     const auto pairs = PairCount(memory_.n, PairKind::kSymmetric);
-    ArrayRequire(output.shape()[0] == ArrayMultiply(memory_.p, memory_.q),
-                 ArrayErrorCode::kShape);
+    const auto rows = symmetric_bra_
+                          ? PairCount(memory_.p, PairKind::kSymmetric)
+                          : ArrayMultiply(memory_.p, memory_.q);
+    ArrayRequire(output.shape()[0] == rows, ArrayErrorCode::kShape);
     ArrayRequire(first <= pairs && output.shape()[1] <= pairs - first,
                  ArrayErrorCode::kBounds);
     ArrayCheckOutput(output);
@@ -250,19 +318,36 @@ class AO2MOGtoHalfWorkspace {
     ArrayCheckScratch(integrals_.Span(), output);
     ArrayCheckScratch(indices_.Span(), output);
     CheckGtoMoleculeOutput(molecule_, output);
+    if (cache) {
+      ArrayRequire(
+          cache->key_ == plan_.Key() && cache->state_ == molecule_.state_hash,
+          ArrayErrorCode::kLayout);
+      ArrayCheckScratch(std::span(cache, 1), output);
+      ArrayCheckScratch(cache->offsets_.Span(), output);
+      ArrayCheckScratch(cache->values_.Span(), output);
+    }
     return Execute(
         first, output.shape()[1],
         [&](std::size_t, std::span<const std::size_t> indices, std::size_t p,
             std::size_t q, NDArray<const T, 3> block) {
           for (std::size_t b = 0; b < indices.size(); ++b) {
             for (std::size_t i = 0; i < block.shape()[1]; ++i) {
-              for (std::size_t j = 0; j < block.shape()[2]; ++j) {
-                output.At({(p + i) * memory_.q + q + j, indices[b] - first}) =
+              const auto pi = p + i;
+              const auto base = symmetric_bra_
+                                    ? PairCount(pi, PairKind::kSymmetric)
+                                    : pi * memory_.q;
+              const auto width =
+                  symmetric_bra_
+                      ? std::min(block.shape()[2], q <= pi ? pi - q + 1 : 0UZ)
+                      : block.shape()[2];
+              for (std::size_t j = 0; j < width; ++j) {
+                output.At({base + q + j, indices[b] - first}) =
                     block.At({b, i, j});
               }
             }
           }
-        });
+        },
+        cache);
   }
   // Includes binding scratch, not the borrowed plan, source/C/output payloads
   // or third-party optimizer/BLAS allocations. Sinks admit their own storage.
@@ -273,6 +358,60 @@ class AO2MOGtoHalfWorkspace {
   }
   template <class Write>
   std::size_t Execute(std::size_t first, std::size_t count, Write&& write) {
+    return Execute(first, count, write, nullptr);
+  }
+
+  // Real AO Coulomb representatives for one producer's ket interval.
+  // Output order is [ket pair in the interval, all bra AO pairs].
+  std::size_t ReadCoulombPairsInto(std::size_t first, NDArray<double, 2> out) {
+    ValidateExecution();
+    const auto pairs = PairCount(memory_.n, PairKind::kSymmetric);
+    const auto count = out.shape()[0];
+    ArrayRequire(out.shape()[1] == pairs && !out.IsConjugated(),
+                 ArrayErrorCode::kLayout);
+    ArrayRequire(first <= pairs && count <= pairs - first,
+                 ArrayErrorCode::kBounds);
+    ArrayCheckOutput(out);
+    ArrayCheckScratch(values_.Span(), out);
+    ArrayCheckScratch(integrals_.Span(), out);
+    ArrayCheckScratch(indices_.Span(), out);
+    CheckGtoMoleculeOutput(molecule_, out);
+    if (!count) {
+      return 0;
+    }
+    const auto loc = molecule_.layout.ao_loc[1];
+    auto raw = memory_.integrals.Bind(integrals_.Span(), 0);
+    return VisitKetBatches(
+        first, count,
+        [&](std::size_t ks, std::size_t ls, auto positions, auto indices) {
+          const auto nk = loc[ks + 1] - loc[ks], nl = loc[ls + 1] - loc[ls];
+          std::size_t calls = 0;
+          for (std::size_t is = 0; is + 1 < loc.size(); ++is) {
+            const auto ni = loc[is + 1] - loc[is];
+            for (std::size_t js = 0; js <= is; ++js) {
+              const auto nj = loc[js + 1] - loc[js];
+              ReadShell({is, js, ks, ls}, {ni, nj, nk, nl}, raw);
+              ++calls;
+              for (std::size_t i = 0; i < ni; ++i) {
+                const auto base =
+                    PairCount(loc[is] + i, PairKind::kSymmetric) + loc[js];
+                for (std::size_t j = 0; j < (is == js ? i + 1 : nj); ++j) {
+                  for (std::size_t b = 0; b < indices.size(); ++b) {
+                    out.At({indices[b] - first, base + j}) =
+                        raw[(i * nj + j) * nk * nl + positions[b]];
+                  }
+                }
+              }
+            }
+          }
+          return calls;
+        });
+  }
+
+ private:
+  template <class Write>
+  std::size_t Execute(std::size_t first, std::size_t count, Write&& write,
+                      ShellCache* cache) {
     ValidateExecution();
     const auto pairs = PairCount(memory_.n, PairKind::kSymmetric);
     ArrayRequire(first <= pairs && count <= pairs - first,
@@ -280,6 +419,15 @@ class AO2MOGtoHalfWorkspace {
     if (count == 0 || memory_.p == 0 || memory_.q == 0) {
       return 0;
     }
+    return VisitKetBatches(
+        first, count, [&](auto ks, auto ls, auto offsets, auto indices) {
+          return Transform(ks, ls, offsets, indices, write, cache);
+        });
+  }
+
+  template <class Visit>
+  std::size_t VisitKetBatches(std::size_t first, std::size_t count,
+                              Visit&& visit) {
     const auto loc = molecule_.layout.ao_loc[1];
     const auto shells = loc.size() - 1;
     auto positions = memory_.indices.Bind(indices_.Span(), 0);
@@ -293,9 +441,9 @@ class AO2MOGtoHalfWorkspace {
       for (std::size_t ls = 0; ls <= ks; ++ls) {
         std::size_t used = 0;
         const auto flush = [&] {
-          calls += Transform(ks, ls, positions.first(used),
-                             std::span<const std::size_t>(indices).first(used),
-                             write);
+          calls +=
+              visit(ks, ls, std::span<const std::size_t>(positions).first(used),
+                    std::span<const std::size_t>(indices).first(used));
           used = 0;
         };
         const auto nk = loc[ks + 1] - loc[ks], nl = loc[ls + 1] - loc[ls];
@@ -321,7 +469,6 @@ class AO2MOGtoHalfWorkspace {
     return calls;
   }
 
- private:
   void ValidateExecution() const {
     ArrayRequire(execution_.max_threads > 0, ArrayErrorCode::kThread);
     ArrayRequire(execution_.threading <= EinsumThreading::kGemm &&
@@ -331,10 +478,23 @@ class AO2MOGtoHalfWorkspace {
   std::span<T> Values(std::size_t slot) {
     return memory_.values.Bind(values_.Span(), slot);
   }
+  void ReadShell(const std::array<std::size_t, 4>& shells,
+                 const std::array<std::size_t, 4>& shape,
+                 std::span<double> raw) {
+    const auto [is, js, ks, ls] = shells;
+    std::array<std::ptrdiff_t, 4> strides{};
+    ContiguousStrides(shape, strides, ArrayOrder::kRowMajor);
+    const std::array tasks{GtoTask{
+        {GtoShell{0, is}, GtoShell{0, js}, GtoShell{0, ks}, GtoShell{0, ls}}}};
+    const std::array blocks{NDArray<double>(raw, shape, strides)};
+    engine_->ComputeTasksInto(std::span<const MoleView>(&molecule_, 1), tasks,
+                              std::span<const NDArray<double>>(blocks));
+  }
   template <class Write>
   std::size_t Transform(std::size_t ks, std::size_t ls,
                         std::span<const std::size_t> positions,
-                        std::span<const std::size_t> indices, Write& write) {
+                        std::span<const std::size_t> indices, Write& write,
+                        ShellCache* cache) {
     const auto loc = molecule_.layout.ao_loc[1];
     const auto shells = loc.size() - 1;
     const auto [n, p, q] = Shape();
@@ -346,29 +506,43 @@ class AO2MOGtoHalfWorkspace {
     const auto raw = memory_.integrals.Bind(integrals_.Span(), 0);
     const auto pack = memory_.integrals.Bind(integrals_.Span(), 1);
     const auto mirror = memory_.integrals.Bind(integrals_.Span(), 2);
-    const std::array inputs{molecule_};
+    std::span<double> cached;
+    std::size_t* offset = nullptr;
+    bool cached_ready = false;
+    if (cache && cache->offsets_.Size()) {
+      offset = &cache->offsets_.Span()[PairIndex(ks, ls, PairKind::kSymmetric)];
+      cached_ready = *offset != ShellCache::kMissing;
+      const auto start = cached_ready ? *offset : cache->used_;
+      const auto elements = ArrayProduct(std::array{cache->bra_, nk, nl});
+      if (elements <= cache->values_.Size() - start) {
+        cached = cache->values_.Span().subspan(start, elements);
+      }
+    }
     std::size_t calls = 0;
     for (std::size_t begin = 0; begin < p; begin += tile) {
       const auto pb = std::min(tile, p - begin), width = spins * pb;
       std::fill_n(quarter.data(), n * count * width, T{});
+      auto cached_shells = cached;
       // Gather a shell prefix before GEMM; the mirror is a plain transpose.
       for (std::size_t is = 0; is < shells; ++is) {
         const auto ni = loc[is + 1] - loc[is], prefix = loc[is];
         for (std::size_t js = 0; js <= is; ++js) {
           const auto nj = loc[js + 1] - loc[js];
-          const std::array shape{ni, nj, nk, nl};
-          std::array<std::ptrdiff_t, 4> strides{};
-          ContiguousStrides(shape, strides, ArrayOrder::kRowMajor);
-          const std::array tasks{GtoTask{{GtoShell{0, is}, GtoShell{0, js},
-                                          GtoShell{0, ks}, GtoShell{0, ls}}}};
-          const std::array blocks{NDArray<double>(raw, shape, strides)};
-          engine_->ComputeTasksInto(inputs, tasks,
-                                    std::span<const NDArray<double>>(blocks));
-          ++calls;
+          auto source = raw;
+          if (!cached.empty()) {
+            const auto elements = ni * nj * nk * nl;
+            source = cached_shells.first(elements);
+            cached_shells = cached_shells.subspan(elements);
+          }
+          if (!cached_ready) {
+            ReadShell({is, js, ks, ls}, {ni, nj, nk, nl}, source);
+            ++calls;
+          }
           for (std::size_t j = 0; j < nj; ++j) {
             for (std::size_t b = 0; b < count; ++b) {
               for (std::size_t i = 0; i < ni; ++i) {
-                const auto value = raw[(i * nj + j) * nk * nl + positions[b]];
+                const auto value =
+                    source[(i * nj + j) * nk * nl + positions[b]];
                 pack[((loc[js] + j) * count + b) * ni + i] = value;
                 if (js < is) {
                   mirror[(i * count + b) * prefix + loc[js] + j] = value;
@@ -394,6 +568,11 @@ class AO2MOGtoHalfWorkspace {
                                  prefix * count * width);
           MatmulInto(execution_, ma, mc, mo, {}, T{1}, T{1});
         }
+      }
+      if (!cached.empty() && !cached_ready) {
+        *offset = cache->used_;
+        cache->used_ += cached.size();
+        cached_ready = true;
       }
       if constexpr (spins == 2) {
         for (std::size_t b = 0; b < count; ++b) {
@@ -428,6 +607,7 @@ class AO2MOGtoHalfWorkspace {
   const GtoPlan& plan_;
   MoleView molecule_;
   EinsumExecutionPolicy execution_;
+  bool symmetric_bra_;
   std::optional<GtoEngine> engine_;
   Buffer<T> values_;
   Buffer<double> integrals_;

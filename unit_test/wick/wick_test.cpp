@@ -1,0 +1,128 @@
+#include "wick/wick.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <memory_resource>
+#include <span>
+
+#include <gtest/gtest.h>
+
+#include "utils/allocator.hpp"
+#include "wick/scalar.hpp"
+
+namespace autoqc {
+
+// Independent determinant oracle: literal occupation-vector actions, without
+// production CAR ordering, permutation, phase or delta helpers.
+template <std::size_t modes = 2>
+static std::array<int, (1UZ << modes) * (1UZ << modes)> DeterminantMatrix(
+    std::span<const WickFermion> word,
+    std::span<const std::size_t> assignment) {
+  constexpr auto states = 1UZ << modes;
+  std::array<int, states * states> matrix{};
+  for (std::size_t state = 0; state < states; ++state) {
+    std::array<bool, modes> occupied{};
+    auto state_code = state;
+    for (auto& value : occupied) {
+      value = state_code % 2 != 0;
+      state_code /= 2;
+    }
+    int sign = 1;
+    for (std::size_t position = word.size(); position-- > 0;) {
+      const auto mode = assignment[word[position].index.label];
+      const bool creation = word[position].kind == WickOperator::kCreation;
+      if (occupied[mode] == creation) {
+        sign = 0;
+        break;
+      }
+      for (std::size_t prior = 0; prior < mode; ++prior) {
+        if (occupied[prior]) {
+          sign = -sign;
+        }
+      }
+      occupied[mode] = creation;
+    }
+    std::size_t target = 0, weight = 1;
+    for (const auto value : occupied) {
+      target += value * weight;
+      weight *= 2;
+    }
+    matrix[states * target + state] = sign;
+  }
+  return matrix;
+}
+
+static void CheckNormalOrdering(const WickTerm& word,
+                                std::span<const std::size_t> assignment,
+                                std::pmr::memory_resource* resource,
+                                std::size_t reference = 0) {
+  const auto expected = DeterminantMatrix(word.operators, assignment);
+  const auto expanded = WickNormalOrder(word, resource);
+  std::array<int, 16> actual{};
+  for (const auto& term : expanded) {
+    bool nonzero = true;
+    for (const auto& delta : term.deltas) {
+      nonzero &= assignment[delta.lhs.label] == assignment[delta.rhs.label];
+    }
+    if (!nonzero) {
+      continue;
+    }
+    const auto contribution = DeterminantMatrix(term.operators, assignment);
+    ASSERT_EQ(term.coefficient.real.Denominator(), 1);
+    ASSERT_EQ(term.coefficient.imaginary, WickRational{});
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+      actual[i] +=
+          static_cast<int>(term.coefficient.real.Numerator()) * contribution[i];
+    }
+    for (std::size_t i = 1; i < term.operators.size(); ++i) {
+      EXPECT_FALSE(!term.operators[i - 1].IsQuasiparticleCreator() &&
+                   term.operators[i].IsQuasiparticleCreator());
+    }
+  }
+  ASSERT_EQ(actual, expected);
+  std::int64_t vacuum = 0;
+  for (const auto& term : WickVacuumExpectation(word, resource)) {
+    EXPECT_TRUE(term.operators.empty());
+    bool nonzero = true;
+    for (const auto& delta : term.deltas) {
+      nonzero &= assignment[delta.lhs.label] == assignment[delta.rhs.label];
+    }
+    if (nonzero) {
+      ASSERT_EQ(term.coefficient.real.Denominator(), 1);
+      vacuum += term.coefficient.real.Numerator();
+    }
+  }
+  ASSERT_EQ(vacuum, expected[4 * reference + reference]);
+}
+
+TEST(Wick, AllWordsThroughLengthSixAgainstIndependentDeterminants) {
+  BudgetAllocator budget(SystemAllocator(), 1UZ << 20);
+  PmrResource resource(budget.GetAllocator());
+  const std::array<std::size_t, 2> assignment{0, 1};
+  std::size_t words = 0;
+  for (unsigned reference = 0; reference < 4; ++reference) {
+    for (std::size_t length = 0, count = 1; length <= 6; ++length, count *= 4) {
+      for (std::size_t encoded = 0; encoded < count; ++encoded) {
+        WickTerm word(&resource);
+        auto code = encoded;
+        for (std::size_t i = 0; i < length; ++i, code /= 4) {
+          const auto mode = code % 2;
+          const auto occupation = (reference / (mode == 0 ? 1U : 2U)) % 2
+                                      ? WickOccupation::kOccupied
+                                      : WickOccupation::kVirtual;
+          word.operators.push_back({{mode, 123, occupation},
+                                    code % 4 < 2
+                                        ? WickOperator::kCreation
+                                        : WickOperator::kAnnihilation});
+        }
+        CheckNormalOrdering(word, assignment, &resource, reference);
+        ++words;
+      }
+    }
+  }
+  EXPECT_EQ(words, 21844);
+  EXPECT_EQ(budget.Stats().live_bytes, 0);
+}
+
+}  // namespace autoqc

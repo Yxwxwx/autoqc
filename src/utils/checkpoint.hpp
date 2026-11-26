@@ -470,6 +470,48 @@ inline void CheckpointManifest::DiscoverShapes(HdfFile& file) {
   entries_.resize(CheckpointMetadata::DiscoverShapes(file, entries_));
 }
 
+template <MpiArrayScalar T, std::size_t rank>
+static void CheckCheckpointTileBuffer(
+    ExecutionContext& context, GlobalArrayView<const T, rank> model,
+    const std::array<std::size_t, rank>& shape, std::span<T> tile_buffer) {
+  context.Validate([&] {
+    const auto& layout = model.Descriptor();
+    ArrayRequire(
+        &layout.Context() == &context &&
+            layout.State() == GlobalArrayState::kComplete &&
+            layout.Distribution() != GlobalArrayDistribution::kReplicated &&
+            !model.IsConjugated() && layout.Shape() == shape,
+        ArrayErrorCode::kLayout);
+    layout.CheckScratch(std::as_bytes(tile_buffer));
+    for (std::size_t i = 0; i < layout.LocalTileCount(); ++i) {
+      ArrayRequire(ArrayProduct(layout.TileShape(layout.LocalTileId(i))) <=
+                       tile_buffer.size(),
+                   ArrayErrorCode::kWorkspace);
+    }
+  });
+  context.MatchWords(std::array{model.Descriptor().Identity()});
+}
+
+template <MpiArrayScalar T, std::size_t rank, class Visit>
+static void ForEachCheckpointTileBuffer(ExecutionContext& context,
+                                        GlobalArrayView<const T, rank> model,
+                                        std::span<T> tile_buffer,
+                                        Visit&& visit) {
+  const auto& layout = model.Descriptor();
+  const auto rounds = context.MaxCount(layout.LocalTileCount());
+  for (std::size_t i = 0; i < rounds; ++i) {
+    if (i < layout.LocalTileCount()) {
+      const auto tile = layout.LocalTileId(i);
+      const auto shape = layout.TileShape(tile);
+      visit(tile, layout.TileOrigin(tile),
+            NDArray<T, rank>(tile_buffer.first(ArrayProduct(shape)), shape));
+    } else {
+      const std::array<std::size_t, rank> empty{};
+      visit(layout.TileCount(), empty, NDArray<T, rank>(std::span<T>{}, empty));
+    }
+  }
+}
+
 class CheckpointWriter;
 class CheckpointPlan {
  public:
@@ -610,6 +652,29 @@ class CheckpointWriter {
     });
     Write<T, rank>(index, [&](auto& data) { data.WriteArray(tensor, io); });
   }
+  // The layout proves complete, disjoint coverage. Each owner supplies one
+  // logical tile at a time through the synchronous local reader.
+  template <MpiArrayScalar T, std::size_t rank, class Read>
+  void WriteTiles(std::string_view name, GlobalArrayView<const T, rank> model,
+                  std::span<T> tile_buffer, IOPlan<T, rank>& io, Read&& read) {
+    const auto index = Prepare<T, rank>(name);
+    auto& context = plan_.context_;
+    CheckCheckpointTileBuffer(
+        context, model,
+        plan_.manifest_.Entries()[index].template DatasetSpec<rank>().shape,
+        tile_buffer);
+    Write<T, rank>(index, [&](auto& data) {
+      ForEachCheckpointTileBuffer(context, model, tile_buffer,
+                                  [&](auto tile, const auto& origin, auto out) {
+                                    CollectivePhase(context, [&] {
+                                      if (out.Size()) {
+                                        read(tile, out.Storage());
+                                      }
+                                    });
+                                    data.WriteBlock(origin, out.AsConst(), io);
+                                  });
+    });
+  }
   template <class U, std::size_t rank>
   void WriteBlock(std::string_view name,
                   const std::array<std::size_t, rank>& offset,
@@ -695,6 +760,9 @@ class CheckpointWriter {
                                      plan_.publication_.View());
     } catch (...) {
       CheckpointMetadata::CloseAfterFailure(file_);
+      // Begin failed before the caller could take ownership of staging.
+      activation_.Close();
+      plan_.DiscardStaging();
       throw;
     }
   } catch (const StorageError&) {
@@ -853,6 +921,36 @@ class CheckpointReader {
       auto data = file_.Open<T, rank>(manifest_.Entries()[index].name.data());
       try {
         data.ReadArrayInto(tensor, io);
+        data.Close();
+      } catch (...) {
+        data.Close();
+        throw;
+      }
+    });
+  }
+  // The sink consumes a borrowed tile synchronously after each read.
+  template <MpiArrayScalar T, std::size_t rank, class Store>
+  void ReadTilesInto(std::string_view name,
+                     GlobalArrayView<const T, rank> model,
+                     std::span<T> tile_buffer, IOPlan<T, rank>& io,
+                     Store&& store) {
+    const auto index = Prepare<T, rank>(name);
+    const auto& entry = manifest_.Entries()[index];
+    CheckCheckpointTileBuffer(
+        context_, model, entry.template DatasetSpec<rank>().shape, tile_buffer);
+    CheckpointMetadata::Execute([&] {
+      auto data = file_.Open<T, rank>(entry.name.data());
+      try {
+        ForEachCheckpointTileBuffer(
+            context_, model, tile_buffer,
+            [&](auto tile, const auto& origin, auto out) {
+              data.ReadBlockInto(origin, out, io);
+              CollectivePhase(context_, [&] {
+                if (out.Size()) {
+                  store(tile, out.AsConst());
+                }
+              });
+            });
         data.Close();
       } catch (...) {
         data.Close();

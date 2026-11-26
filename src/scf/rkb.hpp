@@ -313,6 +313,10 @@ class RkbJKPlan {
     ArrayRequire(index < TermCount(), ArrayErrorCode::kBounds);
     return terms_.terms[index];
   }
+  bool MagneticKernel(std::size_t index) const {
+    ArrayRequire(index < KernelCount(), ArrayErrorCode::kBounds);
+    return index >= (options_.with_ssss ? 3UZ : 2UZ);
+  }
   static std::size_t Remaining(std::size_t limit, std::size_t fixed) {
     ArrayRequire(fixed <= limit, ArrayErrorCode::kWorkspace);
     return limit - fixed;
@@ -597,17 +601,72 @@ class RkbJKWorkspace {
   // Evaluate each raw kernel once, even when multiple physical RKB terms
   // (e.g. SSLL and LLSS) use its shell block.
   template <class Consumer>
-  JKReport ForEachIntegralBlock(Consumer&& consume) {
+  JKReport ForEachIntegralBlock(Consumer&& consume,
+                                JKTaskRange tasks = {0, kMaxAllocation}) {
+    return VisitIntegralKernels([&](auto& binding, std::size_t kernel) {
+      return binding.ForEachIntegralBlock(
+          [&](const auto& first, const auto&, auto block) {
+            consume(kernel, first, block);
+          },
+          tasks);
+    });
+  }
+
+  template <class Consumer>
+  JKReport ForEachSpinorMOPairBlock(Consumer&& consume,
+                                    JKTaskRange tasks = {0, kMaxAllocation}) {
+    return ForEachSpinorMOPairOrbit(
+        [&](std::size_t kernel, const auto& first, auto block,
+            std::optional<std::size_t> mate) {
+          consume(kernel, first, block, JKIntegralOrder::kNative);
+          if (mate) {
+            consume(*mate, first, block, JKIntegralOrder::kPairExchange);
+          }
+        },
+        tasks);
+  }
+
+  template <class Consumer>
+  JKReport ForEachSpinorMOPairOrbit(
+      Consumer&& consume, JKTaskRange tasks = {0, kMaxAllocation},
+      JKShellBlockCache<Scalar>* cache = nullptr) {
+    return VisitIntegralKernels([&](auto& binding, std::size_t kernel) {
+      const auto op = plan_.Kernel(kernel).Integrals().Request().op;
+      // Interchanging the electrons takes LSSL to SLLS with the same sign.
+      if (op == GtoOperator::kGauntSLLS || op == GtoOperator::kBreitSLLS) {
+        return JKReport{};
+      }
+      if (op == GtoOperator::kGauntLSSL || op == GtoOperator::kBreitLSSL) {
+        const auto mate = plan_.Kernel(kernel + 1).Integrals().Request().op;
+        ArrayRequire(
+            mate == (op == GtoOperator::kGauntLSSL ? GtoOperator::kGauntSLLS
+                                                   : GtoOperator::kBreitSLLS),
+            ArrayErrorCode::kLayout);
+        return binding.ForEachIntegralBlock(
+            [&](const auto& first, const auto&, auto block) {
+              consume(kernel, first, block, kernel + 1);
+            },
+            tasks, cache);
+      }
+      return binding.ForEachSpinorMOPairOrbit(
+          [&](const auto& first, const auto&, auto block, bool paired) {
+            consume(kernel, first, block,
+                    paired ? std::optional{kernel} : std::nullopt);
+          },
+          tasks, cache);
+    });
+  }
+
+ private:
+  template <class Visit>
+  JKReport VisitIntegralKernels(Visit&& visit) {
     JKReport result;
     for (std::size_t kernel = 0; kernel < plan_.KernelCount(); ++kernel) {
       std::size_t term = 0;
       while (plan_.Contraction(term).kernel != kernel) {
         ++term;
       }
-      const auto report = bindings_[term]->ForEachIntegralBlock(
-          [&](const auto& first, const auto&, auto block) {
-            consume(kernel, first, block);
-          });
+      const auto report = visit(*bindings_[term], kernel);
       result.integral_batches =
           ArraySizeAdd(result.integral_batches, report.integral_batches);
       result.shell_quartets =
@@ -616,7 +675,6 @@ class RkbJKWorkspace {
     return result;
   }
 
- private:
   struct TaskLayout {
     std::array<JKTaskRange, 8> ranges{};
     std::size_t count = 0;
@@ -1731,30 +1789,128 @@ inline JKReport GetJKInto(
   return workspace.Compute(densities, outputs, with_j, with_k, write, level);
 }
 
-// Borrowed plan, caller-owned complex chemists' integrals. Scratch scales as
-// Direct scratch includes bounded shell pair panels and an active^4 staging
-// buffer, never an nao^4 tensor.
+enum class SpinorMOIntegralLayout {
+  kGeneral,
+  kRowMajor,
+  kCanonicalPairs,
+  kDensityPairs
+};
+
+// The borrowed consumer must finish using each tile before returning.
+struct SpinorMOPairRowSink {
+  using Scalar = std::complex<double>;
+  std::size_t tile_rows;
+  void* state;
+  void (*write)(void*, std::size_t, NDArray<const Scalar, 2>);
+
+  std::size_t Rows(std::size_t pairs) const {
+    ArrayRequire(state && write && (tile_rows || pairs == 0),
+                 ArrayErrorCode::kLayout);
+    return std::min(tile_rows, pairs);
+  }
+};
+
+struct SpinorMOPair {
+  std::size_t p, q, address;
+};
+
+enum class SpinorMOPairComponent { kAll, kCoulomb, kMagnetic };
+
+template <class T>
+struct SpinorMOPairBlockOf {
+  std::span<const SpinorMOPair> bra, ket;
+  NDArray<T, 2> values;
+  SpinorMOPairComponent component = SpinorMOPairComponent::kAll;
+  std::size_t bra_offset = 0, ket_offset = 0;
+};
+using SpinorMOPairBlock = SpinorMOPairBlockOf<std::complex<double>>;
+
+// Optional ordered tables shared by the rectangles of each component.
+struct SpinorMODensityPanels {
+  std::span<const SpinorMOPair> bra{}, ket{};
+};
+struct SpinorMODensityPanelSet {
+  SpinorMODensityPanels coulomb, magnetic;
+};
+
+// Borrowed plan and caller-owned complex chemists' integrals. Direct mode
+// uses shell pair panels and stages the quartic output for general layouts.
 // Coefficient rows use the plan frame: native 2C or physical RKB coordinates.
 // Direct mode streams each raw integral kernel once into active pair matrices.
-template <class Plan>
+template <class Plan, class PairScalar = std::complex<double>>
 class SpinorMOIntegralWorkspace {
  public:
   using Scalar = std::complex<double>;
+  using PairBlock = SpinorMOPairBlockOf<PairScalar>;
+  static_assert(std::is_same_v<PairScalar, Scalar> ||
+                std::is_same_v<PairScalar, double>);
   static_assert(std::is_same_v<Plan, RkbJKPlan> ||
                 std::is_same_v<Plan, JKPlan<Scalar>>);
   using JKBinding = std::conditional_t<std::is_same_v<Plan, RkbJKPlan>,
                                        RkbJKWorkspace, JKWorkspace<Scalar>>;
-  SpinorMOIntegralWorkspace(const Plan& plan, std::size_t active,
-                            std::size_t batch, Allocator allocator,
-                            EinsumExecutionPolicy execution = {})
+  // interaction_scale multiplies the two-electron operator, including Jc-Kc.
+  // The canonical pair bounds size the caller tile and the contraction scratch.
+  // Zero uses the full pair count. A reduced column bound admits only blocks.
+  // Density-pair layout accepts selected ordered (p,q) without a wedge.
+  // The optional compensated real sum has one double and one residual per
+  // value.
+  SpinorMOIntegralWorkspace(
+      const Plan& plan, std::size_t active, std::size_t batch,
+      Allocator allocator, EinsumExecutionPolicy execution = {},
+      double interaction_scale = 1.,
+      SpinorMOIntegralLayout output_layout = SpinorMOIntegralLayout::kGeneral,
+      std::size_t max_pair_rows = 0, std::size_t max_pair_columns = 0,
+      SpinorMODensityPanelSet density_panels = {},
+      std::size_t pair_accumulator_elements = 0)
       : plan_(plan),
         active_(active),
         batch_(batch),
-        fixed_bytes_(FixedBytes(plan, active, batch)),
+        interaction_scale_(interaction_scale),
+        output_layout_(output_layout),
+        pair_rows_(PairRows(active, output_layout, max_pair_rows)),
+        pair_columns_(PairRows(active, output_layout, max_pair_columns)),
+        density_panels_(density_panels),
+        fixed_bytes_(FixedBytes(plan, active, batch, output_layout, pair_rows_,
+                                pair_columns_)),
         budget_(allocator, RkbJKPlan::Remaining(plan.Limit(), fixed_bytes_)),
         resource_(budget_.GetAllocator()),
         densities_(&resource_),
         outputs_(&resource_) {
+    ArrayRequire(std::isfinite(interaction_scale_), ArrayErrorCode::kNumeric);
+    const auto pairs = OutputPairs(active_, output_layout_);
+    for (const auto panels :
+         {density_panels_.coulomb, density_panels_.magnetic}) {
+      ArrayRequire(
+          panels.bra.empty() == panels.ket.empty() &&
+              panels.bra.size() <= pairs && panels.ket.size() <= pairs &&
+              (panels.bra.empty() ||
+               output_layout_ == SpinorMOIntegralLayout::kDensityPairs),
+          ArrayErrorCode::kLayout);
+      for (const auto indices : {panels.bra, panels.ket}) {
+        for (const auto& pair : indices) {
+          ArrayRequire(pair.p < active_ && pair.q < active_,
+                       ArrayErrorCode::kBounds);
+        }
+      }
+    }
+    if constexpr (std::is_same_v<PairScalar, double>) {
+      ArrayRequire(UsesDensityPanels(), ArrayErrorCode::kLayout);
+    }
+    if (pair_accumulator_elements) {
+      if constexpr (std::same_as<PairScalar, double>) {
+        pair_sums_ = GtoAllocate<double>(budget_.GetAllocator(),
+                                         pair_accumulator_elements);
+        pair_residuals_ = GtoAllocate<float>(budget_.GetAllocator(),
+                                             pair_accumulator_elements);
+      } else {
+        ArrayRequire(
+            output_layout_ == SpinorMOIntegralLayout::kCanonicalPairs ||
+                UsesDensityPanels(),
+            ArrayErrorCode::kLayout);
+        complex_pair_sums_ = GtoAllocate<std::complex<long double>>(
+            budget_.GetAllocator(), pair_accumulator_elements);
+      }
+    }
     const auto n = plan.Frame().dimension;
     const auto square = ArrayMultiply(n, n), rect = ArrayMultiply(n, active);
     const auto lanes = ArrayMultiply(ArrayMultiply(2, batch), square);
@@ -1789,15 +1945,37 @@ class SpinorMOIntegralWorkspace {
         extent = std::max(extent, offsets[i] - offsets[i - 1]);
       }
       const auto pair_extent = ArrayMultiply(extent, extent);
-      const auto pairs = ArrayMultiply(active, active);
       const auto integer_limit =
           static_cast<std::size_t>(std::numeric_limits<int>::max());
       ArrayRequire(pair_extent <= integer_limit && pairs <= integer_limit,
                    ArrayErrorCode::kOverflow);
-      stream_panel_ = ArrayMultiply(pair_extent, pairs);
+      if constexpr (std::is_same_v<PairScalar, double>) {
+        ArrayRequire(pair_extent <= integer_limit / 2,
+                     ArrayErrorCode::kOverflow);
+      }
+      const auto width =
+          std::max({pair_columns_, density_panels_.coulomb.ket.size(),
+                    density_panels_.magnetic.ket.size()});
+      const auto height =
+          std::max({pair_rows_, density_panels_.coulomb.bra.size(),
+                    density_panels_.magnetic.bra.size()});
+      stream_panel_ = ArrayMultiply(pair_extent, width);
+      const bool blocks =
+          output_layout_ == SpinorMOIntegralLayout::kCanonicalPairs ||
+          output_layout_ == SpinorMOIntegralLayout::kDensityPairs;
+      stream_bra_panel_ =
+          blocks ? ArrayMultiply(pair_extent, height) : stream_panel_;
+      std::size_t staging = 0;
+      if (output_layout_ == SpinorMOIntegralLayout::kGeneral) {
+        staging = ArrayMultiply(pairs, pairs);
+      } else if (blocks && pairs && !UsesDensityPanels()) {
+        staging = ArrayMultiply(pair_extent, pair_extent);
+      }
       stream_values_ = GtoAllocate<Scalar>(
-          budget_.GetAllocator(), ArraySizeAdd(ArrayMultiply(3, stream_panel_),
-                                               ArrayMultiply(pairs, pairs)));
+          budget_.GetAllocator(),
+          ArraySizeAdd(
+              ArraySizeAdd(ArrayMultiply(2, stream_bra_panel_), stream_panel_),
+              staging));
     }
     jk_.emplace(plan, batch, budget_.GetAllocator(), execution);
     ArrayRequire(
@@ -1822,18 +2000,101 @@ class SpinorMOIntegralWorkspace {
                       sizeof(Scalar));
     return ArraySizeAdd(AdmittedBytes(), caller);
   }
+  // Admit optional compensation after the mandatory shell workspace.
+  bool TryPrepareRealPairCompensation(std::size_t elements)
+    requires std::same_as<PairScalar, double>
+  {
+    if (pair_sums_.Size()) {
+      return pair_sums_.Size() == elements;
+    }
+    constexpr auto bytes_per_element = sizeof(double) + sizeof(float);
+    const auto slack =
+        plan_.Limit() - std::min(plan_.Limit(), FrozenCoreAdmittedBytes());
+    if (elements > slack / bytes_per_element) {
+      return false;
+    }
+    const auto allocator = budget_.GetAllocator();
+    auto sums = Buffer<double>::CreateForOverwrite(allocator, elements);
+    if (!sums) {
+      return false;
+    }
+    auto residuals = Buffer<float>::CreateForOverwrite(allocator, elements);
+    if (!residuals) {
+      return false;
+    }
+    pair_sums_ = std::move(sums).Value();
+    pair_residuals_ = std::move(residuals).Value();
+    return true;
+  }
+  bool TryCacheDensityPanels() {
+    if (density_panel_cache_.Size()) {
+      return true;
+    }
+    if (!UsesDensityPanels()) {
+      return false;
+    }
+    const auto elements = ArraySizeAdd(stream_bra_panel_, stream_panel_);
+    const auto slack =
+        plan_.Limit() - std::min(plan_.Limit(), FrozenCoreAdmittedBytes());
+    if (!elements || elements > slack / sizeof(Scalar)) {
+      return false;
+    }
+    auto storage =
+        Buffer<Scalar>::CreateForOverwrite(budget_.GetAllocator(), elements);
+    if (!storage) {
+      return false;
+    }
+    density_panel_cache_ = std::move(storage).Value();
+    return true;
+  }
+  // Incremental provider scratch for a wider canonical tile. The caller
+  // separately accounts for the added output rows.
+  std::size_t CanonicalRowScratchBytes() const {
+    ArrayRequire(output_layout_ == SpinorMOIntegralLayout::kCanonicalPairs &&
+                     pair_rows_ != 0,
+                 ArrayErrorCode::kLayout);
+    const auto panels =
+        ArrayMultiply(stream_bra_panel_ / pair_rows_, 2 * sizeof(Scalar));
+    return ArraySizeAdd(
+        panels,
+        complex_pair_sums_.Size()
+            ? ArrayMultiply(pair_columns_, sizeof(std::complex<long double>))
+            : 0);
+  }
+
+  // Reserve a rank-local prefix for repeated canonical sweeps. Failure to
+  // allocate the optional cache leaves the prepared direct path usable.
+  std::size_t CacheCanonicalShellBlocks(JKTaskRange tasks,
+                                        std::size_t byte_limit) {
+    ArrayRequire(output_layout_ == SpinorMOIntegralLayout::kCanonicalPairs,
+                 ArrayErrorCode::kLayout);
+    (void)tasks.Count();
+    const auto admitted = FrozenCoreAdmittedBytes();
+    if (shell_cache_ || admitted >= plan_.Limit()) {
+      return 0;
+    }
+    const auto bytes = std::min(byte_limit, plan_.Limit() - admitted);
+    auto storage = Buffer<Scalar>::CreateForOverwrite(budget_.GetAllocator(),
+                                                      bytes / sizeof(Scalar));
+    if (storage && storage.Value().Size()) {
+      const auto actual = storage.Value().Bytes();
+      shell_cache_.emplace(std::move(storage).Value());
+      shell_cache_tasks_ = tasks;
+      return actual;
+    }
+    return 0;
+  }
+
   // Overwrites g[p,q,r,s] = (pq|rs), without antisymmetrization or real-s8
   // assumptions. A backend failure can invalidate partially written output.
   JKReport Into(const AOFrame& frame, NDArray<const Scalar, 2> coefficients,
                 NDArray<Scalar, 4> output) {
     const auto n = plan_.Frame().dimension;
     const std::array cshape{n, active_};
-    const std::array oshape{active_, active_, active_, active_};
-    ArrayRequire(frame == plan_.Frame() && !output.IsConjugated() &&
-                     std::ranges::equal(coefficients.shape(), cshape) &&
-                     std::ranges::equal(output.shape(), oshape),
+    ArrayRequire(frame == plan_.Frame() &&
+                     std::ranges::equal(coefficients.shape(), cshape),
                  ArrayErrorCode::kLayout);
-    CheckBindings(coefficients, output);
+    CheckIntegralOutput(coefficients, output);
     if (output.Size() == 0) {
       return {};
     }
@@ -1865,7 +2126,8 @@ class SpinorMOIntegralWorkspace {
         const auto r = (begin + h) / active_, s = (begin + h) % active_;
         for (std::size_t p = 0; p < active_; ++p) {
           for (std::size_t q = 0; q < active_; ++q) {
-            output.At({p, q, r, s}) = projected_.At({p, q});
+            output.At({p, q, r, s}) =
+                interaction_scale_ * projected_.At({p, q});
           }
         }
       }
@@ -1907,10 +2169,10 @@ class SpinorMOIntegralWorkspace {
     // preparation does not enlarge every active-pair lane to store both.
     for (const bool exchange : {false, true}) {
       GetJKInto(*jk_, densities_, outputs_, !exchange, exchange);
-      const auto sign = exchange ? -1. : 1.;
-      energy += .5 * sign * trace(potential);
+      const auto scale = exchange ? -interaction_scale_ : interaction_scale_;
+      energy += .5 * scale * trace(potential);
       MatmulInto(potential, coeff_, temporary_);
-      MatmulInto(coeff_.Adjoint(), temporary_, projected_, {}, Scalar{sign},
+      MatmulInto(coeff_.Adjoint(), temporary_, projected_, {}, Scalar{scale},
                  Scalar{1});
     }
     ArrayRequire(std::isfinite(energy), ArrayErrorCode::kNumeric);
@@ -1928,30 +2190,161 @@ class SpinorMOIntegralWorkspace {
       const DensityView<Scalar>& core, NDArray<const Scalar, 2> hcore,
       NDArray<const Scalar, 2> coefficients, NDArray<Scalar, 2> hactive,
       NDArray<Scalar, 4> integrals, double nuclear_energy) {
+    return FrozenCoreAndIntegrals(core, hcore, coefficients, hactive, integrals,
+                                  nuclear_energy);
+  }
+
+  // Direct-only <pq||rs> in row-major strict pair order. Both pairs ascend.
+  std::pair<double, JKReport> FrozenCoreAndPairIntegralsInto(
+      const DensityView<Scalar>& core, NDArray<const Scalar, 2> hcore,
+      NDArray<const Scalar, 2> coefficients, NDArray<Scalar, 2> hactive,
+      NDArray<Scalar, 2> integrals, double nuclear_energy) {
+    const auto pairs = OutputPairs(active_, output_layout_);
+    ArrayRequire(integrals.shape()[0] == pairs, ArrayErrorCode::kShape);
+    return FrozenCoreAndPairRowsInto(core, hcore, coefficients, hactive, 0,
+                                     integrals, nuclear_energy);
+  }
+
+  // Overwrites a contiguous interval of canonical bra rows, with every ket
+  // column present in each row. One direct shell sweep per nonempty tile.
+  JKReport PairRowsInto(const AOFrame& frame,
+                        NDArray<const Scalar, 2> coefficients,
+                        std::size_t first_row, NDArray<Scalar, 2> integrals) {
+    const std::array cshape{plan_.Frame().dimension, active_};
+    ArrayRequire(frame == plan_.Frame() &&
+                     std::ranges::equal(coefficients.shape(), cshape),
+                 ArrayErrorCode::kLayout);
+    CheckIntegralOutput(coefficients, integrals, first_row);
+    if (integrals.Size() == 0) {
+      return {};
+    }
+    CopyInto(coefficients, coeff_);
+    return StreamInto(integrals, first_row);
+  }
+
+  // Fuses one pair tile with frozen-core preparation. Remaining tiles use
+  // PairRowsInto with the same coefficient frame and order.
+  std::pair<double, JKReport> FrozenCoreAndPairRowsInto(
+      const DensityView<Scalar>& core, NDArray<const Scalar, 2> hcore,
+      NDArray<const Scalar, 2> coefficients, NDArray<Scalar, 2> hactive,
+      std::size_t first_row, NDArray<Scalar, 2> integrals,
+      double nuclear_energy) {
+    return FrozenCoreAndIntegrals(core, hcore, coefficients, hactive, integrals,
+                                  nuclear_energy, first_row);
+  }
+
+  // All blocks share a direct AO sweep. The workspace layout selects
+  // ascending antisymmetric pairs or ordered chemists' density pairs.
+  // A task subset returns additive outputs. Only a sequence starting at
+  // zero includes the bare one-body and nuclear contributions.
+  std::pair<double, JKReport> FrozenCoreAndPairBlocksInto(
+      const DensityView<Scalar>& core, NDArray<const Scalar, 2> hcore,
+      NDArray<const Scalar, 2> coefficients, NDArray<Scalar, 2> hactive,
+      std::span<const PairBlock> blocks, double nuclear_energy,
+      JKTaskRange tasks = {0, kMaxAllocation}) {
+    if (blocks.empty()) {
+      ArrayRequire(OutputPairs(active_, output_layout_) == 0,
+                   ArrayErrorCode::kLayout);
+    }
+    return FrozenCoreAndIntegrals(core, hcore, coefficients, hactive,
+                                  NDArray<Scalar, 2>{}, nuclear_energy, 0,
+                                  blocks, tasks);
+  }
+
+  void PairBlocksInto(const AOFrame& frame,
+                      NDArray<const Scalar, 2> coefficients,
+                      std::span<const PairBlock> blocks,
+                      JKTaskRange tasks = {0, kMaxAllocation}) {
+    ArrayRequire(frame == plan_.Frame() &&
+                     coefficients.shape()[0] == frame.dimension &&
+                     coefficients.shape()[1] == active_,
+                 ArrayErrorCode::kLayout);
+    CheckPairBlocks(coefficients, blocks);
+    if (!blocks.empty()) {
+      CopyInto(coefficients, coeff_);
+      (void)StreamInto(NDArray<Scalar, 2>{}, 0, blocks, nullptr, tasks);
+    }
+  }
+
+  // Writes the inactive result and emits the complete pair matrix, reusing a
+  // single caller-owned row tile. JKReport counts every direct shell sweep.
+  std::pair<double, JKReport> StreamFrozenCoreAndPairRows(
+      const DensityView<Scalar>& core, NDArray<const Scalar, 2> hcore,
+      NDArray<const Scalar, 2> coefficients, NDArray<Scalar, 2> hactive,
+      std::span<Scalar> tile, SpinorMOPairRowSink sink, double nuclear_energy) {
+    const auto pairs = OutputPairs(active_, output_layout_);
+    const auto rows = sink.Rows(pairs);
+    ArrayRequire(tile.size() == ArrayMultiply(rows, pairs),
+                 ArrayErrorCode::kShape);
+    const auto [energy, first_report] =
+        FrozenCoreAndPairRowsInto(core, hcore, coefficients, hactive, 0,
+                                  {tile, {rows, pairs}}, nuclear_energy);
+    auto report = first_report;
+    if (rows) {
+      sink.write(sink.state, 0, {tile, {rows, pairs}});
+    }
+    for (std::size_t first = rows; first < pairs;) {
+      const auto count = std::min(rows, pairs - first);
+      const NDArray<Scalar, 2> block(tile, {count, pairs});
+      const auto additional =
+          PairRowsInto(core.frame, coefficients, first, block);
+      sink.write(sink.state, first, block.AsConst());
+      report.integral_batches =
+          ArraySizeAdd(report.integral_batches, additional.integral_batches);
+      report.shell_quartets =
+          ArraySizeAdd(report.shell_quartets, additional.shell_quartets);
+      report.wall_seconds += additional.wall_seconds;
+      first += count;
+    }
+    return {energy, report};
+  }
+
+ private:
+  template <std::size_t Rank>
+  std::pair<double, JKReport> FrozenCoreAndIntegrals(
+      const DensityView<Scalar>& core, NDArray<const Scalar, 2> hcore,
+      NDArray<const Scalar, 2> coefficients, NDArray<Scalar, 2> hactive,
+      NDArray<Scalar, Rank> integrals, double nuclear_energy,
+      std::size_t first_row = 0, std::span<const PairBlock> blocks = {},
+      JKTaskRange tasks = {0, kMaxAllocation}) {
     CheckFrozenCore(core, hcore, coefficients, hactive, nuclear_energy);
-    ArrayRequire(
-        !integrals.IsConjugated() &&
-            std::ranges::equal(integrals.shape(),
-                               std::array{active_, active_, active_, active_}),
-        ArrayErrorCode::kLayout);
-    CheckBindings(coefficients, integrals);
+    if constexpr (Rank == 2) {
+      if (blocks.empty()) {
+        CheckIntegralOutput(coefficients, integrals, first_row);
+      } else {
+        CheckPairBlocks(coefficients, blocks);
+        for (const auto& block : blocks) {
+          ArrayCheckOutput(block.values, core.matrix, hcore, hactive);
+        }
+      }
+    } else {
+      CheckIntegralOutput(coefficients, integrals);
+    }
     ArrayCheckOutput(integrals, core.matrix, hcore, hactive);
     ArrayCheckOutput(hactive, integrals);
-    if (Kernel(plan_, 0).Algorithm() == JKAlgorithm::kInCore) {
-      const auto energy =
-          FrozenCoreInto(core, hcore, coefficients, hactive, nuclear_energy);
-      return {energy, Into(core.frame, coefficients, integrals)};
+    if constexpr (Rank == 4) {
+      if (Kernel(plan_, 0).Algorithm() == JKAlgorithm::kInCore) {
+        const auto energy =
+            FrozenCoreInto(core, hcore, coefficients, hactive, nuclear_energy);
+        return {energy, Into(core.frame, coefficients, integrals)};
+      }
     }
     const auto n = plan_.Frame().dimension;
     CopyInto(coefficients, coeff_);
     const auto density = Matrix(0, n, n), potential = outputs_[0].j;
     CopyInto(core.matrix, density);
-    CopyInto(hcore, potential);
-    const auto report =
-        StreamInto(integrals, [&](const auto& first, auto block,
-                                  const RkbContraction& term, const auto& axes,
-                                  std::size_t base) {
+    const bool include_reference = tasks.begin == 0;
+    if (include_reference) {
+      CopyInto(hcore, potential);
+    } else {
+      FillInto(potential, Scalar{});
+    }
+    const auto report = StreamInto(
+        integrals, first_row, blocks,
+        [&](const auto& first, auto block, const RkbContraction& term,
+            const auto& axes, std::size_t base) {
           const auto shape = block.shape();
+          const auto factor = interaction_scale_ * term.factor;
           for (std::size_t i = 0; i < shape[0]; ++i) {
             for (std::size_t j = 0; j < shape[1]; ++j) {
               for (std::size_t k = 0; k < shape[2]; ++k) {
@@ -1962,19 +2355,22 @@ class SpinorMOIntegralWorkspace {
                            term.components[leg] * base;
                   };
                   const auto p = ao(0), q = ao(1), r = ao(2), t = ao(3);
-                  const auto value = block.At({i, j, k, l}) * term.factor;
+                  const auto value = block.At({i, j, k, l}) * factor;
                   potential.At({p, q}) += value * density.At({t, r});
                   potential.At({p, t}) -= value * density.At({q, r});
                 }
               }
             }
           }
-        });
-    double energy = nuclear_energy;
+        },
+        tasks);
+    double energy = include_reference ? nuclear_energy : 0.;
     for (std::size_t i = 0; i < n; ++i) {
       for (std::size_t j = 0; j < n; ++j) {
+        const auto reverse = hcore.At({j, i});
         energy += .5 * std::real(density.At({i, j}) *
-                                 (hcore.At({j, i}) + potential.At({j, i})));
+                                 (potential.At({j, i}) +
+                                  (include_reference ? reverse : Scalar{})));
       }
     }
     ArrayRequire(std::isfinite(energy), ArrayErrorCode::kNumeric);
@@ -1987,7 +2383,83 @@ class SpinorMOIntegralWorkspace {
     return {energy, report};
   }
 
- private:
+  void CheckPairBlocks(NDArray<const Scalar, 2> coefficients,
+                       std::span<const PairBlock> blocks) const {
+    const bool density =
+        output_layout_ == SpinorMOIntegralLayout::kDensityPairs;
+    ArrayRequire(
+        density || output_layout_ == SpinorMOIntegralLayout::kCanonicalPairs,
+        ArrayErrorCode::kLayout);
+    for (std::size_t i = 0; i < blocks.size(); ++i) {
+      const auto& [bra, ket, values, component, bra_offset, ket_offset] =
+          blocks[i];
+      ArrayRequire(bra.size() <= pair_rows_ && ket.size() <= pair_columns_ &&
+                       values.shape()[0] == bra.size() &&
+                       values.shape()[1] == ket.size() &&
+                       !values.IsConjugated() &&
+                       values.IsContiguous(ArrayOrder::kRowMajor),
+                   ArrayErrorCode::kShape);
+      ArrayRequire(component <= SpinorMOPairComponent::kMagnetic &&
+                       (density || component == SpinorMOPairComponent::kAll),
+                   ArrayErrorCode::kLayout);
+      if (UsesDensityPanels()) {
+        const auto panels = DensityPanels(component);
+        const auto matches = [](auto whole, auto part, auto begin) {
+          return begin <= whole.size() && part.size() <= whole.size() - begin &&
+                 (part.empty() || whole.subspan(begin).data() == part.data());
+        };
+        ArrayRequire(component != SpinorMOPairComponent::kAll &&
+                         matches(panels.bra, bra, bra_offset) &&
+                         matches(panels.ket, ket, ket_offset),
+                     ArrayErrorCode::kLayout);
+      }
+      for (auto indices : {bra, ket}) {
+        for (const auto& pair : indices) {
+          ArrayRequire(pair.p < active_ && pair.q < active_ &&
+                           (density || pair.p < pair.q),
+                       ArrayErrorCode::kBounds);
+        }
+        for (const auto& block : blocks) {
+          ArrayCheckScratch(indices, block.values);
+        }
+      }
+      CheckBindings(coefficients, values);
+      ArrayCheckScratch(blocks, values);
+      for (const auto& other : blocks.first(i)) {
+        ArrayCheckOutput(values, other.values);
+      }
+    }
+  }
+
+  void CheckIntegralOutput(NDArray<const Scalar, 2> coefficients,
+                           NDArray<Scalar, 2> output,
+                           std::size_t first_row) const {
+    const auto pairs = OutputPairs(active_, output_layout_);
+    ArrayRequire(output_layout_ == SpinorMOIntegralLayout::kCanonicalPairs &&
+                     !output.IsConjugated() &&
+                     output.IsContiguous(ArrayOrder::kRowMajor),
+                 ArrayErrorCode::kLayout);
+    const auto rows = output.shape()[0];
+    ArrayRequire(first_row <= pairs && rows <= pairs - first_row,
+                 ArrayErrorCode::kBounds);
+    ArrayRequire(output.shape()[1] == pairs && rows <= pair_rows_ &&
+                     pair_columns_ == pairs,
+                 ArrayErrorCode::kShape);
+    CheckBindings(coefficients, output);
+  }
+  void CheckIntegralOutput(NDArray<const Scalar, 2> coefficients,
+                           NDArray<Scalar, 4> output) const {
+    ArrayRequire(
+        (output_layout_ == SpinorMOIntegralLayout::kGeneral ||
+         output_layout_ == SpinorMOIntegralLayout::kRowMajor) &&
+            !output.IsConjugated() &&
+            std::ranges::equal(output.shape(), std::array{active_, active_,
+                                                          active_, active_}) &&
+            (output_layout_ == SpinorMOIntegralLayout::kGeneral ||
+             output.IsContiguous(ArrayOrder::kRowMajor)),
+        ArrayErrorCode::kLayout);
+    CheckBindings(coefficients, output);
+  }
   void CheckFrozenCore(const DensityView<Scalar>& core,
                        NDArray<const Scalar, 2> hcore,
                        NDArray<const Scalar, 2> coefficients,
@@ -2027,80 +2499,540 @@ class SpinorMOIntegralWorkspace {
                    ArrayErrorCode::kNumeric);
     }
   }
-  template <class Accumulate = std::nullptr_t>
-  JKReport StreamInto(NDArray<Scalar, 4> output,
-                      Accumulate&& accumulate = nullptr) {
-    const Timer<> timer;
-    const auto pairs = ArrayMultiply(active_, active_);
-    const NDArray<Scalar, 2> result(
-        stream_values_.Span().subspan(3 * stream_panel_), {pairs, pairs});
-    FillInto(result, Scalar{});
-    const auto transform = [&](std::size_t kernel, const auto& first,
-                               auto block, const RkbContraction& term) {
-      const auto shape = block.shape();
-      const bool exchange = term.order == JKIntegralOrder::kPairExchange;
-      const std::array<std::size_t, 4> axes =
-          exchange ? std::array<std::size_t, 4>{2, 3, 0, 1}
-                   : std::array<std::size_t, 4>{0, 1, 2, 3};
-      const auto rows = shape[axes[0]] * shape[axes[1]];
-      const auto base = Kernel(plan_, kernel).Frame().dimension;
-      if constexpr (!std::is_same_v<Accumulate, std::nullptr_t>) {
-        accumulate(first, block, term, axes, base);
+  bool UsesDensityPanels() const {
+    return !density_panels_.coulomb.bra.empty() ||
+           !density_panels_.magnetic.bra.empty();
+  }
+
+  SpinorMODensityPanels DensityPanels(SpinorMOPairComponent component) const {
+    return component == SpinorMOPairComponent::kMagnetic
+               ? density_panels_.magnetic
+               : density_panels_.coulomb;
+  }
+
+  struct DensityPanelCache {
+    using Key = std::array<std::size_t, 5>;
+    std::array<std::optional<Key>, 2> keys;
+    std::size_t recent = 0;
+  };
+
+  void ContractDensityPanels(std::size_t kernel, const auto& first,
+                             NDArray<const Scalar, 4> block,
+                             const RkbContraction& term,
+                             const std::array<int, 4>& axes, std::size_t base,
+                             std::span<const PairBlock> blocks,
+                             std::array<DensityPanelCache, 2>& panel_caches) {
+    const auto component = [&] {
+      if constexpr (std::is_same_v<Plan, RkbJKPlan>) {
+        if (plan_.MagneticKernel(kernel)) {
+          return SpinorMOPairComponent::kMagnetic;
+        }
       }
-      const auto pair_coefficients = [&](std::size_t slot, std::size_t leg) {
-        const auto axis0 = axes[leg], axis1 = axes[leg + 1];
-        const auto count = shape[axis0] * shape[axis1];
-        const NDArray<Scalar, 2> panel(
-            stream_values_.Span().subspan(slot * stream_panel_, count * pairs),
-            {count, pairs});
-        for (std::size_t i = 0; i < shape[axis0]; ++i) {
-          for (std::size_t j = 0; j < shape[axis1]; ++j) {
-            const auto ci = first[axis0] + i + term.components[leg] * base;
-            const auto cj = first[axis1] + j + term.components[leg + 1] * base;
-            for (std::size_t p = 0; p < active_; ++p) {
-              for (std::size_t q = 0; q < active_; ++q) {
-                panel.At({i * shape[axis1] + j, p * active_ + q}) =
-                    std::conj(coeff_.At({ci, p})) * coeff_.At({cj, q});
-              }
+      return SpinorMOPairComponent::kCoulomb;
+    }();
+    const auto panels = DensityPanels(component);
+    if (panels.bra.empty()) {
+      return;
+    }
+    const auto shape = block.shape();
+    auto* left = stream_values_.Data();
+    auto* right = left + stream_bra_panel_;
+    auto* half = right + stream_panel_;
+    auto* alternate_bra = density_panel_cache_.Data();
+    auto* alternate_ket =
+        alternate_bra ? alternate_bra + stream_bra_panel_ : nullptr;
+    const auto pack = [&]<bool transposed>(std::span<const SpinorMOPair> pairs,
+                                           std::size_t leg, Scalar*& output,
+                                           Scalar* alternate) {
+      const auto a = axes[leg], b = axes[leg + 1];
+      const auto left = first[a] + term.components[leg] * base;
+      const auto right = first[b] + term.components[leg + 1] * base;
+      const auto count = shape[a] * shape[b];
+      if (alternate) {
+        const typename DensityPanelCache::Key key{
+            static_cast<std::size_t>(component), left, right, shape[a],
+            shape[b]};
+        auto& cache = panel_caches[leg / 2];
+        if (cache.keys[cache.recent] != key) {
+          cache.recent ^= 1;
+        }
+        if (cache.recent) {
+          output = alternate;
+        }
+        if (cache.keys[cache.recent] == key) {
+          return count;
+        }
+        cache.keys[cache.recent] = key;
+      }
+      auto* out = output;
+      for (auto i = 0UZ; i < shape[a]; ++i) {
+        const auto* ci = coeff_.data() + (left + i) * active_;
+        for (auto j = 0UZ; j < shape[b]; ++j) {
+          const auto* cj = coeff_.data() + (right + j) * active_;
+          if constexpr (transposed) {
+            const auto ao = i * shape[b] + j;
+            for (auto index = 0UZ; index < pairs.size(); ++index) {
+              const auto& pair = pairs[index];
+              out[index * count + ao] = std::conj(ci[pair.p]) * cj[pair.q];
+            }
+          } else {
+            for (const auto& pair : pairs) {
+              *out++ = std::conj(ci[pair.p]) * cj[pair.q];
             }
           }
         }
-        return panel;
-      };
-      const auto left = pair_coefficients(0, 0),
-                 right = pair_coefficients(1, 2);
-      const NDArray<Scalar, 2> temporary(
-          stream_values_.Span().subspan(2 * stream_panel_, rows * pairs),
-          {rows, pairs});
-      const NDArray<const Scalar, 2> raw(
-          block.Storage(), {shape[0] * shape[1], shape[2] * shape[3]});
-      MatmulInto(exchange ? raw.TransposeView({1, 0}) : raw, right, temporary);
-      MatmulInto(left.TransposeView({1, 0}), temporary, result, {},
-                 Scalar{term.factor}, Scalar{1});
+      }
+      return count;
     };
-    JKReport report;
-    if constexpr (std::is_same_v<Plan, RkbJKPlan>) {
-      report = jk_->ForEachIntegralBlock(
-          [&](std::size_t kernel, const auto& first, auto block) {
-            for (std::size_t i = 0; i < plan_.TermCount(); ++i) {
-              const auto term = plan_.Contraction(i);
-              if (term.kernel == kernel) {
-                transform(kernel, first, block, term);
+    constexpr bool kReal = std::is_same_v<PairScalar, double>;
+    const auto left_ao =
+        pack.template operator()<false>(panels.bra, 0, left, alternate_bra);
+    const auto right_ao =
+        pack.template operator()<kReal>(panels.ket, 2, right, alternate_ket);
+    const auto left_width = panels.bra.size(), right_width = panels.ket.size();
+    constexpr auto kNone = BlasOperation::kNone;
+    constexpr auto kTranspose = BlasOperation::kTranspose;
+    const bool exchange = term.order == JKIntegralOrder::kPairExchange;
+    // All rectangles share the same left contraction in chemists' order.
+    ArrayRequire(
+        BlasGemm(kTranspose, exchange ? kTranspose : kNone, left_width,
+                 right_ao, left_ao, Scalar{1}, left, left_width, block.data(),
+                 shape[2] * shape[3], Scalar{}, half, right_ao),
+        ArrayErrorCode::kBackend);
+    const auto factor = PairScalar{interaction_scale_ * term.factor};
+    if constexpr (kReal) {
+      // Re(a*b) is the Euclidean product of (Re(a), -Im(a)) and
+      // (Re(b), Im(b)). Only the certified real component is accumulated.
+      for (auto& value : std::span(half, left_width * right_ao)) {
+        value = std::conj(value);
+      }
+    }
+    for (const auto& group : blocks) {
+      const auto elements = group.values.Size();
+      if (group.component == component && elements) {
+        const auto* a = half + group.bra_offset * right_ao;
+        const auto m = group.bra.size(), n = group.ket.size();
+        bool ok;
+        if constexpr (kReal) {
+          const auto* b = right + group.ket_offset * right_ao;
+          ok = BlasGemm(kNone, kTranspose, m, n, 2 * right_ao, factor,
+                        reinterpret_cast<const double*>(a), 2 * right_ao,
+                        reinterpret_cast<const double*>(b), 2 * right_ao, 1.,
+                        group.values.data(), n);
+        } else {
+          const auto* b = right + group.ket_offset;
+          // Terminal Kramers rectangles are too small to amortize BLAS packing.
+          if (elements <= 8 && factor != Scalar{}) {
+            BlasNativeGemm<Scalar, kNone, kNone>(
+                m, n, right_ao, factor, a, right_ao, b, right_width, Scalar{1},
+                group.values.data(), n);
+            continue;
+          }
+          ok = BlasGemm(kNone, kNone, m, n, right_ao, factor, a, right_ao, b,
+                        right_width, Scalar{1}, group.values.data(), n);
+        }
+        ArrayRequire(ok, ArrayErrorCode::kBackend);
+      }
+    }
+  }
+
+  void MergeDensityPairs(std::span<const PairBlock> blocks, bool finish)
+    requires std::same_as<PairScalar, double>
+  {
+    auto sums = pair_sums_.Span();
+    auto residuals = pair_residuals_.Span();
+    for (const auto& group : blocks) {
+      auto tile = group.values.Storage().subspan(group.values.Origin(),
+                                                 group.values.Size());
+      for (auto i = 0UZ; i < tile.size(); ++i) {
+        // TwoSum recovers the rounded-off part even for opposite signs.
+        const auto previous = sums[i];
+        const auto total = previous + tile[i];
+        const auto rounding = total - previous;
+        const auto error =
+            (previous - (total - rounding)) + (tile[i] - rounding);
+        const auto correction = static_cast<double>(residuals[i]) + error;
+        const auto updated = total + correction;
+        if (finish) {
+          tile[i] = updated;
+        } else {
+          // Renormalize before rounding the low part to its storage type.
+          const auto folded = updated - total;
+          residuals[i] = static_cast<float>((total - (updated - folded)) +
+                                            (correction - folded));
+          sums[i] = updated;
+          tile[i] = 0.;
+        }
+      }
+      sums = sums.subspan(tile.size());
+      residuals = residuals.subspan(tile.size());
+    }
+  }
+
+  void MergeComplexPairs(std::span<const PairBlock> blocks, bool finish)
+    requires std::same_as<PairScalar, Scalar>
+  {
+    auto sums = complex_pair_sums_.Span();
+    for (const auto& group : blocks) {
+      auto tile = group.values.Storage().subspan(group.values.Origin(),
+                                                 group.values.Size());
+      for (auto i = 0UZ; i < tile.size(); ++i) {
+        sums[i] += tile[i];
+        tile[i] = finish ? static_cast<Scalar>(sums[i]) : Scalar{};
+      }
+      sums = sums.subspan(tile.size());
+    }
+  }
+
+  template <std::size_t Rank, class Accumulate = std::nullptr_t>
+  JKReport StreamInto(NDArray<Scalar, Rank> output, std::size_t first_row = 0,
+                      std::span<const PairBlock> blocks = {},
+                      Accumulate&& accumulate = nullptr,
+                      JKTaskRange tasks = {0, kMaxAllocation}) {
+    const Timer<> timer;
+    constexpr bool canonical = Rank == 2;
+    const bool density =
+        canonical && output_layout_ == SpinorMOIntegralLayout::kDensityPairs;
+    const bool antisymmetric =
+        canonical && output_layout_ == SpinorMOIntegralLayout::kCanonicalPairs;
+    const auto left_second = antisymmetric ? 2UZ : 1UZ;
+    const auto right_first = antisymmetric ? 1UZ : 2UZ;
+    const auto pairs = OutputPairs(active_, output_layout_);
+    const bool staged = output_layout_ == SpinorMOIntegralLayout::kGeneral;
+    const auto bra = canonical ? output.shape()[0] : pairs;
+    const bool partial = canonical && bra < pairs;
+    const auto start =
+        canonical && bra
+            ? PairCoordinates(first_row, active_, PairKind::kAntisymmetric)
+            : std::array<std::size_t, 2>{};
+    const auto temporary_offset = stream_bra_panel_ + stream_panel_;
+    const auto staging_offset = temporary_offset + stream_bra_panel_;
+    const auto result = [&] {
+      if constexpr (canonical) {
+        return output;
+      } else {
+        return staged ? NDArray<Scalar, 2>(
+                            stream_values_.Span().subspan(staging_offset),
+                            {pairs, pairs})
+                      : output.template Reshape<2>({pairs, pairs});
+      }
+    }();
+    if (complex_pair_sums_.Size()) {
+      auto count = 0UZ;
+      for (const auto& group : blocks) {
+        count = ArraySizeAdd(count, group.values.Size());
+      }
+      ArrayRequire((antisymmetric || density) && count > 0 &&
+                       count <= complex_pair_sums_.Size(),
+                   ArrayErrorCode::kWorkspace);
+      std::ranges::fill(complex_pair_sums_.Span(), std::complex<long double>{});
+    }
+    FillInto(result, Scalar{});
+    for (const auto& group : blocks) {
+      FillInto(group.values, PairScalar{});
+    }
+    [[maybe_unused]] const bool merge_pairs = pair_sums_.Size() != 0;
+    if constexpr (std::same_as<PairScalar, double>) {
+      if (merge_pairs) {
+        auto elements = 0UZ;
+        for (const auto& group : blocks) {
+          elements = ArraySizeAdd(elements, group.values.Size());
+        }
+        ArrayRequire(elements == pair_sums_.Size(), ArrayErrorCode::kWorkspace);
+        std::ranges::fill(pair_sums_.Span(), 0.);
+        std::ranges::fill(pair_residuals_.Span(), 0.F);
+      }
+    }
+    [[maybe_unused]] auto density_terms = 0UZ;
+    // AO origins identify the packed data only within one coefficient sweep.
+    std::array<DensityPanelCache, 2> panel_caches{};
+    auto complex_terms = 0UZ;
+    const auto merge_complex_pairs = [&] {
+      if constexpr (std::same_as<PairScalar, Scalar>) {
+        const auto interval = density ? 128UZ : 32UZ;
+        if (complex_pair_sums_.Size() && ++complex_terms == interval) {
+          MergeComplexPairs(blocks, false);
+          complex_terms = 0;
+        }
+      }
+    };
+    const auto transform = [&](std::size_t kernel, const auto& first,
+                               auto block, const RkbContraction& term,
+                               bool paired = false) {
+      const auto shape = block.shape();
+      const bool exchange = term.order == JKIntegralOrder::kPairExchange;
+      const std::array<int, 4> axes =
+          exchange ? std::array{2, 3, 0, 1} : std::array{0, 1, 2, 3};
+      const auto rows = shape[axes[0]] * shape[axes[left_second]];
+      const auto base = Kernel(plan_, kernel).Frame().dimension;
+      if constexpr (!std::is_same_v<Accumulate, std::nullptr_t>) {
+        accumulate(first, block, term, axes, base);
+        if (paired) {
+          const auto [a, b, c, d] = term.components;
+          const auto [i, j, k, l] = axes;
+          const RkbContraction other{kernel, {c, d, a, b}, term.factor};
+          accumulate(first, block, other, std::array{k, l, i, j}, base);
+        }
+      }
+      if constexpr (canonical) {
+        if (UsesDensityPanels()) {
+          ContractDensityPanels(kernel, first, block, term, axes, base, blocks,
+                                panel_caches);
+          if constexpr (std::same_as<PairScalar, double>) {
+            // Limit the number of DGEMM updates before merging each block.
+            constexpr auto kTermsPerMerge = 64UZ;
+            if (merge_pairs && ++density_terms == kTermsPerMerge) {
+              MergeDensityPairs(blocks, false);
+              density_terms = 0;
+            }
+          } else {
+            merge_complex_pairs();
+          }
+          return;
+        }
+      }
+      const auto pair_coefficients =
+          [&](std::size_t slot, std::size_t leg0, std::size_t leg1,
+              std::span<const SpinorMOPair> selected = {}) {
+            const auto axis0 = axes[leg0], axis1 = axes[leg1];
+            const auto count = shape[axis0] * shape[axis1];
+            const auto width =
+                selected.empty() ? (slot == 0 ? bra : pairs) : selected.size();
+            const NDArray<Scalar, 2> panel(
+                stream_values_.Span().subspan(slot * stream_bra_panel_,
+                                              count * width),
+                {count, width});
+            for (std::size_t i = 0; i < shape[axis0]; ++i) {
+              for (std::size_t j = 0; j < shape[axis1]; ++j) {
+                const auto ci = first[axis0] + i + term.components[leg0] * base;
+                const auto cj = first[axis1] + j + term.components[leg1] * base;
+                if constexpr (canonical) {
+                  const auto a = coeff_.data() + ci * active_;
+                  const auto b = coeff_.data() + cj * active_;
+                  auto* packed = panel.data() + (i * shape[axis1] + j) * width;
+                  // Electron exchange reverses the ket wedge. Combining
+                  // its mate gives a wedge on the bra as well.
+                  const auto coefficient = [&](std::size_t p, std::size_t q) {
+                    const auto direct = a[p] * b[q];
+                    if (slot != 0) {
+                      return direct - a[q] * b[p];
+                    }
+                    return std::conj(paired ? direct - a[q] * b[p] : direct);
+                  };
+                  if (!selected.empty()) {
+                    if (density) {
+                      for (const auto& [p, q, address] : selected) {
+                        *packed++ = std::conj(a[p]) * b[q];
+                      }
+                    } else {
+                      for (const auto& [p, q, address] : selected) {
+                        *packed++ = coefficient(p, q);
+                      }
+                    }
+                  } else if (slot == 0 && partial) {
+                    auto [q, p] = start;
+                    for (std::size_t r = 0; r < width; ++r) {
+                      packed[r] = coefficient(p, q);
+                      if (++p == q) {
+                        ++q;
+                        p = 0;
+                      }
+                    }
+                  } else {
+                    for (std::size_t q = 1UZ; q < active_; ++q) {
+                      for (std::size_t p = 0UZ; p < q; ++p) {
+                        *packed++ = coefficient(p, q);
+                      }
+                    }
+                  }
+                } else {
+                  for (std::size_t p = 0; p < active_; ++p) {
+                    for (std::size_t q = 0; q < active_; ++q) {
+                      panel.At({i * shape[axis1] + j, p * active_ + q}) =
+                          std::conj(coeff_.At({ci, p})) * coeff_.At({cj, q});
+                    }
+                  }
+                }
               }
             }
-          });
-    } else {
-      report = jk_->ForEachIntegralBlock(
-          [&](const auto& first, const auto&, auto block) {
-            transform(0, first, block, RkbContraction{0, {0, 0, 0, 0}, 1.});
-          });
+            return panel;
+          };
+      if (!bra && blocks.empty()) {
+        return;
+      }
+      const auto prefactor = Scalar{interaction_scale_ * term.factor};
+      const auto scratch = stream_values_.Span().subspan(temporary_offset);
+      if constexpr (canonical) {
+        // The antisymmetric layout regroups the AO bra legs and uses a ket
+        // wedge. The density layout preserves chemists' pairs.
+        const auto ordered = block.TransposeView(
+            {axes[0], axes[left_second], axes[right_first], axes[3]});
+        const NDArray<Scalar, 4> raw(
+            stream_values_.Span().subspan(staging_offset, block.Size()),
+            {shape[axes[0]], shape[axes[left_second]], shape[axes[right_first]],
+             shape[axes[3]]});
+        CopyInto(ordered, raw);
+        const auto contract = [&](NDArray<Scalar, 2> values,
+                                  std::span<const SpinorMOPair> selected_bra,
+                                  std::span<const SpinorMOPair> selected_ket) {
+          const auto left = pair_coefficients(0, 0, left_second, selected_bra);
+          const auto right = pair_coefficients(1, right_first, 3, selected_ket);
+          const auto matrix = raw.Reshape<2>({rows, right.shape()[0]});
+          if (values.shape()[0] < values.shape()[1]) {
+            // The shorter pair dimension bounds the intermediate width.
+            const auto size = values.shape()[0];
+            const NDArray<Scalar, 2> temporary(
+                scratch.first(size * right.shape()[0]),
+                {size, right.shape()[0]});
+            MatmulInto(left.TransposeView({1, 0}), matrix, temporary);
+            MatmulInto(temporary, right, values, {}, prefactor, Scalar{1});
+          } else {
+            const auto size = values.shape()[1];
+            const NDArray<Scalar, 2> temporary(scratch.first(rows * size),
+                                               {rows, size});
+            MatmulInto(matrix, right, temporary);
+            MatmulInto(left.TransposeView({1, 0}), temporary, values, {},
+                       prefactor, Scalar{1});
+          }
+        };
+        if constexpr (std::is_same_v<PairScalar, Scalar>) {
+          if (blocks.empty()) {
+            contract(result, {}, {});
+            return;
+          }
+          const auto component = [&] {
+            if constexpr (std::is_same_v<Plan, RkbJKPlan>) {
+              if (density && plan_.MagneticKernel(kernel)) {
+                return SpinorMOPairComponent::kMagnetic;
+              }
+            }
+            return SpinorMOPairComponent::kCoulomb;
+          }();
+          for (const auto& group : blocks) {
+            if (group.values.Size() &&
+                (group.component == SpinorMOPairComponent::kAll ||
+                 group.component == component)) {
+              contract(group.values, group.bra, group.ket);
+            }
+          }
+          merge_complex_pairs();
+        }
+      } else {
+        const auto left = pair_coefficients(0, 0, 1);
+        const auto right = pair_coefficients(1, 2, 3);
+        const NDArray<const Scalar, 2> raw(
+            block.Storage(), {shape[0] * shape[1], shape[2] * shape[3]});
+        const NDArray<Scalar, 2> temporary(scratch.first(rows * pairs),
+                                           {rows, pairs});
+        MatmulInto(exchange ? raw.TransposeView({1, 0}) : raw, right,
+                   temporary);
+        MatmulInto(left.TransposeView({1, 0}), temporary, result, {}, prefactor,
+                   Scalar{1});
+      }
+    };
+    auto* cache = antisymmetric && shell_cache_ && shell_cache_tasks_ == tasks
+                      ? &*shell_cache_
+                      : nullptr;
+    if (cache) {
+      cache->BeginSweep();
     }
-    for (const auto value : result.Storage()) {
+    JKReport report;
+    if constexpr (std::is_same_v<Plan, RkbJKPlan>) {
+      const auto consume = [&](std::size_t kernel, const auto& first,
+                               auto block, JKIntegralOrder order) {
+        for (std::size_t i = 0; i < plan_.TermCount(); ++i) {
+          auto term = plan_.Contraction(i);
+          if (term.kernel == kernel && term.factor != 0.) {
+            if (order == JKIntegralOrder::kPairExchange) {
+              term.order = term.order == JKIntegralOrder::kNative
+                               ? JKIntegralOrder::kPairExchange
+                               : JKIntegralOrder::kNative;
+            }
+            transform(kernel, first, block, term);
+          }
+        }
+      };
+      if (antisymmetric) {
+        report = jk_->ForEachSpinorMOPairOrbit(
+            [&](std::size_t kernel, const auto& first, auto block,
+                std::optional<std::size_t> mate) {
+              for (auto i = 0UZ; i < plan_.TermCount(); ++i) {
+                const auto term = plan_.Contraction(i);
+                if (term.kernel != kernel) {
+                  continue;
+                }
+                // SSLL and LLSS are adjacent uses of the same raw block.
+                const bool ssll = i + 1 < plan_.TermCount() &&
+                                  plan_.Contraction(i + 1).kernel == kernel;
+                if (term.factor != 0.) {
+                  transform(kernel, first, block, term, mate || ssll);
+                }
+                i += ssll;
+              }
+            },
+            tasks, cache);
+      } else {
+        report =
+            UsesDensityPanels()
+                ? jk_->ForEachSpinorMOPairBlock(consume, tasks)
+                : jk_->ForEachIntegralBlock(
+                      [&](std::size_t kernel, const auto& first, auto block) {
+                        consume(kernel, first, block, JKIntegralOrder::kNative);
+                      },
+                      tasks);
+      }
+    } else {
+      if (antisymmetric) {
+        report = jk_->ForEachSpinorMOPairOrbit(
+            [&](const auto& first, const auto&, auto block, bool paired) {
+              transform(0, first, block, {0, {0, 0, 0, 0}, 1.}, paired);
+            },
+            tasks, cache);
+      } else if (UsesDensityPanels()) {
+        report = jk_->ForEachSpinorMOPairBlock(
+            [&](const auto& first, const auto&, auto block,
+                JKIntegralOrder order) {
+              transform(0, first, block, {0, {0, 0, 0, 0}, 1., order});
+            },
+            tasks);
+      } else {
+        report = jk_->ForEachIntegralBlock(
+            [&](const auto& first, const auto&, auto block) {
+              transform(0, first, block, {0, {0, 0, 0, 0}, 1.});
+            },
+            tasks);
+      }
+    }
+    if (cache) {
+      cache->FinishSweep();
+    }
+    if constexpr (std::same_as<PairScalar, double>) {
+      if (merge_pairs) {
+        MergeDensityPairs(blocks, true);
+      }
+    }
+    if constexpr (std::same_as<PairScalar, Scalar>) {
+      if (complex_pair_sums_.Size()) {
+        MergeComplexPairs(blocks, true);
+      }
+    }
+    for (const auto value :
+         result.Storage().subspan(result.Origin(), result.Size())) {
       ArrayRequire(std::isfinite(std::abs(value)), ArrayErrorCode::kNumeric);
     }
-    const NDArray<const Scalar, 4> complete(
-        result.Storage(), {active_, active_, active_, active_});
-    CopyInto(complete, output);
+    for (const auto& group : blocks) {
+      for (const auto value : group.values.Storage().subspan(
+               group.values.Origin(), group.values.Size())) {
+        ArrayRequire(std::isfinite(std::abs(value)), ArrayErrorCode::kNumeric);
+      }
+    }
+    if constexpr (!canonical) {
+      if (staged) {
+        CopyInto(result.AsConst().template Reshape<4>(
+                     {active_, active_, active_, active_}),
+                 output);
+      }
+    }
     report.wall_seconds = timer.Elapsed().wall;
     return report;
   }
@@ -2120,19 +3052,27 @@ class SpinorMOIntegralWorkspace {
     }
   }
   static const JKPlan<Scalar>& Kernel(const Plan&&, std::size_t) = delete;
-  template <std::size_t rank>
+  template <class T, std::size_t rank>
   void CheckBindings(NDArray<const Scalar, 2> coefficients,
-                     NDArray<Scalar, rank> output) const {
+                     NDArray<T, rank> output) const {
     ArrayCheckOutput(output, coefficients);
     ArrayCheckScratch(values_.Span(), coefficients, output);
     ArrayCheckScratch(stream_values_.Span(), coefficients, output);
+    ArrayCheckScratch(density_panel_cache_.Span(), coefficients, output);
+    ArrayCheckScratch(pair_sums_.Span(), coefficients, output);
+    ArrayCheckScratch(pair_residuals_.Span(), coefficients, output);
+    ArrayCheckScratch(complex_pair_sums_.Span(), coefficients, output);
     ArrayCheckScratch(std::span(this, 1), coefficients, output);
     ArrayCheckScratch(std::span(&plan_, 1), output);
     ArrayCheckScratch(std::span(densities_), output);
     ArrayCheckScratch(std::span(outputs_), output);
+    for (const auto panels :
+         {density_panels_.coulomb, density_panels_.magnetic}) {
+      ArrayCheckScratch(panels.bra, output);
+      ArrayCheckScratch(panels.ket, output);
+    }
     // Check molecular metadata and borrowed in-core ERIs before any writes.
-    const NDArray<Scalar, 2> storage(output.Storage(),
-                                     {1, output.Storage().size()});
+    const NDArray<T, 2> storage(output.Storage(), {1, output.Storage().size()});
     CheckJKMoleculeOutput(Kernel(plan_, 0).Molecule(), storage);
     for (std::size_t k = 0; k < KernelCount(plan_); ++k) {
       if (Kernel(plan_, k).Algorithm() == JKAlgorithm::kInCore) {
@@ -2146,21 +3086,46 @@ class SpinorMOIntegralWorkspace {
                    ArrayErrorCode::kNumeric);
     }
   }
+  static std::size_t OutputPairs(std::size_t active,
+                                 SpinorMOIntegralLayout layout) {
+    return layout == SpinorMOIntegralLayout::kCanonicalPairs
+               ? PairCount(active, PairKind::kAntisymmetric)
+               : ArrayMultiply(active, active);
+  }
   static std::size_t FixedBytes(const Plan& plan, std::size_t active,
-                                std::size_t batch) {
+                                std::size_t batch,
+                                SpinorMOIntegralLayout layout,
+                                std::size_t pair_rows,
+                                std::size_t pair_columns) {
     ArrayRequire(batch > 0, ArrayErrorCode::kShape);
+    ArrayRequire(layout <= SpinorMOIntegralLayout::kDensityPairs &&
+                     ((layout != SpinorMOIntegralLayout::kCanonicalPairs &&
+                       layout != SpinorMOIntegralLayout::kDensityPairs) ||
+                      Kernel(plan, 0).Algorithm() == JKAlgorithm::kDirect),
+                 ArrayErrorCode::kLayout);
     const auto n = plan.Frame().dimension;
     const auto limit =
         static_cast<std::size_t>(std::numeric_limits<int>::max());
     ArrayRequire(n <= limit && active <= limit, ArrayErrorCode::kOverflow);
-    const auto pairs = ArrayMultiply(active, active);
-    const auto caller = ArrayMultiply(
-        ArraySizeAdd(ArrayMultiply(n, active), ArrayMultiply(pairs, pairs)),
-        sizeof(Scalar));
+    const auto caller =
+        ArraySizeAdd(ArrayMultiply(ArrayMultiply(n, active), sizeof(Scalar)),
+                     ArrayMultiply(ArrayMultiply(pair_rows, pair_columns),
+                                   sizeof(PairScalar)));
     return ArraySizeAdd(
         ArraySizeAdd(sizeof(SpinorMOIntegralWorkspace), caller),
         ArraySizeAdd(ArraySizeAdd(sizeof(plan), plan.ControlledBytes()),
                      JKBinding::ExternalPayloadBytes(plan)));
+  }
+  static std::size_t PairRows(std::size_t active, SpinorMOIntegralLayout layout,
+                              std::size_t max_pair_rows) {
+    const auto pairs = OutputPairs(active, layout);
+    if (max_pair_rows == 0) {
+      return pairs;
+    }
+    ArrayRequire((layout == SpinorMOIntegralLayout::kCanonicalPairs ||
+                  layout == SpinorMOIntegralLayout::kDensityPairs),
+                 ArrayErrorCode::kLayout);
+    return std::min(pairs, max_pair_rows);
   }
   NDArray<Scalar, 2> Matrix(std::size_t offset, std::size_t rows,
                             std::size_t columns) {
@@ -2168,12 +3133,23 @@ class SpinorMOIntegralWorkspace {
             {rows, columns}};
   }
   const Plan& plan_;
-  std::size_t active_, batch_, fixed_bytes_, stream_panel_ = 0;
+  std::size_t active_, batch_;
+  double interaction_scale_;
+  SpinorMOIntegralLayout output_layout_;
+  std::size_t pair_rows_, pair_columns_;
+  SpinorMODensityPanelSet density_panels_;
+  std::size_t fixed_bytes_, stream_panel_ = 0;
+  std::size_t stream_bra_panel_ = 0;
   BudgetAllocator<true> budget_;
   PmrResource resource_;
   std::pmr::vector<DensityView<Scalar>> densities_;
   std::pmr::vector<JKOutput<Scalar>> outputs_;
-  Buffer<Scalar> values_, stream_values_;
+  Buffer<Scalar> values_, stream_values_, density_panel_cache_;
+  Buffer<double> pair_sums_;
+  Buffer<float> pair_residuals_;
+  Buffer<std::complex<long double>> complex_pair_sums_;
+  std::optional<JKShellBlockCache<Scalar>> shell_cache_;
+  JKTaskRange shell_cache_tasks_{};
   NDArray<Scalar, 2> coeff_, temporary_, projected_;
   std::optional<JKBinding> jk_;
 };

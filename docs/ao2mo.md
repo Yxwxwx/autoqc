@@ -123,7 +123,13 @@ objects are separate live memory. A budget failure happens before allocation.
 NDArray views. Source axes must denote the frames declared at preparation;
 raw views cannot validate scientific identity themselves. Four independent
 ordered selections are copied once, with conjugation on slots 0 and 2.
-Changing coefficient data requires new preparation. Source numerical values
+The original overload uses a coefficient snapshot. The overload
+`workspace.ExecuteInto(source, current_request, output, execution)` validates the
+prepared AO identities and MO dimensions, then repacks all four current C views.
+It performs no allocation or numeric cache lookup and explicitly replaces the
+workspace packs; subsequent snapshot calls use those latest packs. Callers advance
+numerical revisions and retain their borrowed data. All predictable layout,
+alias and selected finite-value checks precede output writes. Source numerical values
 are read anew each call. Real sources may produce complex results; complex
 sources cannot be narrowed to real. Strided/conjugated sources and coefficient
 views and strided outputs are supported. Conjugated writable outputs and
@@ -249,7 +255,10 @@ coordinated with `CollectivePhase`; consumer work is coordinated with Validate.
 
 A single RMA window is opened and explicitly closed for the call. Rounds use
 a common stripe width, including empty producers/owners and short final panels.
-Padding is never consumed. Local Put failures are coordinated after Sync;
+The MPI relay groups unit-stride row panels within each owner tile. A transfer
+uses at most two temporary MPI vector descriptors and the context's per-transfer
+payload limit. The report counts actual fragments and flushes. Padding is never
+consumed. Local Put failures are coordinated after Sync;
 coordinated production/consumption failures explicitly close the window before
 rethrowing. Backend transport failures retain the runtime's fail-fast contract.
 A failed generation may have partial consumer output and must be discarded.
@@ -261,8 +270,9 @@ Preflight rejects layout, alias, generation and relay-budget mismatches before
 callbacks. The byte limit covers producer/transfer storage and local GA
 payload/metadata; caller-owned source, persistent half and I/O buffers must be
 admitted separately through their existing resource budgets. No AutoQC
-allocation occurs inside the relay itself; callbacks retain their own resource
-contracts and MPI window storage is third-party memory.
+allocation occurs inside the relay itself. Callbacks retain their own resource
+contracts. MPI windows, vector descriptors and any internal packing are
+third-party memory.
 
 The AO2MO integration test connects this consumer to a RankLocal HDF5 half,
 closes the dataset/file after the relay window, then reopens read-only and
@@ -535,7 +545,7 @@ locations and scope. This does not introduce DF/CD or copy reference kernels.
 
 `AO2MOGtoHalfWorkspace<T, spins>` in `ao2mo/gto.hpp` prepares the first two
 single-index contractions directly from a whole-molecule s1 GTO plan. This
-specialized path accepts real spherical libcint Coulomb integrals and explicit
+specialized path accepts real spherical libcint or mdgint Coulomb integrals and explicit
 one-component scalar or two-component alpha/beta selections (`spins=1/2`).
 The general panel adapter remains available for other sources/operators.
 `T` is double or complex double; complex dtype alone never selects spin.
@@ -553,7 +563,9 @@ coefficient packs, both quarters, bounded result tile, one real shell quartet,
 packing scratch, and canonical-pair maps, including alignment padding. No full
 AO ERI or full nAO²-by-largest-shell-pair source buffer is retained. Borrowed
 plan/C/output storage and third-party optimizer/BLAS allocations are admitted
-separately. Preparation rejects a limit below this total or Mole MaxMemory.
+separately. Preparation budgets the GTO backend's reported external payload
+in addition to controlled workspace. The unbounded-external flag describes
+the allocator limits of the selected backend.
 The ket-function capacity is a ceiling: preparation caps numerical scratch at
 the largest canonical ket shell pair. This leaves relay/IO window sizes and
 the numerical batches unchanged when the requested capacity exceeds that bound.
@@ -569,6 +581,12 @@ straight into the existing `RelayAO2MOHalfInto` producer. It validates range,
 shape and workspace/Mole aliases before writing. Pairs use unweighted lower
 triangles, including diagonals. A complex half has ordinary real-AO pair
 symmetry: expansion does **not** conjugate its mirrored value.
+
+For identical real bra selections, prepare with `symmetric_bra=true` to use
+`p*(p+1)/2+q` row order for `p>=q`. The bound coefficient view, ordered
+columns, channel and version must match. In this mode `ReadInto` and the
+outcore sink use packed bra row indices. The logical request and the source
+`Execute` callback retain their original shapes.
 
 Execution allocates no AutoQC memory. Its return value counts submitted
 shell quartets, including recomputation across ket/MO tiles; this is not a
@@ -665,7 +683,7 @@ preparation does not assume fewer calls imply lower total runtime.
 prepared first half, existing GA relay, closed/read-only-reopened native HDF5
 half, and two-index consumer. `spins=1/2` explicitly denotes scalar or
 alpha/beta components. Supply one `GeneralAO2MO` request per component, an
-lvalue whole-molecule spherical libcint Coulomb s1 plan, immutable MoleView,
+lvalue whole-molecule spherical libcint or mdgint Coulomb s1 plan, immutable MoleView,
 context, allocator and byte limit. Four ordered coefficient selections may be
 independent, rectangular and nonorthogonal. Every component has the same four
 MO widths. Preparation matches scientific versions on all ranks and snapshots
@@ -680,9 +698,10 @@ effective capacity; it is common across ranks, including empty owners.
 `Query(...).controlled_bytes` includes the object, engine/source/consumer
 backing, bounded producer and transfer buffers, GA descriptor/payload,
 canonical-panel boundaries, optional row cache and IOPlan packing/POD buffers.
-`external_bytes` is a reservation estimate for the half-file cache plus
-caller-declared third-party memory; it does not control BLAS/libcint/HDF5
-allocations. Borrowed plan/C/session/final sink capacities are admitted
+`external_bytes` estimates the half-file cache, the GTO engine's reported
+external payload, and caller-declared third-party memory. The
+`unbounded_external` flag tracks additional GTO backend allocations. Borrowed
+plan/C/session/final sink capacities are admitted
 separately (already counted when allocated through the Mole resource).
 
 Preparation freezes canonical AO-pair windows at shell boundaries, coalescing
@@ -697,9 +716,18 @@ the numerical layout; otherwise it reduces numerical/producer/owner-row
 capacities collectively. This is an admission heuristic, not a calibrated
 claim that the selected layout is always fastest.
 
-`Execute(session, slot, generation, sink)` requires a registered RankLocal
-scratch slot on this context. It returns the existing half-relay report;
-`SourceQuartets()` counts local submitted quartets, including recomputation.
+`allow_spill=false` omits the file transfer buffers and cache reservation.
+`ExecuteResident(generation, sink, half_rows)` takes the complete packed
+half for this rank from the caller and is available without HDF5.
+`fixed_row_tile=true` preserves owner boundaries during preparation when a
+consumer requires full logical groups, such as all virtual indices for one
+occupied orbital. The sink receives all ket blocks for one owner row tile
+before receiving the next tile.
+
+`Execute(session, slot, generation, sink)` uses a registered RankLocal
+scratch slot on this context when any rank spills. It returns the
+half-relay report. `SourceQuartets()` counts local submitted quartets,
+including recomputation.
 `Memory()` exposes the frozen layout and `Stats()` the workspace's numerical
 allocation counters. The same prepared object can execute repeatedly with
 new/removed scratch generations; there is no persistent numerical half cache.
@@ -721,12 +749,39 @@ process/Mole memory admission and retained resource owner for synchronous use.
 The half stores raw diagonal-inclusive canonical real-AO pair values. Complex
 half mirrors are ordinary symmetric, never conjugated or weighted. If complete
 bounded row batches fit the declared cache cap, each is read contiguously once.
+The caller may supply a separately budgeted buffer for complete leading rows
+on each rank. Only the remaining rows enter the half-file. When every rank
+keeps all of its rows, the two phases skip file registration and I/O and an
+empty slot is valid. If any rank spills, all ranks follow the existing shard
+protocol and a fully resident or empty rank creates a zero-row dataset.
 Otherwise lower rows and upper columns are read as finite triangular intervals
 straight into the consumer panel. There is no hidden complete half/AO/MO tensor
 restore. A zero contraction domain publishes zero output without half I/O;
 empty MO output bypasses the relay. Backend/sink failure invalidates partial
 output; file handles/RMA close coherently, with scratch retention/cleanup still
 controlled by the caller. A retry uses an explicitly removed/new scratch slot.
+
+`AO2MOGtoOutcoreWorkspace::RelayAdjointInto` reuses the prepared half-transform
+panel and shell windows for reverse-mode transport. Each MO-row owner writes
+one already-accumulated cotangent block per AO interval. The rank that produced
+that AO interval gathers its panel with the original MO row order. A complex
+cotangent is copied unchanged, as required by the real inner product. There
+is no new owned payload and no collective inside the caller's callbacks.
+The caller supplies the numerical pullback and any policy for retaining or
+recomputing its primal values. A callback failure invalidates partial results.
+`ReadCoulombPairsInto` reuses the same GTO engine and ket shell batches to
+recompute one producer's AO interval as `[ket pair, bra AO pair]`. Both axes
+use unweighted lower triangles. The caller supplies the interval buffer.
+
+`AO2MOSymmetricKetVjpInto` in `ao2mo/response.hpp` computes the local
+pullback of `left.Adjoint() * half * right`. Each `half` row is the unweighted
+lower triangle of an AO symmetric matrix. The function adds to both selected
+coefficient adjoints and the packed half adjoint. The off-diagonal adjoint
+adds the two AO orientations without conjugating the mirrored contribution.
+An empty source adjoint requests coefficient cotangents alone. A real source
+with complex coefficients gets a real source adjoint when requested.
+The aligned workspace holds one dense AO matrix and two AO-by-MO quarters
+independently of the number of MO rows.
 
 `AO2MOPairWorkspace<T, spins>` is the reused local consumer. The original
 single-component constructor and per-row `Execute` remain available. The array
@@ -1011,3 +1066,129 @@ and rotations in degenerate eigenspaces share one gauge across all owners.
 `AO2MOMetricWorkspace::Transform()` exposes the borrowed read-only packed
 transform; its prepared-transform constructor takes an explicitly versioned,
 trusted whitening map and snapshots finite values without refactorization.
+
+## Active coefficient derivatives
+
+Include `ao2mo/response.hpp` and link `autoqc::autodiff` (the AD-enabled native
+SDK does this automatically). `AO2MOJvpInto` / `AO2MOVjpInto` read the current
+rank-four source and `AO2MORequest<T,T,T,T>` on every call. They support
+real64/complex128, including a real AO source with complex coefficients. Four
+heterogeneous coefficient dtypes in one derivative request, packed s8, distributed
+and outcore derivatives, and second derivatives are not provided by this entry.
+The four legs are independent; the chemists' extra conjugations at 0/2 compose
+with each coefficient view's conjugation. Source values are active as well.
+
+Directions and adjoints correspond to each input's full physical storage,
+including origin, padding, affine stride and repeated reads. Tangent and seed
+are contiguous logical MO values in `(p,q,r,s)` order. An empty source direction
+means zero; an empty source adjoint omits its output, so a fixed AO source does
+not require an extra four-index AO gradient buffer. JVP overwrites; VJP adds
+and preserves seed, using the real complex inner product. Column selections
+may repeat: each contribution scatters back to its original storage address.
+The four coefficient adjoint spans may be identical for a common C; one owner
+accumulates them sequentially. Partial overlap, source/adjoint overlap and all
+workspace/input/control-metadata aliases are rejected before any output write.
+Borrowed request, frames, storage and column arrays must stay alive and immutable
+through the call; no pointer equality is used as a numerical revision check.
+
+`AO2MOJvpWorkspaceElements` / `AO2MOVjpWorkspaceElements` query caller-owned
+T-element capacities, including real-to-complex source staging. The plan has
+four C packs, their direction/adjoint packs, source plus three primal quarter
+intermediates, two derivative ping-pong buffers and one reused phase scratch.
+Let B be total packed C elements, P the sum of source and first three quarter
+sizes, M the largest source/intermediate/output, and I_k/O_k a quarter's input/
+output sizes. Reserved capacity is `2B+P+2M+max(O_k)` for JVP and
+`2B+P+2M+max(2O_k+I_k)` for VJP. The reverse bound covers a transposed target
+and complex conjugate-only packing even when a special vector shape needs less.
+Natural T alignment is sufficient. Empty output or an empty AO contraction
+requires zero workspace: JVP writes logical zeros and VJP adds nothing.
+Input/output payloads, metadata stack, resource backing and third-party memory
+are separate; workspace bytes are not process peak memory.
+
+The derivative traversal uses the same four-quarter ordering and existing
+Matmul JVP/VJP providers compiled by Enzyme, not finite differences or scalar
+four-index contraction kernels. Selection and dtype transport apply their
+explicit linear pullbacks; real AO cotangents receive the real part. The first
+three primal quarters are recomputed per call, and the current Matmul providers
+also recompute primal values internally: up to fifteen GEMMs per derivative.
+There is no persistent tape, hidden numeric allocation or new thread team;
+callers keep their BLAS thread scope. Concurrent calls, including in an existing
+OMP team, require independent outputs/workspaces. The current implementation
+is resident and conservative in memory, not a performance-optimal OOC/OO claim.
+LP64 phase dimensions, overflow, storage lengths, budgets and aliases preflight
+before writes. Failures during backend execution can invalidate partial output.
+This API is one local ActiveC building block; reference/Fock updates, implicit
+response and full molecular gradients remain
+separate work, as do the final PySCFAD comparisons.
+
+`AO2MOVjpJvpWorkspaceElements` / `AO2MOVjpJvpInto` additionally compute
+`D[AO2MO'(AO,C)* seed][dAO,dC] + AO2MO'(AO,C)* dseed` in the same original
+storage coordinates. Both seed spans are required; source direction and source
+cotangent may independently be omitted. This exact directional rule composes
+primal/tangent quarters and normal/directional reverse Matmul rules, with no
+finite differences, Hessian materialization or persistent tape. Its 25 fixed
+slots reserve `3B+2P+4M+max(2O_k+I_k)` T elements; old JVP/VJP capacities remain
+unchanged. It recomputes at most 48 GEMMs and retains the existing alias,
+add-to, complex/conjugation and empty-domain contracts. Scalar-spin overloads
+sum all four sigma/tau channels, reusing the maximum single-channel scratch;
+shared full coefficient storage accumulates once per mathematical contribution.
+This is a local second-order block; a relaxed method HVP also needs physical
+field, amplitude/adjoint response and actual orbital-chart derivatives.
+
+## Scalar GHF spin sum and coefficient views
+
+`AO2MOReference<T>::SelectScalarSpin(columns)` returns alpha/beta row views of
+one spin-stacked scalar GHF MO family in the native spherical AO frame. It
+retains the same owner contract as `Select`: keep the named adapter and column
+span alive. No coefficients are copied or gathered. Only `Report().rank` columns
+are exposed; invalid columns, a non-spin-stacked result and temporary-adapter
+selection are rejected. A trial can supply current coefficient views and a new
+revision without mutating the retained SCF result.
+
+`ScalarSpinAO2MOChannels(frame, components)` takes two four-slot requests for
+alpha/beta components and returns the four `(sigma,tau)` requests in fixed order
+`00,01,10,11`. Each corresponding slot must have the same family identity,
+revision and complete ordered column list, and channel labels 0/1. They are two
+components of the same selected MOs, not independent UHF orbital families.
+The four legs may still use different coefficient families and selections.
+The frame is native spherical; AO values are real and spin independent.
+Metadata identity is a caller contract, not proof of coefficient orthogonality.
+
+The dense workspace overload is
+`work.ExecuteInto(source, components, output, panel, execution)`. Prepare its
+usual frames/shape using `components[0]`; supply one caller-owned panel with
+`output.Size()` T elements (zero is enough for an empty source/output). It
+reads every current coefficient value, sums all four channels, and allocates
+no new numerical memory. Unique inputs are validated before writes; the panel
+has separate alias checks. Contiguous output merges use the same ordered `+=`
+as the original molecular loops, with the existing CopyInto for strided output.
+The workspace retains the final beta/beta packs: the single-request snapshot
+overload remains a single channel, so call the component overload explicitly
+for the complete spin sum. GMP2 and GCCSD now use this same value path.
+
+The `AO2MOJvp/VjpWorkspaceElements` and `AO2MOJvp/VjpInto` overloads in
+`ao2mo/response.hpp` accept `(source, frame, components, ...)`. Their coefficient
+direction/adjoint ports are `array<array<span<...>,4>,2>`, addressing each full
+original storage, including both row components when they share one matrix.
+The JVP sums the four channel tangents. Every VJP channel gets the same seed
+for one logical output, with no factor4 or averaging; cotangents add to their
+physical C addresses. All eight identical full C adjoint spans may coalesce a
+common matrix, but partial overlap remains forbidden. Source direction/adjoint
+omission keeps the original fixed-AO semantics.
+
+One channel derivative scratch is reused sequentially; JVP adds one logical MO
+panel, VJP needs only the maximum channel VJP scratch. Empty domains require0.
+There is no spin-stacked AO ERI, fourfold peak scratch, persistent numeric cache,
+implicit allocation, new thread team, MPI or HDF5 operation. The resident,
+full-MO-seed and first-derivative limitations still apply. This first derivative
+traversal performs four existing channel derivatives; shared-half AD lowering
+is not implemented and no universal speed claim follows.
+
+Tests include independent raw-storage eight-index/spin sums for all inputs,
+coalesced/initialized/repeated adjoints, strided output and late-beta finite
+failures before writes. A physical Li/STO-3G genuine-complex spin-mixed GHF
+reference tests a nonzero occupied/virtual tangent against independent AO/spin
+JVP, real-inner-product duality and joint differences with fresh C. Existing
+molecular GMP2/GCCSD numerical oracles remain unchanged. The active h/F/Eref,
+noncanonical residuals and implicit response needed for total OO gradients are
+not supplied by this coefficient-transform entry.

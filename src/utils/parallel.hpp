@@ -12,9 +12,12 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <limits>
+#include <memory>
 #include <new>
+#include <optional>
 #include <span>
 #include <thread>
 #include <type_traits>
@@ -279,9 +282,43 @@ constexpr int ArrayMpiCount(
                                      std::numeric_limits<int>::max()))));
 }
 
+enum class PanelOwnership : std::uint8_t { kNone, kNode, kShared };
+enum class PanelScope : std::uint8_t { kNode, kShared };
+
+template <MpiArrayScalar T>
+struct NodePreparedPanel {
+  std::span<T> shared, local;
+};
+
+template <MpiArrayScalar T>
+struct NodeGroupedPanel {
+  std::span<T> values;
+  std::size_t shared_count;
+};
+
+template <MpiArrayScalar T>
+struct OwnerPreparedPanel {
+  static constexpr std::size_t kMetadataWords = 4;
+  static constexpr std::size_t kQueuedSlices = 4;
+  static constexpr std::size_t kLayoutWords = 2 * kQueuedSlices + 1;
+
+  std::span<T> values;
+  std::size_t first, count;
+};
+
 // No dynamic metadata. Scratch is borrowed from caller-owned ModuleResources
 // or equivalent storage. Close is explicit/collective for an owned MPI group.
 class ExecutionContext {
+  struct PanelGroups {
+#if defined(AUTOQC_USE_MPI)
+    MPI_Comm node = MPI_COMM_NULL, leaders = MPI_COMM_NULL;
+#endif
+  };
+  enum class PreparedPanelTransport { kFlat, kNodeSum, kNodeReduce };
+  struct SparsePanelSupport {
+    std::size_t used = 0, limit = 0;
+  };
+
   enum class Protocol : std::uint8_t {
     kRequire = 1,
     kValidate,
@@ -297,7 +334,21 @@ class ExecutionContext {
     kSplit,
     kMaxCount,
     kSumSpan,
-    kReduceSum
+    kReduceSum,
+    kSumExactZeros,
+    kAgreePrepared,
+    kSumPreparedPanels,
+    kSumNodeGroupedPreparedPanels,
+    kTrySumSharedPreparedPanels,
+    kResolvePanelOwnership,
+    kSumNodeOwnedPreparedPanels,
+    kSumScheduledNodeOwnedPreparedPanels,
+    kSumExactZeroPreparedPanels,
+    kReducePreparedPanels,
+    kMaxSpan,
+    kReduceNodeGroupedPreparedPanels,
+    kGatherOwnedPreparedPanels,
+    kPublishArrayLocalWrites
   };
 
  public:
@@ -375,6 +426,13 @@ class ExecutionContext {
   }
   int NodeSize() const noexcept {
     return node_size_;
+  }
+  // The shared-memory group's first rank in this communicator.
+  int NodeLeader() const noexcept {
+    return node_leader_;
+  }
+  int MaxNodeSize() const noexcept {
+    return max_node_size_;
   }
   int ThreadLimit() const noexcept {
     return thread_limit_;
@@ -480,28 +538,47 @@ class ExecutionContext {
   // Collective. Every public protocol starts with the same fixed-size header.
   void Require(bool valid,
                ArrayErrorCode code = ArrayErrorCode::kWorkspace) const {
-    Enter(Protocol::kRequire);
-    Coordinate(valid ? 0 : static_cast<int>(code) + 1);
+    const auto error = Enter(Protocol::kRequire, {},
+                             valid ? 0 : static_cast<unsigned>(code) + 1);
+    if (error) {
+      throw ArrayError(static_cast<ArrayErrorCode>(error - 1));
+    }
   }
   template <class F>
   void Validate(F&& validate) const {
     Enter(Protocol::kValidate);
     ValidatePhase(std::forward<F>(validate));
   }
+  // Run local preparation and agree on a shared fallback in its preflight.
+  template <class F>
+  bool AgreePrepared(F&& prepare) const {
+    Enter(Protocol::kAgreePrepared);
+    bool ready = false;
+    const auto check = [&] { ready = std::forward<F>(prepare)(); };
+#if defined(AUTOQC_USE_MPI)
+    if (size_ > 1) {
+      const auto error = LocalValidationError(check);
+      return CoordinateCount(!ready, error) == 0;
+    }
+#endif
+    ValidatePhase(check);
+    return ready;
+  }
   void MatchWords(std::span<const std::uint64_t> words) const {
-    Enter(Protocol::kMatchWords);
-    Equal(std::array<std::uint64_t, 1>{words.size()});
-    for (std::size_t base = 0; base < words.size(); base += 32) {
-      Equal(
-          words.subspan(base, std::min(std::size_t{32}, words.size() - base)));
+    std::array<std::uint64_t, 4> metadata{words.size()};
+    const auto first = std::min(words.size(), metadata.size() - 1);
+    std::ranges::copy(words.first(first), metadata.begin() + 1);
+    Enter(Protocol::kMatchWords, metadata);
+    for (std::size_t base = first; base < words.size(); base += 32) {
+      Equal(words.subspan(base, std::min(32UZ, words.size() - base)));
     }
   }
   void Match(std::span<const std::size_t> shape, int type, int root) const {
-    Enter(Protocol::kMatchArray);
-    Equal(std::array<std::uint64_t, 3>{static_cast<std::uint64_t>(root) + 1,
-                                       static_cast<std::uint64_t>(type),
-                                       shape.size()});
-    for (std::size_t base = 0; base < shape.size(); base += 32) {
+    const auto first = std::min(shape.size(), 1UZ);
+    Enter(Protocol::kMatchArray, {static_cast<std::uint64_t>(root) + 1,
+                                  static_cast<std::uint64_t>(type),
+                                  shape.size(), first ? shape.front() : 0});
+    for (std::size_t base = first; base < shape.size(); base += 32) {
       std::array<std::uint64_t, 32> dims{};
       const auto count = std::min(shape.size() - base, dims.size());
       std::copy_n(shape.begin() + static_cast<std::ptrdiff_t>(base), count,
@@ -604,10 +681,9 @@ class ExecutionContext {
   }
   template <MpiTransferScalar T, std::size_t extent = std::dynamic_extent>
   void Broadcast(std::span<T, extent> values, int root) {
-    Enter(Protocol::kBroadcast);
-    Equal(std::array<std::uint64_t, 4>{values.size(), ArrayMpiTypeTag<T>(),
-                                       static_cast<std::uint64_t>(root),
-                                       policy_.transfer_bytes});
+    Enter(Protocol::kBroadcast,
+          {values.size(), ArrayMpiTypeTag<T>(),
+           static_cast<std::uint64_t>(root), policy_.transfer_bytes});
     ValidatePhase([&] {
       ArrayRequire(root >= 0 && root < size_, ArrayErrorCode::kBounds);
       ArrayRequire(policy_.transfer_bytes >= sizeof(T),
@@ -641,7 +717,589 @@ class ExecutionContext {
   // Collective, in-place contiguous buffers. Strided arrays pack explicitly.
   template <MpiArrayScalar T, std::size_t extent = std::dynamic_extent>
   void Sum(std::span<T, extent> values) const {
-    ReduceSpan<T>(values, values, -1, true);
+    Sum(values, [] {});
+  }
+  // Prepare the local payload after validating the reduction descriptor.
+  // A preparation failure is coordinated before any payload collective.
+  // Like Validate(), preparation must stay within the local rank.
+  template <MpiArrayScalar T, std::size_t extent, class Prepare>
+  void Sum(std::span<T, extent> values, Prepare&& prepare) const {
+    ReduceSpan<T>(values, values, -1, true, std::forward<Prepare>(prepare));
+  }
+  template <class T, std::size_t extent, class Prepare>
+    requires(std::is_same_v<T, float> || std::is_same_v<T, double>)
+  void Max(std::span<T, extent> values, Prepare&& prepare) const {
+    ReduceSpan<T, true>(values, values, -1, true,
+                        std::forward<Prepare>(prepare));
+  }
+  // Collective sum with caller-owned scratch for compact (index, value)
+  // records. A local hint can decline compression. Every rank then uses the
+  // dense sum if any rank declines or exceeds the shared record limit.
+  // Returns false only if the multi-rank preflight proved the payload empty.
+  template <MpiArrayScalar T, std::size_t extent, class Prepare>
+  bool SumExactZeros(std::span<T, extent> values, std::span<T> scratch,
+                     bool local_sparse, Prepare&& prepare) const {
+    Enter(Protocol::kSumExactZeros, {values.size(), ArrayMpiTypeTag<T>(),
+                                     scratch.size(), policy_.transfer_bytes});
+    const auto validate = [&] {
+      ValidateSparsePanelSpans<T>(values, scratch);
+      std::forward<Prepare>(prepare)();
+    };
+#if defined(AUTOQC_USE_MPI)
+    if (size_ > 1) {
+      SparsePanelSupport support;
+      const auto error = LocalValidationError([&] {
+        validate();
+        support = PrepareSparsePayload<T>(values, scratch, local_sparse);
+      });
+      const auto count = CoordinateCount(support.used, error);
+      return SumSparsePayload<T>(values, scratch, support, count);
+    }
+#else
+    (void)local_sparse;
+#endif
+    ValidatePhase(validate);
+    return true;
+  }
+
+  // The producer consumes the previous result when active is true and
+  // returns the next panel or nullopt. False marks the first call and MPI
+  // panels that were empty on every rank. Scratch is reused after the producer
+  // returns. The producer itself runs locally.
+  template <MpiArrayScalar T, class Produce>
+  void SumExactZeroPreparedPanels(std::span<T> scratch, bool local_sparse,
+                                  Produce&& produce) const {
+    Enter(Protocol::kSumExactZeroPreparedPanels,
+          {scratch.size(), ArrayMpiTypeTag<T>(), policy_.transfer_bytes});
+#if !defined(AUTOQC_USE_MPI)
+    (void)local_sparse;
+#endif
+    bool active = false;
+    for (;;) {
+      std::optional<std::span<T>> panel;
+      SparsePanelSupport support;
+      const auto error = LocalValidationError([&] {
+        panel = produce(active);
+        if (panel) {
+          ValidateSparsePanelSpans<T>(*panel, scratch);
+#if defined(AUTOQC_USE_MPI)
+          if (size_ > 1) {
+            support = PrepareSparsePayload<T>(*panel, scratch, local_sparse);
+          }
+#endif
+        }
+      });
+      [[maybe_unused]] const auto count = MatchPreparedPanel<false, true>(
+          panel ? panel->size() + 1 : 0, error, PanelGroups{}, support.used);
+      if (!panel) {
+        return;
+      }
+#if defined(AUTOQC_USE_MPI)
+      if (size_ > 1) {
+        active = SumSparsePayload<T>(*panel, scratch, support, count);
+        continue;
+      }
+#endif
+      active = true;
+    }
+  }
+  // The rank-local producer returns a panel of matching length or nullopt.
+  // Prior panels are complete when the producer is called again. Each step
+  // agrees on length and preparation errors before entering the payload sum.
+  template <MpiArrayScalar T, class Produce>
+  void SumPreparedPanels(Produce&& produce) const {
+    Enter(Protocol::kSumPreparedPanels,
+          {ArrayMpiTypeTag<T>(), policy_.transfer_bytes});
+    RunPreparedPanels<T, PreparedPanelTransport::kFlat>(produce, PanelGroups{});
+  }
+
+  // Produce the next panel after consuming the previous completed result.
+  // Each element starts on one rank at its final position in values.
+  // Requires multiple nodes with contiguous rank groups. On false, no
+  // producer has run.
+  template <MpiArrayScalar T, class Produce>
+  bool TryGatherOwnedPreparedPanels(std::span<std::uint64_t> ownership,
+                                    std::span<int> layout,
+                                    Produce&& produce) const {
+    Enter(Protocol::kGatherOwnedPreparedPanels,
+          {ArrayMpiTypeTag<T>(), policy_.transfer_bytes});
+#if defined(AUTOQC_USE_MPI)
+    if (size_ <= max_node_size_) {
+      return false;
+    }
+    const auto ranks = static_cast<std::size_t>(size_);
+    using Panel = OwnerPreparedPanel<T>;
+    constexpr auto kWords = Panel::kMetadataWords;
+    const auto check_distinct = [](auto a, auto b) {
+      ArrayRequire(!ArrayRangesOverlap(a.data(), a.size_bytes(), b.data(),
+                                       b.size_bytes()),
+                   ArrayErrorCode::kAliasing);
+    };
+    ValidatePhase([&] {
+      ArrayRequire(
+          ownership.size() == ArrayMultiply(ranks, kWords) &&
+              layout.size() == ArrayMultiply(ranks, Panel::kLayoutWords),
+          ArrayErrorCode::kWorkspace);
+      check_distinct(ownership, layout);
+    });
+    const auto metadata = [&](std::size_t rank) {
+      return ownership.subspan(rank * kWords, kWords);
+    };
+    const auto local = metadata(static_cast<std::size_t>(rank_));
+    const auto share_metadata = [&] {
+      const auto start = std::chrono::steady_clock::now();
+      Call(MPI_Allgather(MPI_IN_PLACE, 0, MPI_UINT64_T, ownership.data(),
+                         static_cast<int>(kWords), MPI_UINT64_T,
+                         communicator_));
+      ++stats_.protocol_calls;
+      stats_.protocol_seconds += std::chrono::duration<double>(
+                                     std::chrono::steady_clock::now() - start)
+                                     .count();
+    };
+    const auto node_first = static_cast<std::size_t>(rank_ - node_rank_);
+    const auto local_ranks = static_cast<std::size_t>(node_size_);
+    local[0] = node_first;
+    local[1] = local_ranks;
+    local[2] = local[3] = 0;
+    share_metadata();
+    const auto node_ends = layout.last(ranks);
+    auto nodes = 0UZ;
+    for (auto first = 0UZ; first < ranks;) {
+      const auto count = static_cast<std::size_t>(metadata(first)[1]);
+      if (!count || count > ranks - first) {
+        return false;
+      }
+      const auto end = first + count;
+      for (auto rank = first; rank < end; ++rank) {
+        const auto record = metadata(rank);
+        if (record[0] != first || record[1] != count) {
+          return false;
+        }
+      }
+      node_ends[nodes++] = static_cast<int>(end);
+      first = end;
+    }
+
+    const auto run = [&](const PanelGroups& groups) {
+      const bool leader = groups.leaders != MPI_COMM_NULL;
+      const auto type = ArrayMpiType<T>();
+      const auto chunk = policy_.transfer_bytes / sizeof(T);
+      for (;;) {
+        std::optional<OwnerPreparedPanel<T>> panel;
+        const auto error = LocalValidationError([&] {
+          panel = produce();
+          if (panel) {
+            const auto [values, first, count] = *panel;
+            ArrayRequire(
+                first <= values.size() && count <= values.size() - first,
+                ArrayErrorCode::kShape);
+            ArrayRequire(chunk != 0, ArrayErrorCode::kWorkspace);
+            (void)ArrayMultiply(values.size(), sizeof(T));
+            check_distinct(ownership, values);
+            check_distinct(layout, values);
+          }
+        });
+        local[0] = error;
+        local[1] = panel && !error ? panel->values.size() + 1 : 0;
+        local[2] = panel && !error ? panel->first : 0;
+        local[3] = panel && !error ? panel->count : 0;
+        share_metadata();
+        auto failure = std::uint64_t{};
+        for (auto rank = 0UZ; rank < ranks; ++rank) {
+          failure = std::max(failure, metadata(rank)[0]);
+        }
+        if (failure) {
+          throw ArrayError(static_cast<ArrayErrorCode>(failure - 1));
+        }
+        auto end = 0UZ;
+        for (auto rank = 0UZ; rank < ranks; ++rank) {
+          const auto record = metadata(rank);
+          ArrayRequire(record[1] == local[1] && record[2] == end,
+                       ArrayErrorCode::kShape);
+          end += record[3];
+        }
+        if (!panel) {
+          return;
+        }
+        ArrayRequire(end == panel->values.size(), ArrayErrorCode::kShape);
+        const auto start = std::chrono::steady_clock::now();
+        const auto boundary = [&](std::size_t rank) {
+          return rank == ranks ? end
+                               : static_cast<std::size_t>(metadata(rank)[2]);
+        };
+        const auto nonleader_begin = boundary(node_first + 1);
+        const auto nonleader_end = boundary(node_first + local_ranks);
+        std::array<MPI_Request, Panel::kQueuedSlices> requests;
+        for (auto first = 0UZ; first < end;) {
+          const auto batch = first;
+          auto queued = 0UZ;
+          while (first < end && queued < requests.size()) {
+            const auto counts = layout.subspan(2 * queued * ranks, ranks);
+            const auto offsets =
+                layout.subspan((2 * queued + 1) * ranks, ranks);
+            const auto length =
+                static_cast<std::size_t>(ArrayMpiCount(end - first, chunk));
+            const auto place = [&](std::size_t slot, std::size_t begin,
+                                   std::size_t last) {
+              begin = std::clamp(begin, first, first + length);
+              last = std::clamp(last, first, first + length);
+              counts[slot] = static_cast<int>(last - begin);
+              offsets[slot] = static_cast<int>(begin - first);
+            };
+            auto* const slice = panel->values.data() + first;
+            if (std::max(first, nonleader_begin) <
+                std::min(first + length, nonleader_end)) {
+              for (auto rank = 0UZ; rank < local_ranks; ++rank) {
+                place(rank, boundary(node_first + rank),
+                      boundary(node_first + rank + 1));
+              }
+              const auto own = static_cast<std::size_t>(node_rank_);
+              Call(MPI_Gatherv(leader ? MPI_IN_PLACE : slice + offsets[own],
+                               counts[own], type, leader ? slice : nullptr,
+                               counts.data(), offsets.data(), type, 0,
+                               groups.node));
+            }
+            if (leader) {
+              auto node_begin = 0UZ;
+              for (auto node = 0UZ; node < nodes; ++node) {
+                const auto node_end = static_cast<std::size_t>(node_ends[node]);
+                place(node, boundary(node_begin), boundary(node_end));
+                node_begin = node_end;
+              }
+              Call(MPI_Iallgatherv(MPI_IN_PLACE, 0, type, slice, counts.data(),
+                                   offsets.data(), type, groups.leaders,
+                                   &requests[queued]));
+            }
+            ++queued;
+            first += length;
+          }
+          if (leader) {
+            Call(MPI_Waitall(static_cast<int>(queued), requests.data(),
+                             MPI_STATUSES_IGNORE));
+          }
+          if (local_ranks > 1) {
+            for (auto at = batch; at < first;) {
+              const int length = ArrayMpiCount(first - at, chunk);
+              Call(MPI_Bcast(panel->values.data() + at, length, type, 0,
+                             groups.node));
+              at += static_cast<std::size_t>(length);
+            }
+          }
+          stats_.messages += queued;
+        }
+        stats_.communication_seconds +=
+            std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                          start)
+                .count();
+      }
+    };
+    if (max_node_size_ == 1) {
+      run({MPI_COMM_SELF, communicator_});
+    } else {
+      WithPanelGroups(-1, run);
+    }
+    return true;
+#else
+    (void)ownership;
+    (void)layout;
+    (void)produce;
+    return false;
+#endif
+  }
+
+  // As with SumPreparedPanels, the producer may consume the previous result
+  // before filling the next panel. Only root receives the reduced values.
+  template <MpiArrayScalar T, class Produce>
+  void ReducePreparedPanels(int root, Produce&& produce) const {
+    RunRootPreparedPanels<T, false>(root, produce);
+  }
+
+  // Node representatives can overwrite their panels with partial sums.
+  // The complete result is available only at root before the next call.
+  template <MpiArrayScalar T, class Produce>
+  void ReduceNodeGroupedPreparedPanels(int root, Produce&& produce) const {
+    RunRootPreparedPanels<T, true>(root, produce);
+  }
+
+  // Requests node grouping for a prepared panel sweep. With one rank per node,
+  // a shared-only panel uses the context communicator for the queued sums.
+  // A NodeGroupedPanel adds a node-local suffix after its shared prefix.
+  // Across multiple nodes, prefix lengths agree globally and total lengths
+  // agree within each node.
+  template <MpiArrayScalar T, class Produce>
+  void SumNodeGroupedPreparedPanels(Produce&& produce) const {
+    constexpr bool partitioned =
+        std::is_same_v<std::invoke_result_t<Produce&>,
+                       std::optional<NodeGroupedPanel<T>>>;
+    Enter(Protocol::kSumNodeGroupedPreparedPanels,
+          {ArrayMpiTypeTag<T>(), policy_.transfer_bytes, partitioned});
+#if defined(AUTOQC_USE_MPI)
+    if constexpr (!partitioned) {
+      if (size_ > 1 && max_node_size_ == 1) {
+        RunPreparedPanels<T, PreparedPanelTransport::kNodeSum>(
+            produce, PanelGroups{MPI_COMM_SELF, communicator_});
+        return;
+      }
+    }
+    if (size_ > node_size_ && max_node_size_ > 1) {
+      WithPanelGroups(-1, [&](const PanelGroups& groups) {
+        RunPreparedPanels<T, PreparedPanelTransport::kNodeSum, partitioned>(
+            produce, groups);
+      });
+      return;
+    }
+#endif
+    RunPreparedPanels<T, PreparedPanelTransport::kFlat, partitioned>(
+        produce, PanelGroups{});
+  }
+  // Mark assigns the supplied node tag to each locally needed position.
+  // The resulting ownership is relative to this rank's node.
+  template <class Mark>
+  bool ResolvePanelOwnership(std::span<std::uint64_t> workspace,
+                             std::span<PanelOwnership> owners,
+                             Mark&& mark) const {
+    Enter(Protocol::kResolvePanelOwnership,
+          {workspace.size(), policy_.transfer_bytes});
+    std::uint32_t label = static_cast<std::uint32_t>(rank_) + 1;
+#if defined(AUTOQC_USE_MPI)
+    if (size_ > 1) {
+      MPI_Comm node = MPI_COMM_NULL;
+      Call(MPI_Comm_split_type(communicator_, MPI_COMM_TYPE_SHARED, rank_,
+                               MPI_INFO_NULL, &node));
+      Call(MPI_Bcast(&label, 1, MPI_UINT32_T, 0, node));
+      Call(MPI_Comm_free(&node));
+    }
+#endif
+    // OR preserves the complementary halves of a unique label.
+    const auto tag = (std::uint64_t{label} << 32) | std::uint32_t(~label);
+    ValidatePhase([&] {
+      ArrayRequire(workspace.size() == owners.size(), ArrayErrorCode::kShape);
+      ArrayRequire(policy_.transfer_bytes >= sizeof(std::uint64_t),
+                   ArrayErrorCode::kWorkspace);
+      const auto bytes = ArrayMultiply(workspace.size(), sizeof(std::uint64_t));
+      ArrayRequire(!ArrayRangesOverlap(workspace.data(), bytes, owners.data(),
+                                       owners.size_bytes()),
+                   ArrayErrorCode::kAliasing);
+      std::ranges::fill(workspace, std::uint64_t{0});
+      std::forward<Mark>(mark)(workspace, tag);
+      ArrayRequire(std::ranges::all_of(
+                       workspace, [tag](auto x) { return !x || x == tag; }),
+                   ArrayErrorCode::kLayout);
+    });
+#if defined(AUTOQC_USE_MPI)
+    if (size_ > 1) {
+      const auto start = std::chrono::steady_clock::now();
+      for (auto offset = 0UZ; offset < workspace.size();) {
+        const auto count =
+            ArrayMpiCount(workspace.size() - offset,
+                          policy_.transfer_bytes / sizeof(std::uint64_t));
+        Call(MPI_Allreduce(MPI_IN_PLACE, workspace.data() + offset, count,
+                           MPI_UINT64_T, MPI_BOR, communicator_));
+        offset += count;
+        ++stats_.messages;
+      }
+      stats_.communication_seconds +=
+          std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                        start)
+              .count();
+    }
+#endif
+    bool can_omit = false;
+    for (std::size_t i = 0; i < workspace.size(); ++i) {
+      const auto bits = workspace[i];
+      const bool unique = std::uint32_t(bits >> 32) == std::uint32_t(~bits);
+      owners[i] = bits == tag       ? PanelOwnership::kNode
+                  : !bits || unique ? PanelOwnership::kNone
+                                    : PanelOwnership::kShared;
+      can_omit |= unique || !bits;
+    }
+    return can_omit;
+  }
+
+  // Local spans may have different lengths on separate nodes. Each rank
+  // consumes its previous result before producing the next pair of spans.
+  template <MpiArrayScalar T, class Produce>
+  void SumNodeOwnedPreparedPanels(Produce&& produce) const {
+    Enter(Protocol::kSumNodeOwnedPreparedPanels,
+          {ArrayMpiTypeTag<T>(), policy_.transfer_bytes});
+    RunNodeOwnedPreparedPanels<T, false>(produce, {}, 0);
+  }
+
+  // The common schedule lists pages in producer order, repeated by root tile.
+  // A node remembers preparation failure until the next shared page or the
+  // end of the sweep. The final producer call consumes the last page.
+  template <MpiArrayScalar T, class Produce>
+  void SumNodeOwnedPreparedPanels(std::span<const PanelScope> pages,
+                                  std::size_t root_tiles,
+                                  Produce&& produce) const {
+    Enter(Protocol::kSumScheduledNodeOwnedPreparedPanels,
+          {ArrayMpiTypeTag<T>(), policy_.transfer_bytes, pages.size(),
+           root_tiles});
+    ValidatePhase([&] {
+      ArrayRequire(root_tiles || pages.empty(), ArrayErrorCode::kShape);
+      ArrayRequire(std::ranges::all_of(pages,
+                                       [](auto scope) {
+                                         return scope == PanelScope::kNode ||
+                                                scope == PanelScope::kShared;
+                                       }),
+                   ArrayErrorCode::kLayout);
+    });
+    for (auto next = 0UZ; next < pages.size();) {
+      std::array<std::uint64_t, 32> words{};
+      auto used = 0UZ;
+      while (used < words.size() && next < pages.size()) {
+        for (auto bit = 0UZ; bit < 64 && next < pages.size(); ++bit) {
+          words[used] |= std::uint64_t(pages[next++] == PanelScope::kShared)
+                         << bit;
+        }
+        ++used;
+      }
+      Equal(std::span(words).first(used));
+    }
+    RunNodeOwnedPreparedPanels<T, true>(produce, pages, root_tiles);
+  }
+  // A single-node producer writes a prefix of staging and returns its length.
+  // The last reduced prefix is read-only and valid for that producer call.
+  // False means that no producer ran and all ranks may use another transport.
+  // With a transform, the producer returns {elements, row width}. Each rank
+  // transforms its disjoint whole rows in place before publishing the result.
+  template <MpiArrayScalar T, class Produce, class Transform = std::nullptr_t>
+  bool TrySumSharedPreparedPanels(std::size_t capacity,
+                                  BudgetAllocator<true>& budget,
+                                  Produce&& produce,
+                                  Transform&& transform = nullptr) const {
+    constexpr bool transformed = !std::is_same_v<Transform, std::nullptr_t>;
+    Enter(
+        Protocol::kTrySumSharedPreparedPanels,
+        {ArrayMpiTypeTag<T>(), capacity, policy_.transfer_bytes, transformed});
+#if defined(AUTOQC_USE_MPI)
+    static_assert(std::is_trivially_copyable_v<T>);
+    if (size_ < 2 || size_ != node_size_ || !owns_communicator_ || !capacity ||
+        policy_.transfer_bytes < sizeof(T) ||
+        capacity > std::min(kMaxAllocation,
+                            std::size_t{std::numeric_limits<MPI_Aint>::max()}) /
+                       (std::size_t(size_) + 1) / sizeof(T)) {
+      return false;
+    }
+    const auto bytes = capacity * sizeof(T);
+    const auto local_bytes = rank_ == 0 ? 2 * bytes : bytes;
+    auto reservation = budget.ReserveBytes(local_bytes);
+    auto peers = Buffer<T*>::CreateForOverwrite(budget.GetAllocator(), size_);
+    if (CoordinateCount(!reservation || !peers, 0)) {
+      return false;
+    }
+
+    MPI_Win window = MPI_WIN_NULL;
+    void* address = nullptr;
+    Call(MPI_Win_allocate_shared(static_cast<MPI_Aint>(local_bytes), sizeof(T),
+                                 MPI_INFO_NULL, communicator_, &address,
+                                 &window));
+    const int* model = nullptr;
+    int available = 0;
+    Call(MPI_Win_get_attr(window, MPI_WIN_MODEL, &model, &available));
+    bool compatible = available && *model == MPI_WIN_UNIFIED;
+    auto peer = peers.Value().Span();
+    for (int r = 0; compatible && r < size_; ++r) {
+      MPI_Aint extent = 0;
+      int displacement = 0;
+      void* base = nullptr;
+      Call(MPI_Win_shared_query(window, r, &extent, &displacement, &base));
+      compatible = base &&
+                   reinterpret_cast<std::uintptr_t>(base) % alignof(T) == 0 &&
+                   extent >= static_cast<MPI_Aint>(r == 0 ? 2 * bytes : bytes);
+      peer[r] = static_cast<T*>(base);
+    }
+    if (CoordinateCount(!compatible, 0)) {
+      Call(MPI_Win_free(&window));
+      return false;
+    }
+    auto* const local = static_cast<T*>(address);
+    auto* const total = peer[0] + capacity;
+    std::uninitialized_default_construct_n(local, local_bytes / sizeof(T));
+    Call(MPI_Win_lock_all(0, window));
+    const auto close = [&] {
+      Call(MPI_Win_unlock_all(window));
+      Call(MPI_Win_free(&window));
+    };
+    const std::span<T> staging(local, capacity);
+    std::span<const T> previous;
+    try {
+      for (;;) {
+        std::optional<std::size_t> count;
+        std::size_t width = 1;
+        const auto error = LocalValidationError([&] {
+          if constexpr (transformed) {
+            if (const auto panel = produce(staging, previous)) {
+              count = (*panel)[0];
+              width = (*panel)[1];
+              ArrayRequire(width && *count % width == 0,
+                           ArrayErrorCode::kShape);
+            }
+          } else {
+            count = produce(staging, previous);
+          }
+          ArrayRequire(!count || *count <= capacity, ArrayErrorCode::kShape);
+        });
+        // Publish staging and wait for all readers of the previous result.
+        Call(MPI_Win_sync(window));
+        MatchPreparedPanel<false, false, transformed>(
+            count ? *count + 1 : 0, error, PanelGroups{}, 0, width);
+        if (!count) {
+          break;
+        }
+        if (*count == 0) {
+          previous = {};
+          continue;
+        }
+        const auto start = std::chrono::steady_clock::now();
+        Call(MPI_Win_sync(window));
+        const auto row_count = *count / width;
+        const auto first = (row_count * rank_ / size_) * width;
+        const auto last = (row_count * (rank_ + 1) / size_) * width;
+        std::memcpy(total + first, peer[0] + first, (last - first) * sizeof(T));
+        for (int r = 1; r < size_; ++r) {
+          for (auto i = first; i < last; ++i) {
+            total[i] += peer[r][i];
+          }
+        }
+        ++stats_.messages;
+        if constexpr (transformed) {
+          stats_.communication_seconds +=
+              std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                            start)
+                  .count();
+          const auto transform_error = LocalValidationError([&] {
+            if (first < last) {
+              transform(std::span<T>(total + first, last - first), width);
+            }
+          });
+          Call(MPI_Win_sync(window));
+          Coordinate(transform_error);
+        } else {
+          Call(MPI_Win_sync(window));
+          Call(MPI_Barrier(communicator_));
+        }
+        Call(MPI_Win_sync(window));
+        previous = std::span<const T>(total, *count);
+        if constexpr (!transformed) {
+          stats_.communication_seconds +=
+              std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                            start)
+                  .count();
+        }
+      }
+    } catch (...) {
+      close();
+      throw;
+    }
+    close();
+    return true;
+#else
+    (void)budget;
+    (void)produce;
+    (void)transform;
+    return false;
+#endif
   }
   // Only root supplies output. Exact root input/output alias is supported;
   // non-root input is preserved. Partial overlap is rejected before writes.
@@ -649,11 +1307,17 @@ class ExecutionContext {
             std::size_t output_extent = std::dynamic_extent>
   void ReduceSum(std::span<const T, extent> values,
                  std::span<T, output_extent> output, int root) const {
-    ReduceSpan<T>(values, output, root, false);
+    ReduceSpan<T>(values, output, root, false, [] {});
   }
   template <MpiArrayScalar T>
   T Sum(T value) const {
     return Reduce(value, false);
+  }
+  // Scalar preparation is checked collectively before reducing its result.
+  template <MpiArrayScalar T, class Prepare>
+    requires std::is_invocable_r_v<T, Prepare>
+  T Sum(Prepare&& prepare) const {
+    return Reduce(T{}, false, std::forward<Prepare>(prepare));
   }
   template <class T>
   T Max(T value) const
@@ -661,32 +1325,18 @@ class ExecutionContext {
   {
     return Reduce(value, true);
   }
+  template <class T, class Prepare>
+    requires((std::is_same_v<T, float> || std::is_same_v<T, double>) &&
+             std::is_invocable_r_v<T, Prepare>)
+  T Max(Prepare&& prepare) const {
+    return Reduce(T{}, true, std::forward<Prepare>(prepare));
+  }
   // Collective, exact integer coordination for common transfer rounds. Counts
   // are never converted to floating point, including above 2^53.
   std::size_t MaxCount(std::size_t value) const {
-    Enter(Protocol::kMaxCount);
-    ValidatePhase([&] {
-      ArrayRequire(value <= kMaxAllocation, ArrayErrorCode::kOverflow);
-    });
-#if defined(AUTOQC_USE_MPI)
-    if (size_ > 1) {
-      const auto start = std::chrono::steady_clock::now();
-      const std::uint64_t local = value;
-      std::uint64_t result = 0;
-      Call(MPI_Allreduce(&local, &result, 1, MPI_UINT64_T, MPI_MAX,
-                         communicator_));
-      ++stats_.messages;
-      stats_.communication_seconds +=
-          std::chrono::duration<double>(std::chrono::steady_clock::now() -
-                                        start)
-              .count();
-      Coordinate(result <= kMaxAllocation
-                     ? 0
-                     : static_cast<int>(ArrayErrorCode::kOverflow) + 1);
-      return static_cast<std::size_t>(result);
-    }
-#endif
-    return value;
+    const auto maximum = Enter(Protocol::kMaxCount, {}, value);
+    ArrayRequire(maximum <= kMaxAllocation, ArrayErrorCode::kOverflow);
+    return static_cast<std::size_t>(maximum);
   }
   void Close() {
     ArrayRequire(!validating_ && (!runtime_ || !runtime_->validating_),
@@ -765,10 +1415,15 @@ class ExecutionContext {
       ++runtime_->contexts_;
     }
   }
-  template <MpiArrayScalar T>
-  T Reduce(T value, bool maximum) const {
-    Enter(maximum ? Protocol::kMax : Protocol::kSum);
-    Equal(std::array<std::uint64_t, 1>{ArrayMpiTypeTag<T>()});
+  template <MpiArrayScalar T, class Prepare = std::nullptr_t>
+  T Reduce(T value, bool maximum, Prepare&& prepare = nullptr) const {
+    constexpr bool prepared =
+        !std::is_same_v<std::remove_cvref_t<Prepare>, std::nullptr_t>;
+    Enter(maximum ? Protocol::kMax : Protocol::kSum,
+          {ArrayMpiTypeTag<T>(), prepared});
+    if constexpr (prepared) {
+      ValidatePhase([&] { value = std::forward<Prepare>(prepare)(); });
+    }
 #if defined(AUTOQC_USE_MPI)
     if (size_ > 1) {
       const auto start = std::chrono::steady_clock::now();
@@ -785,13 +1440,13 @@ class ExecutionContext {
 #endif
     return value;
   }
-  template <MpiArrayScalar T>
+  template <MpiArrayScalar T, bool maximum = false, class Prepare>
   void ReduceSpan(std::span<const T> input, std::span<T> output, int root,
-                  bool all) const {
-    Enter(all ? Protocol::kSumSpan : Protocol::kReduceSum);
-    Equal(std::array<std::uint64_t, 4>{input.size(), ArrayMpiTypeTag<T>(),
-                                       static_cast<std::uint64_t>(root),
-                                       policy_.transfer_bytes});
+                  bool all, Prepare&& prepare) const {
+    Enter(maximum ? Protocol::kMaxSpan
+                  : (all ? Protocol::kSumSpan : Protocol::kReduceSum),
+          {input.size(), ArrayMpiTypeTag<T>(), static_cast<std::uint64_t>(root),
+           policy_.transfer_bytes});
     ValidatePhase([&] {
       ArrayRequire((all ? root == -1 : root >= 0 && root < size_),
                    ArrayErrorCode::kBounds);
@@ -805,27 +1460,316 @@ class ExecutionContext {
           !receiving || input.data() == output.data() ||
               !ArrayRangesOverlap(input.data(), bytes, output.data(), bytes),
           ArrayErrorCode::kAliasing);
+      std::forward<Prepare>(prepare)();
     });
+    ReducePayload<T, false, false, maximum>(input, output, root);
+  }
+
+  template <MpiArrayScalar T, bool scheduled, class Produce>
+  void RunNodeOwnedPreparedPanels(Produce& produce,
+                                  std::span<const PanelScope> pages,
+                                  std::size_t root_tiles) const {
+    const auto run = [&]<bool grouped>(const PanelGroups& groups) {
+      const auto step = [&](PanelScope scope, int& error) {
+        std::optional<NodePreparedPanel<T>> panel;
+        if (!error) {
+          error = LocalValidationError([&] {
+            panel = produce();
+            if constexpr (scheduled) {
+              ArrayRequire(panel && (panel->shared.empty() ==
+                                     (scope == PanelScope::kNode)),
+                           ArrayErrorCode::kShape);
+            }
+            if (panel) {
+              ArrayRequire(policy_.transfer_bytes >= sizeof(T),
+                           ArrayErrorCode::kWorkspace);
+              const auto shared_bytes =
+                  ArrayMultiply(panel->shared.size(), sizeof(T));
+              const auto local_bytes =
+                  ArrayMultiply(panel->local.size(), sizeof(T));
+              ArrayRequire(
+                  !ArrayRangesOverlap(panel->shared.data(), shared_bytes,
+                                      panel->local.data(), local_bytes),
+                  ArrayErrorCode::kAliasing);
+            }
+          });
+        }
+        error = MatchNodePreparedPanel(panel ? panel->local.size() + 1 : 0,
+                                       error, groups);
+        if (scope == PanelScope::kShared) {
+          MatchPreparedPanel<false>(panel ? panel->shared.size() + 1 : 0, error,
+                                    groups);
+        }
+        if (panel && !error) {
+          if (scope == PanelScope::kShared) {
+            ReducePayload<T, grouped>(panel->shared, panel->shared, -1,
+                                      &groups);
+          }
+          ReducePayload<T, false, true>(panel->local, panel->local, -1,
+                                        &groups);
+        }
+        return panel.has_value();
+      };
+      int error = 0;
+      if constexpr (scheduled) {
+        for (const auto scope : pages) {
+          for (auto tile = 0UZ; tile < root_tiles; ++tile) {
+            step(scope, error);
+          }
+        }
+        if (!error) {
+          error = LocalValidationError(
+              [&] { ArrayRequire(!produce(), ArrayErrorCode::kShape); });
+        }
+        Coordinate(error);
+      } else {
+        while (step(PanelScope::kShared, error)) {
+        }
+      }
+    };
 #if defined(AUTOQC_USE_MPI)
-    if (size_ > 1) {
-      const auto start = std::chrono::steady_clock::now();
-      for (std::size_t base = 0; base < input.size();) {
-        const int count = ArrayMpiCount(input.size() - base,
-                                        policy_.transfer_bytes / sizeof(T));
-        auto* destination = output.empty() ? nullptr : output.data() + base;
-        const void* source = input.data() + base;
-        if (destination == source) {
-          source = MPI_IN_PLACE;
-        }
-        if (root == -1) {
-          Call(MPI_Allreduce(source, destination, count, ArrayMpiType<T>(),
-                             MPI_SUM, communicator_));
+    if (size_ > 1 && max_node_size_ == 1) {
+      run.template operator()<true>(PanelGroups{MPI_COMM_SELF, communicator_});
+      return;
+    }
+    if (max_node_size_ > 1) {
+      WithPanelGroups(-1, [&](const PanelGroups& groups) {
+        if (size_ > max_node_size_) {
+          run.template operator()<true>(groups);
         } else {
-          Call(MPI_Reduce(source, destination, count, ArrayMpiType<T>(),
-                          MPI_SUM, root, communicator_));
+          run.template operator()<false>(groups);
         }
-        ++stats_.messages;
-        base += static_cast<std::size_t>(count);
+      });
+      return;
+    }
+#endif
+    run.template operator()<false>(PanelGroups{});
+  }
+
+  int MatchNodePreparedPanel(std::uint64_t length, int error,
+                             const PanelGroups& groups) const {
+#if defined(AUTOQC_USE_MPI)
+    if (node_size_ > 1) {
+      std::array<std::uint64_t, 3> bounds{length, ~length,
+                                          static_cast<std::uint64_t>(error)};
+      const auto start = std::chrono::steady_clock::now();
+      Call(MPI_Allreduce(MPI_IN_PLACE, bounds.data(),
+                         static_cast<int>(bounds.size()), MPI_UINT64_T, MPI_MAX,
+                         groups.node));
+      ++stats_.protocol_calls;
+      stats_.protocol_seconds += std::chrono::duration<double>(
+                                     std::chrono::steady_clock::now() - start)
+                                     .count();
+      if (!bounds[2] && bounds[0] != ~bounds[1]) {
+        return static_cast<int>(ArrayErrorCode::kShape) + 1;
+      }
+      error = static_cast<int>(bounds[2]);
+    }
+#else
+    (void)length;
+    (void)groups;
+#endif
+    return error;
+  }
+
+  template <MpiArrayScalar T>
+  void ValidateSparsePanelSpans(std::span<const T> values,
+                                std::span<T> scratch) const {
+    ArrayRequire(policy_.transfer_bytes >= sizeof(T),
+                 ArrayErrorCode::kWorkspace);
+    const auto bytes = ArrayMultiply(values.size(), sizeof(T));
+    const auto scratch_bytes = ArrayMultiply(scratch.size(), sizeof(T));
+    ArrayRequire(!ArrayRangesOverlap(values.data(), bytes, scratch.data(),
+                                     scratch_bytes),
+                 ArrayErrorCode::kAliasing);
+  }
+
+#if defined(AUTOQC_USE_MPI)
+  template <MpiArrayScalar T>
+  SparsePanelSupport PrepareSparsePayload(std::span<const T> values,
+                                          std::span<T> scratch,
+                                          bool local_sparse) const {
+    using Real = decltype(std::real(T{}));
+    const auto ranks = static_cast<std::size_t>(size_);
+    const auto limit = std::min(
+        {scratch.size() / (ranks + 1) / 2,
+         policy_.transfer_bytes / sizeof(T) / ranks / 2,
+         values.size() / ranks / 8,
+         static_cast<std::size_t>(std::numeric_limits<int>::max()) / 2});
+    if constexpr (std::numeric_limits<Real>::radix != 2) {
+      local_sparse = false;
+    }
+    if constexpr (std::numeric_limits<Real>::digits <
+                  std::numeric_limits<std::size_t>::digits) {
+      local_sparse &= values.size() <=
+                      (std::size_t{1} << std::numeric_limits<Real>::digits);
+    }
+    if (!local_sparse) {
+      return {limit + 1, limit};
+    }
+    auto used = 0UZ;
+    for (std::size_t i = 0; i < values.size(); ++i) {
+      if (values[i] != T{}) {
+        if (used == limit) {
+          return {limit + 1, limit};
+        }
+        // Transport indices exactly in the scalar type. Zero denotes padding.
+        scratch[2 * used] = T(static_cast<Real>(i + 1));
+        scratch[2 * used + 1] = values[i];
+        ++used;
+      }
+    }
+    return {used, limit};
+  }
+
+  template <MpiArrayScalar T>
+  bool SumSparsePayload(std::span<T> values, std::span<T> scratch,
+                        SparsePanelSupport support, std::size_t count) const {
+    if (count == 0) {
+      return false;
+    }
+    if (count > support.limit) {
+      ReducePayload<T>(values, values, -1);
+      return true;
+    }
+    const auto ranks = static_cast<std::size_t>(size_);
+    const auto width = 2 * count, used = 2 * support.used;
+    std::ranges::fill(scratch.subspan(used, width - used), T{});
+    const auto received = scratch.subspan(width, width * ranks);
+    const auto start = std::chrono::steady_clock::now();
+    Call(MPI_Allgather(scratch.data(), static_cast<int>(width),
+                       ArrayMpiType<T>(), received.data(),
+                       static_cast<int>(width), ArrayMpiType<T>(),
+                       communicator_));
+    ++stats_.messages;
+    const auto bytes = width * sizeof(T) * (ranks - 1);
+    stats_.sent_bytes += bytes;
+    stats_.received_bytes += bytes;
+    stats_.communication_seconds +=
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
+            .count();
+    std::ranges::fill(values, T{});
+    for (std::size_t i = 0; i < received.size(); i += 2) {
+      const auto address = static_cast<std::size_t>(std::real(received[i]));
+      if (address) {
+        values[address - 1] += received[i + 1];
+      }
+    }
+    return true;
+  }
+#endif
+
+  template <MpiArrayScalar T, bool node_grouped, class Produce>
+  void RunRootPreparedPanels(int root, Produce& produce) const {
+    Enter(node_grouped ? Protocol::kReduceNodeGroupedPreparedPanels
+                       : Protocol::kReducePreparedPanels,
+          {ArrayMpiTypeTag<T>(), policy_.transfer_bytes,
+           static_cast<std::uint64_t>(root)});
+    ArrayRequire(0 <= root && root < size_, ArrayErrorCode::kBounds);
+#if defined(AUTOQC_USE_MPI)
+    if constexpr (node_grouped) {
+      if (size_ > node_size_ && max_node_size_ > 1) {
+        WithPanelGroups(root, [&](const PanelGroups& groups) {
+          RunPreparedPanels<T, PreparedPanelTransport::kNodeReduce>(
+              produce, groups, root);
+        });
+        return;
+      }
+    }
+#endif
+    RunPreparedPanels<T, PreparedPanelTransport::kFlat>(produce, PanelGroups{},
+                                                        root);
+  }
+
+  template <MpiArrayScalar T, PreparedPanelTransport transport,
+            bool partitioned = false, class Produce>
+  void RunPreparedPanels(Produce& produce, const PanelGroups& groups,
+                         int root = -1) const {
+    constexpr bool node_sum = transport == PreparedPanelTransport::kNodeSum;
+    for (;;) {
+      std::optional<std::span<T>> panel;
+      std::size_t shared_size = 0;
+      const auto error = LocalValidationError([&] {
+        if constexpr (partitioned) {
+          if (const auto prepared = produce()) {
+            panel = prepared->values;
+            ArrayRequire(prepared->shared_count <= panel->size(),
+                         ArrayErrorCode::kShape);
+            shared_size =
+                size_ > node_size_ ? prepared->shared_count : panel->size();
+          }
+        } else {
+          panel = produce();
+        }
+        if (panel) {
+          ArrayRequire(policy_.transfer_bytes >= sizeof(T),
+                       ArrayErrorCode::kWorkspace);
+          (void)ArrayMultiply(panel->size(), sizeof(T));
+        }
+      });
+#if defined(AUTOQC_USE_MPI)
+      if constexpr (partitioned && node_sum) {
+        MatchGroupedPanel(panel ? shared_size + 1 : 0,
+                          panel ? panel->size() + 1 : 0, error, groups);
+      } else
+#endif
+      {
+        MatchPreparedPanel<node_sum>(
+            panel ? (partitioned ? shared_size : panel->size()) + 1 : 0, error,
+            groups);
+      }
+      if (!panel) {
+        return;
+      }
+      if constexpr (transport == PreparedPanelTransport::kNodeReduce) {
+#if defined(AUTOQC_USE_MPI)
+        ReducePreparedPanelOnNodes(*panel, groups, root);
+#endif
+      } else if constexpr (partitioned) {
+        if constexpr (!node_sum) {
+          *panel = panel->first(shared_size);
+        }
+        ReducePayload<T, node_sum>(*panel, *panel, -1, &groups, shared_size);
+      } else {
+        const auto output =
+            root == -1 || root == rank_ ? *panel : std::span<T>{};
+        ReducePayload<T, node_sum>(*panel, output, root, &groups);
+      }
+    }
+  }
+
+  template <MpiArrayScalar T, bool grouped = false, bool local_node = false,
+            bool maximum = false>
+  void ReducePayload(
+      std::span<const T> input, std::span<T> output, int root,
+      const PanelGroups* groups = nullptr,
+      [[maybe_unused]] std::size_t shared_size = std::dynamic_extent) const {
+#if defined(AUTOQC_USE_MPI)
+    if ((local_node ? node_size_ : size_) > 1) {
+      const auto start = std::chrono::steady_clock::now();
+      if constexpr (grouped) {
+        stats_.messages += SumQueuedOnNodes(
+            output, *groups, std::min(output.size(), shared_size));
+      } else {
+        for (std::size_t base = 0; base < input.size();) {
+          const int count = ArrayMpiCount(input.size() - base,
+                                          policy_.transfer_bytes / sizeof(T));
+          auto* destination = output.empty() ? nullptr : output.data() + base;
+          const void* source = input.data() + base;
+          if (destination == source) {
+            source = MPI_IN_PLACE;
+          }
+          if (root == -1) {
+            const auto comm = local_node ? groups->node : communicator_;
+            Call(MPI_Allreduce(source, destination, count, ArrayMpiType<T>(),
+                               maximum ? MPI_MAX : MPI_SUM, comm));
+          } else {
+            Call(MPI_Reduce(source, destination, count, ArrayMpiType<T>(),
+                            MPI_SUM, root, communicator_));
+          }
+          ++stats_.messages;
+          base += static_cast<std::size_t>(count);
+        }
       }
       stats_.communication_seconds +=
           std::chrono::duration<double>(std::chrono::steady_clock::now() -
@@ -833,6 +1777,9 @@ class ExecutionContext {
               .count();
       return;
     }
+#else
+    (void)root;
+    (void)groups;
 #endif
     if (input.data() != output.data()) {
       std::ranges::copy(input, output.begin());
@@ -883,6 +1830,63 @@ class ExecutionContext {
   // separate preflight and post-join failure coordination.
   template <class F>
   void ValidatePhase(F&& validate) const {
+    Coordinate(LocalValidationError(std::forward<F>(validate)));
+  }
+  template <bool grouped, bool sparse = false, bool match_width = false>
+  std::size_t MatchPreparedPanel(std::uint64_t size, int error,
+                                 const PanelGroups& groups,
+                                 std::size_t used = 0,
+                                 std::size_t width = 0) const {
+    static_assert(!sparse || !match_width);
+#if defined(AUTOQC_USE_MPI)
+    if (size_ > 1) {
+      std::array<std::uint64_t, match_width ? 5
+                                : sparse    ? 4
+                                            : 3>
+          match{static_cast<std::uint64_t>(error), size, ~size};
+      if constexpr (sparse) {
+        match[3] = used;
+      }
+      if constexpr (match_width) {
+        match[3] = width;
+        match[4] = ~match[3];
+      }
+      const auto start = std::chrono::steady_clock::now();
+      if constexpr (grouped) {
+        ReduceOnNodes(match.data(), static_cast<int>(match.size()),
+                      MPI_UINT64_T, MPI_MAX, groups);
+      } else {
+        Call(MPI_Allreduce(MPI_IN_PLACE, match.data(),
+                           static_cast<int>(match.size()), MPI_UINT64_T,
+                           MPI_MAX, communicator_));
+      }
+      ++stats_.protocol_calls;
+      stats_.protocol_seconds += std::chrono::duration<double>(
+                                     std::chrono::steady_clock::now() - start)
+                                     .count();
+      error = static_cast<int>(match[0]);
+      if (!error) {
+        ArrayRequire(match[1] == ~match[2], ArrayErrorCode::kShape);
+        if constexpr (match_width) {
+          ArrayRequire(match[3] == ~match[4], ArrayErrorCode::kShape);
+        }
+        if constexpr (sparse) {
+          used = static_cast<std::size_t>(match[3]);
+        }
+      }
+    }
+#else
+    (void)size;
+    (void)groups;
+    (void)width;
+#endif
+    if (error) {
+      throw ArrayError(static_cast<ArrayErrorCode>(error - 1));
+    }
+    return used;
+  }
+  template <class F>
+  int LocalValidationError(F&& validate) const {
     int error = 0;
     validating_ = true;
     if (runtime_) {
@@ -901,17 +1905,61 @@ class ExecutionContext {
     if (runtime_) {
       runtime_->validating_ = false;
     }
-    Coordinate(error);
+    return error;
   }
-  void Enter(Protocol operation) const {
+#if defined(AUTOQC_USE_MPI)
+  std::size_t CoordinateCount(std::size_t count, int error) const {
+    std::array<std::uint64_t, 2> record{static_cast<std::uint64_t>(error),
+                                        count};
+    const auto start = std::chrono::steady_clock::now();
+    Call(MPI_Allreduce(MPI_IN_PLACE, record.data(),
+                       static_cast<int>(record.size()), MPI_UINT64_T, MPI_MAX,
+                       communicator_));
+    ++stats_.protocol_calls;
+    stats_.protocol_seconds +=
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
+            .count();
+    if (record[0]) {
+      throw ArrayError(static_cast<ArrayErrorCode>(record[0] - 1));
+    }
+    return static_cast<std::size_t>(record[1]);
+  }
+#endif
+  template <class, std::size_t>
+  friend class GlobalArrayDescriptor;
+
+  std::uint64_t Enter(Protocol operation,
+                      std::array<std::uint64_t, 4> metadata = {},
+                      std::uint64_t maximum = 0) const {
     ArrayRequire(!validating_ && (!runtime_ || !runtime_->validating_),
                  ArrayErrorCode::kThread);
     CheckThread();
-    Equal(std::array<std::uint64_t, 2>{epoch_,
-                                       static_cast<std::uint64_t>(operation)});
+#if defined(AUTOQC_USE_MPI)
+    if (size_ > 1) {
+      // Every operation must enter with the same MPI count and datatype.
+      const auto code = static_cast<std::uint64_t>(operation);
+      std::array<std::uint64_t, 13> bounds{
+          epoch_,       ~epoch_,      code,         ~code,       metadata[0],
+          ~metadata[0], metadata[1],  ~metadata[1], metadata[2], ~metadata[2],
+          metadata[3],  ~metadata[3], ~maximum};
+      ReduceControl(bounds);
+      ArrayRequire(bounds[0] == ~bounds[1] && bounds[2] == ~bounds[3]);
+      ArrayRequire(epoch_ < std::numeric_limits<std::uint64_t>::max(),
+                   ArrayErrorCode::kOverflow);
+      ++epoch_;
+      for (auto i = 4UZ; i < bounds.size() - 1; i += 2) {
+        ArrayRequire(bounds[i] == ~bounds[i + 1]);
+      }
+      return ~bounds.back();
+    }
+#else
+    (void)operation;
+    (void)metadata;
+#endif
     ArrayRequire(epoch_ < std::numeric_limits<std::uint64_t>::max(),
                  ArrayErrorCode::kOverflow);
     ++epoch_;
+    return maximum;
   }
   void Coordinate(int error) const {
 #if defined(AUTOQC_USE_MPI)
@@ -933,20 +1981,13 @@ class ExecutionContext {
   void Equal(std::span<const std::uint64_t> values) const {
 #if defined(AUTOQC_USE_MPI)
     if (size_ > 1) {
-      const auto start = std::chrono::steady_clock::now();
       // Unsigned complement reverses order: min(~x) is ~max(x).
       std::array<std::uint64_t, 64> bounds{};
       for (std::size_t i = 0; i < values.size(); ++i) {
         bounds[2 * i] = values[i];
         bounds[2 * i + 1] = ~values[i];
       }
-      Call(MPI_Allreduce(MPI_IN_PLACE, bounds.data(),
-                         static_cast<int>(2 * values.size()), MPI_UINT64_T,
-                         MPI_MIN, communicator_));
-      ++stats_.protocol_calls;
-      stats_.protocol_seconds += std::chrono::duration<double>(
-                                     std::chrono::steady_clock::now() - start)
-                                     .count();
+      ReduceControl(std::span(bounds).first(2 * values.size()));
       for (std::size_t i = 0; i < values.size(); ++i) {
         ArrayRequire(bounds[2 * i] == ~bounds[2 * i + 1]);
       }
@@ -956,6 +1997,174 @@ class ExecutionContext {
 #endif
   }
 #if defined(AUTOQC_USE_MPI)
+  void ReduceControl(std::span<std::uint64_t> bounds) const {
+    const auto start = std::chrono::steady_clock::now();
+    Call(MPI_Allreduce(MPI_IN_PLACE, bounds.data(),
+                       static_cast<int>(bounds.size()), MPI_UINT64_T, MPI_MIN,
+                       communicator_));
+    ++stats_.protocol_calls;
+    stats_.protocol_seconds +=
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
+            .count();
+  }
+#endif
+#if defined(AUTOQC_USE_MPI)
+  template <class Work>
+  void WithPanelGroups(int root, Work&& work) const {
+    PanelGroups groups;
+    // Put the requested output rank first in both groups.
+    const auto key = rank_ == root ? -1 : rank_;
+    Call(MPI_Comm_split_type(communicator_, MPI_COMM_TYPE_SHARED, key,
+                             MPI_INFO_NULL, &groups.node));
+    if (size_ > max_node_size_) {
+      auto position = node_rank_;
+      if (root >= 0) {
+        Call(MPI_Comm_rank(groups.node, &position));
+      }
+      Call(MPI_Comm_split(communicator_, position == 0 ? 0 : MPI_UNDEFINED, key,
+                          &groups.leaders));
+    }
+    const auto close = [&] {
+      if (groups.leaders != MPI_COMM_NULL) {
+        Call(MPI_Comm_free(&groups.leaders));
+      }
+      Call(MPI_Comm_free(&groups.node));
+    };
+    try {
+      work(groups);
+    } catch (...) {
+      close();
+      throw;
+    }
+    close();
+  }
+
+  template <MpiArrayScalar T>
+  void ReducePreparedPanelOnNodes(std::span<T> input, const PanelGroups& groups,
+                                  int root) const {
+    const auto start = std::chrono::steady_clock::now();
+    const bool leader = groups.leaders != MPI_COMM_NULL;
+    const bool owns = rank_ == root;
+    const auto type = ArrayMpiType<T>();
+    const auto chunk = policy_.transfer_bytes / sizeof(T);
+    for (std::size_t first = 0; first < input.size();) {
+      const auto count = ArrayMpiCount(input.size() - first, chunk);
+      auto* const slice = input.data() + first;
+      if (node_size_ > 1) {
+        Call(MPI_Reduce(leader ? MPI_IN_PLACE : slice, leader ? slice : nullptr,
+                        count, type, MPI_SUM, 0, groups.node));
+      }
+      if (leader) {
+        Call(MPI_Reduce(owns ? MPI_IN_PLACE : slice, owns ? slice : nullptr,
+                        count, type, MPI_SUM, 0, groups.leaders));
+      }
+      ++stats_.messages;
+      first += static_cast<std::size_t>(count);
+    }
+    stats_.communication_seconds +=
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
+            .count();
+  }
+
+  void MatchGroupedPanel(std::uint64_t shared, std::uint64_t total, int error,
+                         const PanelGroups& groups) const {
+    std::array<std::uint64_t, 5> match{static_cast<std::uint64_t>(error),
+                                       shared, ~shared, total, ~total};
+    const auto start = std::chrono::steady_clock::now();
+    const bool leader = groups.leaders != MPI_COMM_NULL;
+    Call(MPI_Reduce(
+        leader ? MPI_IN_PLACE : match.data(), leader ? match.data() : nullptr,
+        static_cast<int>(match.size()), MPI_UINT64_T, MPI_MAX, 0, groups.node));
+    if (leader) {
+      if (!match[0] && match[3] != ~match[4]) {
+        match[0] = static_cast<int>(ArrayErrorCode::kShape) + 1;
+      }
+      Call(MPI_Allreduce(MPI_IN_PLACE, match.data(), 3, MPI_UINT64_T, MPI_MAX,
+                         groups.leaders));
+    }
+    Call(MPI_Bcast(match.data(), 3, MPI_UINT64_T, 0, groups.node));
+    ++stats_.protocol_calls;
+    stats_.protocol_seconds +=
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
+            .count();
+    if (match[0]) {
+      throw ArrayError(static_cast<ArrayErrorCode>(match[0] - 1));
+    }
+    ArrayRequire(match[1] == ~match[2], ArrayErrorCode::kShape);
+  }
+
+  template <MpiArrayScalar T>
+  std::size_t SumQueuedOnNodes(std::span<T> values, const PanelGroups& groups,
+                               std::size_t shared_size) const {
+    if (values.empty()) {
+      return 0;
+    }
+    const auto type = ArrayMpiType<T>();
+    const auto chunk = static_cast<std::size_t>(
+        ArrayMpiCount(policy_.transfer_bytes / sizeof(T)));
+    // The shared count agrees across nodes, while the packet length may vary.
+    if (shared_size <= chunk) {
+      std::size_t slices = 0;
+      for (auto first = 0UZ; first < values.size();) {
+        const auto count = std::min(chunk, values.size() - first);
+        ReduceOnNodes(values.data() + first, static_cast<int>(count), type,
+                      MPI_SUM, groups,
+                      first == 0 ? static_cast<int>(shared_size) : 0);
+        first += count;
+        ++slices;
+      }
+      return slices;
+    }
+    const bool leader = groups.leaders != MPI_COMM_NULL;
+    std::array<MPI_Request, 4> requests;
+    std::size_t messages = 0;
+    for (std::size_t first = 0; first < values.size();) {
+      const auto begin = first;
+      std::size_t used = 0, queued = 0;
+      // Each outstanding request holds a disjoint slice until the wait.
+      while (first < values.size() && used < requests.size()) {
+        const auto count = std::min(chunk, values.size() - first);
+        auto* const slice = values.data() + first;
+        Call(MPI_Reduce(leader ? MPI_IN_PLACE : slice, leader ? slice : nullptr,
+                        static_cast<int>(count), type, MPI_SUM, 0,
+                        groups.node));
+        if (leader && first < shared_size) {
+          const auto count_shared = std::min(count, shared_size - first);
+          Call(MPI_Iallreduce(MPI_IN_PLACE, slice,
+                              static_cast<int>(count_shared), type, MPI_SUM,
+                              groups.leaders, &requests[queued++]));
+        }
+        first += count;
+        ++used;
+      }
+      if (queued) {
+        Call(MPI_Waitall(static_cast<int>(queued), requests.data(),
+                         MPI_STATUSES_IGNORE));
+      }
+      for (auto offset = begin; offset < first;) {
+        const auto count = std::min(chunk, first - offset);
+        Call(MPI_Bcast(values.data() + offset, static_cast<int>(count), type, 0,
+                       groups.node));
+        offset += count;
+      }
+      messages += used;
+    }
+    return messages;
+  }
+
+  void ReduceOnNodes(void* values, int count, MPI_Datatype type, MPI_Op op,
+                     const PanelGroups& groups, int shared_count = -1) const {
+    const bool leader = groups.leaders != MPI_COMM_NULL;
+    Call(MPI_Reduce(leader ? MPI_IN_PLACE : values, leader ? values : nullptr,
+                    count, type, op, 0, groups.node));
+    if (leader && shared_count != 0) {
+      Call(MPI_Allreduce(MPI_IN_PLACE, values,
+                         shared_count < 0 ? count : shared_count, type, op,
+                         groups.leaders));
+    }
+    Call(MPI_Bcast(values, count, type, 0, groups.node));
+  }
+
   void BindCommunicator() {
     int inter = 0;
     Call(MPI_Comm_test_inter(communicator_, &inter));
@@ -972,11 +2181,18 @@ class ExecutionContext {
                                MPI_INFO_NULL, &node));
       Call(MPI_Comm_rank(node, &node_rank_));
       Call(MPI_Comm_size(node, &node_size_));
+      node_leader_ = rank_;
+      Call(MPI_Bcast(&node_leader_, 1, MPI_INT, 0, node));
       Call(MPI_Comm_free(&node));
     }
-    Coordinate(node_size_ <= topology_.max_ranks_per_node
-                   ? 0
-                   : static_cast<int>(ArrayErrorCode::kTopology) + 1);
+    const auto error = node_size_ <= topology_.max_ranks_per_node
+                           ? 0
+                           : static_cast<int>(ArrayErrorCode::kTopology) + 1;
+    if (size_ > 1) {
+      max_node_size_ = static_cast<int>(CoordinateCount(node_size_, error));
+    } else {
+      Coordinate(error);
+    }
     if (topology_.node_threads > 0) {
       thread_limit_ =
           std::min(thread_limit_, topology_.node_threads / node_size_);
@@ -1010,6 +2226,7 @@ class ExecutionContext {
   mutable std::uint64_t epoch_ = 0;
   mutable bool validating_ = false;
   int rank_ = 0, size_ = 1, node_rank_ = 0, node_size_ = 1;
+  int max_node_size_ = 1, node_leader_ = 0;
   int thread_limit_ = std::numeric_limits<int>::max();
   std::size_t memory_limit_ = kMaxAllocation;
   bool active_ = true, executing_ = false, owns_communicator_ = false;
@@ -1018,6 +2235,167 @@ class ExecutionContext {
   MPI_Comm communicator_ = MPI_COMM_NULL;
 #endif
 };
+
+#if defined(AUTOQC_USE_MPI)
+// Bounded, synchronous completion of a sparse owner exchange. Every sender
+// keeps its packet until the receiver matches it, including during finishing.
+template <MpiArrayScalar T>
+class MpiPanelExchange {
+ public:
+  using Key = std::array<std::uint64_t, 2>;
+
+  explicit MpiPanelExchange(const ExecutionContext& context)
+      : context_(context) {
+    requests_.fill(MPI_REQUEST_NULL);
+  }
+  MpiPanelExchange(const MpiPanelExchange&) = delete;
+  MpiPanelExchange& operator=(const MpiPanelExchange&) = delete;
+  ~MpiPanelExchange() {
+    if (comm_ != MPI_COMM_NULL) {
+      context_.CheckThread();
+      context_.CheckTransport(MPI_Comm_free(&comm_));
+    }
+  }
+
+  bool ReadyFor(const ExecutionContext& context) const noexcept {
+    return &context_ == &context && comm_ != MPI_COMM_NULL;
+  }
+
+  bool Prepare(Allocator allocator, std::size_t elements, std::size_t limit) {
+    context_.CheckThread();
+    capacity_ = static_cast<int>(std::min(elements, (64UZ << 10) / sizeof(T)));
+    int header_bytes = 0, data_bytes = 0;
+    auto comm = context_.Communicator();
+    context_.CheckTransport(
+        MPI_Pack_size(4, MPI_UINT64_T, comm, &header_bytes));
+    context_.CheckTransport(
+        MPI_Pack_size(capacity_, ArrayMpiType<T>(), comm, &data_bytes));
+    slot_bytes_ = ArraySizeAdd(header_bytes, data_bytes);
+    const auto packet_bytes = ArrayMultiply(kSlots + 1, slot_bytes_);
+    bool ready = false;
+    if (capacity_ &&
+        ArraySizeAdd(packet_bytes, ArrayMultiply(capacity_, sizeof(T))) <=
+            limit) {
+      auto packets =
+          Buffer<std::byte>::CreateForOverwrite(allocator, packet_bytes);
+      auto inbound = Buffer<T>::CreateForOverwrite(allocator, capacity_);
+      if (packets && inbound) {
+        packets_ = std::move(packets).Value();
+        inbound_ = std::move(inbound).Value();
+        ready = true;
+      }
+    }
+    if (context_.MaxCount(!ready)) {
+      return false;
+    }
+    context_.CheckTransport(MPI_Comm_dup(comm, &comm_));
+    return true;
+  }
+
+  template <class Receive>
+  void Send(int owner, const Key& key, std::span<const T> values,
+            const Receive& receive, std::size_t first = 0) {
+    ArraySizeAdd(first, values.size());
+    for (std::size_t offset = 0; offset < values.size();) {
+      std::size_t slot = 0;
+      for (; slot < kSlots; ++slot) {
+        if (Complete(requests_[slot])) {
+          break;
+        }
+      }
+      if (slot == kSlots) {
+        Progress(receive);
+        continue;
+      }
+      auto packet = Packet(slot);
+      auto count = ArrayMpiCount(values.size() - offset, capacity_);
+      const std::array<std::uint64_t, 4> header{
+          key[0], key[1], first + offset, static_cast<std::uint64_t>(count)};
+      int position = 0;
+      context_.CheckTransport(MPI_Pack(header.data(), header.size(),
+                                       MPI_UINT64_T, packet.data(),
+                                       packet.size(), &position, comm_));
+      context_.CheckTransport(MPI_Pack(values.data() + offset, count,
+                                       ArrayMpiType<T>(), packet.data(),
+                                       packet.size(), &position, comm_));
+      context_.CheckTransport(MPI_Issend(packet.data(), position, MPI_PACKED,
+                                         owner, 0, comm_, &requests_[slot]));
+      offset += count;
+    }
+  }
+
+  template <class Receive>
+  void Finish(const Receive& receive) {
+    for (auto& request : requests_) {
+      while (!Complete(request)) {
+        Progress(receive);
+      }
+    }
+    MPI_Request joined = MPI_REQUEST_NULL;
+    context_.CheckTransport(MPI_Ibarrier(comm_, &joined));
+    while (!Complete(joined)) {
+      Progress(receive);
+    }
+  }
+
+ private:
+  static constexpr std::size_t kSlots = 4;
+  bool Complete(MPI_Request& request) const {
+    if (request == MPI_REQUEST_NULL) {
+      return true;
+    }
+    int complete = 0;
+    context_.CheckTransport(MPI_Test(&request, &complete, MPI_STATUS_IGNORE));
+    return complete != 0;
+  }
+  std::span<std::byte> Packet(std::size_t slot) {
+    return packets_.Span().subspan(slot * slot_bytes_, slot_bytes_);
+  }
+  template <class Receive>
+  void Progress(const Receive& receive) {
+    MPI_Status source;
+    int available = 0;
+    context_.CheckTransport(
+        MPI_Iprobe(MPI_ANY_SOURCE, 0, comm_, &available, &source));
+    if (!available) {
+      return;
+    }
+    auto packet = Packet(kSlots);
+    int length = 0;
+    context_.CheckTransport(MPI_Get_count(&source, MPI_PACKED, &length));
+    context_.CheckTransport(MPI_Recv(packet.data(), packet.size(), MPI_PACKED,
+                                     source.MPI_SOURCE, 0, comm_,
+                                     MPI_STATUS_IGNORE));
+    std::array<std::uint64_t, 4> header{};
+    int position = 0;
+    context_.CheckTransport(MPI_Unpack(packet.data(), length, &position,
+                                       header.data(), header.size(),
+                                       MPI_UINT64_T, comm_));
+    if (!header[3] || header[3] > static_cast<std::uint64_t>(capacity_)) {
+      context_.Abort();
+    }
+    const auto count = static_cast<int>(header[3]);
+    context_.CheckTransport(MPI_Unpack(packet.data(), length, &position,
+                                       inbound_.Data(), count,
+                                       ArrayMpiType<T>(), comm_));
+    try {
+      ArrayRequire(position == length, ArrayErrorCode::kCommunication);
+      receive(Key{header[0], header[1]}, header[2],
+              inbound_.Span().first(count));
+    } catch (...) {
+      context_.Abort();
+    }
+  }
+
+  const ExecutionContext& context_;
+  MPI_Comm comm_ = MPI_COMM_NULL;
+  std::array<MPI_Request, kSlots> requests_{};
+  Buffer<std::byte> packets_;
+  Buffer<T> inbound_;
+  std::size_t slot_bytes_ = 0;
+  int capacity_ = 0;
+};
+#endif
 
 // Local preparation may itself enter a local-only GTO context. Coordinate
 // after it returns, without marking the shared Runtime as inside Validate.

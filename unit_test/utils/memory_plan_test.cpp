@@ -59,6 +59,20 @@ TEST(TensorMemoryPlan, CompileTimeOffsetsAndRuntimeBudget) {
   EXPECT_EQ(budget.Stats().live_allocations, 0);
 }
 
+constexpr auto kUnorderedIntervals = std::array{
+    ModuleMemorySlot::For<std::byte>(64, 0, 1, MemoryPurpose::kPhase, 8),
+    ModuleMemorySlot::For<std::byte>(16, 0, 3, MemoryPurpose::kPhase, 8),
+    ModuleMemorySlot::For<std::byte>(24, 1, 2, MemoryPurpose::kPhase, 8),
+    ModuleMemorySlot::For<std::byte>(48, 2, 4, MemoryPurpose::kPhase, 16),
+    ModuleMemorySlot::For<std::byte>(48, 1, 4, MemoryPurpose::kPhase, 32),
+    ModuleMemorySlot::For<std::byte>(8, 3, 4, MemoryPurpose::kPhase, 8),
+};
+constexpr auto kUnorderedPlan =
+    ModuleMemoryPlan<6>::Prepare(kUnorderedIntervals);
+static_assert(kUnorderedPlan.Layout().offsets ==
+              std::array<std::size_t, 6>{0, 64, 0, 0, 96, 48});
+static_assert(kUnorderedPlan.Bytes() == 144);
+
 TEST(ModuleMemoryPlan, MixedTypesBeginAndEndLifetimesWithoutUpstreamGrowth) {
   BudgetAllocator budget(SystemAllocator(), kPhasePlan.Bytes());
   auto backing = kPhasePlan.Allocate(budget.GetAllocator());

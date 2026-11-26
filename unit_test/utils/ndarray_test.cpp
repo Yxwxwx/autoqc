@@ -11,6 +11,7 @@
 #include <complex>
 #include <cstddef>
 #include <limits>
+#include <string_view>
 #include <thread>
 
 #include <gtest/gtest.h>
@@ -167,8 +168,13 @@ int main(int argc, char** argv) {
 
 #include "utils/allocator.hpp"
 #include "utils/einsum.hpp"
+#include "utils/msg.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/symmetry.hpp"
+
+#if defined(_OPENMP)
+#include <omp.h>
+#endif
 
 #if ((defined(AUTOQC_USE_MKL)))
 #include <mkl_service.h>
@@ -219,7 +225,127 @@ TEST(NDArray, TransposeConjugateAndAdjointStayDistinct) {
   EXPECT_EQ(copied[1], std::conj(data[2]));
 }
 
+template <class T>
+static void CheckCopyAffineLayouts() {
+  struct Case {
+    std::array<std::size_t, 3> shape;
+    std::array<std::ptrdiff_t, 3> input, output;
+  };
+  const auto scalar = [](double x, double y = 0) -> T {
+    if constexpr (std::is_arithmetic_v<T>) {
+      return x;
+    } else {
+      return T{x, y};
+    }
+  };
+  const std::array cases{Case{{3, 5, 7}, {35, 7, 1}, {1, 3, 15}},
+                         Case{{3, 5, 7}, {1, 3, 15}, {35, 7, 1}},
+                         Case{{3, 5, 7}, {-35, -7, -1}, {35, 7, 1}},
+                         Case{{3, 5, 7}, {35, 7, 1}, {-35, -7, -1}},
+                         Case{{3, 5, 7}, {70, 14, 2}, {35, 7, 1}},
+                         Case{{3, 5, 7}, {0, 0, 0}, {35, 7, 1}},
+                         Case{{3, 5, 1}, {5, 1, 91}, {1, 3, -77}},
+                         Case{{3, 5, 1}, {1, 3, -77}, {5, 1, 91}},
+                         Case{{3, 5, 1}, {10, 1, 1}, {5, 1, 91}},
+                         Case{{1, 1, 1}, {-37, 21, 91}, {17, -31, -92}},
+                         Case{{0, 3, 5}, {15, 5, 1}, {1, 1, 3}}};
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  for (const auto& test : cases) {
+    const auto origin = [&](const auto& strides) {
+      std::ptrdiff_t result = 3;
+      for (std::size_t a = 0; a < 3; ++a) {
+        if (test.shape[a] && strides[a] < 0) {
+          result -= strides[a] * static_cast<std::ptrdiff_t>(test.shape[a] - 1);
+        }
+      }
+      return static_cast<std::size_t>(result);
+    };
+    const auto io = origin(test.input), oo = origin(test.output);
+    for (const bool conjugated : {false, true}) {
+      for (const auto weights : {std::array{scalar(1), scalar(0)},
+                                 std::array{scalar(2, .3), scalar(3, -.1)},
+                                 std::array{scalar(0), scalar(0)},
+                                 std::array{scalar(0), scalar(2, .1)}}) {
+        const auto [alpha, beta] = weights;
+        std::array<T, 256> input{}, output{}, expected{}, initial{};
+        for (std::size_t p = 0; p < input.size(); ++p) {
+          input[p] = alpha == T{} ? scalar(nan)
+                                  : scalar(.03 * double(p % 19 + 1),
+                                           .02 * double(p % 13 + 1));
+          initial[p] = beta == T{} ? scalar(nan)
+                                   : scalar(.04 * double(p % 17 + 1),
+                                            .01 * double(p % 11 + 1));
+        }
+        if (alpha != T{}) {
+          input[3] = scalar(-0., 0.);
+          input[4] = scalar(std::numeric_limits<double>::denorm_min());
+          input[5] = scalar(std::numeric_limits<double>::infinity());
+          input[6] = scalar(nan, 1.);
+        }
+        output = initial;
+        expected = initial;
+        const NDArray<const T, 3> source(input, test.shape, test.input, io,
+                                         conjugated);
+        NDArray<T, 3> target(output, test.shape, test.output, oo);
+        for (std::size_t i = 0; i < test.shape[0]; ++i) {
+          for (std::size_t j = 0; j < test.shape[1]; ++j) {
+            for (std::size_t k = 0; k < test.shape[2]; ++k) {
+              const auto position = [&](const auto& strides, std::size_t base) {
+                return static_cast<std::size_t>(
+                    static_cast<std::ptrdiff_t>(base) +
+                    strides[0] * static_cast<std::ptrdiff_t>(i) +
+                    strides[1] * static_cast<std::ptrdiff_t>(j) +
+                    strides[2] * static_cast<std::ptrdiff_t>(k));
+              };
+              const auto in = position(test.input, io),
+                         out = position(test.output, oo);
+              const auto x = conjugated ? ArrayConjugate(input[in]) : input[in];
+              const auto value = alpha == T{} ? T{} : alpha * x;
+              expected[out] =
+                  beta == T{} ? value
+                              : (alpha == T{} ? beta * initial[out]
+                                              : value + beta * initial[out]);
+            }
+          }
+        }
+        const auto verify = [&] {
+          const auto component = [](double actual, double expected) {
+            if (std::isnan(expected)) {
+              EXPECT_TRUE(std::isnan(actual));
+            } else if (std::isinf(expected)) {
+              EXPECT_EQ(actual, expected);
+            } else {
+              EXPECT_NEAR(actual, expected, 1e-13);
+              if (expected == 0) {
+                EXPECT_EQ(std::signbit(actual), std::signbit(expected));
+              }
+            }
+          };
+          for (std::size_t p = 0; p < output.size(); ++p) {
+            if constexpr (std::is_arithmetic_v<T>) {
+              component(output[p], expected[p]);
+            } else {
+              component(output[p].real(), expected[p].real());
+              component(output[p].imag(), expected[p].imag());
+            }
+          }
+        };
+        CopyInto(source, target, alpha, beta);
+        verify();
+        output = initial;
+        const auto run = test.shape.back();
+        const auto middle = run ? ((source.Size() / run) / 2) * run : 0;
+        ArrayCopyRange(source, target, alpha, beta, 0, middle);
+        ArrayCopyRange(source, target, alpha, beta, middle, source.Size());
+        verify();
+      }
+    }
+  }
+}
+
 TEST(NDArray, CopyHandlesZeroBetaAndRejectsUnsafeAlias) {
+  CheckCopyAffineLayouts<double>();
+  CheckCopyAffineLayouts<Complex>();
   std::array<double, 8> data{1, 2, 3, 4};
   std::array<double, 4> result;
   result.fill(std::numeric_limits<double>::quiet_NaN());
@@ -236,6 +362,123 @@ TEST(NDArray, CopyHandlesZeroBetaAndRejectsUnsafeAlias) {
   source.At({0, 0}) = std::numeric_limits<double>::quiet_NaN();
   CopyInto(source, target, 0.0, 0.0);
   EXPECT_EQ(result[0], 0);
+}
+
+TEST(NDArray, CopyOuterCarriesPreserveHighRankStridesAndSplitRanges) {
+  const auto check = []<class T>() {
+    struct Layout {
+      std::array<std::size_t, 6> shape;
+      std::array<std::ptrdiff_t, 6> input, output;
+      std::size_t input_origin, output_origin;
+    };
+    constexpr std::array<Layout, 5> layouts{{
+        {{2, 3, 2, 1, 3, 2}, {36, 12, 6, 6, 2, 1}, {1, 8, 4, 72, 24, 2}, 1, 2},
+        {{2, 3, 2, 1, 3, 2},
+         {1, -8, 4, 72, 24, 2},
+         {36, 12, 6, 6, 2, 1},
+         17,
+         2},
+        {{2, 1, 3, 1, 2, 3},
+         {18, 99, 6, -15, 3, -1},
+         {1, -7, 2, -23, 6, 12},
+         3,
+         2},
+        {{2, 3, 1, 2, 2, 3},
+         {-36, 12, -55, 6, 3, 1},
+         {48, 16, -9, 8, 4, 1},
+         38,
+         3},
+        {{2, 3, 1, 2, 2, 3}, {48, 16, 0, 6, 3, 1}, {60, 20, 0, 6, 3, 1}, 1, 3},
+    }};
+    const auto scalar = [](double re, double im = 0) -> T {
+      if constexpr (std::is_arithmetic_v<T>) {
+        return re;
+      } else {
+        return {re, im};
+      }
+    };
+    for (const auto& test : layouts) {
+      for (const bool conjugated : {false, true}) {
+        for (const auto [alpha, beta] :
+             {std::pair{T{1}, T{}}, std::pair{scalar(.7, -.2), scalar(.3, .1)},
+              std::pair{T{}, scalar(-.5)}}) {
+          std::array<T, 256> input{}, output{}, initial{}, expected{};
+          for (std::size_t i = 0; i < input.size(); ++i) {
+            input[i] = scalar(std::sin(double(i)), .2 * std::cos(double(i)));
+            initial[i] = scalar(-.2 * double(i), .03 * double(i));
+          }
+          output = expected = initial;
+          for (std::size_t i = 0; i < test.shape[0]; ++i) {
+            for (std::size_t j = 0; j < test.shape[1]; ++j) {
+              for (std::size_t k = 0; k < test.shape[2]; ++k) {
+                for (std::size_t l = 0; l < test.shape[3]; ++l) {
+                  for (std::size_t m = 0; m < test.shape[4]; ++m) {
+                    for (std::size_t n = 0; n < test.shape[5]; ++n) {
+                      const std::array at{i, j, k, l, m, n};
+                      const auto address = [&](const auto& strides,
+                                               std::size_t origin) {
+                        auto result = static_cast<std::ptrdiff_t>(origin);
+                        for (std::size_t axis = 0; axis < at.size(); ++axis) {
+                          result += static_cast<std::ptrdiff_t>(at[axis]) *
+                                    strides[axis];
+                        }
+                        return static_cast<std::size_t>(result);
+                      };
+                      auto value =
+                          input[address(test.input, test.input_origin)];
+                      if constexpr (!std::is_arithmetic_v<T>) {
+                        if (conjugated) {
+                          value = std::conj(value);
+                        }
+                      }
+                      const auto target =
+                          address(test.output, test.output_origin);
+                      expected[target] =
+                          alpha == T{} ? beta * initial[target]
+                                       : alpha * value + beta * initial[target];
+                    }
+                  }
+                }
+              }
+            }
+          }
+          const NDArray<const T, 6> source(input, test.shape, test.input,
+                                           test.input_origin, conjugated);
+          NDArray<T, 6> target(output, test.shape, test.output,
+                               test.output_origin);
+          CopyInto(source, target, alpha, beta);
+          const auto verify = [&] {
+            for (std::size_t i = 0; i < output.size(); ++i) {
+              EXPECT_NEAR(std::abs(output[i] - expected[i]), 0, 1e-12);
+            }
+          };
+          verify();
+          output = initial;
+          const auto first = test.shape.back(), middle = source.Size() / 2;
+          ArrayCopyRange(source.AsDynamic(), target.AsDynamic(), alpha, beta, 0,
+                         first);
+          ArrayCopyRange(source.AsDynamic(), target.AsDynamic(), alpha, beta,
+                         first, middle);
+          ArrayCopyRange(source.AsDynamic(), target.AsDynamic(), alpha, beta,
+                         middle, source.Size());
+          verify();
+        }
+      }
+    }
+  };
+  check.template operator()<double>();
+  check.template operator()<Complex>();
+}
+
+TEST(NDArray, FillColumnMajorSubspan) {
+  std::array<Complex, 8> data{};
+  data.front() = Complex(7, -1);
+  data.back() = Complex(9, 2);
+  const NDArray<Complex, 2> matrix(data, {2, 3}, {1, 2}, 1);
+  const Complex value(3, -4);
+  FillInto(matrix, value);
+  EXPECT_EQ(data, (std::array<Complex, 8>{Complex(7, -1), value, value, value,
+                                          value, value, value, Complex(9, 2)}));
 }
 
 template <class A, class B, class T>
@@ -429,13 +672,51 @@ void CheckCompiledAoMo() {
   const std::array inputs{a.AsDynamic().AsConst(), b.AsDynamic().AsConst(),
                           g.AsDynamic().AsConst(), c.AsDynamic().AsConst(),
                           d.AsDynamic().AsConst()};
-  std::array<T, 360> yy{}, rr{};
+  std::array<T, 360> yy{}, rr{}, frozen_values{};
   NDArray<T, 4> output(yy, {3, 4, 5, 6}, {120, 30, 6, -1}, 5);
   NDArray<T, 4> reference(rr, {3, 4, 5, 6}, {120, 30, 6, -1}, 5);
+  NDArray<T, 4> frozen_output(frozen_values, {3, 4, 5, 6}, {120, 30, 6, -1}, 5);
   BudgetAllocator budget(SystemAllocator());
   {
-    auto work =
-        Buffer<T>::Create(budget.GetAllocator(), plan.WorkspaceElements());
+    auto labels = path.labels;
+    std::array<std::span<const int>, inputs.size()> ports;
+    auto offset = 0UZ;
+    for (auto i = 0UZ; i < inputs.size(); ++i) {
+      ports[i] = std::span(labels).subspan(offset, path.ranks[i]);
+      offset += path.ranks[i];
+    }
+    const auto free = std::span(path.output).first(path.output_rank);
+    auto steps = path.order;
+    const auto execution = EinsumExecutionPolicy{4, EinsumThreading::kAuto};
+    EinsumPlan<T> bound(budget.GetAllocator(), path, inputs, kMaxAllocation,
+                        execution, frozen_output.strides());
+    EinsumPlan<T> frozen(budget.GetAllocator(), ports, free, steps, inputs,
+                         kMaxAllocation, execution, frozen_output.strides());
+    EXPECT_EQ(bound.WorkspaceBytes(), frozen.WorkspaceBytes());
+    EXPECT_EQ(bound.PackingBytes(), frozen.PackingBytes());
+    EXPECT_EQ(bound.Operations(), frozen.Operations());
+    EXPECT_EQ(bound.Steps(), frozen.Steps());
+    auto bad_order = steps;
+    bad_order[0] = {1, 1};
+    EXPECT_THROW((EinsumPlan<T>(budget.GetAllocator(), ports, free,
+                                std::span(path.order).first(3), inputs)),
+                 ArrayError);
+    EXPECT_THROW(
+        (EinsumPlan<T>(budget.GetAllocator(), ports, free, bad_order, inputs)),
+        ArrayError);
+    if (bound.WorkspaceBytes()) {
+      EXPECT_THROW(
+          (EinsumPlan<T>(budget.GetAllocator(), ports, free, path.order, inputs,
+                         bound.WorkspaceBytes() - 1, execution,
+                         frozen_output.strides())),
+          ArrayError);
+    }
+    // Labels and the order are imported; execution retains no borrowed recipe.
+    labels.fill(-42);
+    steps.fill({0, 0});
+    auto work = Buffer<T>::Create(
+        budget.GetAllocator(),
+        std::max(plan.WorkspaceElements(), frozen.WorkspaceElements()));
     ASSERT_TRUE(work);
     EinsumPlan<T> runtime(budget.GetAllocator(), path, inputs, kMaxAllocation,
                           {4, EinsumThreading::kAuto});
@@ -448,12 +729,15 @@ void CheckCompiledAoMo() {
     for (T alpha : {T{1}, T{.5}, T{0}}) {
       yy.fill(T{2});
       rr.fill(T{2});
+      frozen_values.fill(T{2});
       const auto allocations = budget.Stats().allocations;
       plan.Execute(inputs, output, work.Value().Span(), alpha, T{.25});
       runtime.Execute(inputs, reference, work.Value().Span(), alpha, T{.25});
+      frozen.Execute(inputs, frozen_output, work.Value().Span(), alpha, T{.25});
       EXPECT_EQ(budget.Stats().allocations, allocations);
       for (std::size_t i = 0; i < yy.size(); ++i) {
         EXPECT_LT(std::abs(yy[i] - rr[i]), 1e-11);
+        EXPECT_LT(std::abs(frozen_values[i] - rr[i]), 1e-11);
       }
       for (std::size_t i = 0; i < 3; ++i) {
         for (std::size_t x = 0; x < 4; ++x) {
@@ -478,6 +762,45 @@ void CheckCompiledAoMo() {
         }
       }
     }
+  }
+  const std::array unary_inputs{g.AsDynamic()};
+  const std::array unary_axes{0, 0, 1, 1};
+  const std::array unary_labels{std::span<const int>(unary_axes)};
+  const std::span<const std::pair<std::size_t, std::size_t>> no_steps;
+  std::array<T, 1> scalar{};
+  const NDArray<T> scalar_output(scalar, std::span<const std::size_t>{},
+                                 std::span<const std::ptrdiff_t>{});
+  {
+    EinsumPlan<T> unary(budget.GetAllocator(), unary_labels,
+                        std::span<const int>{}, no_steps, unary_inputs,
+                        kMaxAllocation, {}, scalar_output.strides());
+    auto unary_work =
+        Buffer<T>::Create(budget.GetAllocator(), unary.WorkspaceElements());
+    ASSERT_TRUE(unary_work);
+    unary.Execute(unary_inputs, scalar_output, unary_work.Value().Span());
+    T trace{};
+    for (auto i = 0UZ; i < 2; ++i) {
+      for (auto j = 0UZ; j < 2; ++j) {
+        const auto value = gg[2 + 12 * i - j];
+        trace += complex ? ArrayConjugate(value) : value;
+      }
+    }
+    EXPECT_LT(std::abs(scalar[0] - trace), 1e-12);
+    const auto saved_scalar = scalar;
+    PmrResource metadata(budget.GetAllocator());
+    constexpr auto bits = std::numeric_limits<std::size_t>::digits;
+    const std::pmr::vector<NDArray<const T>> too_many(bits + 1, inputs[0],
+                                                      &metadata);
+    const std::array<std::span<const int>, bits + 1> empty_labels{};
+    const std::array<std::pair<std::size_t, std::size_t>, bits> empty_order{};
+    try {
+      EinsumPlan<T> overflow(budget.GetAllocator(), empty_labels,
+                             std::span<const int>{}, empty_order, too_many);
+      FAIL();
+    } catch (const ArrayError& error) {
+      EXPECT_EQ(error.Code(), ArrayErrorCode::kOverflow);
+    }
+    EXPECT_EQ(scalar, saved_scalar);
   }
   EXPECT_EQ(budget.Stats().live_bytes, 0);
 }
@@ -533,6 +856,19 @@ TEST(Einsum, OutputBindingIncludesEveryWorkersPacking) {
         }
       }
     }
+    const auto once = yy;
+    int calls = 0;
+    const auto next = [&] { return calls++ < 2; };
+    EXPECT_THROW(plan.ExecuteRepeated(inputs, y, {}, T{.5}, T{1}, next),
+                 ArrayError);
+    EXPECT_EQ(calls, 0);
+    EXPECT_EQ(yy, once);
+    plan.ExecuteRepeated(inputs, y, scratch.Value().Span(), T{.5}, T{1}, next);
+    EXPECT_EQ(calls, 3);
+    EXPECT_EQ(budget.Stats().allocations, allocations);
+    for (std::size_t i = 0; i < yy.size(); ++i) {
+      EXPECT_LT(std::abs(yy[i] - T{2} * once[i]), 1e-11);
+    }
   };
   for (auto mode : {EinsumThreading::kSerial, EinsumThreading::kAuto,
                     EinsumThreading::kBatch, EinsumThreading::kGemm}) {
@@ -542,6 +878,111 @@ TEST(Einsum, OutputBindingIncludesEveryWorkersPacking) {
     check(plan);
   }
   check(compiled);
+
+  constexpr auto transposed_path =
+      MakeEinsumPath<double>("ik,kj->ji", std::array<std::size_t, 2>{2, 3},
+                             std::array<std::size_t, 2>{3, 2});
+  constexpr std::array<std::ptrdiff_t, 2> transposed_strides{2, 1};
+  constexpr auto transposed =
+      MakeEinsumPlan(transposed_path, {}, 0, {}, {}, transposed_strides);
+  static_assert(transposed.WorkspaceElements() == 0);
+  const std::array<double, 6> left{1, 2, 3, 4, 5, 6},
+      right{7, 8, 9, 10, 11, 12};
+  const NDArray<const double, 2> lhs(left, {2, 3}), rhs(right, {3, 2});
+  const std::array operands{lhs.AsDynamic(), rhs.AsDynamic()};
+  std::array<double, 4> result{2, 2, 2, 2};
+  transposed.Execute(operands, NDArray<double, 2>(result, {2, 2}), {}, .5, .25);
+  EXPECT_EQ(result, (std::array{29.5, 70., 32.5, 77.5}));
+
+  {
+    constexpr std::array<std::ptrdiff_t, 2> column_major{1, 2};
+    const EinsumPlan<double> bound(budget.GetAllocator(), "ik,kj->ij", operands,
+                                   kMaxAllocation, EinsumOptimize::kAuto, {},
+                                   column_major);
+    std::array<double, 4> scratch{};
+    result.fill(2.);
+    const auto allocations = budget.Stats().allocations;
+    int calls = 0;
+    const auto next = [&] { return calls++ < 2; };
+    EXPECT_THROW(
+        bound.ExecuteRepeated(operands, NDArray<double, 2>(result, {2, 2}),
+                              scratch, .5, .25, next),
+        ArrayError);
+    EXPECT_THROW(bound.ExecuteRepeatedInStorageOrder(operands, result, {}, .5,
+                                                     .25, next),
+                 ArrayError);
+    EXPECT_EQ(calls, 0);
+    EXPECT_EQ(result, (std::array{2., 2., 2., 2.}));
+    const auto storage_order = bound.ExecuteRepeatedInStorageOrder(
+        operands, result, scratch, .5, .25, next);
+    EXPECT_TRUE(std::ranges::equal(storage_order, transposed_strides));
+    EXPECT_EQ(result, (std::array{36.375, 40.125, 87., 96.375}));
+    EXPECT_EQ(calls, 3);
+    result.fill(2.);
+    calls = 0;
+    bound.AccumulateRepeated(operands,
+                             NDArray<double, 2>(result, {2, 2}, column_major),
+                             scratch, .5, next);
+    EXPECT_EQ(result, (std::array{60., 141., 66., 156.}));
+    EXPECT_EQ(calls, 3);
+    EXPECT_EQ(budget.Stats().allocations, allocations);
+  }
+
+  const auto check_layout = [&](std::string_view equation, auto a, auto b,
+                                auto output, std::size_t elements,
+                                const auto& expected) {
+    const std::array inputs{a.AsDynamic(), b.AsDynamic()};
+    const EinsumPlan<double> plan(budget.GetAllocator(), equation, inputs,
+                                  elements * sizeof(double),
+                                  EinsumOptimize::kAuto, {}, output.strides());
+    EXPECT_EQ(plan.WorkspaceElements(), elements);
+    EXPECT_EQ(plan.WorkspaceBytes(), plan.PackingBytes());
+    std::array<double, 12> scratch{};
+    plan.Execute(inputs, output, scratch, .5, .25);
+    for (std::size_t i = 0; i < output.shape()[0]; ++i) {
+      for (std::size_t j = 0; j < output.shape()[1]; ++j) {
+        for (std::size_t k = 0; k < output.shape()[2]; ++k) {
+          EXPECT_EQ(output.At({i, j, k}), .5 * expected(i, j, k) + .5);
+        }
+      }
+    }
+  };
+  const std::array<double, 12> small{2, -3, 4, 1, 6, -5, 3, 0, 2, 7, -1, 4};
+  std::array<double, 72> wide{};
+  for (std::size_t i = 0; i < wide.size(); ++i) {
+    wide[i] = static_cast<double>(i % 19) - 8.;
+  }
+  std::array<double, 24> bound_values;
+  bound_values.fill(2.);
+  const NDArray<const double, 3> a_multi(small, {2, 2, 3});
+  const NDArray<const double, 4> b_multi(wide, {3, 4, 3, 2});
+  check_layout("ikl,jmlk->ijm", a_multi, b_multi,
+               NDArray<double, 3>(bound_values, {2, 3, 4}), 12,
+               [&](std::size_t i, std::size_t j, std::size_t m) {
+                 double value = 0.;
+                 for (std::size_t k = 0; k < 2; ++k) {
+                   for (std::size_t l = 0; l < 3; ++l) {
+                     value += a_multi.At({i, k, l}) * b_multi.At({j, m, l, k});
+                   }
+                 }
+                 return value;
+               });
+  bound_values.fill(2.);
+  const NDArray<const double, 2> b_rows(std::span(wide).first<8>(), {4, 2});
+  check_layout("pki,jk->ipj", a_multi, b_rows,
+               NDArray<double, 3>(bound_values, {3, 2, 4}), 12,
+               [&](std::size_t i, std::size_t p, std::size_t j) {
+                 return a_multi.At({p, 0, i}) * b_rows.At({j, 0}) +
+                        a_multi.At({p, 1, i}) * b_rows.At({j, 1});
+               });
+  bound_values.fill(2.);
+  const NDArray<const double, 3> reversed(small, {2, 2, 3}, {6, 3, -1}, 2);
+  check_layout("pki,jk->pij", reversed, b_rows,
+               NDArray<double, 3>(bound_values, {2, 3, 4}), 12,
+               [&](std::size_t p, std::size_t i, std::size_t j) {
+                 return reversed.At({p, 0, i}) * b_rows.At({j, 0}) +
+                        reversed.At({p, 1, i}) * b_rows.At({j, 1});
+               });
 }
 
 TEST(SymmetryArray, PairReadCanonicalWriteAndIndependentDenseOracle) {
@@ -587,6 +1028,467 @@ TEST(SymmetryArray, PairReadCanonicalWriteAndIndependentDenseOracle) {
       }
     }
   }
+}
+
+template <class T>
+static void CheckSymmetryTransport(ArraySymmetry symmetry,
+                                   std::array<std::size_t, 4> shape,
+                                   std::size_t rank) {
+  using Index = std::array<std::size_t, 4>;
+  const auto scalar = [](double r, double i = 0) -> T {
+    if constexpr (std::is_arithmetic_v<T>) {
+      return T(r);
+    } else {
+      return T(ArrayReal<T>(r), ArrayReal<T>(i));
+    }
+  };
+  const auto conjugate = [](T x) -> T {
+    if constexpr (std::is_arithmetic_v<T>) {
+      return x;
+    } else {
+      return std::conj(x);
+    }
+  };
+  constexpr bool kComplex = !std::is_arithmetic_v<T>;
+  constexpr double kTolerance =
+      std::is_same_v<ArrayReal<T>, float> ? 1e-6 : 1e-12;
+  const bool strict = symmetry == ArraySymmetry::kAntisymmetricPair ||
+                      symmetry == ArraySymmetry::kAntisymmetricPairs;
+  const bool joint = symmetry == ArraySymmetry::kJointExchange;
+  const bool coulomb = symmetry == ArraySymmetry::kCoulomb;
+  const bool none = symmetry == ArraySymmetry::kNone;
+  std::size_t dense_count = 1;
+  for (std::size_t a = 0; a < rank; ++a) {
+    dense_count *= shape[a];
+  }
+  std::array<Index, 256> dense_indices{}, representatives{}, permutations{};
+  std::array<int, 8> signs{};
+  std::size_t np = 0, nd = 0, nc = 0, first_pairs = 0, second_pairs = 0;
+  for (std::size_t i = 0; i < shape[0]; ++i) {
+    for (std::size_t j = 0; j < shape[1]; ++j) {
+      for (std::size_t a = 0; a < shape[2]; ++a) {
+        for (std::size_t b = 0; b < shape[3]; ++b) {
+          dense_indices[nd++] = {i, j, a, b};
+        }
+      }
+    }
+  }
+  ASSERT_EQ(nd, dense_count);
+  if (none) {
+    representatives = dense_indices;
+    nc = nd;
+  } else if (joint) {
+    for (std::size_t i = 0; i < shape[0]; ++i) {
+      for (std::size_t a = 0; a < shape[2]; ++a) {
+        for (std::size_t j = 0; j < shape[1]; ++j) {
+          for (std::size_t b = 0; b < shape[3]; ++b) {
+            if (j < i || (j == i && b <= a)) {
+              representatives[nc++] = {i, j, a, b};
+            }
+          }
+        }
+      }
+    }
+  } else {
+    for (std::size_t i = 0; i < shape[0]; ++i) {
+      for (std::size_t j = 0; j < i + (strict ? 0 : 1); ++j) {
+        ++first_pairs;
+        if (rank == 2) {
+          representatives[nc++] = {i, j, 0, 0};
+        } else {
+          for (std::size_t a = 0; a < shape[2]; ++a) {
+            for (std::size_t b = 0; b < a + (strict ? 0 : 1); ++b) {
+              if (!coulomb || i > a || (i == a && j >= b)) {
+                representatives[nc++] = {i, j, a, b};
+              }
+            }
+          }
+        }
+      }
+    }
+    for (std::size_t a = 0; a < shape[2]; ++a) {
+      for (std::size_t b = 0; b < a + (strict ? 0 : 1); ++b) {
+        ++second_pairs;
+      }
+    }
+  }
+  if (joint) {
+    permutations[np] = {0, 1, 2, 3};
+    signs[np++] = 1;
+    permutations[np] = {1, 0, 3, 2};
+    signs[np++] = 1;
+  } else {
+    for (int exchange = 0; exchange < (coulomb ? 2 : 1); ++exchange) {
+      for (int first = 0; first < (none ? 1 : 2); ++first) {
+        for (int second = 0; second < (!none && rank == 4 ? 2 : 1); ++second) {
+          Index axes{0, 1, 2, 3};
+          if (first) {
+            std::swap(axes[0], axes[1]);
+          }
+          if (second) {
+            std::swap(axes[2], axes[3]);
+          }
+          if (exchange) {
+            std::swap(axes[0], axes[2]);
+            std::swap(axes[1], axes[3]);
+          }
+          permutations[np] = axes;
+          signs[np++] = strict && (first + second) % 2 ? -1 : 1;
+        }
+      }
+    }
+  }
+  const auto linear = [&](const Index& x) {
+    return ((x[0] * shape[1] + x[1]) * shape[2] + x[2]) * shape[3] + x[3];
+  };
+  Index packed_shape{1, 1, 1, 1};
+  std::size_t packed_rank = 1;
+  SymmetryLayout packed_layout = joint     ? SymmetryLayout::kCompositeTriangle
+                                 : coulomb ? SymmetryLayout::kPairTriangle
+                                           : SymmetryLayout::kPairs;
+  if (none) {
+    packed_shape = shape;
+    packed_rank = rank;
+    packed_layout = SymmetryLayout::kDense;
+  } else if (rank == 4 && !joint && !coulomb) {
+    packed_shape = {first_pairs, second_pairs, 1, 1};
+    packed_rank = 2;
+  } else {
+    packed_shape[0] = nc;
+  }
+  const IndexSpace first_space{101, 3, shape[0]},
+      second_space{coulomb ? 101U : 202U, 3, shape[2]};
+  std::array<IndexSpace, 4> spaces{first_space, first_space, second_space,
+                                   second_space};
+  if (none) {
+    for (std::size_t a = 0; a < rank; ++a) {
+      spaces[a] = {100 + a, 3, shape[a]};
+    }
+  }
+  std::array<T, 1024> source{}, direction{}, adjoint{}, destination{};
+  std::array<T, 256> tangent{}, seed{};
+  double worst_value = 0, worst_ad = 0, worst_dual = 0;
+  for (int transfer = 0; transfer < 5; ++transfer) {
+    const bool source_packed = transfer == 0 || transfer == 4;
+    const bool destination_packed = transfer != 0;
+    const auto source_shape = source_packed ? packed_shape : shape;
+    const auto destination_shape = destination_packed ? packed_shape : shape;
+    const auto source_rank = source_packed ? packed_rank : rank,
+               destination_rank = destination_packed ? packed_rank : rank;
+    const auto source_count = source_packed ? nc : nd,
+               destination_count = destination_packed ? nc : nd;
+    const auto source_symmetry =
+        transfer == 2 || transfer == 3 ? ArraySymmetry::kNone : symmetry;
+    const auto destination_symmetry =
+        destination_packed ? symmetry : ArraySymmetry::kNone;
+    const auto mode = transfer == 2 || transfer == 4
+                          ? SymmetryConversion::kProject
+                      : transfer == 3 ? SymmetryConversion::kPermutationSum
+                                      : SymmetryConversion::kCopy;
+    for (int layout = 0; layout < 3; ++layout) {
+      const std::ptrdiff_t step = layout == 0 ? 2 : layout == 1 ? -2 : 0;
+      const std::size_t origin =
+          layout == 1 && source_count ? 1 + 2 * (source_count - 1) : 1;
+      const auto source_size = 2 * source_count + 8,
+                 destination_size = 3 * destination_count + 8;
+      const auto dest_origin =
+          destination_count ? 2 + 3 * (destination_count - 1) : 2;
+      const bool conjugated = kComplex && layout != 0;
+      const auto address = [&](std::size_t i) {
+        return std::size_t(std::ptrdiff_t(origin) + std::ptrdiff_t(i) * step);
+      };
+      std::array<std::ptrdiff_t, 4> ss{}, ds{};
+      std::size_t stride = 1;
+      for (std::size_t a = source_rank; a-- > 0;) {
+        ss[a] = std::ptrdiff_t(stride) * step;
+        stride *= source_shape[a];
+      }
+      stride = 1;
+      for (std::size_t a = destination_rank; a-- > 0;) {
+        ds[a] = -3 * std::ptrdiff_t(stride);
+        stride *= destination_shape[a];
+      }
+      for (std::size_t i = 0; i < source_size; ++i) {
+        source[i] =
+            scalar(double(int(i % 13) - 6) / 32, double(int(i % 7) - 3) / 64);
+        direction[i] =
+            scalar(double(int(i % 11) - 5) / 128, double(int(i % 5) - 2) / 64);
+      }
+      const auto expand = [&](const auto& raw, bool packed) {
+        std::array<T, 256> dense{};
+        if (!packed) {
+          for (std::size_t i = 0; i < nd; ++i) {
+            dense[i] =
+                conjugated ? conjugate(raw[address(i)]) : raw[address(i)];
+          }
+        } else {
+          for (std::size_t i = 0; i < nc; ++i) {
+            const auto value =
+                conjugated ? conjugate(raw[address(i)]) : raw[address(i)];
+            for (std::size_t p = 0; p < np; ++p) {
+              Index x{};
+              for (std::size_t a = 0; a < 4; ++a) {
+                x[a] = representatives[i][permutations[p][a]];
+              }
+              dense[linear(x)] = signs[p] == 1 ? value : -value;
+            }
+          }
+        }
+        return dense;
+      };
+      if (transfer == 1 && !none) {
+        const auto dense = expand(source, true);
+        for (std::size_t i = 0; i < nd; ++i) {
+          source[address(i)] = layout == 2  ? T{}
+                               : conjugated ? conjugate(dense[i])
+                                            : dense[i];
+        }
+      }
+      const auto oracle = [&](const auto& raw) {
+        const auto dense = expand(raw, source_packed);
+        std::array<T, 256> result{};
+        for (std::size_t i = 0; i < destination_count; ++i) {
+          const auto index =
+              destination_packed ? representatives[i] : dense_indices[i];
+          if (mode == SymmetryConversion::kCopy) {
+            result[i] = dense[linear(index)];
+          } else {
+            const auto group = destination_packed ? np : 1UZ;
+            for (std::size_t p = 0; p < group; ++p) {
+              Index x{};
+              for (std::size_t a = 0; a < 4; ++a) {
+                x[a] = index[permutations[p][a]];
+              }
+              result[i] += signs[p] == 1 ? dense[linear(x)] : -dense[linear(x)];
+            }
+            if (mode == SymmetryConversion::kProject) {
+              result[i] /= ArrayReal<T>(group);
+            }
+          }
+        }
+        return result;
+      };
+      const auto src = SymmetryView<const T>::Trusted(
+          NDArray<const T>(std::span(source).first(source_size),
+                           std::span(source_shape).first(source_rank),
+                           std::span(ss).first(source_rank), origin,
+                           conjugated),
+          std::span(spaces).first(rank), source_symmetry,
+          source_packed ? packed_layout : SymmetryLayout::kDense);
+      const auto dst = SymmetryView<T>::Trusted(
+          NDArray<T>(std::span(destination).first(destination_size),
+                     std::span(destination_shape).first(destination_rank),
+                     std::span(ds).first(destination_rank), dest_origin),
+          std::span(spaces).first(rank), destination_symmetry,
+          destination_packed ? packed_layout : SymmetryLayout::kDense);
+      const auto expected_value = oracle(source),
+                 expected_direction = oracle(direction);
+      destination.fill(scalar(9, -2));
+      adjoint.fill(scalar(.25, -.125));
+      for (std::size_t i = 0; i < destination_count; ++i) {
+        seed[i] =
+            scalar(double(int(i % 9) - 4) / 64, double(int(i % 7) - 3) / 32);
+      }
+      ConvertSymmetryInto(src, dst, mode);
+      ConvertSymmetryJvpInto(src, dst.AsConst(),
+                             std::span(direction).first(source_size),
+                             std::span(tangent).first(destination_count), mode);
+      ConvertSymmetryVjpInto(src, dst.AsConst(),
+                             std::span<const T>(seed).first(destination_count),
+                             std::span(adjoint).first(source_size), mode);
+      double lhs = 0, rhs = 0;
+      for (std::size_t i = 0; i < destination_count; ++i) {
+        const auto error = double(
+            std::abs(destination[dest_origin - 3 * i] - expected_value[i]));
+        worst_value = std::max(worst_value, error);
+        EXPECT_LT(error, kTolerance);
+        EXPECT_NEAR(std::abs(tangent[i] - expected_direction[i]), 0,
+                    kTolerance);
+        lhs += std::real(conjugate(seed[i]) * tangent[i]);
+      }
+      std::array<T, 1024> basis{};
+      for (std::size_t k = 0; k < source_size; ++k) {
+        T expected{};
+        for (int part = 0; part < (kComplex ? 2 : 1); ++part) {
+          const T unit = part ? scalar(0, 1) : T{1};
+          basis[k] = unit;
+          const auto response = oracle(basis);
+          double component = 0;
+          for (std::size_t i = 0; i < destination_count; ++i) {
+            component += std::real(conjugate(seed[i]) * response[i]);
+          }
+          expected += unit * ArrayReal<T>(component);
+          basis[k] = T{};
+        }
+        const auto error =
+            double(std::abs(adjoint[k] - scalar(.25, -.125) - expected));
+        worst_ad = std::max(worst_ad, error);
+        EXPECT_LT(error, kTolerance);
+        rhs += std::real(conjugate(adjoint[k] - scalar(.25, -.125)) *
+                         direction[k]);
+      }
+      worst_dual = std::max(worst_dual, std::abs(lhs - rhs));
+      EXPECT_NEAR(lhs, rhs, kTolerance);
+      const auto saved_source = source;
+      const auto saved_destination = destination;
+      const auto saved_adjoint = adjoint;
+      const auto saved_seed = seed;
+      const auto saved_tangent = tangent;
+      if (destination_count) {
+        EXPECT_THROW(
+            ConvertSymmetryJvpInto(
+                src, dst.AsConst(), std::span(direction).first(source_size),
+                std::span(tangent).first(destination_count - 1), mode),
+            ArrayError);
+      }
+      EXPECT_THROW(ConvertSymmetryVjpInto(
+                       src, dst.AsConst(),
+                       std::span<const T>(seed).first(destination_count),
+                       std::span(adjoint).first(source_size - 1), mode),
+                   ArrayError);
+      EXPECT_THROW(ConvertSymmetryVjpInto(
+                       src, dst.AsConst(),
+                       std::span<const T>(seed).first(destination_count),
+                       std::span(source).first(source_size), mode),
+                   ArrayError);
+      EXPECT_EQ(source, saved_source);
+      EXPECT_EQ(destination, saved_destination);
+      EXPECT_EQ(adjoint, saved_adjoint);
+      EXPECT_EQ(seed, saved_seed);
+      EXPECT_EQ(tangent, saved_tangent);
+      ConvertSymmetryVjpInto(src, dst.AsConst(),
+                             std::span<const T>(seed).first(destination_count),
+                             std::span(adjoint).first(source_size), mode);
+      for (std::size_t k = 0; k < source_size; ++k) {
+        EXPECT_NEAR(std::abs(adjoint[k] - scalar(.25, -.125) -
+                             T{2} * (saved_adjoint[k] - scalar(.25, -.125))),
+                    0, kTolerance);
+      }
+    }
+  }
+  msg::println(
+      "symmetry transport bytes={} complex={} symmetry={} logical={} "
+      "canonical={} primal_abs={:.6e} basis_abs={:.6e} duality={:.6e}",
+      sizeof(T), kComplex, static_cast<unsigned>(symmetry), nd, nc, worst_value,
+      worst_ad, worst_dual);
+}
+
+TEST(SymmetryArray, ComplexIndependentCoordinatesAndLinearPullbacks) {
+  for (std::size_t n : {0U, 1U, 2U, 3U, 4U}) {
+    CheckSymmetryTransport<double>(ArraySymmetry::kSymmetricPair, {n, n, 1, 1},
+                                   2);
+    CheckSymmetryTransport<std::complex<double>>(
+        ArraySymmetry::kAntisymmetricPair, {n, n, 1, 1}, 2);
+  }
+  CheckSymmetryTransport<float>(ArraySymmetry::kJointExchange, {2, 2, 3, 3}, 4);
+  CheckSymmetryTransport<std::complex<float>>(
+      ArraySymmetry::kAntisymmetricPairs, {3, 3, 2, 2}, 4);
+  CheckSymmetryTransport<double>(ArraySymmetry::kAntisymmetricPairs,
+                                 {3, 3, 4, 4}, 4);
+  CheckSymmetryTransport<std::complex<double>>(ArraySymmetry::kSymmetricPairs,
+                                               {2, 2, 3, 3}, 4);
+  CheckSymmetryTransport<std::complex<double>>(ArraySymmetry::kJointExchange,
+                                               {2, 2, 3, 3}, 4);
+  CheckSymmetryTransport<std::complex<double>>(ArraySymmetry::kNone,
+                                               {2, 3, 3, 2}, 4);
+  CheckSymmetryTransport<double>(ArraySymmetry::kCoulomb, {3, 3, 3, 3}, 4);
+  const IndexSpace o{1, 1, 2}, v{2, 1, 2};
+  const std::array spaces{o, o, v, v};
+  std::array<double, 1> packed{1}, packed_bar{}, one{1};
+  std::array<double, 16> dense{}, sign_seed{}, dense_bar{}, normalized{};
+  const auto p = SymmetryView<const double>::Trusted(
+      NDArray<const double, 2>(packed, {1, 1}), spaces,
+      ArraySymmetry::kAntisymmetricPairs, SymmetryLayout::kPairs);
+  const auto d =
+      SymmetryView<double>::Trusted(NDArray<double, 4>(dense, {2, 2, 2, 2}),
+                                    spaces, ArraySymmetry::kAntisymmetricPairs);
+  const SymmetryView<double> flat(NDArray<double, 4>(dense, {2, 2, 2, 2}),
+                                  spaces);
+  ConvertSymmetryInto(p, flat);
+  std::copy(dense.begin(), dense.end(), sign_seed.begin());
+  ConvertSymmetryVjpInto(p, flat.AsConst(), sign_seed, packed_bar);
+  EXPECT_EQ(packed_bar[0], 4);
+  ConvertSymmetryVjpInto(d.AsConst(), p, one, dense_bar);
+  EXPECT_EQ(dense_bar[10], 1);
+  EXPECT_EQ(dense_bar[5], 0);
+  EXPECT_EQ(dense_bar[6], 0);
+  EXPECT_EQ(dense_bar[9], 0);
+  const SymmetryView<const double> raw(
+      NDArray<const double, 4>(dense, {2, 2, 2, 2}), spaces);
+  ConvertSymmetryVjpInto(raw, p, one, normalized, SymmetryConversion::kProject);
+  EXPECT_EQ(normalized[10], .25);
+  EXPECT_EQ(normalized[5], .25);
+  EXPECT_EQ(normalized[6], -.25);
+  EXPECT_EQ(normalized[9], -.25);
+  std::array<double, 1> tangent{17};
+  const auto saved_dense_bar = dense_bar;
+  EXPECT_THROW(ConvertSymmetryJvpInto(raw, p, dense, tangent), ArrayError);
+  EXPECT_THROW(ConvertSymmetryVjpInto(raw, p, one, dense_bar), ArrayError);
+  EXPECT_THROW(ConvertSymmetryJvpInto(raw, p, dense, tangent,
+                                      static_cast<SymmetryConversion>(99)),
+               ArrayError);
+  EXPECT_THROW(ConvertSymmetryVjpInto(raw, p, one, dense_bar,
+                                      static_cast<SymmetryConversion>(99)),
+               ArrayError);
+  const std::array other_spaces{o, o, IndexSpace{8, 1, 2}, IndexSpace{8, 1, 2}};
+  const auto other_domain = SymmetryView<const double>::Trusted(
+      NDArray<const double, 2>(packed, {1, 1}), other_spaces,
+      ArraySymmetry::kAntisymmetricPairs, SymmetryLayout::kPairs);
+  EXPECT_THROW(ConvertSymmetryJvpInto(raw, other_domain, dense, tangent,
+                                      SymmetryConversion::kProject),
+               ArrayError);
+  EXPECT_THROW(ConvertSymmetryVjpInto(raw, other_domain, one, dense_bar,
+                                      SymmetryConversion::kProject),
+               ArrayError);
+  EXPECT_EQ(tangent[0], 17);
+  EXPECT_EQ(dense_bar, saved_dense_bar);
+  std::array<Complex, 6> complex_values{};
+  const std::array pair_spaces{o, o};
+  EXPECT_THROW(
+      (SymmetryView<Complex>::Trusted(
+          NDArray<Complex, 1>(complex_values, {6}), std::array{o, o, o, o},
+          ArraySymmetry::kCoulomb, SymmetryLayout::kPairTriangle)),
+      ArrayError);
+#if defined(_OPENMP)
+  std::array<std::array<double, 16>, 2> worker_tangent{};
+  std::array<std::array<double, 1>, 2> worker_direction{{{.25}, {.5}}},
+      worker_bar{};
+  std::array<int, 2> team_sizes{};
+#pragma omp parallel for num_threads(2)
+  for (int worker = 0; worker < 2; ++worker) {
+    team_sizes[worker] = omp_get_num_threads();
+    ConvertSymmetryJvpInto(p, flat.AsConst(), worker_direction[worker],
+                           worker_tangent[worker]);
+    ConvertSymmetryVjpInto(p, flat.AsConst(), sign_seed, worker_bar[worker]);
+  }
+  for (std::size_t worker = 0; worker < 2; ++worker) {
+    EXPECT_EQ(team_sizes[worker], 2);
+    EXPECT_EQ(worker_bar[worker][0], 4);
+    for (std::size_t k = 0; k < 16; ++k) {
+      EXPECT_EQ(worker_tangent[worker][k],
+                worker_direction[worker][0] * sign_seed[k]);
+    }
+  }
+#endif
+  const IndexSpace unit{9, 1, 1};
+  std::array<Complex, 1> infinite{
+      Complex(std::numeric_limits<double>::infinity(), 0)},
+      infinite_tangent{}, infinite_bar{}, infinite_output{};
+  const auto scalar_source = SymmetryView<const Complex>::Trusted(
+      NDArray<const Complex, 1>(infinite, {1}), std::array{unit, unit},
+      ArraySymmetry::kSymmetricPair, SymmetryLayout::kPairs);
+  const auto scalar_output = SymmetryView<const Complex>::Trusted(
+      NDArray<const Complex, 1>(infinite_output, {1}), std::array{unit, unit},
+      ArraySymmetry::kSymmetricPair, SymmetryLayout::kPairs);
+  ConvertSymmetryJvpInto(scalar_source, scalar_output, infinite,
+                         infinite_tangent);
+  ConvertSymmetryVjpInto(scalar_source, scalar_output, infinite, infinite_bar);
+  EXPECT_EQ(infinite_tangent[0], infinite[0]);
+  EXPECT_EQ(infinite_bar[0], infinite[0]);
+  auto alias = SymmetryView<double>::Trusted(
+      NDArray<double, 1>(packed, {3}, {0}), pair_spaces,
+      ArraySymmetry::kSymmetricPair, SymmetryLayout::kPairs);
+  EXPECT_THROW(alias.Canonical(std::array<std::size_t, 2>{1, 0}), ArrayError);
 }
 
 TEST(SymmetryEinsum, SameSpinLadderDirectAndMultiPanelHaveFullSumCoefficient) {
@@ -687,6 +1589,94 @@ TEST(SymmetryEinsum, SameSpinLadderDirectAndMultiPanelHaveFullSumCoefficient) {
     expected += t[k] * w[k];
   }
   EXPECT_NEAR(result[0], expected, 1e-11);
+}
+
+TEST(SymmetryEinsum, ComplexSameSpinLadderUsesTransposeAndBoundedPanels) {
+  using C = std::complex<double>;
+  constexpr IndexSpace o{1, 1, 3}, v{2, 1, 3};
+  const std::array td{o, o, v, v}, wd{v, v, v, v};
+  std::array<C, 9> t{}, w{}, reversed_t{}, reversed_w{}, result{}, other{};
+  for (std::size_t k = 0; k < 9; ++k) {
+    t[k] = C(.1 * double(k + 1), -.03 * double(k + 2));
+    w[k] = C(.04 * double(k + 3), .02 * double(k + 1));
+    reversed_t[8 - k] = std::conj(t[k]);
+    reversed_w[8 - k] = std::conj(w[k]);
+  }
+  const auto a = SymmetryView<const C>::Trusted(
+      NDArray<const C, 2>(t, {3, 3}), td, ArraySymmetry::kAntisymmetricPairs,
+      SymmetryLayout::kPairs);
+  const auto b = SymmetryView<const C>::Trusted(
+      NDArray<const C, 2>(w, {3, 3}), wd, ArraySymmetry::kAntisymmetricPairs,
+      SymmetryLayout::kPairs);
+  const auto ar = SymmetryView<const C>::Trusted(
+      NDArray<const C, 2>(reversed_t, {3, 3}, {-3, -1}, 8, true), td,
+      ArraySymmetry::kAntisymmetricPairs, SymmetryLayout::kPairs);
+  const auto br = SymmetryView<const C>::Trusted(
+      NDArray<const C, 2>(reversed_w, {3, 3}, {-3, -1}, 8, true), wd,
+      ArraySymmetry::kAntisymmetricPairs, SymmetryLayout::kPairs);
+  const auto c = SymmetryView<C>::Trusted(NDArray<C, 2>(result, {3, 3}), td,
+                                          ArraySymmetry::kAntisymmetricPairs,
+                                          SymmetryLayout::kPairs);
+  const auto cr = SymmetryView<C>::Trusted(
+      NDArray<C, 2>(other, {3, 3}, {-3, 1}, 6), td,
+      ArraySymmetry::kAntisymmetricPairs, SymmetryLayout::kPairs);
+  const SymmetryEinsumPlan<C> direct("ijcd,abcd->ijab", a, b, c, {}, 0);
+  const SymmetryEinsumPlan<C> panels("ijcd,abcd->ijab", ar, br, cr, {}, 192);
+  EXPECT_THROW((SymmetryEinsumPlan<C>("ijcd,abcd->ijab", ar, br, cr, {}, 64)),
+               ArrayError);
+  ASSERT_TRUE(direct.Direct());
+  ASSERT_FALSE(panels.Direct());
+  EXPECT_LT(panels.PanelShape()[2], 3);
+  EXPECT_LE(panels.WorkspaceBytes(), 192);
+  auto scratch =
+      Buffer<C>::Create(SystemAllocator(), panels.WorkspaceElements()).Value();
+  result.fill(C(std::numeric_limits<double>::quiet_NaN(), 0));
+  other.fill(C(7, 1));
+  direct.Execute(a, b, c, {}, C{.5});
+  const C beta(-.2, .03);
+  panels.Execute(ar, br, cr, scratch.Span(), C{.5}, beta);
+  const auto read = [](const auto& data, std::size_t i, std::size_t j,
+                       std::size_t a, std::size_t b) -> C {
+    if (i == j || a == b) {
+      return {};
+    }
+    const int sign = ((i < j) != (a < b)) ? -1 : 1;
+    if (i < j) {
+      std::swap(i, j);
+    }
+    if (a < b) {
+      std::swap(a, b);
+    }
+    std::size_t left = 0, right = 0;
+    for (std::size_t p = 0; p < i; ++p) {
+      left += p;
+    }
+    for (std::size_t p = 0; p < a; ++p) {
+      right += p;
+    }
+    return double(sign) * data[(left + j) * 3 + right + b];
+  };
+  for (std::size_t i = 0; i < 3; ++i) {
+    for (std::size_t j = 0; j < 3; ++j) {
+      for (std::size_t a = 0; a < 3; ++a) {
+        for (std::size_t b = 0; b < 3; ++b) {
+          C expected{};
+          for (std::size_t x = 0; x < 3; ++x) {
+            for (std::size_t y = 0; y < 3; ++y) {
+              expected += .5 * read(t, i, j, x, y) * read(w, a, b, x, y);
+            }
+          }
+          EXPECT_NEAR(std::abs(c.Read(std::array{i, j, a, b}) - expected), 0,
+                      1e-12);
+          if (i > j && a > b) {
+            EXPECT_NEAR(std::abs(cr.Read(std::array{i, j, a, b}) - expected -
+                                 beta * C(7, 1)),
+                        0, 1e-12);
+          }
+        }
+      }
+    }
+  }
 }
 
 TEST(SymmetryEinsum, CoulombFoldsArbitraryDensityAndExchangeKeepsSplitPairs) {
