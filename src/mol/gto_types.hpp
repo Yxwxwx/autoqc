@@ -342,6 +342,11 @@ class GtoPlan {
   // Overwrites caller-owned local contiguous row-major output; no MPI or I/O.
   void Into(MoleView molecule, NDArray<double> output,
             Allocator worker_allocator, ExecutionContext& context) const;
+  // Real s4 only. Partition the shell work and zero the unowned output.
+  // Summing all partitions reconstructs the full tensor. No MPI calls here.
+  void Into(MoleView molecule, NDArray<double> output,
+            Allocator worker_allocator, ExecutionContext& context,
+            std::size_t partition, std::size_t partitions) const;
   void Into(MoleView molecule, NDArray<std::complex<double>> output,
             Allocator worker_allocator, ExecutionContext& context) const;
   std::size_t MetadataBytes() const {
@@ -394,7 +399,8 @@ class GtoPlan {
   Block Quartet(std::size_t bra, std::size_t ket) const;
   template <class T>
   void Compute(MoleView molecule, NDArray<T> output, Allocator worker_allocator,
-               ExecutionContext& context) const;
+               ExecutionContext& context, std::size_t partition = 0,
+               std::size_t partitions = 1) const;
   void RequireInputs(std::span<const MoleView> inputs) const;
   GtoRequest request_;
   Buffer<Block> blocks_;

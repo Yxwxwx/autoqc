@@ -923,6 +923,19 @@ TEST(SOSCF, FixedChartCoefficientPullbacksMatchIndependentProducts) {
               std::real(ArrayConjugate(direction[0]) * radial) * radial;
       EXPECT_NEAR(std::abs(bar[0] - expected), 0, 1e-12);
     }
+    point[0] = direction[0] = T{};
+    const NDArray<const T, 2> identity(base, {2, 2});
+    const NDArray<const T, 1> origin(point, {1});
+    std::array<T, 4> output{T{1}, T{1}, T{1}, T{1}};
+    chart.RotateJvpInto(identity, origin, direction,
+                        NDArray<T, 2>(output, {2, 2}), scratch);
+    EXPECT_EQ(output, (std::array<T, 4>{}));
+    const std::array<T, 4> mixed_seed{T{}, T{}, T{.07}, T{}};
+    bar[0] = T{};
+    chart.RotateVjpJvpInto(
+        identity, origin, direction, NDArray<const T, 2>(seed, {2, 2}),
+        NDArray<const T, 2>(mixed_seed, {2, 2}), bar, scratch);
+    EXPECT_EQ(bar[0], T{.07});
   };
   large.template operator()<double>();
   large.template operator()<std::complex<double>>();

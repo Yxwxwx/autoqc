@@ -376,21 +376,28 @@ static int OracleAction(std::span<const std::size_t> occupations,
 }
 
 static void CheckColexAcrossWordsAndElectronLimits() {
+  using Word = CIDeterminantSpace::Word;
   const auto resources = AcquireDefaultResources();
-  for (const auto electrons : {0, 1, 2, 65, 66}) {
-    const CIDeterminantSpace space(66, electrons, resources->GetAllocator(),
-                                   100000);
-    const std::array<std::size_t, 5> dimensions{1, 66, 2145, 66, 1};
-    const auto index = electrons < 3 ? electrons : electrons - 62;
-    EXPECT_EQ(space.Dimension(), dimensions[index]);
-    std::array<CIDeterminantSpace::Word, 2> bits{};
-    for (std::size_t i = 0; i < space.Dimension(); ++i) {
-      space.UnrankInto(i, bits);
-      EXPECT_EQ(space.Rank(bits), i);
-    }
-    if (electrons == 2) {
-      EXPECT_EQ(bits[0], 0);
-      EXPECT_EQ(bits[1], 3);
+  for (const auto modes : {63UZ, 64UZ, 66UZ}) {
+    for (const auto electrons : {0UZ, 1UZ, 2UZ, modes - 2, modes - 1, modes}) {
+      const CIDeterminantSpace space(modes, electrons,
+                                     resources->GetAllocator(), 100000);
+      const auto minority = std::min(electrons, modes - electrons);
+      const std::array<std::size_t, 3> dimensions{1, modes,
+                                                  modes * (modes - 1) / 2};
+      EXPECT_EQ(space.Dimension(), dimensions[minority]);
+      std::array<Word, 2> storage{};
+      const auto bits =
+          std::span(storage).first(CIDeterminantSpace::Words(modes));
+      for (std::size_t i = 0; i < space.Dimension(); ++i) {
+        space.UnrankInto(i, bits);
+        EXPECT_EQ(space.Rank(bits), i);
+      }
+      if (electrons == 2) {
+        const auto tail = modes <= 64 ? Word{3} << (modes - 2) : Word{0};
+        EXPECT_EQ(storage[0], tail);
+        EXPECT_EQ(storage[1], modes <= 64 ? 0U : 3U);
+      }
     }
   }
   EXPECT_ANY_THROW((void)CIDeterminantSpace::Dimension(100, 50));
@@ -1121,17 +1128,44 @@ static void CheckAbelianDoubleGroupCompactAddresses() {
   EXPECT_EQ(bits[0], 0b101);
   EXPECT_EQ(two.Rank(0, bits), 1);
 
+  using Word = CIDeterminantSpace::Word;
   std::array<std::uint16_t, 66> labels{};
-  labels[65] = 2;
-  const CIAbelianDeterminantSpace<Group> one(labels, 1, SystemAllocator(),
-                                             8192);
-  EXPECT_EQ(one.Dimension(0), 65);
-  EXPECT_EQ(one.Dimension(2), 1);
-  std::array<CIDeterminantSpace::Word, 2> across{};
-  one.UnrankInto(2, 0, across);
-  EXPECT_EQ(across[0], 0);
-  EXPECT_EQ(across[1], 2);
-  EXPECT_EQ(one.Rank(2, across), 0);
+  for (auto p = 0UZ; p < labels.size(); ++p) {
+    labels[p] = p % Group::kIrrepCount;
+  }
+  for (const auto orbitals : {63UZ, 64UZ, 66UZ}) {
+    const auto active = std::span(labels).first(orbitals);
+    for (const auto electrons :
+         {0UZ, 1UZ, 2UZ, orbitals - 2, orbitals - 1, orbitals}) {
+      const auto allocator = SystemAllocator();
+      const CIDeterminantSpace full(orbitals, electrons, allocator, 8192);
+      const CIAbelianDeterminantSpace<Group> abelian(active, electrons,
+                                                     allocator, 8192);
+      std::array<std::size_t, Group::kIrrepCount> counts{};
+      std::array<Word, 2> first{}, second{};
+      const auto words = CIDeterminantSpace::Words(orbitals);
+      auto input = std::span(first).first(words);
+      auto roundtrip = std::span(second).first(words);
+      for (auto row = 0UZ; row < full.Dimension(); ++row) {
+        full.UnrankInto(row, input);
+        auto irrep = Group::kIdentity;
+        for (auto p = 0UZ; p < orbitals; ++p) {
+          if ((input[p / CIDeterminantSpace::kWordBits] >>
+               (p % CIDeterminantSpace::kWordBits)) &
+              Word{1}) {
+            irrep = Group::Fuse(irrep, active[p])[0].irrep;
+          }
+        }
+        const auto expected = counts[irrep]++;
+        EXPECT_EQ(abelian.Rank(irrep, input), expected);
+        abelian.UnrankInto(irrep, expected, roundtrip);
+        EXPECT_EQ(first, second);
+      }
+      for (std::uint16_t irrep = 0; irrep < Group::kIrrepCount; ++irrep) {
+        EXPECT_EQ(abelian.Dimension(irrep), counts[irrep]);
+      }
+    }
+  }
 }
 
 template <class Group>
@@ -1457,13 +1491,20 @@ static void CheckSpatialAction(ExecutionContext& context) {
       spatial.electrons = full.electrons = n_alpha + n_beta;
       CIDeterminantOperator oracle(full, allocator, kLimit);
       const auto d = oracle.Space().Dimension();
-      std::array<T, 100> basis_data{}, ref_data{};
+      std::array<T, 100> basis_data{}, ref_data{}, direct_data{};
       const auto basis = ArrayColumnMatrix(std::span<T>(basis_data), d, d);
       const auto ref = ArrayColumnMatrix(std::span<T>(ref_data), d, d);
+      const auto direct = ArrayColumnMatrix(std::span<T>(direct_data), d, d);
       for (std::size_t i = 0; i < d; ++i) {
         basis.At({i, i}) = 1;
       }
       oracle.ApplyBlock(basis.AsConst(), ref);
+      CIDeterminantOperator<T, Spatial> spatial_direct(spatial, allocator,
+                                                       kLimit);
+      spatial_direct.ApplyBlock(basis.AsConst(), direct);
+      for (std::size_t i = 0; i < direct.Size(); ++i) {
+        EXPECT_LT(std::abs(direct_data[i] - ref_data[i]), 2e-14);
+      }
       std::size_t total = 0;
       unsigned membership = 0;
       for (std::uint16_t irrep = 0; irrep < Group::kIrrepCount; ++irrep) {

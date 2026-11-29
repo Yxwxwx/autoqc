@@ -31,6 +31,17 @@ transform the active ERIs with the libcint shell provider. The root's
 active integrals are broadcast to the ranks of the execution context.
 The four-component preparation accepts positive-energy orbitals.
 
+For a symmetry-adapted RHF or ROHF reference,
+`WithHamiltonian<SymmetrySpec<Group>>(context, callback, trial)` prepares
+integrals in the certified point group. Pass the same `Group` used for
+the reference. Forbidden entries within the integral roundoff tolerance
+are set to exact zero, and a larger violation fails validation. The
+callback can prepare several CSF/STP symmetry sectors from this same
+Hamiltonian and evaluate their transition densities. Pass the final
+`CITrialOrbitals` from MCSCF to use its accepted orbital frame. Omitting
+the symmetry template argument retains the ordinary unfiltered integral
+interface.
+
 `DMRGSolver` uses block2's native C++ API and `block2::ElemOpTypes`.
 `DMRGSolver<>` defaults to `SU2` with spatial restricted integrals.
 Use `DMRGOptions::twice_spin` to select the active total spin `2S`
@@ -47,9 +58,10 @@ complex spinor integrals (SGFCPX). Native block2 classes partition the terms
 across MPI ranks and build the MPO with `FastBipartite` in every mode.
 The spinor solver uses
 native complex density matrices for bond truncation and the native
-two-site density calculation. The block2 orbital irrep
-labels are the identity. The HF model can use ordinary or double-group
-symmetry when obtaining the orbitals and integrals.
+two-site density calculation. `DMRGSector` accepts ordinary point-group
+orbital labels for `SU2` and `SZ` and optional root weights within one sector.
+The spinor solver uses the identity sector. The HF model can use
+double-group symmetry when obtaining the spinors and integrals.
 [block2 Hamiltonian tutorial](https://block2.readthedocs.io/en/latest/tutorial/qc-hamiltonians.html)
 
 `DMRGOptions::bond_dimensions`, `noises`, and `davidson_thresholds`

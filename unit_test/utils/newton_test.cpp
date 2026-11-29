@@ -19,6 +19,82 @@
 
 namespace autoqc {
 
+TEST(Newton, DirectBFGSMatchesDenseUpdatesInRealGeometry) {
+  using T = std::complex<double>;
+  const NDArraySpace<T, double> space(2);
+  const auto apply = [](const std::array<double, 16>& matrix,
+                        const std::array<T, 2>& input) {
+    const std::array real{input[0].real(), input[0].imag(), input[1].real(),
+                          input[1].imag()};
+    std::array<double, 4> output{};
+    for (auto i = 0UZ; i < 4; ++i) {
+      for (auto j = 0UZ; j < 4; ++j) {
+        output[i] += matrix[4 * i + j] * real[j];
+      }
+    }
+    return std::array{T(output[0], output[1]), T(output[2], output[3])};
+  };
+  const auto view = [](const auto& data) {
+    return NDArray<const T, 1>(data, {2});
+  };
+  const auto write = [](auto& data) { return NDArray<T, 1>(data, {2}); };
+  constexpr std::array base{2., .1, .0, .2, .1, -.8, .2, .5,
+                            .0, .2, 4., .3, .2, .5,  .3, 3.};
+  constexpr std::array steps{std::array{T(.0, .4), T(.04, .02)},
+                             std::array{T(.2, .1), T(-.3, .2)}};
+  constexpr std::array differences{std::array{T(.25, .3), T(.4, .7)},
+                                   std::array{T(.9, .4), T(-.2, .3)}};
+  std::array<BFGSHessianScales, 2> corrections{};
+  std::array<std::array<T, 2>, 2> images{};
+  const auto accumulate = [&](auto q, auto bq, std::size_t count) {
+    for (auto i = 0UZ; i < count; ++i) {
+      AddBFGSHessianUpdateInto(space, q, view(differences[i]), view(images[i]),
+                               corrections[i], bq);
+    }
+  };
+  auto dense = base;
+  for (auto i = 0UZ; i < steps.size(); ++i) {
+    auto& image = images[i];
+    image = apply(base, steps[i]);
+    accumulate(view(steps[i]), write(image), i);
+    const auto update = PrepareBFGSHessianUpdate(
+        space, view(steps[i]), view(differences[i]), view(image));
+    ASSERT_TRUE(update);
+    corrections[i] = *update;
+    const auto& [sa, sb] = steps[i];
+    const auto& [ya, yb] = differences[i];
+    const auto& [ba, bb] = image;
+    const std::array s{sa.real(), sa.imag(), sb.real(), sb.imag()};
+    const std::array y{ya.real(), ya.imag(), yb.real(), yb.imag()};
+    const std::array bs{ba.real(), ba.imag(), bb.real(), bb.imag()};
+    double sy = 0., sbp = 0.;
+    for (auto j = 0UZ; j < s.size(); ++j) {
+      sy += s[j] * y[j];
+      sbp += s[j] * bs[j];
+    }
+    for (auto j = 0UZ; j < s.size(); ++j) {
+      for (auto k = 0UZ; k < s.size(); ++k) {
+        dense[4 * j + k] += y[j] * y[k] / sy - bs[j] * bs[k] / sbp;
+      }
+    }
+    auto secant = image;
+    AddBFGSHessianUpdateInto(space, view(steps[i]), view(differences[i]),
+                             view(image), *update, write(secant));
+    for (auto j = 0UZ; j < secant.size(); ++j) {
+      EXPECT_NEAR(std::abs(secant[j] - differences[i][j]), 0., 1e-14);
+    }
+  }
+  const std::array q{T(.2, -.5), T(.3, .4)};
+  auto value = apply(base, q);
+  accumulate(view(q), write(value), corrections.size());
+  const auto expected = apply(dense, q);
+  for (auto i = 0UZ; i < value.size(); ++i) {
+    EXPECT_NEAR(std::abs(value[i] - expected[i]), 0., 1e-14);
+  }
+  const std::array<T, 2> zero{};
+  EXPECT_FALSE(PrepareBFGSHessianUpdate(space, view(zero), view(q), view(q)));
+}
+
 TEST(Newton, CoiterativeAHRejectsInvalidImagesAndPreservesOutputs) {
   NDArraySpace<double, double> space(2);
   const auto plan = CoiterativeAHWorkspace(space, 2);
@@ -63,6 +139,133 @@ TEST(Newton, CoiterativeAHRejectsInvalidImagesAndPreservesOutputs) {
   EXPECT_EQ(subspace.Step(view(g), view(p), view(hp), view(r)).status,
             SolverStatus::kBreakdown);
   EXPECT_EQ(p, (std::array{7., 7.}));
+}
+
+TEST(Newton, CoiterativeAHAdjustsDirectionForTrustRadius) {
+  const NDArraySpace<double, double> space(2);
+  const auto hessian = [](auto x, auto y) {
+    y.At({0}) = -x.At({0});
+    y.At({1}) = 4. * x.At({1});
+  };
+  const auto view = [](auto& x) { return NDArray<double, 1>(x, {2}); };
+  constexpr double radius = .18;
+  std::array<double, 2> qr_step{};
+  for (const auto driver : {EighDriver::kQr, EighDriver::kDivideConquer}) {
+    const auto plan =
+        CoiterativeAHWorkspace(space, 2, kMaxAllocation, true, driver);
+    auto backing = plan.Allocate(SystemAllocator());
+    ASSERT_TRUE(backing);
+    SolverWorkspace work(plan, space, backing.Value().Span());
+    CoiterativeAHSubspace subspace(space, work, 2, driver);
+    std::array q{1., 0.}, g{.1, .3}, p{0., 0.}, hp{0., 0.}, r{0., 0.};
+    ASSERT_EQ(subspace.Expand(view(q), hessian).rank, 1U);
+    q = {0., 1.};
+    ASSERT_EQ(subspace.Expand(view(q), hessian).rank, 1U);
+    const auto full = subspace.Step(view(g), view(p), view(hp), view(r));
+    ASSERT_TRUE(full.output_valid);
+    const auto unscaled = p;
+    const auto bounded =
+        subspace.Step(view(g), view(p), view(hp), view(r), 1e-10, radius);
+    ASSERT_TRUE(bounded.output_valid);
+    EXPECT_LE(bounded.norm, radius + 1e-14);
+    EXPECT_NEAR(bounded.norm, radius, 1e-6);
+    EXPECT_LT(bounded.eigenvalue, -1.);
+    EXPECT_LT(bounded.equation_residual, 1e-12);
+    EXPECT_LT(p[0] * g[0] + p[1] * g[1], 0.);
+    EXPECT_GT(std::abs(unscaled[0] * p[1] - unscaled[1] * p[0]), .01);
+    if (driver == EighDriver::kQr) {
+      qr_step = p;
+    } else {
+      EXPECT_NEAR(p[0], qr_step[0], 1e-6);
+      EXPECT_NEAR(p[1], qr_step[1], 1e-6);
+    }
+  }
+}
+
+TEST(Newton, CoiterativeAHComplexCoordinateImages) {
+  using T = std::complex<double>;
+  const NDArraySpace<T, double> space(2);
+  const auto plan = CoiterativeAHWorkspace(space, 4);
+  auto backing = plan.Allocate(SystemAllocator());
+  ASSERT_TRUE(backing);
+  SolverWorkspace work(plan, space, backing.Value().Span());
+  CoiterativeAHSubspace subspace(space, work, 4);
+  const auto view = [](auto& x) { return NDArray<T, 1>(x, {2}); };
+  std::array<T, 2> axis{}, g{T(.5, -.4), T(-.3, .2)}, step{}, image{}, r{};
+  const auto basis = [&](std::size_t j) {
+    axis = {};
+    axis[j % 2] = j < 2 ? T(1., 0.) : T(0., 1.);
+    return view(axis);
+  };
+  const auto hessian = [](auto x, auto y) {
+    const auto u = x.At({0}), v = x.At({1});
+    y.At({0}) = {1.5 * u.real() + .3 * v.real() - .2 * u.imag(),
+                 -.2 * u.real() + 1.7 * u.imag() + .16 * v.imag()};
+    y.At({1}) = {.3 * u.real() + 2.2 * v.real() + .4 * v.imag(),
+                 .4 * v.real() + .16 * u.imag() + 2.8 * v.imag()};
+  };
+  for (auto j = 0UZ; j < 4; ++j) {
+    ASSERT_EQ(subspace.Expand(basis(j), hessian).rank, 1U);
+  }
+  const auto solve = [&] {
+    return subspace.Step(view(g), view(step), view(image), view(r), 1e-10, .08);
+  };
+  ASSERT_TRUE(solve().output_valid);
+  const auto expected = step, expected_image = image, expected_residual = r;
+  subspace.Reset();
+  EXPECT_FALSE(subspace.SetCoordinateImages([](auto, auto) { return false; }));
+  EXPECT_EQ(subspace.Columns(), 0U);
+  ASSERT_TRUE(subspace.SetCoordinateImages([](auto, auto) {}));
+  EXPECT_EQ(solve().status, SolverStatus::kNonfinite);
+  subspace.Reset();
+  ASSERT_TRUE(subspace.SetCoordinateImages(
+      [&](auto j, auto output) { hessian(basis(j), output); }));
+  ASSERT_TRUE(solve().output_valid);
+  for (auto i = 0UZ; i < 2; ++i) {
+    EXPECT_LT(std::abs(step[i] - expected[i]), 1e-13);
+    EXPECT_LT(std::abs(image[i] - expected_image[i]), 1e-13);
+    EXPECT_LT(std::abs(r[i] - expected_residual[i]), 1e-13);
+  }
+}
+
+TEST(Newton, CoiterativeAHProjectsReferenceIntoDegenerateLowestSpace) {
+  const NDArraySpace<double, double> space(2);
+  const auto plan = CoiterativeAHWorkspace(space, 2);
+  auto backing = plan.Allocate(SystemAllocator());
+  ASSERT_TRUE(backing);
+  SolverWorkspace work(plan, space, backing.Value().Span());
+  CoiterativeAHSubspace subspace(space, work, 2);
+  const auto view = [](auto& x) { return NDArray<double, 1>(x, {2}); };
+  const std::array<double, 2> gradient{1., 0.};
+  const NDArray<const double, 1> g(gradient, {2});
+  std::array<double, 2> p{}, hp{}, residual{};
+  for (const auto angle : {0., .36}) {
+    for (const auto gap :
+         {0., 8 * std::numeric_limits<double>::epsilon(), .001}) {
+      subspace.Reset();
+      const auto hessian = [&](auto x, auto y) {
+        y.At({0}) = 0.;
+        y.At({1}) = -(1. + gap) * x.At({1});
+      };
+      const auto c = std::cos(angle), s = std::sin(angle);
+      std::array first{c, s}, second{-s, c};
+      ASSERT_EQ(subspace.Expand(view(first), hessian).rank, 1U);
+      ASSERT_EQ(subspace.Expand(view(second), hessian).rank, 1U);
+      p = {7., 7.};
+      const auto report = subspace.Step(g, view(p), view(hp), view(residual));
+      if (gap > 1e-4) {
+        EXPECT_EQ(report.status, SolverStatus::kBreakdown);
+        EXPECT_FALSE(report.output_valid);
+        EXPECT_EQ(p, (std::array{7., 7.}));
+      } else {
+        ASSERT_TRUE(report.output_valid);
+        EXPECT_NEAR(p[0], -1., 1e-13);
+        EXPECT_NEAR(p[1], 0., 1e-13);
+        EXPECT_NEAR(std::abs(report.reference), std::sqrt(.5), 1e-13);
+        EXPECT_LT(report.equation_residual, 1e-13);
+      }
+    }
+  }
 }
 
 // Explicit matrices are an independent oracle for the vector recurrence.

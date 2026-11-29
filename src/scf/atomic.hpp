@@ -606,6 +606,7 @@ SCFReport RunAtomicHFReference(
   using Plan = std::conditional_t<kDirac, RkbJKPlan, JKPlan<double>>;
   using Work =
       std::conditional_t<kDirac, RkbJKWorkspace, JKWorkspace<double, double>>;
+  auto local = context.Local(context.Policy());
   std::optional<Plan> plan;
   std::optional<Work> jk;
   Buffer<T> data;
@@ -625,13 +626,21 @@ SCFReport RunAtomicHFReference(
       plan.emplace(mol, request, algorithm, GtoSymmetry::kS8, allocator,
                    context, byte_limit);
     }
-    jk.emplace(*plan, 1, allocator);
+    if constexpr (kDirac) {
+      jk.emplace(
+          *plan, 1, allocator,
+          JKContractionPolicy(algorithm, GtoSymmetry::kS1, 1, context.Policy()),
+          &local);
+    } else {
+      jk.emplace(*plan, 1, allocator);
+    }
     data = GtoAllocate<T>(allocator, ArrayMultiply(2, square));
   }
   SCFWorkspace<T> workspace(n, 1, allocator, options, byte_limit);
   const auto external = jk ? jk->ExternalPayloadBytes() : 0;
   const auto objects = sizeof(orbitals) + sizeof(plan) + sizeof(jk) +
-                       sizeof(data) + sizeof(workspace) + sizeof(budget);
+                       sizeof(data) + sizeof(workspace) + sizeof(budget) +
+                       sizeof(local);
   const auto build = [&](SCFStateView<T> current, std::span<T> effective) {
     CopyInto(hcore, current.Fock(0));
     if (jk) {

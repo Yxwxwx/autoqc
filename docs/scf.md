@@ -454,6 +454,10 @@ workspace 的自有动态字节，不包括 plan、调用方及外部库。
 独立积分一次，同时累加 J/K，不分配 ERI 面板。RHS 数在准备时选择固定实例；
 对角和 pair 相等时只加入不同的置换。J 使用 `Dsr+Drs` 的非对角贡献，最终
 展开对称自由 pair；K 保留全部非对称分量，复数密度也不假定 Hermitian。
+实标量 `WithBorrowedCoulombResponse` 可借用一份已准备的球谐 s4 矩阵。
+矩阵须使用与响应相同的 AO 帧、积分后端和默认筛选，保留完整的 pair-exchange
+对称性，且数值未乘哈密顿量的 Coulomb 系数。调用方负责所有 rank 上副本一致、
+同步调用期间的寿命与共享预算。J/K 直接读取规范行，复用原有任务分工和约简。
 其他 in-core 组合复用 `SymmetryEinsumPlan` 的线程/BLAS 能力快照；实密度 J
 使用规范 pair 输出后展开，复数密度仍使用 dense 输出。大批量及显式 GEMM/batch
 策略保留有界面板路径，不在 Execute 内展开整张 s8。

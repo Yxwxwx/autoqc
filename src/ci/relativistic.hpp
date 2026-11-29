@@ -18,6 +18,7 @@
 #include "ao2mo/plan.hpp"
 #include "ci/double_group_space.hpp"
 #include "ci/integrals.hpp"
+#include "ci/orbital_frame.hpp"
 #include "ci/relativistic_eri.hpp"
 #include "ci/space.hpp"
 #include "mol/mole_builder.hpp"
@@ -52,6 +53,70 @@ void CIDoubletLabelsInto(SCFPointGroupStateView state,
                  ArrayErrorCode::kLayout);
     labels[copy] = a.irrep;
   }
+}
+
+// An empty destination validates the selection without materializing charges.
+template <class Symmetry>
+void CISpinorModeChargesInto(SCFPointGroupStateView state,
+                             std::span<const std::size_t> active,
+                             std::span<std::uint16_t> labels) {
+  using Group = typename Symmetry::GroupType;
+  ArrayRequire(labels.empty() || labels.size() == active.size(),
+               ArrayErrorCode::kShape);
+  ArrayRequire(
+      !ArrayRangesOverlap(active.data(), active.size_bytes(), labels.data(),
+                          labels.size_bytes()) &&
+          !ArrayRangesOverlap(state.Words().data(), state.Words().size_bytes(),
+                              labels.data(), labels.size_bytes()),
+      ArrayErrorCode::kAliasing);
+  ArrayRequire(
+      state.IsDoubleGroup() && state.Convention() == Group::kConvention,
+      ArrayErrorCode::kLayout);
+  if constexpr (std::is_same_v<typename Symmetry::AntiunitaryType,
+                               RequireTimeReversal>) {
+    ArrayRequire(state.RequiresTimeReversal(), ArrayErrorCode::kLayout);
+  }
+  for (auto i = 0UZ; i < active.size(); ++i) {
+    const auto label = state.Label(active[i]);
+    ArrayRequire(
+        state.Active(active[i]) && Group::CentralSign(label.irrep) == -1,
+        ArrayErrorCode::kLayout);
+    if constexpr (CIQuaternionGroup<Group>) {
+      const auto paired = i ^ 1UZ;
+      ArrayRequire(paired < active.size() && label.row == i % 2 &&
+                       state.Label(active[paired]).irrep == label.irrep &&
+                       state.Label(active[paired]).copy == label.copy,
+                   ArrayErrorCode::kLayout);
+      if constexpr (std::is_same_v<CISpinorIntegralScalar<Symmetry>, double>) {
+        ArrayRequire(state.KramersPartner(active[i]) ==
+                         std::pair{active[paired], i % 2 ? -1 : 1},
+                     ArrayErrorCode::kLayout);
+      }
+      if (!labels.empty()) {
+        labels[i] = CIDoubleGroupDeterminantSpace<Group>::DiagonalLabel(
+            label.irrep, label.row);
+      }
+    } else {
+      ArrayRequire(label.row == 0, ArrayErrorCode::kLayout);
+      if constexpr (std::is_same_v<typename Symmetry::AntiunitaryType,
+                                   RequireTimeReversal>) {
+        const auto partner = state.KramersPartner(active[i]).first;
+        ArrayRequire(std::ranges::find(active, partner) != active.end(),
+                     ArrayErrorCode::kLayout);
+      }
+      if (!labels.empty()) {
+        labels[i] = label.irrep;
+      }
+    }
+  }
+}
+
+template <bool native>
+void CICheckForbiddenSpinorValue(std::complex<double> value) {
+  const auto valid =
+      native ? CINativeWithinRoundoff(value, {})
+             : CIHamiltonianView<std::complex<double>>::Equal(value, {});
+  ArrayRequire(valid, ArrayErrorCode::kLayout);
 }
 
 inline void CheckCIKramersStorage(SCFPointGroupStateView state,
@@ -255,6 +320,22 @@ class CIDenseSpinorInput {
       : CIDenseSpinorInput(method, reference, inactive, active, local,
                            integral_layout, target, transform_kind, nullptr) {}
 
+  template <class Reference>
+    requires std::same_as<typename Reference::Model::Representation,
+                          Representation>
+  CIDenseSpinorInput(const Reference& method,
+                     const SCFResult<Spinor>& reference,
+                     std::span<const std::size_t> inactive,
+                     std::span<const std::size_t> active,
+                     ExecutionContext& local,
+                     const CITrialOrbitals<Spinor>& trial)
+      : CIDenseSpinorInput(method, reference, inactive, active, local,
+                           kSymmetric ? SpinorMOIntegralLayout::kCanonicalPairs
+                                      : SpinorMOIntegralLayout::kRowMajor,
+                           {}, Transform::kAntisymmetric, nullptr, 0, false,
+                           static_cast<const std::nullptr_t*>(nullptr),
+                           &trial) {}
+
   // Prepare complete canonical pairs from disjoint shell work. Each rank may
   // write to its own row target instead of allocating resident canonical pairs.
   template <class Reference>
@@ -381,7 +462,8 @@ class CIDenseSpinorInput {
                      std::optional<CIPairRowsTarget<Scalar>> target,
                      Transform transform_kind, ShellShard* shard,
                      std::size_t ao_cache_bytes = 0, bool coalesce_rows = false,
-                     const Projector* projector = nullptr)
+                     const Projector* projector = nullptr,
+                     const CITrialOrbitals<Spinor>* trial = nullptr)
       : owner_(reference.Molecule().ResourceOwner()),
         frame_(reference.Frame()),
         ncore_(inactive.size()),
@@ -440,8 +522,16 @@ class CIDenseSpinorInput {
     }();
     const auto allocator = molecule.GetAllocator();
     auto available = std::min(owner_->AvailableBytes(), local.MemoryLimit());
+    if (trial) {
+      const auto live = ArraySizeAdd(reference.Bytes(), trial->Bytes());
+      ArrayRequire(live <= local.MemoryLimit(), ArrayErrorCode::kWorkspace);
+      available = std::min(available, local.MemoryLimit() - live);
+    }
     Buffer<std::size_t> electronic;
     if constexpr (kDirac) {
+      ArrayRequire(
+          !trial || trial->LightSpeed() == Model::kDiracOptions.light_speed,
+          ArrayErrorCode::kLayout);
       RkbSCFOrbitals::ValidateFrame(frame_);
       RkbSCFOrbitals::ValidateRank(frame_, rank);
       ArrayRequire(ArrayMultiply(n / 2, sizeof(std::size_t)) <= available,
@@ -482,8 +572,10 @@ class CIDenseSpinorInput {
     }
     ArrayRequire(occupied_columns == mol.electrons, ArrayErrorCode::kLayout);
     const AO2MODataVersion version{reference.Identity(), 1};
-    const AO2MOSelection<Spinor> selected{frame_, version,
-                                          reference.Coefficients(), active};
+    const auto coefficients =
+        trial ? trial->Coefficients(reference) : reference.Coefficients();
+    const AO2MOSelection<Spinor> selected{frame_, version, coefficients,
+                                          active};
     (void)ValidateCIOrbitals(selected, reference.Overlap(), version, inactive);
     electronic = {};
     electrons_ = mol.electrons - ncore_;
@@ -518,15 +610,10 @@ class CIDenseSpinorInput {
     if constexpr (kSymmetric) {
       auto mode_labels = labels_storage.Span().first(nactive_);
       auto pair_labels = labels_storage.Span().subspan(nactive_);
-      PrepareModeLabels(symmetry, inactive, {});
-      PrepareModeLabels(symmetry, active, mode_labels);
-      for (auto q = 1UZ, i = 0UZ; q < nactive_; ++q) {
-        for (auto p = 0UZ; p < q; ++p, ++i) {
-          pair_labels[i] = CIAbelianDeterminantSpace<DiagonalGroup>::Product(
-              mode_labels[p], mode_labels[q]);
-          ++offsets[pair_labels[i] + 1];
-        }
-      }
+      CISpinorModeChargesInto<Symmetry>(symmetry, inactive, {});
+      CISpinorModeChargesInto<Symmetry>(symmetry, active, mode_labels);
+      offsets =
+          CICanonicalPairChargesInto<DiagonalGroup>(mode_labels, pair_labels);
       if constexpr (kCertifiedSymmetry) {
         // Only the bound model and its validated SCF state certify zeros.
         pair_width = *std::ranges::max_element(offsets);
@@ -633,8 +720,8 @@ class CIDenseSpinorInput {
     const NDArray<Spinor, 2> density(matrices.first(square),
                                      {dimension, dimension});
     const auto pair_tile = matrices.subspan(square + projected_core);
-    const AO2MOSelection<Spinor> frozen{frame_, version,
-                                        reference.Coefficients(), inactive};
+    const AO2MOSelection<Spinor> frozen{frame_, version, coefficients,
+                                        inactive};
     auto hcore = reference.Hcore();
     GtoRequest request(GtoBackend::kLibcint, GtoOperator::kCoulomb,
                        AoRepresentation::kSpinor);
@@ -1281,52 +1368,6 @@ class CIDenseSpinorInput {
     return energy;
   }
 
-  static void PrepareModeLabels(SCFPointGroupStateView state,
-                                std::span<const std::size_t> active,
-                                std::span<std::uint16_t> labels)
-    requires kSymmetric
-  {
-    ArrayRequire(
-        state.IsDoubleGroup() && state.Convention() == Group::kConvention,
-        ArrayErrorCode::kLayout);
-    if constexpr (std::is_same_v<typename Symmetry::AntiunitaryType,
-                                 RequireTimeReversal>) {
-      ArrayRequire(state.RequiresTimeReversal(), ArrayErrorCode::kLayout);
-    }
-    for (auto i = 0UZ; i < active.size(); ++i) {
-      const auto label = state.Label(active[i]);
-      ArrayRequire(
-          state.Active(active[i]) && Group::CentralSign(label.irrep) == -1,
-          ArrayErrorCode::kLayout);
-      if constexpr (CIQuaternionGroup<Group>) {
-        const auto paired = i ^ 1UZ;
-        ArrayRequire(paired < active.size() && label.row == i % 2 &&
-                         state.Label(active[paired]).irrep == label.irrep &&
-                         state.Label(active[paired]).copy == label.copy,
-                     ArrayErrorCode::kLayout);
-        if constexpr (std::is_same_v<Scalar, double>) {
-          ArrayRequire(state.KramersPartner(active[i]) ==
-                           std::pair{active[paired], i % 2 ? -1 : 1},
-                       ArrayErrorCode::kLayout);
-        }
-        if (!labels.empty()) {
-          labels[i] = CIDoubleGroupDeterminantSpace<Group>::DiagonalLabel(
-              label.irrep, label.row);
-        }
-      } else {
-        if constexpr (std::is_same_v<typename Symmetry::AntiunitaryType,
-                                     RequireTimeReversal>) {
-          const auto partner = state.KramersPartner(active[i]).first;
-          ArrayRequire(std::ranges::find(active, partner) != active.end(),
-                       ArrayErrorCode::kLayout);
-        }
-        if (!labels.empty()) {
-          labels[i] = label.irrep;
-        }
-      }
-    }
-  }
-
   void PreparePartners(SCFPointGroupStateView state,
                        std::span<const std::size_t> active,
                        std::span<CINativePartner> modes,
@@ -1381,8 +1422,7 @@ class CIDenseSpinorInput {
       for (auto j = 0UZ; j < columns.size(); ++j) {
         const auto value = source.At({i, j});
         if (rows[i] != columns[j]) {
-          ArrayRequire(EqualGenerated<native>(value, {}),
-                       ArrayErrorCode::kLayout);
+          CICheckForbiddenSpinorValue<native>(value);
           output.At({i, j}) = {};
         } else {
           output.At({i, j}) = ProjectAllowed<native>(value);

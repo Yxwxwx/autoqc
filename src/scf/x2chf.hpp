@@ -3,12 +3,14 @@
 
 #include <complex>
 #include <cstddef>
+#include <optional>
 #include <utility>
 
 #include "mol/basis.hpp"
 #include "mol/mole.hpp"
 #include "scf/driver.hpp"
 #include "scf/iteration.hpp"
+#include "scf/jk.hpp"
 #include "scf/smh.hpp"
 #include "scf/x2camf.hpp"
 #include "utils/allocator.hpp"
@@ -125,11 +127,12 @@ class X2CHF final : public SCFReferenceDriver<X2CHF, GhfWaveFunction, Spinor2C,
   void WithResponse(ExecutionContext& context,
                     const SCFResult<Scalar>& reference, Consume&& consume,
                     std::size_t byte_limit = kMaxAllocation,
-                    const OneBody& hamiltonian = {}) const {
+                    const OneBody& hamiltonian = {},
+                    std::optional<JKAlgorithm> response_algorithm = {}) const {
     context.Validate([&] { CheckHamiltonian(hamiltonian); });
     HartreeFock::WithResponse(context, reference,
                               std::forward<Consume>(consume), byte_limit,
-                              hamiltonian);
+                              hamiltonian, {}, response_algorithm);
   }
 
  private:

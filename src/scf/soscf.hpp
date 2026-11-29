@@ -172,7 +172,11 @@ class SCFOrbitalChart {
     for (std::size_t k = 0; k < Coordinates(); ++k) {
       const auto pair = pairs_.Span()[k];
       const auto z = coordinates.At({k});
-      const auto [dc, off] = PairDifferential(z, d.At({k}));
+      const auto dz = d.At({k});
+      if (z == T{} && dz == T{}) {
+        continue;
+      }
+      const auto [dc, off] = PairDifferential(z, dz);
       RotatePair(output, pair, z);
       for (std::size_t i = 0; i < base.shape()[0]; ++i) {
         const auto cp = c.At({i, pair[0]}), cq = c.At({i, pair[1]});
@@ -605,6 +609,9 @@ class SCFOrbitalChart {
   template <LapackScalar T>
   static void RotatePairJvp(NDArray<T, 2> value, NDArray<T, 2> tangent,
                             Pair pair, T z, T dz) {
+    if (z == T{} && dz == T{}) {
+      return;
+    }
     const auto radius = std::abs(z), cosine = std::cos(radius);
     const auto off = Sinc(radius) * z;
     const auto [dc, db] = PairDifferential(z, dz);
@@ -712,6 +719,9 @@ class SCFOrbitalChart {
   }
   template <class T>
   static void RotatePair(NDArray<T, 2> matrix, Pair pair, T z) {
+    if (z == T{}) {
+      return;
+    }
     const auto radius = std::abs(z);
     const auto c = std::cos(radius);
     const auto b = Sinc(radius) * z;

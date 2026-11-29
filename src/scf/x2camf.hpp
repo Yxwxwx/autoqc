@@ -140,6 +140,7 @@ struct X2CAMF
                       DensityView<C>{state.frame, state.Density(0).AsConst(),
                                      DensitySymmetry::kHermitian}};
                   const std::array outputs{JKOutput<C>{j, k}};
+                  auto local = context.Local(context.Policy());
                   const auto accumulate = [&]<bool scalar>() {
                     constexpr auto selected = [] {
                       auto options = physical;
@@ -153,9 +154,13 @@ struct X2CAMF
                         RkbHamiltonian<selected, scalar ? RkbCoulomb::kSpinFree
                                                         : RkbCoulomb::kFull>{},
                         scratch.GetAllocator(), context, available);
-                    RkbJKWorkspace workspace(plan, 1, scratch.GetAllocator());
-                    const auto fixed =
-                        sizeof(plan) + sizeof(workspace) + sizeof(scratch);
+                    RkbJKWorkspace workspace(
+                        plan, 1, scratch.GetAllocator(),
+                        JKContractionPolicy(atomic_algorithm, GtoSymmetry::kS1,
+                                            1, context.Policy()),
+                        &local);
+                    const auto fixed = sizeof(plan) + sizeof(workspace) +
+                                       sizeof(scratch) + sizeof(local);
                     ArrayRequire(
                         ArraySizeAdd(fixed, workspace.ExternalPayloadBytes()) <=
                             available - scratch.Stats().live_bytes,

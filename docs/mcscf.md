@@ -1,0 +1,733 @@
+# MCSCF
+
+`MCSCF` takes an HF binding, its converged reference, an ordered orbital
+partition and an active solver. The exact solvers accept common RHF and ROHF
+orbitals, native two-component spinors and four-component Dirac spinors.
+For scalar point-group symmetry, pass `MCSCFSTP<Group>` with the same group
+as the HF binding. `MCSCFSTP<>{}` denotes C1. For spinor double groups use
+`MCSCFSTP<Group, Antiunitary>` matching the HF binding. With
+`RequireTimeReversal`, every orbital partition must contain whole Kramers
+pairs. The four-component driver preserves the reference positive-energy
+projector in every trial. The four-component singles Fock is validated in
+that electronic space, with zero entries on excluded rows and columns.
+
+```cpp
+constexpr auto targets = autoqc::States(0, 0).Weights(std::array{3., 1.});
+const autoqc::MCSCF mc(hf, reference, autoqc::MCSCFOrbitals{active},
+                       autoqc::MCSCFSTP<>{});
+const auto result = mc.Run(targets);  // WMK-QN
+```
+
+The repeated label selects two roots of the same sector. Use
+`Root(irrep, index, twice_spin)` to select a particular zero-based root or spin
+sector. `States` uses equal physical-member weights by default. A single
+target requests state-specific optimization. For a doublet, the requested
+weight applies equally to both physical members. An explicit zero weight
+keeps the root in the report and root tracking with zero contribution to
+the energy and orbital update. To optimize an odd-electron
+state in a fixed spinor Hamiltonian prepared from an even reference, set
+`MCSCFOptions::fixed_projector_electrons` to the total target electron count,
+including closed spinors. Use the `ExecutionContext&` overload for a
+collective calculation.
+
+Configure the target roots when constructing `MCSCF` to reuse them across
+runs. `Run()` and `Run(context)` use equal physical-member weights for that
+set. Pass `States(...).Weights(...)` to `Run` for an explicitly weighted run.
+A driver constructed without targets takes `States(...)` at the call site.
+Use `Run(context)` when the DMRG solver borrows that execution context.
+
+```cpp
+const autoqc::MCSCF mc(hf, reference, autoqc::MCSCFOrbitals{active},
+                       autoqc::MCSCFSTP<>{}, autoqc::States(0, 0));
+const auto equal = mc.Run();
+```
+
+The installed `mcscf_h2.cpp` and `mcscf_kramers.cpp` examples show
+scalar D₂h H₂ and two-component D₂h* H₂⁺. Build the SDK with libcint
+enabled. Select the strategy with `wmk`, `sci` or `pt`.
+
+```sh
+autoqc run mcscf_h2.cpp -- wmk stp
+autoqc run mcscf_kramers.cpp -- sci fci
+```
+
+For DMRG, build the same source with the optional `dmrg` component.
+
+```cmake
+find_package(autoqc CONFIG REQUIRED COMPONENTS sdk dmrg)
+add_executable(mcscf_kramers mcscf_kramers.cpp)
+target_link_libraries(mcscf_kramers PRIVATE autoqc::sdk autoqc::gto autoqc::dmrg)
+```
+
+Run `./mcscf_kramers pt dmrg ./new-mps-scratch`, supplying a new scratch
+directory. For either example, append `mpi` to the executable arguments
+when launching through MPI. On one node, choose a new path on a
+node-local filesystem visible to every rank for the DMRG example.
+
+Use `MCSCFFCI<Group, Antiunitary>` to apply Slater–Condon determinant
+columns during the active eigensolve. `MCSCFSTP` uses string-product
+contractions. Both use the same sector definitions, root tracking and
+state densities. Direct FCI replicates one full fixed-electron determinant
+vector on each rank, charged to the calculation's memory budget. The
+projected output remains owner-local.
+
+`MCSCFOrbitals` lists active, inactive and frozen columns in that order in
+the interface. Unlisted columns are external. Frozen and inactive columns
+contribute to the closed density. Only inactive–active, inactive–external
+and active–external rotations of equal irrep are optimized. With Kramers
+restriction, all three blocks use the same partition rule and rotate both
+partners together. The result owns the ordered occupied list, the final
+orbitals and, for FCI and STP, the retained determinant states.
+Scalar CI coefficients are in the product of the two colexicographic active
+determinant strings, with beta varying fastest. Spinor coefficients use the
+colexicographic order of the minority occupation in the active FCI space.
+For a multidimensional irrep the stored vector represents the selected
+row. The optimization uses the physical density averaged over the rows.
+
+The driver normal-orders the current mixed MO integrals and solves the
+requested active sectors again at each trial using the CI layer's
+`WithCISTPEigenstates`. CI and MCSCF use the same closed-orbital normal
+ordering for their respective integral layouts. For an ordinary point group,
+the active integrals obey the selection rules of the HF frame. Forbidden
+entries within the AO-to-MO roundoff tolerance are set to exact zero before
+sector preparation. Spinor sectors use the CI layer's canonical pair charges
+and the same numerical check on forbidden entries.
+For compact real spin-adapted direct FCI solves, Davidson can reuse
+Slater–Condon columns from the current Hamiltonian and the owner-local CSF
+expansion into determinant addresses and weights. Column storage covers only
+the distinct determinants in those CSFs. CSFs sharing a determinant can
+also reuse its image within one matrix–vector application. These buffers use
+spare solver workspace and are released before publishing the states.
+Each new Hamiltonian builds its own columns, and each new input vector
+invalidates the determinant images. Once every column is cached, a large
+enough owner-local image uses the execution context's OpenMP budget.
+Each determinant retains its serial summation order, and workers write
+distinct images. This adds no solver workspace. Tight budgets stream
+the same terms.
+For larger native two-component Coulomb frames, the mixed transform uses real
+spherical AO pairs and the two spin components of the current complex MO
+coefficients when the packed workspace fits. Each MPI rank transforms a
+disjoint group of output rows. Constrained workspaces use the direct
+spinor quartet transform. Both paths evaluate the same Coulomb operator.
+It tracks each nondegenerate root by the many-electron overlap from
+`C_old† S C_trial`. For spinors, occupied-block elimination followed by
+the exterior action in the active determinant basis evaluates the overlap
+using orbital matrices and CI vectors. A weak or duplicate match causes
+step backtracking. An incomplete exact CI solve can retry with a wider,
+bounded search space at the same residual tolerance. A trial that still
+lacks converged roots is rejected.
+Convergence uses both the physical energy change and the largest component
+of the projected orbital gradient. Each root reports its residual and the
+squared overlap used for homing.
+
+Select `MCSCFAlgorithm::kSuperCI` or `kSuperCIPT` to use a singles model. Super-CI solves
+the augmented effective-Fock problem in the supported singles metric.
+Its default quasi-Newton acceleration uses at most six BFGS secants
+from accepted macro iterates in the fixed reference MO frame. It starts
+collecting history below a maximum orbital gradient of `1e-4 Eh`, set by
+`MCSCFOptions::super_ci_qn_start_gradient`. It seeds
+the inverse with a positive model that reproduces the current basic
+Super-CI step on the orbital gradient. The projected correction is
+bounded by half the basic step norm. The candidate must pass the same
+energy and root criteria as the basic step. Invalid curvature or a rejected candidate discards the
+secant history. Set `MCSCFOptions::super_ci_qn` to `false` to use only the
+basic step. `MCSCFResult::qn_steps` counts accepted accelerated steps.
+
+Super-CIPT solves the contracted Dyall equation in that metric. The Dyall
+particle and hole terms use the commutator identity on each converged CI
+root, which permits accumulation with its physical weight before solving
+the common linear equation. Small metric eigenvalues are truncated in both
+models. Super-CIPT also truncates small energy denominators and defaults to
+DIIS. It fits orbital residuals in the fixed reference MO frame using a
+real inner product and extrapolates the updated orbital frames. It
+projects the extrapolated frame into the current symmetry chart, limits
+the step norm and tries it only if it is downhill. In MPI runs, rank zero fits the
+step and broadcasts the projected result. A rejected extrapolation clears
+the history and retries the basic perturbative step. Six snapshots and
+the associated scratch are charged to the MCSCF workspace budget. Set
+`MCSCFOptions::super_cipt_diis` to `false` to use the basic step throughout.
+`MCSCFResult::diis_extrapolations` counts accepted extrapolations.
+
+Near convergence, all three strategies can run a fixed-CI orbital
+restart with FCI, STP or DMRG. The window opens when the maximum physical
+orbital-gradient component is above `gradient_tolerance` and at or below
+`fixed_ci_restart_gradient`. The default upper bound is `1e-5 Eh`.
+WMK with FCI, STP, or two-component quaternion Kramers DMRG with
+8–16 active spinors defaults to a coupled update throughout. Set a
+positive `fixed_ci_restart_gradient` to enable its fixed-CI window.
+In that window, the orbital model
+reuses the accepted state-average 1-RDM and 2-RDM. The snapshot represents
+fixed CI coefficients or a fixed MPS in the ordered active orbitals.
+Orbital microsteps reuse these densities and skip CI solves, DMRG sweeps,
+and RDM generation. The model accepts at most
+`fixed_ci_restart_microsteps` steps (default `3`) with an orbital rotation
+radius capped at `0.01`. For large orbital
+charts the augmented Hessian subspace starts from the gradient and grows
+along projected residuals, avoiding a Hessian action for every coordinate.
+Large polynomial panels use the execution context's OpenMP budget.
+On large singles charts, the prepared Super-CI or Super-CIPT step goes
+first to avoid building the additional mixed integral panels. If it
+fails the exact checks, the frozen snapshot is available for orbital
+polishing before the remaining backtracks. The snapshot is discarded
+before verifying the frozen-CI proposal with a fresh active-space solve.
+For scalar FCI and STP and the wide two-component quaternion STP sectors
+described below, a Super-CI or Super-CIPT trial may accept an energy rise
+bounded by both the requested energy tolerance and 32 machine epsilons
+times the magnitude of the accepted energy. This requires an exact CI
+solve with root tracking and either a decrease of at least 20% in the
+physical maximum gradient or a gradient within the requested tolerance.
+Convergence still requires both original tolerances.
+
+For real reduced orbital charts, `gradient_max` and `gradient_rms`
+refer to physical energy derivatives in the normalized chart coordinates.
+For example, project the socutils packed gradient onto those coordinates
+and multiply by two to compare it with AutoQC. A same-frame comparison
+also needs a converged CI vector residual `‖Hc − Ec‖` for every selected
+root. Energy agreement alone is insufficient for this derivative check.
+
+The proposed macro step is verified using the new orbital integrals,
+a fresh solve of the target states, root tracking, and the physical
+gradient. WMK requires at least a 20% decrease in the maximum gradient
+and retries with coupled optimization in the same macroiteration if this
+check fails. When a frozen-CI trial yields less than a 20% decrease, the
+next frozen-CI phase waits until the gradient is at most half its value
+before the trial. If the model cannot reproduce the accepted energy at
+its origin, its step is rejected, or its workspace is unavailable,
+the selected algorithm resumes from the accepted macro frame. DMRG
+retains its site order and the interspace-only rotation chart. Set
+`fixed_ci_restart_gradient` to zero to disable this path. Compare
+`active_evaluations` across runs to count active-space evaluations.
+`fixed_ci_model_evaluations` and `fixed_ci_microsteps` include model work
+on proposals later rejected by the macro check. `fixed_ci_restarts`
+counts proposals that pass that check. This follows the fixed-CI orbital
+microiterations and macro refresh of the
+[PySCF two-step driver](https://pyscf.org/_modules/pyscf/mcscf/mc2step.html).
+
+`wall_seconds` and `cpu_seconds` cover `Run(context, ...)` on the calling
+process, including optional checkpoint I/O. CPU time sums work across
+threads in that process. `peak_scratch_bytes` is the high-water mark of
+allocations through the method's scratch budget allocator. The reference,
+retained orbital and CI buffers, and separately reserved workspaces have
+their own accounting. `native_reservation_bytes` reports the estimated
+Block2 stack and one native 2-RDM allocation admitted by that budget.
+These fields are rank-local and describe the current invocation.
+
+With HDF5 enabled, the driver can save an accepted frame to disk, including
+when a run reaches its iteration limit. An explicit `ScratchSession` owns
+the checkpoint directory and publishes each completed generation atomically.
+Use a shared session for an MPI run. FCI and STP results also support
+`SaveMCSCFCheckpoint(session, result)` after the run.
+
+```cpp
+autoqc::ScratchPath path;
+const autoqc::MCSCFCheckpointOutput output{session, path};
+auto save = options;
+save.checkpoint_output = &output;
+const auto partial = mc.Run(context, targets, algorithm, save);
+session.Finish(true);
+auto resume = options;
+resume.restart_checkpoint = path.View();
+// For DMRG, start with a fresh solver or clear its live sectors.
+const auto continued = mc.Run(context, targets, algorithm, resume);
+```
+
+Resume with the original SCF reference, orbital partition, integral backend,
+and target weights. The checkpoint carries accepted AO coefficients, symmetry
+and Kramers metadata, active site order, root diagnostics, and determinant
+states or accepted native MPS. On restore the driver checks the reference
+fingerprint and the allowed orbital rotations, reads the states for root
+homing, and verifies the root energies against a fresh active solve.
+Iteration counts and accelerator history start fresh. DMRG uses bounded
+transfer buffers and a temporary seekable file for its native serialization.
+The MPS byte stream is inside the HDF5 generation and its digest is checked
+before native restoration. The reader may use a different MPI rank count
+with the same SCF reference and a compatible Block2 build. MPI runs use
+shared MPS scratch.
+
+AutoQC uses `D1[p,q] = ⟨q† p⟩` and
+`D2[p,q,r,s] = ⟨r† s† q p⟩` in the active CI adapter. In chemists' notation
+the two-electron contribution is `g[p,q,r,s] D2[q,s,p,r] / 2`, summed over
+all indices. Spatial RDMs are summed over spin.
+Before using the weighted density in a gradient or orbital model, the
+driver checks `Tr(D1) = N` and
+`sum_s D2[p,s,q,s] = (N - 1) D1[p,q]` for the active electron count.
+The trace and elementwise defects use a relative tolerance of `1e-8`
+with an absolute floor of `1e-8`. An invalid orbital trial follows the
+same backtracking path as a failed root match.
+
+The WMK-QN occupied-space phase optimizes inactive–active rotations with
+exact integrals and a fresh active-space solve at each step. For scalar
+orbitals, this phase transforms only the occupied block, which includes
+frozen, inactive and active orbitals. Its external phase uses the
+second-order expansion in `T = U - I` on a fixed macro frame.
+Scalar single-state FCI/STP in C1 can start with the joint fit when the
+external generalized Fock skew RMS is at most `0.006 Eh`, corresponding
+to an orbital energy-derivative RMS of `0.012 Eh`. This applies to the first
+macro with up to 32 orbitals, 129–256 rotation coordinates and a limit
+of at least 12 microsteps. A rejected joint trial retries the exact
+occupied-space step.
+The default rotation radius is 1.0 for two-component spinors and 1.2
+for scalar and four-component references. Super-CI and Super-CIPT use
+0.15. Set `MCSCFOptions::radius` to override the selected default.
+Real integrals use two panel arrangements and complex spinors use three.
+The 4C panels are restricted to the fixed positive-energy projector.
+For scalar frames with at least 24 basis functions, MCSCF can stage the real
+AO pair matrix for one frame and use the packed AO-to-MO transform. The
+pair matrix must fit within one quarter of the available phase workspace.
+It is released before the frame is passed to the solver. If preparation
+runs out of workspace, the same frame uses the streamed AO-to-MO path.
+MPI ranks divide the shell and MO row work and share the resulting panels.
+The mixed model can pack its two-electron panels and contract the quadratic
+terms with GEMM, including during a frozen-CI restart. This is available
+with up to 32 electronic orbitals, and for scalar frames with up to 64
+electronic and 16 occupied orbitals. The panels and scratch share the MCSCF
+budget and are released before retrying with the direct transform.
+Local real gradients and Hessian responses with contiguous panels stream
+the occupied-leg shifts from the same panels and preserve the polynomial's
+sum order.
+For a scalar Hessian direction with at most two occupied-leg shifts,
+the direct active 2-RDM contraction skips exact zero integrals when the
+density is finite and contiguous.
+For contiguous mixed outputs from an occupied-only model, the response
+fills the free virtual ket blocks with zeros in contiguous runs.
+For mixed models with at least 64 electronic and eight active orbitals,
+the generalized Fock contraction packs the active 2-RDM and mixed ERIs
+for GEMM when the same budget admits its workspace. Workspace pressure
+restores the direct contraction.
+The external WMK fit can also cache all Hessian basis images for
+two-component Kramers charts with 129–256 real coordinates, 64–128
+electronic orbitals, at least eight active orbitals, and at least eight
+microsteps. This path is available to FCI, STP and DMRG when the
+budget admits the pair panels. MPI ranks construct disjoint image
+columns and reduce them once per fit.
+
+When exact FCI or STP uses a collective solve with at least six active
+orbitals and multiple independent target sectors, the driver can split
+the ranks among sectors. All roots of a given irrep and spin sector stay
+in the same eigensolve. Each subgroup leader contributes its densities
+with the original physical weights. The parent context verifies every
+sector before sharing the weighted densities, root reports, and CI
+coefficients. Native DMRG runs on the communicator bound to its solver.
+On one node with four single-threaded ranks, two scalar sectors with
+six active orbitals and at most 512 determinants per target can use
+one rank each for CI. The other ranks still take part in the parent
+calculation. If an owner runs out of workspace, the driver discards
+the tentative contributions and switches to the full subgroups.
+
+Across nodes, small scalar FCI/STP fits run on rank zero from the
+replicated mixed panels and accepted CI vectors. This applies to at
+most four target levels, 128 fit coordinates, and 512 determinants
+per level in the alpha/beta product basis. For a single lowest root
+in C1 with 257–1024 rotation coordinates and the same determinant limit,
+rank zero also handles external fits while the maximum orbital gradient
+exceeds 100 times its tolerance. Ranks share the resulting step, fit
+status, and any diagonal needed for later refits. Larger model fits
+near convergence use the full communicator.
+A two-component C1 lowest-root FCI/STP model fit uses rank zero
+on one or multiple nodes when the fit has at most 64 complex rotation
+coordinates and the active space has at most 64 determinants.
+Fixed-CI fits use the full communicator in this spinor case. Across
+nodes, WMK also solves the physical CI problem on rank zero for this
+single-root sector up to 64 determinants. Scalar FCI/STP with up to
+four target levels uses the same physical solve across nodes if all
+target sectors satisfy the compact-sector bounds below. On one node
+with two ranks, Super-CI and Super-CIPT also use this path for the
+lowest direct-FCI root in a compact sector with more than 512
+unprojected determinants. All ranks form
+the current physical integral frame and receive the verified CI report,
+coefficients and RDMs before evaluating the orbital gradient and accepting
+the trial.
+A workspace failure in either owner-local solve retries with the full
+communicator from the same accepted state. For the larger scalar
+single-root case within ten times the gradient tolerance, an energy change
+within roundoff
+must also improve the physical maximum gradient by at least 20% or
+bring it within tolerance.
+
+For scalar FCI and STP, when the physical gradient passes and the
+previous energy change still exceeds tolerance, WMK first rechecks
+the same orbitals with the exact CI solver. The recheck remains a
+physical macro iteration and uses the existing acceptance criteria.
+
+Each model step re-solves the target CI states, computes their weighted
+RDMs and pulls the gradient back through the finite rotation chart.
+Mixed gradient and Hessian contractions traverse contiguous
+integral rows directly for real spatial and unmapped complex spinor
+frames. For real Coulomb panels, the fourth-leg response is the
+transpose of the third-leg response in the last pair of indices, so
+both can share the same contributions. The spinor path applies the bra
+and opposite-panel conjugations before accumulating each term in polynomial
+order.
+With an OpenMP fit context and at least 32,768 elements in the mixed
+response, workers take disjoint occupied rows. Workers share the prepared
+input, and each row keeps its serial summation order with the same scratch.
+For C1 lowest-root exact-CI external fits with eight to sixteen occupied
+orbitals and up to 64 electronic columns, admitted mixed panels turn the
+gradient and Hessian response contractions into GEMMs. The real Coulomb
+route reuses the right-pair transpose. The complex route keeps the two
+right legs distinct. Panels belong to the current orbital model and are
+released first if workspace pressure requires a retry with streamed rows.
+The spinor response also streams shifts with at most one nonzero row per
+occupied column on average, where the dense multiply would do mostly
+zero work.
+Active model transforms reuse the real cross-pair block and apply the
+orbital rotations as successive GEMMs when their intermediate fits the
+same workspace. The scalar lowest-root FCI/STP paths for all three
+strategies can retain the immutable spherical AO Coulomb matrix for the
+method's lifetime. This applies to 48–64 spherical AOs, at most 16
+occupied orbitals, and a compact scalar CI sector. A scalar sector is
+compact with up to 512 alpha/beta determinants. In a nontrivial point
+group it also qualifies with up to 512 spin- and symmetry-adapted CSFs,
+4,096 unprojected determinants and 16 occupied orbitals. The CSF count
+uses the fixed occupations, spin and orbital irreps. The matrix
+must fit within one eighth of available workspace. The driver charges
+it to the method budget and releases it on mixed-frame workspace failure
+before publishing any output.
+For this retained real Coulomb matrix, the packed transform of
+`(pq|ij)` can start with the smaller occupied pair `(ij)`. The
+half transform uses fewer pair columns, and the completed block is
+transposed to the original MO order. The temporary block is budgeted.
+If scratch is unavailable, the packed transform tries the original order.
+For Super-CI and Super-CIPT, a matching in-core SCF response borrows this
+same matrix to build the Fock from each current density. The J/K kernel
+reads the canonical pair rows in place. Borrowing requires the same AO
+frame and integral backend. Other responses use their regular preparation.
+In wide two-component Kramers STP sectors with libcint MCSCF integrals,
+Super-CI and Super-CIPT use the direct spin-free Coulomb response for
+their effective Fock. This reuses the exact real-spherical J/K kernel
+and avoids building a full complex AO ERI tensor at each trial. This
+selection applies to the MCSCF response, while the reference calculation
+retains its configured J/K strategy.
+The driver checks Hermiticity and permutation symmetry in the real
+active Hamiltonian and removes small roundoff defects before passing it to CI.
+FCI and STP seed later model steps from the last accepted owner-local Ritz
+vectors, including guard roots. The cache stays within that phase and is
+discarded if it prevents workspace admission. The augmented Hessian starts
+with the fixed-density action and uses direct BFGS updates from relaxed CI
+gradients. For 13–128 real rotation coordinates, WMK uses the complete
+orbital subspace and reuses fixed-density Hessian products in that phase.
+Native two-component FCI and STP fits use LAPACK divide-and-conquer for
+complete augmented matrices of order 32 or larger when the workspace fits.
+If preparation fails, all ranks retry with QR in the same orbital subspace.
+For larger compact charts, MPI ranks evaluate disjoint entries of the
+initial fixed-density diagonal and combine them in one reduction.
+In bounded scalar C1 lowest-root fits at a fresh model origin, each
+diagonal entry contracts only the two free MO columns of its rotation.
+General trial vectors use the full Hessian action.
+When a complete AH fit uses ordinary complex coordinates, its real and
+imaginary axes are already orthonormal. The fit stores their Hessian images
+and reads the projected matrix directly in that basis.
+On compact ordinary complex spinor charts, the zero-origin Hessian uses
+the ordered pair generators and a reverse sweep for the chart curvature.
+Displaced origins keep the general chart differentiation.
+Scalar fits above 128 real coordinates use that diagonal and
+the current AH shift to precondition residual expansion. A dependent
+preconditioned vector retries with the original residual.
+In a compact scalar FCI/STP external fit with 129–256 coordinates and up
+to 32 electronic orbitals, a displacement of at least one quarter of the
+rotation radius after six model steps refreshes the base Hessian at the
+current density and discards the old secants. This refresh uses the
+existing prepared integral panels and is enabled for fits with a limit
+of at least 12 model steps.
+In wide scalar C1 single-root direct FCI fits, a full curvature history can
+refresh its last pair once the model has moved at least a quarter of its
+rotation radius. The Hessian image for the new pair uses the retained prefix.
+These fits can use the owner-local model solve down to ten times the physical
+gradient tolerance. Near a stationary point, the external model can accept a
+gradient-reducing trial within a bounded energy rounding allowance. Physical
+acceptance still uses exact integrals and the configured convergence checks.
+The projected augmented Hessian scales its gradient coupling to fit the
+remaining rotation radius. The divide-and-conquer path interpolates inside
+the scale bracket and uses bisection when interpolation stalls. When the lowest
+eigenvalues agree within roundoff, projecting the reference onto their
+eigenspace selects a step independently of the basis returned by the eigensolver.
+If the additional workspace prevents execution, the compact subspace
+retries from the same accepted orbitals. A macro trial re-solves on exact
+integrals before acceptance. Convergence checks the physical gradient and
+the energy change over the accepted macro. If the gradient already meets
+its tolerance, WMK can try a small downhill orbital rotation and re-solve
+the exact CI problem. The trial must satisfy both convergence thresholds
+and change the orbital rotation before it can count in `iterations`.
+For compact single-level C1* Kramers exact fits, the final physical check
+allows energy roundoff up to 128 machine epsilons times the total energy
+magnitude, capped by the requested energy tolerance. The physical
+gradient and exact CI checks still govern acceptance.
+Compact lowest-root spatial point-group FCI and STP with 48–64 orbitals, at least
+eight active orbitals and a complete external WMK chart uses the same bounded
+roundoff rule near convergence. With the default 12-step fit budget, it tries
+up to six external microsteps before one exact physical trial. A rejected
+trial returns to the full fit and its occupied-frame refits.
+For a single lowest root in a nontrivial scalar point group with this
+orbital and active-space size, STP model solves first try the lowest
+root alone. The trial uses it only when its squared overlap with the
+accepted state exceeds 0.55. The remaining orthogonal roots share at
+most the remaining squared norm. Otherwise the model retries with its
+ordinary two guard roots. Physical trial solves retain their usual
+root window.
+Spatial root homing uses the same exterior overlap on both spin axes
+when the active alpha and beta occupations have the same size. Larger
+single-rank determinant solves factor the closed block once and form the
+remaining minors in the active Schur complement. Small closed pivots or
+insufficient optional workspace select the full-determinant calculation.
+On one node with two ranks and two threads per rank, compact spatial STP
+uses rank zero for the exact CI solve and shares the verified roots and
+density matrices. Every rank still checks the physical trial. If the
+rank-zero solve runs out of workspace, the solve retries on all ranks.
+For wider two-component quaternion STP fits with a small odd CAS and two
+or three low levels, the first stationary WMK trial scales its gradient step by
+the reference orbital energy span. It uses the same exact trial checks and
+backtracking. On two ranks across nodes or four ranks with at most two
+per node, all three algorithms can solve the exact physical CI on rank zero
+from the replicated mixed panels. The same ownership applies on one node
+with two ranks and two OpenMP threads per rank in outer-parallel mode.
+WMK uses rank zero for its external model on these layouts. The owner shares
+the verified levels, coefficients and weighted density matrices. Super-CI
+receives the individual one-body densities and Super-CIPT receives the
+active Hamiltonian for the Dyall block.
+The physical integrals, gradient verification and macro acceptance use the
+full communicator. Insufficient owner workspace retries collectively.
+Across nodes, all three strategies can solve the exact physical scalar
+FCI/STP on rank zero for up to four targets with compact CI sectors.
+The current physical integrals are formed
+collectively. Rank zero shares the verified roots, coefficients and
+densities. Super-CIPT also receives the projected one- and two-electron
+active integrals for its Dyall block. Workspace exhaustion retries on
+the full communicator.
+For compact C1* fits, the lowest target with at most 64 determinants can
+use an owner-local orbital model on two or four ranks for STP and direct FCI.
+For the same compact space across nodes and on the
+two- and four-rank layouts within a node, rank zero solves the exact CI problem
+on the current physical integrals and broadcasts the verified root and
+completed Kramers densities. Workspace exhaustion retries collectively.
+Integral evaluation and macro acceptance remain collective.
+For the lowest Kramers doublet in a local C1* sector of at most 64
+determinants, STP and FCI can form the current operator matrix and use dense
+diagonalization. STP applies its tensor-product operator. FCI enumerates its
+Slater–Condon columns in the sector's determinant order. Each verifies the
+roots against a fresh application of its operator and retains the root window
+and Kramers closure checks. If the dense workspace is unavailable, the
+selected solver uses its iterative path.
+For a compact lowest odd Kramers doublet, the external WMK fit can rebuild
+its fixed-density curvature once using the accepted microstep's CI densities.
+It then regenerates the Hessian images and starts a new BFGS history. The
+physical macro still reevaluates the integrals, CI roots and orbital gradient.
+The result also reports internal and external model steps and solves,
+Hessian actions, secant updates and the last predicted and actual energy
+reductions.
+`MCSCFOptions::wmk_microsteps` limits accepted model steps per fit and
+defaults to 12. For scalar FCI/STP with at most 32 orbitals, an external fit
+well above convergence can pause after eight steps to refine its origin up
+to twice. This also applies with up to 64 electronic and 16 occupied
+orbitals. The fit limit must be at least 12
+steps. The first refinement requires a trial displacement of at
+least a quarter of the rotation radius. Each refinement rotates the
+mixed panels within the occupied space (Kreplin, Knowles and Werner 2019,
+Eq. 27) and starts a fresh quadratic fit. Its workspace is charged to the
+same budget, and the final trial still has to pass the exact macro check.
+For a single lowest scalar C₁ state with more than 256 rotation
+coordinates, the driver tries up to eight refinements. The intermediate
+fits may stop after eight steps once their displacement reaches four
+percent of the radius. The driver retains the previous direction and
+origin when a refinement fails to improve the predicted energy decrease.
+The later fits can reuse the initial fit's diagonal for subspace
+selection and preconditioning. The Hessian action still uses the
+current model.
+Single-root scalar C₁ FCI/STP fits with 48–64 orbitals use a default
+radius of 1.4. An explicit `MCSCFOptions::radius` takes precedence.
+With two ranks and two threads per rank on one node, eligible larger
+fits use the existing rank-zero model fit and broadcast the trial.
+Physical macro steps still solve and validate the current integrals.
+Insufficient workspace, loss of the target root at the new origin, or
+rejection of the trial returns to the fit in the accepted frame.
+In a nontrivial scalar point group, compact FCI/STP fits targeting only
+the lowest root of the requested irrep also use rank zero for the WMK
+model when there are at most 128 rotation coordinates and the CI sector
+is compact. All ranks still construct the mixed panels and verify the
+physical macro. If rank zero runs out of workspace, the model retries on
+the full communicator.
+
+The driver selects its active solver at compile time through
+`MCSCFActiveBackend`. The public bindings are `MCSCFSTP`, `MCSCFFCI`
+and `MCSCFDMRG`.
+
+For the lowest root in a scalar symmetry sector with six to eight active
+orbitals, STP can cache spin-adapted graph links within each solve. The
+links encode the allowed transitions, and each new CI problem uses
+the current integrals. For the lowest native 2C C1 root, STP can cache
+determinant links for eight to twelve active spinors and at most 64
+determinants. Both caches have a 1 MiB limit per rank.
+The cache uses the solver's existing workspace budget. A workspace
+failure before publishing a solution or an unconverged Ritz window
+retries with streamed links.
+In a single-rank solve of that native spinor sector, STP can diagonalize
+the small matrix formed by applying the current operator to the identity.
+The requested roots and root-homing guard window are checked by a fresh
+application of STP before the solver publishes them. Insufficient workspace
+or an unverified dense result falls back to the iterative solver. Both
+coefficient banks and the LAPACK work buffers count against the solver budget.
+
+With the optional `autoqc::dmrg` component, pass `MCSCFDMRG{solver}` to
+use a caller-owned `DMRGSolver<>` in C1. Use `MCSCFDMRG<Group>{solver}`
+for spatial symmetry. Scalar MCSCF selects total spin `2S` through SU(2).
+For fixed-orbital CASCI in a `2M_S` sector, the SZ solver also provides
+`SpinFreeRDMInto` for spin-summed density comparisons. Spinors use a complex
+SGF solver and can bind a parent representation with
+`MCSCFDMRG<Group, Antiunitary>{solver}`.
+The solver, its scratch directories and its execution context must live
+through `Run`. Pass each rank its own operator scratch path as the first
+constructor argument and pass one writable path visible to all ranks as
+`DMRGOptions::mps_directory`. For a single node, place both on
+node-local storage. For multiple nodes, use node-local operator scratch
+and a shared filesystem for the MPS path. Create the shared directory
+before launching the solver and use a unique path for each run.
+If scratch is on a RAM-backed filesystem, include its use in the node or
+job memory budget alongside the solver's memory. Keep persistent
+checkpoints on durable storage.
+
+Cross-node complex SGF behavior depends on the Block2 build and case.
+With the tested installation, the six-state 2C fluorine calculation
+converged across two nodes. Small 2C and 4C H₂ runs timed out in
+native sweeps. The H₂ cases passed on a single node with two ranks.
+For scalar D₂h H₂ with the tested Block2 build, native SU(2) reproduces
+the dense energies on one node. In an independent Block2-only sweep
+test across two nodes, the B₁u singlet develops a non-finite energy.
+
+The caller can select an accepted MPS sector with
+`dmrg_sector` from each root report. Within that sector `sector_root`
+identifies a native root unless the report describes a Kramers pair in a
+self-dual rank-one irrep. The two native rows are `2 * sector_root` and
+`2 * sector_root + 1`. In a higher degeneracy, combine all rows of the
+cluster to recover its projector. Determinant buffers are empty on
+this path. Roots in one sector share a weighted MPS and distinct sectors
+retain separate MPS generations. The solver owns those generations. Use
+its accepted sectors and scratch files for live density access, or save the
+accepted MPS with `MCSCFCheckpointOutput` for access after clearing the solver.
+`MatchesAcceptedMPSVersion(context, result.native_mps_version)` checks that
+the solver still has the result's accepted state. Checkpoint saving checks
+this before opening a file. A physical commit or a solver clear invalidates
+the prior live version. A rejected trial leaves it valid.
+
+For scalar SU(2) or SZ, pass a `DMRGStateRoot` for each side of
+`SpinFreeRDMInto` to read accepted states across sectors. For example, with
+`bra` and `ket` taken from the same live MCSCF result:
+
+```cpp
+context.Require(solver.MatchesAcceptedMPSVersion(context, result.native_mps_version),
+                autoqc::ArrayErrorCode::kLayout);
+solver.SpinFreeRDMInto(autoqc::DMRGStateRoot{bra.dmrg_sector, bra.sector_root},
+                       autoqc::DMRGStateRoot{ket.dmrg_sector, ket.sector_root},
+                       one, two);
+```
+
+All ranks in the solver context participate and only the destination rank
+supplies output. The two states must share the orbital frame, active site
+order and projection. The call uses accepted MPSs during a trial. A
+spin-forbidden transition returns zero. After checkpoint restoration, the
+orbital-frame check is enabled by the physical solve that rebinds the MPS.
+
+For SGF, pass two `DMRGStateRoot` values to `RawRDMInto<degree>`.
+The output axes follow the written creation and annihilation operators.
+These indices address native MPS rows. To obtain a parent-irrep or
+Kramers property, contract the required native rows with the corresponding
+symmetry transformation.
+
+DMRG keeps the active site order fixed and excludes active–active rotations
+and natural-orbital canonicalization. WMK re-solves the MPS with exact
+occupied-space integrals in its inactive–active phase. When rotations
+involving external orbitals are available, the subsequent two-leg model
+includes the coupling to the allowed inactive–active coordinates.
+The default DMRG cap is `1e-16` on
+block2's squared local Davidson residual. The default sweep energy check
+is `1e-8` Eh. Warm physical trials use eight zero-noise sweeps at the
+configured final bond dimension. WMK model trials use two sweeps, with
+a third available for the lowest 2C C1 root with 8–16 active spinors.
+This extra sweep is used when the last two sweep energies differ by at
+least the minimum of `1e-10` Eh, `energy_tolerance` and
+`dmrg_energy_accuracy`. The active energy is checked against the returned
+RDMs. The report gives the sweep energy change, discarded weight, Davidson
+threshold and bond dimension.
+The orbital-overlap test gives a lower bound on physical root fidelity.
+In the lowest-root C1 two-component model with at most eight active
+spinors, a successful determinant expansion for root tracking can also
+provide the trial MPS density on the owner rank. The density contraction
+uses the same trial coefficients and existing RDM buffers. If the compact
+contraction exceeds the workspace budget, the overlap remains valid and
+the solver obtains both densities independently through the native MPS path.
+For other native spinor model densities with at least two active electrons,
+the owner obtains the 1-RDM by partially tracing the 2-RDM and dividing
+by the active electron count minus one. Physical frames obtain both
+densities independently. Each density still passes the active-energy
+check against its current sweep result.
+
+For one-dimensional spinor representations, the particle number fixes
+the common spinor character. Relative signs define the block2 site
+charges and uniquely select the requested parent sector. For odd-electron
+quaternion double groups, the diagonal charge picks one row of a unique
+parent doublet. The driver completes the partner density by the parent
+row exchange and checks time-reversal consistency when required. The
+parent irrep and working `dmrg_charge` are both available in the root
+report.
+
+For even-electron quaternion double groups, adjacent active sites must
+be the two rows of each doublet. The diagonal working charge and the
+sign of the lifted row exchange jointly specify the parent irrep.
+The solver adds `lambda * (1 - sign * row_exchange)` in that working
+charge, where `lambda` exceeds an integral-norm bound on the active
+Hamiltonian without its scalar constant. The allowed parent sector
+has zero shift, and the other parent sector lies above it. The MPO
+adds at most eight channels per cut and preserves the native orbital
+order. Before using an MPS density, the driver computes the wrong-parent
+probability independently at the chosen bond dimension and reports it as
+`dmrg_parent_leakage`. This verifies the parent irrep. The sweep energy,
+discarded weight and RDM energy check still govern active-state accuracy.
+
+Near-degenerate, equal-weight roots in the same sector are tracked as a
+subspace. The report gives its dimension and a lower bound on the
+smallest squared overlap between the old and proposed subspaces.
+FCI and STP use their determinant overlaps in the rotated orbital frames.
+DMRG bounds the error between the MPS site overlap and the physical one.
+For two-component WMK with up to 16 active spinors, large trial rotations
+can use the physical overlap of the accepted and trial MPS. This covers
+a single lowest C1 root and quaternion Kramers sectors with up to eight
+native roots per sector. Rank zero
+contracts their fixed-particle determinant coefficients through the
+orbital overlap and broadcasts the root scores. The solver retains the
+MPS representation for all sweeps and RDMs. The MCSCF budget preflights
+the coefficient workspace and reserves additional Block2 memory for
+the extraction. If the remaining budget cannot admit this path, the
+solver uses the site-overlap bound.
+For quaternion Kramers DMRG, the row-exchange and time-reversal density
+check uses each equal-weight sector's ensemble density at the current
+orbital frame. The check remains valid when a trial splits nearby roots.
+A root with a distinct weight is checked individually.
+
+For odd-electron FCI and STP in a self-dual rank-one irrep, a root
+ordinal counts complete Kramers pairs. An isolated pair must agree in
+energy and close under time reversal. For higher degeneracies, the
+determinant-space projector defines a common Kramers basis independently
+of the eigensolver's mixing within the cluster. The target must cover
+the full cluster at equal weights. Selection with only part of the
+cluster or unequal weights is ambiguous and is rejected. An additional
+CI level marks the boundary when the solved spectrum is incomplete.
+Root tracking uses the physical projector overlap. The reported energy
+is the cluster mean and the density averages each representative and
+its time reverse.
+
+Odd-electron DMRG accepts isolated Kramers pairs and complete,
+equal-weight higher degeneracies in the same self-dual rank-one irrep.
+Supply adjacent Kramers partners in the active site order. The driver
+checks the spectral boundary and contracts the time-reversal overlap
+on the MPS chain, including the fermionic sign of a doubly occupied
+pair. For a higher degeneracy it also checks the ordinary Gram matrix.
+The squared time-reversal overlaps sum to the cluster dimension when
+its projector is closed. Homing and the weighted density use this full
+subspace. Isolated pairs use one native RDM and its time reverse.
+Guard roots carry zero physical weight. The native MPS truncation
+retains them at the smallest positive target weight so the driver can
+resolve the spectral boundary.
+
+Super-CI uses one Fock energy origin for a completely selected
+same-irrep Kramers cluster. It is the trace of the projected Fock
+operator divided by the cluster dimension. A rotation within that
+cluster can give each member this same diagonal expectation. The
+centered density term then depends only on the cluster projector.

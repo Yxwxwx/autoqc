@@ -833,11 +833,12 @@ class HartreeFock : public SCFIndependentOrbitals {
   // Same prepared task domain for SCF iterations and standalone responses.
   // Only consume runs on root; every rank participates until it returns.
   template <class OneBody, class Consume>
-  void WithCollectiveJK(ExecutionContext& context,
-                        const SCFResult<Scalar>& result,
-                        const AOFrame& integral_frame,
-                        const OneBody& hamiltonian, std::size_t limit,
-                        std::size_t other_live_bytes, Consume&& consume) const {
+  void WithCollectiveJK(
+      ExecutionContext& context, const SCFResult<Scalar>& result,
+      const AOFrame& integral_frame, const OneBody& hamiltonian,
+      std::size_t limit, std::size_t other_live_bytes, Consume&& consume,
+      std::span<const double> borrowed_pairs = {},
+      std::optional<JKAlgorithm> response_algorithm = {}) const {
     constexpr bool kRkb = [] {
       if constexpr (requires { typename OneBody::Representation; }) {
         return std::same_as<typename OneBody::Representation, Rkb4C>;
@@ -852,6 +853,7 @@ class HartreeFock : public SCFIndependentOrbitals {
                    ArrayErrorCode::kWorkspace);
     });
     const auto available = limit - live_bytes;
+    const auto algorithm = response_algorithm.value_or(algorithm_);
     const auto allocator = result.Molecule().GetAllocator();
     auto local = context.Local(context.Policy());
     GtoRequest request(backend_, GtoOperator::kCoulomb,
@@ -882,20 +884,31 @@ class HartreeFock : public SCFIndependentOrbitals {
             return std::array{1., 1.};
           }
         }();
-        plan.emplace(result.Molecule().View(), request, algorithm_,
+        plan.emplace(result.Molecule().View(), request, algorithm,
                      RkbHamiltonian<physical>{}, allocator, local, available,
                      coupling[0], coupling[1]);
         work.emplace(*plan, rhs, allocator,
-                     JKContractionPolicy(algorithm_, GtoSymmetry::kS1, rhs,
+                     JKContractionPolicy(algorithm, GtoSymmetry::kS1, rhs,
                                          local.Policy()),
                      &local);
       } else {
-        plan.emplace(result.Molecule().View(), request, algorithm_,
-                     Derived::IntegralStorage(), allocator, local, available);
-        work.emplace(*plan, rhs, allocator,
-                     JKContractionPolicy(algorithm_, Derived::IntegralStorage(),
-                                         rhs, local.Policy()),
-                     JKIntegralOrder::kNative, &local);
+        const auto pairs = [&] {
+          if constexpr (std::same_as<Integral, double>) {
+            return borrowed_pairs;
+          } else {
+            return std::span<const Integral>{};
+          }
+        }();
+        const auto storage =
+            pairs.empty() ? Derived::IntegralStorage() : GtoSymmetry::kS4;
+        plan.emplace(result.Molecule().View(), request, algorithm, storage,
+                     allocator, local, available, pairs);
+        // A borrowed pair matrix uses the same canonical row tasks as s8.
+        const auto policy_storage = pairs.empty() ? storage : GtoSymmetry::kS8;
+        work.emplace(
+            *plan, rhs, allocator,
+            JKContractionPolicy(algorithm, policy_storage, rhs, local.Policy()),
+            JKIntegralOrder::kNative, &local);
       }
       external.emplace(
           owner->ReserveExternalBytes(work->ExternalPayloadBytes()));
@@ -914,10 +927,11 @@ class HartreeFock : public SCFIndependentOrbitals {
   }
 
   template <SCFStabilityChannel channel, class Consume, class OneBody>
-  void WithCollectiveResponse(ExecutionContext& context,
-                              const SCFResult<Scalar>& reference,
-                              Consume&& consume, std::size_t byte_limit,
-                              const OneBody& hamiltonian) const {
+  void WithCollectiveResponse(
+      ExecutionContext& context, const SCFResult<Scalar>& reference,
+      Consume&& consume, std::size_t byte_limit, const OneBody& hamiltonian,
+      SCFSphericalCoulombView source = {},
+      std::optional<JKAlgorithm> response_algorithm = {}) const {
     const auto& owned = reference.Molecule();
     const auto limit =
         std::min({byte_limit, owned.MaxMemoryBytes(),
@@ -927,12 +941,19 @@ class HartreeFock : public SCFIndependentOrbitals {
       ArrayRequire(reference.Report().converged, ArrayErrorCode::kNumeric);
       integral_frame = IntegralFrameFor(owned.View(), hamiltonian);
     });
-    std::array<std::uint64_t, BasisDigest{}.size() + 3> words{};
+    const auto algorithm = response_algorithm.value_or(algorithm_);
+    const auto pairs =
+        std::same_as<Scalar, double> && algorithm == JKAlgorithm::kInCore &&
+                source.backend == backend_ && source.frame == *integral_frame
+            ? source.pairs
+            : std::span<const double>{};
+    std::array<std::uint64_t, BasisDigest{}.size() + 4> words{};
     std::copy(reference.Identity().begin(), reference.Identity().end(),
               words.begin());
-    words[BasisDigest{}.size()] = static_cast<std::uint64_t>(algorithm_);
+    words[BasisDigest{}.size()] = static_cast<std::uint64_t>(algorithm);
     words[BasisDigest{}.size() + 1] = static_cast<std::uint64_t>(backend_);
     words[BasisDigest{}.size() + 2] = static_cast<std::uint64_t>(channel);
+    words[BasisDigest{}.size() + 3] = pairs.size();
     context.MatchWords(words);
     WithCollectiveJK(
         context, reference, *integral_frame, hamiltonian, limit, 0,
@@ -968,18 +989,24 @@ class HartreeFock : public SCFIndependentOrbitals {
           ConsumeResponse<channel, SCFModelSpace<Derived, OneBody>>(
               owned.View(), reference.Identity(), reference.Frame(),
               *integral_frame, jk, values.Span(), limit - used, apply);
-        });
+        },
+        pairs, algorithm);
   }
 
  public:
   // Collective; the callback borrows a complete response only on root.
   // Caller-owned callback results are not implicitly broadcast.
+  // The optional pair matrix is replicated and immutable for this call.
+  // The caller charges its storage to the live memory outside byte_limit.
+  // The response may select its J/K algorithm without changing the reference.
   template <SCFStabilityChannel channel = SCFStabilityChannel::kInternal,
             class Consume, class OneBody = NonrelativisticOneBody>
   void WithResponse(ExecutionContext& context,
                     const SCFResult<Scalar>& reference, Consume&& consume,
                     std::size_t byte_limit = kMaxAllocation,
-                    const OneBody& hamiltonian = {}) const {
+                    const OneBody& hamiltonian = {},
+                    SCFSphericalCoulombView source = {},
+                    std::optional<JKAlgorithm> response_algorithm = {}) const {
     static_assert(channel == SCFStabilityChannel::kInternal ||
                   channel == SCFStabilityChannel::kRHFSpinBreaking);
     context.Validate([&] {
@@ -990,7 +1017,17 @@ class HartreeFock : public SCFIndependentOrbitals {
     });
     WithCollectiveResponse<channel>(context, reference,
                                     std::forward<Consume>(consume), byte_limit,
-                                    hamiltonian);
+                                    hamiltonian, source, response_algorithm);
+  }
+
+  template <class Consume>
+    requires std::same_as<Scalar, double>
+  void WithBorrowedCoulombResponse(ExecutionContext& context,
+                                   const SCFResult<Scalar>& reference,
+                                   Consume&& consume, std::size_t byte_limit,
+                                   SCFSphericalCoulombView source) const {
+    WithResponse(context, reference, std::forward<Consume>(consume), byte_limit,
+                 NonrelativisticOneBody{}, source);
   }
 
   SCFResult<Scalar> Run() const {

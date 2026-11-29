@@ -14,6 +14,7 @@
 #include <optional>
 #include <span>
 #include <type_traits>
+#include <utility>
 
 #include "ci/abelian_space.hpp"
 #include "ci/csf_sigma.hpp"
@@ -34,6 +35,11 @@
 #include "utils/parallel.hpp"
 #include "utils/solver.hpp"
 #include "utils/symmetry.hpp"
+#include "utils/threading.hpp"
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 namespace autoqc {
 
@@ -949,6 +955,319 @@ class CISTPOperator {
         geometry, initial, out, values, roots, workspace, owner_diagonal);
     return SolveWithDiagonal(geometry, diagonal, initial, values, out, roots,
                              options, workspace);
+  }
+
+  std::size_t DirectWorkspaceBytes() const {
+    return ArraySizeAdd(
+        CIDeterminantOperator<T, H>::Bytes(modes_, h_.electrons),
+        ArrayMultiply(CIDeterminantSpace::Dimension(modes_, h_.electrons),
+                      sizeof(T)));
+  }
+
+  // Share the symmetry projection with STP. Apply the Hamiltonian through
+  // Slater–Condon determinant columns and write only the owned sector rows.
+  EigenSolverReport SolveDeterminantInto(
+      typename Geometry::template View<const T, 2> initial,
+      std::span<double> values, typename Geometry::Block out,
+      std::span<EigenRootReport> roots, const EigenSolverOptions& options,
+      SolverWorkspace<Geometry>& workspace, std::span<double> owner_diagonal,
+      std::size_t cache_limit = 0)
+    requires std::same_as<T, IntegralScalar>
+  {
+    const auto& geometry = DistributedSpace();
+    const auto diagonal = PrepareDavidsonDiagonal(
+        geometry, initial, out, values, roots, workspace, owner_diagonal);
+    std::optional<CIDeterminantOperator<T, H>> direct;
+    Buffer<T> amplitudes;
+    constexpr bool kCacheable = kCSF && std::same_as<T, double>;
+    struct Entry {
+      std::size_t target;
+      double value;
+    };
+    struct Column {
+      std::size_t slot, size;
+    };
+    Buffer<T> column_values;
+    Buffer<std::uint16_t> column_targets;
+    Buffer<Column> columns;
+    std::size_t width = 0;
+    Buffer<Entry> cached_components;
+    Buffer<std::size_t> component_offsets;
+    Buffer<T> determinant_images;
+    Buffer<std::uint8_t> image_ready;
+    const auto components = [&](std::size_t row, auto&& use) {
+      const auto bits = bits_.Span();
+      if constexpr (kCSF) {
+        ForBasisDeterminants(row, bits, use);
+      } else if constexpr (kCoupled) {
+        const auto partner = scratch_bits_.Span();
+        const auto weights = BasisComponentsInto(row, bits, partner);
+        use(bits, weights[0]);
+        if (weights[1]) {
+          use(partner, weights[1]);
+        }
+      } else {
+        UnrankInto(row, bits);
+        use(bits, 1.);
+      }
+    };
+    Phase([&] {
+      const auto limit = DirectWorkspaceBytes();
+      ArrayRequire(limit <= budget_.AvailableBytes(),
+                   ArrayErrorCode::kWorkspace);
+      const auto allocator = budget_.GetAllocator();
+      direct.emplace(h_, allocator, limit);
+      amplitudes =
+          AllocateSolverBuffer<T>(allocator, direct->Space().Dimension());
+      if constexpr (kCacheable) {
+        const auto dimension = direct->Space().Dimension();
+        const auto rows = geometry.LocalRows();
+        // shortcut: use the streaming path beyond the measured range of
+        // the determinant-address table.
+        if (!cache_limit || dimension < 64 || dimension > 8192 || !rows) {
+          return;
+        }
+        const auto offsets_count = ArraySizeAdd(rows, 1);
+        const auto offsets_bytes =
+            ArrayMultiply(offsets_count, sizeof(std::size_t));
+        const auto room = std::min(cache_limit, budget_.AvailableBytes());
+        if (offsets_bytes > room) {
+          return;
+        }
+        auto offsets =
+            Buffer<std::size_t>::CreateForOverwrite(allocator, offsets_count);
+        if (!offsets) {
+          return;
+        }
+        auto index = offsets.Value().Span();
+        const auto first = geometry.LocalBegin();
+        std::size_t count = 0;
+        for (auto i = 0UZ; i < rows; ++i) {
+          index[i] = count;
+          components(first + i,
+                     [&](auto, double) { count = ArraySizeAdd(count, 1); });
+        }
+        index[rows] = count;
+        const auto component_bytes = ArrayMultiply(count, sizeof(Entry));
+        if (component_bytes > room - offsets_bytes) {
+          return;
+        }
+        auto links = Buffer<Entry>::CreateForOverwrite(allocator, count);
+        if (!links) {
+          return;
+        }
+        // Forward and adjoint projection visit the same owner-local
+        // Slater determinants in the original CSF expansion order.
+        auto entries = links.Value().Span();
+        for (auto i = 0UZ; i < rows; ++i) {
+          auto cursor = index[i];
+          components(first + i, [&](auto occupation, double weight) {
+            ArrayRequire(cursor < index[i + 1], ArrayErrorCode::kBounds);
+            entries[cursor++] = {direct->Space().RankOccupation(occupation),
+                                 weight};
+          });
+          ArrayRequire(cursor == index[i + 1], ArrayErrorCode::kBounds);
+        }
+        cached_components = std::move(links).Value();
+        component_offsets = std::move(offsets).Value();
+        cache_limit -= ArraySizeAdd(offsets_bytes, component_bytes);
+        const auto table_bytes = ArrayMultiply(dimension, sizeof(Column));
+        if (table_bytes <= std::min(cache_limit, budget_.AvailableBytes())) {
+          auto table = Buffer<Column>::CreateForOverwrite(allocator, dimension);
+          if (table) {
+            auto slots = table.Value().Span();
+            std::ranges::fill(slots, Column{});
+            std::size_t used = 0;
+            // Only the determinants supporting owned CSFs need output columns.
+            for (const auto& component : cached_components.Span()) {
+              auto& slot = slots[component.target].slot;
+              if (!slot) {
+                slot = ++used;
+              }
+            }
+            const auto occupied = direct->Space().Electrons();
+            const auto empty = direct->Space().Modes() - occupied;
+            const auto singles = ArrayMultiply(occupied, empty);
+            const auto doubles =
+                ArrayMultiply(PairCount(occupied, PairKind::kAntisymmetric),
+                              PairCount(empty, PairKind::kAntisymmetric));
+            width = ArraySizeAdd(1, ArraySizeAdd(singles, doubles));
+            const auto entries = ArrayMultiply(used, width);
+            // The cache's determinant dimension is limited to 8192 above.
+            const auto bytes =
+                ArrayMultiply(entries, sizeof(T) + sizeof(std::uint16_t));
+            if (bytes <=
+                std::min(cache_limit - table_bytes, budget_.AvailableBytes())) {
+              auto targets =
+                  Buffer<std::uint16_t>::CreateForOverwrite(allocator, entries);
+              auto values = Buffer<T>::CreateForOverwrite(allocator, entries);
+              if (targets && values) {
+                column_targets = std::move(targets).Value();
+                column_values = std::move(values).Value();
+                columns = std::move(table).Value();
+                cache_limit -= ArraySizeAdd(table_bytes, bytes);
+              }
+            }
+          }
+        }
+        const auto image_bytes =
+            ArrayMultiply(dimension, sizeof(T) + sizeof(std::uint8_t));
+        if (image_bytes <= std::min(cache_limit, budget_.AvailableBytes())) {
+          auto images = Buffer<T>::CreateForOverwrite(allocator, dimension);
+          auto ready =
+              Buffer<std::uint8_t>::CreateForOverwrite(allocator, dimension);
+          if (images && ready) {
+            determinant_images = std::move(images).Value();
+            image_ready = std::move(ready).Value();
+          }
+        }
+      }
+    });
+    const auto visit_addresses = [&](std::size_t local, auto&& use) {
+      if constexpr (kCacheable) {
+        if (component_offsets.Size()) {
+          const auto offsets = component_offsets.Span();
+          const auto row = cached_components.Span().subspan(
+              offsets[local], offsets[local + 1] - offsets[local]);
+          for (const auto& [address, weight] : row) {
+            use(address, weight);
+          }
+          return;
+        }
+      }
+      components(geometry.LocalBegin() + local,
+                 [&](auto occupation, double weight) {
+                   use(direct->Space().RankOccupation(occupation), weight);
+                 });
+    };
+    const auto cached_value = [&](std::size_t offset, std::size_t count) {
+      const auto targets = column_targets.Span().subspan(offset, count);
+      const auto values = column_values.Span().subspan(offset, count);
+      const auto input = amplitudes.Span();
+      T value{};
+      for (auto k = 0UZ; k < count; ++k) {
+        value += ArrayConjugate(values[k]) * input[targets[k]];
+      }
+      return value;
+    };
+    const auto determinant_value = [&](std::size_t address) {
+      if constexpr (kCacheable) {
+        if (columns.Size()) {
+          // The Hamiltonian is fixed for this eigensolve. Keep the emitted
+          // order so cached and streamed columns use the same summation.
+          auto& [slot, count] = columns.Span()[address];
+          const auto offset = (slot - 1) * width;
+          const auto targets = column_targets.Span().subspan(offset, width);
+          const auto values = column_values.Span().subspan(offset, width);
+          if (!count) {
+            direct->ForColumn(address, [&](std::size_t target, T entry) {
+              ArrayRequire(count < values.size(), ArrayErrorCode::kBounds);
+              targets[count] = static_cast<std::uint16_t>(target);
+              values[count++] = entry;
+            });
+          }
+          return cached_value(offset, count);
+        }
+      }
+      T value{};
+      direct->ForColumn(address, [&](std::size_t target, T entry) {
+        value += ArrayConjugate(entry) * amplitudes.Span()[target];
+      });
+      return value;
+    };
+    const auto image_value = [&](std::size_t address) {
+      if constexpr (kCacheable) {
+        if (image_ready.Size()) {
+          auto& ready = image_ready.Span()[address];
+          auto& value = determinant_images.Span()[address];
+          if (!ready) {
+            value = determinant_value(address);
+            ready = 1;
+          }
+          return value;
+        }
+      }
+      return determinant_value(address);
+    };
+    const auto project_image = [&](auto to, const auto& image) {
+      for (auto i = 0UZ; i < to.Size(); ++i) {
+        T value{};
+        visit_addresses(i, [&](std::size_t address, double weight) {
+          value += weight * image(address);
+        });
+        to.At({i}) = value;
+      }
+    };
+#ifdef _OPENMP
+    const auto image_threads = [&] {
+      if constexpr (kCacheable) {
+        if (image_ready.Size() && columns.Size() && !omp_get_level()) {
+          const auto used = column_values.Size() / width;
+          // Keep cache dot products coarse enough to amortize an OpenMP team.
+          return std::max(
+              1, std::min(ThreadingFor(context_->Policy()).outer_threads,
+                          static_cast<int>(used / 64)));
+        }
+      }
+      return 1;
+    }();
+    bool columns_ready = false;
+#endif
+    auto action = [&](typename Geometry::ConstVector x,
+                      typename Geometry::Vector y) {
+      context_->Sum(amplitudes.Span(), [&] {
+        std::ranges::fill(amplitudes.Span(), T{});
+        geometry.WithLocal(x, [&](auto from) {
+          for (auto i = 0UZ; i < from.Size(); ++i) {
+            const auto v = from.At({i});
+            if (v != T{}) {
+              visit_addresses(i, [&](std::size_t address, double weight) {
+                amplitudes.Span()[address] += weight * v;
+              });
+            }
+          }
+        });
+      });
+      Phase([&] {
+#ifdef _OPENMP
+        if constexpr (kCacheable) {
+          if (image_threads > 1 && columns_ready) {
+            auto images = determinant_images.Span();
+            const auto metadata = columns.Span();
+#pragma omp parallel for num_threads(image_threads) schedule(static)
+            for (auto address = 0UZ; address < metadata.size(); ++address) {
+              const auto [slot, count] = metadata[address];
+              if (slot) {
+                images[address] = cached_value((slot - 1) * width, count);
+              }
+            }
+            geometry.WithLocal(y, [&](auto to) {
+              project_image(to, [&](auto address) { return images[address]; });
+            });
+            return;
+          }
+        }
+#endif
+        // Several CSFs can share a determinant. Its image is valid only for x.
+        std::ranges::fill(image_ready.Span(), std::uint8_t{});
+        geometry.WithLocal(y, [&](auto to) { project_image(to, image_value); });
+#ifdef _OPENMP
+        // The first projection initializes every occupied cache slot.
+        if constexpr (kCacheable) {
+          columns_ready = true;
+        }
+#endif
+      });
+    };
+    const auto precondition = [&](auto residual, auto direction,
+                                  SolverStep step) {
+      geometry.WithLocal(residual, [&](auto from) {
+        geometry.WithLocal(direction,
+                           [&](auto to) { diagonal(from, to, step); });
+      });
+    };
+    return DavidsonInto(geometry, action, precondition, initial, values, out,
+                        roots, options, workspace);
   }
 
   // Peak preparation scratch, charged to the operator budget. The caller
@@ -4274,26 +4593,9 @@ class CISTPOperator {
                                  std::span<Word> output) const
     requires kAbelianTR
   {
-    std::ranges::fill(output, Word{0});
-    const auto destinations = kramers_map_->destinations.Span();
-    const auto phases = kramers_map_->phases.Span();
-    unsigned phase = kramers_map_->frozen_phase;
-    int order = 1;
-    for (std::size_t word = 0; word < input.size(); ++word) {
-      for (auto bits = input[word]; bits; bits &= bits - 1) {
-        const auto p =
-            word * CIDeterminantSpace::kWordBits + std::countr_zero(bits);
-        const auto q = destinations[p];
-        // Count inversions by the previously inserted modes above q.
-        phase += phases[p];
-        if (order * CIDeterminantSpace::Phase(output, q) < 0) {
-          phase += 2;
-        }
-        order = -order;
-        CIDeterminantSpace::Toggle(output, q);
-      }
-    }
-    return phase & 3U;
+    return CIDeterminantSpace::TransformOccupationInto(
+        input, output, kramers_map_->destinations.Span(),
+        kramers_map_->phases.Span(), kramers_map_->frozen_phase);
   }
 
   static constexpr std::uint8_t kNoWeight = 16;

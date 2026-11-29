@@ -1572,6 +1572,22 @@ static void CheckAbelianKramers(ExecutionContext& context) {
   EXPECT_NO_THROW(CheckAbelianKramersPartners<PointGroup::kC2h>(context));
 }
 
+static void CheckCanonicalPairCharges() {
+  using Group = DoublePointGroupTable<PointGroup::kC2>;
+  const std::array<std::uint16_t, 4> labels{2, 3, 0, 2};
+  std::array<std::uint16_t, 6> packed{};
+  const auto counts = CICanonicalPairChargesInto<Group>(labels, packed);
+  // Generator characters in irrep order are 1, -1, i, -i.
+  EXPECT_EQ(packed, (std::array<std::uint16_t, 6>{0, 2, 3, 1, 0, 2}));
+  EXPECT_EQ(counts, (std::array<std::size_t, 5>{0, 2, 1, 2, 1}));
+
+  auto invalid = labels;
+  invalid.back() = Group::kIrrepCount;
+  const auto saved = packed;
+  EXPECT_THROW(CICanonicalPairChargesInto<Group>(invalid, packed), ArrayError);
+  EXPECT_EQ(packed, saved);
+}
+
 TEST(FCISolver, DoubleGroups) {
   Runtime runtime(
       RuntimeOptions{.use_mpi = std::getenv("AUTOQC_FCI_STP_MPI") != nullptr,
@@ -1579,6 +1595,7 @@ TEST(FCISolver, DoubleGroups) {
                                   .node_threads = 4,
                                   .node_memory_bytes = 256UZ * 1024 * 1024}});
   ExecutionContext context(runtime);
+  CheckCanonicalPairCharges();
   CheckPartnerAcrossWords();
   CheckQuaternionRows(context);
   CheckQuaternionKramers(context);

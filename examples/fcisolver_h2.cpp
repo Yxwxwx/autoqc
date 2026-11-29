@@ -7,7 +7,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
-#include <optional>
 #include <span>
 
 #include "ao2mo.hpp"
@@ -387,95 +386,71 @@ static void RunH2FCI(ExecutionContext& context) {
   constexpr std::array<std::size_t, 2> kPartition{2, 2};
   auto stp =
       solver.PrepareSTP(kPartition, {.cached_link_bytes = 64 * 1024}, &context);
-  const auto& distributed = stp.DistributedSpace();
-  auto guesses = distributed.MakeBank(kDimension, allocator);
-  auto states = distributed.MakeBank(kDimension, allocator);
-  const auto guess = distributed.Bind(guesses);
-  const auto state = distributed.Bind(states);
-  distributed.WithLocal(guess, [&](auto tile) {
-    FillInto(tile, 0.);
-    for (std::size_t i = 0; i < tile.shape()[0]; ++i) {
-      tile.At({i, distributed.LocalBegin() + i}) = 1.;
-    }
-  });
   options.orthogonalization.method = GramSchmidt::kCgs2;
-  const auto eigen = EigenWorkspace(distributed, options);
-  const auto metadata =
-      distributed.BankRequirements(eigen.Vectors()).metadata_bytes;
-  Buffer<std::byte> backing;
-  Buffer<double> diagonal;
-  std::optional<SolverWorkspace<GlobalArraySpace<double>>> workspace;
-  context.Validate([&] {
-    const auto new_bytes =
-        ArraySizeAdd(ArraySizeAdd(eigen.Bytes(), metadata),
-                     ArrayMultiply(distributed.LocalRows(), sizeof(double)));
-    ArrayRequire(new_bytes <= mol.ResourceOwner()->AvailableBytes(),
-                 ArrayErrorCode::kWorkspace);
-    auto allocation = eigen.Allocate(allocator);
-    ArrayRequire(static_cast<bool>(allocation), ArrayErrorCode::kWorkspace);
-    backing = std::move(allocation).Value();
-    diagonal = AllocateSolverBuffer<double>(allocator, distributed.LocalRows());
-    workspace.emplace(eigen, distributed, backing.Span());
-  });
-  workspace->PrepareVectorBank(allocator, metadata);
-  std::array<double, kDimension> energies{};
-  std::array<EigenRootReport, kDimension> roots{};
-  const auto report =
-      stp.SolveInto(distributed.ReadOnly(guess), energies, state, roots,
-                    options, *workspace, diagonal.Span());
-  context.Require(report.converged_roots == kDimension,
-                  ArrayErrorCode::kNumeric);
-  const auto result_block = distributed.ReadOnly(state);
-  for (std::size_t i = 0; i < kDimension; ++i) {
-    context.Require(std::abs(energies[i] - kReference[i]) < 1e-10 &&
-                        roots[i].verified && roots[i].residual < 1e-11,
-                    ArrayErrorCode::kNumeric);
-    for (std::size_t j = 0; j < kDimension; ++j) {
-      const double error =
-          std::abs(distributed.Dotc(distributed.Column(result_block, i),
-                                    distributed.Column(result_block, j)) -
-                   (i == j));
-      ArrayRequire(error < 1e-12, ArrayErrorCode::kNumeric);
-    }
-    if (context.Rank() == 0) {
-      msg::println(
-          "STP on {} ranks, root {}  E = {:.12f} Eh  residual = {:.3e}",
-          context.Size(), i, energies[i], roots[i].residual);
-    }
-  }
-  const auto ground = distributed.Column(result_block, 0);
-  const bool receiving = context.Rank() == 0;
-  stp.RDM1Into(ground, ground, receiving ? d : NDArray<double, 2>{});
-  std::array<double, 256> stp_gamma_values{};
-  const NDArray<double, 4> stp_gamma(stp_gamma_values, {4, 4, 4, 4});
-  stp.RDM2Into(ground, ground, receiving ? stp_gamma : NDArray<double, 4>{});
-  context.Validate([&] {
-    if (!receiving) {
-      return;
-    }
-    double trace = 0., energy = input.core_energy, density_defect = 0.;
-    for (std::size_t p = 0; p < 4; ++p) {
-      trace += d.At({p, p});
-      for (std::size_t q = 0; q < 4; ++q) {
-        energy += input.OneBody(q, p) * d.At({p, q});
-        for (std::size_t r = 0; r < 4; ++r) {
-          for (std::size_t s = 0; s < 4; ++s) {
-            const auto value = stp_gamma.At({p, q, r, s});
-            energy += .25 * input.Antisymmetrized(r, s, p, q) * value;
-            density_defect = std::max(density_defect,
-                                      std::abs(value - gamma.At({p, q, r, s})));
+  WithCISTPEigenstates(
+      stp, backend, context, options,
+      [&](auto& op, auto result_block, auto energies, auto roots) {
+        const auto& distributed = op.DistributedSpace();
+        for (std::size_t i = 0; i < kDimension; ++i) {
+          context.Require(std::abs(energies[i] - kReference[i]) < 1e-10 &&
+                              roots[i].verified && roots[i].residual < 1e-11,
+                          ArrayErrorCode::kNumeric);
+          for (std::size_t j = 0; j < kDimension; ++j) {
+            const double error =
+                std::abs(distributed.Dotc(distributed.Column(result_block, i),
+                                          distributed.Column(result_block, j)) -
+                         (i == j));
+            ArrayRequire(error < 1e-12, ArrayErrorCode::kNumeric);
+          }
+          if (context.Rank() == 0) {
+            msg::println(
+                "STP on {} ranks, root {}  E = {:.12f} Eh  residual = {:.3e}",
+                context.Size(), i, energies[i], roots[i].residual);
           }
         }
-      }
-    }
-    const auto energy_defect = std::abs(energy - energies[0]);
-    ArrayRequire(std::abs(trace - input.electrons) < 1e-12 &&
-                     energy_defect < 1e-12 && density_defect < 1e-12,
-                 ArrayErrorCode::kNumeric);
-    msg::println(
-        "STP RDM on {} ranks  energy defect {:.3e}  2-RDM defect {:.3e}",
-        context.Size(), energy_defect, density_defect);
-  });
+        const auto ground = distributed.Column(result_block, 0);
+        const bool receiving = context.Rank() == 0;
+        op.RDM1Into(ground, ground, receiving ? d : NDArray<double, 2>{});
+        std::array<double, 256> stp_gamma_values{};
+        const NDArray<double, 4> stp_gamma(stp_gamma_values, {4, 4, 4, 4});
+        op.RDM2Into(ground, ground,
+                    receiving ? stp_gamma : NDArray<double, 4>{});
+        context.Validate([&] {
+          if (!receiving) {
+            return;
+          }
+          double trace = 0., energy = input.core_energy, density_defect = 0.;
+          for (std::size_t p = 0; p < 4; ++p) {
+            trace += d.At({p, p});
+            for (std::size_t q = 0; q < 4; ++q) {
+              energy += input.OneBody(q, p) * d.At({p, q});
+              for (std::size_t r = 0; r < 4; ++r) {
+                for (std::size_t s = 0; s < 4; ++s) {
+                  const auto value = stp_gamma.At({p, q, r, s});
+                  energy += .25 * input.Antisymmetrized(r, s, p, q) * value;
+                  density_defect = std::max(
+                      density_defect, std::abs(value - gamma.At({p, q, r, s})));
+                }
+              }
+            }
+          }
+          const auto energy_defect = std::abs(energy - energies[0]);
+          ArrayRequire(std::abs(trace - input.electrons) < 1e-12 &&
+                           energy_defect < 1e-12 && density_defect < 1e-12,
+                       ArrayErrorCode::kNumeric);
+          msg::println(
+              "STP RDM on {} ranks  energy defect {:.3e}  2-RDM defect {:.3e}",
+              context.Size(), energy_defect, density_defect);
+        });
+      },
+      [](const auto& distributed, auto initial_bank) {
+        distributed.WithLocal(initial_bank, [&](auto tile) {
+          FillInto(tile, 0.);
+          for (auto i = 0UZ; i < tile.shape()[0]; ++i) {
+            tile.At({i, distributed.LocalBegin() + i}) = 1.;
+          }
+        });
+      });
 }
 
 }  // namespace autoqc

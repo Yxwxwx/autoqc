@@ -1539,10 +1539,14 @@ inline GtoPlan GtoPlan::MaterializeShellPlan(Allocator allocator) const {
 
 template <class T>
 inline void GtoPlan::Compute(MoleView molecule, NDArray<T> output,
-                             Allocator allocator,
-                             ExecutionContext& context) const {
+                             Allocator allocator, ExecutionContext& context,
+                             std::size_t partition,
+                             std::size_t partitions) const {
   ArrayRequire(whole_.has_value(), ArrayErrorCode::kLayout);
   const auto& whole = *whole_;
+  ArrayRequire(partition < partitions &&
+                   (partitions == 1 || whole.symmetry == GtoSymmetry::kS4),
+               ArrayErrorCode::kLayout);
   const std::array inputs{molecule};
   RequireInputs(inputs);
   ValidateGtoInputs(inputs);
@@ -1614,6 +1618,15 @@ inline void GtoPlan::Compute(MoleView molecule, NDArray<T> output,
           ? std::min(ArrayMultiply(kBatchLimit, block_size),
                      (std::size_t{256} << 10) / sizeof(T))
           : ArrayMultiply(block_size, capacity);
+  const auto batches = pair_batches_.Size() > 1 ? pair_batches_.Size() - 1 : 0;
+  const auto jobs = batches ? ArrayMultiply(batches, batches) : Size();
+  const auto chunk = batches ? 1UZ : capacity;
+  const auto stride = ArrayMultiply(chunk, partitions);
+  const auto first_job = ArrayMultiply(chunk, partition);
+  if (partitions > 1) {
+    (void)ArraySizeAdd(std::max(first_job, jobs),
+                       ArrayMultiply(ArraySizeAdd(count, 1), stride));
+  }
   struct alignas(kDefaultAlignment) Worker {
     std::optional<GtoEngine> engine;
     Buffer<T> data;
@@ -1668,10 +1681,10 @@ inline void GtoPlan::Compute(MoleView molecule, NDArray<T> output,
                      .nao[static_cast<std::size_t>(Request().representation)];
   // Do this only after all validation and resource admission have succeeded.
   // Filtered pair tiles do not visit every skipped output orbit.
-  if (schwarz_.Size() != 0) {
+  if (partitions > 1 || schwarz_.Size() != 0) {
     std::fill_n(output.data(), output.Size(), T{});
   }
-  std::atomic<std::size_t> next{0};
+  std::atomic<std::size_t> next{first_job};
   context.ForEach(count, [&](std::size_t w, WorkerContext&) {
     auto& worker = workers[w];
     std::array<std::array<std::ptrdiff_t, 4>, kBatchLimit> strides{};
@@ -1768,8 +1781,7 @@ inline void GtoPlan::Compute(MoleView molecule, NDArray<T> output,
         }
       }
     };
-    if (pair_batches_.Size() > 1) {
-      const auto batches = pair_batches_.Size() - 1;
+    if (batches) {
       const auto pairs = [&](std::size_t b) {
         const auto begin = pair_batches_.Span()[b];
         return pair_order_.Span().subspan(begin,
@@ -1796,8 +1808,8 @@ inline void GtoPlan::Compute(MoleView molecule, NDArray<T> output,
       };
       // Small pair tiles distribute expensive general contractions across
       // workers. Boundary pieces retain the original canonical p>=q ownership.
-      const auto jobs = ArrayMultiply(batches, batches);
-      for (auto job = next.fetch_add(1); job < jobs; job = next.fetch_add(1)) {
+      for (auto job = next.fetch_add(stride); job < jobs;
+           job = next.fetch_add(stride)) {
         const auto bra = pairs(job / batches);
         const auto ket = pairs(job % batches);
         if (ket.front() > bra.back()) {
@@ -1836,8 +1848,8 @@ inline void GtoPlan::Compute(MoleView molecule, NDArray<T> output,
       }
       return;
     }
-    for (auto first = next.fetch_add(capacity); first < Size();
-         first = next.fetch_add(capacity)) {
+    for (auto first = next.fetch_add(stride); first < jobs;
+         first = next.fetch_add(stride)) {
       const auto size = std::min(capacity, Size() - first);
       const auto blocks = whole.compact
                               ? std::span<const Block>(generated).first(size)
@@ -1856,11 +1868,64 @@ inline void GtoPlan::Into(MoleView molecule, NDArray<double> output,
                           ExecutionContext& context) const {
   Compute(molecule, output, allocator, context);
 }
+inline void GtoPlan::Into(MoleView molecule, NDArray<double> output,
+                          Allocator allocator, ExecutionContext& context,
+                          std::size_t partition, std::size_t partitions) const {
+  ArrayRequire(whole_ && whole_->symmetry == GtoSymmetry::kS4,
+               ArrayErrorCode::kLayout);
+  Compute(molecule, output, allocator, context, partition, partitions);
+}
 inline void GtoPlan::Into(MoleView molecule,
                           NDArray<std::complex<double>> output,
                           Allocator allocator,
                           ExecutionContext& context) const {
   Compute(molecule, output, allocator, context);
+}
+
+// Full kappa=0 basis change; caller owns output, transient shell scratch is
+// charged to allocator. No Hermitian/Kramers projection is involved.
+inline void GtoMolecularSpinorTransformInto(
+    MoleView molecule, NDArray<std::complex<double>, 2> output,
+    Allocator allocator) {
+  using C = std::complex<double>;
+  const auto spatial = molecule.layout.ao_loc[1],
+             native = molecule.layout.ao_loc[2];
+  const auto n = spatial.back();
+  ArrayRequire(output.shape()[0] == ArrayMultiply(2, n) &&
+               output.shape()[1] == output.shape()[0]);
+  FillInto(output, C{});
+  std::size_t maximum = 0;
+  for (const auto& instance : molecule.layout.shells) {
+    const auto shell =
+        molecule.bases[instance.basis_slot].shells[instance.radial_shell];
+    maximum = std::max(maximum, SpinorAngularSize(shell.l));
+  }
+  auto angular = GtoAllocate<C>(allocator, ArrayMultiply(maximum, maximum));
+  for (std::size_t s = 0; s < molecule.layout.shells.size(); ++s) {
+    const auto instance = molecule.layout.shells[s];
+    const auto shell =
+        molecule.bases[instance.basis_slot].shells[instance.radial_shell];
+    const auto ns = AngularSize(shell.l, AoRepresentation::kSpherical),
+               nt = SpinorAngularSize(shell.l);
+    ArrayRequire(
+        nt == ArrayMultiply(2, ns) &&
+            native[s + 1] - native[s] == ArrayMultiply(shell.nctr, nt) &&
+            spatial[s + 1] - spatial[s] == ArrayMultiply(shell.nctr, ns),
+        ArrayErrorCode::kLayout);
+    const NDArray<C, 2> transform(angular.Span(), {nt, nt});
+    SphericalToSpinorInto(shell.l, transform);
+    for (std::size_t c = 0; c < shell.nctr; ++c) {
+      for (std::size_t spin = 0; spin < 2; ++spin) {
+        for (std::size_t a = 0; a < ns; ++a) {
+          for (std::size_t b = 0; b < nt; ++b) {
+            output.At(
+                {spin * n + spatial[s] + c * ns + a, native[s] + c * nt + b}) =
+                transform.At({spin * ns + a, b});
+          }
+        }
+      }
+    }
+  }
 }
 
 // Preparation-time rectangular overlap, including different bases/geometry.

@@ -60,6 +60,16 @@ class SCFMultipletOrbitalChart {
             Prepare(occupations, labels, active, limit, select), occupations,
             labels, allocator, active, select) {}
 
+  // A prepared MCSCF chart distinguishes three partitions by their tags.
+  static SCFMultipletOrbitalChart FromPartitions(
+      NDArray<const double, 2> tags, std::span<const SymmetryBasisLabel> labels,
+      Allocator allocator, std::span<const std::uint8_t> active,
+      std::size_t limit) {
+    return SCFMultipletOrbitalChart(
+        Prepare<true>(tags, labels, active, limit, nullptr), tags, labels,
+        allocator, active, nullptr);
+  }
+
   static std::size_t MaxCoordinates(std::size_t orbitals) {
     if constexpr (kPaired) {
       ArrayRequire(orbitals % 2 == 0, ArrayErrorCode::kShape);
@@ -233,6 +243,62 @@ class SCFMultipletOrbitalChart {
           Transform(k, x.At({reduced})) * scales_.Span()[reduced]);
     }
   }
+
+  std::size_t RotateJvpWorkspaceElements(std::size_t rows) const {
+    return ArraySizeAdd(ArrayMultiply(2, full_.Coordinates()),
+                        full_.RotateJvpWorkspaceElements(rows));
+  }
+  std::size_t RotateVjpWorkspaceElements(std::size_t rows) const {
+    return ArraySizeAdd(ExtraScratch(), full_.RotateVjpWorkspaceElements(rows));
+  }
+  std::size_t RotateVjpJvpWorkspaceElements(std::size_t rows) const {
+    return ArraySizeAdd(ArraySizeAdd(ExtraScratch(), full_.Coordinates()),
+                        full_.RotateVjpJvpWorkspaceElements(rows));
+  }
+
+  template <LapackScalar T>
+  void RotateJvpInto(NDArray<const T, 2> base, NDArray<const T, 1> x,
+                     std::span<const std::type_identity_t<T>> direction,
+                     NDArray<T, 2> output,
+                     std::span<std::type_identity_t<T>> scratch) const {
+    CheckCoordinates(x);
+    ArrayRequire(direction.size() == x.Storage().size(),
+                 ArrayErrorCode::kShape);
+    const auto d = x.Rebind(direction, x.Origin());
+    CheckCoordinates(d);
+    CheckWritable(output);
+    ArrayCheckOutput(output, base, x, d);
+    scratch = CheckScratch(scratch, RotateJvpWorkspaceElements(base.shape()[0]),
+                           base, x, d, output);
+    const auto n = full_.Coordinates();
+    const NDArray<T, 1> fx(scratch.first(n), {n}),
+        dx(scratch.subspan(n, n), {n});
+    Expand(x, fx);
+    Expand(d, dx);
+    full_.RotateJvpInto(base, fx.AsConst(), dx.Storage(), output,
+                        scratch.subspan(2 * n));
+  }
+
+  template <LapackScalar T>
+  void RotateVjpInto(NDArray<const T, 2> base, NDArray<const T, 1> x,
+                     NDArray<const T, 2> seed,
+                     std::span<std::type_identity_t<T>> adjoint,
+                     std::span<std::type_identity_t<T>> scratch) const {
+    RotatePullback<false>(base, x, seed, {}, {}, adjoint, scratch);
+  }
+
+  template <LapackScalar T>
+  void RotateVjpJvpInto(NDArray<const T, 2> base, NDArray<const T, 1> x,
+                        std::span<const std::type_identity_t<T>> direction,
+                        NDArray<const T, 2> seed,
+                        NDArray<const T, 2> seed_direction,
+                        std::span<std::type_identity_t<T>> adjoint,
+                        std::span<std::type_identity_t<T>> scratch) const {
+    ArrayRequire(direction.size() == x.Storage().size(),
+                 ArrayErrorCode::kShape);
+    RotatePullback<true>(base, x, seed, x.Rebind(direction, x.Origin()),
+                         seed_direction, adjoint, scratch);
+  }
   template <LapackScalar T>
   void GradientInto(NDArray<const T, 3> fock, NDArray<const T, 1> x,
                     NDArray<T, 1> output,
@@ -323,6 +389,44 @@ class SCFMultipletOrbitalChart {
   }
 
  private:
+  template <bool jvp, LapackScalar T>
+  void RotatePullback(NDArray<const T, 2> base, NDArray<const T, 1> x,
+                      NDArray<const T, 2> seed, NDArray<const T, 1> d,
+                      NDArray<const T, 2> seed_direction, std::span<T> adjoint,
+                      std::span<T> scratch) const {
+    CheckCoordinates(x);
+    if constexpr (jvp) {
+      CheckCoordinates(d);
+    }
+    ArrayRequire(adjoint.size() == x.Storage().size(), ArrayErrorCode::kShape);
+    ArrayRequire(!x.IsConjugated(), ArrayErrorCode::kLayout);
+    const NDArray<T, 1> output(adjoint, {x.Size()}, {x.strides()[0]},
+                               x.Origin());
+    CheckOutput(output);
+    ArrayCheckOutput(output, base, x, seed, d, seed_direction);
+    const auto rows = base.shape()[0];
+    scratch = CheckScratch(scratch,
+                           jvp ? RotateVjpJvpWorkspaceElements(rows)
+                               : RotateVjpWorkspaceElements(rows),
+                           base, x, seed, d, seed_direction, output);
+    const auto n = full_.Coordinates();
+    const NDArray<T, 1> fx(scratch.first(n), {n});
+    auto gradient = scratch.subspan(n, n);
+    std::ranges::fill(gradient, T{});
+    Expand(x, fx);
+    auto work = scratch.subspan(ExtraScratch());
+    if constexpr (jvp) {
+      const NDArray<T, 1> dx(work.first(n), {n});
+      Expand(d, dx);
+      full_.RotateVjpJvpInto(base, fx.AsConst(), dx.Storage(), seed,
+                             seed_direction, gradient, work.subspan(n));
+    } else {
+      full_.RotateVjpInto(base, fx.AsConst(), seed, gradient, work);
+    }
+    Publish(NDArray<const T, 1>(gradient, {n}),
+            scratch.subspan(2 * n, coordinates_), output, T{1});
+  }
+
   struct Plan {
     std::size_t full = 0, reduced = 0;
   };
@@ -350,7 +454,7 @@ class SCFMultipletOrbitalChart {
       return true;
     };
   }
-  template <class Select>
+  template <bool partitions = false, class Select>
   static Plan Prepare(NDArray<const double, 2> occupations,
                       std::span<const SymmetryBasisLabel> labels,
                       std::span<const std::uint8_t> active, std::size_t limit,
@@ -387,7 +491,7 @@ class SCFMultipletOrbitalChart {
             SymmetryKramersEigensolver<Group>::Partner(offsets, labels, p);
         (void)sign;
         ArrayRequire(
-            occupations.At({0, p}) <= 1 &&
+            (partitions || occupations.At({0, p}) <= 1) &&
                 occupations.At({0, p}) == occupations.At({0, partner}) &&
                 (active.empty() || active[p] == active[partner]),
             ArrayErrorCode::kLayout);
@@ -589,7 +693,7 @@ class SCFMultipletOrbitalChart {
   }
   template <class T>
   void Publish(NDArray<const T, 1> expanded, std::span<T> stage,
-               NDArray<T, 1> output) const {
+               NDArray<T, 1> output, T beta = T{}) const {
     std::fill(stage.begin(), stage.end(), T{});
     for (std::size_t k = 0; k < full_.Coordinates(); ++k) {
       const auto reduced = Coordinate(k);
@@ -604,7 +708,7 @@ class SCFMultipletOrbitalChart {
     for (const auto value : stage) {
       ArrayRequire(SolverFinite(value), ArrayErrorCode::kNumeric);
     }
-    CopyInto(NDArray<const T, 1>(stage, {coordinates_}), output);
+    CopyInto(NDArray<const T, 1>(stage, {coordinates_}), output, T{1}, beta);
   }
   std::size_t Coordinate(std::size_t k) const {
     if constexpr (kPaired) {

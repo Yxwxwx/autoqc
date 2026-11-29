@@ -576,6 +576,45 @@ TEST(JK, PackedAndDirectMatchIndependentFullDomainComplexDensity) {
           EXPECT_EQ(tracked.Stats().allocations, allocations);
         }
       }
+      if constexpr (std::same_as<A, double> && std::same_as<T, double>) {
+        const auto pairs = PairCount(n, PairKind::kSymmetric);
+        const GtoPlan pair_plan(request, molecule.View(), GtoSymmetry::kS4,
+                                allocator);
+        auto pair_values = GtoAllocate<double>(allocator, pairs * pairs);
+        const NDArray<double, 2> pair_matrix(pair_values.Span(),
+                                             {pairs, pairs});
+        pair_plan.Into(molecule.View(), pair_matrix.AsDynamic(), allocator,
+                       context);
+        const std::span<const double> borrowed = pair_values.Span();
+        const auto prepare = [&](std::span<const double> data) {
+          return JKPlan<double>(molecule.View(), request, JKAlgorithm::kInCore,
+                                GtoSymmetry::kS4, allocator, context,
+                                kMaxAllocation, data);
+        };
+        EXPECT_THROW((void)prepare(borrowed.first(borrowed.size() - 1)),
+                     ArrayError);
+        const auto plan = prepare(borrowed);
+        EXPECT_EQ(plan.PayloadBytes(), 0U);
+        const auto view = plan.IntegralView();
+        EXPECT_EQ(view.Payload().data(), borrowed.data());
+        JKWorkspace<double> work(plan, 2, allocator);
+        auto overlap = outputs;
+        overlap[0].j = {pair_values.Span().first(n * n), {n, n}};
+        EXPECT_THROW(GetJKInto(work, std::span(inputs), std::span(overlap)),
+                     ArrayError);
+        GetJKInto(work, std::span(inputs), std::span(outputs));
+        for (auto i = 0UZ; i < actual.Size(); ++i) {
+          EXPECT_NEAR(actual.Span()[i], expected.Span()[i], 2e-11);
+        }
+        for (auto owner = 0UZ; owner < 3; ++owner) {
+          work.Compute(inputs, outputs, true, true,
+                       owner == 0 ? GtoWrite::kAssign : GtoWrite::kAccumulate,
+                       JKTaskRange{owner, work.TaskCount(), 3});
+        }
+        for (auto i = 0UZ; i < actual.Size(); ++i) {
+          EXPECT_NEAR(actual.Span()[i], expected.Span()[i], 2e-11);
+        }
+      }
     };
     if (representation == AoRepresentation::kSpinor) {
       for (auto op :

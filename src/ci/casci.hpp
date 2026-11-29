@@ -16,11 +16,13 @@
 
 #include "ao2mo/gto.hpp"
 #include "ci/fcisolver.hpp"
+#include "ci/orbital_frame.hpp"
 #include "ci/relativistic.hpp"
 #include "ci/space.hpp"
 #include "method.hpp"
 #include "orbitals/uno.hpp"
 #include "scf/iteration.hpp"
+#include "scf/symmetry_state.hpp"
 #include "utils/allocator.hpp"
 #include "utils/parallel.hpp"
 
@@ -158,6 +160,27 @@ class CASCI {
     }
   }
 
+  // The callback borrows the prepared Hamiltonian and must finish before
+  // returning. A trial changes the frame without changing the HF reference.
+  template <class Symmetry = NoSymmetry, class Use>
+  void WithHamiltonian(ExecutionContext& context, Use&& use,
+                       const CITrialOrbitals<Scalar>* trial = nullptr) const {
+    context.MatchWords(std::array<std::uint64_t, 1>{trial != nullptr});
+    context.Validate([&] {
+      if (trial) {
+        ArrayRequire((kRestricted && !use_uno) || !kSpatial,
+                     ArrayErrorCode::kLayout);
+        (void)trial->Coefficients(reference_);
+      }
+    });
+    if constexpr (kSpatial) {
+      WithSpatialHamiltonian<Scalar, Symmetry>(context, std::forward<Use>(use),
+                                               trial);
+    } else {
+      WithSpinorHamiltonian<Symmetry>(context, std::forward<Use>(use), trial);
+    }
+  }
+
   template <class Solver>
   void SolveInto(ExecutionContext& context, Solver& solver,
                  std::span<double> energies) const {
@@ -182,11 +205,13 @@ class CASCI {
   }
 
  private:
-  NDArray<const Scalar, 2> Coefficients(std::size_t spin) const {
+  NDArray<const Scalar, 2> Coefficients(
+      std::size_t spin, const CITrialOrbitals<Scalar>* trial) const {
     if constexpr (use_uno) {
       return uno_->Coefficients();
     }
-    return reference_.Coefficients(spin);
+    return trial ? trial->Coefficients(reference_)
+                 : reference_.Coefficients(spin);
   }
 
   void SetOrbitals(std::size_t spin, CASCIOrbitals orbitals) {
@@ -266,7 +291,8 @@ class CASCI {
   template <class T>
   void SpatialOneBody(ExecutionContext& context, BudgetAllocator<>& budget,
                       const std::array<NDArray<T, 2>, kChannels>& one,
-                      double& core, double scale) const {
+                      double& core, double scale,
+                      const CITrialOrbitals<Scalar>* trial) const {
     const auto n = reference_.Frame().dimension;
     const std::array shape{kReferenceChannels, n, n};
     const auto frozen = !InactiveOrbitals().empty() ||
@@ -294,7 +320,7 @@ class CASCI {
             const NDArray<Scalar, 2> c(pack.Span(), {n, cols.size()});
             AO2MOSelection<Scalar>{reference_.Frame(),
                                    {reference_.Identity(), 1},
-                                   Coefficients(spin),
+                                   Coefficients(spin, trial),
                                    cols,
                                    spin}
                 .PackInto(c);
@@ -339,7 +365,7 @@ class CASCI {
         const NDArray<Scalar, 2> active(projected.Span(), {width, width});
         AO2MOSelection<Scalar>{reference_.Frame(),
                                {reference_.Identity(), 1},
-                               Coefficients(spin),
+                               Coefficients(spin, trial),
                                cols,
                                spin}
             .PackInto(c);
@@ -367,7 +393,8 @@ class CASCI {
   template <class T, std::size_t count>
   void SpatialTwoBody(const std::array<NDArray<T, 4>, count>& eri,
                       BudgetAllocator<>& budget, const ExecutionPolicy& policy,
-                      double scale) const {
+                      double scale,
+                      const CITrialOrbitals<Scalar>* trial) const {
     if (scale == 0.) {
       for (const auto out : eri) {
         FillInto(out, T{});
@@ -398,7 +425,7 @@ class CASCI {
     const auto select = [&](std::size_t spin) {
       typename Half::Selections selected{};
       for (auto component = 0UZ; component < spins; ++component) {
-        auto coefficients = Coefficients(spin);
+        auto coefficients = Coefficients(spin, trial);
         if constexpr (kGeneral) {
           coefficients = coefficients.SliceAxis(
               0, NDArraySlice::Range(component * frame.dimension,
@@ -456,8 +483,14 @@ class CASCI {
     }
   }
 
-  template <class T, class Use>
-  void WithSpatialHamiltonian(ExecutionContext& context, Use&& use) const {
+  template <class T, class Symmetry = NoSymmetry, class Use>
+  void WithSpatialHamiltonian(
+      ExecutionContext& context, Use&& use,
+      const CITrialOrbitals<Scalar>* trial = nullptr) const {
+    using Group = typename Symmetry::GroupType;
+    constexpr bool kProject = Group::kOrder > 1 && kRestricted && !use_uno &&
+                              std::same_as<T, double> &&
+                              !requires { Group::kDoubleGroup; };
     std::size_t limit = 0;
     context.Validate([&] {
       const auto& molecule = reference_.Molecule();
@@ -468,7 +501,16 @@ class CASCI {
               reference_.Frame() == hf_.Frame() &&
               molecule.View().state_hash == hf_.Molecule().View().state_hash,
           ArrayErrorCode::kLayout);
+      if constexpr (Group::kOrder > 1) {
+        const auto group = reference_.PointGroupState();
+        ArrayRequire(kProject && !group.Empty() && !group.IsDoubleGroup() &&
+                         group.Convention() == Group::kConvention,
+                     ArrayErrorCode::kLayout);
+      }
       auto live = reference_.Bytes();
+      if (trial) {
+        live = ArraySizeAdd(live, trial->Bytes());
+      }
       if constexpr (use_uno) {
         live = ArraySizeAdd(live, uno_->Bytes());
       }
@@ -505,11 +547,14 @@ class CASCI {
       }
       BasisHash hash;
       hash.Text("autoqc-spatial-active-hamiltonian-v1");
+      if constexpr (kProject) {
+        hash.Word(Group::kConvention);
+      }
       for (auto value : reference_.Identity()) {
         hash.Byte(value);
       }
       for (auto spin = 0UZ; spin < kChannels; ++spin) {
-        const auto coefficients = Coefficients(spin);
+        const auto coefficients = Coefficients(spin, trial);
         const auto fingerprint = [&](std::span<const std::size_t> columns) {
           BasisHash selection;
           selection.Word(spin);
@@ -563,10 +608,20 @@ class CASCI {
     std::array<std::uint64_t, sizeof(BasisDigest)> words{};
     std::ranges::copy(identities[0].hamiltonian.identity, words.begin());
     context.MatchWords(words);
-    SpatialOneBody(context, budget, one, core, scale);
+    SpatialOneBody(context, budget, one, core, scale, trial);
     context.Validate([&] {
       if (context.Rank() == 0) {
-        SpatialTwoBody(eri, budget, context.Policy(), scale);
+        SpatialTwoBody(eri, budget, context.Policy(), scale, trial);
+        if constexpr (kProject) {
+          const auto selected = ActiveOrbitals();
+          const auto irreps = reference_.PointGroupState().Irreps(0);
+          auto labels = AllocateSolverBuffer<std::uint16_t>(
+              budget.GetAllocator(), selected.size());
+          for (auto i = 0UZ; i < selected.size(); ++i) {
+            labels.Span()[i] = static_cast<std::uint16_t>(irreps[selected[i]]);
+          }
+          CIProjectSpatialPointGroup<Group>(one[0], eri[0], labels.Span());
+        }
       }
     });
     if (context.Size() > 1) {
@@ -591,14 +646,21 @@ class CASCI {
   }
 
   template <class Symmetry, class Use>
-  void WithSpinorHamiltonian(ExecutionContext& context, Use&& use) const {
+  void WithSpinorHamiltonian(
+      ExecutionContext& context, Use&& use,
+      const CITrialOrbitals<Scalar>* trial = nullptr) const {
     using Input = CIDenseSpinorInput<Representation, Symmetry>;
     std::optional<Input> prepared;
     std::exception_ptr failure;
     try {
       auto local = context.Local();
-      prepared.emplace(hf_, reference_, InactiveOrbitals(), ActiveOrbitals(),
-                       local);
+      if (trial) {
+        prepared.emplace(hf_, reference_, InactiveOrbitals(), ActiveOrbitals(),
+                         local, *trial);
+      } else {
+        prepared.emplace(hf_, reference_, InactiveOrbitals(), ActiveOrbitals(),
+                         local);
+      }
       local.Close();
     } catch (...) {
       failure = std::current_exception();
@@ -608,6 +670,12 @@ class CASCI {
         std::rethrow_exception(failure);
       }
     });
+    if (trial) {
+      std::array<std::uint64_t, sizeof(BasisDigest)> words{};
+      std::ranges::copy(prepared->View().identity.hamiltonian.identity,
+                        words.begin());
+      context.MatchWords(words);
+    }
     std::forward<Use>(use)(prepared->View());
   }
 

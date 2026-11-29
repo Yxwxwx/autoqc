@@ -821,7 +821,7 @@ struct RkbJKWorkspace::Pauli {
         ArrayErrorCode::kLayout);
     values_ = GtoAllocate<C>(
         allocator_, ArraySizeAdd(ArrayMultiply(2, square_), square_ / 2));
-    JKWorkspace<C>::PrepareSpinorTransform(molecule_, Angular(), allocator_);
+    GtoMolecularSpinorTransformInto(molecule_, Angular(), allocator_);
     const auto ns = molecule_.layout.shells.size();
     pairs_ = GtoAllocate<std::array<std::size_t, 2>>(
         allocator_, PairCount(ns, PairKind::kSymmetric));

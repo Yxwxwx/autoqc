@@ -386,6 +386,36 @@ bool CINativeWithinRoundoff(T a, T b) {
          std::abs(a - b) <= 1e-11 * std::max({1., sa, sb});
 }
 
+// For integrals built from a certified real molecular symmetry frame, remove
+// AO-to-MO roundoff from entries forbidden by the ordinary point group.
+template <class Group>
+void CIProjectSpatialPointGroup(NDArray<double, 2> h, NDArray<double, 4> g,
+                                std::span<const std::uint16_t> labels) {
+  const auto n = labels.size();
+  ArrayRequire(std::ranges::equal(h.shape(), std::array{n, n}) &&
+                   std::ranges::equal(g.shape(), std::array{n, n, n, n}),
+               ArrayErrorCode::kShape);
+  const auto clear = [](double& value) {
+    ArrayRequire(CINativeWithinRoundoff(value, 0.), ArrayErrorCode::kNumeric);
+    value = 0.;
+  };
+  for (auto p = 0UZ; p < n; ++p) {
+    for (auto q = 0UZ; q < n; ++q) {
+      const auto charge = Group::Multiply(labels[p], labels[q]);
+      if (charge != Group::kIdentity) {
+        clear(h.At({p, q}));
+      }
+      for (auto r = 0UZ; r < n; ++r) {
+        for (auto s = 0UZ; s < n; ++s) {
+          if (charge != Group::Multiply(labels[r], labels[s])) {
+            clear(g.At({p, q, r, s}));
+          }
+        }
+      }
+    }
+  }
+}
+
 template <LapackScalar T>
 T CINativeMean(T a, T b) {
   // Hermitian and signed-partner projections commute, including rounding.
@@ -473,6 +503,51 @@ void CIProjectNativeMatrix(NDArray<T, 2> matrix,
   }
 }
 
+// The readers use a common physical orbital order. A closed spatial orbital
+// contributes two electrons, while a closed spinor contributes one.
+template <bool spatial, LapackScalar T, LapackScalar Energy, class One,
+          class ERI>
+Energy CINormalOrderClosedInto(NDArray<T, 2> output, std::size_t active_first,
+                               std::size_t closed_first, std::size_t closed_end,
+                               Energy core, One one, ERI eri) {
+  constexpr auto kFilling = spatial ? 2. : 1.;
+  const auto interaction = [&](auto p, auto q, auto i) {
+    return kFilling * eri(p, q, i, i) - eri(p, i, i, q);
+  };
+  const auto add = [&](T term) {
+    if constexpr (std::is_floating_point_v<Energy>) {
+      core += std::real(term);
+    } else {
+      core += term;
+    }
+  };
+  for (auto i = closed_first; i < closed_end; ++i) {
+    add(kFilling * one(i, i));
+    for (auto j = closed_first; j < closed_end; ++j) {
+      add((kFilling / 2) * interaction(i, i, j));
+    }
+  }
+  ArrayRequire(
+      std::isfinite(std::real(core)) && std::isfinite(std::imag(core)) &&
+          std::abs(std::imag(core)) <=
+              1e-10 * std::max(1., static_cast<double>(std::abs(core))),
+      ArrayErrorCode::kNumeric);
+  for (auto p = 0UZ; p < output.shape()[0]; ++p) {
+    for (auto q = 0UZ; q < output.shape()[1]; ++q) {
+      const auto i = active_first + p, j = active_first + q;
+      auto value = one(i, j);
+      for (auto k = closed_first; k < closed_end; ++k) {
+        value += interaction(i, j, k);
+      }
+      if constexpr (std::is_floating_point_v<Energy>) {
+        ArrayRequire(std::isfinite(std::abs(value)), ArrayErrorCode::kNumeric);
+      }
+      output.At({p, q}) = value;
+    }
+  }
+  return core;
+}
+
 // Normal-order the occupied suffix in a common spatial MO frame. The input
 // columns are ordered [active, frozen], with each frozen orbital doubly
 // occupied. The output borrows the active ERI slice and both column lists
@@ -496,25 +571,12 @@ CIHamiltonianView<T> FreezeRestrictedCIInto(CIHamiltonianView<T> input,
   ArrayCheckOutput(one, input.one_body, input.chemists);
   ArrayCheckScratch(input.identity.columns, one);
 
-  const auto eri = input.chemists;
-  double core = input.core_energy;
-  for (auto i = active; i < orbitals; ++i) {
-    core += 2. * std::real(input.one_body.At({i, i}));
-    for (auto j = active; j < orbitals; ++j) {
-      core += std::real(2. * eri.At({i, i, j, j}) - eri.At({i, j, j, i}));
-    }
-  }
-  ArrayRequire(std::isfinite(core), ArrayErrorCode::kNumeric);
-  for (std::size_t p = 0; p < active; ++p) {
-    for (std::size_t q = 0; q < active; ++q) {
-      auto value = input.one_body.At({p, q});
-      for (auto i = active; i < orbitals; ++i) {
-        value += 2. * eri.At({p, q, i, i}) - eri.At({p, i, i, q});
-      }
-      ArrayRequire(std::isfinite(std::abs(value)), ArrayErrorCode::kNumeric);
-      one.At({p, q}) = value;
-    }
-  }
+  input.core_energy = CINormalOrderClosedInto<true>(
+      one, 0, active, orbitals, input.core_energy,
+      [&](auto p, auto q) { return input.one_body.At({p, q}); },
+      [&](auto p, auto q, auto r, auto s) {
+        return input.chemists.At({p, q, r, s});
+      });
   for (std::size_t axis = 0; axis < 4; ++axis) {
     input.chemists =
         input.chemists.SliceAxis(axis, NDArraySlice::Range(0, active));
@@ -522,7 +584,6 @@ CIHamiltonianView<T> FreezeRestrictedCIInto(CIHamiltonianView<T> input,
   input.identity.frozen_columns = input.identity.columns.subspan(active);
   input.identity.columns = input.identity.columns.first(active);
   input.electrons -= 2 * frozen;
-  input.core_energy = core;
   input.one_body = one.AsConst();
   return input;
 }

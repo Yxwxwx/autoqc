@@ -495,6 +495,36 @@ TEST(GtoTensor, DensePackedParallelAndResourceLifetime) {
                 }
               }
             }
+            if (symmetry == GtoSymmetry::kS4 &&
+                representation == AoRepresentation::kSpherical) {
+              auto partial = Buffer<double>::Create(allocator, output.Size());
+              auto sum = Buffer<double>::Create(allocator, output.Size());
+              ASSERT_TRUE(partial);
+              ASSERT_TRUE(sum);
+              const NDArray<double> partition(partial.Value().Span(),
+                                              packed.Shape(), strides);
+              constexpr std::size_t kParts = 3;
+              EXPECT_THROW(packed.Into(molecule.View(), partition, allocator,
+                                       parallel, kParts, kParts),
+                           ArrayError);
+              std::ranges::fill(sum.Value().Span(), 0.);
+              for (auto part = 0UZ; part < kParts; ++part) {
+                FillInto(partition, std::numeric_limits<double>::quiet_NaN());
+                packed.Into(molecule.View(), partition, allocator, parallel,
+                            part, kParts);
+                for (auto i = 0UZ; i < partition.Size(); ++i) {
+                  const auto value = partition.data()[i];
+                  auto& accumulated = sum.Value().Span()[i];
+                  if (value != 0.) {
+                    EXPECT_EQ(accumulated, 0.);
+                    accumulated += value;
+                  }
+                }
+              }
+              for (auto i = 0UZ; i < output.Size(); ++i) {
+                EXPECT_NEAR(sum.Value().Span()[i], output.data()[i], 1e-12);
+              }
+            }
           }
         }
       };

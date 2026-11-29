@@ -198,6 +198,16 @@ class CIDeterminantSpace {
     const bool occupied = electrons_ == minority_;
     std::size_t rank = 0;
     std::size_t i = 0;
+    if (bits.size() == 1) {
+      // Padding above the orbital range does not represent holes.
+      const auto mask = ~Word{0} >> (kWordBits - modes_);
+      auto word = occupied ? bits.front() : (~bits.front() & mask);
+      while (word) {
+        rank += Choose(std::countr_zero(word), ++i);
+        word &= word - 1;
+      }
+      return rank;
+    }
     for (auto mode = Next(bits, 0, occupied); mode < modes_;
          mode = Next(bits, mode + 1, occupied)) {
       rank += Choose(mode, ++i);
@@ -239,6 +249,29 @@ class CIDeterminantSpace {
       parity ^= std::popcount(bits[w]);
     }
     return (parity & 1) ? -1 : 1;
+  }
+
+  // Exterior action of a validated monomial map, including fermion parity.
+  // Phases are quarter turns. Input and output are distinct occupation buffers.
+  static unsigned TransformOccupationInto(
+      std::span<const Word> input, std::span<Word> output,
+      std::span<const std::size_t> destinations,
+      std::span<const std::uint8_t> phases, unsigned phase = 0) {
+    std::ranges::fill(output, Word{0});
+    int order = 1;
+    for (std::size_t word = 0; word < input.size(); ++word) {
+      for (auto bits = input[word]; bits; bits &= bits - 1) {
+        const auto p = word * kWordBits + std::countr_zero(bits);
+        const auto q = destinations[p];
+        phase += phases[p];
+        if (order * Phase(output, q) < 0) {
+          phase += 2;
+        }
+        order = -order;
+        Toggle(output, q);
+      }
+    }
+    return phase & 3U;
   }
 
  private:

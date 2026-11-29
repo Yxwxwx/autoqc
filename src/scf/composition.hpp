@@ -397,6 +397,32 @@ class BoundElectronicSCF {
     backend_.WithResponse(context, reference, std::forward<Consume>(consume),
                           limit, HamiltonianModel());
   }
+  template <class Reference, class Consume>
+    requires requires(const Backend& backend, ExecutionContext& context,
+                      const Reference& reference, Consume&& consume,
+                      const Model& model) {
+      backend.WithResponse(context, reference, std::forward<Consume>(consume),
+                           kMaxAllocation, model, JKAlgorithm::kDirect);
+    }
+  void WithDirectResponse(ExecutionContext& context, const Reference& reference,
+                          Consume&& consume, std::size_t limit) const {
+    backend_.WithResponse(context, reference, std::forward<Consume>(consume),
+                          limit, HamiltonianModel(), JKAlgorithm::kDirect);
+  }
+  template <class Reference, class Consume>
+    requires requires(const Backend& backend, ExecutionContext& context,
+                      const Reference& reference, Consume&& consume,
+                      const Model& model, SCFSphericalCoulombView source) {
+      backend.WithResponse(context, reference, std::forward<Consume>(consume),
+                           kMaxAllocation, model, source);
+    }
+  void WithBorrowedCoulombResponse(ExecutionContext& context,
+                                   const Reference& reference,
+                                   Consume&& consume, std::size_t limit,
+                                   SCFSphericalCoulombView source) const {
+    backend_.WithResponse(context, reference, std::forward<Consume>(consume),
+                          limit, HamiltonianModel(), source);
+  }
   template <class Reference, class Consume, class Options>
     requires requires(const Backend& backend, const Reference& reference,
                       Consume&& consume, const Options& options,

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -71,12 +72,21 @@ class CIAbelianDeterminantSpace {
     auto needed = MinorityIrrep(irrep);
     auto remaining = minority_;
     std::size_t address = 0;
-    for (auto p = labels_.size(); p-- > 0;) {
-      const bool occupied = (bits[p / CIDeterminantSpace::kWordBits] >>
-                             (p % CIDeterminantSpace::kWordBits)) &
-                            1;
-      if (occupied != Holes()) {
+    constexpr auto kWidth = CIDeterminantSpace::kWordBits;
+    const bool holes = Holes();
+    for (auto w = bits.size(); w-- > 0;) {
+      const auto begin = w * kWidth;
+      auto word = bits[w];
+      if (holes) {
+        const auto width = std::min(kWidth, labels_.size() - begin);
+        word = ~word & (~Word{0} >> (kWidth - width));
+      }
+      // The prefix counts consume only selected orbitals, in descending order.
+      while (word) {
         ArrayRequire(remaining > 0, ArrayErrorCode::kLayout);
+        const auto orbital = std::bit_width(word) - 1;
+        word ^= Word{1} << orbital;
+        const auto p = begin + orbital;
         address += Count(p, remaining, needed);
         needed = Product(needed, Group::Dual(labels_[p]));
         --remaining;

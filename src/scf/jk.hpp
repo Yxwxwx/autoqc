@@ -36,6 +36,14 @@
 namespace autoqc {
 
 enum class JKAlgorithm : std::uint8_t { kInCore, kDirect };
+
+// Borrowed s4 matrix of unscaled spherical Coulomb integrals at the backend's
+// default screening. The pair matrix has exact pair exchange symmetry.
+struct SCFSphericalCoulombView {
+  AOFrame frame{};
+  GtoBackend backend = GtoBackend::kMd;
+  std::span<const double> pairs;
+};
 enum class JKIntegralOrder : std::uint8_t { kNative, kPairExchange };
 enum class DensitySymmetry : std::uint8_t { kGeneral, kHermitian };
 
@@ -204,7 +212,8 @@ class JKPlan {
  public:
   JKPlan(MoleView molecule, GtoRequest request, JKAlgorithm algorithm,
          GtoSymmetry storage, Allocator allocator, ExecutionContext& context,
-         std::size_t byte_limit = kMaxAllocation)
+         std::size_t byte_limit = kMaxAllocation,
+         std::span<const A> borrowed_pairs = {})
       : molecule_(molecule),
         frame_(MakeAOFrame(molecule, request.representation)),
         algorithm_(algorithm),
@@ -212,7 +221,18 @@ class JKPlan {
         limit_(std::min(byte_limit, MoleMemoryBytes(molecule.max_memory))),
         budget_(allocator, limit_),
         integrals_(CheckRequest(request, algorithm), molecule, storage,
-                   budget_.GetAllocator(), limit_) {
+                   budget_.GetAllocator(), limit_),
+        borrowed_pairs_(borrowed_pairs) {
+    if (HasBorrowedPairs()) {
+      ArrayRequire(
+          algorithm == JKAlgorithm::kInCore &&
+              request.op == GtoOperator::kCoulomb &&
+              request.representation == AoRepresentation::kSpherical &&
+              storage == GtoSymmetry::kS4 &&
+              borrowed_pairs_.size() == ArrayProduct(integrals_.Shape()),
+          ArrayErrorCode::kLayout);
+      return;
+    }
     if (algorithm == JKAlgorithm::kInCore) {
       const auto count = ArrayProduct(integrals_.Shape());
       ArrayRequire(ArraySizeAdd(MetadataBytes(),
@@ -271,6 +291,9 @@ class JKPlan {
   std::size_t PayloadBytes() const {
     return values_.Bytes();
   }
+  bool HasBorrowedPairs() const {
+    return !borrowed_pairs_.empty();
+  }
   std::size_t ControlledBytes() const {
     return budget_.Stats().live_bytes;
   }
@@ -292,7 +315,9 @@ class JKPlan {
     std::array<std::ptrdiff_t, 4> strides{};
     const auto active = std::span(strides).first(integrals_.Shape().size());
     ContiguousStrides(integrals_.Shape(), active, ArrayOrder::kRowMajor);
-    const NDArray<const A> payload(values_.Span(), integrals_.Shape(), active);
+    const NDArray<const A> payload(
+        HasBorrowedPairs() ? borrowed_pairs_ : values_.Span(),
+        integrals_.Shape(), active);
     const auto space = Space();
     const std::array spaces{space, space, space, space};
     return SymmetryView<const A>::Trusted(
@@ -330,6 +355,7 @@ class JKPlan {
   BudgetAllocator<true> budget_;
   GtoPlan integrals_;
   Buffer<A> values_;
+  std::span<const A> borrowed_pairs_;
 };
 
 // One mutable binding per concurrent invocation. Plans are read-only and may
@@ -385,10 +411,11 @@ class JKWorkspace {
                        execution.threading <= EinsumThreading::kGemm &&
                        BlasCapabilitiesCompatible(execution.blas),
                    ArrayErrorCode::kBackend);
-      stream_s8_ = rhs <= 4 && plan.RealCoulomb() &&
-                   plan.Integrals().Shape().size() == 1 &&
-                   execution.max_threads == 1 &&
-                   execution.threading <= EinsumThreading::kSerial;
+      stream_s8_ =
+          rhs <= 4 && plan.RealCoulomb() &&
+          (plan.Integrals().Shape().size() == 1 || plan.HasBorrowedPairs()) &&
+          execution.max_threads == 1 &&
+          execution.threading <= EinsumThreading::kSerial;
     }
     const auto n = plan.Frame().dimension;
     shape_ = {n, n, rhs};
@@ -1100,7 +1127,7 @@ class JKWorkspace {
   void ContractS8(bool with_j, bool with_k,
                   DensitySymmetry symmetry = DensitySymmetry::kGeneral,
                   std::optional<JKTaskRange> tasks = std::nullopt) {
-    if (tasks || workers_ || main_.block.Size()) {
+    if (tasks || workers_ || main_.block.Size() || plan_.HasBorrowedPairs()) {
       if constexpr (count == 2 && std::same_as<A, double> &&
                     std::same_as<T, double>) {
         if (main_.block.Size() != 0) {
@@ -1320,6 +1347,7 @@ class JKWorkspace {
     const auto view = plan_.IntegralView();
     const auto* eri = view.Payload().data();
     const auto rows = PairCount(n, PairKind::kSymmetric);
+    const bool pair_matrix = plan_.HasBorrowedPairs();
     const auto selected = tasks.value_or(JKTaskRange{0, rows});
     const auto owned = selected.Count();
     const bool partial =
@@ -1391,14 +1419,18 @@ class JKWorkspace {
             PairCoordinates(partial ? 0 : begin, n, PairKind::kSymmetric);
         auto address = PairCount(begin, PairKind::kSymmetric);
         for (std::size_t index = 0; index < count_rows; ++index) {
+          const auto row =
+              partial ? selected.begin + (begin + index * step) * selected.step
+                      : begin + index;
           if (partial) {
-            const auto row =
-                selected.begin + (begin + index * step) * selected.step;
             const auto coordinates =
                 PairCoordinates(row, n, PairKind::kSymmetric);
             p = coordinates[0];
             q = coordinates[1];
             address = PairCount(row, PairKind::kSymmetric);
+          }
+          if (pair_matrix) {
+            address = row * rows;
           }
           for (std::size_t r = 0; r <= p; ++r) {
             const auto last = r == p ? q : r;
@@ -1692,51 +1724,6 @@ class JKWorkspace {
       for (std::size_t q = 0; q < p; ++q) {
         for (std::size_t h = 0; h < lanes; ++h) {
           j[(q * n + p) * lanes + h] = j[(p * n + q) * lanes + h];
-        }
-      }
-    }
-  }
-  // Full kappa=0 basis change; caller owns output, transient shell scratch is
-  // charged to allocator. No Hermitian/Kramers projection is involved.
-  static void PrepareSpinorTransform(MoleView molecule,
-                                     NDArray<std::complex<double>, 2> output,
-                                     Allocator allocator) {
-    using C = std::complex<double>;
-    const auto spatial = molecule.layout.ao_loc[1],
-               native = molecule.layout.ao_loc[2];
-    const auto n = spatial.back();
-    ArrayRequire(output.shape()[0] == ArrayMultiply(2, n) &&
-                 output.shape()[1] == output.shape()[0]);
-    FillInto(output, C{});
-    std::size_t maximum = 0;
-    for (const auto& instance : molecule.layout.shells) {
-      const auto shell =
-          molecule.bases[instance.basis_slot].shells[instance.radial_shell];
-      maximum = std::max(maximum, SpinorAngularSize(shell.l));
-    }
-    auto angular = GtoAllocate<C>(allocator, ArrayMultiply(maximum, maximum));
-    for (std::size_t s = 0; s < molecule.layout.shells.size(); ++s) {
-      const auto instance = molecule.layout.shells[s];
-      const auto shell =
-          molecule.bases[instance.basis_slot].shells[instance.radial_shell];
-      const auto ns = AngularSize(shell.l, AoRepresentation::kSpherical),
-                 nt = SpinorAngularSize(shell.l);
-      ArrayRequire(
-          nt == ArrayMultiply(2, ns) &&
-              native[s + 1] - native[s] == ArrayMultiply(shell.nctr, nt) &&
-              spatial[s + 1] - spatial[s] == ArrayMultiply(shell.nctr, ns),
-          ArrayErrorCode::kLayout);
-      const NDArray<C, 2> transform(angular.Span(), {nt, nt});
-      SphericalToSpinorInto(shell.l, transform);
-      for (std::size_t c = 0; c < shell.nctr; ++c) {
-        for (std::size_t spin = 0; spin < 2; ++spin) {
-          for (std::size_t a = 0; a < ns; ++a) {
-            for (std::size_t b = 0; b < nt; ++b) {
-              output.At({spin * n + spatial[s] + c * ns + a,
-                         native[s] + c * nt + b}) =
-                  transform.At({spin * ns + a, b});
-            }
-          }
         }
       }
     }
@@ -2146,8 +2133,8 @@ struct JKWorkspace<A, T>::ScalarCoulomb {
         n(plan.Frame().dimension) {
     ArrayRequire(parent.shape_[0] == ArrayMultiply(2, n),
                  ArrayErrorCode::kLayout);
-    PrepareSpinorTransform(parent.plan_.Molecule(), Matrix(0),
-                           budget.GetAllocator());
+    GtoMolecularSpinorTransformInto(parent.plan_.Molecule(), Matrix(0),
+                                    budget.GetAllocator());
   }
   static std::size_t Remaining(const JKWorkspace& parent) {
     const auto used = ArraySizeAdd(

@@ -786,13 +786,18 @@ install(FILES ${autoqc_cc_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoq
 set(autoqc_mp_headers src/mp/equations.hpp src/mp/mp.hpp src/mp/distributed.hpp src/mp/distributed_response.hpp src/mp/distributed_series.hpp src/mp/molecular_distributed.hpp src/mp/series.hpp src/mp/response.hpp src/mp/orbital.hpp src/mp/series_orbital.hpp src/mp/checkpoint.hpp)
 install(FILES ${autoqc_mp_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/mp)
 install(FILES src/hamiltonian.hpp src/wavefunction.hpp src/spaces.hpp src/method.hpp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc)
-install(FILES src/ci/fcisolver.hpp src/ci/integrals.hpp src/ci/sigma.hpp src/ci/rdm.hpp
-  src/ci/dmrg.hpp src/ci/casci.hpp
+set(autoqc_ci_headers src/ci/fcisolver.hpp src/ci/integrals.hpp src/ci/sigma.hpp src/ci/rdm.hpp
+  src/ci/dmrg.hpp src/ci/casci.hpp src/ci/orbital_frame.hpp
   src/ci/space.hpp src/ci/abelian_space.hpp src/ci/relativistic.hpp src/ci/stp_space.hpp
   src/ci/stp_sigma.hpp src/ci/spatial_space.hpp src/ci/double_group_space.hpp
   src/ci/csf_space.hpp src/ci/csf_sigma.hpp src/ci/pair_storage.hpp
-  src/ci/checkpoint.hpp src/ci/relativistic_eri.hpp
-  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/ci)
+  src/ci/checkpoint.hpp src/ci/relativistic_eri.hpp)
+install(FILES ${autoqc_ci_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/ci)
+set(autoqc_mcscf_headers src/mcscf/active.hpp src/mcscf/checkpoint.hpp src/mcscf/integrals.hpp
+  src/mcscf/mcscf.hpp src/mcscf/orbital.hpp src/mcscf/root_overlap.hpp
+  src/mcscf/states.hpp src/mcscf/superci.hpp src/mcscf/wmk.hpp)
+install(FILES ${autoqc_mcscf_headers}
+  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/mcscf)
 install(FILES examples/scf_composition.cpp examples/custom_one_body.cpp
   examples/x2c_composition.cpp
   examples/dirac_composition.cpp
@@ -801,6 +806,8 @@ install(FILES examples/scf_composition.cpp examples/custom_one_body.cpp
   examples/fcisolver_x2c.cpp
   examples/fcisolver_dirac.cpp
   examples/fcisolver_odd_dirac.cpp
+  examples/mcscf_h2.cpp
+  examples/mcscf_kramers.cpp
   DESTINATION ${CMAKE_INSTALL_DATADIR}/autoqc/examples)
 install(FILES ${autoqc_mol_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/mol)
 set(autoqc_ao2mo_headers src/ao2mo/factors.hpp src/ao2mo/plan.hpp src/ao2mo/kernels.hpp src/ao2mo/response.hpp src/ao2mo/distributed.hpp src/ao2mo/relativistic.hpp src/ao2mo/gto.hpp src/ao2mo/storage.hpp)
@@ -844,6 +851,7 @@ install(FILES ${CMAKE_CURRENT_BINARY_DIR}/autoqcConfig.cmake
 # Identifies source/configuration content; not an ABI compatibility claim.
 set(autoqc_header_hashes)
 set(autoqc_sdk_sources ${autoqc_utils_headers} ${autoqc_mol_headers} ${autoqc_scf_headers} ${autoqc_orbitals_headers} ${autoqc_ao2mo_headers} ${autoqc_wick_headers} ${autoqc_mp_headers} ${autoqc_cc_headers} src/ao2mo.hpp
+  ${autoqc_ci_headers} ${autoqc_mcscf_headers}
   src/hamiltonian.hpp src/wavefunction.hpp src/spaces.hpp src/method.hpp
   cmake/AutoqcPrecompile.cmake.in cmake/autoqcConfig.cmake.in
   tools/basis_codegen.cpp tools/wick_codegen.cpp cmake/AutoqcBasis.cmake cmake/AutoqcWick.cmake cmake/AutoqcLibcint.cmake

@@ -478,6 +478,62 @@ static void CheckSpinCSF(ExecutionContext& context,
           EXPECT_TRUE(root_reports[i].verified);
           EXPECT_LT(root_reports[i].residual, 1e-11);
         }
+        if constexpr (Group::kOrder == 4) {
+          if (symmetric_pairs) {
+            std::array<double, h_values.size()> real_h{};
+            std::array<double, g_values.size()> real_g{};
+            const auto real = [](T value) { return value.real(); };
+            std::ranges::transform(h_values, real_h.begin(), real);
+            std::ranges::transform(g_values, real_g.begin(), real);
+            const CIHamiltonianView<double> real_input{
+                input.identity,
+                {real_h, {kOrbitals, kOrbitals}},
+                {real_g, {kOrbitals, kOrbitals, kOrbitals, kOrbitals}},
+                input.electrons,
+                input.core_energy,
+                input.layout};
+            CISTPOperator<double, Group, CISpatialHamiltonianView<double>, true>
+                direct(real_input, selection, graph_options, allocator, kLimit,
+                       &context);
+            const auto& space = direct.DistributedSpace();
+            auto seed_bank = space.MakeBank(n, allocator);
+            auto result_bank = space.MakeBank(n, allocator);
+            const auto seed = space.Bind(seed_bank),
+                       result = space.Bind(result_bank);
+            space.WithLocal(seed, [&](auto block) {
+              FillInto(block, 0.);
+              for (auto i = 0UZ; i < space.LocalRows(); ++i) {
+                block.At({i, space.LocalBegin() + i}) = 1.;
+              }
+            });
+            const auto direct_plan = EigenWorkspace(space, options);
+            auto backing = direct_plan.Allocate(allocator);
+            context.Require(bool(backing));
+            SolverWorkspace direct_work(direct_plan, space,
+                                        backing.Value().Span());
+            direct_work.PrepareVectorBank(
+                allocator,
+                space.BankRequirements(direct_plan.Vectors()).metadata_bytes);
+            const auto persistent_bytes = direct.Bytes();
+            // Four electrons in eight modes give 16 singles and 36 doubles.
+            constexpr auto kColumnsOnly =
+                kMaxDet * (53 * (sizeof(std::size_t) + sizeof(double)) +
+                           sizeof(std::size_t));
+            for (const auto cache_limit : {1UZ, kColumnsOnly, 128UZ * 1024}) {
+              const auto result_report = direct.SolveDeterminantInto(
+                  space.ReadOnly(seed), std::span(values).first(n), result,
+                  std::span(root_reports).first(n), options, direct_work,
+                  std::span(diagonal).first(space.LocalRows()), cache_limit);
+              EXPECT_EQ(result_report.converged_roots, n);
+              EXPECT_EQ(direct.Bytes(), persistent_bytes);
+              for (auto i = 0UZ; i < n; ++i) {
+                EXPECT_NEAR(values[i], all_energy[length - n + i], 2e-13);
+                EXPECT_TRUE(root_reports[i].verified);
+                EXPECT_LT(root_reports[i].residual, 1e-11);
+              }
+            }
+          }
+        }
         if (n > 3) {
           local.DiagonalInto({std::span(diagonal).first(n), {n}});
           std::array<std::size_t, kMaxCSF> by_energy{};

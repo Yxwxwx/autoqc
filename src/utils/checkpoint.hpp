@@ -233,8 +233,6 @@ class CheckpointMetadata {
   // Names, scalar types and ranks remain prescribed; only extents are read.
   static std::size_t DiscoverShapes(HdfFile& file,
                                     std::span<CheckpointEntry> entries) {
-    StorageRequire(file.Scope() == StorageScope::kSerial,
-                   StorageErrorCode::kSchema);
     std::size_t count = 0;
     Native(file, [&] {
       const auto guard = file.guard_;
@@ -267,6 +265,13 @@ class CheckpointMetadata {
             CheckpointElementBytes(entry.dtype));
       }
     });
+    if (file.Backend() == HdfBackend::kRootStreaming) {
+      file.context_.Broadcast(std::span(&count, 1), file.policy_.root);
+      for (auto& entry : entries.first(count)) {
+        file.context_.Broadcast(std::span(entry.shape).first(entry.rank),
+                                file.policy_.root);
+      }
+    }
     return count;
   }
   template <class F>
@@ -688,6 +693,31 @@ class CheckpointWriter {
     Write<T, rank>(index,
                    [&](auto& data) { data.WriteBlock(offset, input, io); });
   }
+
+  template <class Read>
+  void WriteByteStream(std::string_view name, std::span<std::byte> buffer,
+                       IOPlan<std::byte, 1>& io, Read&& read) {
+    const auto index = Prepare<std::byte, 1>(name);
+    auto& context = plan_.context_;
+    context.MatchWords(std::array<std::uint64_t, 1>{buffer.size()});
+    context.Require(!buffer.empty(), ArrayErrorCode::kWorkspace);
+    const auto size = plan_.manifest_.Entries()[index].shape[0];
+    Write<std::byte, 1>(index, [&](auto& data) {
+      for (auto start = 0UZ; start < size;) {
+        const auto count = std::min(buffer.size(), size - start);
+        const auto values =
+            context.Rank() == 0 ? buffer.first(count) : std::span<std::byte>{};
+        context.Validate([&] {
+          if (context.Rank() == 0) {
+            read(values);
+          }
+        });
+        data.WriteBlock(
+            {start}, NDArray<const std::byte, 1>(values, {values.size()}), io);
+        start += count;
+      }
+    });
+  }
   void Commit() {
     plan_.Enter(5);
     plan_.context_.Validate([&] {
@@ -967,6 +997,38 @@ class CheckpointReader {
       auto data = file_.Open<T, rank>(manifest_.Entries()[index].name.data());
       try {
         data.ReadBlockInto(offset, output, io);
+        data.Close();
+      } catch (...) {
+        data.Close();
+        throw;
+      }
+    });
+  }
+
+  template <class Write>
+  void ReadByteStream(std::string_view name, std::span<std::byte> buffer,
+                      IOPlan<std::byte, 1>& io, Write&& write) {
+    const auto index = Prepare<std::byte, 1>(name);
+    context_.MatchWords(std::array<std::uint64_t, 1>{buffer.size()});
+    context_.Require(!buffer.empty(), ArrayErrorCode::kWorkspace);
+    const auto size = manifest_.Entries()[index].shape[0];
+    CheckpointMetadata::Execute([&] {
+      auto data =
+          file_.Open<std::byte, 1>(manifest_.Entries()[index].name.data());
+      try {
+        for (auto start = 0UZ; start < size;) {
+          const auto count = std::min(buffer.size(), size - start);
+          const auto values = context_.Rank() == 0 ? buffer.first(count)
+                                                   : std::span<std::byte>{};
+          data.ReadBlockInto(
+              {start}, NDArray<std::byte, 1>(values, {values.size()}), io);
+          context_.Validate([&] {
+            if (context_.Rank() == 0) {
+              write(std::span<const std::byte>(values));
+            }
+          });
+          start += count;
+        }
         data.Close();
       } catch (...) {
         data.Close();

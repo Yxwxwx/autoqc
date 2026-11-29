@@ -6,6 +6,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <type_traits>
+#include <utility>
 
 #include "ci/integrals.hpp"
 #include "ci/space.hpp"
@@ -80,7 +82,7 @@ T CIDeterminantDiagonal(const H<T>& h,
 
 // The operator borrows immutable integrals. Its prepared bitstring is reused
 // across calls, so callers use a separate operator for concurrent execution.
-template <LapackScalar T>
+template <LapackScalar T, class H = CIHamiltonianView<T>>
 class CIDeterminantOperator {
  public:
   static std::size_t Bytes(std::size_t modes, std::size_t electrons) {
@@ -89,7 +91,7 @@ class CIDeterminantOperator {
                                       sizeof(CIDeterminantSpace::Word)));
   }
 
-  CIDeterminantOperator(CIHamiltonianView<T> hamiltonian, Allocator allocator,
+  CIDeterminantOperator(H hamiltonian, Allocator allocator,
                         std::size_t memory_limit)
       : hamiltonian_(hamiltonian),
         space_(CheckedModes(hamiltonian, memory_limit), hamiltonian.electrons,
@@ -122,11 +124,9 @@ class CIDeterminantOperator {
     if (columns == 0) {
       return;
     }
-    auto bits = occupation_.Span();
     for (std::size_t source = 0; source < space_.Dimension(); ++source) {
       const auto x_offset =
           static_cast<std::ptrdiff_t>(source) * x.strides()[0];
-      space_.UnrankInto(source, bits);
       const auto accumulate = [&](std::size_t target, T value) {
         const auto y_offset =
             static_cast<std::ptrdiff_t>(target) * y.strides()[0];
@@ -136,35 +136,51 @@ class CIDeterminantOperator {
               value * x.Read(x_offset + column * x.strides()[1]);
         }
       };
-      accumulate(source,
-                 CIDeterminantDiagonal(hamiltonian_, bits, space_.Modes()));
-      // shortcut: generate links per application, replace with blocked STP
-      // links and pair contraction before scaling to large determinant spaces.
-      ForEachOneBody(bits, [&](auto p, auto q, int sign) {
-        if (p == q) {
+      ForColumn(source, accumulate);
+    }
+  }
+
+  // Visit H(target, source) in physical determinant order.
+  template <class Emit>
+  void ForColumn(std::size_t source, Emit&& emit) {
+    auto bits = occupation_.Span();
+    space_.UnrankInto(source, bits);
+    emit(source, CIDeterminantDiagonal(hamiltonian_, bits, space_.Modes()));
+    ForEachOneBody(bits, [&](auto p, auto q, int sign) {
+      if (p == q) {
+        return;
+      }
+      if constexpr (std::is_same_v<H, CISpatialHamiltonianView<T>>) {
+        const auto alpha = hamiltonian_.AlphaModes();
+        if ((p < alpha) != (q < alpha)) {
           return;
         }
-        auto value = hamiltonian_.OneBody(p, q);
-        for (auto spectator = space_.Next(bits, 0, true);
-             spectator < space_.Modes();
-             spectator = space_.Next(bits, spectator + 1, true)) {
-          if (spectator != p) {
+      }
+      auto value = hamiltonian_.OneBody(p, q);
+      for (auto spectator = space_.Next(bits, 0, true);
+           spectator < space_.Modes();
+           spectator = space_.Next(bits, spectator + 1, true)) {
+        if (spectator != p) {
+          if constexpr (std::is_same_v<H, CISpatialHamiltonianView<T>>) {
+            const auto [a, b] = std::minmax(p, spectator);
+            const auto [c, d] = std::minmax(q, spectator);
+            const auto term = hamiltonian_.Antisymmetrized(a, b, c, d);
+            value += (p < spectator) == (q < spectator) ? term : -term;
+          } else {
             value += hamiltonian_.Antisymmetrized(p, spectator, q, spectator);
           }
         }
-        if (value != T{}) {
-          accumulate(space_.RankOccupation(bits), T(sign) * value);
-        }
-      });
-      ForEachTwoBody(bits, [&](auto p, auto q, auto r, auto s, int sign) {
-        if (p != r && p != s && q != r && q != s) {
-          const auto value = hamiltonian_.Antisymmetrized(p, q, r, s);
-          if (value != T{}) {
-            accumulate(space_.RankOccupation(bits), T(sign) * value);
-          }
-        }
-      });
-    }
+      }
+      if (value != T{}) {
+        emit(space_.RankOccupation(bits), T(sign) * value);
+      }
+    });
+    ForEachTwoBody<true>(bits, [&](auto p, auto q, auto r, auto s, int sign) {
+      const auto value = hamiltonian_.Antisymmetrized(p, q, r, s);
+      if (value != T{}) {
+        emit(space_.RankOccupation(bits), T(sign) * value);
+      }
+    });
   }
 
   void DiagonalInto(NDArray<double, 1> output) {
@@ -221,7 +237,7 @@ class CIDeterminantOperator {
 
  private:
   using Word = CIDeterminantSpace::Word;
-  static std::size_t CheckedModes(const CIHamiltonianView<T>& hamiltonian,
+  static std::size_t CheckedModes(const H& hamiltonian,
                                   std::size_t memory_limit) {
     hamiltonian.Validate();
     const auto modes = hamiltonian.Modes();
@@ -232,22 +248,33 @@ class CIDeterminantOperator {
 
   template <class Out, class... In>
   void CheckOutput(Out output, In... input) const {
-    ArrayCheckOutput(output, hamiltonian_.one_body, hamiltonian_.chemists,
-                     input...);
-    if (hamiltonian_.pair_integrals) {
-      ArrayCheckOutput(output, *hamiltonian_.pair_integrals);
+    if constexpr (std::is_same_v<H, CISpatialHamiltonianView<T>>) {
+      ArrayCheckOutput(output, hamiltonian_.one_body[0],
+                       hamiltonian_.one_body[1], hamiltonian_.same_spin[0],
+                       hamiltonian_.same_spin[1], hamiltonian_.mixed_spin,
+                       input...);
+      for (const auto& identity : hamiltonian_.orbitals) {
+        ArrayCheckScratch(identity.columns, output);
+        ArrayCheckScratch(identity.frozen_columns, output);
+      }
+    } else {
+      ArrayCheckOutput(output, hamiltonian_.one_body, hamiltonian_.chemists,
+                       input...);
+      if (hamiltonian_.pair_integrals) {
+        ArrayCheckOutput(output, *hamiltonian_.pair_integrals);
+      }
+      if (hamiltonian_.pair_rows) {
+        ArrayCheckScratch(hamiltonian_.pair_rows->cache, output);
+        ArrayCheckScratch(hamiltonian_.pair_rows->diagonal, output);
+      }
+      if (hamiltonian_.pair_blocks) {
+        ArrayCheckScratch(hamiltonian_.pair_blocks->values, output);
+        ArrayCheckScratch(hamiltonian_.pair_blocks->addresses, output);
+        ArrayCheckScratch(hamiltonian_.pair_blocks->layout, output);
+      }
+      ArrayCheckScratch(hamiltonian_.identity.columns, output);
+      ArrayCheckScratch(hamiltonian_.identity.frozen_columns, output);
     }
-    if (hamiltonian_.pair_rows) {
-      ArrayCheckScratch(hamiltonian_.pair_rows->cache, output);
-      ArrayCheckScratch(hamiltonian_.pair_rows->diagonal, output);
-    }
-    if (hamiltonian_.pair_blocks) {
-      ArrayCheckScratch(hamiltonian_.pair_blocks->values, output);
-      ArrayCheckScratch(hamiltonian_.pair_blocks->addresses, output);
-      ArrayCheckScratch(hamiltonian_.pair_blocks->layout, output);
-    }
-    ArrayCheckScratch(hamiltonian_.identity.columns, output);
-    ArrayCheckScratch(hamiltonian_.identity.frozen_columns, output);
   }
 
   template <std::size_t rank>
@@ -281,9 +308,62 @@ class CIDeterminantOperator {
     }
   }
 
-  template <class Function>
+  template <bool disjoint = false, class Function>
   void ForEachTwoBody(std::span<Word> bits, Function&& apply) const {
     const auto modes = space_.Modes();
+    constexpr bool conserve_spin =
+        disjoint && std::is_same_v<H, CISpatialHamiltonianView<T>>;
+    const auto alpha = [&] {
+      if constexpr (conserve_spin) {
+        return hamiltonian_.AlphaModes();
+      } else {
+        return modes;
+      }
+    }();
+    if constexpr (conserve_spin) {
+      if (bits.size() == 1) {
+        constexpr auto kBits = CIDeterminantSpace::kWordBits;
+        const auto occupied = bits.front();
+        const auto mask = ~Word{0} >> (kBits - modes);
+        const auto alpha_mask =
+            alpha == kBits ? ~Word{0} : (Word{1} << alpha) - 1;
+        const auto empty = mask & ~occupied;
+        const auto spin_empty = [&](std::size_t orbital) {
+          return empty & (orbital < alpha ? alpha_mask : ~alpha_mask);
+        };
+        const auto below = [](Word state, Word bit) {
+          return std::popcount(state & (bit - 1));
+        };
+        // Disjoint creation uses the original empty orbitals. Preserve the
+        // r, s, q, p visit order and apply creation from right to left.
+        for (auto r_set = occupied; r_set; r_set &= r_set - 1) {
+          const auto r = static_cast<std::size_t>(std::countr_zero(r_set));
+          const auto rb = Word{1} << r;
+          for (auto s_set = r_set & (r_set - 1); s_set; s_set &= s_set - 1) {
+            const auto s = static_cast<std::size_t>(std::countr_zero(s_set));
+            const auto sb = Word{1} << s;
+            const auto removed = occupied ^ rb ^ sb;
+            const auto phase = below(occupied, rb) + below(occupied, sb) - 1;
+            for (auto q_set = spin_empty(s); q_set; q_set &= q_set - 1) {
+              const auto q = static_cast<std::size_t>(std::countr_zero(q_set));
+              const auto qb = Word{1} << q;
+              const auto right = phase + below(removed, qb);
+              for (auto p_set = spin_empty(r) & (qb - 1); p_set;
+                   p_set &= p_set - 1) {
+                const auto p =
+                    static_cast<std::size_t>(std::countr_zero(p_set));
+                const auto pb = Word{1} << p;
+                bits.front() = removed | qb | pb;
+                const auto sign = ((right + below(removed, pb)) & 1) ? -1 : 1;
+                apply(p, q, r, s, sign);
+              }
+            }
+          }
+        }
+        bits.front() = occupied;
+        return;
+      }
+    }
     for (auto r = space_.Next(bits, 0, true); r < modes;
          r = space_.Next(bits, r + 1, true)) {
       const auto remove_r = CIDeterminantSpace::Phase(bits, r);
@@ -293,12 +373,27 @@ class CIDeterminantOperator {
         const auto remove = remove_r * CIDeterminantSpace::Phase(bits, s);
         CIDeterminantSpace::Toggle(bits, s);
         // Visit canonical p<q pairs, applying creation right-to-left.
-        for (auto q = space_.Next(bits, 0, false); q < modes;
+        const auto q_first = conserve_spin && s >= alpha ? alpha : 0UZ;
+        const auto q_end = conserve_spin && s < alpha ? alpha : modes;
+        const auto p_first = conserve_spin && r >= alpha ? alpha : 0UZ;
+        for (auto q = space_.Next(bits, q_first, false); q < q_end;
              q = space_.Next(bits, q + 1, false)) {
+          if constexpr (disjoint) {
+            if (q == r || q == s) {
+              continue;
+            }
+          }
           const auto create_q = remove * CIDeterminantSpace::Phase(bits, q);
           CIDeterminantSpace::Toggle(bits, q);
-          for (auto p = space_.Next(bits, 0, false); p < q;
+          const auto p_end =
+              conserve_spin && r < alpha ? std::min(alpha, q) : q;
+          for (auto p = space_.Next(bits, p_first, false); p < p_end;
                p = space_.Next(bits, p + 1, false)) {
+            if constexpr (disjoint) {
+              if (p == r || p == s) {
+                continue;
+              }
+            }
             const auto sign = create_q * CIDeterminantSpace::Phase(bits, p);
             CIDeterminantSpace::Toggle(bits, p);
             apply(p, q, r, s, sign);
@@ -312,10 +407,14 @@ class CIDeterminantOperator {
     }
   }
 
-  CIHamiltonianView<T> hamiltonian_;
+  H hamiltonian_;
   CIDeterminantSpace space_;
   Buffer<Word> occupation_;
 };
+
+template <LapackScalar T>
+CIDeterminantOperator(CIHamiltonianView<T>, Allocator, std::size_t)
+    -> CIDeterminantOperator<T>;
 
 }  // namespace autoqc
 #endif  // AUTOQC_CI_SIGMA_HPP

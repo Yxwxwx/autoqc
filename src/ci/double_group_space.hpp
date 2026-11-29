@@ -38,6 +38,31 @@ using CISpinorIntegralScalar = std::conditional_t<
         std::is_same_v<typename Symmetry::AntiunitaryType, RequireTimeReversal>,
     double, std::complex<double>>;
 
+// Count and label pairs in the same p < q order used by canonical CI ERIs.
+template <class Group>
+auto CICanonicalPairChargesInto(std::span<const std::uint16_t> modes,
+                                std::span<std::uint16_t> pairs) {
+  ArrayRequire(
+      pairs.size() == PairCount(modes.size(), PairKind::kAntisymmetric),
+      ArrayErrorCode::kShape);
+  ArrayRequire(!ArrayRangesOverlap(modes.data(), modes.size_bytes(),
+                                   pairs.data(), pairs.size_bytes()),
+               ArrayErrorCode::kAliasing);
+  ArrayRequire(
+      std::ranges::all_of(modes, [](auto g) { return g < Group::kIrrepCount; }),
+      ArrayErrorCode::kBounds);
+  std::array<std::size_t, Group::kIrrepCount + 1> counts{};
+  for (auto q = 1UZ, i = 0UZ; q < modes.size(); ++q) {
+    for (auto p = 0UZ; p < q; ++p, ++i) {
+      const auto charge =
+          CIAbelianDeterminantSpace<Group>::Product(modes[p], modes[q]);
+      pairs[i] = charge;
+      ++counts[charge + 1];
+    }
+  }
+  return counts;
+}
+
 struct CIDoubleGroupSelection {
   // In the parent table gauge, the two adjacent columns of each doublet
   // carry rows 0 and 1. The fully occupied frozen doublets have determinant +1.
@@ -111,11 +136,21 @@ void ForCIStreamedPairCovariance(const CIPairRowsView<T>& rows,
   }
 }
 
+enum class CICovarianceRoundoff { kStrict, kNative };
+
+template <LapackScalar T>
+bool CICovarianceEqual(T a, T b, CICovarianceRoundoff roundoff) {
+  return roundoff == CICovarianceRoundoff::kNative
+             ? CINativeWithinRoundoff(a, b)
+             : CIHamiltonianView<T>::Equal(a, b);
+}
+
 template <LapackScalar T>
 std::array<bool, 2> CheckCISpinorTimeReversal(
     CIHamiltonianView<T> h, const MonomialAntiunitaryAction& active,
     const MonomialAntiunitaryAction& frozen,
-    std::span<std::type_identity_t<T>> pair_scratch = {}) {
+    std::span<std::type_identity_t<T>> pair_scratch = {},
+    CICovarianceRoundoff roundoff = CICovarianceRoundoff::kStrict) {
   const auto modes = h.Modes();
   ArrayRequire(active.Dimension() == modes && active.SquareSign() == -1 &&
                    frozen.Dimension() == h.identity.frozen_columns.size() &&
@@ -123,7 +158,6 @@ std::array<bool, 2> CheckCISpinorTimeReversal(
                ArrayErrorCode::kLayout);
   const auto d = active.Destinations();
   const auto phase = active.Phases();
-  using View = CIHamiltonianView<std::complex<double>>;
   std::array exact{true, true};
   // The one- and two-body operators have an even number of spinor legs.
   for (std::size_t p = 0; p < modes; ++p) {
@@ -135,7 +169,9 @@ std::array<bool, 2> CheckCISpinorTimeReversal(
       const auto value = h.one_body.At({d[p], d[q]});
       const auto transformed =
           MonomialQuarterTurn(pq & 3U, std::conj(h.one_body.At({p, q})));
-      ArrayRequire(View::Equal(value, transformed), ArrayErrorCode::kLayout);
+      ArrayRequire(
+          CICovarianceEqual<std::complex<double>>(value, transformed, roundoff),
+          ArrayErrorCode::kLayout);
       exact[0] &= value == transformed;
       if (h.HasCanonicalPairs()) {
         continue;
@@ -146,7 +182,9 @@ std::array<bool, 2> CheckCISpinorTimeReversal(
           const auto raw = h.chemists.At({d[p], d[q], d[r], d[s]});
           const auto reversed = MonomialQuarterTurn(
               exponent & 3U, std::conj(h.chemists.At({p, q, r, s})));
-          ArrayRequire(View::Equal(raw, reversed), ArrayErrorCode::kLayout);
+          ArrayRequire(
+              CICovarianceEqual<std::complex<double>>(raw, reversed, roundoff),
+              ArrayErrorCode::kLayout);
           exact[1] &= raw == reversed;
         }
       }
@@ -157,7 +195,9 @@ std::array<bool, 2> CheckCISpinorTimeReversal(
     const auto exponent = 8U + phase[p] + phase[q] - phase[r] - phase[s];
     const auto transformed =
         MonomialQuarterTurn(exponent & 3U, std::conj(value));
-    ArrayRequire(View::Equal(reversed, transformed), ArrayErrorCode::kLayout);
+    ArrayRequire(CICovarianceEqual<std::complex<double>>(reversed, transformed,
+                                                         roundoff),
+                 ArrayErrorCode::kLayout);
     exact[1] &= reversed == transformed;
   };
   if (h.pair_rows && !pair_scratch.empty()) {
@@ -314,9 +354,8 @@ class CIDoubleGroupDeterminantSpace {
     }
     first_irrep_ = DiagonalLabel(irrep_, 0);
     row_irrep_ = DiagonalLabel(irrep_, row_);
-    eigen_sign_ =
-        IsPairSector() ? Group::Character(irrep_, SwapElement()).real() : 1.;
-    exact_swap_ = ValidateSwap(h, pair_scratch);
+    eigen_sign_ = IsPairSector() ? RowSwapSign(irrep_) : 1.;
+    exact_swap_ = ValidateRowSwap(h, pair_scratch);
   }
 
   void Prepare(const Abelian& strings, std::span<Word> bits,
@@ -491,6 +530,12 @@ class CIDoubleGroupDeterminantSpace {
   }
 
  public:
+  static constexpr int RowSwapSign(std::uint16_t irrep) {
+    ArrayRequire(Group::Dimension(irrep) == 1 && Group::CentralSign(irrep) == 1,
+                 ArrayErrorCode::kLayout);
+    return Group::Character(irrep, SwapElement()).real() > 0. ? 1 : -1;
+  }
+
   static std::uint16_t DiagonalLabel(std::uint16_t irrep, unsigned row) {
     ArrayRequire(row < Group::Dimension(irrep), ArrayErrorCode::kLayout);
     for (std::uint16_t label = 0; label < Sub::kIrrepCount; ++label) {
@@ -532,16 +577,20 @@ class CIDoubleGroupDeterminantSpace {
     }
     return parity ? -1. : 1.;
   }
+
+ public:
   template <LapackScalar T>
-  static std::array<bool, 2> ValidateSwap(CIHamiltonianView<T> h,
-                                          std::span<T> pair_scratch) {
+  static std::array<bool, 2> ValidateRowSwap(
+      CIHamiltonianView<T> h, std::span<T> pair_scratch = {},
+      CICovarianceRoundoff roundoff = CICovarianceRoundoff::kStrict) {
+    ArrayRequire(h.Modes() % 2 == 0, ArrayErrorCode::kLayout);
     std::array exact{true, true};
     const auto compare = [&](std::size_t term, T value, T swapped) {
       if (value == swapped) {
         ArrayRequire(std::isfinite(std::abs(value)), ArrayErrorCode::kLayout);
       } else {
         exact[term] = false;
-        ArrayRequire(CIHamiltonianView<T>::Equal(value, swapped),
+        ArrayRequire(CICovarianceEqual(value, swapped, roundoff),
                      ArrayErrorCode::kLayout);
       }
     };
@@ -572,6 +621,7 @@ class CIDoubleGroupDeterminantSpace {
     return exact;
   }
 
+ private:
   std::size_t modes_, electrons_;
   std::uint16_t irrep_, first_irrep_ = 0, row_irrep_ = 0;
   unsigned row_;

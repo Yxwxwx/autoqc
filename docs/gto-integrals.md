@@ -96,6 +96,10 @@ kernels. `Into` overwrites caller-owned local contiguous
 row-major `NDArray` storage, creating explicit worker bindings before numerical
 execution. `ExecutionContext` manages the node-local thread budget and MKL's
 thread-local override; kernel calls do not change global threading state.
+For real `kS4`, `Into` also accepts a zero-based work partition and total
+partition count. Each call fills the full local shape, with zeros in
+unowned entries. Summing the partitions reconstructs the tensor. The
+caller owns any MPI reduction.
 The Md binding owns one original copy of each logical shell per worker. Batches
 borrow that immutable data through four bounded index lists, allowing repeated
 and nonconsecutive compatible shells without copying their exponent/coefficient

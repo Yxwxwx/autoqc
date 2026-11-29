@@ -2,10 +2,13 @@
 #define AUTOQC_CI_FCISOLVER_HPP
 
 #include <algorithm>
+#include <array>
 #include <complex>
 #include <concepts>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <type_traits>
 #include <utility>
@@ -24,6 +27,9 @@ struct CILocalBackend {
   // Upper bound for new CI allocations after reserving external
   // input/workspace.
   std::size_t memory_limit = kMaxAllocation;
+  // Particle sector for an explicit attachment/ionization in the same
+  // immutable spinor Hamiltonian and reference projector.
+  std::optional<std::size_t> fixed_projector_electrons{};
 
   std::size_t AvailableBytes(ExecutionContext* context = nullptr) const {
     std::size_t limit = 0;
@@ -40,6 +46,153 @@ struct CILocalBackend {
     return limit;
   }
 };
+
+constexpr double CISTPSeedElement(std::size_t row, std::size_t column) {
+  auto bits = (std::uint64_t(row) + 1) * 0x9e3779b97f4a7c15ULL + column;
+  bits = (bits ^ (bits >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  bits = (bits ^ (bits >> 27)) * 0x94d049bb133111ebULL;
+  bits ^= bits >> 31;
+  return static_cast<double>(bits >> 11) * 0x1p-53 - .5;
+}
+
+// The callback borrows the prepared sector and its owner-distributed Ritz bank.
+// The bank may be read for state or transition densities inside the callback.
+// A custom seed writes the owner-local slice of the initial bank.
+template <bool direct = false, class Operator, class Use,
+          class Seed = std::nullptr_t>
+bool TryWithCISTPEigenstates(Operator& op, const CILocalBackend& resources,
+                             ExecutionContext& context,
+                             const EigenSolverOptions& options, Use&& use,
+                             Seed&& seed = nullptr) {
+  const auto roots = options.nroots;
+  context.MatchWords(std::array<std::uint64_t, 1>{roots});
+  const auto& space = op.DistributedSpace();
+  context.Require(&space.Context() == &context, ArrayErrorCode::kLayout);
+  const auto allocator = resources.molecule.GetAllocator();
+  const auto limit = resources.AvailableBytes(&context);
+  const auto bank_bytes = space.BankRequirements(roots).TotalBytes();
+  using Space = std::remove_cvref_t<decltype(space)>;
+  std::optional<SolverWorkspacePlan<Space>> plan;
+  Buffer<std::byte> memory;
+  Buffer<double> values, diagonal;
+  Buffer<EigenRootReport> reports;
+  std::size_t metadata = 0, callback_bytes = 0;
+  context.Validate([&] {
+    options.Validate(space.Dimension());
+    ArrayRequire(roots != 0, ArrayErrorCode::kShape);
+    auto reserved = ArrayMultiply(2, bank_bytes);
+    reserved = ArraySizeAdd(reserved,
+                            ArrayMultiply(space.LocalRows(), sizeof(double)));
+    reserved = ArraySizeAdd(
+        reserved,
+        ArrayMultiply(roots, sizeof(double) + sizeof(EigenRootReport)));
+    if constexpr (direct) {
+      reserved = ArraySizeAdd(reserved, op.DirectWorkspaceBytes());
+    }
+    const auto operator_bytes = op.Bytes();
+    ArrayRequire(operator_bytes <= resources.memory_limit &&
+                     reserved <= std::min(limit, resources.memory_limit -
+                                                     operator_bytes),
+                 ArrayErrorCode::kWorkspace);
+    const auto remaining =
+        std::min(limit, resources.memory_limit - operator_bytes) - reserved;
+    plan.emplace(EigenWorkspace(space, options, remaining));
+    metadata = space.BankRequirements(plan->Vectors()).metadata_bytes;
+    ArrayRequire(ArraySizeAdd(metadata, plan->Bytes()) <= remaining,
+                 ArrayErrorCode::kWorkspace);
+    callback_bytes = remaining - metadata - plan->Bytes();
+    if constexpr (!direct && std::same_as<Seed, std::nullptr_t> &&
+                  requires { op.CSFGuessWorkspaceBytes(roots); }) {
+      ArrayRequire(op.CSFGuessWorkspaceBytes(roots) <= callback_bytes,
+                   ArrayErrorCode::kWorkspace);
+    }
+    auto backing = plan->Allocate(allocator);
+    ArrayRequire(bool(backing), ArrayErrorCode::kWorkspace);
+    memory = std::move(backing).Value();
+    diagonal = AllocateSolverBuffer<double>(allocator, space.LocalRows());
+    values = AllocateSolverBuffer<double>(allocator, roots);
+    reports = AllocateSolverBuffer<EigenRootReport>(allocator, roots);
+  });
+  auto guess_bank = space.MakeBank(roots, allocator, bank_bytes);
+  auto result_bank = space.MakeBank(roots, allocator, bank_bytes);
+  SolverWorkspace workspace(*plan, space, memory.Span());
+  workspace.PrepareVectorBank(allocator, metadata);
+  const auto result = space.Bind(result_bank);
+  const auto initial = space.Bind(guess_bank);
+  const auto solve = [&] {
+    if constexpr (direct) {
+      if constexpr (requires {
+                      op.SolveDeterminantInto(
+                          space.ReadOnly(initial), values.Span(), result,
+                          reports.Span(), options, workspace, diagonal.Span(),
+                          callback_bytes);
+                    }) {
+        return op.SolveDeterminantInto(
+            space.ReadOnly(initial), values.Span(), result, reports.Span(),
+            options, workspace, diagonal.Span(), callback_bytes);
+      } else {
+        return op.SolveDeterminantInto(space.ReadOnly(initial), values.Span(),
+                                       result, reports.Span(), options,
+                                       workspace, diagonal.Span());
+      }
+    } else {
+      return op.SolveInto(space.ReadOnly(initial), values.Span(), result,
+                          reports.Span(), options, workspace, diagonal.Span());
+    }
+  };
+  const auto found = [&] {
+    if constexpr (!std::same_as<Seed, std::nullptr_t>) {
+      context.Validate([&] { std::forward<Seed>(seed)(space, initial); });
+      return solve();
+    } else if constexpr (!direct && requires {
+                           op.SolveWithCSFGuessInto(space, roots, initial,
+                                                    values.Span(), result,
+                                                    reports.Span(), options,
+                                                    workspace, diagonal.Span());
+                         }) {
+      return op.SolveWithCSFGuessInto(space, roots, initial, values.Span(),
+                                      result, reports.Span(), options,
+                                      workspace, diagonal.Span());
+    } else {
+      using T = typename Space::Scalar;
+      space.WithLocal(initial, [&](auto local) {
+        for (auto i = 0UZ; i < space.LocalRows(); ++i) {
+          for (auto j = 0UZ; j < roots; ++j) {
+            local.At({i, j}) = T(CISTPSeedElement(space.LocalBegin() + i, j));
+          }
+        }
+      });
+      return solve();
+    }
+  }();
+  if (context.MaxCount(found.converged_roots != roots)) {
+    return false;
+  }
+  const std::span<const double> energies = values.Span();
+  const std::span<const EigenRootReport> quality = reports.Span();
+  const auto vectors = space.ReadOnly(result);
+  if constexpr (requires {
+                  std::forward<Use>(use)(op, vectors, energies, quality,
+                                         callback_bytes);
+                }) {
+    std::forward<Use>(use)(op, vectors, energies, quality, callback_bytes);
+  } else {
+    std::forward<Use>(use)(op, vectors, energies, quality);
+  }
+  return true;
+}
+
+template <bool direct = false, class Operator, class Use,
+          class Seed = std::nullptr_t>
+void WithCISTPEigenstates(Operator& op, const CILocalBackend& resources,
+                          ExecutionContext& context,
+                          const EigenSolverOptions& options, Use&& use,
+                          Seed&& seed = nullptr) {
+  ArrayRequire(TryWithCISTPEigenstates<direct>(op, resources, context, options,
+                                               std::forward<Use>(use),
+                                               std::forward<Seed>(seed)),
+               ArrayErrorCode::kNumeric);
+}
 
 template <class T, class W, class S>
 concept LocalCIBinding =
@@ -159,7 +312,8 @@ class FCISolver<CIHamiltonianView<T>, W, S> {
               identity.frame == frame &&
               ArraySizeAdd(hamiltonian_.electrons,
                            identity.frozen_columns.size()) ==
-                  molecule.electrons,
+                  backend_.fixed_projector_electrons.value_or(
+                      molecule.electrons),
           ArrayErrorCode::kLayout);
     } else {
       ArrayRequire(hamiltonian_.identity.projection == CIProjection::kNone,

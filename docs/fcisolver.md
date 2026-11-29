@@ -130,6 +130,11 @@ vectors in the determinant address order. Addresses use combinadic colex for
 occupied modes when `N≤K/2` and colex for holes otherwise. Fermionic phase
 always follows the increasing mode order.
 
+The spinor binding normally uses the electron count of the reference
+molecule. `CILocalBackend::fixed_projector_electrons` selects an explicit
+total count for ionization or attachment in the same fixed spinor
+Hamiltonian. The active count plus the closed spinor count must equal it.
+
 The process-wide `AUTOQC_MEMORY` ceiling defaults to 256 MiB and also
 bounds Mole allocations. Set it before constructing the first Runtime
 or Mole for a large CI calculation. Allow for the live SCF result and
@@ -242,6 +247,12 @@ assembled panel in MPI and preserves row ownership.
 Both paths use bounded workspace allocated during preparation. Davidson
 coefficient banks retain their dense layout and the residual uses the full
 Hamiltonian.
+
+With a prepared distributed STP sector, `WithCISTPEigenstates` admits and
+allocates the initial bank, Ritz bank, Davidson workspace and reports. The
+callback borrows the converged vectors for energy, state or transition
+density evaluation. It may also receive the remaining workspace budget.
+An optional seed callback writes the owner-local initial coefficients.
 
 `CISTPOptions` bounds the spectator page, integral row tile, and vector
 batch. The prepare phase admits the catalogs, links, panel buffers, and GA
@@ -576,6 +587,12 @@ sectors. The kernel matches removal channels by the irrep and, for
 C1 string-product partitions may differ between the two operators.
 The H₂ example checks the cross-spin and cross-inversion density between
 the gerade ground singlet and the ungerade stretched triplet.
+
+For the spin-summed spatial tensors, use
+`bra_op.SpinFreeRDMInto(bra, ket_op, ket, one, two)` with native CSF graph
+operators prepared in the same active frame. The
+[typed CASCI preparation](casci.md) supplies exact forbidden zeros for
+an ordinary point group on certified RHF or ROHF orbitals.
 
 The MPI overloads take bank columns and an optional receiving rank
 (default 0). Each vector comes from its own operator's distributed space.
@@ -1352,6 +1369,24 @@ cores, including preparation and residual verification. BAGEL takes
 350.98 s and 115.31 s for the solve, followed by 7.89 s and 2.19 s for
 independent residual verification. The two solvers reach the same
 complete residual target of 2.44e-9 Eh.
+
+## Native block2 active solve
+
+With block2 enabled, `DMRGSolver` accepts `DMRGSector` at `SolveInto`.
+In SU(2) and (S_z), give the site irreps in AutoQC's XOR convention and
+the target irrep in that same convention. The sites follow the integral
+tensor's orbital order. An empty site list selects C1. For multiple roots,
+`root_weights` sets the relative weights of a single state-averaged MPS.
+An empty weight list selects equal weights. `SpinFreeRDMInto` returns both
+densities on the specified receiving rank in AutoQC's `D[p,q]` and
+`G[p,q,r,s]` convention. `SweepReport` gives the sweep count, final discarded
+weight, and last energy change when two comparable sweeps are available.
+
+`DMRGSolveMode::kTrial` rebuilds the MPO from the supplied Hamiltonian and
+starts from a copy of the accepted MPS. The site order, particle count,
+symmetry sector and weights must match. Density and sweep queries then read
+the trial until `AcceptTrial()` or `RejectTrial()`. The solver uses two MPS
+tags within the supplied scratch lifetime. SGF/SGFCPX accepts the C1 sector.
 
 ## Implementation scope
 
