@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "ci/integrals.hpp"
+#include "ci/rdm.hpp"
 #include "ci/space.hpp"
 #include "utils/ndarray.hpp"
 
@@ -233,6 +234,35 @@ class CIDeterminantOperator {
         output.At({s, r, p, q}) -= value;
       });
     }
+  }
+
+  // Packed colex Gram RDM/TRDM of degree k in [1, 4]:
+  //   output[P, Q] = <bra | a†_{p_1}...a†_{p_k} a_{q_k}...a_{q_1} | ket>.
+  template <std::size_t degree>
+  void PackedRDMInto(NDArray<const T, 1> bra, NDArray<const T, 1> ket,
+                     NDArray<T, 2> output, Allocator allocator,
+                     std::size_t page_rows = 256) {
+    static_assert(degree >= 1 && degree <= 4);
+    ArrayRequire(bra.Size() == space_.Dimension() &&
+                     ket.Size() == space_.Dimension(),
+                 ArrayErrorCode::kShape);
+    CheckOutput(output, bra, ket);
+    const bool share = bra.data() == ket.data() && bra.Size() == ket.Size() &&
+                       bra.strides()[0] == ket.strides()[0] &&
+                       bra.IsConjugated() == ket.IsConjugated();
+    const auto emit = [&](bool left, auto&& use) {
+      const auto amplitudes = left ? bra : ket;
+      auto bits = occupation_.Span();
+      for (std::size_t row = 0; row < amplitudes.Size(); ++row) {
+        const T amp = amplitudes.At({row});
+        if (amp == T{}) continue;
+        space_.UnrankInto(row, bits);
+        use(bits, amp);
+      }
+    };
+    CIPackedRDMInto<degree>(
+        space_.Modes(), space_.Electrons(), page_rows, share, allocator,
+        nullptr, 0, emit, [](auto&& work) { work(); }, output);
   }
 
  private:

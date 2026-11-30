@@ -362,5 +362,57 @@ LapackWorkspaceSize LapackSvdWorkspace(std::size_t m, std::size_t n,
   }
   return size;
 }
+
+// General complex non-Hermitian eigensystem A * vr = vr * diag(w) and
+// vl^H * A = diag(w) * vl^H (used for small Bloch effective Hamiltonians).
+inline int LapackZgeev(int n, std::complex<double>* a, std::complex<double>* w,
+                       std::complex<double>* vl, std::complex<double>* vr,
+                       std::complex<double>* work, int lwork, double* rwork) {
+#if defined(AUTOQC_USE_MKL) || defined(AUTOQC_USE_CBLAS)
+  const int ld = std::max(1, n);
+  return LAPACKE_zgeev_work(
+      LAPACK_COL_MAJOR, vl ? 'V' : 'N', vr ? 'V' : 'N', n, LapackPointer(a), ld,
+      LapackPointer(w), vl ? LapackPointer(vl) : nullptr, ld,
+      vr ? LapackPointer(vr) : nullptr, ld, LapackPointer(work), lwork, rwork);
+#else
+  (void)n;
+  (void)a;
+  (void)w;
+  (void)vl;
+  (void)vr;
+  (void)work;
+  (void)lwork;
+  (void)rwork;
+  return std::to_underlying(LapackError::kUnavailable);
+#endif
+}
+
+inline LapackWorkspaceSize LapackZgeevWorkspace(std::size_t n,
+                                                bool left_vectors = true,
+                                                bool right_vectors = true,
+                                                bool optimal = true) {
+  if (n > static_cast<std::size_t>(std::numeric_limits<int>::max()) / 2) {
+    return {0, 0, 0, std::to_underlying(LapackError::kInvalidWorkspace)};
+  }
+  if (!n) {
+    return {};
+  }
+  LapackWorkspaceSize size{std::max(std::size_t{1}, 2 * n), 2 * n, 0, 0};
+  if (optimal) {
+    std::complex<double> a{}, w{}, vl{}, vr{}, work{};
+    double rwork{};
+    size.info = LapackZgeev(static_cast<int>(n), &a, &w,
+                            left_vectors ? &vl : nullptr,
+                            right_vectors ? &vr : nullptr, &work, -1, &rwork);
+    if (!size.info && !LapackWorkLength(std::real(work))) {
+      size.info = std::to_underlying(LapackError::kInvalidWorkspace);
+    }
+    if (!size.info) {
+      size.scalar =
+          std::max(size.scalar, std::size_t(std::ceil(std::real(work))));
+    }
+  }
+  return size;
+}
 }  // namespace autoqc
 #endif  // AUTOQC_LAPACK_HPP

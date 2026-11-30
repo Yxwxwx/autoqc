@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "cc/equations.hpp"
+#include "ic/equations.hpp"
 #include "mp/equations.hpp"
 #include "utils/allocator.hpp"
 #include "utils/msg.hpp"
@@ -897,6 +898,230 @@ static void EmitMPProvider(
       split ? data_filename.c_str() : nullptr);
 }
 
+static void EmitICMRProgram(
+    std::FILE* header, std::FILE* manifest, std::string_view symbol,
+    std::span<const TensorEquation> equations,
+    std::span<const std::string_view> names,
+    const ICMRBindingTable& bindings, std::pmr::memory_resource* resource) {
+  ArrayRequire(equations.size() == names.size() && !equations.empty(),
+               ArrayErrorCode::kExpression);
+  std::pmr::vector<const TensorEquation*> non_empty(resource);
+  std::pmr::vector<std::size_t> output_map(equations.size(),
+                                           static_cast<std::size_t>(-1),
+                                           resource);
+  non_empty.reserve(equations.size());
+
+  msg::print<0>(manifest, "[program {}]\n", symbol);
+  for (std::size_t i = 0; i < equations.size(); ++i) {
+    const auto& eq = equations[i];
+    const auto rdm_rank = MRMaxRDMRank(eq);
+    ArrayRequire(rdm_rank <= 4, ArrayErrorCode::kExpression);
+    std::pmr::vector<std::size_t> used_slots(resource);
+    for (const auto& term : eq.Terms()) {
+      for (const auto& use : term.Inputs()) {
+        const auto found = std::ranges::find_if(
+            bindings.uses,
+            [&](const auto& b) { return b.tensor == use.tensor; });
+        ArrayRequire(found != bindings.uses.end(), ArrayErrorCode::kExpression);
+        const auto slot =
+            static_cast<std::size_t>(found - bindings.uses.begin());
+        if (std::ranges::find(used_slots, slot) == used_slots.end()) {
+          used_slots.push_back(slot);
+        }
+      }
+    }
+    std::ranges::sort(used_slots);
+    msg::print<0>(manifest, "  eq[{}] {}: terms={} max_rdm_rank={} slots=[", i,
+                  names[i], eq.Terms().size(), rdm_rank);
+    for (std::size_t k = 0; k < used_slots.size(); ++k) {
+      msg::print<0>(manifest, "{}{}", k ? "," : "", used_slots[k]);
+    }
+    msg::print<0>(manifest, "]\n");
+    if (!eq.Terms().empty()) {
+      output_map[i] = non_empty.size();
+      non_empty.push_back(&eq);
+    }
+  }
+
+  std::pmr::string data_symbol(symbol, resource);
+  data_symbol += "Data";
+  if (!non_empty.empty()) {
+    const auto program =
+        WickContractionProgram::BuildFactored(non_empty, resource);
+    EmitContractionProgram(header, program, data_symbol, bindings.uses,
+                           resource);
+    msg::print<0>(manifest,
+                  "  dag: outputs={}/{} binary_steps={} original_steps={} "
+                  "shared_hits={}\n",
+                  non_empty.size(), equations.size(),
+                  program.Stats().binary_steps,
+                  program.Stats().original_binary_steps,
+                  program.Stats().shared_hits);
+    msg::println("ICMR AOT {}: outputs={}/{} binary={} original={} hits={}",
+                 symbol, non_empty.size(), equations.size(),
+                 program.Stats().binary_steps,
+                 program.Stats().original_binary_steps,
+                 program.Stats().shared_hits);
+  } else {
+    msg::print<0>(manifest, "  dag: empty\n");
+  }
+
+  msg::print<0>(
+      header,
+      "struct {}Meta {{\n"
+      "static constexpr std::size_t kLogicalOutputs = {};\n"
+      "static constexpr std::size_t kNonEmptyOutputs = {};\n"
+      "static constexpr std::size_t kEmptyOutput = static_cast<std::size_t>(-1);\n"
+      "static constexpr std::array<std::size_t, {}> kOutputIndex{{{{",
+      symbol, equations.size(), non_empty.size(), equations.size());
+  for (std::size_t i = 0; i < output_map.size(); ++i) {
+    if (output_map[i] == static_cast<std::size_t>(-1)) {
+      msg::print<0>(header, "{}kEmptyOutput", i ? "," : "");
+    } else {
+      msg::print<0>(header, "{}{}", i ? "," : "", output_map[i]);
+    }
+  }
+  msg::print<0>(header, "}}}};\n}};\n");
+}
+
+static void EmitICMRProvider(std::string_view suite, const char* filename,
+                             const char* manifest_filename,
+                             std::pmr::memory_resource* resource) {
+  const bool is_nevpt2 = (suite == "nevpt2");
+  const bool is_caspt2 = (suite == "caspt2");
+  const bool is_mrcisd = (suite == "mrcisd");
+  ArrayRequire(is_nevpt2 || is_caspt2 || is_mrcisd,
+               ArrayErrorCode::kExpression);
+
+  const ICMRBindingTable spinor_bindings(true, resource);
+  const ICMRBindingTable scalar_bindings(false, resource);
+
+  std::array<std::string_view, kICSpinorActiveBlockCount> spinor_active_names{};
+  for (std::size_t i = 0; i < kICSpinorActiveBlockCount; ++i) {
+    spinor_active_names[i] = kICSpinorActiveBlocks[i].name;
+  }
+  std::array<std::string_view, kICScalarActiveBlockCount> scalar_active_names{};
+  for (std::size_t i = 0; i < kICScalarActiveBlockCount; ++i) {
+    scalar_active_names[i] = kICScalarActiveBlocks[i].name;
+  }
+  std::array<std::string_view, kICSpinorChannelCount> spinor_ch_names{};
+  for (std::size_t i = 0; i < kICSpinorChannelCount; ++i) {
+    spinor_ch_names[i] = kICSpinorChannels[i].name;
+  }
+  std::array<std::string_view, kICScalarChannelCount> scalar_ch_names{};
+  for (std::size_t i = 0; i < kICScalarChannelCount; ++i) {
+    scalar_ch_names[i] = kICScalarChannels[i].name;
+  }
+
+  WriteWickProvider(
+      filename, resource,
+      [&](std::FILE* header, std::FILE* manifest) {
+        const std::string_view guard =
+            is_nevpt2 ? "AUTOQC_GENERATED_IC_NEVPT2_KERNELS_HPP"
+            : is_caspt2 ? "AUTOQC_GENERATED_IC_CASPT2_KERNELS_HPP"
+                        : "AUTOQC_GENERATED_IC_MRCISD_KERNELS_HPP";
+        msg::print<0>(header,
+                      "// Generated ICMR ({}) Wick contraction kernels; do not edit.\n"
+                      "#ifndef {}\n#define {}\n"
+                      "#include <array>\n#include <cstddef>\n#include <utility>\n"
+                      "#include \"ic/equations.hpp\"\n"
+                      "#include \"wick/program.hpp\"\nnamespace autoqc {{\n",
+                      suite, guard, guard);
+        msg::print<0>(manifest, "# AutoQC ICMR Wick Codegen Manifest ({})\n",
+                      suite);
+
+        if (is_nevpt2) {
+          {
+            const auto eqs = MakeICSpinorActiveEquations(
+                ICActiveKernelKind::kMetric, resource);
+            EmitICMRProgram(header, manifest, "ICSpinorActiveMetric", eqs,
+                            spinor_active_names, spinor_bindings, resource);
+          }
+          {
+            const auto eqs = MakeICSpinorActiveEquations(
+                ICActiveKernelKind::kDyall, resource);
+            EmitICMRProgram(header, manifest, "ICSpinorActiveDyall", eqs,
+                            spinor_active_names, spinor_bindings, resource);
+          }
+          {
+            const auto eqs = MakeICSpinorActiveEquations(
+                ICActiveKernelKind::kActiveFock, resource);
+            EmitICMRProgram(header, manifest, "ICSpinorActiveFock", eqs,
+                            spinor_active_names, spinor_bindings, resource);
+          }
+          {
+            const auto eqs = MakeICSpinorRHSEquations(resource);
+            EmitICMRProgram(header, manifest, "ICSpinorRHS", eqs,
+                            spinor_ch_names, spinor_bindings, resource);
+          }
+          {
+            const auto eqs = MakeICScalarActiveEquations(
+                ICActiveKernelKind::kMetric, resource, true);
+            EmitICMRProgram(header, manifest, "ICScalarActiveMetric", eqs,
+                            scalar_active_names, scalar_bindings, resource);
+          }
+          {
+            const auto eqs = MakeICScalarActiveEquations(
+                ICActiveKernelKind::kDyall, resource, true);
+            EmitICMRProgram(header, manifest, "ICScalarActiveDyall", eqs,
+                            scalar_active_names, scalar_bindings, resource);
+          }
+          {
+            const auto eqs = MakeICScalarActiveEquations(
+                ICActiveKernelKind::kActiveFock, resource, true);
+            EmitICMRProgram(header, manifest, "ICScalarActiveFock", eqs,
+                            scalar_active_names, scalar_bindings, resource);
+          }
+          {
+            const auto eqs = MakeICScalarRHSEquations(resource);
+            EmitICMRProgram(header, manifest, "ICScalarRHS", eqs,
+                            scalar_ch_names, scalar_bindings, resource);
+          }
+        } else if (is_caspt2) {
+          {
+            const auto eqs = MakeICSpinorCASPT2OffDiagEquations(resource);
+            EmitICMRProgram(header, manifest, "ICSpinorCASPT2OffDiag", eqs,
+                            spinor_ch_names, spinor_bindings, resource);
+          }
+          {
+            const auto eqs = MakeICScalarCASPT2OffDiagEquations(resource);
+            EmitICMRProgram(header, manifest, "ICScalarCASPT2OffDiag", eqs,
+                            scalar_ch_names, scalar_bindings, resource);
+          }
+        } else {
+          {
+            const auto eqs = MakeICSpinorMRCISDEquations(
+                ICMRCISDPart::kCoreNoEEEE, resource);
+            EmitICMRProgram(header, manifest, "ICSpinorMRCISDSigma", eqs,
+                            spinor_ch_names, spinor_bindings, resource);
+          }
+          {
+            const auto eqs = MakeICSpinorMRCISDEquations(
+                ICMRCISDPart::kEEEELadder, resource);
+            EmitICMRProgram(header, manifest, "ICSpinorMRCISDEEEE", eqs,
+                            std::span(spinor_ch_names).first(4),
+                            spinor_bindings, resource);
+          }
+          {
+            const auto eqs = MakeICScalarMRCISDEquations(
+                ICMRCISDPart::kCoreNoEEEE, resource);
+            EmitICMRProgram(header, manifest, "ICScalarMRCISDSigma", eqs,
+                            scalar_ch_names, scalar_bindings, resource);
+          }
+          {
+            const auto eqs = MakeICScalarMRCISDEquations(
+                ICMRCISDPart::kEEEELadder, resource);
+            EmitICMRProgram(header, manifest, "ICScalarMRCISDEEEE", eqs,
+                            std::span(scalar_ch_names).first(4),
+                            scalar_bindings, resource);
+          }
+        }
+        msg::print<0>(header, "}}  // namespace autoqc\n#endif  // {}\n",
+                      guard);
+      },
+      manifest_filename);
+}
+
 }  // namespace autoqc
 
 int main(int argc, char** argv) {
@@ -911,6 +1136,8 @@ int main(int argc, char** argv) {
         (argc > 1 && std::string_view(argv[1]) == "--cc-ranks");
     const bool psa_provider =
         argc > 1 && std::string_view(argv[1]) == "--psa-rank";
+    const bool icmr_provider =
+        argc > 1 && std::string_view(argv[1]) == "--icmr";
     const bool compact_mp_provider =
         argc > 1 && std::string_view(argv[1]) == "--mp-compact-order";
     const bool mp_provider =
@@ -920,9 +1147,10 @@ int main(int argc, char** argv) {
                                    std::string_view(argv[5]) == "--split";
     const bool split_cc_provider = compact_cc_provider && argc == 6 &&
                                    std::string_view(argv[5]) == "--split";
-    if (((cc_provider || mp_provider || psa_provider) && argc != 5 &&
-         !(split_mp_provider || split_cc_provider)) ||
-        (!(cc_provider || mp_provider || psa_provider) && argc != 4)) {
+    if (((cc_provider || mp_provider || psa_provider || icmr_provider) &&
+         argc != 5 && !(split_mp_provider || split_cc_provider)) ||
+        (!(cc_provider || mp_provider || psa_provider || icmr_provider) &&
+         argc != 4)) {
       autoqc::msg::println<0>(
           stderr,
           "usage: autoqc_wick_codegen mp.hpp cc.hpp orbital.hpp\n"
@@ -933,12 +1161,20 @@ int main(int argc, char** argv) {
           "       autoqc_wick_codegen --mp-order 6 Prefix output.hpp\n"
           "       autoqc_wick_codegen --mp-compact-order 7 Prefix output.hpp "
           "[--split]\n"
-          "       autoqc_wick_codegen --psa-rank 3 Prefix output.hpp");
+          "       autoqc_wick_codegen --psa-rank 3 Prefix output.hpp\n"
+          "       autoqc_wick_codegen --icmr nevpt2|caspt2|mrcisd output.hpp "
+          "manifest.txt");
       return 2;
     }
     autoqc::BudgetAllocator budget(autoqc::SystemAllocator(),
                                    autoqc::DefaultMemoryLimit());
     autoqc::PmrResource resource(budget.GetAllocator());
+    if (icmr_provider) {
+      autoqc::EmitICMRProvider(argv[2], argv[3], argv[4], &resource);
+      autoqc::msg::println("ICMR AOT ({}): host_peak_bytes={}", argv[2],
+                           budget.Stats().peak_bytes);
+      return 0;
+    }
     if (psa_provider) {
       autoqc::EmitPSACouplingProvider(argv[2], argv[3], argv[4], &resource);
       autoqc::msg::println("PSA AOT: host_peak_bytes={}",

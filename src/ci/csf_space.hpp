@@ -93,6 +93,21 @@ class CISpinCSFSpace {
   std::size_t Dimension() const {
     return Count(0, {0, 0, Group::kIdentity});
   }
+  std::size_t Orbitals() const {
+    return orbitals_;
+  }
+  std::size_t Electrons() const {
+    return electrons_;
+  }
+  std::size_t TwiceSpin() const {
+    return target_spin_;
+  }
+  std::uint16_t TargetIrrep() const {
+    return target_irrep_;
+  }
+  std::span<const std::uint16_t> OrbitalLabels() const {
+    return labels_;
+  }
   void PathInto(std::size_t row, std::span<CISpinStep> path) const {
     DecodePath(row, path, [](auto...) {});
   }

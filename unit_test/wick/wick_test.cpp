@@ -8,7 +8,9 @@
 
 #include <gtest/gtest.h>
 
+#include "ic/equations.hpp"
 #include "utils/allocator.hpp"
+#include "wick/multireference.hpp"
 #include "wick/scalar.hpp"
 
 namespace autoqc {
@@ -122,6 +124,52 @@ TEST(Wick, AllWordsThroughLengthSixAgainstIndependentDeterminants) {
     }
   }
   EXPECT_EQ(words, 21844);
+  EXPECT_EQ(budget.Stats().live_bytes, 0);
+}
+
+TEST(MultireferenceWick, SpinorAndSpinFreeEquationRankLimitsAndPairInvariance) {
+  BudgetAllocator budget(SystemAllocator(), 64UZ * 1024 * 1024);
+  PmrResource resource(budget.GetAllocator());
+
+  // Verify spinor active metric, Dyall, active Fock, RHS, CASPT2 off-diag,
+  // and MRCISD equations all obey max RDM rank <= 4 (<= 3 for RHS & CASPT2 off-diag).
+  for (const auto kind :
+       {ICActiveKernelKind::kMetric, ICActiveKernelKind::kDyall,
+        ICActiveKernelKind::kActiveFock}) {
+    const auto sp_eqs = MakeICSpinorActiveEquations(kind, &resource);
+    ASSERT_EQ(sp_eqs.size(), kICSpinorActiveBlockCount);
+    for (const auto& eq : sp_eqs) {
+      EXPECT_LE(MRMaxRDMRank(eq), 4UZ);
+    }
+    // Scalar active equations verify equal-index vs distinct-index (+) pair
+    // invariance algebraically term-for-term!
+    const auto sc_eqs = MakeICScalarActiveEquations(kind, &resource, true);
+    ASSERT_EQ(sc_eqs.size(), kICScalarActiveBlockCount);
+    for (const auto& eq : sc_eqs) {
+      EXPECT_LE(MRMaxRDMRank(eq), 4UZ);
+    }
+  }
+  for (const auto& eq : MakeICSpinorRHSEquations(&resource)) {
+    EXPECT_LE(MRMaxRDMRank(eq), 3UZ);
+  }
+  for (const auto& eq : MakeICScalarRHSEquations(&resource)) {
+    EXPECT_LE(MRMaxRDMRank(eq), 3UZ);
+  }
+  for (const auto& eq : MakeICSpinorCASPT2OffDiagEquations(&resource)) {
+    EXPECT_LE(MRMaxRDMRank(eq), 3UZ);
+  }
+  for (const auto& eq : MakeICScalarCASPT2OffDiagEquations(&resource)) {
+    EXPECT_LE(MRMaxRDMRank(eq), 3UZ);
+  }
+  for (const auto part :
+       {ICMRCISDPart::kCoreNoEEEE, ICMRCISDPart::kEEEELadder}) {
+    for (const auto& eq : MakeICSpinorMRCISDEquations(part, &resource)) {
+      EXPECT_LE(MRMaxRDMRank(eq), 4UZ);
+    }
+    for (const auto& eq : MakeICScalarMRCISDEquations(part, &resource)) {
+      EXPECT_LE(MRMaxRDMRank(eq), 4UZ);
+    }
+  }
   EXPECT_EQ(budget.Stats().live_bytes, 0);
 }
 

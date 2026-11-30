@@ -790,6 +790,42 @@ class CISTPOperator {
     DistributedDensityInto(bra, ket_operator, ket, output, root);
   }
 
+  // Packed colex Gram RDM/TRDM of degree k in [1, 4]:
+  //   output[P, Q] = <bra | a†_{p_1}...a†_{p_k} a_{q_k}...a_{q_1} | ket>.
+  template <std::size_t degree>
+  void PackedRDMInto(NDArray<const T, 1> bra, NDArray<const T, 1> ket,
+                     NDArray<DensityScalar, 2> output) {
+    PackedRDMInto<degree>(bra, *this, ket, output);
+  }
+  template <std::size_t degree>
+  void PackedRDMInto(NDArray<const T, 1> bra, CISTPOperator& ket_operator,
+                     NDArray<const T, 1> ket,
+                     NDArray<DensityScalar, 2> output) {
+    ArrayRequire(!context_, ArrayErrorCode::kLayout);
+    PackedDensityInto<degree>(
+        bra, ket_operator, ket, output, 0, 0, 0,
+        this == &ket_operator && SameDensityView(bra, ket));
+  }
+  template <std::size_t degree>
+  void PackedRDMInto(typename Geometry::ConstVector bra,
+                     typename Geometry::ConstVector ket,
+                     NDArray<DensityScalar, 2> output, int root = 0) {
+    PackedRDMInto<degree>(bra, *this, ket, output, root);
+  }
+  template <std::size_t degree>
+  void PackedRDMInto(typename Geometry::ConstVector bra,
+                     CISTPOperator& ket_operator,
+                     typename Geometry::ConstVector ket,
+                     NDArray<DensityScalar, 2> output, int root = 0) {
+    WithDensityVectors(bra, ket_operator, ket, 16 + degree, root,
+                       [&](auto left, auto right, auto first_left,
+                           auto first_right, bool share) {
+                         PackedDensityInto<degree>(left, ket_operator, right,
+                                                   output, first_left,
+                                                   first_right, root, share);
+                       });
+  }
+
   // Raw SGF axes follow the written operator order C...C D...D.
   template <std::size_t degree>
   void RawRDMInto(NDArray<const T, 1> bra, NDArray<const T, 1> ket,
@@ -861,6 +897,64 @@ class CISTPOperator {
                          SpinFreeDensityInto(left, ket_operator, right, one,
                                              two, root, share);
                        });
+  }
+
+  // Canonical normal-ordered spin-free 1-4 RDMs/TRDMs in the native CSF graph:
+  //   rdm_k[p_1,...,p_k, q_1,...,q_k] = <bra | e_{p_1 q_1,...,p_k q_k} | ket>.
+  void SpinFreeCanonicalRDMsInto(NDArray<const T, 1> bra,
+                                 NDArray<const T, 1> ket,
+                                 const CISpinFreeRDMOutputs<T>& outputs)
+    requires kCSF
+  {
+    SpinFreeCanonicalRDMsInto(bra, *this, ket, outputs);
+  }
+  void SpinFreeCanonicalRDMsInto(NDArray<const T, 1> bra,
+                                 CISTPOperator& ket_operator,
+                                 NDArray<const T, 1> ket,
+                                 const CISpinFreeRDMOutputs<T>& outputs)
+    requires kCSF
+  {
+    ArrayRequire(!context_, ArrayErrorCode::kLayout);
+    CheckDensityFrame(ket_operator);
+    CISpinFreeCanonicalRDMsFromCSFInto<Group>(
+        h_.AlphaModes(), h_.electrons, csf_space_->TwiceSpin(),
+        csf_space_->TargetIrrep(), bra, 0, ket_operator.csf_space_->TwiceSpin(),
+        ket_operator.csf_space_->TargetIrrep(), ket, 0,
+        csf_space_->OrbitalLabels(), false, budget_.GetAllocator(), nullptr, 0,
+        outputs, outputs.MaxDegree());
+  }
+  void SpinFreeCanonicalRDMsInto(typename Geometry::ConstVector bra,
+                                 typename Geometry::ConstVector ket,
+                                 const CISpinFreeRDMOutputs<T>& outputs,
+                                 int root = 0)
+    requires kCSF
+  {
+    SpinFreeCanonicalRDMsInto(bra, *this, ket, outputs, root);
+  }
+  void SpinFreeCanonicalRDMsInto(typename Geometry::ConstVector bra,
+                                 CISTPOperator& ket_operator,
+                                 typename Geometry::ConstVector ket,
+                                 const CISpinFreeRDMOutputs<T>& outputs,
+                                 int root = 0)
+    requires kCSF
+  {
+    std::uint64_t max_deg =
+        !context_ || context_->Rank() == root ? outputs.MaxDegree() : 0;
+    if (context_ && context_->Size() > 1) {
+      context_->Broadcast(std::span(&max_deg, 1), root);
+    }
+    WithDensityVectors(
+        bra, ket_operator, ket, 24 + max_deg, root,
+        [&](auto left, auto right, auto first_left, auto first_right, bool) {
+          Phase([&] { CheckDensityFrame(ket_operator); });
+          CISpinFreeCanonicalRDMsFromCSFInto<Group>(
+              h_.AlphaModes(), h_.electrons, csf_space_->TwiceSpin(),
+              csf_space_->TargetIrrep(), left, first_left,
+              ket_operator.csf_space_->TwiceSpin(),
+              ket_operator.csf_space_->TargetIrrep(), right, first_right,
+              csf_space_->OrbitalLabels(), true, budget_.GetAllocator(),
+              context_, root, outputs, static_cast<std::size_t>(max_deg));
+        });
   }
 
   // For a distributed operator, output is the caller's owner-local diagonal.
@@ -4731,6 +4825,70 @@ class CISTPOperator {
                          DensityInto(left, ket_operator, right, output,
                                      first_left, first_right, root, share);
                        });
+  }
+
+  template <std::size_t degree>
+  void PackedDensityInto(NDArray<const T, 1> bra, CISTPOperator& ket_operator,
+                         NDArray<const T, 1> ket,
+                         NDArray<DensityScalar, 2> output,
+                         std::size_t first_bra, std::size_t first_ket, int root,
+                         bool share) {
+    static_assert(degree >= 1 && degree <= 4);
+    Phase([&] {
+      if (this != &ket_operator) {
+        CheckDensityFrame(ket_operator);
+      }
+      ArrayRequire(!context_ || (0 <= root && root < context_->Size()),
+                   ArrayErrorCode::kLayout);
+      const auto rows = [](const CISTPOperator& op) {
+        return op.geometry_ ? op.geometry_->LocalRows() : op.Dimension();
+      };
+      ArrayRequire(
+          bra.Size() == rows(*this) && ket.Size() == rows(ket_operator),
+          ArrayErrorCode::kShape);
+      if (!context_ || context_->Rank() == root) {
+        CheckOutput(output, bra, ket);
+        if (this != &ket_operator) {
+          ket_operator.CheckOutput(output);
+        }
+      } else {
+        ArrayRequire(!output.Size(), ArrayErrorCode::kShape);
+      }
+    });
+    const auto emit = [&](bool left, auto&& use) {
+      auto& op = left ? *this : ket_operator;
+      const auto amplitudes = left ? bra : ket;
+      const auto first = left ? first_bra : first_ket;
+      for (auto i = 0UZ; i < amplitudes.Size(); ++i) {
+        const auto amplitude = DensityScalar(amplitudes.At({i}));
+        if (amplitude == DensityScalar{}) {
+          continue;
+        }
+        const auto row = first + i;
+        const auto bits = op.bits_.Span();
+        const auto component = [&](auto occupation, auto weight) {
+          use(occupation, amplitude * DensityScalar(weight));
+        };
+        if constexpr (kCSF) {
+          op.ForBasisDeterminants(row, bits, component);
+        } else if constexpr (kCoupled || kAbelianReal) {
+          const auto partner = op.scratch_bits_.Span();
+          const auto weights = op.BasisComponentsInto(row, bits, partner);
+          component(bits, weights[0]);
+          if (std::abs(weights[1]) != 0.) {
+            component(partner, weights[1]);
+          }
+        } else {
+          op.UnrankInto(row, bits);
+          component(bits, 1);
+        }
+      }
+    };
+    CIPackedRDMInto<degree>(
+        modes_, h_.electrons,
+        std::min(options_.spectators, ket_operator.options_.spectators), share,
+        budget_.GetAllocator(), context_, root, emit,
+        [&](auto&& work) { Phase(work); }, output);
   }
 
   template <std::size_t degree>

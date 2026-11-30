@@ -232,6 +232,26 @@ if(NOT CMAKE_CROSSCOMPILING)
   endforeach()
   add_custom_target(autoqc_cc_hierarchy_kernels
     DEPENDS "${autoqc_cc_hierarchy_generated}" "${autoqc_cc_quadruples_generated}" ${autoqc_psa_generated})
+  set(autoqc_icmr_generated)
+  set(autoqc_icmr_manifests)
+  foreach(suite nevpt2 caspt2 mrcisd)
+    set(icmr_header "${PROJECT_BINARY_DIR}/generated/ic/${suite}_kernels.hpp")
+    set(icmr_manifest "${PROJECT_BINARY_DIR}/generated/ic/${suite}_manifest.txt")
+    add_custom_command(OUTPUT "${icmr_header}" "${icmr_manifest}"
+      COMMAND ${CMAKE_COMMAND} -E make_directory "${PROJECT_BINARY_DIR}/generated/ic"
+      COMMAND $<TARGET_FILE:autoqc_wick_codegen> --icmr ${suite} "${icmr_header}" "${icmr_manifest}"
+      DEPENDS autoqc_wick_codegen src/wick/multireference.hpp src/ic/spaces.hpp
+        src/ic/equations.hpp src/wick/codegen.hpp src/wick/optimize.hpp src/wick/graph.hpp
+      VERBATIM)
+    list(APPEND autoqc_icmr_generated "${icmr_header}")
+    list(APPEND autoqc_icmr_manifests "${icmr_manifest}")
+  endforeach()
+  set(autoqc_icmr_combined_manifest "${PROJECT_BINARY_DIR}/generated/ic/icmr_manifest.txt")
+  add_custom_command(OUTPUT "${autoqc_icmr_combined_manifest}"
+    COMMAND ${CMAKE_COMMAND} -E cat ${autoqc_icmr_manifests} > "${autoqc_icmr_combined_manifest}"
+    DEPENDS ${autoqc_icmr_manifests})
+  add_custom_target(autoqc_icmr_kernels
+    DEPENDS ${autoqc_icmr_generated} "${autoqc_icmr_combined_manifest}")
   if(AUTOQC_ENABLE_AUTODIFF)
     set_source_files_properties(src/mp/response.hpp PROPERTIES LANGUAGE CXX HEADER_FILE_ONLY FALSE)
     add_library(autoqc_mp_autodiff STATIC src/mp/response.hpp)
@@ -326,6 +346,9 @@ if(AUTOQC_BUILD_SDK)
     install(FILES "${cc_distributed_recipes}" "${cc_distributed_quadruples}"
       DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/cc)
     add_dependencies(autoqc_sdk autoqc_cc_hierarchy_kernels)
+    add_dependencies(autoqc_sdk autoqc_icmr_kernels)
+    install(FILES ${autoqc_icmr_generated} "${autoqc_icmr_combined_manifest}"
+      DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/ic)
     install(FILES "${autoqc_cc_hierarchy_generated}" "${autoqc_cc_quadruples_generated}" ${autoqc_psa_generated}
       DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/cc)
     install(FILES "${autoqc_mp2_generated}" DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/mp)
@@ -778,8 +801,10 @@ if(AUTOQC_BUILD_SDK)
   list(APPEND autoqc_mol_headers src/mol/selection.hpp)
 endif()
 install(FILES ${autoqc_utils_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/utils)
-set(autoqc_wick_headers src/wick/optimize.hpp src/wick/program.hpp src/wick/distributed.hpp src/wick/distributed_program.hpp src/wick/packed.hpp src/wick/contraction.hpp src/wick/scalar.hpp src/wick/wick.hpp src/wick/graph.hpp src/wick/codegen.hpp src/wick/reference.hpp src/wick/integrals.hpp src/wick/orbital.hpp src/wick/orbital_equations.hpp src/wick/oo.hpp)
+set(autoqc_wick_headers src/wick/optimize.hpp src/wick/program.hpp src/wick/distributed.hpp src/wick/distributed_program.hpp src/wick/packed.hpp src/wick/contraction.hpp src/wick/scalar.hpp src/wick/wick.hpp src/wick/graph.hpp src/wick/codegen.hpp src/wick/reference.hpp src/wick/integrals.hpp src/wick/orbital.hpp src/wick/orbital_equations.hpp src/wick/oo.hpp src/wick/multireference.hpp)
 install(FILES ${autoqc_wick_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/wick)
+set(autoqc_ic_headers src/ic/spaces.hpp src/ic/metric.hpp src/ic/effective.hpp src/ic/equations.hpp src/ic/integrals.hpp src/ic/reference.hpp)
+install(FILES ${autoqc_ic_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/ic)
 set(autoqc_cc_headers src/cc/quadruples.hpp src/cc/hierarchy_orbital.hpp src/cc/hierarchy.hpp src/cc/coupling.hpp src/cc/equations.hpp src/cc/cc.hpp src/cc/rocc.hpp src/cc/response.hpp src/cc/distributed_rocc.hpp src/cc/orbital.hpp src/cc/storage.hpp src/cc/checkpoint.hpp src/cc/distributed.hpp src/cc/distributed_ccsd.hpp src/cc/distributed_uccsd.hpp src/cc/distributed_hierarchy.hpp src/cc/distributed_coupling.hpp src/cc/distributed_psa.hpp src/cc/distributed_psa_response.hpp src/cc/uccsd_storage.hpp src/cc/molecular_distributed.hpp src/cc/distributed_orbital.hpp src/cc/iteration.hpp)
 list(APPEND autoqc_cc_headers src/cc/iteration_storage.hpp)
 install(FILES ${autoqc_cc_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/cc)
@@ -850,7 +875,7 @@ install(FILES ${CMAKE_CURRENT_BINARY_DIR}/autoqcConfig.cmake
 
 # Identifies source/configuration content; not an ABI compatibility claim.
 set(autoqc_header_hashes)
-set(autoqc_sdk_sources ${autoqc_utils_headers} ${autoqc_mol_headers} ${autoqc_scf_headers} ${autoqc_orbitals_headers} ${autoqc_ao2mo_headers} ${autoqc_wick_headers} ${autoqc_mp_headers} ${autoqc_cc_headers} src/ao2mo.hpp
+set(autoqc_sdk_sources ${autoqc_utils_headers} ${autoqc_mol_headers} ${autoqc_scf_headers} ${autoqc_orbitals_headers} ${autoqc_ao2mo_headers} ${autoqc_wick_headers} ${autoqc_ic_headers} ${autoqc_mp_headers} ${autoqc_cc_headers} src/ao2mo.hpp
   ${autoqc_ci_headers} ${autoqc_mcscf_headers}
   src/hamiltonian.hpp src/wavefunction.hpp src/spaces.hpp src/method.hpp
   cmake/AutoqcPrecompile.cmake.in cmake/autoqcConfig.cmake.in
