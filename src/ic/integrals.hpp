@@ -108,8 +108,9 @@ struct ICOrbitalPartition {
     p.n_external = dims.n_external;
     const auto total = dims.Total();
     p.mo_order = AllocateSolverBuffer<std::size_t>(allocator, total);
-    for (std::size_t i = 0; i < total; ++i)
+    for (std::size_t i = 0; i < total; ++i) {
       p.mo_order.Span()[i] = i;
+    }
     return p;
   }
 
@@ -120,7 +121,8 @@ struct ICOrbitalPartition {
                                       std::size_t extra_frozen = 0) {
     const auto n_mo = result.reference.Report().rank;
     const auto occ = result.occupied.Span();
-    ArrayRequire(result.frozen + extra_frozen <= result.closed &&
+    ArrayRequire(result.frozen <= result.closed &&
+                     extra_frozen <= result.closed - result.frozen &&
                      result.closed <= occ.size() && occ.size() <= n_mo,
                  ArrayErrorCode::kLayout);
     ICOrbitalPartition p;
@@ -211,14 +213,14 @@ struct ICMOIntegrals {
   }
 
   static constexpr std::size_t Block1Index(MROrbitalDomain d0,
-                                           MROrbitalDomain d1) noexcept {
+                                           MROrbitalDomain d1) {
     return 3 * MROrbitalDomainSlot(d0) + MROrbitalDomainSlot(d1);
   }
 
   static constexpr std::size_t Block2Index(MROrbitalDomain d0,
                                            MROrbitalDomain d1,
                                            MROrbitalDomain d2,
-                                           MROrbitalDomain d3) noexcept {
+                                           MROrbitalDomain d3) {
     return 27 * MROrbitalDomainSlot(d0) + 9 * MROrbitalDomainSlot(d1) +
            3 * MROrbitalDomainSlot(d2) + MROrbitalDomainSlot(d3);
   }
@@ -253,8 +255,9 @@ struct ICMOIntegrals {
     auto make_id = [&](std::size_t n) {
       auto buf = AllocateSolverBuffer<T>(allocator, ArrayMultiply(n, n));
       std::fill(buf.Span().begin(), buf.Span().end(), T{});
-      for (std::size_t i = 0; i < n; ++i)
+      for (std::size_t i = 0; i < n; ++i) {
         buf.Span()[i * n + i] = T{1};
+      }
       return buf;
     };
     delta_i = make_id(dims.n_inactive);
@@ -306,8 +309,9 @@ struct ICMOIntegrals {
       const auto n0 = DomainExtent(d0), o0 = DomainOffset(d0);
       for (auto d1 : doms) {
         const auto n1 = DomainExtent(d1), o1 = DomainOffset(d1);
-        if (n0 == 0 || n1 == 0 || n_a == 0)
+        if (n0 == 0 || n1 == 0 || n_a == 0) {
           continue;
+        }
         if constexpr (kSpinor) {
           const auto v = ERIBlock(d0, MROrbitalDomain::kActive, d1,
                                   MROrbitalDomain::kActive);
@@ -363,8 +367,9 @@ struct ICMOIntegrals {
     auto diag_block = [&](MROrbitalDomain dom, Buffer<T>& u_buf,
                           Buffer<double>& eps_buf) {
       const auto m = DomainExtent(dom);
-      if (m == 0)
+      if (m == 0) {
         return;
+      }
       auto f_blk = AllocateSolverBuffer<T>(allocator, m * m);
       const auto src = FockBlock(dom, dom);
       for (std::size_t p = 0; p < m; ++p) {
@@ -394,15 +399,20 @@ struct ICMOIntegrals {
     // Build full block-diagonal U = diag(U_I, I_A, U_E)
     auto u_full = AllocateSolverBuffer<T>(allocator, n * n);
     std::fill(u_full.Span().begin(), u_full.Span().end(), T{});
-    for (std::size_t p = 0; p < n_i; ++p)
-      for (std::size_t q = 0; q < n_i; ++q)
+    for (std::size_t p = 0; p < n_i; ++p) {
+      for (std::size_t q = 0; q < n_i; ++q) {
         u_full.Span()[p * n + q] = tr.u_i.Span()[p * n_i + q];
-    for (std::size_t p = 0; p < n_a; ++p)
+      }
+    }
+    for (std::size_t p = 0; p < n_a; ++p) {
       u_full.Span()[(n_i + p) * n + (n_i + p)] = T{1};
-    for (std::size_t p = 0; p < n_e; ++p)
-      for (std::size_t q = 0; q < n_e; ++q)
+    }
+    for (std::size_t p = 0; p < n_e; ++p) {
+      for (std::size_t q = 0; q < n_e; ++q) {
         u_full.Span()[(n_i + n_a + p) * n + (n_i + n_a + q)] =
             tr.u_e.Span()[p * n_e + q];
+      }
+    }
 
     // Rotate 1-body matrices: M' = U† M U
     auto tmp1 = AllocateSolverBuffer<T>(allocator, n * n);
@@ -437,35 +447,41 @@ struct ICMOIntegrals {
         for (auto d2 : doms) {
           for (auto d3 : doms) {
             const auto idx = Block2Index(d0, d1, d2, d3);
-            if (!has_eri[idx])
+            if (!has_eri[idx]) {
               continue;
+            }
             const std::array ds{d0, d1, d2, d3};
             const std::array ext{DomainExtent(d0), DomainExtent(d1),
                                  DomainExtent(d2), DomainExtent(d3)};
             const std::size_t sz = ext[0] * ext[1] * ext[2] * ext[3];
-            if (sz == 0)
+            if (sz == 0) {
               continue;
+            }
             const bool need_rot = (d0 != MROrbitalDomain::kActive) ||
                                   (d1 != MROrbitalDomain::kActive) ||
                                   (d2 != MROrbitalDomain::kActive) ||
                                   (d3 != MROrbitalDomain::kActive);
-            if (!need_rot)
+            if (!need_rot) {
               continue;
+            }
 
             auto buf_a = AllocateSolverBuffer<T>(allocator, sz);
             auto buf_b = AllocateSolverBuffer<T>(allocator, sz);
             std::ranges::copy(eri_blocks[idx].Span(), buf_a.Span().begin());
             // Transform one axis at a time.
             for (std::size_t axis = 0; axis < 4; ++axis) {
-              if (ds[axis] == MROrbitalDomain::kActive)
+              if (ds[axis] == MROrbitalDomain::kActive) {
                 continue;
+              }
               const auto u = get_u(ds[axis]);
               const auto m = ext[axis];
               std::size_t left = 1, right = 1;
-              for (std::size_t k = 0; k < axis; ++k)
+              for (std::size_t k = 0; k < axis; ++k) {
                 left *= ext[k];
-              for (std::size_t k = axis + 1; k < 4; ++k)
+              }
+              for (std::size_t k = axis + 1; k < 4; ++k) {
                 right *= ext[k];
+              }
               const bool bra_leg = kSpinor ? (axis < 2) : (axis % 2 == 0);
               const auto* src = buf_a.Span().data();
               auto* dst = buf_b.Span().data();
@@ -492,15 +508,45 @@ struct ICMOIntegrals {
     return tr;
   }
 
-  // Broadcast semicanonicalized 1e/2e integrals from rank 0 so all MPI ranks
-  // share an identical gauge across degenerate inactive/external subspaces.
+  ICMOIntegrals Clone(Allocator allocator) const {
+    ICMOIntegrals result;
+    result.dims = dims;
+    result.demand = demand;
+    result.e_closed = e_closed;
+    const auto copy = [&](const Buffer<T>& source) {
+      auto out = AllocateSolverBuffer<T>(allocator, source.Size());
+      std::ranges::copy(source.Span(), out.Span().begin());
+      return out;
+    };
+    result.f_core = copy(f_core);
+    result.fock = copy(fock);
+    for (std::size_t i = 0; i < f_core_blocks.size(); ++i) {
+      result.f_core_blocks[i] = copy(f_core_blocks[i]);
+      result.fock_blocks[i] = copy(fock_blocks[i]);
+    }
+    result.has_eri = has_eri;
+    for (std::size_t i = 0; i < eri_blocks.size(); ++i) {
+      if (has_eri[i]) {
+        result.eri_blocks[i] = copy(eri_blocks[i]);
+      }
+    }
+    result.InitDeltas(allocator);
+    return result;
+  }
+
+  // Broadcast semicanonicalized 1e/2e integrals from rank 0 so all MPI
+  // ranks share an identical gauge across degenerate inactive/external
+  // subspaces.
   void BroadcastFromRoot(ExecutionContext& context, Allocator allocator) {
-    if (context.Size() <= 1)
+    if (context.Size() <= 1) {
       return;
-    if (f_core.Size() > 0)
+    }
+    if (f_core.Size() > 0) {
       context.Broadcast(f_core.Span(), 0);
-    if (fock.Size() > 0)
+    }
+    if (fock.Size() > 0) {
       context.Broadcast(fock.Span(), 0);
+    }
     RefreshOneBodyBlocks(allocator);
     for (std::size_t idx = 0; idx < 81; ++idx) {
       if (has_eri[idx] && eri_blocks[idx].Size() > 0) {
@@ -510,9 +556,9 @@ struct ICMOIntegrals {
   }
 
   // Construct from explicit full MO 1-body h1[n,n] and 2-body eri[n,n,n,n]
-  // (physicists' antisymmetrized <pq||rs> for complex spinor; chemists' 8-fold
-  // (pq|rs) for real scalar). Folds closed inactive shell I into e_closed and
-  // f_core.
+  // (physicists' antisymmetrized <pq||rs> for complex spinor; chemists'
+  // 8-fold (pq|rs) for real scalar). Folds closed inactive shell I into
+  // e_closed and f_core.
   static ICMOIntegrals FromExplicitMO(ICSpaceDimensions dims, double e_nuc,
                                       NDArray<const T, 2> h1,
                                       NDArray<const T, 4> eri,
@@ -571,20 +617,25 @@ struct ICMOIntegrals {
         for (auto d2 : doms) {
           const auto n2 = res.DomainExtent(d2), o2 = res.DomainOffset(d2);
           for (auto d3 : doms) {
-            if (!ICBlockRequired(demand, d0, d1, d2, d3))
+            if (!ICBlockRequired(demand, d0, d1, d2, d3)) {
               continue;
+            }
             const auto n3 = res.DomainExtent(d3), o3 = res.DomainOffset(d3);
             const auto idx = Block2Index(d0, d1, d2, d3);
             const auto sz = n0 * n1 * n2 * n3;
             res.eri_blocks[idx] = AllocateSolverBuffer<T>(allocator, sz);
             res.has_eri[idx] = true;
             auto dst = res.eri_blocks[idx].Span();
-            for (std::size_t p = 0; p < n0; ++p)
-              for (std::size_t q = 0; q < n1; ++q)
-                for (std::size_t r = 0; r < n2; ++r)
-                  for (std::size_t s = 0; s < n3; ++s)
+            for (std::size_t p = 0; p < n0; ++p) {
+              for (std::size_t q = 0; q < n1; ++q) {
+                for (std::size_t r = 0; r < n2; ++r) {
+                  for (std::size_t s = 0; s < n3; ++s) {
                     dst[((p * n1 + q) * n2 + r) * n3 + s] =
                         eri.At({o0 + p, o1 + q, o2 + r, o3 + s});
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -592,9 +643,9 @@ struct ICMOIntegrals {
     return res;
   }
 
-  // Construct from a molecular spatial RHF/ROHF reference & orbital partition.
-  // Uses AutoQC's GTO + AO2MO half/pair transform and MCSCFFockInto; never
-  // builds EEEE unless demand == kMRCISDFull.
+  // Construct from a molecular spatial RHF/ROHF reference & orbital
+  // partition. Uses AutoQC's GTO + AO2MO half/pair transform and
+  // MCSCFFockInto; never builds EEEE unless demand == kMRCISDFull.
   template <class HF>
     requires(!kSpinor && std::same_as<typename HF::Scalar, double>)
   static ICMOIntegrals FromMolecularSpatialHF(
@@ -697,43 +748,53 @@ struct ICMOIntegrals {
     };
 
     // Preallocate required blocks on all ranks.
-    for (auto d0 : doms)
-      for (auto d1 : doms)
-        for (auto d2 : doms)
+    for (auto d0 : doms) {
+      for (auto d1 : doms) {
+        for (auto d2 : doms) {
           for (auto d3 : doms) {
-            if (!ICBlockRequired(demand, d0, d1, d2, d3))
+            if (!ICBlockRequired(demand, d0, d1, d2, d3)) {
               continue;
+            }
             const auto idx = Block2Index(d0, d1, d2, d3);
             const auto sz = res.DomainExtent(d0) * res.DomainExtent(d1) *
                             res.DomainExtent(d2) * res.DomainExtent(d3);
             res.eri_blocks[idx] = AllocateSolverBuffer<double>(allocator, sz);
             res.has_eri[idx] = true;
           }
+        }
+      }
+    }
 
     if (context.Rank() == 0) {
       const GtoPlan plan(req, mol, GtoSymmetry::kS1, allocator,
                          context.MemoryLimit());
-      // Compute canonical (d0 <= d1) half-transformed panels, transform right
-      // pairs (d2, d3), and scatter using real 8-fold symmetry (pq|rs)=(qp|rs).
+      // Compute canonical (d0 <= d1) half-transformed panels, transform
+      // right pairs (d2, d3), and scatter using real 8-fold symmetry
+      // (pq|rs)=(qp|rs).
       for (std::size_t s0 = 0; s0 < 3; ++s0) {
         const auto d0 = doms[s0];
         const auto n0 = res.DomainExtent(d0);
-        if (n0 == 0)
+        if (n0 == 0) {
           continue;
+        }
         for (std::size_t s1 = s0; s1 < 3; ++s1) {
           const auto d1 = doms[s1];
           const auto n1 = res.DomainExtent(d1);
-          if (n1 == 0)
+          if (n1 == 0) {
             continue;
+          }
           // Check if any block with bra pair {d0, d1} is needed.
           bool any_needed = false;
-          for (std::size_t s2 = 0; s2 < 3; ++s2)
+          for (std::size_t s2 = 0; s2 < 3; ++s2) {
             for (std::size_t s3 = s2; s3 < 3; ++s3) {
-              if (ICBlockRequired(demand, d0, d1, doms[s2], doms[s3]))
+              if (ICBlockRequired(demand, d0, d1, doms[s2], doms[s3])) {
                 any_needed = true;
+              }
             }
-          if (!any_needed)
+          }
+          if (!any_needed) {
             continue;
+          }
 
           const auto rows = ArrayMultiply(n0, n1);
           auto half_buf = AllocateSolverBuffer<double>(
@@ -749,15 +810,18 @@ struct ICMOIntegrals {
           for (std::size_t s2 = 0; s2 < 3; ++s2) {
             const auto d2 = doms[s2];
             const auto n2 = res.DomainExtent(d2);
-            if (n2 == 0)
+            if (n2 == 0) {
               continue;
+            }
             for (std::size_t s3 = s2; s3 < 3; ++s3) {
               const auto d3 = doms[s3];
               const auto n3 = res.DomainExtent(d3);
-              if (n3 == 0)
+              if (n3 == 0) {
                 continue;
-              if (!ICBlockRequired(demand, d0, d1, d2, d3))
+              }
+              if (!ICBlockRequired(demand, d0, d1, d2, d3)) {
                 continue;
+              }
 
               const auto idx0123 = Block2Index(d0, d1, d2, d3);
               auto out = NDArray<double, 4>(res.eri_blocks[idx0123].Span(),
@@ -795,31 +859,43 @@ struct ICMOIntegrals {
                 auto m = NDArray<double, 4>(
                     res.eri_blocks[Block2Index(d1, d0, d2, d3)].Span(),
                     {n1, n0, n2, n3});
-                for (std::size_t p = 0; p < n0; ++p)
-                  for (std::size_t q = 0; q < n1; ++q)
-                    for (std::size_t r = 0; r < n2; ++r)
-                      for (std::size_t s = 0; s < n3; ++s)
+                for (std::size_t p = 0; p < n0; ++p) {
+                  for (std::size_t q = 0; q < n1; ++q) {
+                    for (std::size_t r = 0; r < n2; ++r) {
+                      for (std::size_t s = 0; s < n3; ++s) {
                         m.At({q, p, r, s}) = out.At({p, q, r, s});
+                      }
+                    }
+                  }
+                }
               }
               if (d2 != d3) {
                 auto m = NDArray<double, 4>(
                     res.eri_blocks[Block2Index(d0, d1, d3, d2)].Span(),
                     {n0, n1, n3, n2});
-                for (std::size_t p = 0; p < n0; ++p)
-                  for (std::size_t q = 0; q < n1; ++q)
-                    for (std::size_t r = 0; r < n2; ++r)
-                      for (std::size_t s = 0; s < n3; ++s)
+                for (std::size_t p = 0; p < n0; ++p) {
+                  for (std::size_t q = 0; q < n1; ++q) {
+                    for (std::size_t r = 0; r < n2; ++r) {
+                      for (std::size_t s = 0; s < n3; ++s) {
                         m.At({p, q, s, r}) = out.At({p, q, r, s});
+                      }
+                    }
+                  }
+                }
               }
               if (d0 != d1 && d2 != d3) {
                 auto m = NDArray<double, 4>(
                     res.eri_blocks[Block2Index(d1, d0, d3, d2)].Span(),
                     {n1, n0, n3, n2});
-                for (std::size_t p = 0; p < n0; ++p)
-                  for (std::size_t q = 0; q < n1; ++q)
-                    for (std::size_t r = 0; r < n2; ++r)
-                      for (std::size_t s = 0; s < n3; ++s)
+                for (std::size_t p = 0; p < n0; ++p) {
+                  for (std::size_t q = 0; q < n1; ++q) {
+                    for (std::size_t r = 0; r < n2; ++r) {
+                      for (std::size_t s = 0; s < n3; ++s) {
                         m.At({q, p, s, r}) = out.At({p, q, r, s});
+                      }
+                    }
+                  }
+                }
               }
             }
           }
@@ -867,11 +943,11 @@ struct ICMOIntegrals {
     res.fock = AllocateSolverBuffer<Scalar>(allocator, n_corr * n_corr);
     res.InitDeltas(allocator);
 
-    // 1. Core Fock (frozen + correlated inactive) in spinor MO basis, using a
-    // global-scale Hermiticity audit (required for uncontracted relativistic
-    // bases such as dyall-v3z whose tight s-exponents give O(10^5 Eh) virtual
-    // kinetic energies where elementwise 1e-12 off-diagonal checks
-    // over-reject).
+    // 1. Core Fock (frozen + correlated inactive) in spinor MO basis, using
+    // a global-scale Hermiticity audit (required for uncontracted
+    // relativistic bases such as dyall-v3z whose tight s-exponents give
+    // O(10^5 Eh) virtual kinetic energies where elementwise 1e-12
+    // off-diagonal checks over-reject).
     const auto n_ao = reference.Frame().dimension;
     const auto c_mo =
         (trial ? trial->Coefficients(reference) : reference.Coefficients())
@@ -961,8 +1037,8 @@ struct ICMOIntegrals {
     res.RefreshOneBodyBlocks(allocator);
 
     // 2. Transform 2c spinor chemists' (pq|rs) blocks using
-    // AO2MOSpinorWorkspace and form antisymmetrized physicists' v[p,q,r,s] =
-    // (pr|qs) - (ps|qr).
+    // AO2MOSpinorWorkspace and form antisymmetrized physicists' v[p,q,r,s]
+    // = (pr|qs) - (ps|qr).
     const std::array doms{MROrbitalDomain::kInactive, MROrbitalDomain::kActive,
                           MROrbitalDomain::kExternal};
     auto cols_for = [&](MROrbitalDomain d) -> std::span<const std::size_t> {
@@ -994,18 +1070,22 @@ struct ICMOIntegrals {
     const auto c_beta =
         c_sph.AsConst().SliceAxis(0, NDArraySlice::Range(n_scalar, ao_dim));
 
-    for (auto d0 : doms)
-      for (auto d1 : doms)
-        for (auto d2 : doms)
+    for (auto d0 : doms) {
+      for (auto d1 : doms) {
+        for (auto d2 : doms) {
           for (auto d3 : doms) {
-            if (!ICBlockRequired(demand, d0, d1, d2, d3))
+            if (!ICBlockRequired(demand, d0, d1, d2, d3)) {
               continue;
+            }
             const auto idx = Block2Index(d0, d1, d2, d3);
             const auto sz = res.DomainExtent(d0) * res.DomainExtent(d1) *
                             res.DomainExtent(d2) * res.DomainExtent(d3);
             res.eri_blocks[idx] = AllocateSolverBuffer<Scalar>(allocator, sz);
             res.has_eri[idx] = true;
           }
+        }
+      }
+    }
 
     if (context.Rank() == 0) {
       const auto pairs = PairCount(n_scalar, PairKind::kSymmetric);
@@ -1068,22 +1148,28 @@ struct ICMOIntegrals {
           for (auto d2 : doms) {
             const auto n2 = res.DomainExtent(d2);
             for (auto d3 : doms) {
-              if (!ICBlockRequired(demand, d0, d1, d2, d3))
+              if (!ICBlockRequired(demand, d0, d1, d2, d3)) {
                 continue;
+              }
               const auto n3 = res.DomainExtent(d3);
-              if (n0 * n1 * n2 * n3 == 0)
+              if (n0 * n1 * n2 * n3 == 0) {
                 continue;
+              }
               const auto g_prqs = get_chem(d0, d2, d1, d3);
               const auto g_psqr = get_chem(d0, d3, d1, d2);
               auto out = NDArray<Scalar, 4>(
                   res.eri_blocks[Block2Index(d0, d1, d2, d3)].Span(),
                   {n0, n1, n2, n3});
-              for (std::size_t p = 0; p < n0; ++p)
-                for (std::size_t q = 0; q < n1; ++q)
-                  for (std::size_t r = 0; r < n2; ++r)
-                    for (std::size_t s = 0; s < n3; ++s)
+              for (std::size_t p = 0; p < n0; ++p) {
+                for (std::size_t q = 0; q < n1; ++q) {
+                  for (std::size_t r = 0; r < n2; ++r) {
+                    for (std::size_t s = 0; s < n3; ++s) {
                       out.At({p, q, r, s}) =
                           g_prqs.At({p, r, q, s}) - g_psqr.At({p, s, q, r});
+                    }
+                  }
+                }
+              }
             }
           }
         }
@@ -1099,8 +1185,24 @@ struct ICMOIntegrals {
     return res;
   }
 
+  template <class HF, std::size_t targets>
+  static ICMOIntegrals FromMCSCF(ExecutionContext& context, const HF& hf,
+                                 const MCSCFResult<targets, T>& mcscf,
+                                 const ICOrbitalPartition& partition,
+                                 ICIntegralDemand demand, Allocator allocator,
+                                 GtoBackend backend) {
+    const auto* trial = mcscf.frame ? &*mcscf.frame : nullptr;
+    if constexpr (kSpinor) {
+      return FromMolecularSpinor2CHF(context, hf, mcscf.reference, partition,
+                                     demand, allocator, trial, backend);
+    } else {
+      return FromMolecularSpatialHF(context, hf, mcscf.reference, partition,
+                                    demand, allocator, trial, backend);
+    }
+  }
+
   // Helper to construct IndexSpace descriptors for WickContractionInput.
-  IndexSpace SpaceFor(MROrbitalDomain d) const noexcept {
+  IndexSpace SpaceFor(MROrbitalDomain d) const {
     return IndexSpace{.identity = MROrbitalDomainSlot(d) + 1UZ,
                       .version = 0,
                       .extent = DomainExtent(d),
@@ -1108,11 +1210,12 @@ struct ICMOIntegrals {
                       .step = 1};
   }
 
-  // Populate WickContractionInput<T, Rank> for any integral/delta binding slot
-  // in [5..106] (RDM slots 0..4 and Amplitude slots 107..118 are bound by the
-  // caller).
-  template <std::size_t Rank>
-  WickContractionInput<T, Rank> BindIntegralLeaf(std::size_t slot) const {
+  // Populate WickContractionInput<T, Rank> for any integral/delta binding
+  // slot in [5..106] (RDM slots 0..4 and Amplitude slots 107..118 are bound
+  // by the caller).
+  template <std::size_t tensor_rank>
+  WickContractionInput<T, tensor_rank> BindIntegralLeaf(
+      std::size_t slot) const {
     const std::array doms{MROrbitalDomain::kInactive, MROrbitalDomain::kActive,
                           MROrbitalDomain::kExternal};
     auto to_dyn = [](const auto& v) {
@@ -1126,7 +1229,7 @@ struct ICMOIntegrals {
       const std::array sp{SpaceFor(d), SpaceFor(d)};
       const std::array<std::size_t, 2> sh{n, n};
       const std::array<std::ptrdiff_t, 2> st{static_cast<std::ptrdiff_t>(n), 1};
-      return WickContractionInput<T, Rank>::Dense(
+      return WickContractionInput<T, tensor_rank>::Dense(
           NDArray<const T>(buf.Span(), sh, st), sp);
     }
     if (slot >= 8 && slot < 17) {
@@ -1134,14 +1237,14 @@ struct ICMOIntegrals {
       const auto d0 = doms[k / 3], d1 = doms[k % 3];
       const std::array sp{SpaceFor(d0), SpaceFor(d1)};
       const auto blk = OneBodyBlock(d0, d1);
-      return WickContractionInput<T, Rank>::Dense(to_dyn(blk), sp);
+      return WickContractionInput<T, tensor_rank>::Dense(to_dyn(blk), sp);
     }
     if (slot >= 17 && slot < 26) {
       const auto k = slot - 17;
       const auto d0 = doms[k / 3], d1 = doms[k % 3];
       const std::array sp{SpaceFor(d0), SpaceFor(d1)};
       const auto blk = FockBlock(d0, d1);
-      return WickContractionInput<T, Rank>::Dense(to_dyn(blk), sp);
+      return WickContractionInput<T, tensor_rank>::Dense(to_dyn(blk), sp);
     }
     if (slot >= 26 && slot < 107) {
       const auto k = slot - 26;
@@ -1150,12 +1253,44 @@ struct ICMOIntegrals {
       const std::array sp{SpaceFor(d0), SpaceFor(d1), SpaceFor(d2),
                           SpaceFor(d3)};
       const auto blk = ERIBlock(d0, d1, d2, d3);
-      return WickContractionInput<T, Rank>::Dense(to_dyn(blk), sp);
+      return WickContractionInput<T, tensor_rank>::Dense(to_dyn(blk), sp);
     }
     ArrayRequire(false, ArrayErrorCode::kBounds);
-    return WickContractionInput<T, Rank>{};
+    return WickContractionInput<T, tensor_rank>{};
   }
 };
+template <LapackScalar T>
+void ICPrepareFockAndOrbitals(ICMOIntegrals<T>& ints, NDArray<const T, 2> rdm1,
+                              bool semicanonicalize, Allocator allocator,
+                              Buffer<double>& eps_i, Buffer<double>& eps_e,
+                              ExecutionContext* context = nullptr) {
+  ints.UpdateFock(rdm1, allocator);
+  if (semicanonicalize) {
+    auto transform = ints.Semicanonicalize(allocator);
+    eps_i = std::move(transform.eps_i);
+    eps_e = std::move(transform.eps_e);
+    if (context && context->Size() > 1) {
+      ints.BroadcastFromRoot(*context, allocator);
+      if (eps_i.Size() > 0) {
+        context->Broadcast(eps_i.Span(), 0);
+      }
+      if (eps_e.Size() > 0) {
+        context->Broadcast(eps_e.Span(), 0);
+      }
+    }
+    return;
+  }
+  const auto fill_diagonal = [&](MROrbitalDomain domain,
+                                 Buffer<double>& energies) {
+    const auto fock = ints.FockBlock(domain, domain);
+    energies = AllocateSolverBuffer<double>(allocator, fock.shape()[0]);
+    for (std::size_t i = 0; i < energies.Size(); ++i) {
+      energies.Span()[i] = std::real(fock.At({i, i}));
+    }
+  };
+  fill_diagonal(MROrbitalDomain::kInactive, eps_i);
+  fill_diagonal(MROrbitalDomain::kExternal, eps_e);
+}
 
 }  // namespace autoqc
 #endif  // AUTOQC_IC_INTEGRALS_HPP

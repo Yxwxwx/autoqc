@@ -10,10 +10,41 @@
 
 #include "ic/equations.hpp"
 #include "utils/allocator.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/symmetry.hpp"
 #include "wick/multireference.hpp"
+#include "wick/packed.hpp"
+#include "wick/program.hpp"
 #include "wick/scalar.hpp"
 
 namespace autoqc {
+
+TEST(WickPacked, ThreadBudgetSupportsSerialPacking) {
+  const std::array<double, 3> packed{1.0, 2.0, 3.0};
+  const IndexSpace domain{.identity = 1, .extent = 3};
+  const std::array domains{domain, domain};
+  const std::array groups{2UZ};
+  const std::array input_shape{3UZ};
+  const std::array input_strides{std::ptrdiff_t{1}};
+  const auto input = WickContractionInput<double, 2>::Packed(
+      NDArray<const double>(packed, input_shape, input_strides), domains,
+      groups);
+  WickContractionStep<2> step{};
+  step.ranks[0] = 2;
+  step.output_rank = 2;
+  step.labels = {0, 1};
+  step.free_labels = {0, 1};
+  std::array<double, 27> scratch{};
+  const WickContractionPanels<double, 2> plan(
+      step, input, {}, 1, sizeof(scratch), {.max_threads = 2});
+  std::array<double, 9> result{};
+  result.fill(9.0);
+  const std::array shape{3UZ, 3UZ};
+  const std::array strides{std::ptrdiff_t{3}, std::ptrdiff_t{1}};
+  plan.Execute(input, {}, NDArray<double>(result, shape, strides), scratch, 1.0,
+               0.5);
+  EXPECT_EQ(result, (std::array{4.5, 5.5, 6.5, 3.5, 4.5, 7.5, 2.5, 1.5, 4.5}));
+}
 
 // Independent determinant oracle: literal occupation-vector actions, without
 // production CAR ordering, permutation, phase or delta helpers.
@@ -132,7 +163,8 @@ TEST(MultireferenceWick, SpinorAndSpinFreeEquationRankLimitsAndPairInvariance) {
   PmrResource resource(budget.GetAllocator());
 
   // Verify spinor active metric, Dyall, active Fock, RHS, CASPT2 off-diag,
-  // and MRCISD equations all obey max RDM rank <= 4 (<= 3 for RHS & CASPT2 off-diag).
+  // and MRCISD equations all obey max RDM rank <= 4 (<= 3 for RHS & CASPT2
+  // off-diag).
   for (const auto kind :
        {ICActiveKernelKind::kMetric, ICActiveKernelKind::kDyall,
         ICActiveKernelKind::kActiveFock}) {

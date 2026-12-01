@@ -10,6 +10,10 @@
 #include <utility>
 #include <vector>
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 #include "utils/symmetry.hpp"
 #include "wick/contraction.hpp"
 
@@ -435,12 +439,15 @@ class WickContractionPanels {
     const auto backend = BlasCapabilitiesFor<T>(execution_.blas);
     const auto threading = ThreadingPlan{1, threads_}.ForCurrentTeam(
         backend, execution_.max_threads);
-    const int pack_threads =
-        execution_.threading == EinsumThreading::kSerial
-            ? 1
-            : ThreadingPlan{execution_.max_threads, 1}
-                  .ForCurrentTeam(backend, execution_.max_threads)
-                  .outer_threads;
+    int pack_threads = 1;
+#ifdef _OPENMP
+    // Packing and GEMM run in separate phases. Packing workers do not call
+    // BLAS.
+    if (execution_.threading != EinsumThreading::kSerial &&
+        omp_get_level() == 0) {
+      pack_threads = execution_.max_threads;
+    }
+#endif
     BlasThreadScope scope(backend.local_thread_override ? threading.blas_threads
                                                         : 0);
     auto* pa = scratch.data();

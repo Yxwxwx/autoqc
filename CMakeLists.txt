@@ -249,7 +249,8 @@ if(NOT CMAKE_CROSSCOMPILING)
   set(autoqc_icmr_combined_manifest "${PROJECT_BINARY_DIR}/generated/ic/icmr_manifest.txt")
   add_custom_command(OUTPUT "${autoqc_icmr_combined_manifest}"
     COMMAND ${CMAKE_COMMAND} -E cat ${autoqc_icmr_manifests} > "${autoqc_icmr_combined_manifest}"
-    DEPENDS ${autoqc_icmr_manifests})
+    DEPENDS ${autoqc_icmr_manifests}
+    VERBATIM)
   add_custom_target(autoqc_icmr_kernels
     DEPENDS ${autoqc_icmr_generated} "${autoqc_icmr_combined_manifest}")
   if(AUTOQC_ENABLE_AUTODIFF)
@@ -803,8 +804,16 @@ endif()
 install(FILES ${autoqc_utils_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/utils)
 set(autoqc_wick_headers src/wick/optimize.hpp src/wick/program.hpp src/wick/distributed.hpp src/wick/distributed_program.hpp src/wick/packed.hpp src/wick/contraction.hpp src/wick/scalar.hpp src/wick/wick.hpp src/wick/graph.hpp src/wick/codegen.hpp src/wick/reference.hpp src/wick/integrals.hpp src/wick/orbital.hpp src/wick/orbital_equations.hpp src/wick/oo.hpp src/wick/multireference.hpp)
 install(FILES ${autoqc_wick_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/wick)
-set(autoqc_ic_headers src/ic/spaces.hpp src/ic/metric.hpp src/ic/effective.hpp src/ic/equations.hpp src/ic/integrals.hpp src/ic/reference.hpp)
-install(FILES ${autoqc_ic_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/ic)
+set(autoqc_ic_headers src/ic/driver.hpp src/ic/effective.hpp src/ic/equations.hpp
+  src/ic/integrals.hpp src/ic/metric.hpp src/ic/reference.hpp src/ic/spaces.hpp)
+if(TARGET autoqc_icmr_kernels)
+  install(FILES ${autoqc_ic_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/ic)
+  foreach(method caspt2 mrci nevpt2)
+    install(FILES src/${method}/${method}.hpp
+      DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/${method})
+    list(APPEND autoqc_ic_headers src/${method}/${method}.hpp)
+  endforeach()
+endif()
 set(autoqc_cc_headers src/cc/quadruples.hpp src/cc/hierarchy_orbital.hpp src/cc/hierarchy.hpp src/cc/coupling.hpp src/cc/equations.hpp src/cc/cc.hpp src/cc/rocc.hpp src/cc/response.hpp src/cc/distributed_rocc.hpp src/cc/orbital.hpp src/cc/storage.hpp src/cc/checkpoint.hpp src/cc/distributed.hpp src/cc/distributed_ccsd.hpp src/cc/distributed_uccsd.hpp src/cc/distributed_hierarchy.hpp src/cc/distributed_coupling.hpp src/cc/distributed_psa.hpp src/cc/distributed_psa_response.hpp src/cc/uccsd_storage.hpp src/cc/molecular_distributed.hpp src/cc/distributed_orbital.hpp src/cc/iteration.hpp)
 list(APPEND autoqc_cc_headers src/cc/iteration_storage.hpp)
 install(FILES ${autoqc_cc_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/cc)
@@ -834,6 +843,10 @@ install(FILES examples/scf_composition.cpp examples/custom_one_body.cpp
   examples/mcscf_h2.cpp
   examples/mcscf_kramers.cpp
   DESTINATION ${CMAKE_INSTALL_DATADIR}/autoqc/examples)
+if(TARGET autoqc_icmr_kernels AND AUTOQC_ENABLE_LIBCINT)
+  install(FILES examples/icmr_f_spinor.cpp examples/icmr_lif_ms.cpp
+    examples/icmr_o2_ss.cpp DESTINATION ${CMAKE_INSTALL_DATADIR}/autoqc/examples)
+endif()
 install(FILES ${autoqc_mol_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/mol)
 set(autoqc_ao2mo_headers src/ao2mo/factors.hpp src/ao2mo/plan.hpp src/ao2mo/kernels.hpp src/ao2mo/response.hpp src/ao2mo/distributed.hpp src/ao2mo/relativistic.hpp src/ao2mo/gto.hpp src/ao2mo/storage.hpp)
 install(FILES src/ao2mo.hpp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc)

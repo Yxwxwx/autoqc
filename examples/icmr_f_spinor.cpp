@@ -14,8 +14,10 @@
 #include <cstddef>
 #include <cstdio>
 #include <exception>
+#include <memory_resource>
 #include <span>
 #include <string_view>
+#include <vector>
 
 #include "caspt2/caspt2.hpp"
 #include "mcscf/mcscf.hpp"
@@ -25,11 +27,13 @@
 #include "scf/symmetry.hpp"
 #include "scf/x2camf.hpp"
 #include "scf/x2chf.hpp"
+#include "utils/allocator.hpp"
 #include "utils/msg.hpp"
 #include "utils/parallel.hpp"
 
-int main(int argc, char** argv) {
-  using namespace autoqc;
+namespace autoqc {
+
+static int RunICMRFluorine(int argc, char** argv) {
   constexpr double kHartreeToCm1 = 219474.63136320;
   const bool mpi = argc > 1 && std::string_view(argv[argc - 1]) == "mpi";
   const int n_args = argc - static_cast<int>(mpi);
@@ -53,11 +57,13 @@ int main(int argc, char** argv) {
 
   auto report_6 = [&](std::string_view label, std::span<const double> e6,
                       double secs) {
-    if (context.Rank() != 0)
+    if (context.Rank() != 0) {
       return;
+    }
     std::array<double, 6> s{};
-    for (std::size_t i = 0; i < 6; ++i)
+    for (std::size_t i = 0; i < 6; ++i) {
       s[i] = e6[i];
+    }
     std::ranges::sort(s);
     const double q_mean = 0.25 * (s[0] + s[1] + s[2] + s[3]);
     const double d_mean = 0.5 * (s[4] + s[5]);
@@ -107,10 +113,12 @@ int main(int argc, char** argv) {
     // energy order, preserving Kramers pairs!)
     const auto sym = ref_scf.PointGroupState();
     const auto eps = ref_scf.Energies();
-    std::vector<std::size_t> reps;
+    PmrResource resource(mol.GetAllocator());
+    std::pmr::vector<std::size_t> reps(&resource);
     for (std::size_t i = 0; i < eps.size(); ++i) {
-      if (sym.Active(i) && sym.Label(i).row == 0)
+      if (sym.Active(i) && sym.Label(i).row == 0) {
         reps.push_back(i);
+      }
     }
     std::ranges::sort(
         reps, [&](std::size_t a, std::size_t b) { return eps[a] < eps[b]; });
@@ -170,9 +178,10 @@ int main(int argc, char** argv) {
             context, hf, casscf.reference, partition, ICIntegralDemand::kNEVPT2,
             allocator, trial, GtoBackend::kLibcint);
       } catch (const std::exception& err) {
-        if (!context.Rank())
+        if (!context.Rank()) {
           msg::println<0>(stderr, "  FromMolecularSpinor2CHF FAILED: {}",
                           err.what());
+        }
         throw;
       }
       if (!context.Rank()) {
@@ -196,8 +205,9 @@ int main(int argc, char** argv) {
                                                          allocator, &context);
           report_6(name, r.total_energies.Span(), r.wall_seconds);
         } catch (const std::exception& err) {
-          if (!context.Rank())
+          if (!context.Rank()) {
             msg::println<0>(stderr, "  {} FAILED: {}", name, err.what());
+          }
           status = 1;
         }
       };
@@ -208,13 +218,13 @@ int main(int argc, char** argv) {
 
       // Shared SA6 Dyall preparation for all MS-FIC-NEVPT2 variants & 4+2
       // groups
-      if (run_msfic)
+      if (run_msfic) {
         try {
           const Timer<> prep_timer;
-          auto ints_sa = NEVPT2CloneIntegrals(ints_pt2, allocator);
+          auto ints_sa = ints_pt2.Clone(allocator);
           Buffer<double> eps_i, eps_e;
-          NEVPT2PrepareFockAndOrbitals(ints_sa, sa6_rdm1, true, allocator,
-                                       eps_i, eps_e, &context);
+          ICPrepareFockAndOrbitals(ints_sa, sa6_rdm1, true, allocator, eps_i,
+                                   eps_e, &context);
           ICPrepareFlags prep_flags;
           prep_flags.need_metric = true;
           prep_flags.need_dyall = true;
@@ -257,32 +267,37 @@ int main(int argc, char** argv) {
                         ints_sa, bdl2, eps_i.Span(), eps_e.Span(), o, allocator,
                         &context);
                 std::array<double, 6> e6{};
-                for (std::size_t i = 0; i < 4; ++i)
+                for (std::size_t i = 0; i < 4; ++i) {
                   e6[i] = r4.total_energies.Span()[i];
-                for (std::size_t i = 0; i < 2; ++i)
+                }
+                for (std::size_t i = 0; i < 2; ++i) {
                   e6[4 + i] = r2.total_energies.Span()[i];
+                }
                 report_6(name, e6, r4.wall_seconds + r2.wall_seconds);
               }
             } catch (const std::exception& err) {
-              if (!context.Rank())
+              if (!context.Rank()) {
                 msg::println<0>(stderr, "  {} FAILED: {}", name, err.what());
+              }
               status = 1;
             }
           };
 
-          solve_msfic(NEVPT2Variant::kMSFIC_SSSR, "MS-FIC(SSSR) 6", false);
-          solve_msfic(NEVPT2Variant::kMSFIC_SSSR, "MS-FIC(SSSR) 4+2", true);
-          solve_msfic(NEVPT2Variant::kMSFIC_MSMR, "MS-FIC(MSMR) 6", false);
-          solve_msfic(NEVPT2Variant::kMSFIC_MSMR, "MS-FIC(MSMR) 4+2", true);
-          solve_msfic(NEVPT2Variant::kMSFIC_MSMR, "MS-FIC(MSMR) 6 s=0.2", false,
+          solve_msfic(NEVPT2Variant::kMSFICSSSR, "MS-FIC(SSSR) 6", false);
+          solve_msfic(NEVPT2Variant::kMSFICSSSR, "MS-FIC(SSSR) 4+2", true);
+          solve_msfic(NEVPT2Variant::kMSFICMSMR, "MS-FIC(MSMR) 6", false);
+          solve_msfic(NEVPT2Variant::kMSFICMSMR, "MS-FIC(MSMR) 4+2", true);
+          solve_msfic(NEVPT2Variant::kMSFICMSMR, "MS-FIC(MSMR) 6 s=0.2", false,
                       0.2);
-          solve_msfic(NEVPT2Variant::kMSFIC_MSMR, "MS-FIC(MSMR) 4+2 s=0.2",
-                      true, 0.2);
+          solve_msfic(NEVPT2Variant::kMSFICMSMR, "MS-FIC(MSMR) 4+2 s=0.2", true,
+                      0.2);
         } catch (const std::exception& err) {
-          if (!context.Rank())
+          if (!context.Rank()) {
             msg::println<0>(stderr, "  MS-FIC prep FAILED: {}", err.what());
+          }
           status = 1;
         }
+      }
 
       if (run_caspt2) {
         const auto ref4 =
@@ -309,15 +324,18 @@ int main(int argc, char** argv) {
               const auto r2 = RunCASPT2<std::complex<double>>(
                   ints_pt2, ref2, o, allocator, &context, sa6_rdm1);
               std::array<double, 6> e6{};
-              for (std::size_t i = 0; i < 4; ++i)
+              for (std::size_t i = 0; i < 4; ++i) {
                 e6[i] = r4.total_energies.Span()[i];
-              for (std::size_t i = 0; i < 2; ++i)
+              }
+              for (std::size_t i = 0; i < 2; ++i) {
                 e6[4 + i] = r2.total_energies.Span()[i];
+              }
               report_6(name, e6, r4.wall_seconds + r2.wall_seconds);
             }
           } catch (const std::exception& err) {
-            if (!context.Rank())
+            if (!context.Rank()) {
               msg::println<0>(stderr, "  {} FAILED: {}", name, err.what());
+            }
             status = 1;
           }
         };
@@ -353,8 +371,9 @@ int main(int argc, char** argv) {
           std::fflush(stdout);
         }
       } catch (const std::exception& err) {
-        if (!context.Rank())
+        if (!context.Rank()) {
           msg::println<0>(stderr, "  FIC-MRCISD(6) FAILED: {}", err.what());
+        }
         status = 1;
       }
     }
@@ -389,4 +408,20 @@ int main(int argc, char** argv) {
   context.Close();
   runtime.Shutdown();
   return status;
+}
+
+}  // namespace autoqc
+
+int main(int argc, char** argv) {
+  try {
+    return autoqc::RunICMRFluorine(argc, argv);
+  } catch (const std::exception& error) {
+    const std::array<std::string_view, 2> parts{error.what(), "\n"};
+    for (const auto part : parts) {
+      if (autoqc::msg::write(stderr, part) != part.size()) {
+        break;
+      }
+    }
+    return 1;
+  }
 }

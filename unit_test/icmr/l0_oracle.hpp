@@ -86,8 +86,9 @@ struct L0DeterminantSpace {
   static std::pair<std::uint32_t, int> Annihilate(std::uint32_t mask,
                                                   std::size_t p) {
     const std::uint32_t bit = 1u << p;
-    if ((mask & bit) == 0)
+    if ((mask & bit) == 0) {
       return {0u, 0};
+    }
     const int sign = (std::popcount(mask & (bit - 1u)) & 1) != 0 ? -1 : 1;
     return {mask ^ bit, sign};
   }
@@ -95,8 +96,9 @@ struct L0DeterminantSpace {
   static std::pair<std::uint32_t, int> Create(std::uint32_t mask,
                                               std::size_t p) {
     const std::uint32_t bit = 1u << p;
-    if ((mask & bit) != 0)
+    if ((mask & bit) != 0) {
       return {0u, 0};
+    }
     const int sign = (std::popcount(mask & (bit - 1u)) & 1) != 0 ? -1 : 1;
     return {mask ^ bit, sign};
   }
@@ -110,8 +112,9 @@ struct L0DeterminantSpace {
     using T = std::remove_cvref_t<decltype(out[0])>;
     for (std::size_t idx = 0; idx < dets.size(); ++idx) {
       const T coeff = ket[idx];
-      if (coeff == T{})
+      if (coeff == T{}) {
         continue;
+      }
       std::uint32_t m = dets[idx];
       int sign = 1;
       for (std::size_t j = 0; j < annihilators.size(); ++j) {
@@ -123,8 +126,9 @@ struct L0DeterminantSpace {
         m = nm;
         sign *= s;
       }
-      if (sign == 0)
+      if (sign == 0) {
         continue;
+      }
       for (std::size_t j = creators.size(); j-- > 0;) {
         auto [nm, s] = Create(m, creators[j]);
         if (s == 0) {
@@ -134,8 +138,9 @@ struct L0DeterminantSpace {
         m = nm;
         sign *= s;
       }
-      if (sign == 0)
+      if (sign == 0) {
         continue;
+      }
       const int target = det_to_index[m];
       ArrayRequire(target >= 0, ArrayErrorCode::kBounds);
       out[static_cast<std::size_t>(target)] +=
@@ -166,8 +171,9 @@ struct L0DeterminantSpace {
     for (std::size_t p = 0; p < n_orb_mat; ++p) {
       for (std::size_t q = 0; q < n_orb_mat; ++q) {
         const T val = h1[p * n_orb_mat + q];
-        if (val == T{})
+        if (val == T{}) {
           continue;
+        }
         const std::array c{p}, a{q};
         ApplyStringAdd(ket, out, c, a, scale * val);
       }
@@ -185,15 +191,18 @@ struct L0DeterminantSpace {
     const T factor = scale * T{0.25};
     for (std::size_t p = 0; p < n; ++p) {
       for (std::size_t q = 0; q < n; ++q) {
-        if (p == q)
+        if (p == q) {
           continue;
+        }
         for (std::size_t r = 0; r < n; ++r) {
           for (std::size_t s = 0; s < n; ++s) {
-            if (r == s)
+            if (r == s) {
               continue;
+            }
             const T val = v_phys[((p * n + q) * n + r) * n + s];
-            if (val == T{})
+            if (val == T{}) {
               continue;
+            }
             const std::array c{p, q}, a{r, s};
             ApplyStringAdd(ket, out, c, a, factor * val);
           }
@@ -280,23 +289,27 @@ struct L0SpinorSystem {
     }
     auto pair_id = [&](std::size_t p,
                        std::size_t q) -> std::pair<std::size_t, int> {
-      if (p == q)
+      if (p == q) {
         return {0, 0};
-      if (p < q)
+      }
+      if (p < q) {
         return {q * (q - 1) / 2 + p, 1};
+      }
       return {p * (p - 1) / 2 + q, -1};
     };
     sys.v_phys.assign(n * n * n * n, T{});
     for (std::size_t p = 0; p < n; ++p) {
       for (std::size_t q = 0; q < n; ++q) {
         const auto [pq, spq] = pair_id(p, q);
-        if (spq == 0)
+        if (spq == 0) {
           continue;
+        }
         for (std::size_t r = 0; r < n; ++r) {
           for (std::size_t s = 0; s < n; ++s) {
             const auto [rs, srs] = pair_id(r, s);
-            if (srs == 0)
+            if (srs == 0) {
               continue;
+            }
             sys.v_phys[((p * n + q) * n + r) * n + s] =
                 static_cast<double>(spq * srs) * pair_mat[pq * n_pairs + rs];
           }
@@ -374,8 +387,9 @@ struct L0SpinorSystem {
                            bool include_e_nuc = true) const {
     const auto n = dims.Total();
     if (include_e_nuc) {
-      for (std::size_t i = 0; i < ket.size(); ++i)
+      for (std::size_t i = 0; i < ket.size(); ++i) {
         out[i] += e_nuc * ket[i];
+      }
     }
     full_space.ApplyOneBodyAdd(ket, out, n, h1);
     full_space.ApplyTwoBodyPhysAntisymAdd(ket, out, n, v_phys);
@@ -409,8 +423,9 @@ struct L0SpinorSystem {
     const auto n_i = dims.n_inactive;
     const auto n_a = dims.n_active;
     std::size_t total = 1;
-    for (std::size_t k = 0; k < 2 * rank; ++k)
+    for (std::size_t k = 0; k < 2 * rank; ++k) {
       total *= n_a;
+    }
     std::vector<T> out(total, T{});
     if (rank == 0) {
       out[0] = L0DeterminantSpace::Inner(bra, ket);
@@ -419,8 +434,9 @@ struct L0SpinorSystem {
     std::vector<T> tmp(full_space.Dim(), T{});
     std::vector<std::size_t> cre(rank), ann(rank);
     std::size_t half = 1;
-    for (std::size_t k = 0; k < rank; ++k)
+    for (std::size_t k = 0; k < rank; ++k) {
       half *= n_a;
+    }
     for (std::size_t p_lin = 0; p_lin < half; ++p_lin) {
       std::size_t rem = p_lin;
       for (std::size_t k = rank; k-- > 0;) {
@@ -472,11 +488,13 @@ struct L0SpinorSystem {
     std::vector<T> tmp(full_space.Dim(), T{});
     std::vector<std::size_t> cre(rank), ann(rank);
     for (std::size_t p = 0; p < n_comb; ++p) {
-      for (std::size_t j = 0; j < rank; ++j)
+      for (std::size_t j = 0; j < rank; ++j) {
         cre[j] = n_i + combs[p][j];
+      }
       for (std::size_t q = 0; q < n_comb; ++q) {
-        for (std::size_t j = 0; j < rank; ++j)
+        for (std::size_t j = 0; j < rank; ++j) {
           ann[j] = n_i + combs[q][j];
+        }
         std::fill(tmp.begin(), tmp.end(), T{});
         full_space.ApplyStringAdd(ket, tmp, cre, ann);
         out[p * n_comb + q] = L0DeterminantSpace::Inner(bra, tmp);
@@ -490,63 +508,71 @@ struct L0SpinorSystem {
                               std::span<const T> ket) const {
     const auto n_i = dims.n_inactive;
     const auto n_a = dims.n_active;
-    const auto I = [&](std::size_t k) { return k; };
-    const auto A = [&](std::size_t k) { return n_i + k; };
-    const auto E = [&](std::size_t k) { return n_i + n_a + k; };
+    const auto inactive = [&](std::size_t k) { return k; };
+    const auto active = [&](std::size_t k) { return n_i + k; };
+    const auto external = [&](std::size_t k) { return n_i + n_a + k; };
     std::vector<T> out(full_space.Dim(), T{});
     switch (ch) {
       case 0: {  // ccvv(i,j,r,s): a†_r a†_s a_j a_i -> ann={i,j}, cre={r,s}
-        const std::array c{E(idx[2]), E(idx[3])}, a{I(idx[0]), I(idx[1])};
+        const std::array c{external(idx[2]), external(idx[3])},
+            a{inactive(idx[0]), inactive(idx[1])};
         full_space.ApplyStringAdd(ket, out, c, a);
         break;
       }
       case 1: {  // cavv(i,t,r,s): a†_r a†_s a_t a_i
-        const std::array c{E(idx[2]), E(idx[3])}, a{I(idx[0]), A(idx[1])};
+        const std::array c{external(idx[2]), external(idx[3])},
+            a{inactive(idx[0]), active(idx[1])};
         full_space.ApplyStringAdd(ket, out, c, a);
         break;
       }
       case 2: {  // ccav(i,j,t,r): a†_r a†_t a_j a_i
-        const std::array c{E(idx[3]), A(idx[2])}, a{I(idx[0]), I(idx[1])};
+        const std::array c{external(idx[3]), active(idx[2])},
+            a{inactive(idx[0]), inactive(idx[1])};
         full_space.ApplyStringAdd(ket, out, c, a);
         break;
       }
       case 3: {  // aavv(t,u,r,s): a†_r a†_s a_u a_t
-        const std::array c{E(idx[2]), E(idx[3])}, a{A(idx[0]), A(idx[1])};
+        const std::array c{external(idx[2]), external(idx[3])},
+            a{active(idx[0]), active(idx[1])};
         full_space.ApplyStringAdd(ket, out, c, a);
         break;
       }
       case 4: {  // ccaa(i,j,t,u): a†_t a†_u a_j a_i
-        const std::array c{A(idx[2]), A(idx[3])}, a{I(idx[0]), I(idx[1])};
+        const std::array c{active(idx[2]), active(idx[3])},
+            a{inactive(idx[0]), inactive(idx[1])};
         full_space.ApplyStringAdd(ket, out, c, a);
         break;
       }
       case 5: {  // caav1(i,r): a†_r a_i
-        const std::array c{E(idx[1])}, a{I(idx[0])};
+        const std::array c{external(idx[1])}, a{inactive(idx[0])};
         full_space.ApplyStringAdd(ket, out, c, a);
         break;
       }
       case 6: {  // caav2(i,t,u,r): a†_r a†_t a_u a_i
-        const std::array c{E(idx[3]), A(idx[1])}, a{I(idx[0]), A(idx[2])};
+        const std::array c{external(idx[3]), active(idx[1])},
+            a{inactive(idx[0]), active(idx[2])};
         full_space.ApplyStringAdd(ket, out, c, a);
         break;
       }
       case 7: {  // aaav1(t,r): a†_r a_t
-        const std::array c{E(idx[1])}, a{A(idx[0])};
+        const std::array c{external(idx[1])}, a{active(idx[0])};
         full_space.ApplyStringAdd(ket, out, c, a);
         break;
       }
       case 8: {  // aaav2(t,u,v,r): a†_r a†_t a_v a_u
-        const std::array c{E(idx[3]), A(idx[0])}, a{A(idx[1]), A(idx[2])};
+        const std::array c{external(idx[3]), active(idx[0])},
+            a{active(idx[1]), active(idx[2])};
         full_space.ApplyStringAdd(ket, out, c, a);
         break;
       }
       case 9: {  // caaa1(i,t): a†_t a_i
-        const std::array c{A(idx[1])}, a{I(idx[0])};
+        const std::array c{active(idx[1])}, a{inactive(idx[0])};
         full_space.ApplyStringAdd(ket, out, c, a);
         break;
       }
       case 10: {  // caaa2(i,t,u,v): a†_t a†_u a_v a_i
-        const std::array c{A(idx[1]), A(idx[2])}, a{I(idx[0]), A(idx[3])};
+        const std::array c{active(idx[1]), active(idx[2])},
+            a{inactive(idx[0]), active(idx[3])};
         full_space.ApplyStringAdd(ket, out, c, a);
         break;
       }
@@ -568,18 +594,21 @@ struct L0SpinorSystem {
     const auto n_a = dims.n_active;
     const auto n = dims.Total();
     std::size_t bra_dim = 1, ket_dim = 1;
-    for (std::size_t k = 0; k < desc.bra_arity; ++k)
+    for (std::size_t k = 0; k < desc.bra_arity; ++k) {
       bra_dim *= n_a;
-    for (std::size_t k = 0; k < desc.ket_arity; ++k)
+    }
+    for (std::size_t k = 0; k < desc.ket_arity; ++k) {
       ket_dim *= n_a;
+    }
 
     // Choose channel index corresponding to (sector, comp)
     auto find_ch = [&](ICSector sec, std::size_t comp) -> std::size_t {
       std::size_t seen = 0;
       for (std::size_t ch = 0; ch < kICSpinorChannelCount; ++ch) {
         if (kICSpinorChannels[ch].sector == sec) {
-          if (seen == comp)
+          if (seen == comp) {
             return ch;
+          }
           ++seen;
         }
       }
@@ -628,12 +657,14 @@ struct L0SpinorSystem {
         }
         for (std::size_t u = 0; u < n_a; ++u) {
           for (std::size_t w = 0; w < n_a; ++w) {
-            if (u == w)
+            if (u == w) {
               continue;
+            }
             for (std::size_t x = 0; x < n_a; ++x) {
               for (std::size_t y = 0; y < n_a; ++y) {
-                if (x == y)
+                if (x == y) {
                   continue;
+                }
                 const T val =
                     v_phys[(((n_i + u) * n + (n_i + w)) * n + (n_i + x)) * n +
                            (n_i + y)];
@@ -679,8 +710,9 @@ struct L0SpinorSystem {
         // [H_act, O_nu] |ket> = H_act (O_nu |ket>) - O_nu (H_act |ket>)
         apply_op_act(o_ket, rhs);
         auto o_h_ket = ApplyChannel(kch, k_idx, h_act_ket);
-        for (std::size_t i = 0; i < rhs.size(); ++i)
+        for (std::size_t i = 0; i < rhs.size(); ++i) {
           rhs[i] -= o_h_ket[i];
+        }
       } else {
         // F_act (O_nu |ket>)
         apply_op_act(o_ket, rhs);
@@ -800,8 +832,9 @@ struct L0ScalarSystem {
       }
     }
     auto pair_id = [](std::size_t p, std::size_t q) {
-      if (p < q)
+      if (p < q) {
         std::swap(p, q);
+      }
       return p * (p + 1) / 2 + q;
     };
     sys.g_chem.assign(n * n * n * n, 0.0);
@@ -912,14 +945,16 @@ struct L0ScalarSystem {
                            bool include_e_nuc = true) const {
     const auto n = dims.Total();
     if (include_e_nuc) {
-      for (std::size_t i = 0; i < ket.size(); ++i)
+      for (std::size_t i = 0; i < ket.size(); ++i) {
         out[i] += e_nuc * ket[i];
+      }
     }
     for (std::size_t p = 0; p < n; ++p) {
       for (std::size_t q = 0; q < n; ++q) {
         const double v = h1[p * n + q];
-        if (v != 0.0)
+        if (v != 0.0) {
           ApplyEAdd(p, q, ket, out, v);
+        }
       }
     }
     for (std::size_t p = 0; p < n; ++p) {
@@ -927,8 +962,9 @@ struct L0ScalarSystem {
         for (std::size_t r = 0; r < n; ++r) {
           for (std::size_t s = 0; s < n; ++s) {
             const double v = g_chem[((p * n + q) * n + r) * n + s];
-            if (v != 0.0)
+            if (v != 0.0) {
               ApplySmallE2Add(p, q, r, s, ket, out, 0.5 * v);
+            }
           }
         }
       }
@@ -967,8 +1003,9 @@ struct L0ScalarSystem {
     const auto n_i = dims.n_inactive;
     const auto n_a = dims.n_active;
     std::size_t half = 1;
-    for (std::size_t k = 0; k < rank; ++k)
+    for (std::size_t k = 0; k < rank; ++k) {
       half *= n_a;
+    }
     std::vector<double> out(half * half, 0.0);
     if (rank == 0) {
       out[0] = L0DeterminantSpace::Inner(bra, ket);
@@ -1010,9 +1047,9 @@ struct L0ScalarSystem {
                                    std::span<const double> ket) const {
     const auto n_i = dims.n_inactive;
     const auto n_a = dims.n_active;
-    const auto I = [&](std::size_t k) { return k; };
-    const auto A = [&](std::size_t k) { return n_i + k; };
-    const auto E = [&](std::size_t k) { return n_i + n_a + k; };
+    const auto inactive = [&](std::size_t k) { return k; };
+    const auto active = [&](std::size_t k) { return n_i + k; };
+    const auto external = [&](std::size_t k) { return n_i + n_a + k; };
     std::vector<double> out(full_space.Dim(), 0.0);
     auto apply_EE = [&](std::size_t p1, std::size_t q1, std::size_t p2,
                         std::size_t q2) {
@@ -1022,40 +1059,49 @@ struct L0ScalarSystem {
     };
     switch (ch) {
       case 0:  // ccvv(i,j,r,s): E_{ri} E_{sj}
-        apply_EE(E(idx[2]), I(idx[0]), E(idx[3]), I(idx[1]));
+        apply_EE(external(idx[2]), inactive(idx[0]), external(idx[3]),
+                 inactive(idx[1]));
         break;
       case 1:  // cavv(i,t,r,s): E_{ri} E_{st}
-        apply_EE(E(idx[2]), I(idx[0]), E(idx[3]), A(idx[1]));
+        apply_EE(external(idx[2]), inactive(idx[0]), external(idx[3]),
+                 active(idx[1]));
         break;
       case 2:  // ccav(i,j,t,r): E_{ti} E_{rj}
-        apply_EE(A(idx[2]), I(idx[0]), E(idx[3]), I(idx[1]));
+        apply_EE(active(idx[2]), inactive(idx[0]), external(idx[3]),
+                 inactive(idx[1]));
         break;
       case 3:  // aavv(a,b,r,s): E_{rb} E_{sa}
-        apply_EE(E(idx[2]), A(idx[1]), E(idx[3]), A(idx[0]));
+        apply_EE(external(idx[2]), active(idx[1]), external(idx[3]),
+                 active(idx[0]));
         break;
       case 4:  // ccaa(i,j,a,b): E_{bi} E_{aj}
-        apply_EE(A(idx[3]), I(idx[0]), A(idx[2]), I(idx[1]));
+        apply_EE(active(idx[3]), inactive(idx[0]), active(idx[2]),
+                 inactive(idx[1]));
         break;
       case 5:  // caav0(i,r): E_{ri}
-        ApplyEAdd(E(idx[1]), I(idx[0]), ket, out);
+        ApplyEAdd(external(idx[1]), inactive(idx[0]), ket, out);
         break;
       case 6:  // caav1(i,t,u,r): E_{ri} E_{tu}
-        apply_EE(E(idx[3]), I(idx[0]), A(idx[1]), A(idx[2]));
+        apply_EE(external(idx[3]), inactive(idx[0]), active(idx[1]),
+                 active(idx[2]));
         break;
       case 7:  // caav2(i,t,u,r): E_{ti} E_{ru}
-        apply_EE(A(idx[1]), I(idx[0]), E(idx[3]), A(idx[2]));
+        apply_EE(active(idx[1]), inactive(idx[0]), external(idx[3]),
+                 active(idx[2]));
         break;
       case 8:  // aaav1(t,r): E_{rt}
-        ApplyEAdd(E(idx[1]), A(idx[0]), ket, out);
+        ApplyEAdd(external(idx[1]), active(idx[0]), ket, out);
         break;
       case 9:  // aaav2(a,b,c,r): E_{rb} E_{ac}
-        apply_EE(E(idx[3]), A(idx[1]), A(idx[0]), A(idx[2]));
+        apply_EE(external(idx[3]), active(idx[1]), active(idx[0]),
+                 active(idx[2]));
         break;
       case 10:  // caaa1(i,t): E_{ti}
-        ApplyEAdd(A(idx[1]), I(idx[0]), ket, out);
+        ApplyEAdd(active(idx[1]), inactive(idx[0]), ket, out);
         break;
       case 11:  // caaa2(i,a,b,c): E_{bi} E_{ac}
-        apply_EE(A(idx[2]), I(idx[0]), A(idx[1]), A(idx[3]));
+        apply_EE(active(idx[2]), inactive(idx[0]), active(idx[1]),
+                 active(idx[3]));
         break;
       default:
         ArrayRequire(false, ArrayErrorCode::kBounds);

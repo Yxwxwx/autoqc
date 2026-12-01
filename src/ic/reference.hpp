@@ -96,13 +96,13 @@ struct ICReferenceRDM {
   // Bind RDM leaf slot in [0..4] to WickContractionInput<T, Rank> (using
   // WickContractionInput::Packed for spinor 2..4 RDMs without dense
   // expansion!).
-  template <std::size_t Rank>
-  WickContractionInput<T, Rank> BindRDMLeaf(std::size_t rank,
-                                            IndexSpace active_space) const {
+  template <std::size_t tensor_rank>
+  WickContractionInput<T, tensor_rank> BindRDMLeaf(
+      std::size_t rank, IndexSpace active_space) const {
     ArrayRequire(rank <= max_rank && active_space.extent == n_active,
                  ArrayErrorCode::kShape);
     if (rank == 0) {
-      return WickContractionInput<T, Rank>::Dense(
+      return WickContractionInput<T, tensor_rank>::Dense(
           NDArray<const T>(rdm0_buf.Span(), std::span<const std::size_t>{},
                            std::span<const std::ptrdiff_t>{}),
           std::span<const IndexSpace>{});
@@ -112,20 +112,21 @@ struct ICReferenceRDM {
       const std::array<std::size_t, 2> sh{n_active, n_active};
       const std::array<std::ptrdiff_t, 2> st{
           static_cast<std::ptrdiff_t>(n_active), 1};
-      return WickContractionInput<T, Rank>::Dense(
+      return WickContractionInput<T, tensor_rank>::Dense(
           NDArray<const T>(rdm1.Span(), sh, st), sp);
     }
     if constexpr (kSpinor) {
       const auto n_c = WickCombinationCount(n_active, rank);
       const auto& buf = (rank == 2) ? rdm2 : (rank == 3) ? rdm3 : rdm4;
       std::array<IndexSpace, 8> sp{};
-      for (std::size_t k = 0; k < 2 * rank; ++k)
+      for (std::size_t k = 0; k < 2 * rank; ++k) {
         sp[k] = active_space;
+      }
       const std::array<std::size_t, 2> groups{rank, rank};
       const std::array<std::size_t, 2> sh{n_c, n_c};
       const std::array<std::ptrdiff_t, 2> st{static_cast<std::ptrdiff_t>(n_c),
                                              1};
-      return WickContractionInput<T, Rank>::Packed(
+      return WickContractionInput<T, tensor_rank>::Packed(
           NDArray<const T>(buf.Span(), sh, st),
           std::span<const IndexSpace>(sp).first(2 * rank), groups);
     } else {
@@ -140,7 +141,7 @@ struct ICReferenceRDM {
         strides[k] = stride;
         stride *= static_cast<std::ptrdiff_t>(n_active);
       }
-      return WickContractionInput<T, Rank>::Dense(
+      return WickContractionInput<T, tensor_rank>::Dense(
           NDArray<const T>(
               buf.Span(), std::span<const std::size_t>(shape).first(2 * rank),
               std::span<const std::ptrdiff_t>(strides).first(2 * rank)),
@@ -265,14 +266,18 @@ struct ICReference {
           std::fill(dst.Span().begin(), dst.Span().end(), T{});
         }
       };
-      if (max_rank >= 1)
+      if (max_rank >= 1) {
         compute_k.template operator()<1>(out.rdm1);
-      if (max_rank >= 2)
+      }
+      if (max_rank >= 2) {
         compute_k.template operator()<2>(out.rdm2);
-      if (max_rank >= 3)
+      }
+      if (max_rank >= 3) {
         compute_k.template operator()<3>(out.rdm3);
-      if (max_rank >= 4)
+      }
+      if (max_rank >= 4) {
         compute_k.template operator()<4>(out.rdm4);
+      }
     } else {
       ArrayRequire(
           CIDeterminantSpace::Dimension(n_active, n_act_alpha) *
@@ -317,14 +322,18 @@ struct ICReference {
           n_active, n_act_alpha, n_act_beta, bra_arr, ket_arr, allocator,
           context, 0, targets, max_rank);
       if (mpi) {
-        if (max_rank >= 1 && out.rdm1.Size())
+        if (max_rank >= 1 && out.rdm1.Size()) {
           context->Broadcast(out.rdm1.Span(), 0);
-        if (max_rank >= 2 && out.rdm2.Size())
+        }
+        if (max_rank >= 2 && out.rdm2.Size()) {
           context->Broadcast(out.rdm2.Span(), 0);
-        if (max_rank >= 3 && out.rdm3.Size())
+        }
+        if (max_rank >= 3 && out.rdm3.Size()) {
           context->Broadcast(out.rdm3.Span(), 0);
-        if (max_rank >= 4 && out.rdm4.Size())
+        }
+        if (max_rank >= 4 && out.rdm4.Size()) {
           context->Broadcast(out.rdm4.Span(), 0);
+        }
       }
     }
     return out;
@@ -561,8 +570,9 @@ struct ICReference {
           // map.
           for (std::size_t idx = 0; idx < ref.ci_dim; ++idx) {
             const T val = src[idx];
-            if (val == T{})
+            if (val == T{}) {
               continue;
+            }
             sp.UnrankInto(idx, bits_a.Span());
             const unsigned phase = CIDeterminantSpace::TransformOccupationInto(
                 bits_a.Span(), bits_b.Span(), partners.Span(), phases.Span());

@@ -37,9 +37,16 @@ constexpr std::size_t MROrbitalDomainSlot(MROrbitalDomain domain) {
 }
 
 constexpr MROrbitalDomain MRDomainOf(const WickIndex& index) {
-  ArrayRequire(index.space >= 1 && index.space <= 3,
-               ArrayErrorCode::kExpression);
-  return static_cast<MROrbitalDomain>(index.space);
+  switch (index.space) {
+    case std::to_underlying(MROrbitalDomain::kInactive):
+      return MROrbitalDomain::kInactive;
+    case std::to_underlying(MROrbitalDomain::kActive):
+      return MROrbitalDomain::kActive;
+    case std::to_underlying(MROrbitalDomain::kExternal):
+      return MROrbitalDomain::kExternal;
+    default:
+      throw ArrayError(ArrayErrorCode::kExpression);
+  }
 }
 
 constexpr WickIndex MRMakeIndex(std::uint64_t label, MROrbitalDomain domain) {
@@ -50,7 +57,7 @@ constexpr WickIndex MRMakeIndex(std::uint64_t label, MROrbitalDomain domain) {
 }
 
 // Canonical tensor IDs used in build-time MR Wick equations.
-enum class MRTensorBase : std::uint64_t {
+enum class MRTensorBase : std::uint16_t {
   kRDM0 = 100,         // Rank-0 scalar <Psi_B | Psi_A>
   kRDM1 = 101,         // Rank-2 <a†_p a_q> or <E_{pq}>
   kRDM2 = 102,         // Rank-4 <a†_p1 a†_p2 a_q2 a_q1> or <e_{p1 q1, p2 q2}>
@@ -74,7 +81,7 @@ constexpr std::uint64_t MRRDMTensor(std::size_t rank) {
 }
 
 constexpr bool MRIsRDMTensor(std::uint64_t id, std::size_t& rank) {
-  const auto base = std::to_underlying(MRTensorBase::kRDM0);
+  const std::uint64_t base = std::to_underlying(MRTensorBase::kRDM0);
   if (id >= base && id <= base + 4) {
     rank = static_cast<std::size_t>(id - base);
     return true;
@@ -108,7 +115,7 @@ constexpr std::uint64_t MRInteractionTensor(MROrbitalDomain d0,
 }
 
 constexpr bool MRIsInteractionTensor(std::uint64_t id) {
-  const auto base = std::to_underlying(MRTensorBase::kInteraction);
+  const std::uint64_t base = std::to_underlying(MRTensorBase::kInteraction);
   return id >= base && id < base + 81;
 }
 
@@ -143,14 +150,18 @@ struct MROwnedTensor {
   bool conjugates = false;
   std::size_t antisymmetric_split = 0;
 
-  explicit MROwnedTensor(std::pmr::memory_resource* resource)
-      : indices(resource) {}
   MROwnedTensor(std::uint64_t id, std::span<const WickIndex> axes, bool conj,
                 std::size_t split, std::pmr::memory_resource* resource)
       : tensor(id),
         indices(axes.begin(), axes.end(), resource),
         conjugates(conj),
         antisymmetric_split(split) {}
+  MROwnedTensor(const MROwnedTensor&) = delete;
+  MROwnedTensor& operator=(const MROwnedTensor&) = delete;
+  MROwnedTensor(MROwnedTensor&&) noexcept = default;
+  MROwnedTensor& operator=(MROwnedTensor&&) = default;
+  ~MROwnedTensor() = default;
+
   MROwnedTensor Clone(std::pmr::memory_resource* resource) const {
     return MROwnedTensor(tensor, indices, conjugates, antisymmetric_split,
                          resource);
@@ -176,7 +187,8 @@ struct MRSpinorTerm {
   MRSpinorTerm(const MRSpinorTerm&) = delete;
   MRSpinorTerm& operator=(const MRSpinorTerm&) = delete;
   MRSpinorTerm(MRSpinorTerm&&) noexcept = default;
-  MRSpinorTerm& operator=(MRSpinorTerm&&) noexcept = default;
+  MRSpinorTerm& operator=(MRSpinorTerm&&) = default;
+  ~MRSpinorTerm() = default;
 
   MRSpinorTerm Clone(std::pmr::memory_resource* resource) const {
     MRSpinorTerm out(resource);
@@ -221,19 +233,23 @@ inline MRSpinorTerm MRRelabelSpinorDummies(
   const auto bump = [&](const WickIndex& idx) {
     next_label = std::max(next_label, idx.label + 1);
   };
-  for (const auto& x : avoid_a)
+  for (const auto& x : avoid_a) {
     bump(x);
-  for (const auto& x : avoid_b)
+  }
+  for (const auto& x : avoid_b) {
     bump(x);
-  for (const auto& op : out.operators)
+  }
+  for (const auto& op : out.operators) {
     bump(op.index);
+  }
   for (const auto& d : out.deltas) {
     bump(d.lhs);
     bump(d.rhs);
   }
   for (const auto& t : out.tensors) {
-    for (const auto& x : t.indices)
+    for (const auto& x : t.indices) {
       bump(x);
+    }
   }
   std::pmr::vector<std::pair<WickIndex, WickIndex>> map(resource);
   map.reserve(out.summed.size());
@@ -250,23 +266,26 @@ inline MRSpinorTerm MRRelabelSpinorDummies(
       }
     }
   };
-  for (auto& op : out.operators)
+  for (auto& op : out.operators) {
     remap(op.index);
+  }
   for (auto& d : out.deltas) {
     remap(d.lhs);
     remap(d.rhs);
   }
   for (auto& t : out.tensors) {
-    for (auto& x : t.indices)
+    for (auto& x : t.indices) {
       remap(x);
+    }
   }
   return out;
 }
 
 inline void MRCollectTermIndices(const MRSpinorTerm& term,
                                  std::pmr::vector<WickIndex>& out) {
-  for (const auto& op : term.operators)
+  for (const auto& op : term.operators) {
     out.push_back(op.index);
+  }
   for (const auto& d : term.deltas) {
     out.push_back(d.lhs);
     out.push_back(d.rhs);
@@ -284,13 +303,15 @@ inline MRSpinorExpression MRSpinorMultiply(
   MRSpinorExpression result(resource);
   std::pmr::vector<WickIndex> used(resource);
   for (const auto& a : lhs) {
-    if (a.coefficient == WickExactScalar{})
+    if (a.coefficient == WickExactScalar{}) {
       continue;
+    }
     used.clear();
     MRCollectTermIndices(a, used);
     for (const auto& b_raw : rhs) {
-      if (b_raw.coefficient == WickExactScalar{})
+      if (b_raw.coefficient == WickExactScalar{}) {
         continue;
+      }
       auto b = MRRelabelSpinorDummies(b_raw, used, free_indices, resource);
       auto prod = a.Clone(resource);
       prod.coefficient = a.coefficient * b.coefficient;
@@ -321,13 +342,15 @@ inline MRSpinorExpression MRSpinorCommutator(
   MRSpinorExpression result(resource);
   std::pmr::vector<WickIndex> used(resource);
   for (const auto& a : lhs) {
-    if (a.coefficient == WickExactScalar{})
+    if (a.coefficient == WickExactScalar{}) {
       continue;
+    }
     used.clear();
     MRCollectTermIndices(a, used);
     for (const auto& b_raw : rhs) {
-      if (b_raw.coefficient == WickExactScalar{})
+      if (b_raw.coefficient == WickExactScalar{}) {
         continue;
+      }
       auto b = MRRelabelSpinorDummies(b_raw, used, free_indices, resource);
       const bool b_even = (b.operators.size() % 2 == 0);
       const bool a_even = (a.operators.size() % 2 == 0);
@@ -347,16 +370,20 @@ inline MRSpinorExpression MRSpinorCommutator(
             if (j % 2 == 1) {
               term.coefficient = -term.coefficient;
             }
-            term.operators.insert(term.operators.end(), a.operators.begin(),
-                                  a.operators.begin() + i);
-            term.operators.insert(term.operators.end(), b.operators.begin(),
-                                  b.operators.begin() + j);
-            term.operators.insert(term.operators.end(),
-                                  b.operators.begin() + j + 1,
-                                  b.operators.end());
-            term.operators.insert(term.operators.end(),
-                                  a.operators.begin() + i + 1,
-                                  a.operators.end());
+            term.operators.insert(
+                term.operators.end(), a.operators.begin(),
+                a.operators.begin() + static_cast<std::ptrdiff_t>(i));
+            term.operators.insert(
+                term.operators.end(), b.operators.begin(),
+                b.operators.begin() + static_cast<std::ptrdiff_t>(j));
+            term.operators.insert(
+                term.operators.end(),
+                b.operators.begin() + static_cast<std::ptrdiff_t>(j) + 1,
+                b.operators.end());
+            term.operators.insert(
+                term.operators.end(),
+                a.operators.begin() + static_cast<std::ptrdiff_t>(i) + 1,
+                a.operators.end());
             term.deltas.assign(a.deltas.begin(), a.deltas.end());
             term.deltas.insert(term.deltas.end(), b.deltas.begin(),
                                b.deltas.end());
@@ -387,16 +414,20 @@ inline MRSpinorExpression MRSpinorCommutator(
             if (i % 2 == 1) {
               term.coefficient = -term.coefficient;
             }
-            term.operators.insert(term.operators.end(), b.operators.begin(),
-                                  b.operators.begin() + j);
-            term.operators.insert(term.operators.end(), a.operators.begin(),
-                                  a.operators.begin() + i);
-            term.operators.insert(term.operators.end(),
-                                  a.operators.begin() + i + 1,
-                                  a.operators.end());
-            term.operators.insert(term.operators.end(),
-                                  b.operators.begin() + j + 1,
-                                  b.operators.end());
+            term.operators.insert(
+                term.operators.end(), b.operators.begin(),
+                b.operators.begin() + static_cast<std::ptrdiff_t>(j));
+            term.operators.insert(
+                term.operators.end(), a.operators.begin(),
+                a.operators.begin() + static_cast<std::ptrdiff_t>(i));
+            term.operators.insert(
+                term.operators.end(),
+                a.operators.begin() + static_cast<std::ptrdiff_t>(i) + 1,
+                a.operators.end());
+            term.operators.insert(
+                term.operators.end(),
+                b.operators.begin() + static_cast<std::ptrdiff_t>(j) + 1,
+                b.operators.end());
             term.deltas.assign(a.deltas.begin(), a.deltas.end());
             term.deltas.insert(term.deltas.end(), b.deltas.begin(),
                                b.deltas.end());
@@ -541,8 +572,9 @@ inline TensorEquation MRSpinorExpectationToEquation(
   ArrayRequire(resource != nullptr, ArrayErrorCode::kWorkspace);
   auto raw_eq = TensorEquation::Generate(output, resource, [&](auto emit) {
     for (const auto& src : expr) {
-      if (src.coefficient == WickExactScalar{})
+      if (src.coefficient == WickExactScalar{}) {
         continue;
+      }
       // Partition operators into I, E, A in stable order, counting inversions.
       WickTerm i_term(resource), e_term(resource), a_term(resource);
       int sign = 1;
@@ -577,14 +609,17 @@ inline TensorEquation MRSpinorExpectationToEquation(
         continue;
       }
       const auto i_exp = WickVacuumExpectation(i_term, resource);
-      if (i_exp.empty())
+      if (i_exp.empty()) {
         continue;
+      }
       const auto e_exp = WickVacuumExpectation(e_term, resource);
-      if (e_exp.empty())
+      if (e_exp.empty()) {
         continue;
+      }
       const auto a_no = WickNormalOrder(a_term, resource);
-      if (a_no.empty())
+      if (a_no.empty()) {
         continue;
+      }
 
       const auto restore_active = [](WickIndex idx) {
         idx.occupation = WickOccupation::kOccupied;
@@ -594,8 +629,9 @@ inline TensorEquation MRSpinorExpectationToEquation(
       for (const auto& it : i_exp) {
         for (const auto& et : e_exp) {
           for (const auto& at : a_no) {
-            if (at.operators.size() % 2 != 0)
+            if (at.operators.size() % 2 != 0) {
               continue;
+            }
             const std::size_t k = at.operators.size() / 2;
             bool particle_conserving = true;
             for (std::size_t r = 0; r < k; ++r) {
@@ -605,8 +641,9 @@ inline TensorEquation MRSpinorExpectationToEquation(
                 break;
               }
             }
-            if (!particle_conserving)
+            if (!particle_conserving) {
               continue;
+            }
             if (k == 0 && !include_rdm0) {
               continue;
             }
@@ -614,10 +651,12 @@ inline TensorEquation MRSpinorExpectationToEquation(
 
             auto coeff = src.coefficient * it.coefficient * et.coefficient *
                          at.coefficient;
-            if (sign < 0)
+            if (sign < 0) {
               coeff = -coeff;
-            if (coeff == WickExactScalar{})
+            }
+            if (coeff == WickExactScalar{}) {
               continue;
+            }
 
             std::pmr::vector<MROwnedTensor> term_tensors(resource);
             term_tensors.reserve(src.tensors.size() + 1);
@@ -736,8 +775,9 @@ inline TensorEquation MRSpinorExpectationToEquation(
           return a.SameForm(b) && a.Coefficient() == b.Coefficient();
         });
     lowered.emplace(std::move(next));
-    if (fixed)
+    if (fixed) {
       break;
+    }
   }
   return std::move(*lowered);
 }
@@ -768,7 +808,8 @@ struct MRSpinFreeTerm {
   MRSpinFreeTerm(const MRSpinFreeTerm&) = delete;
   MRSpinFreeTerm& operator=(const MRSpinFreeTerm&) = delete;
   MRSpinFreeTerm(MRSpinFreeTerm&&) noexcept = default;
-  MRSpinFreeTerm& operator=(MRSpinFreeTerm&&) noexcept = default;
+  MRSpinFreeTerm& operator=(MRSpinFreeTerm&&) = default;
+  ~MRSpinFreeTerm() = default;
 
   MRSpinFreeTerm Clone(std::pmr::memory_resource* resource) const {
     MRSpinFreeTerm out(resource);
@@ -827,10 +868,12 @@ inline MRSpinFreeTerm MRRelabelSpinFreeDummies(
   const auto bump = [&](const WickIndex& idx) {
     next_label = std::max(next_label, idx.label + 1);
   };
-  for (const auto& x : avoid_a)
+  for (const auto& x : avoid_a) {
     bump(x);
-  for (const auto& x : avoid_b)
+  }
+  for (const auto& x : avoid_b) {
     bump(x);
+  }
   for (const auto& g : out.generators) {
     bump(g.create);
     bump(g.annihilate);
@@ -840,8 +883,9 @@ inline MRSpinFreeTerm MRRelabelSpinFreeDummies(
     bump(d.rhs);
   }
   for (const auto& t : out.tensors) {
-    for (const auto& x : t.indices)
+    for (const auto& x : t.indices) {
       bump(x);
+    }
   }
   std::pmr::vector<std::pair<WickIndex, WickIndex>> map(resource);
   map.reserve(out.summed.size());
@@ -867,8 +911,9 @@ inline MRSpinFreeTerm MRRelabelSpinFreeDummies(
     remap(d.rhs);
   }
   for (auto& t : out.tensors) {
-    for (auto& x : t.indices)
+    for (auto& x : t.indices) {
       remap(x);
+    }
   }
   return out;
 }
@@ -880,13 +925,15 @@ inline MRSpinFreeExpression MRSpinFreeMultiply(
   MRSpinFreeExpression result(resource);
   std::pmr::vector<WickIndex> used(resource);
   for (const auto& a : lhs) {
-    if (a.coefficient == WickExactScalar{})
+    if (a.coefficient == WickExactScalar{}) {
       continue;
+    }
     used.clear();
     MRCollectSpinFreeIndices(a, used);
     for (const auto& b_raw : rhs) {
-      if (b_raw.coefficient == WickExactScalar{})
+      if (b_raw.coefficient == WickExactScalar{}) {
         continue;
+      }
       auto b = MRRelabelSpinFreeDummies(b_raw, used, free_indices, resource);
       auto prod = a.Clone(resource);
       prod.coefficient = a.coefficient * b.coefficient;
@@ -916,13 +963,15 @@ inline MRSpinFreeExpression MRSpinFreeCommutator(
   MRSpinFreeExpression result(resource);
   std::pmr::vector<WickIndex> used(resource);
   for (const auto& a : lhs) {
-    if (a.coefficient == WickExactScalar{})
+    if (a.coefficient == WickExactScalar{}) {
       continue;
+    }
     used.clear();
     MRCollectSpinFreeIndices(a, used);
     for (const auto& b_raw : rhs) {
-      if (b_raw.coefficient == WickExactScalar{})
+      if (b_raw.coefficient == WickExactScalar{}) {
         continue;
+      }
       auto b = MRRelabelSpinFreeDummies(b_raw, used, free_indices, resource);
       for (std::size_t i = 0; i < a.generators.size(); ++i) {
         const auto [p, q] = a.generators[i];
@@ -930,23 +979,29 @@ inline MRSpinFreeExpression MRSpinFreeCommutator(
           const auto [r, s] = b.generators[j];
           const auto emit_branch = [&](WickIndex d_lhs, WickIndex d_rhs,
                                        MRGenerator replacement, int sign) {
-            if (!WickSameDomain(d_lhs, d_rhs))
+            if (!WickSameDomain(d_lhs, d_rhs)) {
               return;
+            }
             MRSpinFreeTerm term(resource);
             term.coefficient = a.coefficient * b.coefficient;
-            if (sign < 0)
+            if (sign < 0) {
               term.coefficient = -term.coefficient;
-            term.generators.insert(term.generators.end(), a.generators.begin(),
-                                   a.generators.begin() + i);
-            term.generators.insert(term.generators.end(), b.generators.begin(),
-                                   b.generators.begin() + j);
+            }
+            term.generators.insert(
+                term.generators.end(), a.generators.begin(),
+                a.generators.begin() + static_cast<std::ptrdiff_t>(i));
+            term.generators.insert(
+                term.generators.end(), b.generators.begin(),
+                b.generators.begin() + static_cast<std::ptrdiff_t>(j));
             term.generators.push_back(replacement);
-            term.generators.insert(term.generators.end(),
-                                   b.generators.begin() + j + 1,
-                                   b.generators.end());
-            term.generators.insert(term.generators.end(),
-                                   a.generators.begin() + i + 1,
-                                   a.generators.end());
+            term.generators.insert(
+                term.generators.end(),
+                b.generators.begin() + static_cast<std::ptrdiff_t>(j) + 1,
+                b.generators.end());
+            term.generators.insert(
+                term.generators.end(),
+                a.generators.begin() + static_cast<std::ptrdiff_t>(i) + 1,
+                a.generators.end());
             term.deltas.assign(a.deltas.begin(), a.deltas.end());
             term.deltas.insert(term.deltas.end(), b.deltas.begin(),
                                b.deltas.end());
@@ -1041,8 +1096,9 @@ inline TensorEquation MRSpinFreeExpectationToEquation(
 
   auto raw_eq = TensorEquation::Generate(output, resource, [&](auto emit) {
     for (const auto& src : expr) {
-      if (src.coefficient == WickExactScalar{})
+      if (src.coefficient == WickExactScalar{}) {
         continue;
+      }
 
       std::pmr::vector<NormalOrderedString> current(resource), next(resource);
       {
@@ -1067,8 +1123,9 @@ inline TensorEquation MRSpinFreeExpectationToEquation(
           // Contractions: sum_{j=0}^{k-1} delta_{b_j, gen.create} e_{..., (a_j,
           // gen.annihilate), ...}
           for (std::size_t j = 0; j < str.pairs.size(); ++j) {
-            if (!WickSameDomain(str.pairs[j].annihilate, gen.create))
+            if (!WickSameDomain(str.pairs[j].annihilate, gen.create)) {
               continue;
+            }
             NormalOrderedString contracted(resource);
             contracted.coeff = str.coeff;
             contracted.pairs.assign(str.pairs.begin(), str.pairs.end());
@@ -1082,8 +1139,9 @@ inline TensorEquation MRSpinFreeExpectationToEquation(
       }
 
       for (const auto& str : current) {
-        if (str.coeff == WickExactScalar{})
+        if (str.coeff == WickExactScalar{}) {
           continue;
+        }
         const std::size_t k = str.pairs.size();
         bool has_external = false;
         std::pmr::vector<std::size_t> ic_slots(resource), id_slots(resource),
@@ -1107,22 +1165,26 @@ inline TensorEquation MRSpinFreeExpectationToEquation(
             ad_slots.push_back(s);
           }
         }
-        if (has_external || ic_slots.size() != id_slots.size())
+        if (has_external || ic_slots.size() != id_slots.size()) {
           continue;
+        }
 
         const std::size_t mi = ic_slots.size();
         const std::size_t ma = ac_slots.size();
         ArrayRequire(ma <= 4, ArrayErrorCode::kExpression);
-        if (ma == 0 && !include_rdm0)
+        if (ma == 0 && !include_rdm0) {
           continue;
+        }
 
         // Permutation signs moving I creators left and I annihilators right.
         int base_sign = 1;
         for (std::size_t r = 0; r < mi; ++r) {
-          if ((ic_slots[r] - r) % 2 == 1)
+          if ((ic_slots[r] - r) % 2 == 1) {
             base_sign = -base_sign;
-          if ((id_slots[r] - r) % 2 == 1)
+          }
+          if ((id_slots[r] - r) % 2 == 1) {
             base_sign = -base_sign;
+          }
         }
 
         std::pmr::vector<std::size_t> perm(mi, resource);
@@ -1131,8 +1193,9 @@ inline TensorEquation MRSpinFreeExpectationToEquation(
           int perm_sign = base_sign;
           for (std::size_t a = 0; a < mi; ++a) {
             for (std::size_t b = a + 1; b < mi; ++b) {
-              if (perm[a] > perm[b])
+              if (perm[a] > perm[b]) {
                 perm_sign = -perm_sign;
+              }
             }
           }
 
@@ -1212,11 +1275,13 @@ inline TensorEquation MRSpinFreeExpectationToEquation(
           }
 
           WickRational factor{static_cast<std::int64_t>(1ULL << cycles), 1};
-          if (perm_sign < 0)
+          if (perm_sign < 0) {
             factor = -factor;
+          }
           auto coeff = str.coeff * WickExactScalar{factor, WickRational{}};
-          if (coeff == WickExactScalar{})
+          if (coeff == WickExactScalar{}) {
             continue;
+          }
 
           std::pmr::vector<MROwnedTensor> term_tensors(resource);
           term_tensors.reserve(src.tensors.size() + 1);
@@ -1356,8 +1421,9 @@ inline TensorEquation MRSpinFreeExpectationToEquation(
           return a.SameForm(b) && a.Coefficient() == b.Coefficient();
         });
     lowered.emplace(std::move(next));
-    if (fixed)
+    if (fixed) {
       break;
+    }
   }
   return std::move(*lowered);
 }

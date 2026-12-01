@@ -54,8 +54,9 @@ inline void L0ApplySpinorDyallAdd(const L0SpinorSystem& sys,
   const auto ne = sys.dims.n_external;
 
   // e_closed * ket
-  for (std::size_t d = 0; d < ket.size(); ++d)
+  for (std::size_t d = 0; d < ket.size(); ++d) {
     out[d] += sys.e_closed * ket[d];
+  }
 
   // Inactive normal-ordered Fock: sum_{i,j in I} F_ij (a†_i a_j - delta_ij)
   for (std::size_t i = 0; i < ni; ++i) {
@@ -90,11 +91,11 @@ inline void L0ApplySpinorDyallAdd(const L0SpinorSystem& sys,
       }
     }
   }
-  for (std::size_t u = 0; u < na; ++u)
-    for (std::size_t v = 0; v < na; ++v)
-      if (u != v)
-        for (std::size_t w = 0; w < na; ++w)
-          for (std::size_t x = 0; x < na; ++x)
+  for (std::size_t u = 0; u < na; ++u) {
+    for (std::size_t v = 0; v < na; ++v) {
+      if (u != v) {
+        for (std::size_t w = 0; w < na; ++w) {
+          for (std::size_t x = 0; x < na; ++x) {
             if (w != x) {
               const C val =
                   sys.v_phys[(((ni + u) * n + (ni + v)) * n + (ni + w)) * n +
@@ -104,6 +105,11 @@ inline void L0ApplySpinorDyallAdd(const L0SpinorSystem& sys,
                 sys.full_space.ApplyStringAdd(ket, out, c, a, C{0.25} * val);
               }
             }
+          }
+        }
+      }
+    }
+  }
 }
 
 // Apply scalar spin-free Dyall Hamiltonian in full determinant space.
@@ -116,8 +122,9 @@ inline void L0ApplyScalarDyallAdd(const L0ScalarSystem& sys,
   const auto na = sys.dims.n_active;
   const auto ne = sys.dims.n_external;
 
-  for (std::size_t d = 0; d < ket.size(); ++d)
+  for (std::size_t d = 0; d < ket.size(); ++d) {
     out[d] += sys.e_closed * ket[d];
+  }
 
   // Inactive normal-ordered Fock: sum_{i,j in I} F_ij (E_ij - 2 delta_ij)
   for (std::size_t i = 0; i < ni; ++i) {
@@ -126,37 +133,44 @@ inline void L0ApplyScalarDyallAdd(const L0ScalarSystem& sys,
     }
     for (std::size_t j = 0; j < ni; ++j) {
       const double v = fock[i * n + j];
-      if (v != 0.0)
+      if (v != 0.0) {
         sys.ApplyEAdd(i, j, ket, out, v);
+      }
     }
   }
   // External Fock: sum_{r,s in E} F_rs E_rs
   for (std::size_t r = 0; r < ne; ++r) {
     for (std::size_t s = 0; s < ne; ++s) {
       const double v = fock[(ni + na + r) * n + (ni + na + s)];
-      if (v != 0.0)
+      if (v != 0.0) {
         sys.ApplyEAdd(ni + na + r, ni + na + s, ket, out, v);
+      }
     }
   }
   // Active core-folded 1-body + 2-body H_act
   for (std::size_t u = 0; u < na; ++u) {
     for (std::size_t v = 0; v < na; ++v) {
       const double val = sys.f_core[(ni + u) * n + (ni + v)];
-      if (val != 0.0)
+      if (val != 0.0) {
         sys.ApplyEAdd(ni + u, ni + v, ket, out, val);
+      }
     }
   }
-  for (std::size_t u = 0; u < na; ++u)
-    for (std::size_t v = 0; v < na; ++v)
-      for (std::size_t w = 0; w < na; ++w)
+  for (std::size_t u = 0; u < na; ++u) {
+    for (std::size_t v = 0; v < na; ++v) {
+      for (std::size_t w = 0; w < na; ++w) {
         for (std::size_t x = 0; x < na; ++x) {
           const double val =
               sys.g_chem[(((ni + u) * n + (ni + v)) * n + (ni + w)) * n +
                          (ni + x)];
-          if (val != 0.0)
+          if (val != 0.0) {
             sys.ApplySmallE2Add(ni + u, ni + v, ni + w, ni + x, ket, out,
                                 0.5 * val);
+          }
         }
+      }
+    }
+  }
 }
 
 // Collect all contracted basis vectors |Phi_alpha> = O_ch |Psi_I> across all
@@ -189,10 +203,12 @@ L0BuildSpinorContractedSpan(
         }
         auto v = sys.ApplyChannel(ch, coords, psi);
         double nrm = 0.0;
-        for (const auto& x : v)
+        for (const auto& x : v) {
           nrm += std::norm(x);
-        if (nrm > 1e-24)
+        }
+        if (nrm > 1e-24) {
           vecs.push_back(std::move(v));
+        }
       }
     }
   }
@@ -225,10 +241,12 @@ inline std::vector<std::vector<double>> L0BuildScalarContractedSpan(
         }
         auto v = sys.ApplyChannel(ch, coords, psi);
         double nrm = 0.0;
-        for (const auto& x : v)
+        for (const auto& x : v) {
           nrm += x * x;
-        if (nrm > 1e-24)
+        }
+        if (nrm > 1e-24) {
           vecs.push_back(std::move(v));
+        }
       }
     }
   }
@@ -242,16 +260,18 @@ std::vector<std::vector<T>> L0OrthonormalizeSpan(
     std::span<const std::vector<T>> vecs, double threshold,
     Allocator allocator) {
   const auto m = vecs.size();
-  if (m == 0)
+  if (m == 0) {
     return {};
+  }
   const auto dim = vecs[0].size();
   std::vector<T> gram(m * m, T{});
   for (std::size_t i = 0; i < m; ++i) {
     for (std::size_t j = i; j < m; ++j) {
       const T v = L0DeterminantSpace::Inner(vecs[i], vecs[j]);
       gram[i * m + j] = v;
-      if (i != j)
+      if (i != j) {
         gram[j * m + i] = ArrayConjugate(v);
+      }
     }
   }
   ICMetricOptions mo;
@@ -266,10 +286,12 @@ std::vector<std::vector<T>> L0OrthonormalizeSpan(
   for (std::size_t p = 0; p < r; ++p) {
     for (std::size_t a = 0; a < m; ++a) {
       const T xa = x.At({a, p});
-      if (xa == T{})
+      if (xa == T{}) {
         continue;
-      for (std::size_t d = 0; d < dim; ++d)
+      }
+      for (std::size_t d = 0; d < dim; ++d) {
         basis[p][d] += xa * vecs[a][d];
+      }
     }
   }
   return basis;
@@ -288,10 +310,12 @@ L0MethodResult L0SolveMRCISDOracle(std::span<const std::vector<T>> states,
 
   std::vector<const std::vector<T>*> all_vecs;
   all_vecs.reserve(nt);
-  for (const auto& s : states)
+  for (const auto& s : states) {
     all_vecs.push_back(&s);
-  for (const auto& e : ext_basis)
+  }
+  for (const auto& e : ext_basis) {
     all_vecs.push_back(&e);
+  }
 
   std::vector<T> hmat(nt * nt, T{});
   std::vector<T> hv(dim, T{});
@@ -301,8 +325,9 @@ L0MethodResult L0SolveMRCISDOracle(std::span<const std::vector<T>> states,
     for (std::size_t i = 0; i <= j; ++i) {
       const T val = L0DeterminantSpace::Inner(*all_vecs[i], hv);
       hmat[i * nt + j] = val;
-      if (i != j)
+      if (i != j) {
         hmat[j * nt + i] = ArrayConjugate(val);
+      }
     }
   }
 
@@ -324,17 +349,20 @@ L0MethodResult L0SolveMRCISDOracle(std::span<const std::vector<T>> states,
   out.plus_q_energies.resize(nm);
   for (std::size_t r = 0; r < nm; ++r) {
     double c0_sq = 0.0;
-    for (std::size_t i = 0; i < nm; ++i)
+    for (std::size_t i = 0; i < nm; ++i) {
       c0_sq += std::norm(evecs[i * nt + r]);
+    }
     out.ref_weights[r] = c0_sq;
     T href_exp{};
-    for (std::size_t i = 0; i < nm; ++i)
-      for (std::size_t j = 0; j < nm; ++j)
+    for (std::size_t i = 0; i < nm; ++i) {
+      for (std::size_t j = 0; j < nm; ++j) {
         href_exp += ArrayConjugate(evecs[i * nt + r]) * hmat[i * nt + j] *
                     evecs[j * nt + r];
+      }
+    }
     const double e_ref = std::real(href_exp) / c0_sq;
-    const double dE = out.energies[r] - e_ref;
-    out.plus_q_energies[r] = out.energies[r] + (1.0 - c0_sq) * dE;
+    const double d_e = out.energies[r] - e_ref;
+    out.plus_q_energies[r] = out.energies[r] + (1.0 - c0_sq) * d_e;
   }
   return out;
 }
@@ -359,15 +387,18 @@ L0MethodResult L0SolveMSMRPT2Oracle(std::span<const std::vector<T>> states,
   for (std::size_t j = 0; j < nm; ++j) {
     std::fill(tmp.begin(), tmp.end(), T{});
     apply_h(states[j], tmp);
-    for (std::size_t i = 0; i < nm; ++i)
+    for (std::size_t i = 0; i < nm; ++i) {
       h_ref[i * nm + j] = L0DeterminantSpace::Inner(states[i], tmp);
-    for (std::size_t p = 0; p < r; ++p)
+    }
+    for (std::size_t p = 0; p < r; ++p) {
       b[p * nm + j] = L0DeterminantSpace::Inner(ext_basis[p], tmp);
+    }
 
     std::fill(tmp.begin(), tmp.end(), T{});
     apply_h0(states[j], tmp);
-    for (std::size_t i = 0; i < nm; ++i)
+    for (std::size_t i = 0; i < nm; ++i) {
       h0_mod[i * nm + j] = L0DeterminantSpace::Inner(states[i], tmp);
+    }
   }
   for (std::size_t q = 0; q < r; ++q) {
     std::fill(tmp.begin(), tmp.end(), T{});
@@ -375,8 +406,9 @@ L0MethodResult L0SolveMSMRPT2Oracle(std::span<const std::vector<T>> states,
     for (std::size_t p = 0; p <= q; ++p) {
       const T v = L0DeterminantSpace::Inner(ext_basis[p], tmp);
       a0[p * r + q] = v;
-      if (p != q)
+      if (p != q) {
         a0[q * r + p] = ArrayConjugate(v);
+      }
     }
   }
 

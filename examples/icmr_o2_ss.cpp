@@ -4,25 +4,37 @@
 // and matrix-free FIC-MRCISD (+Q).
 
 #include <array>
+#include <charconv>
 #include <cstddef>
 #include <cstdio>
-#include <cstdlib>
 #include <exception>
 #include <string_view>
+#include <system_error>
 
 #include "caspt2/caspt2.hpp"
 #include "mcscf/mcscf.hpp"
 #include "mol/mole_builder.hpp"
 #include "mrci/mrci.hpp"
 #include "nevpt2/nevpt2.hpp"
-#include "scf/rhf.hpp"
 #include "scf/rohf.hpp"
 #include "utils/msg.hpp"
 #include "utils/parallel.hpp"
 
-int main(int argc, char** argv) {
-  using namespace autoqc;
+namespace autoqc {
+
+static int RunICMROxygen(int argc, char** argv) {
   const bool mpi = argc > 1 && std::string_view(argv[argc - 1]) == "mpi";
+  const int arguments = argc - static_cast<int>(mpi);
+  std::size_t frozen = 0;
+  if (arguments > 1) {
+    const std::string_view value(argv[1]);
+    const auto [end, error] =
+        std::from_chars(value.data(), value.data() + value.size(), frozen);
+    if (error != std::errc{} || end != value.data() + value.size()) {
+      msg::println<0>(stderr, "usage: {} [frozen_core_count] [mpi]", argv[0]);
+      return 1;
+    }
+  }
   Runtime runtime(RuntimeOptions{.use_mpi = mpi,
                                  .topology = {.max_ranks_per_node = 4,
                                               .node_threads = 16,
@@ -63,10 +75,6 @@ int main(int argc, char** argv) {
 
     // Correlate all orbitals by default (matching Block2's O2 benchmark);
     // pass a frozen-core count (e.g., 2 for O 1s) via argv[1] if desired.
-    const std::size_t frozen =
-        (argc > 1 && std::string_view(argv[1]) != "mpi")
-            ? static_cast<std::size_t>(std::atoi(argv[1]))
-            : 0UZ;
     NEVPT2Options sc_opts;
     sc_opts.variant = NEVPT2Variant::kSC;
     sc_opts.extra_frozen = frozen;
@@ -120,4 +128,20 @@ int main(int argc, char** argv) {
   context.Close();
   runtime.Shutdown();
   return status;
+}
+
+}  // namespace autoqc
+
+int main(int argc, char** argv) {
+  try {
+    return autoqc::RunICMROxygen(argc, argv);
+  } catch (const std::exception& error) {
+    const std::array<std::string_view, 2> parts{error.what(), "\n"};
+    for (const auto part : parts) {
+      if (autoqc::msg::write(stderr, part) != part.size()) {
+        break;
+      }
+    }
+    return 1;
+  }
 }

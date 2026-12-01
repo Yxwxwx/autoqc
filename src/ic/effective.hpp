@@ -26,6 +26,7 @@ struct ICEffectiveOptions {
   ICEffectiveMode mode = ICEffectiveMode::kHermitian;
   double imaginary_warning_tolerance = 1e-10;
   double imaginary_failure_tolerance = 1e-6;
+  // Absolute overlap defect and relative eigenpair residual limit.
   double biorthogonality_tolerance = 1e-8;
 
   void Validate() const {
@@ -54,7 +55,7 @@ struct ICEffectiveReport {
 // left_vectors == right_vectors == unitary eigenvectors U.
 // In NonHermitian mode, complex eigenvalues are sorted by real part ascending,
 // energies = Re(eigenvalues), and (left_vectors, right_vectors) are scaled to
-// satisfy L† R = I when distinct eigenvalues allow biorthogonalization.
+// satisfy L† R = I. An invalid eigensystem is rejected before writing outputs.
 template <LapackScalar T>
 ICEffectiveReport SolveEffectiveHamiltonianInto(
     NDArray<const T, 2> heff_raw, NDArray<double, 1> energies,
@@ -146,6 +147,15 @@ ICEffectiveReport SolveEffectiveHamiltonianInto(
 
   // Non-Hermitian Bloch mode via LapackZgeev.
   using Z = std::complex<double>;
+  ArrayRequire(
+      complex_eigenvalues.Size() == 0 || complex_eigenvalues.Size() == n,
+      ArrayErrorCode::kShape);
+  for (const auto shape : {hermitian_vectors.shape(), left_vectors.shape(),
+                           right_vectors.shape()}) {
+    ArrayRequire(
+        shape[0] == 0 || shape[1] == 0 || (shape[0] == n && shape[1] == n),
+        ArrayErrorCode::kShape);
+  }
   const auto nn = ArrayMultiply(n, n);
   auto a_buf = AllocateSolverBuffer<Z>(allocator, nn);
   auto vl_buf = AllocateSolverBuffer<Z>(allocator, nn);
@@ -167,8 +177,10 @@ ICEffectiveReport SolveEffectiveHamiltonianInto(
 
   // Sort eigenvalues by ascending real part (tie-break by imaginary part).
   auto order = AllocateSolverBuffer<std::size_t>(allocator, n);
-  for (std::size_t i = 0; i < n; ++i)
+  for (std::size_t i = 0; i < n; ++i) {
+    ArrayRequire(SolverFinite(w_buf.Data()[i]), ArrayErrorCode::kNumeric);
     order.Data()[i] = i;
+  }
   std::ranges::sort(order.Span(), [&](std::size_t a, std::size_t b) {
     const auto wa = w_buf.Data()[a], wb = w_buf.Data()[b];
     return wa.real() != wb.real() ? wa.real() < wb.real()
@@ -182,14 +194,8 @@ ICEffectiveReport SolveEffectiveHamiltonianInto(
   for (std::size_t k = 0; k < n; ++k) {
     const auto src = order.Data()[k];
     const Z eig = w_buf.Data()[src];
-    ArrayRequire(SolverFinite(eig), ArrayErrorCode::kNumeric);
     report.max_imaginary_eigenvalue =
         std::max(report.max_imaginary_eigenvalue, std::abs(eig.imag()));
-    energies.At({k}) = eig.real();
-    if (complex_eigenvalues.Size()) {
-      ArrayRequire(complex_eigenvalues.Size() == n, ArrayErrorCode::kShape);
-      complex_eigenvalues.At({k}) = eig;
-    }
     for (std::size_t i = 0; i < n; ++i) {
       vl.At({i, k}) = vl_buf.Data()[i + src * n];
       vr.At({i, k}) = vr_buf.Data()[i + src * n];
@@ -219,16 +225,16 @@ ICEffectiveReport SolveEffectiveHamiltonianInto(
       inv_gh_buf.Data()[i + j * n] = (i == j) ? Z{1., 0.} : Z{};
     }
   }
-  if (LapackSolve(static_cast<int>(n), static_cast<int>(n), gh_buf.Data(),
-                  inv_gh_buf.Data(), pivots.Data()) == 0) {
-    auto vl_new_buf = AllocateSolverBuffer<Z>(allocator, nn);
-    const NDArray<Z, 2> vl_new(vl_new_buf.Span(), {n, n});
-    // inv_gh_buf is column-major (i + j*n).
-    const NDArray<const Z, 2> inv_gh(inv_gh_buf.Span(), {n, n},
-                                     {1, static_cast<std::ptrdiff_t>(n)});
-    MatmulInto(vl.AsConst(), inv_gh, vl_new);
-    CopyInto(vl_new.AsConst(), vl);
-  }
+  ArrayRequire(
+      LapackSolve(static_cast<int>(n), static_cast<int>(n), gh_buf.Data(),
+                  inv_gh_buf.Data(), pivots.Data()) == 0,
+      ArrayErrorCode::kNumeric);
+  const NDArray<Z, 2> vl_new(a_buf.Span(), {n, n});
+  // inv_gh_buf is column-major (i + j*n).
+  const NDArray<const Z, 2> inv_gh(inv_gh_buf.Span(), {n, n},
+                                   {1, static_cast<std::ptrdiff_t>(n)});
+  MatmulInto(vl.AsConst(), inv_gh, vl_new);
+  CopyInto(vl_new.AsConst(), vl);
 
   // Measure biorthogonality defect ||vl† * vr - I||_max and left/right
   // residuals.
@@ -236,8 +242,10 @@ ICEffectiveReport SolveEffectiveHamiltonianInto(
   double bio_defect = 0.;
   for (std::size_t i = 0; i < n; ++i) {
     for (std::size_t j = 0; j < n; ++j) {
-      bio_defect = std::max(bio_defect,
-                            std::abs(gram.At({i, j}) - (i == j ? Z{1.} : Z{})));
+      const double defect = std::abs(gram.At({i, j}) - (i == j ? Z{1.} : Z{}));
+      ArrayRequire(defect <= options.biorthogonality_tolerance,
+                   ArrayErrorCode::kNumeric);
+      bio_defect = std::max(bio_defect, defect);
     }
   }
   report.biorthogonality_defect = bio_defect;
@@ -257,21 +265,27 @@ ICEffectiveReport SolveEffectiveHamiltonianInto(
   }
   report.right_residual = std::sqrt(r_res_sq);
   report.left_residual = std::sqrt(l_res_sq);
+  const double residual_limit =
+      options.biorthogonality_tolerance * Norm(heff_raw);
+  ArrayRequire(std::isfinite(residual_limit) &&
+                   report.right_residual <= residual_limit &&
+                   report.left_residual <= residual_limit,
+               ArrayErrorCode::kNumeric);
 
+  for (std::size_t k = 0; k < n; ++k) {
+    const Z eig = w_buf.Data()[order.Data()[k]];
+    energies.At({k}) = eig.real();
+    if (complex_eigenvalues.Size()) {
+      complex_eigenvalues.At({k}) = eig;
+    }
+  }
   if (left_vectors.Size()) {
-    ArrayRequire(left_vectors.shape()[0] == n && left_vectors.shape()[1] == n,
-                 ArrayErrorCode::kShape);
     CopyInto(vl.AsConst(), left_vectors);
   }
   if (right_vectors.Size()) {
-    ArrayRequire(right_vectors.shape()[0] == n && right_vectors.shape()[1] == n,
-                 ArrayErrorCode::kShape);
     CopyInto(vr.AsConst(), right_vectors);
   }
   if (hermitian_vectors.Size()) {
-    ArrayRequire(
-        hermitian_vectors.shape()[0] == n && hermitian_vectors.shape()[1] == n,
-        ArrayErrorCode::kShape);
     for (std::size_t i = 0; i < n; ++i) {
       for (std::size_t j = 0; j < n; ++j) {
         if constexpr (std::is_same_v<T, double>) {

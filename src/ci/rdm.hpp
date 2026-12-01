@@ -22,14 +22,15 @@ namespace autoqc {
 
 // Exact binomial coefficient C(n, k) for particle colex indexing (0 if n < k).
 constexpr std::size_t CIParticleCombination(std::size_t n, std::size_t k) {
-  if (k > n) return 0;
-  if (k == 0 || k == n) return 1;
-  const std::size_t m = std::min(k, n - k);
-  std::size_t res = 1;
-  for (std::size_t i = 1; i <= m; ++i) {
-    res = res * (n - m + i) / i;
+  if (k > n) {
+    return 0;
   }
-  return res;
+  const std::size_t m = std::min(k, n - k);
+  std::size_t result = 1;
+  for (std::size_t i = 1; i <= m; ++i) {
+    result = result * (n - m + i) / i;
+  }
+  return result;
 }
 
 // Packed colex Gram matrix of degree k in [1, 4]:
@@ -137,9 +138,10 @@ void CIPackedRDMInto(std::size_t modes, std::size_t electrons,
     if (!owns) {
       return;
     }
-    direct_output = output.IsContiguous() && !output.IsConjugated() &&
-                    output.strides()[1] == 1 &&
-                    output.strides()[0] == static_cast<std::ptrdiff_t>(channels);
+    direct_output =
+        output.IsContiguous() && !output.IsConjugated() &&
+        output.strides()[1] == 1 &&
+        output.strides()[0] == static_cast<std::ptrdiff_t>(channels);
     if (direct_output) {
       FillInto(output, T{});
       gram_target = output;
@@ -200,7 +202,9 @@ void CIPackedRDMInto(std::size_t modes, std::size_t electrons,
 // Convenience wrapper for full spinor/spin-orbital determinant vectors in
 // CIDeterminantSpace(modes, electrons) order. Distributes determinant emission
 // evenly across MPI ranks when context != nullptr and Size() > 1, and reduces
-// onto `root` (optionally broadcasting to all ranks if broadcast == true).
+// onto `root`. For an MPI broadcast each rank supplies an unconjugated,
+// contiguous output of the same shape. The output must not overlap either
+// input.
 template <std::size_t degree, LapackScalar T>
 void CIPackedRDMFromDeterminantsInto(std::size_t modes, std::size_t electrons,
                                      NDArray<const T, 1> bra,
@@ -210,36 +214,66 @@ void CIPackedRDMFromDeterminantsInto(std::size_t modes, std::size_t electrons,
                                      int root = 0, bool broadcast = false,
                                      std::size_t page_rows = 256) {
   static_assert(degree >= 1 && degree <= 4);
+  using Word = CIDeterminantSpace::Word;
   const bool mpi = context && context->Size() > 1;
-  const bool owns = !mpi || context->Rank() == root;
-  const CIDeterminantSpace space(modes, electrons, allocator, kMaxAllocation);
-  const auto dim = space.Dimension();
-  ArrayRequire(bra.Size() == dim && ket.Size() == dim, ArrayErrorCode::kShape);
-  const bool share = bra.data() == ket.data() && bra.Size() == ket.Size() &&
+  const bool owns = !context || context->Rank() == root;
+  const auto phase = [&](auto&& work) {
+    if (mpi) {
+      context->Validate(work);
+    } else {
+      work();
+    }
+  };
+  std::optional<CIDeterminantSpace> space;
+  Buffer<Word> occupation;
+  phase([&] {
+    ArrayRequire(!context || (root >= 0 && root < context->Size()),
+                 ArrayErrorCode::kLayout);
+    if (owns || (mpi && broadcast)) {
+      const auto channels =
+          degree <= modes ? CIDeterminantSpace::Dimension(modes, degree) : 0UZ;
+      ArrayRequire(
+          std::ranges::equal(output.shape(), std::array{channels, channels}),
+          ArrayErrorCode::kShape);
+      ArrayCheckOutput(output, bra, ket);
+      if (mpi && broadcast) {
+        ArrayRequire(output.IsContiguous() && !output.IsConjugated(),
+                     ArrayErrorCode::kLayout);
+      }
+    }
+    space.emplace(modes, electrons, allocator, kMaxAllocation);
+    ArrayRequire(
+        bra.Size() == space->Dimension() && ket.Size() == space->Dimension(),
+        ArrayErrorCode::kShape);
+    occupation =
+        AllocateSolverBuffer<Word>(allocator, CIDeterminantSpace::Words(modes));
+  });
+  const bool share = bra.data() == ket.data() &&
                      bra.strides()[0] == ket.strides()[0] &&
                      bra.IsConjugated() == ket.IsConjugated();
   const auto n_ranks = mpi ? static_cast<std::size_t>(context->Size()) : 1UZ;
   const auto my_rank = mpi ? static_cast<std::size_t>(context->Rank()) : 0UZ;
-  const auto row_begin = (dim * my_rank) / n_ranks;
-  const auto row_end = (dim * (my_rank + 1)) / n_ranks;
-  const auto words = CIDeterminantSpace::Words(modes);
-  auto occ_buf = AllocateSolverBuffer<CIDeterminantSpace::Word>(allocator, words);
+  const auto dim = space->Dimension();
+  const auto first_row = [&](std::size_t rank) {
+    return (dim / n_ranks) * rank + (dim % n_ranks) * rank / n_ranks;
+  };
+  const auto row_begin = first_row(my_rank);
+  const auto row_end = first_row(my_rank + 1);
   const auto emit = [&](bool left, auto&& use) {
     const auto amplitudes = left ? bra : ket;
-    auto bits = occ_buf.Span();
+    const auto bits = occupation.Span();
     for (std::size_t row = row_begin; row < row_end; ++row) {
-      const T amp = amplitudes.At({row});
-      if (amp == T{}) continue;
-      space.UnrankInto(row, bits);
-      use(bits, amp);
+      const T amplitude = amplitudes.At({row});
+      if (amplitude != T{}) {
+        space->UnrankInto(row, bits);
+        use(bits, amplitude);
+      }
     }
   };
   const auto target = owns ? output : NDArray<T, 2>{};
-  CIPackedRDMInto<degree>(
-      modes, electrons, page_rows, share, allocator, context, root, emit,
-      [](auto&& work) { work(); }, target);
-  if (mpi && broadcast && output.Size() > 0) {
-    ArrayRequire(output.IsContiguous(), ArrayErrorCode::kLayout);
+  CIPackedRDMInto<degree>(modes, electrons, page_rows, share, allocator,
+                          context, root, emit, phase, target);
+  if (mpi && broadcast) {
     context->Broadcast(std::span<T>(output.data(), output.Size()), root);
   }
 }
@@ -307,8 +341,7 @@ void CIRawHighRDMInto(std::size_t modes, std::size_t electrons,
   });
 
   const auto gram_view =
-      owns ? NDArray<T, 2>(gram.Span(), {channels, channels})
-           : NDArray<T, 2>{};
+      owns ? NDArray<T, 2>(gram.Span(), {channels, channels}) : NDArray<T, 2>{};
   CIPackedRDMInto<degree>(modes, electrons, page_rows, share, allocator,
                           context, root, std::forward<Emit>(emit), phase,
                           gram_view);
@@ -336,7 +369,8 @@ void CIRawHighRDMInto(std::size_t modes, std::size_t electrons,
 //   Gamma_k[p_1,...,p_k, q_1,...,q_k] = <bra | e_{p_1 q_1,...,p_k q_k} | ket>,
 // using the exact universal recurrence
 //   e_{p_1 q_1,...,p_k q_k} = e_{p_1 q_1,...,p_{k-1} q_{k-1}} E_{p_k q_k}
-//     - sum_{j=1}^{k-1} delta_{q_j, p_k} e_{p_1 q_1,...,p_j q_k,...,p_{k-1} q_{k-1}}.
+//     - sum_{j=1}^{k-1} delta_{q_j, p_k} e_{p_1 q_1,...,p_j q_k,...,p_{k-1}
+//     q_{k-1}}.
 template <LapackScalar T>
 void CISpinFreeMoment2ToCanonicalInto(NDArray<const T, 2> g1,
                                       NDArray<const T, 4> m2,
@@ -403,7 +437,8 @@ void CISpinFreeMoment3ToCanonicalInto(NDArray<const T, 4> g2,
 }
 
 // Updates g4 in-place when g4 initially holds M_4 in canonical axis order:
-//   g4_in[p1, p2, p3, p4, q1, q2, q3, q4] = M_4[p1, q1, p2, q2, p3, q3, p4, q4].
+//   g4_in[p1, p2, p3, p4, q1, q2, q3, q4] = M_4[p1, q1, p2, q2, p3, q3, p4,
+//   q4].
 template <LapackScalar T>
 void CISpinFreeMoment4ToCanonicalInPlace(NDArray<const T, 6> g3,
                                          NDArray<const T, 4> m2,
@@ -478,10 +513,18 @@ struct CISpinFreeRDMOutputs {
   NDArray<T, 8> rdm4{};
 
   std::size_t MaxDegree() const {
-    if (rdm4.Size()) return 4;
-    if (rdm3.Size()) return 3;
-    if (rdm2.Size()) return 2;
-    if (rdm1.Size()) return 1;
+    if (rdm4.Size()) {
+      return 4;
+    }
+    if (rdm3.Size()) {
+      return 3;
+    }
+    if (rdm2.Size()) {
+      return 2;
+    }
+    if (rdm1.Size()) {
+      return 1;
+    }
     return 0;
   }
 };
@@ -505,15 +548,27 @@ void CISpinFreeCanonicalRDMsFromCSFInto(
   const auto max_degree =
       context && context->Size() > 1 ? max_degree_hint : requested;
   const auto clear_outputs = [&] {
-    if (!owns) return;
-    if (outputs.rdm1.Size()) FillInto(outputs.rdm1, T{});
-    if (outputs.rdm2.Size()) FillInto(outputs.rdm2, T{});
-    if (outputs.rdm3.Size()) FillInto(outputs.rdm3, T{});
-    if (outputs.rdm4.Size()) FillInto(outputs.rdm4, T{});
+    if (!owns) {
+      return;
+    }
+    if (outputs.rdm1.Size()) {
+      FillInto(outputs.rdm1, T{});
+    }
+    if (outputs.rdm2.Size()) {
+      FillInto(outputs.rdm2, T{});
+    }
+    if (outputs.rdm3.Size()) {
+      FillInto(outputs.rdm3, T{});
+    }
+    if (outputs.rdm4.Size()) {
+      FillInto(outputs.rdm4, T{});
+    }
   };
   if (owns) {
     const auto check_shape = [&](const auto& arr) {
-      if (!arr.Size()) return;
+      if (!arr.Size()) {
+        return;
+      }
       ArrayRequire(std::ranges::all_of(arr.shape(),
                                        [&](auto d) { return d == orbitals; }),
                    ArrayErrorCode::kShape);
@@ -541,8 +596,8 @@ void CISpinFreeCanonicalRDMsFromCSFInto(
     ArrayRequire(Group::kIrrepCount == 1, ArrayErrorCode::kLayout);
     if (orbitals <= default_labels.size()) {
       default_labels.fill(Group::kIdentity);
-      active_labels = std::span<const std::uint16_t>(default_labels)
-                          .first(orbitals);
+      active_labels =
+          std::span<const std::uint16_t>(default_labels).first(orbitals);
     } else {
       owned_labels = AllocateSolverBuffer<std::uint16_t>(allocator, orbitals);
       std::ranges::fill(owned_labels.Span(), Group::kIdentity);
@@ -585,11 +640,11 @@ void CISpinFreeCanonicalRDMsFromCSFInto(
     context->Sum(full_bra_buf.Span());
     full_bra = NDArray<const T, 1>(full_bra_buf.Span(), {bra_dim});
 
-    const bool same_vec =
-        bra_irrep == ket_irrep && first_bra == first_ket &&
-        bra.data() == ket.data() && bra.Size() == ket.Size() &&
-        bra.strides()[0] == ket.strides()[0] &&
-        bra.IsConjugated() == ket.IsConjugated();
+    const bool same_vec = bra_irrep == ket_irrep && first_bra == first_ket &&
+                          bra.data() == ket.data() &&
+                          bra.Size() == ket.Size() &&
+                          bra.strides()[0] == ket.strides()[0] &&
+                          bra.IsConjugated() == ket.IsConjugated();
     if (same_vec) {
       full_ket = full_bra;
     } else {
@@ -607,11 +662,11 @@ void CISpinFreeCanonicalRDMsFromCSFInto(
                  ArrayErrorCode::kShape);
   }
 
-  const bool same_state =
-      bra_irrep == ket_irrep && full_bra.data() == full_ket.data() &&
-      full_bra.Size() == full_ket.Size() &&
-      full_bra.strides()[0] == full_ket.strides()[0] &&
-      full_bra.IsConjugated() == full_ket.IsConjugated();
+  const bool same_state = bra_irrep == ket_irrep &&
+                          full_bra.data() == full_ket.data() &&
+                          full_bra.Size() == full_ket.Size() &&
+                          full_bra.strides()[0] == full_ket.strides()[0] &&
+                          full_bra.IsConjugated() == full_ket.IsConjugated();
 
   const auto pairs = ArrayMultiply(orbitals, orbitals);
   using Pair = std::array<std::size_t, 2>;
@@ -644,25 +699,30 @@ void CISpinFreeCanonicalRDMsFromCSFInto(
       }
     }
     const auto src_dim = spaces[src_irrep]->Dimension();
-    const std::size_t n_ranks =
-        context && context->Size() > 1 ? static_cast<std::size_t>(context->Size()) : 1UZ;
-    const std::size_t my_rank =
-        context && context->Size() > 1 ? static_cast<std::size_t>(context->Rank()) : 0UZ;
+    const std::size_t n_ranks = context && context->Size() > 1
+                                    ? static_cast<std::size_t>(context->Size())
+                                    : 1UZ;
+    const std::size_t my_rank = context && context->Size() > 1
+                                    ? static_cast<std::size_t>(context->Rank())
+                                    : 0UZ;
     const auto row_begin = (src_dim * my_rank) / n_ranks;
     const auto row_end = (src_dim * (my_rank + 1)) / n_ranks;
     for (std::uint16_t g = 0; g < Group::kIrrepCount; ++g) {
       const auto n_ch = sec.ch_offsets[g + 1] - sec.ch_offsets[g];
       const auto dst_dim = spaces[g]->Dimension();
-      if (!n_ch || !dst_dim) continue;
+      if (!n_ch || !dst_dim) {
+        continue;
+      }
       sec.panels[g] =
           AllocateSolverBuffer<T>(allocator, ArrayMultiply(dst_dim, n_ch));
       std::ranges::fill(sec.panels[g].Span(), T{});
-      const auto ch_span =
-          sec.channels.Span().subspan(sec.ch_offsets[g], n_ch);
+      const auto ch_span = sec.channels.Span().subspan(sec.ch_offsets[g], n_ch);
       auto* out = sec.panels[g].Data();
       for (std::size_t r = row_begin; r < row_end; ++r) {
         const T amp = state.At({r});
-        if (amp == T{}) continue;
+        if (amp == T{}) {
+          continue;
+        }
         spaces[src_irrep]->ForGenerators(
             r, ch_span, *spaces[g],
             [&](std::size_t ch, std::size_t mid, double w) {
@@ -718,19 +778,26 @@ void CISpinFreeCanonicalRDMsFromCSFInto(
   const auto n4 = ArrayMultiply(pairs, pairs);
   Buffer<T> m2_buf = AllocateSolverBuffer<T>(allocator, n4);
   std::ranges::fill(m2_buf.Span(), T{});
-  const NDArray<T, 4> m2(m2_buf.Span(), {orbitals, orbitals, orbitals, orbitals});
+  const NDArray<T, 4> m2(m2_buf.Span(),
+                         {orbitals, orbitals, orbitals, orbitals});
   if (electrons >= 2 || max_degree >= 2) {
-    for (std::uint16_t g1_irrep = 0; g1_irrep < Group::kIrrepCount; ++g1_irrep) {
+    for (std::uint16_t g1_irrep = 0; g1_irrep < Group::kIrrepCount;
+         ++g1_irrep) {
       const auto dim1 = spaces[g1_irrep]->Dimension();
       const auto n_b =
           v1_bra.ch_offsets[g1_irrep + 1] - v1_bra.ch_offsets[g1_irrep];
       const auto n_k =
           v1_ket.ch_offsets[g1_irrep + 1] - v1_ket.ch_offsets[g1_irrep];
-      if (!dim1 || !n_b || !n_k) continue;
-      auto block_buf = AllocateSolverBuffer<T>(allocator, ArrayMultiply(n_b, n_k));
+      if (!dim1 || !n_b || !n_k) {
+        continue;
+      }
+      auto block_buf =
+          AllocateSolverBuffer<T>(allocator, ArrayMultiply(n_b, n_k));
       const NDArray<T, 2> block(block_buf.Span(), {n_b, n_k});
-      const NDArray<const T, 2> left(v1_bra.panels[g1_irrep].Span(), {dim1, n_b});
-      const NDArray<const T, 2> right(v1_ket.panels[g1_irrep].Span(), {dim1, n_k});
+      const NDArray<const T, 2> left(v1_bra.panels[g1_irrep].Span(),
+                                     {dim1, n_b});
+      const NDArray<const T, 2> right(v1_ket.panels[g1_irrep].Span(),
+                                      {dim1, n_k});
       MatmulInto(left.Adjoint(), right, block);
       const auto b_ch =
           v1_bra.channels.Span().subspan(v1_bra.ch_offsets[g1_irrep], n_b);
@@ -766,7 +833,8 @@ void CISpinFreeCanonicalRDMsFromCSFInto(
   // Two-step channel metadata for V2[g2]: tuples (a, b, g1, ch1) with
   // E_{ab} mapping V1[g1][:, ch1] into spaces[g2].
   struct Step2Channel {
-    std::uint16_t p1, q1, p2, q2;  // For bra: E_{q2 p2} E_{q1 p1}|bra>; For ket: E_{p1 q1} E_{p2 q2}|ket>
+    std::uint16_t p1, q1, p2, q2;  // For bra: E_{q2 p2} E_{q1 p1}|bra>; For
+                                   // ket: E_{p1 q1} E_{p2 q2}|ket>
     std::uint16_t g1;
     std::uint32_t step_ch;
     std::uint32_t v1_ch;
@@ -805,10 +873,14 @@ void CISpinFreeCanonicalRDMsFromCSFInto(
     std::array<std::size_t, Group::kIrrepCount> counts{};
     for (std::uint16_t g1_ir = 0; g1_ir < Group::kIrrepCount; ++g1_ir) {
       const auto n_v1 = v1.ch_offsets[g1_ir + 1] - v1.ch_offsets[g1_ir];
-      if (!n_v1 || !spaces[g1_ir]->Dimension()) continue;
+      if (!n_v1 || !spaces[g1_ir]->Dimension()) {
+        continue;
+      }
       for (std::uint16_t h = 0; h < Group::kIrrepCount; ++h) {
         const auto n_step = h_offsets[h + 1] - h_offsets[h];
-        if (!n_step) continue;
+        if (!n_step) {
+          continue;
+        }
         const auto g2_ir = Abelian::Product(g1_ir, h);
         counts[g2_ir] += n_step * n_v1;
       }
@@ -819,11 +891,15 @@ void CISpinFreeCanonicalRDMsFromCSFInto(
     auto cur = plan.offsets;
     for (std::uint16_t g1_ir = 0; g1_ir < Group::kIrrepCount; ++g1_ir) {
       const auto n_v1 = v1.ch_offsets[g1_ir + 1] - v1.ch_offsets[g1_ir];
-      if (!n_v1 || !spaces[g1_ir]->Dimension()) continue;
+      if (!n_v1 || !spaces[g1_ir]->Dimension()) {
+        continue;
+      }
       const auto v1_ch = v1.channels.Span().subspan(v1.ch_offsets[g1_ir], n_v1);
       for (std::uint16_t h = 0; h < Group::kIrrepCount; ++h) {
         const auto n_step = h_offsets[h + 1] - h_offsets[h];
-        if (!n_step) continue;
+        if (!n_step) {
+          continue;
+        }
         const auto g2_ir = Abelian::Product(g1_ir, h);
         plan.pair_base[g2_ir][g1_ir] = cur[g2_ir] - plan.offsets[g2_ir];
         const auto step_span = h_pairs.Span().subspan(h_offsets[h], n_step);
@@ -832,18 +908,25 @@ void CISpinFreeCanonicalRDMsFromCSFInto(
           for (std::size_t vc = 0; vc < n_v1; ++vc) {
             const auto [c, d] = v1_ch[vc];
             if (is_bra) {
-              // E_{a b} E_{c d} |bra> = (E_{d c} E_{b a})† |bra> -> (p1,q1)=(d,c), (p2,q2)=(b,a)
+              // E_{a b} E_{c d} |bra> = (E_{d c} E_{b a})† |bra> ->
+              // (p1,q1)=(d,c), (p2,q2)=(b,a)
               plan.channels.Data()[cur[g2_ir]++] = {
-                  static_cast<std::uint16_t>(d), static_cast<std::uint16_t>(c),
-                  static_cast<std::uint16_t>(b), static_cast<std::uint16_t>(a),
-                  g1_ir, static_cast<std::uint32_t>(sc),
+                  static_cast<std::uint16_t>(d),
+                  static_cast<std::uint16_t>(c),
+                  static_cast<std::uint16_t>(b),
+                  static_cast<std::uint16_t>(a),
+                  g1_ir,
+                  static_cast<std::uint32_t>(sc),
                   static_cast<std::uint32_t>(vc)};
             } else {
               // E_{a b} E_{c d} |ket> -> (p3,q3)=(a,b), (p4,q4)=(c,d)
               plan.channels.Data()[cur[g2_ir]++] = {
-                  static_cast<std::uint16_t>(a), static_cast<std::uint16_t>(b),
-                  static_cast<std::uint16_t>(c), static_cast<std::uint16_t>(d),
-                  g1_ir, static_cast<std::uint32_t>(sc),
+                  static_cast<std::uint16_t>(a),
+                  static_cast<std::uint16_t>(b),
+                  static_cast<std::uint16_t>(c),
+                  static_cast<std::uint16_t>(d),
+                  g1_ir,
+                  static_cast<std::uint32_t>(sc),
                   static_cast<std::uint32_t>(vc)};
             }
           }
@@ -868,11 +951,15 @@ void CISpinFreeCanonicalRDMsFromCSFInto(
     std::ranges::fill(panel.first(rows * n_cols), T{});
     for (std::uint16_t g1_ir = 0; g1_ir < Group::kIrrepCount; ++g1_ir) {
       const auto n_v1 = v1.ch_offsets[g1_ir + 1] - v1.ch_offsets[g1_ir];
-      if (!n_v1 || !spaces[g1_ir]->Dimension()) continue;
+      if (!n_v1 || !spaces[g1_ir]->Dimension()) {
+        continue;
+      }
       // Find h such that g1_ir * h == g2_ir -> h = Dual(g1_ir) * g2_ir.
       const auto h = Abelian::Product(Group::Dual(g1_ir), g2_ir);
       const auto n_step = h_offsets[h + 1] - h_offsets[h];
-      if (!n_step) continue;
+      if (!n_step) {
+        continue;
+      }
       const auto step_span = h_pairs.Span().subspan(h_offsets[h], n_step);
       const auto base_col = plan.pair_base[g2_ir][g1_ir];
       const auto* v1_data = v1.panels[g1_ir].Data();
@@ -896,33 +983,36 @@ void CISpinFreeCanonicalRDMsFromCSFInto(
   const auto n6 = ArrayMultiply(n4, pairs);
   Buffer<T> m3_buf = AllocateSolverBuffer<T>(allocator, n6);
   std::ranges::fill(m3_buf.Span(), T{});
-  const NDArray<T, 6> m3(
-      m3_buf.Span(),
-      {orbitals, orbitals, orbitals, orbitals, orbitals, orbitals});
+  const NDArray<T, 6> m3(m3_buf.Span(), {orbitals, orbitals, orbitals, orbitals,
+                                         orbitals, orbitals});
 
   constexpr std::size_t kPageRows = 64;
-  const std::size_t n_ranks =
-      context && context->Size() > 1 ? static_cast<std::size_t>(context->Size()) : 1UZ;
-  const std::size_t my_rank =
-      context && context->Size() > 1 ? static_cast<std::size_t>(context->Rank()) : 0UZ;
+  const std::size_t n_ranks = context && context->Size() > 1
+                                  ? static_cast<std::size_t>(context->Size())
+                                  : 1UZ;
+  const std::size_t my_rank = context && context->Size() > 1
+                                  ? static_cast<std::size_t>(context->Rank())
+                                  : 0UZ;
 
   std::size_t max_cols_b = 0, max_cols_k = 0;
   for (std::uint16_t g2 = 0; g2 < Group::kIrrepCount; ++g2) {
-    if (!spaces[g2]->Dimension()) continue;
+    if (!spaces[g2]->Dimension()) {
+      continue;
+    }
     max_cols_b =
         std::max(max_cols_b, plan_bra.offsets[g2 + 1] - plan_bra.offsets[g2]);
     if (plan_ket_opt) {
-      max_cols_k = std::max(
-          max_cols_k, plan_ket_opt->offsets[g2 + 1] - plan_ket_opt->offsets[g2]);
+      max_cols_k = std::max(max_cols_k, plan_ket_opt->offsets[g2 + 1] -
+                                            plan_ket_opt->offsets[g2]);
     }
   }
   const bool need_ket_panel = max_degree >= 4 && !same_state;
   Buffer<T> p2_bra_buf =
       AllocateSolverBuffer<T>(allocator, ArrayMultiply(kPageRows, max_cols_b));
   Buffer<T> p2_ket_buf =
-      need_ket_panel
-          ? AllocateSolverBuffer<T>(allocator, ArrayMultiply(kPageRows, max_cols_k))
-          : Buffer<T>{};
+      need_ket_panel ? AllocateSolverBuffer<T>(
+                           allocator, ArrayMultiply(kPageRows, max_cols_k))
+                     : Buffer<T>{};
 
   // Compute M_3 (and M_4 if max_degree == 4) page-by-page across MPI ranks.
   constexpr std::size_t kTileColsB = 256;
@@ -931,21 +1021,26 @@ void CISpinFreeCanonicalRDMsFromCSFInto(
     gram4_tile = AllocateSolverBuffer<T>(
         allocator, ArrayMultiply(std::min(kTileColsB, max_cols_b), max_cols_k));
   }
-  // On non-root MPI ranks, if max_degree == 4, we reduce tile-by-tile or per-g2!
-  // Let's reduce M_4 per (g2, col_b_tile) via ReduceSum to root so non-root ranks
-  // NEVER allocate an n_A^8 buffer!
-  Buffer<T> gram3_buf = AllocateSolverBuffer<T>(
-      allocator, ArrayMultiply(max_cols_b, pairs));
+  // On non-root MPI ranks, if max_degree == 4, we reduce tile-by-tile or
+  // per-g2! Let's reduce M_4 per (g2, col_b_tile) via ReduceSum to root so
+  // non-root ranks NEVER allocate an n_A^8 buffer!
+  Buffer<T> gram3_buf =
+      AllocateSolverBuffer<T>(allocator, ArrayMultiply(max_cols_b, pairs));
 
   for (std::uint16_t g2 = 0; g2 < Group::kIrrepCount; ++g2) {
     const auto dim2 = spaces[g2]->Dimension();
     const auto n_b = plan_bra.offsets[g2 + 1] - plan_bra.offsets[g2];
-    if (!dim2 || !n_b) continue;
+    if (!dim2 || !n_b) {
+      continue;
+    }
     const auto n_k1 = v1_ket.ch_offsets[g2 + 1] - v1_ket.ch_offsets[g2];
     const auto n_k2 =
-        plan_ket_opt ? (plan_ket_opt->offsets[g2 + 1] - plan_ket_opt->offsets[g2])
-                     : 0UZ;
-    if (!n_k1 && (max_degree < 4 || !n_k2)) continue;
+        plan_ket_opt
+            ? (plan_ket_opt->offsets[g2 + 1] - plan_ket_opt->offsets[g2])
+            : 0UZ;
+    if (!n_k1 && (max_degree < 4 || !n_k2)) {
+      continue;
+    }
 
     if (n_k1) {
       std::ranges::fill(gram3_buf.Span().first(n_b * n_k1), T{});
@@ -960,8 +1055,8 @@ void CISpinFreeCanonicalRDMsFromCSFInto(
         const auto rows = end - first;
         fill_p2_page(g2, first, end, v1_bra, plan_bra, p2_bra_buf.Span());
         if (n_k1) {
-          const NDArray<const T, 2> left(
-              p2_bra_buf.Span().first(rows * n_b), {rows, n_b});
+          const NDArray<const T, 2> left(p2_bra_buf.Span().first(rows * n_b),
+                                         {rows, n_b});
           const NDArray<const T, 2> right(
               v1_ket.panels[g2].Span().subspan(first * n_k1, rows * n_k1),
               {rows, n_k1});
@@ -985,8 +1080,8 @@ void CISpinFreeCanonicalRDMsFromCSFInto(
           const auto rows = end - first;
           fill_p2_page(g2, first, end, v1_bra, plan_bra, p2_bra_buf.Span());
           if (cb0 == 0 && n_k1) {
-            const NDArray<const T, 2> left(
-                p2_bra_buf.Span().first(rows * n_b), {rows, n_b});
+            const NDArray<const T, 2> left(p2_bra_buf.Span().first(rows * n_b),
+                                           {rows, n_b});
             const NDArray<const T, 2> right(
                 v1_ket.panels[g2].Span().subspan(first * n_k1, rows * n_k1),
                 {rows, n_k1});
@@ -1002,10 +1097,10 @@ void CISpinFreeCanonicalRDMsFromCSFInto(
           }
           const NDArray<const T, 2> full_left(
               p2_bra_buf.Span().first(rows * n_b), {rows, n_b});
-          const auto left_slice = full_left.SliceAxis(
-              1, NDArraySlice::Range(cb0, cb0 + cb_len));
-          const NDArray<const T, 2> right_p2(
-              ket_span.first(rows * n_k2), {rows, n_k2});
+          const auto left_slice =
+              full_left.SliceAxis(1, NDArraySlice::Range(cb0, cb0 + cb_len));
+          const NDArray<const T, 2> right_p2(ket_span.first(rows * n_k2),
+                                             {rows, n_k2});
           MatmulInto(left_slice.Adjoint(), right_p2, g4_block, {}, T{1}, T{1});
         }
 
@@ -1013,8 +1108,8 @@ void CISpinFreeCanonicalRDMsFromCSFInto(
           context->Sum(tile_span);
         }
         if (owns && outputs.rdm4.Size() && electrons >= 4) {
-          const auto b_ch =
-              plan_bra.channels.Span().subspan(plan_bra.offsets[g2] + cb0, cb_len);
+          const auto b_ch = plan_bra.channels.Span().subspan(
+              plan_bra.offsets[g2] + cb0, cb_len);
           const auto k_ch = plan_ket_opt->channels.Span().subspan(
               plan_ket_opt->offsets[g2], n_k2);
           for (std::size_t i = 0; i < cb_len; ++i) {
@@ -1051,9 +1146,8 @@ void CISpinFreeCanonicalRDMsFromCSFInto(
 
   if (owns) {
     Buffer<T> g3_buf = AllocateSolverBuffer<T>(allocator, n6);
-    const NDArray<T, 6> g3(
-        g3_buf.Span(),
-        {orbitals, orbitals, orbitals, orbitals, orbitals, orbitals});
+    const NDArray<T, 6> g3(g3_buf.Span(), {orbitals, orbitals, orbitals,
+                                           orbitals, orbitals, orbitals});
     if (electrons >= 3) {
       CISpinFreeMoment3ToCanonicalInto(g2.AsConst(), m2.AsConst(), m3.AsConst(),
                                        g3);
@@ -1091,15 +1185,27 @@ void CISpinFreeCanonicalRDMsFromDeterminantsInto(
       context && context->Size() > 1 ? max_degree_hint : requested;
   const auto electrons = ArraySizeAdd(alpha_electrons, beta_electrons);
   const auto clear_outputs = [&] {
-    if (!owns) return;
-    if (outputs.rdm1.Size()) FillInto(outputs.rdm1, T{});
-    if (outputs.rdm2.Size()) FillInto(outputs.rdm2, T{});
-    if (outputs.rdm3.Size()) FillInto(outputs.rdm3, T{});
-    if (outputs.rdm4.Size()) FillInto(outputs.rdm4, T{});
+    if (!owns) {
+      return;
+    }
+    if (outputs.rdm1.Size()) {
+      FillInto(outputs.rdm1, T{});
+    }
+    if (outputs.rdm2.Size()) {
+      FillInto(outputs.rdm2, T{});
+    }
+    if (outputs.rdm3.Size()) {
+      FillInto(outputs.rdm3, T{});
+    }
+    if (outputs.rdm4.Size()) {
+      FillInto(outputs.rdm4, T{});
+    }
   };
   if (owns) {
     const auto check_shape = [&](const auto& arr) {
-      if (!arr.Size()) return;
+      if (!arr.Size()) {
+        return;
+      }
       ArrayRequire(std::ranges::all_of(arr.shape(),
                                        [&](auto d) { return d == orbitals; }),
                    ArrayErrorCode::kShape);
@@ -1175,10 +1281,10 @@ void CISpinFreeCanonicalRDMsFromDeterminantsInto(
           CIDeterminantSpace::Toggle(bits.Span(), p);
           const auto to = sp.RankOccupation(bits.Span());
           const auto pq = p * orbitals + q;
-          by_pq[pq].push_back(
-              {static_cast<std::uint32_t>(to), static_cast<std::uint32_t>(from), s});
-          by_row[to].push_back(
-              {static_cast<std::uint32_t>(pq), static_cast<std::uint32_t>(from), s});
+          by_pq[pq].push_back({static_cast<std::uint32_t>(to),
+                               static_cast<std::uint32_t>(from), s});
+          by_row[to].push_back({static_cast<std::uint32_t>(pq),
+                                static_cast<std::uint32_t>(from), s});
           CIDeterminantSpace::Toggle(bits.Span(), p);
         }
         CIDeterminantSpace::Toggle(bits.Span(), q);
@@ -1199,10 +1305,12 @@ void CISpinFreeCanonicalRDMsFromDeterminantsInto(
   const auto alpha_hops = build_hops(up);
   const auto beta_hops = build_hops(down);
 
-  const std::size_t n_ranks =
-      context && context->Size() > 1 ? static_cast<std::size_t>(context->Size()) : 1UZ;
-  const std::size_t my_rank =
-      context && context->Size() > 1 ? static_cast<std::size_t>(context->Rank()) : 0UZ;
+  const std::size_t n_ranks = context && context->Size() > 1
+                                  ? static_cast<std::size_t>(context->Size())
+                                  : 1UZ;
+  const std::size_t my_rank = context && context->Size() > 1
+                                  ? static_cast<std::size_t>(context->Rank())
+                                  : 0UZ;
 
   // Build V1[det, p*n + q] = <det | E_{pq} | state>.
   const auto build_v1 = [&](NDArray<const T, 1> state) {
@@ -1232,10 +1340,10 @@ void CISpinFreeCanonicalRDMsFromDeterminantsInto(
     return v1;
   };
 
-  const bool same_state =
-      bra.data() == ket.data() && bra.Size() == ket.Size() &&
-      bra.strides()[0] == ket.strides()[0] &&
-      bra.IsConjugated() == ket.IsConjugated();
+  const bool same_state = bra.data() == ket.data() &&
+                          bra.Size() == ket.Size() &&
+                          bra.strides()[0] == ket.strides()[0] &&
+                          bra.IsConjugated() == ket.IsConjugated();
   auto v1_ket = build_v1(ket);
   Buffer<T> v1_bra_buf = same_state ? Buffer<T>{} : build_v1(bra);
   const std::span<const T> v1_bra_span =
@@ -1251,7 +1359,9 @@ void CISpinFreeCanonicalRDMsFromDeterminantsInto(
     const auto row_end = (det_dim * (my_rank + 1)) / n_ranks;
     for (std::size_t det = row_begin; det < row_end; ++det) {
       const T b_conj = ArrayConjugate(bra.At({det}));
-      if (b_conj == T{}) continue;
+      if (b_conj == T{}) {
+        continue;
+      }
       const auto* k_row = v1_ket.Data() + det * pairs;
       for (std::size_t pq = 0; pq < pairs; ++pq) {
         g1_buf.Data()[pq] += b_conj * k_row[pq];
@@ -1280,7 +1390,8 @@ void CISpinFreeCanonicalRDMsFromDeterminantsInto(
       const NDArray<const T, 2> left(
           v1_bra_span.subspan(row_begin * pairs, rows * pairs), {rows, pairs});
       const NDArray<const T, 2> right(
-          v1_ket.Span().subspan(row_begin * pairs, rows * pairs), {rows, pairs});
+          v1_ket.Span().subspan(row_begin * pairs, rows * pairs),
+          {rows, pairs});
       const NDArray<T, 2> block(m2_raw_buf.Span(), {pairs, pairs});
       MatmulInto(left.Adjoint(), right, block);
     }
@@ -1289,7 +1400,8 @@ void CISpinFreeCanonicalRDMsFromDeterminantsInto(
     }
   }
   Buffer<T> m2_buf = AllocateSolverBuffer<T>(allocator, n4);
-  const NDArray<T, 4> m2(m2_buf.Span(), {orbitals, orbitals, orbitals, orbitals});
+  const NDArray<T, 4> m2(m2_buf.Span(),
+                         {orbitals, orbitals, orbitals, orbitals});
   for (std::size_t q1 = 0; q1 < orbitals; ++q1) {
     for (std::size_t p1 = 0; p1 < orbitals; ++p1) {
       const auto b_idx = q1 * orbitals + p1;
@@ -1304,7 +1416,8 @@ void CISpinFreeCanonicalRDMsFromDeterminantsInto(
   m2_raw_buf = {};
 
   Buffer<T> g2_buf = AllocateSolverBuffer<T>(allocator, n4);
-  const NDArray<T, 4> g2(g2_buf.Span(), {orbitals, orbitals, orbitals, orbitals});
+  const NDArray<T, 4> g2(g2_buf.Span(),
+                         {orbitals, orbitals, orbitals, orbitals});
   if (electrons >= 2) {
     CISpinFreeMoment2ToCanonicalInto(g1.AsConst(), m2.AsConst(), g2);
   } else {
@@ -1322,8 +1435,7 @@ void CISpinFreeCanonicalRDMsFromDeterminantsInto(
   constexpr std::size_t kPageRows = 64;
   const auto pages = det_dim / kPageRows + (det_dim % kPageRows != 0);
   const auto fill_p2_page = [&](std::size_t first, std::size_t end,
-                                std::span<const T> v1_src,
-                                std::span<T> panel) {
+                                std::span<const T> v1_src, std::span<T> panel) {
     const auto rows = end - first;
     std::ranges::fill(panel.first(rows * n4), T{});
     for (std::size_t det = first; det < end; ++det) {
@@ -1419,7 +1531,8 @@ void CISpinFreeCanonicalRDMsFromDeterminantsInto(
       }
       if (owns && outputs.rdm4.Size() && electrons >= 4) {
         // In P2_bra, col_b = (q2 * n + p2) * pairs + (q1 * n + p1)
-        // because <det | E_{q2 p2} E_{q1 p1} | bra> = ((E_{p1 q1} E_{p2 q2})† |bra>)[det]!
+        // because <det | E_{q2 p2} E_{q1 p1} | bra> = ((E_{p1 q1} E_{p2 q2})†
+        // |bra>)[det]!
         for (std::size_t i = 0; i < cb_len; ++i) {
           const auto col_b = cb0 + i;
           const auto q2p2 = col_b / pairs, q1p1 = col_b % pairs;
@@ -1443,9 +1556,8 @@ void CISpinFreeCanonicalRDMsFromDeterminantsInto(
 
   if (owns) {
     Buffer<T> m3_buf = AllocateSolverBuffer<T>(allocator, n6);
-    const NDArray<T, 6> m3(
-        m3_buf.Span(),
-        {orbitals, orbitals, orbitals, orbitals, orbitals, orbitals});
+    const NDArray<T, 6> m3(m3_buf.Span(), {orbitals, orbitals, orbitals,
+                                           orbitals, orbitals, orbitals});
     for (std::size_t col_b = 0; col_b < n4; ++col_b) {
       const auto q2p2 = col_b / pairs, q1p1 = col_b % pairs;
       const auto q2 = q2p2 / orbitals, p2 = q2p2 % orbitals;
@@ -1461,9 +1573,8 @@ void CISpinFreeCanonicalRDMsFromDeterminantsInto(
     gram3_buf = {};
 
     Buffer<T> g3_buf = AllocateSolverBuffer<T>(allocator, n6);
-    const NDArray<T, 6> g3(
-        g3_buf.Span(),
-        {orbitals, orbitals, orbitals, orbitals, orbitals, orbitals});
+    const NDArray<T, 6> g3(g3_buf.Span(), {orbitals, orbitals, orbitals,
+                                           orbitals, orbitals, orbitals});
     if (electrons >= 3) {
       CISpinFreeMoment3ToCanonicalInto(g2.AsConst(), m2.AsConst(), m3.AsConst(),
                                        g3);

@@ -4,11 +4,13 @@
 // (+Q).
 
 #include <array>
+#include <charconv>
+#include <cmath>
 #include <cstddef>
 #include <cstdio>
-#include <cstdlib>
 #include <exception>
 #include <string_view>
+#include <system_error>
 
 #include "caspt2/caspt2.hpp"
 #include "mcscf/mcscf.hpp"
@@ -19,11 +21,22 @@
 #include "utils/msg.hpp"
 #include "utils/parallel.hpp"
 
-int main(int argc, char** argv) {
-  using namespace autoqc;
+namespace autoqc {
+
+static int RunICMRLiF(int argc, char** argv) {
   const bool mpi = argc > 1 && std::string_view(argv[argc - 1]) == "mpi";
   const int n_args = argc - static_cast<int>(mpi);
-  const double bond_angstrom = (n_args > 1) ? std::atof(argv[1]) : 3.5;
+  double bond_angstrom = 3.5;
+  if (n_args > 1) {
+    const std::string_view value(argv[1]);
+    const auto [end, error] = std::from_chars(
+        value.data(), value.data() + value.size(), bond_angstrom);
+    if (error != std::errc{} || end != value.data() + value.size() ||
+        !std::isfinite(bond_angstrom) || bond_angstrom <= 0.0) {
+      msg::println<0>(stderr, "usage: {} [bond_angstrom] [mpi]", argv[0]);
+      return 1;
+    }
+  }
 
   Runtime runtime(RuntimeOptions{.use_mpi = mpi,
                                  .topology = {.max_ranks_per_node = 4,
@@ -84,8 +97,8 @@ int main(int argc, char** argv) {
     };
     const auto qd_vv = run_nev(NEVPT2Variant::kQDSCVanVleck);
     const auto qd_bl = run_nev(NEVPT2Variant::kQDSCBloch);
-    const auto ms_sr = run_nev(NEVPT2Variant::kMSFIC_SSSR);
-    const auto ms_mr = run_nev(NEVPT2Variant::kMSFIC_MSMR);
+    const auto ms_sr = run_nev(NEVPT2Variant::kMSFICSSSR);
+    const auto ms_mr = run_nev(NEVPT2Variant::kMSFICMSMR);
 
     auto run_pt = [&](CASPT2Variant v, CASPT2Contraction c) {
       CASPT2Options o;
@@ -133,4 +146,20 @@ int main(int argc, char** argv) {
   context.Close();
   runtime.Shutdown();
   return status;
+}
+
+}  // namespace autoqc
+
+int main(int argc, char** argv) {
+  try {
+    return autoqc::RunICMRLiF(argc, argv);
+  } catch (const std::exception& error) {
+    const std::array<std::string_view, 2> parts{error.what(), "\n"};
+    for (const auto part : parts) {
+      if (autoqc::msg::write(stderr, part) != part.size()) {
+        break;
+      }
+    }
+    return 1;
+  }
 }

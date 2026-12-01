@@ -144,6 +144,22 @@ TEST(ICEffective, HermitianAndNonHermitianBlochEigenSolver) {
                    NDArray<C, 2>(hvecs, {2, 2}), NDArray<C, 2>(lvecs, {2, 2}),
                    NDArray<C, 2>(rvecs, {2, 2}), alloc, opts),
                ArrayError);
+
+  const std::array<C, 4> defective{C{1.0}, C{1.0}, C{}, C{1.0}};
+  const auto saved_energies = energies;
+  const auto saved_ceigs = ceigs;
+  const auto saved_left = lvecs;
+  const auto saved_right = rvecs;
+  EXPECT_THROW((void)SolveEffectiveHamiltonianInto<C>(
+                   NDArray<const C, 2>(defective, {2, 2}),
+                   NDArray<double, 1>(energies, {2}), NDArray<C, 1>(ceigs, {2}),
+                   {}, NDArray<C, 2>(lvecs, {2, 2}),
+                   NDArray<C, 2>(rvecs, {2, 2}), alloc, opts),
+               ArrayError);
+  EXPECT_EQ(energies, saved_energies);
+  EXPECT_EQ(ceigs, saved_ceigs);
+  EXPECT_EQ(lvecs, saved_left);
+  EXPECT_EQ(rvecs, saved_right);
 }
 
 // ============================================================================
@@ -176,8 +192,9 @@ TEST(ICMRKernels, SpinorActiveMetricDyallFockRHSAndCASPT2OffDiagMatchL0) {
       const auto mask = sys.full_space.dets[sys.cas_det_indices[idx]];
       CIDeterminantSpace::Word word = 0;
       for (std::size_t p = 0; p < n_a; ++p) {
-        if ((mask & (1u << (n_i + p))) != 0u)
+        if ((mask & (1u << (n_i + p))) != 0u) {
           word |= (CIDeterminantSpace::Word{1} << p);
+        }
       }
       const std::array bits{word};
       out[sp.RankOccupation(bits)] = full_vec[sys.cas_det_indices[idx]];
@@ -377,10 +394,13 @@ TEST(ICMRKernels, SpinorActiveMetricDyallFockRHSAndCASPT2OffDiagMatchL0) {
   auto dom_of_orb = [&](std::size_t p) {
     return p < n_i ? 0 : (p < n_i + n_a ? 1 : 2);
   };
-  for (std::size_t p = 0; p < n; ++p)
-    for (std::size_t q = 0; q < n; ++q)
-      if (dom_of_orb(p) != dom_of_orb(q))
+  for (std::size_t p = 0; p < n; ++p) {
+    for (std::size_t q = 0; q < n; ++q) {
+      if (dom_of_orb(p) != dom_of_orb(q)) {
         f_off_mat[p * n + q] = l0_fock[p * n + q];
+      }
+    }
+  }
 
   std::vector<C> f_off_trial(sys.full_space.Dim(), C{});
   sys.full_space.ApplyOneBodyAdd(trial_ket, f_off_trial, n, f_off_mat);
@@ -393,8 +413,9 @@ TEST(ICMRKernels, SpinorActiveMetricDyallFockRHSAndCASPT2OffDiagMatchL0) {
           ASSERT_NE(out_slot, ICSpinorCASPT2OffDiagMeta::kEmptyOutput);
           const auto view = ws.Output(out_slot);
           std::array<std::size_t, 4> shape{1, 1, 1, 1};
-          for (std::size_t k = 0; k < cd.arity; ++k)
+          for (std::size_t k = 0; k < cd.arity; ++k) {
             shape[k] = ints.DomainExtent(cd.domains[k]);
+          }
           double max_err = 0.0;
           for (std::size_t lin = 0; lin < view.Size(); ++lin) {
             std::vector<std::size_t> coords(cd.arity, 0);
@@ -457,7 +478,7 @@ TEST(ICMRKernels, SpinorActiveMetricDyallFockRHSAndCASPT2OffDiagMatchL0) {
   // Wait: THAT'S AMAZING! H_act is strictly sector-diagonal!
   // So <(H - E_closed) - H_act> = CoreNoEEEE + EEEE for EVERY channel!
   std::vector<C> h_act_eig_trial(sys.full_space.Dim(), C{});
-  for (std::size_t u = 0; u < n_a; ++u)
+  for (std::size_t u = 0; u < n_a; ++u) {
     for (std::size_t w = 0; w < n_a; ++w) {
       const C val = sys.f_core[(n_i + u) * n + (n_i + w)];
       if (val != C{}) {
@@ -465,11 +486,12 @@ TEST(ICMRKernels, SpinorActiveMetricDyallFockRHSAndCASPT2OffDiagMatchL0) {
         sys.full_space.ApplyStringAdd(eig_trial, h_act_eig_trial, c, a, val);
       }
     }
-  for (std::size_t u = 0; u < n_a; ++u)
-    for (std::size_t w = 0; w < n_a; ++w)
-      if (u != w)
-        for (std::size_t x = 0; x < n_a; ++x)
-          for (std::size_t y = 0; y < n_a; ++y)
+  }
+  for (std::size_t u = 0; u < n_a; ++u) {
+    for (std::size_t w = 0; w < n_a; ++w) {
+      if (u != w) {
+        for (std::size_t x = 0; x < n_a; ++x) {
+          for (std::size_t y = 0; y < n_a; ++y) {
             if (x != y) {
               const C val =
                   sys.v_phys[(((n_i + u) * n + (n_i + w)) * n + (n_i + x)) * n +
@@ -480,6 +502,11 @@ TEST(ICMRKernels, SpinorActiveMetricDyallFockRHSAndCASPT2OffDiagMatchL0) {
                                               C{0.25} * val);
               }
             }
+          }
+        }
+      }
+    }
+  }
   std::vector<C> diff_ket(sys.full_space.Dim(), C{});
   for (std::size_t d = 0; d < diff_ket.size(); ++d) {
     diff_ket[d] = h_eig_trial[d] - h_act_eig_trial[d];
@@ -504,8 +531,9 @@ TEST(ICMRKernels, SpinorActiveMetricDyallFockRHSAndCASPT2OffDiagMatchL0) {
       [&](const auto& ws) {
         for (std::size_t ch = 0; ch < 4; ++ch) {
           const auto out_slot = ICSpinorMRCISDEEEEMeta::kOutputIndex[ch];
-          if (out_slot == ICSpinorMRCISDEEEEMeta::kEmptyOutput)
+          if (out_slot == ICSpinorMRCISDEEEEMeta::kEmptyOutput) {
             continue;
+          }
           const auto view = ws.Output(out_slot);
           ASSERT_EQ(view.Size(), sigma_sum[ch].size());
           for (std::size_t i = 0; i < view.Size(); ++i) {
@@ -516,8 +544,9 @@ TEST(ICMRKernels, SpinorActiveMetricDyallFockRHSAndCASPT2OffDiagMatchL0) {
   for (std::size_t ch = 0; ch < kICSpinorChannelCount; ++ch) {
     const auto& cd = kICSpinorChannels[ch];
     std::array<std::size_t, 4> shape{1, 1, 1, 1};
-    for (std::size_t k = 0; k < cd.arity; ++k)
+    for (std::size_t k = 0; k < cd.arity; ++k) {
       shape[k] = ints.DomainExtent(cd.domains[k]);
+    }
     double max_err = 0.0;
     for (std::size_t lin = 0; lin < sigma_sum[ch].size(); ++lin) {
       std::vector<std::size_t> coords(cd.arity, 0);
@@ -656,11 +685,13 @@ TEST(ICMRKernels, ScalarRHSAndCASPT2OffDiagAndMRCISDSigmaMatchL0) {
     return p < n_i ? 0 : (p < n_i + n_a ? 1 : 2);
   };
   std::vector<double> f_off_trial(sys.full_space.Dim(), 0.0);
-  for (std::size_t p = 0; p < n; ++p)
-    for (std::size_t q = 0; q < n; ++q)
+  for (std::size_t p = 0; p < n; ++p) {
+    for (std::size_t q = 0; q < n; ++q) {
       if (dom_of_orb(p) != dom_of_orb(q)) {
         sys.ApplyEAdd(p, q, trial_ket, f_off_trial, l0_fock[p * n + q]);
       }
+    }
+  }
 
   ExecuteICMRProgram<double, ICScalarCASPT2OffDiagData>(
       ints, rdm00, amp_views, alloc, 32UZ * 1024 * 1024, [&](const auto& ws) {
@@ -670,8 +701,9 @@ TEST(ICMRKernels, ScalarRHSAndCASPT2OffDiagAndMRCISDSigmaMatchL0) {
           ASSERT_NE(out_slot, ICScalarCASPT2OffDiagMeta::kEmptyOutput);
           const auto view = ws.Output(out_slot);
           std::array<std::size_t, 4> shape{1, 1, 1, 1};
-          for (std::size_t k = 0; k < cd.arity; ++k)
+          for (std::size_t k = 0; k < cd.arity; ++k) {
             shape[k] = ints.DomainExtent(cd.domains[k]);
+          }
           double max_err = 0.0;
           for (std::size_t lin = 0; lin < view.Size(); ++lin) {
             std::vector<std::size_t> coords(cd.arity, 0);
@@ -699,19 +731,25 @@ TEST(ICMRKernels, ScalarRHSAndCASPT2OffDiagAndMRCISDSigmaMatchL0) {
     h_trial[d] -= sys.e_closed * trial_ket[d];
   }
   std::vector<double> h_act_trial(sys.full_space.Dim(), 0.0);
-  for (std::size_t u = 0; u < n_a; ++u)
-    for (std::size_t w = 0; w < n_a; ++w)
+  for (std::size_t u = 0; u < n_a; ++u) {
+    for (std::size_t w = 0; w < n_a; ++w) {
       sys.ApplyEAdd(n_i + u, n_i + w, trial_ket, h_act_trial,
                     sys.f_core[(n_i + u) * n + (n_i + w)]);
-  for (std::size_t u = 0; u < n_a; ++u)
-    for (std::size_t w = 0; w < n_a; ++w)
-      for (std::size_t x = 0; x < n_a; ++x)
-        for (std::size_t y = 0; y < n_a; ++y)
+    }
+  }
+  for (std::size_t u = 0; u < n_a; ++u) {
+    for (std::size_t w = 0; w < n_a; ++w) {
+      for (std::size_t x = 0; x < n_a; ++x) {
+        for (std::size_t y = 0; y < n_a; ++y) {
           sys.ApplySmallE2Add(
               n_i + u, n_i + w, n_i + x, n_i + y, trial_ket, h_act_trial,
               0.5 *
                   sys.g_chem[(((n_i + u) * n + (n_i + w)) * n + (n_i + x)) * n +
                              (n_i + y)]);
+        }
+      }
+    }
+  }
   std::vector<double> diff_ket(sys.full_space.Dim(), 0.0);
   for (std::size_t d = 0; d < diff_ket.size(); ++d) {
     diff_ket[d] = h_trial[d] - h_act_trial[d];
@@ -734,8 +772,9 @@ TEST(ICMRKernels, ScalarRHSAndCASPT2OffDiagAndMRCISDSigmaMatchL0) {
       ints, rdm00, amp_views, alloc, 64UZ * 1024 * 1024, [&](const auto& ws) {
         for (std::size_t ch = 0; ch < 4; ++ch) {
           const auto out_slot = ICScalarMRCISDEEEEMeta::kOutputIndex[ch];
-          if (out_slot == ICScalarMRCISDEEEEMeta::kEmptyOutput)
+          if (out_slot == ICScalarMRCISDEEEEMeta::kEmptyOutput) {
             continue;
+          }
           const auto view = ws.Output(out_slot);
           ASSERT_EQ(view.Size(), sigma_sum[ch].size());
           for (std::size_t i = 0; i < view.Size(); ++i) {
@@ -746,8 +785,9 @@ TEST(ICMRKernels, ScalarRHSAndCASPT2OffDiagAndMRCISDSigmaMatchL0) {
   for (std::size_t ch = 0; ch < kICScalarChannelCount; ++ch) {
     const auto& cd = kICScalarChannels[ch];
     std::array<std::size_t, 4> shape{1, 1, 1, 1};
-    for (std::size_t k = 0; k < cd.arity; ++k)
+    for (std::size_t k = 0; k < cd.arity; ++k) {
       shape[k] = ints.DomainExtent(cd.domains[k]);
+    }
     double max_err = 0.0;
     for (std::size_t lin = 0; lin < sigma_sum[ch].size(); ++lin) {
       std::vector<std::size_t> coords(cd.arity, 0);

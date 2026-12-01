@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <memory_resource>
 #include <optional>
 #include <span>
@@ -22,6 +23,7 @@
 #include "ic/reference.hpp"
 #include "ic/spaces.hpp"
 #include "mcscf/mcscf.hpp"
+#include "mol/mole.hpp"
 #include "utils/allocator.hpp"
 #include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
@@ -35,8 +37,8 @@ enum class NEVPT2Variant : std::uint8_t {
   kFIC = 1,  // Single-state fully/partially internally contracted NEVPT2
   kQDSCVanVleck = 2,  // Quasi-degenerate SC-NEVPT2, Hermitian Van Vleck H_eff
   kQDSCBloch = 3,     // Quasi-degenerate SC-NEVPT2, non-Hermitian Bloch H_eff
-  kMSFIC_SSSR = 4,    // Multistate FIC-NEVPT2, SS-SR contraction
-  kMSFIC_MSMR = 5,    // Multistate FIC-NEVPT2, MS-MR contraction
+  kMSFICSSSR = 4,     // Multistate FIC-NEVPT2, SS-SR contraction
+  kMSFICMSMR = 5,     // Multistate FIC-NEVPT2, MS-MR contraction
 };
 
 struct NEVPT2Options {
@@ -64,8 +66,7 @@ struct NEVPT2Options {
   std::size_t workspace_limit = 512UZ * 1024 * 1024;
 
   void Validate() const {
-    ArrayRequire(variant <= NEVPT2Variant::kMSFIC_MSMR,
-                 ArrayErrorCode::kLayout);
+    ArrayRequire(variant <= NEVPT2Variant::kMSFICMSMR, ArrayErrorCode::kLayout);
     ArrayRequire(std::isfinite(shift) && shift >= 0.0,
                  ArrayErrorCode::kNumeric);
     ArrayRequire(
@@ -81,7 +82,7 @@ struct NEVPT2Options {
 
 struct NEVPT2ClassReport {
   ICSector sector = ICSector::kCCVV;
-  std::string_view name{};
+  std::string_view name;
   double energy =
       0.0;  // SS class energy (or average diagonal correction for MS)
   std::size_t raw_active_dim = 0;
@@ -97,6 +98,15 @@ struct NEVPT2ClassReport {
 
 template <LapackScalar T>
 struct NEVPT2Result {
+  NEVPT2Result() = default;
+  NEVPT2Result(const NEVPT2Result&) = delete;
+  NEVPT2Result& operator=(const NEVPT2Result&) = delete;
+  NEVPT2Result(NEVPT2Result&&) = default;
+  NEVPT2Result& operator=(NEVPT2Result&&) = delete;
+  ~NEVPT2Result() = default;
+
+  // Molecular entry points retain the allocator until all buffers are freed.
+  std::shared_ptr<const MoleOwner> resource_owner;
   NEVPT2Variant variant = NEVPT2Variant::kFIC;
   std::size_t n_states = 0;
   Buffer<double> ref_energies;
@@ -118,95 +128,15 @@ struct NEVPT2Result {
   double wall_seconds = 0.0;
 };
 
-// Extended-precision rectangular congruence out = x^H * op * y.
-template <LapackScalar T>
-void NEVPT2ExtendedCongruenceRectInto(NDArray<const T, 2> x,
-                                      NDArray<const T, 2> op,
-                                      NDArray<const T, 2> y, NDArray<T, 2> out,
-                                      Allocator allocator) {
-  using Ext = ICMetricExtendedScalar<T>;
-  const auto m = x.shape()[0], rx = x.shape()[1];
-  const auto n = y.shape()[0], ry = y.shape()[1];
-  ArrayRequire(op.shape()[0] == m && op.shape()[1] == n &&
-                   out.shape()[0] == rx && out.shape()[1] == ry,
-               ArrayErrorCode::kShape);
-  if (rx == 0 || ry == 0)
-    return;
-  if (m > 256 || n > 256) {
-    auto oy_buf = AllocateSolverBuffer<T>(allocator, ArrayMultiply(m, ry));
-    const NDArray<T, 2> oy(oy_buf.Span(), {m, ry});
-    MatmulInto(op, y, oy);
-    MatmulInto(x.Adjoint(), oy.AsConst(), out);
-    return;
-  }
-  auto oy_col = AllocateSolverBuffer<Ext>(allocator, m);
-  for (std::size_t j = 0; j < ry; ++j) {
-    for (std::size_t a = 0; a < m; ++a) {
-      Ext acc{};
-      for (std::size_t b = 0; b < n; ++b) {
-        acc += Ext(op.At({a, b})) * Ext(y.At({b, j}));
-      }
-      oy_col.Data()[a] = acc;
-    }
-    for (std::size_t i = 0; i < rx; ++i) {
-      Ext total{};
-      for (std::size_t a = 0; a < m; ++a) {
-        const Ext xa(x.At({a, i}));
-        if constexpr (std::is_same_v<T, double>) {
-          total += xa * oy_col.Data()[a];
-        } else {
-          total += std::conj(xa) * oy_col.Data()[a];
-        }
-      }
-      if constexpr (std::is_same_v<T, double>) {
-        out.At({i, j}) = static_cast<double>(total);
-      } else {
-        out.At({i, j}) =
-            std::complex<double>(static_cast<double>(total.real()),
-                                 static_cast<double>(total.imag()));
-      }
-    }
-  }
-}
-
-// Helper: copy an ICMOIntegrals instance so per-row semicanonicalization in
-// QD-SC-NEVPT2 or single-state solves never mutates the caller's integrals.
-template <LapackScalar T>
-ICMOIntegrals<T> NEVPT2CloneIntegrals(const ICMOIntegrals<T>& src,
-                                      Allocator allocator) {
-  ICMOIntegrals<T> dst;
-  dst.dims = src.dims;
-  dst.demand = src.demand;
-  dst.e_closed = src.e_closed;
-  auto copy_buf = [&](const Buffer<T>& b) {
-    auto out = AllocateSolverBuffer<T>(allocator, b.Size());
-    if (b.Size() > 0)
-      std::ranges::copy(b.Span(), out.Span().begin());
-    return out;
-  };
-  dst.f_core = copy_buf(src.f_core);
-  dst.fock = copy_buf(src.fock);
-  for (std::size_t i = 0; i < 9; ++i) {
-    dst.f_core_blocks[i] = copy_buf(src.f_core_blocks[i]);
-    dst.fock_blocks[i] = copy_buf(src.fock_blocks[i]);
-  }
-  for (std::size_t i = 0; i < 81; ++i) {
-    dst.has_eri[i] = src.has_eri[i];
-    if (src.has_eri[i])
-      dst.eri_blocks[i] = copy_buf(src.eri_blocks[i]);
-  }
-  dst.InitDeltas(allocator);
-  return dst;
-}
-
 // Helper: build quadratic form v^H * M * v for a square [d, d] matrix M.
 template <LapackScalar T>
 T NEVPT2QuadForm(std::span<const T> v, std::span<const T> m, std::size_t d) {
   T total{};
   for (std::size_t a = 0; a < d; ++a) {
     const T va = ArrayConjugate(v[a]);
-    if (va == T{})
+    if (va == T{}) {
       continue;
+    }
     T row{};
     const auto* mp = m.data() + a * d;
     for (std::size_t b = 0; b < d; ++b) {
@@ -215,41 +145,6 @@ T NEVPT2QuadForm(std::span<const T> v, std::span<const T> m, std::size_t d) {
     total += va * row;
   }
   return total;
-}
-
-// Helper: extract (eps_i, eps_e) diagonal Fock entries (or semicanonicalize).
-template <LapackScalar T>
-void NEVPT2PrepareFockAndOrbitals(ICMOIntegrals<T>& ints,
-                                  NDArray<const T, 2> rdm1,
-                                  bool semicanonicalize, Allocator allocator,
-                                  Buffer<double>& eps_i, Buffer<double>& eps_e,
-                                  ExecutionContext* context = nullptr) {
-  ints.UpdateFock(rdm1, allocator);
-  if (semicanonicalize) {
-    auto tr = ints.Semicanonicalize(allocator);
-    eps_i = std::move(tr.eps_i);
-    eps_e = std::move(tr.eps_e);
-    if (context && context->Size() > 1) {
-      ints.BroadcastFromRoot(*context, allocator);
-      if (eps_i.Size() > 0)
-        context->Broadcast(eps_i.Span(), 0);
-      if (eps_e.Size() > 0)
-        context->Broadcast(eps_e.Span(), 0);
-    }
-  } else {
-    const auto ni = ints.dims.n_inactive;
-    const auto ne = ints.dims.n_external;
-    eps_i = AllocateSolverBuffer<double>(allocator, ni);
-    eps_e = AllocateSolverBuffer<double>(allocator, ne);
-    const auto f_ii =
-        ints.FockBlock(MROrbitalDomain::kInactive, MROrbitalDomain::kInactive);
-    const auto f_ee =
-        ints.FockBlock(MROrbitalDomain::kExternal, MROrbitalDomain::kExternal);
-    for (std::size_t i = 0; i < ni; ++i)
-      eps_i.Span()[i] = std::real(f_ii.At({i, i}));
-    for (std::size_t r = 0; r < ne; ++r)
-      eps_e.Span()[r] = std::real(f_ee.At({r, r}));
-  }
 }
 
 // Evaluate SC-NEVPT2 or QD-SC-NEVPT2 (Van Vleck or Bloch) for both scalar and
@@ -327,9 +222,9 @@ NEVPT2Result<T> RunSCOrQDSCNEVPT2(const ICMOIntegrals<T>& ints_in,
   for (std::size_t row = 0; row < n_m; ++row) {
     // Build state-specific semicanonical I/E integrals for row state `row`.
     auto rdm1_row = ref.ComputeRDM(row, row, 1, allocator, context);
-    auto ints_row = NEVPT2CloneIntegrals(ints_in, allocator);
+    auto ints_row = ints_in.Clone(allocator);
     Buffer<double> eps_i, eps_e;
-    NEVPT2PrepareFockAndOrbitals(
+    ICPrepareFockAndOrbitals(
         ints_row, NDArray<const T, 2>(rdm1_row.rdm1.Span(), {na, na}),
         options.semicanonicalize, allocator, eps_i, eps_e, context);
 
@@ -337,12 +232,14 @@ NEVPT2Result<T> RunSCOrQDSCNEVPT2(const ICMOIntegrals<T>& ints_in,
       for (std::size_t sec = 0; sec < kICExternalSectorCount; ++sec) {
         const auto& blk = bundle.classes[sec];
         const auto d = blk.d_act;
-        if (d == 0)
+        if (d == 0) {
           continue;
+        }
         const auto tuples = ICEnumerateExternalTuples<T>(
             sec, ints_row.dims, eps_i.Span(), eps_e.Span(), &pmr);
-        if (tuples.empty())
+        if (tuples.empty()) {
           continue;
+        }
 
         auto k_ii = AllocateSolverBuffer<T>(allocator, d * d);
         // Use Hermitianized active commutator K_eff = F_D^{row,row} - E_act *
@@ -369,8 +266,9 @@ NEVPT2Result<T> RunSCOrQDSCNEVPT2(const ICMOIntegrals<T>& ints_in,
           const auto s_ii = s_tiles.Span().subspan(row * d * d, d * d);
           const double norm_sq =
               std::real(NEVPT2QuadForm<T>(h_vec.Span(), s_ii, d));
-          if (norm_sq <= options.sc_norm_tolerance)
+          if (norm_sq <= options.sc_norm_tolerance) {
             continue;
+          }
           const double k_val =
               std::real(NEVPT2QuadForm<T>(h_vec.Span(), k_ii.Span(), d));
           const double denom = k_val / norm_sq + tuples[t].delta_orb;
@@ -404,27 +302,31 @@ NEVPT2Result<T> RunSCOrQDSCNEVPT2(const ICMOIntegrals<T>& ints_in,
                             std::optional<ICScalarFamily> f_minus) {
         const auto cp = static_cast<std::size_t>(f_plus);
         const auto dp = bundle.classes[cp].d_act;
-        if (dp == 0)
+        if (dp == 0) {
           return;
+        }
         const auto tuples_p = ICEnumerateExternalTuples<double>(
             cp, ints_row.dims, eps_i.Span(), eps_e.Span(), &pmr);
-        if (tuples_p.empty())
+        if (tuples_p.empty()) {
           return;
+        }
 
         auto kp = AllocateSolverBuffer<double>(allocator, dp * dp);
         std::ranges::copy(bundle.classes[cp].dyall_diag.Span().subspan(
                               row * dp * dp, dp * dp),
                           kp.Span().begin());
-        for (std::size_t a = 0; a < dp; ++a)
+        for (std::size_t a = 0; a < dp; ++a) {
           for (std::size_t b = a; b < dp; ++b) {
             const double v =
                 0.5 * (kp.Span()[a * dp + b] + kp.Span()[b * dp + a]);
             kp.Span()[a * dp + b] = kp.Span()[b * dp + a] = v;
           }
+        }
         auto sp_tiles = AllocateSolverBuffer<double>(allocator, n_m * dp * dp);
-        for (std::size_t col = 0; col < n_m; ++col)
+        for (std::size_t col = 0; col < n_m; ++col) {
           get_tile(bundle.classes[cp].metric, dp, row, col,
                    sp_tiles.Span().subspan(col * dp * dp, dp * dp));
+        }
         auto hp_vec = AllocateSolverBuffer<double>(allocator, dp);
 
         // Optional (-) partner
@@ -438,30 +340,32 @@ NEVPT2Result<T> RunSCOrQDSCNEVPT2(const ICMOIntegrals<T>& ints_in,
             std::ranges::copy(bundle.classes[cm].dyall_diag.Span().subspan(
                                   row * dm * dm, dm * dm),
                               km.Span().begin());
-            for (std::size_t a = 0; a < dm; ++a)
+            for (std::size_t a = 0; a < dm; ++a) {
               for (std::size_t b = a; b < dm; ++b) {
                 const double v =
                     0.5 * (km.Span()[a * dm + b] + km.Span()[b * dm + a]);
                 km.Span()[a * dm + b] = km.Span()[b * dm + a] = v;
               }
+            }
             sm_tiles = AllocateSolverBuffer<double>(allocator, n_m * dm * dm);
-            for (std::size_t col = 0; col < n_m; ++col)
+            for (std::size_t col = 0; col < n_m; ++col) {
               get_tile(bundle.classes[cm].metric, dm, row, col,
                        sm_tiles.Span().subspan(col * dm * dm, dm * dm));
+            }
             hm_vec = AllocateSolverBuffer<double>(allocator, dm);
           }
         }
 
         auto has_minus_for = [&](const ICExternalTuple& tup) -> bool {
-          if (!f_minus.has_value() || dm == 0)
+          if (!f_minus.has_value() || dm == 0) {
             return false;
+          }
           switch (*f_minus) {
             case ICScalarFamily::kCCVVMinus:
               return tup.idx[0] < tup.idx[1] && tup.idx[2] < tup.idx[3];
             case ICScalarFamily::kCAVVMinus:
               return tup.idx[1] < tup.idx[2];
             case ICScalarFamily::kCCAVMinus:
-              return tup.idx[0] < tup.idx[1];
             case ICScalarFamily::kAAVVMinus:
             case ICScalarFamily::kCCAAMinus:
               return tup.idx[0] < tup.idx[1];
@@ -489,8 +393,9 @@ NEVPT2Result<T> RunSCOrQDSCNEVPT2(const ICMOIntegrals<T>& ints_in,
             norm_sq += NEVPT2QuadForm<double>(hm_vec.Span(), sm_ii, dm);
             k_val += NEVPT2QuadForm<double>(hm_vec.Span(), km.Span(), dm);
           }
-          if (norm_sq <= options.sc_norm_tolerance)
+          if (norm_sq <= options.sc_norm_tolerance) {
             continue;
+          }
           const double denom = k_val / norm_sq + tup.delta_orb;
           ArrayRequire(
               std::isfinite(denom) &&
@@ -550,11 +455,13 @@ NEVPT2Result<T> RunSCOrQDSCNEVPT2(const ICMOIntegrals<T>& ints_in,
   std::ranges::copy(ref.h_ref.Span(), res.h_ref.Span().begin());
   res.h_eff = AllocateSolverBuffer<T>(allocator, n_m * n_m);
   if (options.variant == NEVPT2Variant::kQDSCVanVleck) {
-    for (std::size_t i = 0; i < n_m; ++i)
-      for (std::size_t j = 0; j < n_m; ++j)
+    for (std::size_t i = 0; i < n_m; ++i) {
+      for (std::size_t j = 0; j < n_m; ++j) {
         res.h_eff.Span()[i * n_m + j] =
             T{0.5} * (heff.Span()[i * n_m + j] +
                       ArrayConjugate(heff.Span()[j * n_m + i]));
+      }
+    }
   } else {
     std::ranges::copy(heff.Span(), res.h_eff.Span().begin());
   }
@@ -620,7 +527,7 @@ NEVPT2Result<T> SolveFICOrMSFICFromPrepared(const ICMOIntegrals<T>& ints,
   const Timer<> timer;
   constexpr std::size_t kClasses = ICClassCount<T>();
   const bool is_ss = (options.variant == NEVPT2Variant::kFIC);
-  const bool is_msmr = (options.variant == NEVPT2Variant::kMSFIC_MSMR) || is_ss;
+  const bool is_msmr = (options.variant == NEVPT2Variant::kMSFICMSMR) || is_ss;
   const auto n_m = bundle.n_model;
   ArrayRequire(n_m > 0, ArrayErrorCode::kShape);
 
@@ -629,11 +536,13 @@ NEVPT2Result<T> SolveFICOrMSFICFromPrepared(const ICMOIntegrals<T>& ints,
   auto r_rot = AllocateSolverBuffer<T>(allocator, n_m * n_m);
   {
     auto h_sym = AllocateSolverBuffer<T>(allocator, n_m * n_m);
-    for (std::size_t i = 0; i < n_m; ++i)
-      for (std::size_t j = 0; j < n_m; ++j)
+    for (std::size_t i = 0; i < n_m; ++i) {
+      for (std::size_t j = 0; j < n_m; ++j) {
         h_sym.Span()[i * n_m + j] =
             T{0.5} * (bundle.active_h_ref.Span()[i * n_m + j] +
                       ArrayConjugate(bundle.active_h_ref.Span()[j * n_m + i]));
+      }
+    }
     const auto ws = EighWorkspace<T>(n_m);
     auto ws_s = AllocateSolverBuffer<T>(allocator, ws.scalar);
     auto ws_r = AllocateSolverBuffer<double>(allocator, ws.real);
@@ -647,8 +556,9 @@ NEVPT2Result<T> SolveFICOrMSFICFromPrepared(const ICMOIntegrals<T>& ints,
   }
   double e_origin = 0.0;
   if (is_msmr && options.metric.refine_gram) {
-    for (std::size_t i = 0; i < n_m; ++i)
+    for (std::size_t i = 0; i < n_m; ++i) {
       e_origin += e_act.Span()[i];
+    }
     e_origin /= static_cast<double>(n_m);
   }
   auto e_shifted = AllocateSolverBuffer<double>(allocator, n_m);
@@ -688,8 +598,9 @@ NEVPT2Result<T> SolveFICOrMSFICFromPrepared(const ICMOIntegrals<T>& ints,
     rep.metric_herm_defect = blk.metric_herm_defect;
     rep.dyall_restoration_defect = blk.dyall_restoration_defect;
 
-    if (md == 0 || blk.n_tuples == 0)
+    if (md == 0 || blk.n_tuples == 0) {
       continue;
+    }
 
     const auto tuples =
         ICEnumerateExternalTuples<T>(c, ints.dims, eps_i, eps_e, &pmr);
@@ -714,8 +625,9 @@ NEVPT2Result<T> SolveFICOrMSFICFromPrepared(const ICMOIntegrals<T>& ints,
           ICMetricSpace<T>::Build(s_full, allocator, allocator, options.metric);
       const auto r = metric_sp.KeptDimension();
       rep.kept_active_dim = r;
-      if (r == 0)
+      if (r == 0) {
         continue;
+      }
 
       const auto x_view = metric_sp.Transform();  // [md, r]
       auto f_conn = AllocateSolverBuffer<T>(allocator, md * md);
@@ -726,7 +638,7 @@ NEVPT2Result<T> SolveFICOrMSFICFromPrepared(const ICMOIntegrals<T>& ints,
       auto f_orth_buf = AllocateSolverBuffer<T>(allocator, r * r);
       NDArray<T, 2> f_orth(f_orth_buf.Span(), {r, r});
       if (metric_sp.Diagnostics().refinement_steps > 0) {
-        NEVPT2ExtendedCongruenceRectInto<T>(
+        ICMetricExtendedCongruenceInto<T>(
             x_view, NDArray<const T, 2>(f_conn.Span(), {md, md}), x_view,
             f_orth, allocator);
       } else {
@@ -738,10 +650,12 @@ NEVPT2Result<T> SolveFICOrMSFICFromPrepared(const ICMOIntegrals<T>& ints,
       }
       // Symmetrize after auditing Hermiticity.
       auto f_sym = AllocateSolverBuffer<T>(allocator, r * r);
-      for (std::size_t i = 0; i < r; ++i)
-        for (std::size_t j = 0; j < r; ++j)
+      for (std::size_t i = 0; i < r; ++i) {
+        for (std::size_t j = 0; j < r; ++j) {
           f_sym.Span()[i * r + j] =
               T{0.5} * (f_orth.At({i, j}) + ArrayConjugate(f_orth.At({j, i})));
+        }
+      }
 
       auto spec = AllocateSolverBuffer<double>(allocator, r);
       auto z_buf = AllocateSolverBuffer<T>(allocator, r * r);
@@ -841,9 +755,11 @@ NEVPT2Result<T> SolveFICOrMSFICFromPrepared(const ICMOIntegrals<T>& ints,
       std::pmr::vector<std::size_t> offsets(n_m + 1, 0UZ, &pmr);
       auto s_sub = AllocateSolverBuffer<T>(allocator, d * d);
       for (std::size_t k = 0; k < n_m; ++k) {
-        for (std::size_t a = 0; a < d; ++a)
-          for (std::size_t b = 0; b < d; ++b)
+        for (std::size_t a = 0; a < d; ++a) {
+          for (std::size_t b = 0; b < d; ++b) {
             s_sub.Span()[a * d + b] = s_full.At({k * d + a, k * d + b});
+          }
+        }
         spaces.push_back(
             ICMetricSpace<T>::Build(NDArray<const T, 2>(s_sub.Span(), {d, d}),
                                     allocator, allocator, options.metric));
@@ -851,8 +767,9 @@ NEVPT2Result<T> SolveFICOrMSFICFromPrepared(const ICMOIntegrals<T>& ints,
       }
       const auto r_tot = offsets[n_m];
       rep.kept_active_dim = r_tot;
-      if (r_tot == 0)
+      if (r_tot == 0) {
         continue;
+      }
 
       auto f_orth_buf = AllocateSolverBuffer<T>(allocator, r_tot * r_tot);
       std::ranges::fill(f_orth_buf.Span(), T{});
@@ -861,20 +778,23 @@ NEVPT2Result<T> SolveFICOrMSFICFromPrepared(const ICMOIntegrals<T>& ints,
 
       for (std::size_t k = 0; k < n_m; ++k) {
         const auto rk = spaces[k].KeptDimension();
-        if (rk == 0)
+        if (rk == 0) {
           continue;
+        }
         const auto xk = spaces[k].Transform();
         const bool ref_k = spaces[k].Diagnostics().refinement_steps > 0;
         // Diagonal block (k, k): X_k^H (F^{(k,k)} - H_act[k,k] S^{(k,k)}) X_k
         const T h_kk = bundle.active_h_ref.Span()[k * n_m + k];
-        for (std::size_t a = 0; a < d; ++a)
-          for (std::size_t b = 0; b < d; ++b)
+        for (std::size_t a = 0; a < d; ++a) {
+          for (std::size_t b = 0; b < d; ++b) {
             block_tmp.Span()[a * d + b] =
                 f_full.At({k * d + a, k * d + b}) -
                 h_kk * s_full.At({k * d + a, k * d + b});
+          }
+        }
         auto f_kk = AllocateSolverBuffer<T>(allocator, rk * rk);
         if (ref_k) {
-          NEVPT2ExtendedCongruenceRectInto<T>(
+          ICMetricExtendedCongruenceInto<T>(
               xk, NDArray<const T, 2>(block_tmp.Span(), {d, d}), xk,
               NDArray<T, 2>(f_kk.Span(), {rk, rk}), allocator);
         } else {
@@ -884,29 +804,36 @@ NEVPT2Result<T> SolveFICOrMSFICFromPrepared(const ICMOIntegrals<T>& ints,
           MatmulInto(xk.Adjoint(), NDArray<const T, 2>(fx.Span(), {d, rk}),
                      NDArray<T, 2>(f_kk.Span(), {rk, rk}));
         }
-        for (std::size_t a = 0; a < rk; ++a)
-          for (std::size_t b = 0; b < rk; ++b)
+        for (std::size_t a = 0; a < rk; ++a) {
+          for (std::size_t b = 0; b < rk; ++b) {
             f_orth.At({offsets[k] + a, offsets[k] + b}) =
                 f_kk.Span()[a * rk + b];
+          }
+        }
 
         // Off-diagonal coupling (k, j): - H_act[j, k] * X_k^H S^{(k, j)} X_j
         for (std::size_t j = 0; j < n_m; ++j) {
-          if (j == k)
+          if (j == k) {
             continue;
+          }
           const auto rj = spaces[j].KeptDimension();
-          if (rj == 0)
+          if (rj == 0) {
             continue;
+          }
           const T h_jk = bundle.active_h_ref.Span()[j * n_m + k];
-          if (std::abs(h_jk) == 0.0)
+          if (std::abs(h_jk) == 0.0) {
             continue;
+          }
           const auto xj = spaces[j].Transform();
-          for (std::size_t a = 0; a < d; ++a)
-            for (std::size_t b = 0; b < d; ++b)
+          for (std::size_t a = 0; a < d; ++a) {
+            for (std::size_t b = 0; b < d; ++b) {
               block_tmp.Span()[a * d + b] = s_full.At({k * d + a, j * d + b});
+            }
+          }
           auto c_kj = AllocateSolverBuffer<T>(allocator, rk * rj);
           const bool ref_j = spaces[j].Diagnostics().refinement_steps > 0;
           if (ref_k || ref_j) {
-            NEVPT2ExtendedCongruenceRectInto<T>(
+            ICMetricExtendedCongruenceInto<T>(
                 xk, NDArray<const T, 2>(block_tmp.Span(), {d, d}), xj,
                 NDArray<T, 2>(c_kj.Span(), {rk, rj}), allocator);
           } else {
@@ -916,18 +843,22 @@ NEVPT2Result<T> SolveFICOrMSFICFromPrepared(const ICMOIntegrals<T>& ints,
             MatmulInto(xk.Adjoint(), NDArray<const T, 2>(sx.Span(), {d, rj}),
                        NDArray<T, 2>(c_kj.Span(), {rk, rj}));
           }
-          for (std::size_t a = 0; a < rk; ++a)
-            for (std::size_t b = 0; b < rj; ++b)
+          for (std::size_t a = 0; a < rk; ++a) {
+            for (std::size_t b = 0; b < rj; ++b) {
               f_orth.At({offsets[k] + a, offsets[j] + b}) -=
                   h_jk * c_kj.Span()[a * rj + b];
+            }
+          }
         }
       }
 
       auto f_sym = AllocateSolverBuffer<T>(allocator, r_tot * r_tot);
-      for (std::size_t i = 0; i < r_tot; ++i)
-        for (std::size_t j = 0; j < r_tot; ++j)
+      for (std::size_t i = 0; i < r_tot; ++i) {
+        for (std::size_t j = 0; j < r_tot; ++j) {
           f_sym.Span()[i * r_tot + j] =
               T{0.5} * (f_orth.At({i, j}) + ArrayConjugate(f_orth.At({j, i})));
+        }
+      }
 
       auto spec = AllocateSolverBuffer<double>(allocator, r_tot);
       auto z_buf = AllocateSolverBuffer<T>(allocator, r_tot * r_tot);
@@ -1009,8 +940,9 @@ NEVPT2Result<T> SolveFICOrMSFICFromPrepared(const ICMOIntegrals<T>& ints,
         std::ranges::fill(t_full.Span(), T{});
         for (std::size_t k = 0; k < n_m; ++k) {
           const auto rk = spaces[k].KeptDimension();
-          if (rk == 0)
+          if (rk == 0) {
             continue;
+          }
           auto col_out = AllocateSolverBuffer<T>(allocator, d);
           MatmulInto(
               spaces[k].Transform(),
@@ -1132,14 +1064,14 @@ NEVPT2Result<T> RunFICOrMSFICNEVPT2(
   const auto na = ints_in.dims.n_active;
   ArrayRequire(n_m > 0 && na == ref.n_active, ArrayErrorCode::kShape);
 
-  auto ints = NEVPT2CloneIntegrals(ints_in, allocator);
+  auto ints = ints_in.Clone(allocator);
   const NDArray<const T, 2> fock_rdm1 =
       external_sa_rdm1.has_value()
           ? *external_sa_rdm1
           : NDArray<const T, 2>(ref.sa_rdm1.Span(), {na, na});
   Buffer<double> eps_i, eps_e;
-  NEVPT2PrepareFockAndOrbitals(ints, fock_rdm1, options.semicanonicalize,
-                               allocator, eps_i, eps_e, context);
+  ICPrepareFockAndOrbitals(ints, fock_rdm1, options.semicanonicalize, allocator,
+                           eps_i, eps_e, context);
 
   ICPrepareFlags prep_flags;
   prep_flags.need_metric = true;
@@ -1170,8 +1102,8 @@ NEVPT2Result<T> RunNEVPT2(
     case NEVPT2Variant::kQDSCBloch:
       return RunSCOrQDSCNEVPT2<T>(ints, ref, options, allocator, context);
     case NEVPT2Variant::kFIC:
-    case NEVPT2Variant::kMSFIC_SSSR:
-    case NEVPT2Variant::kMSFIC_MSMR:
+    case NEVPT2Variant::kMSFICSSSR:
+    case NEVPT2Variant::kMSFICMSMR:
       return RunFICOrMSFICNEVPT2<T>(ints, ref, options, allocator, context,
                                     external_sa_rdm1);
   }
@@ -1183,8 +1115,6 @@ NEVPT2Result<T> RunNEVPT2(
 // AutoQC HF + MCSCFResult (no manual allocator or RDM creation required).
 template <class HF, std::size_t targets, LapackScalar T>
 class NEVPT2 {
-  static constexpr bool kSpinor = !std::same_as<T, double>;
-
  public:
   NEVPT2(const HF& hf, const MCSCFResult<targets, T>& mcscf)
       : hf_(hf), mcscf_(mcscf) {}
@@ -1205,28 +1135,23 @@ class NEVPT2 {
     const auto allocator = mcscf_.reference.Molecule().GetAllocator();
     const auto partition =
         ICOrbitalPartition::FromMCSCF(mcscf_, allocator, options.extra_frozen);
-    const CITrialOrbitals<T>* trial =
-        mcscf_.frame.has_value() ? &(*mcscf_.frame) : nullptr;
-    ICMOIntegrals<T> ints;
-    if constexpr (!kSpinor) {
-      ints = ICMOIntegrals<double>::FromMolecularSpatialHF(
-          context, hf_, mcscf_.reference, partition, ICIntegralDemand::kNEVPT2,
-          allocator, trial, options.integral_backend);
-    } else {
-      ints = ICMOIntegrals<std::complex<double>>::FromMolecularSpinor2CHF(
-          context, hf_, mcscf_.reference, partition, ICIntegralDemand::kNEVPT2,
-          allocator, trial, options.integral_backend);
-    }
+    const auto ints = ICMOIntegrals<T>::FromMCSCF(
+        context, hf_, mcscf_, partition, ICIntegralDemand::kNEVPT2, allocator,
+        options.integral_backend);
     const auto full_ref =
         ICReference<T>::FromMCSCF(mcscf_, ints, allocator, &context);
-    if (model_subset.empty()) {
-      return RunNEVPT2<T>(ints, full_ref, options, allocator, &context);
-    }
-    const auto sub_ref =
-        full_ref.Subset(model_subset, ints, allocator, &context);
-    const NDArray<const T, 2> sa_rdm1(full_ref.sa_rdm1.Span(),
-                                      {full_ref.n_active, full_ref.n_active});
-    return RunNEVPT2<T>(ints, sub_ref, options, allocator, &context, sa_rdm1);
+    auto result = [&] {
+      if (model_subset.empty()) {
+        return RunNEVPT2<T>(ints, full_ref, options, allocator, &context);
+      }
+      const auto sub_ref =
+          full_ref.Subset(model_subset, ints, allocator, &context);
+      const NDArray<const T, 2> sa_rdm1(full_ref.sa_rdm1.Span(),
+                                        {full_ref.n_active, full_ref.n_active});
+      return RunNEVPT2<T>(ints, sub_ref, options, allocator, &context, sa_rdm1);
+    }();
+    result.resource_owner = mcscf_.reference.Molecule().ResourceOwner();
+    return result;
   }
 
  private:

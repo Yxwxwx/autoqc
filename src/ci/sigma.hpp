@@ -243,9 +243,9 @@ class CIDeterminantOperator {
                      NDArray<T, 2> output, Allocator allocator,
                      std::size_t page_rows = 256) {
     static_assert(degree >= 1 && degree <= 4);
-    ArrayRequire(bra.Size() == space_.Dimension() &&
-                     ket.Size() == space_.Dimension(),
-                 ArrayErrorCode::kShape);
+    ArrayRequire(
+        bra.Size() == space_.Dimension() && ket.Size() == space_.Dimension(),
+        ArrayErrorCode::kShape);
     CheckOutput(output, bra, ket);
     const bool share = bra.data() == ket.data() && bra.Size() == ket.Size() &&
                        bra.strides()[0] == ket.strides()[0] &&
@@ -255,7 +255,9 @@ class CIDeterminantOperator {
       auto bits = occupation_.Span();
       for (std::size_t row = 0; row < amplitudes.Size(); ++row) {
         const T amp = amplitudes.At({row});
-        if (amp == T{}) continue;
+        if (amp == T{}) {
+          continue;
+        }
         space_.UnrankInto(row, bits);
         use(bits, amp);
       }

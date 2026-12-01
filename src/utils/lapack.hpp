@@ -401,15 +401,15 @@ inline LapackWorkspaceSize LapackZgeevWorkspace(std::size_t n,
   if (optimal) {
     std::complex<double> a{}, w{}, vl{}, vr{}, work{};
     double rwork{};
-    size.info = LapackZgeev(static_cast<int>(n), &a, &w,
-                            left_vectors ? &vl : nullptr,
-                            right_vectors ? &vr : nullptr, &work, -1, &rwork);
+    size.info =
+        LapackZgeev(static_cast<int>(n), &a, &w, left_vectors ? &vl : nullptr,
+                    right_vectors ? &vr : nullptr, &work, -1, &rwork);
     if (!size.info && !LapackWorkLength(std::real(work))) {
       size.info = std::to_underlying(LapackError::kInvalidWorkspace);
     }
     if (!size.info) {
-      size.scalar =
-          std::max(size.scalar, std::size_t(std::ceil(std::real(work))));
+      size.scalar = std::max(
+          size.scalar, static_cast<std::size_t>(std::ceil(std::real(work))));
     }
   }
   return size;

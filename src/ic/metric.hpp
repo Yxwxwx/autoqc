@@ -55,53 +55,52 @@ using ICMetricExtendedScalar =
     std::conditional_t<std::is_same_v<T, double>, long double,
                        std::complex<long double>>;
 
-// Compute gram = x^H * s * x using extended precision accumulation so that
-// near-threshold metric orthogonalizers X = U s^{-1/2} achieve full double
-// precision orthonormality X^H S X = I after 1-2 refinement steps.
+// Small blocks use extended accumulation to preserve orthonormality near the
+// metric cutoff. Large blocks use BLAS, as in the refinement tolerance.
 template <LapackScalar T>
 void ICMetricExtendedCongruenceInto(NDArray<const T, 2> x,
-                                    NDArray<const T, 2> s, NDArray<T, 2> gram,
+                                    NDArray<const T, 2> op,
+                                    NDArray<const T, 2> y, NDArray<T, 2> out,
                                     Allocator allocator) {
   using Ext = ICMetricExtendedScalar<T>;
-  const auto n = x.shape()[0], k = x.shape()[1];
-  ArrayRequire(s.shape()[0] == n && s.shape()[1] == n && gram.shape()[0] == k &&
-                   gram.shape()[1] == k,
+  const auto m = x.shape()[0], rx = x.shape()[1];
+  const auto n = y.shape()[0], ry = y.shape()[1];
+  ArrayRequire(op.shape()[0] == m && op.shape()[1] == n &&
+                   out.shape()[0] == rx && out.shape()[1] == ry,
                ArrayErrorCode::kShape);
-  if (k == 0) {
+  if (rx == 0 || ry == 0) {
     return;
   }
-  // For large blocks (e.g. Fluorine n_A=16 SA6, n~11600), use threaded BLAS
-  // GEMM for X^H S X; retain 80-bit extended precision for small blocks.
-  if (n > 256) {
-    auto sx_buf = AllocateSolverBuffer<T>(allocator, ArrayMultiply(n, k));
-    const NDArray<T, 2> sx(sx_buf.Span(), {n, k});
-    MatmulInto(s, x, sx);
-    MatmulInto(x.Adjoint(), sx.AsConst(), gram);
+  if (m > 256 || n > 256) {
+    auto oy_buf = AllocateSolverBuffer<T>(allocator, ArrayMultiply(m, ry));
+    const NDArray<T, 2> oy(oy_buf.Span(), {m, ry});
+    MatmulInto(op, y, oy);
+    MatmulInto(x.Adjoint(), oy.AsConst(), out);
     return;
   }
-  auto sx_col = AllocateSolverBuffer<Ext>(allocator, n);
-  for (std::size_t j = 0; j < k; ++j) {
-    for (std::size_t a = 0; a < n; ++a) {
+  auto oy_col = AllocateSolverBuffer<Ext>(allocator, m);
+  for (std::size_t j = 0; j < ry; ++j) {
+    for (std::size_t a = 0; a < m; ++a) {
       Ext acc{};
       for (std::size_t b = 0; b < n; ++b) {
-        acc += Ext(s.At({a, b})) * Ext(x.At({b, j}));
+        acc += Ext(op.At({a, b})) * Ext(y.At({b, j}));
       }
-      sx_col.Data()[a] = acc;
+      oy_col.Data()[a] = acc;
     }
-    for (std::size_t i = 0; i < k; ++i) {
+    for (std::size_t i = 0; i < rx; ++i) {
       Ext total{};
-      for (std::size_t a = 0; a < n; ++a) {
+      for (std::size_t a = 0; a < m; ++a) {
         const Ext xa(x.At({a, i}));
         if constexpr (std::is_same_v<T, double>) {
-          total += xa * sx_col.Data()[a];
+          total += xa * oy_col.Data()[a];
         } else {
-          total += std::conj(xa) * sx_col.Data()[a];
+          total += std::conj(xa) * oy_col.Data()[a];
         }
       }
       if constexpr (std::is_same_v<T, double>) {
-        gram.At({i, j}) = static_cast<double>(total);
+        out.At({i, j}) = static_cast<double>(total);
       } else {
-        gram.At({i, j}) =
+        out.At({i, j}) =
             std::complex<double>(static_cast<double>(total.real()),
                                  static_cast<double>(total.imag()));
       }
@@ -233,8 +232,8 @@ class ICMetricSpace {
     auto gram_buf =
         AllocateSolverBuffer<T>(scratch_allocator, ArrayMultiply(k, k));
     const NDArray<T, 2> gram(gram_buf.Span(), {k, k});
-    ICMetricExtendedCongruenceInto(x.AsConst(), sym.AsConst(), gram,
-                                   scratch_allocator);
+    ICMetricExtendedCongruenceInto(x.AsConst(), sym.AsConst(), x.AsConst(),
+                                   gram, scratch_allocator);
     double defect = ICMetricIdentityDefect(gram.AsConst());
     out.diagnostics_.gram_error_before_refinement = defect;
 
@@ -274,7 +273,7 @@ class ICMetricSpace {
         const int g_info = EighInto(
             corr.AsConst(), g_evals, g_evecs,
             LapackWorkspace<T>{g_ws_s.Span(), g_ws_r.Span(), g_ws_i.Span()});
-        if (!(g_info == 0 && g_evals.At({0}) > 0.5)) {
+        if (g_info != 0 || !(g_evals.At({0}) > 0.5)) {
           msg::println<0>(stderr,
                           "ICMetric failure: Gram refinement Eigh info={} "
                           "min_g={:.3e} (n={}, k={})",
@@ -290,7 +289,8 @@ class ICMetricSpace {
         }
         MatmulInto(scaled.AsConst(), g_evecs.Adjoint(), corr);
         MatmulInto(x.AsConst(), corr.AsConst(), x_next);
-        ICMetricExtendedCongruenceInto(x_next.AsConst(), sym.AsConst(), gram,
+        ICMetricExtendedCongruenceInto(x_next.AsConst(), sym.AsConst(),
+                                       x_next.AsConst(), gram,
                                        scratch_allocator);
         const double next_defect = ICMetricIdentityDefect(gram.AsConst());
         if (next_defect >= defect) {

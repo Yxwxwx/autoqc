@@ -898,17 +898,17 @@ static void EmitMPProvider(
       split ? data_filename.c_str() : nullptr);
 }
 
-static void EmitICMRProgram(
-    std::FILE* header, std::FILE* manifest, std::string_view symbol,
-    std::span<const TensorEquation> equations,
-    std::span<const std::string_view> names,
-    const ICMRBindingTable& bindings, std::pmr::memory_resource* resource) {
+static void EmitICMRProgram(std::FILE* header, std::FILE* manifest,
+                            std::string_view symbol,
+                            std::span<const TensorEquation> equations,
+                            std::span<const std::string_view> names,
+                            const ICMRBindingTable& bindings,
+                            std::pmr::memory_resource* resource) {
   ArrayRequire(equations.size() == names.size() && !equations.empty(),
                ArrayErrorCode::kExpression);
   std::pmr::vector<const TensorEquation*> non_empty(resource);
-  std::pmr::vector<std::size_t> output_map(equations.size(),
-                                           static_cast<std::size_t>(-1),
-                                           resource);
+  std::pmr::vector<std::size_t> output_map(
+      equations.size(), static_cast<std::size_t>(-1), resource);
   non_empty.reserve(equations.size());
 
   msg::print<0>(manifest, "[program {}]\n", symbol);
@@ -950,30 +950,28 @@ static void EmitICMRProgram(
         WickContractionProgram::BuildFactored(non_empty, resource);
     EmitContractionProgram(header, program, data_symbol, bindings.uses,
                            resource);
-    msg::print<0>(manifest,
-                  "  dag: outputs={}/{} binary_steps={} original_steps={} "
-                  "shared_hits={}\n",
-                  non_empty.size(), equations.size(),
-                  program.Stats().binary_steps,
-                  program.Stats().original_binary_steps,
-                  program.Stats().shared_hits);
-    msg::println("ICMR AOT {}: outputs={}/{} binary={} original={} hits={}",
-                 symbol, non_empty.size(), equations.size(),
-                 program.Stats().binary_steps,
-                 program.Stats().original_binary_steps,
-                 program.Stats().shared_hits);
+    msg::print<0>(
+        manifest,
+        "  dag: outputs={}/{} binary_steps={} original_steps={} "
+        "shared_hits={}\n",
+        non_empty.size(), equations.size(), program.Stats().binary_steps,
+        program.Stats().original_binary_steps, program.Stats().shared_hits);
+    msg::println(
+        "ICMR AOT {}: outputs={}/{} binary={} original={} hits={}", symbol,
+        non_empty.size(), equations.size(), program.Stats().binary_steps,
+        program.Stats().original_binary_steps, program.Stats().shared_hits);
   } else {
     msg::print<0>(manifest, "  dag: empty\n");
   }
 
-  msg::print<0>(
-      header,
-      "struct {}Meta {{\n"
-      "static constexpr std::size_t kLogicalOutputs = {};\n"
-      "static constexpr std::size_t kNonEmptyOutputs = {};\n"
-      "static constexpr std::size_t kEmptyOutput = static_cast<std::size_t>(-1);\n"
-      "static constexpr std::array<std::size_t, {}> kOutputIndex{{{{",
-      symbol, equations.size(), non_empty.size(), equations.size());
+  msg::print<0>(header,
+                "struct {}Meta {{\n"
+                "static constexpr std::size_t kLogicalOutputs = {};\n"
+                "static constexpr std::size_t kNonEmptyOutputs = {};\n"
+                "static constexpr std::size_t kEmptyOutput = "
+                "static_cast<std::size_t>(-1);\n"
+                "static constexpr std::array<std::size_t, {}> kOutputIndex{{{{",
+                symbol, equations.size(), non_empty.size(), equations.size());
   for (std::size_t i = 0; i < output_map.size(); ++i) {
     if (output_map[i] == static_cast<std::size_t>(-1)) {
       msg::print<0>(header, "{}kEmptyOutput", i ? "," : "");
@@ -996,37 +994,32 @@ static void EmitICMRProvider(std::string_view suite, const char* filename,
   const ICMRBindingTable spinor_bindings(true, resource);
   const ICMRBindingTable scalar_bindings(false, resource);
 
-  std::array<std::string_view, kICSpinorActiveBlockCount> spinor_active_names{};
-  for (std::size_t i = 0; i < kICSpinorActiveBlockCount; ++i) {
-    spinor_active_names[i] = kICSpinorActiveBlocks[i].name;
-  }
-  std::array<std::string_view, kICScalarActiveBlockCount> scalar_active_names{};
-  for (std::size_t i = 0; i < kICScalarActiveBlockCount; ++i) {
-    scalar_active_names[i] = kICScalarActiveBlocks[i].name;
-  }
-  std::array<std::string_view, kICSpinorChannelCount> spinor_ch_names{};
-  for (std::size_t i = 0; i < kICSpinorChannelCount; ++i) {
-    spinor_ch_names[i] = kICSpinorChannels[i].name;
-  }
-  std::array<std::string_view, kICScalarChannelCount> scalar_ch_names{};
-  for (std::size_t i = 0; i < kICScalarChannelCount; ++i) {
-    scalar_ch_names[i] = kICScalarChannels[i].name;
-  }
+  const auto names = []<class Description, std::size_t count>(
+                         const std::array<Description, count>& descriptions) {
+    std::array<std::string_view, count> result{};
+    std::ranges::transform(descriptions, result.begin(), &Description::name);
+    return result;
+  };
+  const auto spinor_active_names = names(kICSpinorActiveBlocks);
+  const auto scalar_active_names = names(kICScalarActiveBlocks);
+  const auto spinor_ch_names = names(kICSpinorChannels);
+  const auto scalar_ch_names = names(kICScalarChannels);
 
   WriteWickProvider(
       filename, resource,
       [&](std::FILE* header, std::FILE* manifest) {
         const std::string_view guard =
-            is_nevpt2 ? "AUTOQC_GENERATED_IC_NEVPT2_KERNELS_HPP"
+            is_nevpt2   ? "AUTOQC_GENERATED_IC_NEVPT2_KERNELS_HPP"
             : is_caspt2 ? "AUTOQC_GENERATED_IC_CASPT2_KERNELS_HPP"
                         : "AUTOQC_GENERATED_IC_MRCISD_KERNELS_HPP";
-        msg::print<0>(header,
-                      "// Generated ICMR ({}) Wick contraction kernels; do not edit.\n"
-                      "#ifndef {}\n#define {}\n"
-                      "#include <array>\n#include <cstddef>\n#include <utility>\n"
-                      "#include \"ic/equations.hpp\"\n"
-                      "#include \"wick/program.hpp\"\nnamespace autoqc {{\n",
-                      suite, guard, guard);
+        msg::print<0>(
+            header,
+            "// Generated ICMR ({}) Wick contraction kernels; do not edit.\n"
+            "#ifndef {}\n#define {}\n"
+            "#include <array>\n#include <cstddef>\n#include <utility>\n"
+            "#include \"ic/equations.hpp\"\n"
+            "#include \"wick/program.hpp\"\nnamespace autoqc {{\n",
+            suite, guard, guard);
         msg::print<0>(manifest, "# AutoQC ICMR Wick Codegen Manifest ({})\n",
                       suite);
 

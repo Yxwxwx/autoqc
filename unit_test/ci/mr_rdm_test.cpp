@@ -92,6 +92,23 @@ TEST(MRRDM, SpinorPacked1To4RDMsAndTRDMsMatchL0Oracle) {
     check_rank.template operator()<4>(b, k);
   }
 
+  // A malformed broadcast target on a single rank must fail collectively,
+  // before the root clears or writes its output.
+  if (context.Size() > 1) {
+    using Scalar = std::complex<double>;
+    const std::array<Scalar, 2> state{1.0, 0.0};
+    const NDArray<const Scalar, 1> vector(state, {2});
+    const Scalar sentinel{9.0};
+    std::array<Scalar, 4> output{sentinel, sentinel, sentinel, sentinel};
+    const auto target = context.Rank() == 0 ? NDArray<Scalar, 2>(output, {2, 2})
+                                            : NDArray<Scalar, 2>{};
+    EXPECT_THROW(CIPackedRDMFromDeterminantsInto<1>(
+                     2, 1, vector, vector, target, alloc, &context, 0, true),
+                 ArrayError);
+    EXPECT_TRUE(std::ranges::all_of(
+        output, [&](const auto& value) { return value == sentinel; }));
+  }
+
   context.Close();
   runtime.Shutdown();
 }

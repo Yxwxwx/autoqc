@@ -103,8 +103,7 @@ constexpr std::string_view ICClassName(std::size_t cls) noexcept {
 }
 
 template <LapackScalar T>
-constexpr std::size_t ICClassActiveDim(std::size_t cls,
-                                       std::size_t n_a) noexcept {
+constexpr std::size_t ICClassActiveDim(std::size_t cls, std::size_t n_a) {
   if constexpr (std::same_as<T, double>) {
     return ICScalarActiveRawDimension(static_cast<ICScalarFamily>(cls), n_a);
   } else {
@@ -138,47 +137,65 @@ std::pmr::vector<ICExternalTuple> ICEnumerateExternalTuples(
   if constexpr (!std::same_as<T, double>) {
     switch (static_cast<ICSector>(cls)) {
       case ICSector::kCCVV:
-        for (std::size_t i = 0; i < ni; ++i)
-          for (std::size_t j = i + 1; j < ni; ++j)
-            for (std::size_t r = 0; r < ne; ++r)
-              for (std::size_t s = r + 1; s < ne; ++s)
+        for (std::size_t i = 0; i < ni; ++i) {
+          for (std::size_t j = i + 1; j < ni; ++j) {
+            for (std::size_t r = 0; r < ne; ++r) {
+              for (std::size_t s = r + 1; s < ne; ++s) {
                 out.push_back(
                     {{i, j, r, s}, 4, ee(r) + ee(s) - ei(i) - ei(j), 1.0});
+              }
+            }
+          }
+        }
         break;
       case ICSector::kCAVV:
-        for (std::size_t i = 0; i < ni; ++i)
-          for (std::size_t r = 0; r < ne; ++r)
-            for (std::size_t s = r + 1; s < ne; ++s)
+        for (std::size_t i = 0; i < ni; ++i) {
+          for (std::size_t r = 0; r < ne; ++r) {
+            for (std::size_t s = r + 1; s < ne; ++s) {
               out.push_back({{i, r, s, 0}, 3, ee(r) + ee(s) - ei(i), 1.0});
+            }
+          }
+        }
         break;
       case ICSector::kCCAV:
-        for (std::size_t i = 0; i < ni; ++i)
-          for (std::size_t j = i + 1; j < ni; ++j)
-            for (std::size_t r = 0; r < ne; ++r)
+        for (std::size_t i = 0; i < ni; ++i) {
+          for (std::size_t j = i + 1; j < ni; ++j) {
+            for (std::size_t r = 0; r < ne; ++r) {
               out.push_back({{i, j, r, 0}, 3, ee(r) - ei(i) - ei(j), 1.0});
+            }
+          }
+        }
         break;
       case ICSector::kAAVV:
-        for (std::size_t r = 0; r < ne; ++r)
-          for (std::size_t s = r + 1; s < ne; ++s)
+        for (std::size_t r = 0; r < ne; ++r) {
+          for (std::size_t s = r + 1; s < ne; ++s) {
             out.push_back({{r, s, 0, 0}, 2, ee(r) + ee(s), 1.0});
+          }
+        }
         break;
       case ICSector::kCCAA:
-        for (std::size_t i = 0; i < ni; ++i)
-          for (std::size_t j = i + 1; j < ni; ++j)
+        for (std::size_t i = 0; i < ni; ++i) {
+          for (std::size_t j = i + 1; j < ni; ++j) {
             out.push_back({{i, j, 0, 0}, 2, -ei(i) - ei(j), 1.0});
+          }
+        }
         break;
       case ICSector::kCAAV:
-        for (std::size_t i = 0; i < ni; ++i)
-          for (std::size_t r = 0; r < ne; ++r)
+        for (std::size_t i = 0; i < ni; ++i) {
+          for (std::size_t r = 0; r < ne; ++r) {
             out.push_back({{i, r, 0, 0}, 2, ee(r) - ei(i), 1.0});
+          }
+        }
         break;
       case ICSector::kAAAV:
-        for (std::size_t r = 0; r < ne; ++r)
+        for (std::size_t r = 0; r < ne; ++r) {
           out.push_back({{r, 0, 0, 0}, 1, ee(r), 1.0});
+        }
         break;
       case ICSector::kCAAA:
-        for (std::size_t i = 0; i < ni; ++i)
+        for (std::size_t i = 0; i < ni; ++i) {
           out.push_back({{i, 0, 0, 0}, 1, -ei(i), 1.0});
+        }
         break;
       default:
         break;
@@ -186,91 +203,123 @@ std::pmr::vector<ICExternalTuple> ICEnumerateExternalTuples(
   } else {
     switch (static_cast<ICScalarFamily>(cls)) {
       case ICScalarFamily::kCCVVPlus:
-        for (std::size_t i = 0; i < ni; ++i)
-          for (std::size_t j = i; j < ni; ++j)
-            for (std::size_t r = 0; r < ne; ++r)
-              for (std::size_t s = r; s < ne; ++s)
+        for (std::size_t i = 0; i < ni; ++i) {
+          for (std::size_t j = i; j < ni; ++j) {
+            for (std::size_t r = 0; r < ne; ++r) {
+              for (std::size_t s = r; s < ne; ++s) {
                 out.push_back({{i, j, r, s},
                                4,
                                ee(r) + ee(s) - ei(i) - ei(j),
                                ICScalarSymmetricPairScale(i == j, r == s)});
+              }
+            }
+          }
+        }
         break;
       case ICScalarFamily::kCCVVMinus:
-        for (std::size_t i = 0; i < ni; ++i)
-          for (std::size_t j = i + 1; j < ni; ++j)
-            for (std::size_t r = 0; r < ne; ++r)
-              for (std::size_t s = r + 1; s < ne; ++s)
+        for (std::size_t i = 0; i < ni; ++i) {
+          for (std::size_t j = i + 1; j < ni; ++j) {
+            for (std::size_t r = 0; r < ne; ++r) {
+              for (std::size_t s = r + 1; s < ne; ++s) {
                 out.push_back(
                     {{i, j, r, s}, 4, ee(r) + ee(s) - ei(i) - ei(j), 0.5});
+              }
+            }
+          }
+        }
         break;
       case ICScalarFamily::kCAVVPlus:
-        for (std::size_t i = 0; i < ni; ++i)
-          for (std::size_t r = 0; r < ne; ++r)
-            for (std::size_t s = r; s < ne; ++s)
+        for (std::size_t i = 0; i < ni; ++i) {
+          for (std::size_t r = 0; r < ne; ++r) {
+            for (std::size_t s = r; s < ne; ++s) {
               out.push_back({{i, r, s, 0},
                              3,
                              ee(r) + ee(s) - ei(i),
                              ICScalarSymmetricPairScale(r == s)});
+            }
+          }
+        }
         break;
       case ICScalarFamily::kCAVVMinus:
-        for (std::size_t i = 0; i < ni; ++i)
-          for (std::size_t r = 0; r < ne; ++r)
-            for (std::size_t s = r + 1; s < ne; ++s)
+        for (std::size_t i = 0; i < ni; ++i) {
+          for (std::size_t r = 0; r < ne; ++r) {
+            for (std::size_t s = r + 1; s < ne; ++s) {
               out.push_back({{i, r, s, 0}, 3, ee(r) + ee(s) - ei(i), 0.5});
+            }
+          }
+        }
         break;
       case ICScalarFamily::kCCAVPlus:
-        for (std::size_t i = 0; i < ni; ++i)
-          for (std::size_t j = i; j < ni; ++j)
-            for (std::size_t r = 0; r < ne; ++r)
+        for (std::size_t i = 0; i < ni; ++i) {
+          for (std::size_t j = i; j < ni; ++j) {
+            for (std::size_t r = 0; r < ne; ++r) {
               out.push_back({{i, j, r, 0},
                              3,
                              ee(r) - ei(i) - ei(j),
                              ICScalarSymmetricPairScale(i == j)});
+            }
+          }
+        }
         break;
       case ICScalarFamily::kCCAVMinus:
-        for (std::size_t i = 0; i < ni; ++i)
-          for (std::size_t j = i + 1; j < ni; ++j)
-            for (std::size_t r = 0; r < ne; ++r)
+        for (std::size_t i = 0; i < ni; ++i) {
+          for (std::size_t j = i + 1; j < ni; ++j) {
+            for (std::size_t r = 0; r < ne; ++r) {
               out.push_back({{i, j, r, 0}, 3, ee(r) - ei(i) - ei(j), 0.5});
+            }
+          }
+        }
         break;
       case ICScalarFamily::kAAVVPlus:
-        for (std::size_t r = 0; r < ne; ++r)
-          for (std::size_t s = r; s < ne; ++s)
+        for (std::size_t r = 0; r < ne; ++r) {
+          for (std::size_t s = r; s < ne; ++s) {
             out.push_back({{r, s, 0, 0},
                            2,
                            ee(r) + ee(s),
                            ICScalarSymmetricPairScale(r == s)});
+          }
+        }
         break;
       case ICScalarFamily::kAAVVMinus:
-        for (std::size_t r = 0; r < ne; ++r)
-          for (std::size_t s = r + 1; s < ne; ++s)
+        for (std::size_t r = 0; r < ne; ++r) {
+          for (std::size_t s = r + 1; s < ne; ++s) {
             out.push_back({{r, s, 0, 0}, 2, ee(r) + ee(s), 0.5});
+          }
+        }
         break;
       case ICScalarFamily::kCCAAPlus:
-        for (std::size_t i = 0; i < ni; ++i)
-          for (std::size_t j = i; j < ni; ++j)
+        for (std::size_t i = 0; i < ni; ++i) {
+          for (std::size_t j = i; j < ni; ++j) {
             out.push_back({{i, j, 0, 0},
                            2,
                            -ei(i) - ei(j),
                            ICScalarSymmetricPairScale(i == j)});
+          }
+        }
         break;
       case ICScalarFamily::kCCAAMinus:
-        for (std::size_t i = 0; i < ni; ++i)
-          for (std::size_t j = i + 1; j < ni; ++j)
+        for (std::size_t i = 0; i < ni; ++i) {
+          for (std::size_t j = i + 1; j < ni; ++j) {
             out.push_back({{i, j, 0, 0}, 2, -ei(i) - ei(j), 0.5});
+          }
+        }
         break;
       case ICScalarFamily::kCAAV:
-        for (std::size_t i = 0; i < ni; ++i)
-          for (std::size_t r = 0; r < ne; ++r)
+        for (std::size_t i = 0; i < ni; ++i) {
+          for (std::size_t r = 0; r < ne; ++r) {
             out.push_back({{i, r, 0, 0}, 2, ee(r) - ei(i), 1.0});
+          }
+        }
         break;
       case ICScalarFamily::kAAAV:
-        for (std::size_t r = 0; r < ne; ++r)
+        for (std::size_t r = 0; r < ne; ++r) {
           out.push_back({{r, 0, 0, 0}, 1, ee(r), 1.0});
+        }
         break;
       case ICScalarFamily::kCAAA:
-        for (std::size_t i = 0; i < ni; ++i)
+        for (std::size_t i = 0; i < ni; ++i) {
           out.push_back({{i, 0, 0, 0}, 1, -ei(i), 1.0});
+        }
         break;
     }
   }
@@ -295,36 +344,49 @@ void ICForEachActiveIndex(std::size_t cls, std::size_t n_a, Fn&& fn) {
         break;
       case ICSector::kCAVV:
       case ICSector::kCCAV:
-        for (std::size_t a = 0; a < n_a; ++a)
+        for (std::size_t a = 0; a < n_a; ++a) {
           fn(mu++, 0UZ, a);
+        }
         break;
       case ICSector::kAAVV:
       case ICSector::kCCAA:
-        for (std::size_t a = 0; a < n_a; ++a)
-          for (std::size_t b = a + 1; b < n_a; ++b)
+        for (std::size_t a = 0; a < n_a; ++a) {
+          for (std::size_t b = a + 1; b < n_a; ++b) {
             fn(mu++, 0UZ, a * n_a + b);
+          }
+        }
         break;
       case ICSector::kCAAV:
         fn(mu++, 0UZ, 0UZ);
-        for (std::size_t a = 0; a < n_a; ++a)
-          for (std::size_t b = 0; b < n_a; ++b)
+        for (std::size_t a = 0; a < n_a; ++a) {
+          for (std::size_t b = 0; b < n_a; ++b) {
             fn(mu++, 1UZ, a * n_a + b);
+          }
+        }
         break;
       case ICSector::kAAAV:
-        for (std::size_t a = 0; a < n_a; ++a)
+        for (std::size_t a = 0; a < n_a; ++a) {
           fn(mu++, 0UZ, a);
-        for (std::size_t a = 0; a < n_a; ++a)
-          for (std::size_t b = 0; b < n_a; ++b)
-            for (std::size_t c = b + 1; c < n_a; ++c)
+        }
+        for (std::size_t a = 0; a < n_a; ++a) {
+          for (std::size_t b = 0; b < n_a; ++b) {
+            for (std::size_t c = b + 1; c < n_a; ++c) {
               fn(mu++, 1UZ, (a * n_a + b) * n_a + c);
+            }
+          }
+        }
         break;
       case ICSector::kCAAA:
-        for (std::size_t a = 0; a < n_a; ++a)
+        for (std::size_t a = 0; a < n_a; ++a) {
           fn(mu++, 0UZ, a);
-        for (std::size_t a = 0; a < n_a; ++a)
-          for (std::size_t b = a + 1; b < n_a; ++b)
-            for (std::size_t c = 0; c < n_a; ++c)
+        }
+        for (std::size_t a = 0; a < n_a; ++a) {
+          for (std::size_t b = a + 1; b < n_a; ++b) {
+            for (std::size_t c = 0; c < n_a; ++c) {
               fn(mu++, 1UZ, (a * n_a + b) * n_a + c);
+            }
+          }
+        }
         break;
       default:
         break;
@@ -340,38 +402,51 @@ void ICForEachActiveIndex(std::size_t cls, std::size_t n_a, Fn&& fn) {
       case ICScalarFamily::kCAVVMinus:
       case ICScalarFamily::kCCAVPlus:
       case ICScalarFamily::kCCAVMinus:
-        for (std::size_t a = 0; a < n_a; ++a)
+        for (std::size_t a = 0; a < n_a; ++a) {
           fn(mu++, 0UZ, a);
+        }
         break;
       case ICScalarFamily::kAAVVPlus:
       case ICScalarFamily::kCCAAPlus:
-        for (std::size_t a = 0; a < n_a; ++a)
-          for (std::size_t b = a; b < n_a; ++b)
+        for (std::size_t a = 0; a < n_a; ++a) {
+          for (std::size_t b = a; b < n_a; ++b) {
             fn(mu++, 0UZ, a * n_a + b);
+          }
+        }
         break;
       case ICScalarFamily::kAAVVMinus:
       case ICScalarFamily::kCCAAMinus:
-        for (std::size_t a = 0; a < n_a; ++a)
-          for (std::size_t b = a + 1; b < n_a; ++b)
+        for (std::size_t a = 0; a < n_a; ++a) {
+          for (std::size_t b = a + 1; b < n_a; ++b) {
             fn(mu++, 0UZ, a * n_a + b);
+          }
+        }
         break;
       case ICScalarFamily::kCAAV:
         fn(mu++, 0UZ, 0UZ);
-        for (std::size_t a = 0; a < n_a; ++a)
-          for (std::size_t b = 0; b < n_a; ++b)
+        for (std::size_t a = 0; a < n_a; ++a) {
+          for (std::size_t b = 0; b < n_a; ++b) {
             fn(mu++, 1UZ, a * n_a + b);
-        for (std::size_t a = 0; a < n_a; ++a)
-          for (std::size_t b = 0; b < n_a; ++b)
+          }
+        }
+        for (std::size_t a = 0; a < n_a; ++a) {
+          for (std::size_t b = 0; b < n_a; ++b) {
             fn(mu++, 2UZ, a * n_a + b);
+          }
+        }
         break;
       case ICScalarFamily::kAAAV:
       case ICScalarFamily::kCAAA:
-        for (std::size_t a = 0; a < n_a; ++a)
+        for (std::size_t a = 0; a < n_a; ++a) {
           fn(mu++, 0UZ, a);
-        for (std::size_t a = 0; a < n_a; ++a)
-          for (std::size_t b = 0; b < n_a; ++b)
-            for (std::size_t c = 0; c < n_a; ++c)
+        }
+        for (std::size_t a = 0; a < n_a; ++a) {
+          for (std::size_t b = 0; b < n_a; ++b) {
+            for (std::size_t c = 0; c < n_a; ++c) {
               fn(mu++, 1UZ, (a * n_a + b) * n_a + c);
+            }
+          }
+        }
         break;
     }
   }
@@ -386,8 +461,9 @@ void ICAssembleActiveMatrixBlock(std::size_t cls, std::size_t n_a,
   ArrayRequire(dst.shape()[0] == d && dst.shape()[1] == d,
                ArrayErrorCode::kShape);
   FillInto(dst, T{});
-  if (d == 0)
+  if (d == 0) {
     return;
+  }
 
   constexpr bool kSpinor = !std::same_as<T, double>;
   // Collect component-pair block index -> (bra_comp, ket_comp, ket_stride).
@@ -419,8 +495,9 @@ void ICAssembleActiveMatrixBlock(std::size_t cls, std::size_t n_a,
     const std::size_t ar = kSpinor ? kICSpinorActiveBlocks[blk].ket_arity
                                    : kICScalarActiveBlocks[blk].ket_arity;
     std::size_t sz = 1;
-    for (std::size_t k = 0; k < ar; ++k)
+    for (std::size_t k = 0; k < ar; ++k) {
       sz *= n_a;
+    }
     return sz;
   };
 
@@ -430,8 +507,9 @@ void ICAssembleActiveMatrixBlock(std::size_t cls, std::size_t n_a,
             cls, n_a, [&](std::size_t nu, std::size_t kc, std::size_t klin) {
               const auto blk = find_block(bc, kc);
               const auto slot = Meta::kOutputIndex[blk];
-              if (slot == Meta::kEmptyOutput)
+              if (slot == Meta::kEmptyOutput) {
                 return;
+              }
               const auto view = ws.Output(slot);
               const auto ksz = ket_full_size(blk);
               dst.At({mu, nu}) =
@@ -460,8 +538,9 @@ void ICMapClassChannelsImpl(std::size_t cls,
     if constexpr (kScatter) {
       ch_views[ch][lin] += T(scale) * cls_arr.At({t, mu});
     } else {
-      if (!ch_views[ch].has_value())
+      if (!ch_views[ch].has_value()) {
         return;
+      }
       const auto& v = *ch_views[ch];
       cls_arr.At({t, mu}) += T(scale) * v.Read(v.LinearOffset(lin));
     }
@@ -479,61 +558,77 @@ void ICMapClassChannelsImpl(std::size_t cls,
         }
         case ICSector::kCAVV: {
           const auto i = idx[0], r = idx[1], s = idx[2];
-          for (std::size_t a = 0; a < na; ++a)
+          for (std::size_t a = 0; a < na; ++a) {
             touch(1, ((i * na + a) * ne + r) * ne + s, t, a, 1.0);
+          }
           break;
         }
         case ICSector::kCCAV: {
           const auto i = idx[0], j = idx[1], r = idx[2];
-          for (std::size_t a = 0; a < na; ++a)
+          for (std::size_t a = 0; a < na; ++a) {
             touch(2, ((i * ni + j) * na + a) * ne + r, t, a, 1.0);
+          }
           break;
         }
         case ICSector::kAAVV: {
           const auto r = idx[0], s = idx[1];
           std::size_t mu = 0;
-          for (std::size_t a = 0; a < na; ++a)
-            for (std::size_t b = a + 1; b < na; ++b, ++mu)
+          for (std::size_t a = 0; a < na; ++a) {
+            for (std::size_t b = a + 1; b < na; ++b, ++mu) {
               touch(3, ((a * na + b) * ne + r) * ne + s, t, mu, 1.0);
+            }
+          }
           break;
         }
         case ICSector::kCCAA: {
           const auto i = idx[0], j = idx[1];
           std::size_t mu = 0;
-          for (std::size_t a = 0; a < na; ++a)
-            for (std::size_t b = a + 1; b < na; ++b, ++mu)
+          for (std::size_t a = 0; a < na; ++a) {
+            for (std::size_t b = a + 1; b < na; ++b, ++mu) {
               touch(4, ((i * ni + j) * na + a) * na + b, t, mu, 1.0);
+            }
+          }
           break;
         }
         case ICSector::kCAAV: {
           const auto i = idx[0], r = idx[1];
           touch(5, i * ne + r, t, 0, 1.0);
           std::size_t mu = 1;
-          for (std::size_t a = 0; a < na; ++a)
-            for (std::size_t b = 0; b < na; ++b, ++mu)
+          for (std::size_t a = 0; a < na; ++a) {
+            for (std::size_t b = 0; b < na; ++b, ++mu) {
               touch(6, ((i * na + a) * na + b) * ne + r, t, mu, 1.0);
+            }
+          }
           break;
         }
         case ICSector::kAAAV: {
           const auto r = idx[0];
           std::size_t mu = 0;
-          for (std::size_t a = 0; a < na; ++a, ++mu)
+          for (std::size_t a = 0; a < na; ++a, ++mu) {
             touch(7, a * ne + r, t, mu, 1.0);
-          for (std::size_t a = 0; a < na; ++a)
-            for (std::size_t b = 0; b < na; ++b)
-              for (std::size_t c = b + 1; c < na; ++c, ++mu)
+          }
+          for (std::size_t a = 0; a < na; ++a) {
+            for (std::size_t b = 0; b < na; ++b) {
+              for (std::size_t c = b + 1; c < na; ++c, ++mu) {
                 touch(8, ((a * na + b) * na + c) * ne + r, t, mu, 1.0);
+              }
+            }
+          }
           break;
         }
         case ICSector::kCAAA: {
           const auto i = idx[0];
           std::size_t mu = 0;
-          for (std::size_t a = 0; a < na; ++a, ++mu)
+          for (std::size_t a = 0; a < na; ++a, ++mu) {
             touch(9, i * na + a, t, mu, 1.0);
-          for (std::size_t a = 0; a < na; ++a)
-            for (std::size_t b = a + 1; b < na; ++b)
-              for (std::size_t c = 0; c < na; ++c, ++mu)
+          }
+          for (std::size_t a = 0; a < na; ++a) {
+            for (std::size_t b = a + 1; b < na; ++b) {
+              for (std::size_t c = 0; c < na; ++c, ++mu) {
                 touch(10, ((i * na + a) * na + b) * na + c, t, mu, 1.0);
+              }
+            }
+          }
           break;
         }
         default:
@@ -577,75 +672,91 @@ void ICMapClassChannelsImpl(std::size_t cls,
         case ICScalarFamily::kAAVVPlus: {
           const auto r = idx[0], s = idx[1];
           std::size_t mu = 0;
-          for (std::size_t a = 0; a < na; ++a)
+          for (std::size_t a = 0; a < na; ++a) {
             for (std::size_t b = a; b < na; ++b, ++mu) {
               touch(3, ((a * na + b) * ne + r) * ne + s, t, mu, sc);
               touch(3, ((a * na + b) * ne + s) * ne + r, t, mu, sc);
             }
+          }
           break;
         }
         case ICScalarFamily::kAAVVMinus: {
           const auto r = idx[0], s = idx[1];
           std::size_t mu = 0;
-          for (std::size_t a = 0; a < na; ++a)
+          for (std::size_t a = 0; a < na; ++a) {
             for (std::size_t b = a + 1; b < na; ++b, ++mu) {
               touch(3, ((a * na + b) * ne + r) * ne + s, t, mu, sc);
               touch(3, ((a * na + b) * ne + s) * ne + r, t, mu, -sc);
             }
+          }
           break;
         }
         case ICScalarFamily::kCCAAPlus: {
           const auto i = idx[0], j = idx[1];
           std::size_t mu = 0;
-          for (std::size_t a = 0; a < na; ++a)
+          for (std::size_t a = 0; a < na; ++a) {
             for (std::size_t b = a; b < na; ++b, ++mu) {
               touch(4, ((i * ni + j) * na + a) * na + b, t, mu, sc);
               touch(4, ((j * ni + i) * na + a) * na + b, t, mu, sc);
             }
+          }
           break;
         }
         case ICScalarFamily::kCCAAMinus: {
           const auto i = idx[0], j = idx[1];
           std::size_t mu = 0;
-          for (std::size_t a = 0; a < na; ++a)
+          for (std::size_t a = 0; a < na; ++a) {
             for (std::size_t b = a + 1; b < na; ++b, ++mu) {
               touch(4, ((i * ni + j) * na + a) * na + b, t, mu, sc);
               touch(4, ((j * ni + i) * na + a) * na + b, t, mu, -sc);
             }
+          }
           break;
         }
         case ICScalarFamily::kCAAV: {
           const auto i = idx[0], r = idx[1];
           touch(5, i * ne + r, t, 0, 1.0);
           std::size_t mu = 1;
-          for (std::size_t a = 0; a < na; ++a)
-            for (std::size_t b = 0; b < na; ++b, ++mu)
+          for (std::size_t a = 0; a < na; ++a) {
+            for (std::size_t b = 0; b < na; ++b, ++mu) {
               touch(6, ((i * na + a) * na + b) * ne + r, t, mu, 1.0);
-          for (std::size_t a = 0; a < na; ++a)
-            for (std::size_t b = 0; b < na; ++b, ++mu)
+            }
+          }
+          for (std::size_t a = 0; a < na; ++a) {
+            for (std::size_t b = 0; b < na; ++b, ++mu) {
               touch(7, ((i * na + a) * na + b) * ne + r, t, mu, 1.0);
+            }
+          }
           break;
         }
         case ICScalarFamily::kAAAV: {
           const auto r = idx[0];
           std::size_t mu = 0;
-          for (std::size_t a = 0; a < na; ++a, ++mu)
+          for (std::size_t a = 0; a < na; ++a, ++mu) {
             touch(8, a * ne + r, t, mu, 1.0);
-          for (std::size_t a = 0; a < na; ++a)
-            for (std::size_t b = 0; b < na; ++b)
-              for (std::size_t c = 0; c < na; ++c, ++mu)
+          }
+          for (std::size_t a = 0; a < na; ++a) {
+            for (std::size_t b = 0; b < na; ++b) {
+              for (std::size_t c = 0; c < na; ++c, ++mu) {
                 touch(9, ((a * na + b) * na + c) * ne + r, t, mu, 1.0);
+              }
+            }
+          }
           break;
         }
         case ICScalarFamily::kCAAA: {
           const auto i = idx[0];
           std::size_t mu = 0;
-          for (std::size_t a = 0; a < na; ++a, ++mu)
+          for (std::size_t a = 0; a < na; ++a, ++mu) {
             touch(10, i * na + a, t, mu, 1.0);
-          for (std::size_t a = 0; a < na; ++a)
-            for (std::size_t b = 0; b < na; ++b)
-              for (std::size_t c = 0; c < na; ++c, ++mu)
+          }
+          for (std::size_t a = 0; a < na; ++a) {
+            for (std::size_t b = 0; b < na; ++b) {
+              for (std::size_t c = 0; c < na; ++c, ++mu) {
                 touch(11, ((i * na + a) * na + b) * na + c, t, mu, 1.0);
+              }
+            }
+          }
           break;
         }
       }
@@ -688,77 +799,93 @@ void ICFillSCPerturberCoeffInto(std::size_t cls, const ICExternalTuple& tup,
                ArrayErrorCode::kShape);
   std::ranges::fill(out, T{});
   const auto& idx = tup.idx;
-  const auto I = MROrbitalDomain::kInactive;
-  const auto A = MROrbitalDomain::kActive;
-  const auto E = MROrbitalDomain::kExternal;
+  const auto inactive = MROrbitalDomain::kInactive;
+  const auto active = MROrbitalDomain::kActive;
+  const auto external = MROrbitalDomain::kExternal;
 
   if constexpr (!std::same_as<T, double>) {
     switch (static_cast<ICSector>(cls)) {
       case ICSector::kCCVV: {
-        const auto v = ints.ERIBlock(E, E, I, I);
+        const auto v = ints.ERIBlock(external, external, inactive, inactive);
         out[0] = v.At({idx[2], idx[3], idx[0], idx[1]});
         break;
       }
       case ICSector::kCAVV: {
-        const auto v = ints.ERIBlock(E, E, I, A);
-        for (std::size_t a = 0; a < na; ++a)
+        const auto v = ints.ERIBlock(external, external, inactive, active);
+        for (std::size_t a = 0; a < na; ++a) {
           out[a] = v.At({idx[1], idx[2], idx[0], a});
+        }
         break;
       }
       case ICSector::kCCAV: {
-        const auto v = ints.ERIBlock(E, A, I, I);
-        for (std::size_t a = 0; a < na; ++a)
+        const auto v = ints.ERIBlock(external, active, inactive, inactive);
+        for (std::size_t a = 0; a < na; ++a) {
           out[a] = v.At({idx[2], a, idx[0], idx[1]});
+        }
         break;
       }
       case ICSector::kAAVV: {
-        const auto v = ints.ERIBlock(E, E, A, A);
+        const auto v = ints.ERIBlock(external, external, active, active);
         std::size_t mu = 0;
-        for (std::size_t a = 0; a < na; ++a)
-          for (std::size_t b = a + 1; b < na; ++b, ++mu)
+        for (std::size_t a = 0; a < na; ++a) {
+          for (std::size_t b = a + 1; b < na; ++b, ++mu) {
             out[mu] = v.At({idx[0], idx[1], a, b});
+          }
+        }
         break;
       }
       case ICSector::kCCAA: {
-        const auto v = ints.ERIBlock(A, A, I, I);
+        const auto v = ints.ERIBlock(active, active, inactive, inactive);
         std::size_t mu = 0;
-        for (std::size_t a = 0; a < na; ++a)
-          for (std::size_t b = a + 1; b < na; ++b, ++mu)
+        for (std::size_t a = 0; a < na; ++a) {
+          for (std::size_t b = a + 1; b < na; ++b, ++mu) {
             out[mu] = v.At({a, b, idx[0], idx[1]});
+          }
+        }
         break;
       }
       case ICSector::kCAAV: {
-        const auto fc = ints.OneBodyBlock(E, I);
-        const auto v = ints.ERIBlock(E, A, I, A);
+        const auto fc = ints.OneBodyBlock(external, inactive);
+        const auto v = ints.ERIBlock(external, active, inactive, active);
         out[0] = fc.At({idx[1], idx[0]});
         std::size_t mu = 1;
-        for (std::size_t a = 0; a < na; ++a)
-          for (std::size_t b = 0; b < na; ++b, ++mu)
+        for (std::size_t a = 0; a < na; ++a) {
+          for (std::size_t b = 0; b < na; ++b, ++mu) {
             out[mu] = v.At({idx[1], a, idx[0], b});
+          }
+        }
         break;
       }
       case ICSector::kAAAV: {
-        const auto fc = ints.OneBodyBlock(E, A);
-        const auto v = ints.ERIBlock(E, A, A, A);
+        const auto fc = ints.OneBodyBlock(external, active);
+        const auto v = ints.ERIBlock(external, active, active, active);
         std::size_t mu = 0;
-        for (std::size_t a = 0; a < na; ++a, ++mu)
+        for (std::size_t a = 0; a < na; ++a, ++mu) {
           out[mu] = fc.At({idx[0], a});
-        for (std::size_t a = 0; a < na; ++a)
-          for (std::size_t b = 0; b < na; ++b)
-            for (std::size_t c = b + 1; c < na; ++c, ++mu)
+        }
+        for (std::size_t a = 0; a < na; ++a) {
+          for (std::size_t b = 0; b < na; ++b) {
+            for (std::size_t c = b + 1; c < na; ++c, ++mu) {
               out[mu] = v.At({idx[0], a, b, c});
+            }
+          }
+        }
         break;
       }
       case ICSector::kCAAA: {
-        const auto fc = ints.OneBodyBlock(A, I);
-        const auto v = ints.ERIBlock(A, A, I, A);
+        const auto fc = ints.OneBodyBlock(active, inactive);
+        const auto v = ints.ERIBlock(active, active, inactive, active);
         std::size_t mu = 0;
-        for (std::size_t a = 0; a < na; ++a, ++mu)
+        for (std::size_t a = 0; a < na; ++a, ++mu) {
           out[mu] = fc.At({a, idx[0]});
-        for (std::size_t a = 0; a < na; ++a)
-          for (std::size_t b = a + 1; b < na; ++b)
-            for (std::size_t c = 0; c < na; ++c, ++mu)
+        }
+        for (std::size_t a = 0; a < na; ++a) {
+          for (std::size_t b = a + 1; b < na; ++b) {
+            for (std::size_t c = 0; c < na; ++c, ++mu) {
               out[mu] = v.At({a, b, idx[0], c});
+            }
+          }
+        }
         break;
       }
       default:
@@ -774,7 +901,7 @@ void ICFillSCPerturberCoeffInto(std::size_t cls, const ICExternalTuple& tup,
     const double sc = tup.pair_scale;
     switch (static_cast<ICScalarFamily>(cls)) {
       case ICScalarFamily::kCCVVPlus: {
-        const auto g = ints.ERIBlock(E, I, E, I);
+        const auto g = ints.ERIBlock(external, inactive, external, inactive);
         const auto i = idx[0], j = idx[1], r = idx[2], s = idx[3];
         if (i == j && r == s) {
           out[0] = 0.5 * g.At({r, i, r, i}) / (2.0 * sc);
@@ -786,13 +913,13 @@ void ICFillSCPerturberCoeffInto(std::size_t cls, const ICExternalTuple& tup,
         break;
       }
       case ICScalarFamily::kCCVVMinus: {
-        const auto g = ints.ERIBlock(E, I, E, I);
+        const auto g = ints.ERIBlock(external, inactive, external, inactive);
         const auto i = idx[0], j = idx[1], r = idx[2], s = idx[3];
         out[0] = g.At({r, i, s, j}) - g.At({s, i, r, j});
         break;
       }
       case ICScalarFamily::kCAVVPlus: {
-        const auto g = ints.ERIBlock(E, I, E, A);
+        const auto g = ints.ERIBlock(external, inactive, external, active);
         const auto i = idx[0], r = idx[1], s = idx[2];
         for (std::size_t a = 0; a < na; ++a) {
           if (r == s) {
@@ -804,14 +931,15 @@ void ICFillSCPerturberCoeffInto(std::size_t cls, const ICExternalTuple& tup,
         break;
       }
       case ICScalarFamily::kCAVVMinus: {
-        const auto g = ints.ERIBlock(E, I, E, A);
+        const auto g = ints.ERIBlock(external, inactive, external, active);
         const auto i = idx[0], r = idx[1], s = idx[2];
-        for (std::size_t a = 0; a < na; ++a)
+        for (std::size_t a = 0; a < na; ++a) {
           out[a] = g.At({r, i, s, a}) - g.At({s, i, r, a});
+        }
         break;
       }
       case ICScalarFamily::kCCAVPlus: {
-        const auto g = ints.ERIBlock(E, I, A, I);
+        const auto g = ints.ERIBlock(external, inactive, active, inactive);
         const auto i = idx[0], j = idx[1], r = idx[2];
         for (std::size_t a = 0; a < na; ++a) {
           if (i == j) {
@@ -823,14 +951,15 @@ void ICFillSCPerturberCoeffInto(std::size_t cls, const ICExternalTuple& tup,
         break;
       }
       case ICScalarFamily::kCCAVMinus: {
-        const auto g = ints.ERIBlock(E, I, A, I);
+        const auto g = ints.ERIBlock(external, inactive, active, inactive);
         const auto i = idx[0], j = idx[1], r = idx[2];
-        for (std::size_t a = 0; a < na; ++a)
+        for (std::size_t a = 0; a < na; ++a) {
           out[a] = g.At({r, j, a, i}) - g.At({r, i, a, j});
+        }
         break;
       }
       case ICScalarFamily::kAAVVPlus: {
-        const auto g = ints.ERIBlock(E, A, E, A);
+        const auto g = ints.ERIBlock(external, active, external, active);
         const auto r = idx[0], s = idx[1];
         // H has 1/2 sum_{a,b} [(rb|sa) E_{rb} E_{sa} + (sb|ra) E_{sb} E_{ra}]
         // for r<s, or 1/2 sum_{a,b} (rb|ra) E_{rb} E_{ra} for r==s. Summed over
@@ -850,16 +979,18 @@ void ICFillSCPerturberCoeffInto(std::size_t cls, const ICExternalTuple& tup,
         break;
       }
       case ICScalarFamily::kAAVVMinus: {
-        const auto g = ints.ERIBlock(E, A, E, A);
+        const auto g = ints.ERIBlock(external, active, external, active);
         const auto r = idx[0], s = idx[1];
         std::size_t mu = 0;
-        for (std::size_t a = 0; a < na; ++a)
-          for (std::size_t b = a + 1; b < na; ++b, ++mu)
+        for (std::size_t a = 0; a < na; ++a) {
+          for (std::size_t b = a + 1; b < na; ++b, ++mu) {
             out[mu] = g.At({r, b, s, a}) - g.At({s, b, r, a});
+          }
+        }
         break;
       }
       case ICScalarFamily::kCCAAPlus: {
-        const auto g = ints.ERIBlock(A, I, A, I);
+        const auto g = ints.ERIBlock(active, inactive, active, inactive);
         const auto i = idx[0], j = idx[1];
         std::size_t mu = 0;
         for (std::size_t a = 0; a < na; ++a) {
@@ -876,32 +1007,38 @@ void ICFillSCPerturberCoeffInto(std::size_t cls, const ICExternalTuple& tup,
         break;
       }
       case ICScalarFamily::kCCAAMinus: {
-        const auto g = ints.ERIBlock(A, I, A, I);
+        const auto g = ints.ERIBlock(active, inactive, active, inactive);
         const auto i = idx[0], j = idx[1];
         std::size_t mu = 0;
-        for (std::size_t a = 0; a < na; ++a)
-          for (std::size_t b = a + 1; b < na; ++b, ++mu)
+        for (std::size_t a = 0; a < na; ++a) {
+          for (std::size_t b = a + 1; b < na; ++b, ++mu) {
             out[mu] = g.At({b, i, a, j}) - g.At({b, j, a, i});
+          }
+        }
         break;
       }
       case ICScalarFamily::kCAAV: {
-        const auto fc = ints.OneBodyBlock(E, I);
-        const auto g1 = ints.ERIBlock(E, I, A, A);
-        const auto g2 = ints.ERIBlock(A, I, E, A);
+        const auto fc = ints.OneBodyBlock(external, inactive);
+        const auto g1 = ints.ERIBlock(external, inactive, active, active);
+        const auto g2 = ints.ERIBlock(active, inactive, external, active);
         const auto i = idx[0], r = idx[1];
         out[0] = fc.At({r, i});
         std::size_t mu = 1;
-        for (std::size_t a = 0; a < na; ++a)
-          for (std::size_t b = 0; b < na; ++b, ++mu)
+        for (std::size_t a = 0; a < na; ++a) {
+          for (std::size_t b = 0; b < na; ++b, ++mu) {
             out[mu] = g1.At({r, i, a, b});
-        for (std::size_t a = 0; a < na; ++a)
-          for (std::size_t b = 0; b < na; ++b, ++mu)
+          }
+        }
+        for (std::size_t a = 0; a < na; ++a) {
+          for (std::size_t b = 0; b < na; ++b, ++mu) {
             out[mu] = g2.At({a, i, r, b});
+          }
+        }
         break;
       }
       case ICScalarFamily::kAAAV: {
-        const auto fc = ints.OneBodyBlock(E, A);
-        const auto g = ints.ERIBlock(E, A, A, A);
+        const auto fc = ints.OneBodyBlock(external, active);
+        const auto g = ints.ERIBlock(external, active, active, active);
         const auto r = idx[0];
         std::size_t mu = 0;
         for (std::size_t a = 0; a < na; ++a, ++mu) {
@@ -911,23 +1048,30 @@ void ICFillSCPerturberCoeffInto(std::size_t cls, const ICExternalTuple& tup,
           }
           out[mu] = v;
         }
-        for (std::size_t a = 0; a < na; ++a)
-          for (std::size_t b = 0; b < na; ++b)
-            for (std::size_t c = 0; c < na; ++c, ++mu)
+        for (std::size_t a = 0; a < na; ++a) {
+          for (std::size_t b = 0; b < na; ++b) {
+            for (std::size_t c = 0; c < na; ++c, ++mu) {
               out[mu] = g.At({r, b, a, c});
+            }
+          }
+        }
         break;
       }
       case ICScalarFamily::kCAAA: {
-        const auto fc = ints.OneBodyBlock(A, I);
-        const auto g = ints.ERIBlock(A, I, A, A);
+        const auto fc = ints.OneBodyBlock(active, inactive);
+        const auto g = ints.ERIBlock(active, inactive, active, active);
         const auto i = idx[0];
         std::size_t mu = 0;
-        for (std::size_t a = 0; a < na; ++a, ++mu)
+        for (std::size_t a = 0; a < na; ++a, ++mu) {
           out[mu] = fc.At({a, i});
-        for (std::size_t a = 0; a < na; ++a)
-          for (std::size_t b = 0; b < na; ++b)
-            for (std::size_t c = 0; c < na; ++c, ++mu)
+        }
+        for (std::size_t a = 0; a < na; ++a) {
+          for (std::size_t b = 0; b < na; ++b) {
+            for (std::size_t c = 0; c < na; ++c, ++mu) {
               out[mu] = g.At({b, i, a, c});
+            }
+          }
+        }
         break;
       }
     }
@@ -1004,24 +1148,19 @@ ICPreparedBundle<T> ICPrepareBundle(
   for (std::size_t i = 0; i < n_m; ++i) {
     for (std::size_t j = 0; j < n_m; ++j) {
       T v = ref.h_ref.Span()[i * n_m + j];
-      if (i == j)
+      if (i == j) {
         v -= T(ints.e_closed);
+      }
       bundle.active_h_ref.Span()[i * n_m + j] = v;
     }
   }
 
   PmrResource pmr(allocator);
-  std::array<std::pmr::vector<ICExternalTuple>, kClasses> all_tuples = [&] {
-    std::array<std::pmr::vector<ICExternalTuple>, kClasses> arr{
-        [&]<std::size_t... Is>(std::index_sequence<Is...>) {
-          return std::array<std::pmr::vector<ICExternalTuple>, kClasses>{
-              (void(Is), std::pmr::vector<ICExternalTuple>(&pmr))...};
-        }(std::make_index_sequence<kClasses>{})};
-    for (std::size_t c = 0; c < kClasses; ++c) {
-      arr[c] = ICEnumerateExternalTuples<T>(c, ints.dims, eps_i, eps_e, &pmr);
-    }
-    return arr;
-  }();
+  const auto all_tuples =
+      [&]<std::size_t... classes>(std::index_sequence<classes...>) {
+        return std::array{ICEnumerateExternalTuples<T>(classes, ints.dims,
+                                                       eps_i, eps_e, &pmr)...};
+      }(std::make_index_sequence<kClasses>{});
 
   for (std::size_t c = 0; c < kClasses; ++c) {
     auto& blk = bundle.classes[c];
@@ -1080,8 +1219,9 @@ ICPreparedBundle<T> ICPrepareBundle(
             ints, rdm, {}, allocator, workspace_limit, [&](const auto& ws) {
               for (std::size_t c = 0; c < kClasses; ++c) {
                 const auto d = bundle.classes[c].d_act;
-                if (d == 0)
+                if (d == 0) {
                   continue;
+                }
                 auto tmp = AllocateSolverBuffer<T>(allocator, d * d);
                 NDArray<T, 2> mat(tmp.Span(), {d, d});
                 ICAssembleActiveMatrixBlock<T, Meta>(c, na, ws, mat);
@@ -1104,8 +1244,9 @@ ICPreparedBundle<T> ICPrepareBundle(
             ints, rdm, {}, allocator, workspace_limit, [&](const auto& ws) {
               for (std::size_t c = 0; c < kClasses; ++c) {
                 const auto d = bundle.classes[c].d_act;
-                if (d == 0)
+                if (d == 0) {
                   continue;
+                }
                 auto tmp = AllocateSolverBuffer<T>(allocator, d * d);
                 NDArray<T, 2> mat(tmp.Span(), {d, d});
                 ICAssembleActiveMatrixBlock<T, Meta>(c, na, ws, mat);
@@ -1137,8 +1278,9 @@ ICPreparedBundle<T> ICPrepareBundle(
             ints, rdm, {}, allocator, workspace_limit, [&](const auto& ws) {
               for (std::size_t c = 0; c < kClasses; ++c) {
                 const auto d = bundle.classes[c].d_act;
-                if (d == 0)
+                if (d == 0) {
                   continue;
+                }
                 auto tmp = AllocateSolverBuffer<T>(allocator, d * d);
                 NDArray<T, 2> mat(tmp.Span(), {d, d});
                 ICAssembleActiveMatrixBlock<T, Meta>(c, na, ws, mat);
@@ -1168,8 +1310,9 @@ ICPreparedBundle<T> ICPrepareBundle(
               }
               for (std::size_t c = 0; c < kClasses; ++c) {
                 auto& blk = bundle.classes[c];
-                if (blk.n_tuples == 0 || blk.d_act == 0)
+                if (blk.n_tuples == 0 || blk.d_act == 0) {
                   continue;
+                }
                 auto tmp = AllocateSolverBuffer<T>(allocator,
                                                    blk.n_tuples * blk.d_act);
                 std::ranges::fill(tmp.Span(), T{});
@@ -1224,14 +1367,17 @@ ICPreparedBundle<T> ICPrepareBundle(
   for (std::size_t c = 0; c < kClasses; ++c) {
     auto& blk = bundle.classes[c];
     const auto md = blk.TotalActDim();
-    if (md == 0)
+    if (md == 0) {
       continue;
+    }
     auto herm_defect = [&](const Buffer<T>& m) {
       double err = 0.0;
-      for (std::size_t i = 0; i < md; ++i)
-        for (std::size_t j = 0; j < md; ++j)
+      for (std::size_t i = 0; i < md; ++i) {
+        for (std::size_t j = 0; j < md; ++j) {
           err = std::max(err, std::abs(m.Span()[i * md + j] -
                                        ArrayConjugate(m.Span()[j * md + i])));
+        }
+      }
       return err;
     };
     if (flags.need_metric) {
@@ -1306,8 +1452,9 @@ ICPreparedBundle<T> ICSubsetPreparedBundle(
   }
 
   auto slice_mat = [&](const Buffer<T>& src, std::size_t d) -> Buffer<T> {
-    if (src.Size() == 0)
+    if (src.Size() == 0) {
       return {};
+    }
     const auto md_f = n_full * d;
     const auto md_s = n_sub * d;
     auto dst = AllocateSolverBuffer<T>(allocator, md_s * md_s);
@@ -1338,8 +1485,9 @@ ICPreparedBundle<T> ICSubsetPreparedBundle(
     dst.dyall_restoration_defect = src.dyall_restoration_defect;
     dst.active_fock_herm_defect = src.active_fock_herm_defect;
     const auto d = src.d_act;
-    if (d == 0)
+    if (d == 0) {
       continue;
+    }
     dst.metric = slice_mat(src.metric, d);
     dst.dyall_active = slice_mat(src.dyall_active, d);
     dst.active_fock = slice_mat(src.active_fock, d);

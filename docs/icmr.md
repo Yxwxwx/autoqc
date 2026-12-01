@@ -30,7 +30,7 @@ All three correlation methods compose directly from one accepted `HF` + `MCSCFRe
 
 // Reuse one converged MCSCFResult across NEVPT2, CASPT2, and FIC-MRCISD:
 const auto ne = NEVPT2(hf, casscf).Run(context, NEVPT2Options{
-    .variant = NEVPT2Variant::kMSFIC_MSMR,
+    .variant = NEVPT2Variant::kMSFICMSMR,
     .extra_frozen = 2,
 });
 
@@ -47,6 +47,10 @@ const auto ci = MRCI(hf, casscf).Run(context, MRCIOptions{
     .extra_frozen = 2,
 });
 ```
+
+Molecular results retain the molecule's allocation resource and can be
+move-constructed. The integral-level routines take an explicit allocator whose
+resource must outlive their results.
 
 ### Grouped Subspace Models with Unchanged SA Fock
 

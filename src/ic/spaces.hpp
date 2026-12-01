@@ -30,7 +30,6 @@ enum class ICSector : std::uint8_t {
 };
 
 inline constexpr std::size_t kICExternalSectorCount = 8;
-inline constexpr std::size_t kICTotalSectorCount = 9;
 
 inline constexpr std::array<ICSector, kICExternalSectorCount>
     kICExternalSectors{ICSector::kCCVV, ICSector::kCAVV, ICSector::kCCAV,
@@ -59,30 +58,6 @@ constexpr std::string_view ICSectorName(ICSector sector) {
       return "ref";
   }
   return "unknown";
-}
-
-constexpr std::string_view ICSectorStandardLabel(ICSector sector) {
-  switch (sector) {
-    case ICSector::kCCVV:
-      return "CCVV";
-    case ICSector::kCAVV:
-      return "CAVV";
-    case ICSector::kCCAV:
-      return "CCAV";
-    case ICSector::kAAVV:
-      return "AAVV";
-    case ICSector::kCCAA:
-      return "CCAA";
-    case ICSector::kCAAV:
-      return "CAAV";
-    case ICSector::kAAAV:
-      return "AAAV";
-    case ICSector::kCAAA:
-      return "CAAA";
-    case ICSector::kReference:
-      return "REF";
-  }
-  return "UNKNOWN";
 }
 
 // Particle-number changes (dN_I, dN_A, dN_E) relative to the CAS reference.
@@ -196,7 +171,8 @@ constexpr std::string_view ICScalarFamilyName(ICScalarFamily family) {
 inline double ICScalarSymmetricPairScale(bool equal_first,
                                          bool equal_second = false) {
   const double denom =
-      static_cast<double>((1 + int(equal_first)) * (1 + int(equal_second)));
+      static_cast<double>((1 + static_cast<int>(equal_first)) *
+                          (1 + static_cast<int>(equal_second)));
   return 0.5 / std::sqrt(denom);
 }
 
@@ -222,34 +198,6 @@ struct ICSpaceDimensions {
 };
 
 // Number of non-active (inactive/external) tuples for each spinor sector.
-constexpr std::size_t ICSpinorExternalTupleCount(ICSector sector,
-                                                 const ICSpaceDimensions& dim) {
-  const auto ni = dim.n_inactive, ne = dim.n_external;
-  const auto ci2 = WickCombinationCount(ni, 2);
-  const auto ce2 = WickCombinationCount(ne, 2);
-  switch (sector) {
-    case ICSector::kCCVV:
-      return ArrayMultiply(ci2, ce2);
-    case ICSector::kCAVV:
-      return ArrayMultiply(ni, ce2);
-    case ICSector::kCCAV:
-      return ArrayMultiply(ci2, ne);
-    case ICSector::kAAVV:
-      return ce2;
-    case ICSector::kCCAA:
-      return ci2;
-    case ICSector::kCAAV:
-      return ArrayMultiply(ni, ne);
-    case ICSector::kAAAV:
-      return ne;
-    case ICSector::kCAAA:
-      return ni;
-    case ICSector::kReference:
-      return 1;
-  }
-  return 0;
-}
-
 // Raw active dimension per external tuple (for 1 model state) in spinor IC.
 constexpr std::size_t ICSpinorActiveRawDimension(ICSector sector,
                                                  std::size_t na) {
@@ -276,44 +224,6 @@ constexpr std::size_t ICSpinorActiveRawDimension(ICSector sector,
 }
 
 // Number of non-active (inactive/external) tuples for each scalar family.
-constexpr std::size_t ICScalarExternalTupleCount(ICScalarFamily family,
-                                                 const ICSpaceDimensions& dim) {
-  const auto ni = dim.n_inactive, ne = dim.n_external;
-  const auto si2 = ni * (ni + 1) / 2;
-  const auto ai2 = WickCombinationCount(ni, 2);
-  const auto se2 = ne * (ne + 1) / 2;
-  const auto ae2 = WickCombinationCount(ne, 2);
-  switch (family) {
-    case ICScalarFamily::kCCVVPlus:
-      return ArrayMultiply(si2, se2);
-    case ICScalarFamily::kCCVVMinus:
-      return ArrayMultiply(ai2, ae2);
-    case ICScalarFamily::kCAVVPlus:
-      return ArrayMultiply(ni, se2);
-    case ICScalarFamily::kCAVVMinus:
-      return ArrayMultiply(ni, ae2);
-    case ICScalarFamily::kCCAVPlus:
-      return ArrayMultiply(si2, ne);
-    case ICScalarFamily::kCCAVMinus:
-      return ArrayMultiply(ai2, ne);
-    case ICScalarFamily::kAAVVPlus:
-      return se2;
-    case ICScalarFamily::kAAVVMinus:
-      return ae2;
-    case ICScalarFamily::kCCAAPlus:
-      return si2;
-    case ICScalarFamily::kCCAAMinus:
-      return ai2;
-    case ICScalarFamily::kCAAV:
-      return ArrayMultiply(ni, ne);
-    case ICScalarFamily::kAAAV:
-      return ne;
-    case ICScalarFamily::kCAAA:
-      return ni;
-  }
-  return 0;
-}
-
 // Raw active dimension per external tuple (for 1 model state) in scalar IC.
 constexpr std::size_t ICScalarActiveRawDimension(ICScalarFamily family,
                                                  std::size_t na) {
