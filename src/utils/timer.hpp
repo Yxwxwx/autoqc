@@ -7,6 +7,7 @@
 #include <ostream>
 #include <ratio>
 
+#include "utils/cast.hpp"
 #include "utils/msg.hpp"
 
 namespace autoqc {
@@ -31,11 +32,10 @@ class Timer {
     const auto cpu = std::clock();
     using Duration = std::chrono::duration<double, typename Unit::period>;
     const double seconds =
-        cpu_start_ == static_cast<std::clock_t>(-1) ||
-                cpu == static_cast<std::clock_t>(-1) || cpu < cpu_start_
+        cpu_start_ == as<std::clock_t>(-1) || cpu == as<std::clock_t>(-1) ||
+                cpu < cpu_start_
             ? std::numeric_limits<double>::quiet_NaN()
-            : (static_cast<double>(cpu) - static_cast<double>(cpu_start_)) /
-                  CLOCKS_PER_SEC;
+            : (as<double>(cpu) - as<double>(cpu_start_)) / CLOCKS_PER_SEC;
     return {Duration(wall - wall_start_).count(),
             Duration(std::chrono::duration<double>(seconds)).count()};
   }

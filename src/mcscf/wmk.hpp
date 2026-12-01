@@ -13,6 +13,7 @@
 #include <type_traits>
 
 #include "ci/integrals.hpp"
+#include "utils/cast.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/newton.hpp"
 #include "utils/parallel.hpp"
@@ -626,8 +627,7 @@ MCSCFWMKReport MCSCFWMKMicroInto(
     if (context.Size() > 1 && d > kMCSCFWMKCompleteLimit) {
       context.Sum(payload, [&] {
         std::ranges::fill(payload, typename decltype(payload)::value_type{});
-        fill(static_cast<std::size_t>(context.Rank()),
-             static_cast<std::size_t>(context.Size()));
+        fill(as<std::size_t>(context.Rank()), as<std::size_t>(context.Size()));
       });
     } else {
       fill(0, 1);
@@ -776,7 +776,7 @@ MCSCFWMKReport MCSCFWMKMicroInto(
           // The last correction is defined relative to the retained prefix.
           used = slot;
           hessian(step.AsConst(), bs);
-          used = slot + static_cast<std::size_t>(replace);
+          used = slot + as<std::size_t>(replace);
           if (const auto update =
                   PrepareBFGSHessianUpdate(space, step, y, bs)) {
             if (replace) {

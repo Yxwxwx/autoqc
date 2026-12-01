@@ -19,6 +19,7 @@
 #include <utility>
 
 #include "utils/allocator.hpp"  // IWYU pragma: export
+#include "utils/cast.hpp"
 
 namespace autoqc {
 
@@ -153,9 +154,9 @@ constexpr void CountBasisShell(BasisLayoutCounts& count,
     count.nao[r] = ArraySizeAdd(
         count.nao[r],
         ArrayMultiply(shell.nctr,
-                      AngularSize(shell.l, static_cast<AoRepresentation>(r))));
+                      AngularSize(shell.l, as<AoRepresentation>(r))));
   }
-  count.max_l = std::max(count.max_l, static_cast<std::size_t>(shell.l));
+  count.max_l = std::max(count.max_l, as<std::size_t>(shell.l));
   count.max_nprim = std::max(count.max_nprim, shell.nprim);
   count.max_nctr = std::max(count.max_nctr, shell.nctr);
 }
@@ -223,9 +224,8 @@ constexpr void FillBasisLayout(std::span<const CenterBasis> centers,
       for (std::size_t r = 0; r < ao_loc.size(); ++r) {
         ao_loc[r][index + 1] = ArraySizeAdd(
             ao_loc[r][index],
-            ArrayMultiply(
-                shell.nctr,
-                AngularSize(shell.l, static_cast<AoRepresentation>(r))));
+            ArrayMultiply(shell.nctr,
+                          AngularSize(shell.l, as<AoRepresentation>(r))));
       }
       ++index;
     }
@@ -488,8 +488,7 @@ inline BasisError::BasisError(std::string_view file, std::size_t line,
     std::array<char, 32> digits{};
     const auto result =
         std::to_chars(digits.data(), digits.data() + digits.size(), value);
-    append(
-        {digits.data(), static_cast<std::size_t>(result.ptr - digits.data())});
+    append({digits.data(), as<std::size_t>(result.ptr - digits.data())});
   };
   append(file.substr(0, 240));
   append(file.size() > 240 ? "...:" : ":");
@@ -507,8 +506,7 @@ inline const char* BasisError::what() const noexcept {
 }
 
 inline char BasisUpper(char value) {
-  return value >= 'a' && value <= 'z' ? static_cast<char>(value - 'a' + 'A')
-                                      : value;
+  return value >= 'a' && value <= 'z' ? as<char>(value - 'a' + 'A') : value;
 }
 inline bool BasisEqualWord(std::string_view a, std::string_view b) {
   return a.size() == b.size() &&
@@ -584,7 +582,7 @@ class NwchemParser {
                            ? letters.find(BasisUpper(angular[0]))
                            : letters.npos;
         Require(sp || l != letters.npos, "unsupported angular momentum label");
-        Shell(sp, sp ? 0 : static_cast<std::uint32_t>(l));
+        Shell(sp, sp ? 0 : as<std::uint32_t>(l));
       }
     }
     Require(!block || !had_header, "missing END");
@@ -711,12 +709,9 @@ class NwchemParser {
             "empty shell or SP without exactly two coefficient columns");
     for (std::size_t branch = 0; branch < (sp ? 2U : 1U); ++branch) {
       const auto nctr = sp ? 1 : columns;
-      const RadialShell shell{element_,
-                              l + static_cast<std::uint32_t>(branch),
-                              nprim,
-                              nctr,
-                              counts_.exponents,
-                              counts_.coefficients};
+      const RadialShell shell{
+          element_,          l + as<std::uint32_t>(branch), nprim, nctr,
+          counts_.exponents, counts_.coefficients};
       if (!shells_.empty()) {
         shells_[counts_.shells] = shell;
       }
@@ -834,14 +829,14 @@ inline BasisIdentity IdentifyBasis(BasisView basis) {
   BasisHash layout, values;
   layout.Text(kAoConvention);
   layout.Word(basis.shells.size());
-  layout.Word(static_cast<std::uint64_t>(basis.representation));
+  layout.Word(as<std::uint64_t>(basis.representation));
   values.Text("autoqc-basis-binary64-v1");
   values.Text(kAoConvention);
-  values.Word(static_cast<std::uint64_t>(basis.identity.transform));
+  values.Word(as<std::uint64_t>(basis.identity.transform));
   for (const auto& shell : basis.shells) {
     for (const auto field :
-         {static_cast<std::size_t>(shell.element),
-          static_cast<std::size_t>(shell.l), shell.nprim, shell.nctr}) {
+         {as<std::size_t>(shell.element), as<std::size_t>(shell.l), shell.nprim,
+          shell.nctr}) {
       layout.Word(field);
       values.Word(field);
     }

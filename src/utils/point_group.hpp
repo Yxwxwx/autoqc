@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <stdexcept>
 
+#include "utils/cast.hpp"
+
 namespace autoqc {
 
 enum class PointGroup : std::uint8_t {
@@ -51,7 +53,7 @@ class PointGroupTable {
   static constexpr std::uint16_t kIdentity = 0;
   // Versioned convention: generator order and Cartesian axes are part of it.
   static constexpr std::uint64_t kConvention =
-      0x4151435047000100ULL + static_cast<unsigned>(group);
+      0x4151435047000100ULL + as<unsigned>(group);
   // Each bit denotes a reversed Cartesian coordinate: x=1, y=2, z=4.
   static constexpr std::array<unsigned, kRank> kGeneratorMasks = [] {
     if constexpr (group == PointGroup::kC1) {
@@ -115,7 +117,7 @@ class PointGroupTable {
   static constexpr int Character(std::uint16_t irrep, std::uint16_t element) {
     Check(irrep);
     Check(element);
-    return (std::popcount(static_cast<unsigned>(irrep & element)) % 2) ? -1 : 1;
+    return (std::popcount(as<unsigned>(irrep & element)) % 2) ? -1 : 1;
   }
   static constexpr std::array<int, 1> Representation(std::uint16_t irrep,
                                                      std::uint16_t element) {

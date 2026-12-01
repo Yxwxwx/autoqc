@@ -17,6 +17,7 @@
 #include "ci/stp_sigma.hpp"
 #include "method.hpp"
 #include "mol/mole_builder.hpp"
+#include "utils/cast.hpp"
 #include "utils/eigensolver.hpp"
 #include "utils/solver.hpp"
 
@@ -52,7 +53,7 @@ constexpr double CISTPSeedElement(std::size_t row, std::size_t column) {
   bits = (bits ^ (bits >> 30)) * 0xbf58476d1ce4e5b9ULL;
   bits = (bits ^ (bits >> 27)) * 0x94d049bb133111ebULL;
   bits ^= bits >> 31;
-  return static_cast<double>(bits >> 11) * 0x1p-53 - .5;
+  return as<double>(bits >> 11) * 0x1p-53 - .5;
 }
 
 // The callback borrows the prepared sector and its owner-distributed Ritz bank.

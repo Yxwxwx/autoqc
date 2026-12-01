@@ -14,6 +14,7 @@
 #include <variant>
 
 #include "mp/response.hpp"
+#include "utils/cast.hpp"
 #include "utils/solver.hpp"
 #include "wick/distributed.hpp"
 
@@ -691,8 +692,8 @@ class DistributedMPSeriesPlan {
       }
       gap += energies[1][index[rank + i]] - energies[0][index[i]];
       if (!spins[0].empty()) {
-        spin_change += static_cast<int>(spins[1][index[rank + i]]) -
-                       static_cast<int>(spins[0][index[i]]);
+        spin_change +=
+            as<int>(spins[1][index[rank + i]]) - as<int>(spins[0][index[i]]);
       }
     }
     return spin_change == 0 ? std::optional(gap) : std::nullopt;

@@ -16,6 +16,7 @@
 
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
+#include "utils/cast.hpp"
 #include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/orthogonalization.hpp"
@@ -257,10 +258,10 @@ EigenSolverReport HermitianEigenInto(const Space& space, Operator&& op,
         keep_capacity,
         options.max_iterations,
         options.max_matvecs,
-        static_cast<std::uint64_t>(blas_threads),
+        as<std::uint64_t>(blas_threads),
         bits(options.tolerance.absolute),
         bits(options.tolerance.relative),
-        static_cast<std::uint64_t>(options.orthogonalization.method),
+        as<std::uint64_t>(options.orthogonalization.method),
         bits(options.orthogonalization.absolute_cutoff),
         bits(options.orthogonalization.relative_cutoff),
         bits(options.hermitian_relative),

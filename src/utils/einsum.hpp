@@ -16,6 +16,7 @@
 
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
+#include "utils/cast.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/simd.hpp"
 #include "utils/threading.hpp"
@@ -626,9 +627,9 @@ class EinsumPlan {
 #pragma omp parallel num_threads(threading.outer_threads) reduction(&& : ok)
           {
             BlasThreadScope serial_blas(backend.local_thread_override ? 1 : 0);
-            T* scratch = workspace_at(
-                capacity_ +
-                static_cast<std::size_t>(omp_get_thread_num()) * node.packing);
+            T* scratch =
+                workspace_at(capacity_ + as<std::size_t>(omp_get_thread_num()) *
+                                             node.packing);
 #pragma omp for schedule(static)
             for (std::size_t batch = 0; batch < node.batches; ++batch) {
               ok &= run_batch(batch, scratch, 1);
@@ -805,14 +806,13 @@ class EinsumPlan {
     std::ptrdiff_t offset = 0;
     while (end > begin + 1) {
       const auto& axis = node.axes[--end];
-      offset += (right ? axis.b : axis.a) *
-                static_cast<std::ptrdiff_t>(index % axis.extent);
+      offset +=
+          (right ? axis.b : axis.a) * as<std::ptrdiff_t>(index % axis.extent);
       index /= axis.extent;
     }
     // All callers bound the ordinal by the product of the axis extents.
     const auto& axis = node.axes[begin];
-    return offset +
-           (right ? axis.b : axis.a) * static_cast<std::ptrdiff_t>(index);
+    return offset + (right ? axis.b : axis.a) * as<std::ptrdiff_t>(index);
   }
   static constexpr std::size_t Count(const Node& node, std::size_t begin,
                                      std::size_t end) {
@@ -840,7 +840,7 @@ class EinsumPlan {
         continue;
       }
       const auto stride = right ? axis.b : axis.a;
-      const auto width = static_cast<std::ptrdiff_t>(run.length);
+      const auto width = as<std::ptrdiff_t>(run.length);
       if (run.length == 1) {
         run.step = stride;
       } else if (stride % width || stride / width != run.step) {
@@ -876,7 +876,7 @@ class EinsumPlan {
           Offset(node, begin, rows.prefix_end, row_group, right);
       const auto stop = i + std::min(last - i, rows.length - row);
       for (; i < stop; ++i, ++row) {
-        const auto base = prefix + static_cast<std::ptrdiff_t>(row) * rows.step;
+        const auto base = prefix + as<std::ptrdiff_t>(row) * rows.step;
         for (std::size_t k = 0, group = 0; k < node.k;
              k += cols.length, ++group) {
           const auto offset =
@@ -885,7 +885,7 @@ class EinsumPlan {
                                              group, right));
           const auto packed = i * node.k + k;
           for (std::size_t j = 0; j < cols.length; ++j) {
-            const auto at = offset + static_cast<std::ptrdiff_t>(j) * cols.step;
+            const auto at = offset + as<std::ptrdiff_t>(j) * cols.step;
             const T value = scatter ? source[packed + j] : source[at];
             const auto mapped = conjugated ? ArrayConjugate(value) : value;
             if constexpr (scatter) {
@@ -953,13 +953,13 @@ class EinsumPlan {
     const auto rows = right ? node.n : node.m;
     const bool conj = conjugated && !std::is_arithmetic_v<T>;
     if (!conj && (node.k <= 1 || inner == 1) &&
-        (rows <= 1 || outer >= static_cast<std::ptrdiff_t>(node.k))) {
+        (rows <= 1 || outer >= as<std::ptrdiff_t>(node.k))) {
       return {
           right ? BlasOperation::kTranspose : BlasOperation::kNone,
           rows <= 1 ? std::max(node.k, std::size_t{1}) : std::size_t(outer)};
     }
     if ((rows <= 1 || outer == 1) &&
-        (node.k <= 1 || inner >= static_cast<std::ptrdiff_t>(rows))) {
+        (node.k <= 1 || inner >= as<std::ptrdiff_t>(rows))) {
       if (right && conj) {
         return {};
       }
@@ -971,7 +971,7 @@ class EinsumPlan {
     }
     // A conjugated row-major right operand is directly a BLAS adjoint.
     if (right && conj && (node.k <= 1 || inner == 1) &&
-        (rows <= 1 || outer >= static_cast<std::ptrdiff_t>(node.k))) {
+        (rows <= 1 || outer >= as<std::ptrdiff_t>(node.k))) {
       return {BlasOperation::kAdjoint, rows <= 1
                                            ? std::max(node.k, std::size_t{1})
                                            : std::size_t(outer)};
@@ -1011,8 +1011,7 @@ class EinsumPlan {
         };
     for (int p = 2; p <= execution_.max_threads;) {
 #ifdef _OPENMP
-      const int workers =
-          int(std::min(static_cast<std::size_t>(p), node.batches));
+      const int workers = int(std::min(as<std::size_t>(p), node.batches));
       if (workers > 1 && backend.SupportsThreads(1) &&
           backend.concurrent_calls == BlasSupport::kSupported) {
         const auto batches_per_worker = (node.batches + workers - 1) / workers;
@@ -1100,9 +1099,9 @@ class EinsumPlan {
                        : nodes_[i].input_shape.size() == named);
       ellipsis = std::max(ellipsis, nodes_[i].input_shape.size() - named);
     }
-    ArrayRequire(ellipsis <= static_cast<std::size_t>(
-                                 std::numeric_limits<int>::max() - 128),
-                 ArrayErrorCode::kOverflow);
+    ArrayRequire(
+        ellipsis <= as<std::size_t>(std::numeric_limits<int>::max() - 128),
+        ArrayErrorCode::kOverflow);
     const auto expand = [&](Vector<int>& labels, std::size_t rank) {
       const auto it = std::find(labels.begin(), labels.end(), -1);
       if (it == labels.end()) {
@@ -1125,7 +1124,7 @@ class EinsumPlan {
       expand(output_, output_.size() - Has(output_, -1) + ellipsis);
     } else {
       for (std::size_t j = 0; j < ellipsis; ++j) {
-        output_.push_back(static_cast<int>(128 + j));
+        output_.push_back(as<int>(128 + j));
       }
       for (int label = 'A'; label <= 'z'; ++label) {
         std::size_t count = 0;
@@ -1226,7 +1225,7 @@ class EinsumPlan {
       node.k = Count(node, node.m_end, node.axes.size());
       Dense(node);
       active.push_back(index);
-      operations_ += static_cast<long double>(node.m) * node.k;
+      operations_ += as<long double>(node.m) * node.k;
     }
     return active;
   }
@@ -1391,9 +1390,8 @@ class EinsumPlan {
     node.n = Count(node, node.m_end, node.n_end);
     node.k = Count(node, node.n_end, node.axes.size());
     for (auto size : {node.m, node.n, node.k}) {
-      ArrayRequire(
-          size <= static_cast<std::size_t>(std::numeric_limits<int>::max()),
-          ArrayErrorCode::kOverflow);
+      ArrayRequire(size <= as<std::size_t>(std::numeric_limits<int>::max()),
+                   ArrayErrorCode::kOverflow);
     }
     if constexpr (std::is_arithmetic_v<T>) {
       if (active.size() == 2 && output_bound_ && node.n_end == output_.size() &&
@@ -1405,8 +1403,7 @@ class EinsumPlan {
         std::size_t stride = 1;
         bool dense = true;
         for (auto axis = output.size(); axis-- > 0;) {
-          dense &= bound_output_strides_[axis] ==
-                   static_cast<std::ptrdiff_t>(stride);
+          dense &= bound_output_strides_[axis] == as<std::ptrdiff_t>(stride);
           stride *= output_shape_[axis];
         }
         if (dense &&
@@ -1487,9 +1484,8 @@ class EinsumPlan {
       }
     }
     for (auto leading : {node.la.leading, node.lb.leading}) {
-      ArrayRequire(
-          leading <= static_cast<std::size_t>(std::numeric_limits<int>::max()),
-          ArrayErrorCode::kOverflow);
+      ArrayRequire(leading <= as<std::size_t>(std::numeric_limits<int>::max()),
+                   ArrayErrorCode::kOverflow);
     }
     Dense(node);
     const auto pack_a = node.la.leading ? 0 : ArrayMultiply(node.m, node.k);

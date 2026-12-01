@@ -20,6 +20,7 @@
 
 #include "cc/distributed.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/ga.hpp"
 #include "utils/ga_solver.hpp"
 #include "utils/mixing.hpp"
@@ -50,13 +51,12 @@ static ExecutionPolicy DistributedTestPolicy() {
 }
 template <class T>
 T DistributedTestValue(std::size_t i, std::size_t j) {
-  const auto real = 0.1 * static_cast<double>((3 * i + j) % 13) - 0.3;
+  const auto real = 0.1 * as<double>((3 * i + j) % 13) - 0.3;
   if constexpr (std::is_arithmetic_v<T>) {
-    return static_cast<T>(real);
+    return as<T>(real);
   } else {
-    return T(
-        static_cast<ArrayReal<T>>(real),
-        static_cast<ArrayReal<T>>(0.03 * static_cast<double>((i + j) % 7)));
+    return T(as<ArrayReal<T>>(real),
+             as<ArrayReal<T>>(0.03 * as<double>((i + j) % 7)));
   }
 }
 template <class T, std::size_t rank, class F>
@@ -134,7 +134,7 @@ static void CheckRemoteGemm(
     EXPECT_GT(gemm.Stats().local_gemm_calls, 0);
     if (schedule == GlobalArrayGemmSchedule::kConcurrentOwners) {
       EXPECT_EQ(gemm.Stats().max_active_owners,
-                static_cast<std::size_t>(context.Size()));
+                as<std::size_t>(context.Size()));
       if (context.Size() > 1) {
         EXPECT_LT(gemm.Stats().compute_rounds, gemm.Stats().panels);
       }

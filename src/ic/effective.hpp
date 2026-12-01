@@ -10,6 +10,7 @@
 #include <type_traits>
 
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/orthogonalization.hpp"
@@ -232,7 +233,7 @@ ICEffectiveReport SolveEffectiveHamiltonianInto(
   const NDArray<Z, 2> vl_new(a_buf.Span(), {n, n});
   // inv_gh_buf is column-major (i + j*n).
   const NDArray<const Z, 2> inv_gh(inv_gh_buf.Span(), {n, n},
-                                   {1, static_cast<std::ptrdiff_t>(n)});
+                                   {1, as<std::ptrdiff_t>(n)});
   MatmulInto(vl.AsConst(), inv_gh, vl_new);
   CopyInto(vl_new.AsConst(), vl);
 

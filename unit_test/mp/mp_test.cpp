@@ -14,6 +14,7 @@
 #include "scf/iteration.hpp"
 #include "scf/rhf.hpp"
 #include "scf/uhf.hpp"
+#include "utils/cast.hpp"
 #include "utils/parallel.hpp"
 #include "utils/solver.hpp"
 #include "wick/reference.hpp"
@@ -106,7 +107,7 @@ TEST(MP4, OrbitalOptimized) {
   auto point = AllocateSolverBuffer<double>(
       reference.SCF().Molecule().GetAllocator(), count);
   for (std::size_t i = 0; i < count; ++i) {
-    point.Span()[i] = .005 * std::sin(static_cast<double>(i + 1));
+    point.Span()[i] = .005 * std::sin(as<double>(i + 1));
   }
   const auto initial = zero.Run(point.Span());
   ASSERT_TRUE(initial.Report().output_valid);

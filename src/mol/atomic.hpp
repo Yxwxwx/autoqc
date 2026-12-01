@@ -13,6 +13,7 @@
 
 #include "mol/mole_builder.hpp"
 #include "mol/selection.hpp"
+#include "utils/cast.hpp"
 
 namespace autoqc {
 
@@ -131,14 +132,13 @@ constexpr double AtomicSphericalOccupation(std::uint32_t element, std::size_t l,
   }
   const auto degeneracy = 2 * l + 1;
   const auto electrons =
-      static_cast<std::size_t>(kAtomicReferences[element].electrons[l]);
+      as<std::size_t>(kAtomicReferences[element].electrons[l]);
   const auto filled = electrons / (2 * degeneracy);
   return radial < filled
              ? 2.
-             : (radial == filled
-                    ? static_cast<double>(electrons % (2 * degeneracy)) /
-                          static_cast<double>(degeneracy)
-                    : 0.);
+             : (radial == filled ? as<double>(electrons % (2 * degeneracy)) /
+                                       as<double>(degeneracy)
+                                 : 0.);
 }
 
 // Neutral atomic configurations used by the local X2CAMF reference (H--Og).
@@ -270,11 +270,9 @@ constexpr std::array<double, 7> AtomicDiracPopulations(std::uint32_t element) {
   std::array<double, 7> populations{};
   populations[0] = configurations[element][0];
   for (std::size_t l = 1; l < 4; ++l) {
-    const auto electrons = static_cast<double>(configurations[element][l]);
-    populations[2 * l - 1] =
-        electrons * static_cast<double>(l) / static_cast<double>(2 * l + 1);
-    populations[2 * l] =
-        electrons * static_cast<double>(l + 1) / static_cast<double>(2 * l + 1);
+    const auto electrons = as<double>(configurations[element][l]);
+    populations[2 * l - 1] = electrons * as<double>(l) / as<double>(2 * l + 1);
+    populations[2 * l] = electrons * as<double>(l + 1) / as<double>(2 * l + 1);
   }
   return populations;
 }
@@ -350,8 +348,8 @@ decltype(auto) WithMinimalAtomicReference(
     out.nctr = map.size();
     out.coefficient_offset = ci;
     for (char digit : map) {
-      const auto column = static_cast<std::size_t>(
-          digit <= '9' ? digit - '0' : digit - 'a' + 10);
+      const auto column =
+          as<std::size_t>(digit <= '9' ? digit - '0' : digit - 'a' + 10);
       ArrayRequire(column < shell.nctr, ArrayErrorCode::kLayout);
       for (std::size_t p = 0; p < shell.nprim; ++p) {
         coefficients[ci++] = full.coefficients[shell.coefficient_offset +

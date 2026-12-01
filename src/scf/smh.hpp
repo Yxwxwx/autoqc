@@ -25,6 +25,7 @@
 #include "scf/jk.hpp"
 #include "scf/soscf.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/kramers.hpp"
 #include "utils/lapack.hpp"
 #include "utils/memory_plan.hpp"
@@ -158,7 +159,7 @@ class SMHSpatialModel {
     center_ = GtoAllocate<std::size_t>(allocator, frame_.dimension);
     std::ranges::fill(center_.Span(), centers_);
     const auto offsets =
-        molecule.layout.ao_loc[static_cast<std::size_t>(representation)];
+        molecule.layout.ao_loc[as<std::size_t>(representation)];
     const auto native_size =
         layout == AOFrameLayout::kRkb ? frame_.dimension / 2 : frame_.dimension;
     ArrayRequire(offsets.size() == molecule.layout.shells.size() + 1 &&
@@ -673,8 +674,7 @@ class SMHMicroWorkspace {
         CopyInto(Matrix(8), Matrix(3, h));
       }
       ++report.iterations;
-      report.density_rms =
-          change / std::sqrt(static_cast<double>(channels_ * n_ * n_));
+      report.density_rms = change / std::sqrt(as<double>(channels_ * n_ * n_));
       ArrayRequire(std::isfinite(report.density_rms), ArrayErrorCode::kNumeric);
       if (report.density_rms <= options_.density_tolerance) {
         report.model_converged = true;
@@ -1097,7 +1097,7 @@ class SMHMicroWorkspace {
         }
       }
       if constexpr (shared_orbitals || kMapped) {
-        ArrayRequire(count == static_cast<double>(filling_[h].count),
+        ArrayRequire(count == as<double>(filling_[h].count),
                      ArrayErrorCode::kLayout);
       }
     }

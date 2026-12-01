@@ -16,6 +16,7 @@
 
 #include "ao2mo/storage.hpp"
 #include "mp/mp.hpp"
+#include "utils/cast.hpp"
 #include "utils/ga.hpp"
 #include "utils/scratch.hpp"
 
@@ -130,7 +131,7 @@ RestrictedMP2Method<Reference>::RunDistributed(
     ArrayRequire(std::isfinite(scale), ArrayErrorCode::kNumeric);
   });
   context.MatchWords(std::array<std::uint64_t, 4>{
-      static_cast<std::uint64_t>(backend_), frozen_core_,
+      as<std::uint64_t>(backend_), frozen_core_,
       std::uint64_t(bool(scratch)) | (std::uint64_t(gradient) << 1),
       std::bit_cast<std::uint64_t>(scale)});
   if constexpr (gradient) {

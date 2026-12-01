@@ -23,6 +23,7 @@
 #include "scf/iteration.hpp"
 #include "scf/reference.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/double_group.hpp"
 #include "utils/group_action.hpp"
 #include "utils/lapack.hpp"
@@ -97,7 +98,7 @@ auto SCFDoubleGroupPackDefinition(const DoubleGroupSCFRequest& request = {}) {
   request.Validate();
   std::array<std::uint64_t, SCFPointGroupStorage::kHeaderWords> words{};
   words[0] = SCFPointGroupStorage::kDoubleMagic;
-  words[1] = static_cast<unsigned>(group);
+  words[1] = as<unsigned>(group);
   words[2] = G::kConvention;
   for (std::size_t i = 0; i < 3; ++i) {
     words[3 + i] = std::bit_cast<std::uint64_t>(request.origin[i]);
@@ -132,10 +133,9 @@ inline std::uint64_t SCFEncodeDoubleGroupLabel(SymmetryBasisLabel label,
   ArrayRequire(label.irrep < SCFPointGroupStorage::kInvalidIrrep &&
                    label.copy <= 0x7fffffffU,
                ArrayErrorCode::kOverflow);
-  return static_cast<std::uint64_t>(label.irrep) |
-         (static_cast<std::uint64_t>(label.row) << 16) |
-         (static_cast<std::uint64_t>(label.copy) << 32) |
-         (static_cast<std::uint64_t>(active) << 63);
+  return as<std::uint64_t>(label.irrep) | (as<std::uint64_t>(label.row) << 16) |
+         (as<std::uint64_t>(label.copy) << 32) |
+         (as<std::uint64_t>(active) << 63);
 }
 
 inline std::array<std::uint64_t, 4> SCFOrbitalDigestWords(BasisDigest digest) {
@@ -201,7 +201,7 @@ inline auto SCFPointGroupPackDefinition(PointGroup group,
   request.Validate();
   std::array<std::uint64_t, SCFPointGroupStorage::kHeaderWords> words{};
   words[0] = SCFPointGroupStorage::kMagic;
-  words[1] = static_cast<std::uint64_t>(group);
+  words[1] = as<std::uint64_t>(group);
   SCFVisitPointGroup(group, [&]<PointGroup g>() {
     words[2] = PointGroupTable<g>::kConvention;
   });
@@ -236,7 +236,7 @@ class SCFPointGroupStateView {
         words.size() ==
                 SCFPointGroupStorage::Words(frame.dimension, channels) &&
             SCFPointGroupStorage::ValidMagic(words[0]) &&
-            words[1] <= static_cast<std::uint64_t>(PointGroup::kD2h) &&
+            words[1] <= as<std::uint64_t>(PointGroup::kD2h) &&
             words[std::to_underlying(SCFPointGroupWord::kDimension)] ==
                 frame.dimension &&
             words[std::to_underlying(SCFPointGroupWord::kChannels)] ==
@@ -290,9 +290,9 @@ class SCFPointGroupStateView {
   SymmetryBasisLabel Label(std::size_t j) const {
     ArrayRequire(IsDoubleGroup() && j < Rank(), ArrayErrorCode::kBounds);
     const auto value = words_[SCFPointGroupStorage::kHeaderWords + j];
-    return {Convention(), static_cast<std::size_t>((value >> 32) & 0x7fffffffU),
-            static_cast<std::uint16_t>(value & 65535U),
-            static_cast<std::uint16_t>((value >> 16) & 65535U)};
+    return {Convention(), as<std::size_t>((value >> 32) & 0x7fffffffU),
+            as<std::uint16_t>(value & 65535U),
+            as<std::uint16_t>((value >> 16) & 65535U)};
   }
   bool Active(std::size_t j) const {
     ArrayRequire(IsDoubleGroup() && j < Rank(), ArrayErrorCode::kBounds);
@@ -304,7 +304,7 @@ class SCFPointGroupStateView {
     const auto labels =
         words_.subspan(SCFPointGroupStorage::kHeaderWords, Rank());
     const auto first = [&](std::uint16_t irrep) {
-      return static_cast<std::size_t>(
+      return as<std::size_t>(
           std::lower_bound(labels.begin(), labels.end(), irrep,
                            [](std::uint64_t word, std::uint16_t g) {
                              return (word & 65535U) < g;
@@ -356,7 +356,7 @@ class SCFPointGroupStateView {
   }
   PointGroup Group() const {
     Require();
-    return static_cast<PointGroup>(words_[1]);
+    return as<PointGroup>(words_[1]);
   }
   std::uint64_t Convention() const {
     Require();
@@ -376,12 +376,12 @@ class SCFPointGroupStateView {
   }
   std::size_t Rank() const {
     Require();
-    return static_cast<std::size_t>(
+    return as<std::size_t>(
         words_[std::to_underlying(SCFPointGroupWord::kRank)]);
   }
   std::size_t Channels() const {
     Require();
-    return static_cast<std::size_t>(
+    return as<std::size_t>(
         words_[std::to_underlying(SCFPointGroupWord::kChannels)]);
   }
   std::span<const std::uint64_t> Irreps(std::size_t channel) const {
@@ -545,10 +545,9 @@ class SCFPointGroupStateView {
                        ArrayErrorCode::kLayout);
         } else {
           const bool next = previous.row + 1 == G::Dimension(label.irrep);
-          ArrayRequire(
-              label.copy == previous.copy + static_cast<std::size_t>(next) &&
-                  label.row == (next ? 0 : previous.row + 1),
-              ArrayErrorCode::kLayout);
+          ArrayRequire(label.copy == previous.copy + as<std::size_t>(next) &&
+                           label.row == (next ? 0 : previous.row + 1),
+                       ArrayErrorCode::kLayout);
         }
         ArrayRequire(Active(j) == Active(j - label.row),
                      ArrayErrorCode::kLayout);
@@ -684,7 +683,7 @@ class SCFPointGroupStateView {
   static std::size_t MoleInputSizeWord(std::uint64_t value) {
     ArrayRequire(value <= std::numeric_limits<std::size_t>::max(),
                  ArrayErrorCode::kOverflow);
-    return static_cast<std::size_t>(value);
+    return as<std::size_t>(value);
   }
   std::span<const std::uint64_t> words_;
   AOFrame frame_;
@@ -814,22 +813,21 @@ inline void SCFRequireSymmetryRestriction(
   ArrayRequire(source.size() == SCFPointGroupStorage::kHeaderWords &&
                    target.size() == source.size() && source[0] == target[0] &&
                    SCFPointGroupStorage::ValidMagic(source[0]) &&
-                   source[1] <= static_cast<unsigned>(PointGroup::kD2h) &&
-                   target[1] <= static_cast<unsigned>(PointGroup::kD2h),
+                   source[1] <= as<unsigned>(PointGroup::kD2h) &&
+                   target[1] <= as<unsigned>(PointGroup::kD2h),
                ArrayErrorCode::kLayout);
   const bool doubled = source[0] == SCFPointGroupStorage::kDoubleMagic;
   ArrayRequire(!doubled || !(target[8] & 2U) || (source[8] & 2U),
                ArrayErrorCode::kLayout);
   std::array<bool, 8> masks{};
-  SCFVisitPointGroup(static_cast<PointGroup>(source[1]),
-                     [&]<PointGroup group>() {
-                       using G = PointGroupTable<group>;
-                       for (std::uint16_t g = 0; g < G::kOrder; ++g) {
-                         masks[G::CoordinateMask(g)] = true;
-                       }
-                     });
+  SCFVisitPointGroup(as<PointGroup>(source[1]), [&]<PointGroup group>() {
+    using G = PointGroupTable<group>;
+    for (std::uint16_t g = 0; g < G::kOrder; ++g) {
+      masks[G::CoordinateMask(g)] = true;
+    }
+  });
   SCFVisitPointGroup(
-      static_cast<PointGroup>(target[1]), [&]<PointGroup group>() {
+      as<PointGroup>(target[1]), [&]<PointGroup group>() {
         using G = PointGroupTable<group>;
         for (std::uint16_t g = 0; g < G::kOrder; ++g) {
           const auto mask = G::CoordinateMask(g);
@@ -1070,7 +1068,7 @@ SCFResult<T> SCFRestrictSymmetryReference(const Mole& molecule, AOFrame frame,
       snapshot.ValidateEnergies(source.Energies().first(source.Report().rank));
       std::optional<SCFResult<T>> result;
       SCFVisitPointGroup(
-          static_cast<PointGroup>(to[1]), [&]<PointGroup group>() {
+          as<PointGroup>(to[1]), [&]<PointGroup group>() {
             if (to[8] & 2U) {
               result.emplace(SCFRestrictDoubleGroupReference<group, true>(
                   molecule, frame, identity, source, to));
@@ -1098,7 +1096,7 @@ SCFResult<T> SCFRestrictSymmetryReference(const Mole& molecule, AOFrame frame,
         words[std::to_underlying(SCFPointGroupWord::kRank)] = report.rank;
         SCFVisitPointGroup(snapshot.Group(), [&]<PointGroup parent>() {
           SCFVisitPointGroup(
-              static_cast<PointGroup>(to[1]), [&]<PointGroup child>() {
+              as<PointGroup>(to[1]), [&]<PointGroup child>() {
                 for (std::size_t h = 0; h < state.channels; ++h) {
                   for (std::size_t j = 0; j < report.rank; ++j) {
                     words[SCFPointGroupStorage::kHeaderWords +

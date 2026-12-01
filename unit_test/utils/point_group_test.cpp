@@ -13,6 +13,7 @@
 #include <gtest/gtest.h>
 
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/double_group.hpp"
 #include "utils/group_action.hpp"
 #include "utils/msg.hpp"
@@ -46,7 +47,7 @@ consteval bool GroupIdentities() {
           return false;
         }
       }
-      if (overlap != (a == b ? static_cast<int>(G::kOrder) : 0)) {
+      if (overlap != (a == b ? as<int>(G::kOrder) : 0)) {
         return false;
       }
     }
@@ -252,13 +253,12 @@ void CheckSymmetryKramersGauge() {
     for (std::size_t c = 0; c < m; ++c) {
       for (unsigned row = 0; row < d; ++row) {
         const auto j = column + c * d + row;
-        labels[j] = {G::kConvention, c, g, static_cast<std::uint16_t>(row)};
+        labels[j] = {G::kConvention, c, g, as<std::uint16_t>(row)};
         for (std::size_t i = 0; i < m; ++i) {
           input[(column + i * d + row) * n + j] =
               std::polar(1. / std::sqrt(double(m)),
-                         2 * pi * static_cast<double>(i * c) / m +
-                             .19 * static_cast<double>(c + 1) +
-                             .07 * static_cast<double>(i));
+                         2 * pi * as<double>(i * c) / m +
+                             .19 * as<double>(c + 1) + .07 * as<double>(i));
         }
         for (std::uint16_t op = 0; op < G::kOrder; ++op) {
           const auto matrix = G::Representation(g, op);
@@ -365,7 +365,7 @@ void CheckSymmetryKramersGauge() {
   }
   EXPECT_LT(absolute, 1e-12);
   const auto pairs = n / 2;
-  const double normalized = std::sqrt(squared / static_cast<double>(pairs));
+  const double normalized = std::sqrt(squared / as<double>(pairs));
   EXPECT_LT(normalized, 1e-12);
   // Independent full-space projector oracle; production does not form this.
   double projector_error = 0;
@@ -384,7 +384,7 @@ void CheckSymmetryKramersGauge() {
     reversed[n * n - 1 - i] = std::conj(input[i]);
   }
   const NDArray<const C, 2> strided(
-      reversed, {n, n}, {-static_cast<std::ptrdiff_t>(n), -1}, n * n - 1, true);
+      reversed, {n, n}, {-as<std::ptrdiff_t>(n), -1}, n * n - 1, true);
   EXPECT_EQ(SymmetryKramersBasisInto(action, theta, strided, labels, result,
                                      order, scratch.Span())
                 .status,

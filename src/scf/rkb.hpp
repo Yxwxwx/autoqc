@@ -25,6 +25,7 @@
 #include "scf/jk.hpp"
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
+#include "utils/cast.hpp"
 #include "utils/einsum.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
@@ -798,16 +799,15 @@ struct RkbJKWorkspace::Pauli {
         square_(ArrayMultiply(full_, full_)),
         allocator_(allocator),
         resource_(allocator),
-        workers_(
-            context.Policy().mode == ExecutionMode::kOuterParallel
-                ? std::min(
-                      static_cast<std::size_t>(context.Policy().max_threads),
-                      ArrayMultiply(PairCount(molecule_.layout.shells.size(),
+        workers_(context.Policy().mode == ExecutionMode::kOuterParallel
+                     ? std::min(as<std::size_t>(context.Policy().max_threads),
+                                ArrayMultiply(
+                                    PairCount(molecule_.layout.shells.size(),
                                               PairKind::kSymmetric),
                                     PairCount(molecule_.layout.shells.size(),
                                               PairKind::kSymmetric)))
-                : 1,
-            &resource_) {
+                     : 1,
+                 &resource_) {
     const auto& plan = plan_;
     context.CheckThread();
     ArrayRequire(
@@ -1608,15 +1608,14 @@ struct RkbJKWorkspace::Pauli {
               block, size, rows, cols, free, sum, packed, result,
               [&](auto axes, auto i, auto j, bool swap) {
                 const auto [index, phase] = pair(axes, i, j, mask, swap);
-                return static_cast<double>(phase) *
+                return as<double>(phase) *
                        density[(index[0] + input_slots[0] * half) * full_ +
                                index[1] + input_slots[1] * half];
               },
               [&](auto axes, auto i, auto j, bool swap, C value) {
                 const auto [index, phase] = pair(axes, i, j, mask, swap);
                 output[(index[0] + output_slots[0] * half) * full_ + index[1] +
-                       output_slots[1] * half] +=
-                    static_cast<double>(phase) * value;
+                       output_slots[1] * half] += as<double>(phase) * value;
               });
         };
     const auto apply = [&](const C* block, std::array<std::size_t, 2> rows,
@@ -1938,15 +1937,15 @@ class SpinorMOIntegralWorkspace {
     if (Kernel(plan, 0).Algorithm() == JKAlgorithm::kDirect) {
       const auto& kernel = Kernel(plan, 0);
       const auto offsets =
-          kernel.Molecule().layout.ao_loc[static_cast<std::size_t>(
-              kernel.Frame().representation)];
+          kernel.Molecule()
+              .layout.ao_loc[as<std::size_t>(kernel.Frame().representation)];
       std::size_t extent = 0;
       for (std::size_t i = 1; i < offsets.size(); ++i) {
         extent = std::max(extent, offsets[i] - offsets[i - 1]);
       }
       const auto pair_extent = ArrayMultiply(extent, extent);
       const auto integer_limit =
-          static_cast<std::size_t>(std::numeric_limits<int>::max());
+          as<std::size_t>(std::numeric_limits<int>::max());
       ArrayRequire(pair_extent <= integer_limit && pairs <= integer_limit,
                    ArrayErrorCode::kOverflow);
       if constexpr (std::is_same_v<PairScalar, double>) {
@@ -2550,8 +2549,7 @@ class SpinorMOIntegralWorkspace {
       const auto count = shape[a] * shape[b];
       if (alternate) {
         const typename DensityPanelCache::Key key{
-            static_cast<std::size_t>(component), left, right, shape[a],
-            shape[b]};
+            as<std::size_t>(component), left, right, shape[a], shape[b]};
         auto& cache = panel_caches[leg / 2];
         if (cache.keys[cache.recent] != key) {
           cache.recent ^= 1;
@@ -2651,15 +2649,15 @@ class SpinorMOIntegralWorkspace {
         const auto rounding = total - previous;
         const auto error =
             (previous - (total - rounding)) + (tile[i] - rounding);
-        const auto correction = static_cast<double>(residuals[i]) + error;
+        const auto correction = as<double>(residuals[i]) + error;
         const auto updated = total + correction;
         if (finish) {
           tile[i] = updated;
         } else {
           // Renormalize before rounding the low part to its storage type.
           const auto folded = updated - total;
-          residuals[i] = static_cast<float>((total - (updated - folded)) +
-                                            (correction - folded));
+          residuals[i] =
+              as<float>((total - (updated - folded)) + (correction - folded));
           sums[i] = updated;
           tile[i] = 0.;
         }
@@ -2678,7 +2676,7 @@ class SpinorMOIntegralWorkspace {
                                                  group.values.Size());
       for (auto i = 0UZ; i < tile.size(); ++i) {
         sums[i] += tile[i];
-        tile[i] = finish ? static_cast<Scalar>(sums[i]) : Scalar{};
+        tile[i] = finish ? as<Scalar>(sums[i]) : Scalar{};
       }
       sums = sums.subspan(tile.size());
     }
@@ -3104,8 +3102,7 @@ class SpinorMOIntegralWorkspace {
                       Kernel(plan, 0).Algorithm() == JKAlgorithm::kDirect),
                  ArrayErrorCode::kLayout);
     const auto n = plan.Frame().dimension;
-    const auto limit =
-        static_cast<std::size_t>(std::numeric_limits<int>::max());
+    const auto limit = as<std::size_t>(std::numeric_limits<int>::max());
     ArrayRequire(n <= limit && active <= limit, ArrayErrorCode::kOverflow);
     const auto caller =
         ArraySizeAdd(ArrayMultiply(ArrayMultiply(n, active), sizeof(Scalar)),

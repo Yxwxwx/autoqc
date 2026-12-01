@@ -23,6 +23,7 @@
 #include "cc/uccsd_storage.hpp"
 #include "mol/mole_io.hpp"
 #include "scf/soscf.hpp"
+#include "utils/cast.hpp"
 #include "utils/ga_solver.hpp"
 #include "utils/mixing_storage.hpp"
 #include "utils/scratch.hpp"
@@ -1193,9 +1194,9 @@ UnrestrictedCCSDMethod<Reference>::RunCollective(
       std::bit_cast<std::uint64_t>(options.mixing.damping),
       std::bit_cast<std::uint64_t>(options.mixing.rank_cutoff),
       std::bit_cast<std::uint64_t>(options.mixing.coefficient_limit),
-      static_cast<std::uint64_t>(execution.max_threads),
+      as<std::uint64_t>(execution.max_threads),
       std::to_underlying(execution.threading),
-      static_cast<std::uint64_t>(options.mixing.execution.max_threads),
+      as<std::uint64_t>(options.mixing.execution.max_threads),
       options.mixing.profile,
       std::to_underlying(storage),
       width};
@@ -1220,7 +1221,7 @@ UnrestrictedCCSDMethod<Reference>::RunCollective(
         return count;
       };
       const auto count = tiles(coarse);
-      if (count >= static_cast<std::size_t>(context.Size()) &&
+      if (count >= as<std::size_t>(context.Size()) &&
           count <= tiles(width) / 2) {
         width = coarse;
         context.Validate(
@@ -1366,7 +1367,7 @@ UnrestrictedCCSDMethod<Reference>::RunCollective(
     bool fits = false;
     context.Validate([&] {
       std::size_t metadata = 0;
-      const auto ranks = static_cast<std::size_t>(context.Size());
+      const auto ranks = as<std::size_t>(context.Size());
       const auto plan_slot = [&]<std::size_t r>(std::size_t slot) {
         if (!included(slot)) {
           field_plan.Add(std::array{0UZ});
@@ -1547,7 +1548,7 @@ UnrestrictedCCSDMethod<Reference>::RunCollective(
         AO2MOGtoOutcoreOptions schedule;
         schedule.allow_spill = false;
         schedule.fixed_row_tile = true;
-        const auto ranks = static_cast<std::size_t>(context.Size());
+        const auto ranks = as<std::size_t>(context.Size());
         const auto orbitals = std::max(1UZ, active[spin].size());
         const auto p_tile =
             std::min(width, orbitals / ranks + (orbitals % ranks != 0));
@@ -1714,9 +1715,9 @@ UnrestrictedCCSDMethod<Reference>::RunCollective(
                                   std::span<T> cache = {}) {
             for (std::size_t first = 0; first < memory.local_rows;
                  first += batch) {
-              const auto global = (first / batch * ranks +
-                                   static_cast<std::size_t>(context.Rank())) *
-                                  batch;
+              const auto global =
+                  (first / batch * ranks + as<std::size_t>(context.Rank())) *
+                  batch;
               const auto count = std::min(batch, memory.local_rows - first);
               const auto start = std::min(first + count, std::max(first, kept));
               if (!cache.empty() && start < first + count) {
@@ -2045,7 +2046,7 @@ UnrestrictedCCSDMethod<Reference>::RunCollective(
                   }
                 }
               }
-              const auto offset = static_cast<std::size_t>(
+              const auto offset = as<std::size_t>(
                   view.data() - result.right_.values.Span().data());
               for (std::size_t i = 0; i < view.Size(); ++i) {
                 std::array<std::size_t, r> at{};
@@ -2374,7 +2375,7 @@ UnrestrictedCCSDMethod<Reference>::RunCollective(
                       model,
                       [&](std::size_t tile, auto sub) {
                         const auto lease = model.LocalTile(tile);
-                        const auto offset = static_cast<std::size_t>(
+                        const auto offset = as<std::size_t>(
                             lease.View().data() - amplitudes.data());
                         auto step = tile_error.Span().first(sub.Size());
                         const auto origin = array.TileOrigin(tile);

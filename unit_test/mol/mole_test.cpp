@@ -28,6 +28,7 @@
 #include "mol/gto_backend.hpp"
 #include "mol/mole_io.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/msg.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
@@ -429,8 +430,7 @@ TEST(GtoTensor, DensePackedParallelAndResourceLifetime) {
         const GtoPlan reference_plan(request, inputs, probes, allocator);
         GtoEngine reference_engine(reference_plan, inputs, allocator);
         const auto ao =
-            molecule.View()
-                .layout.ao_loc[static_cast<std::size_t>(representation)];
+            molecule.View().layout.ao_loc[as<std::size_t>(representation)];
         for (std::size_t t = 0; t < probes.size(); ++t) {
           const auto shape = reference_plan.Shape(t);
           auto values = Buffer<T>::Create(allocator, ArrayProduct(shape));
@@ -855,7 +855,7 @@ class IntegralWorker {
     for (std::size_t t = 0; t < count_; ++t) {
       double sum = 0;
       for (std::size_t i = 0; i < views_[t].Size(); ++i) {
-        sum += views_[t].data()[i] * static_cast<double>(1 + i % 17);
+        sum += views_[t].data()[i] * as<double>(1 + i % 17);
       }
       sums[ids_[t]] = sum;
       owners[ids_[t]] = 1;
@@ -900,8 +900,7 @@ static std::array<double, kTasks.size()> Consume(ExecutionContext& context,
     }
     std::array<std::size_t, kTasks.size()> local{};
     for (std::size_t t = 0; t < kTasks.size(); ++t) {
-      if (static_cast<int>(t % static_cast<std::size_t>(context.Size())) ==
-          context.Rank()) {
+      if (as<int>(t % as<std::size_t>(context.Size())) == context.Rank()) {
         local[local_tasks++] = t;
       }
     }
@@ -926,8 +925,7 @@ static std::array<double, kTasks.size()> Consume(ExecutionContext& context,
   autoqc::msg::print<3>(
       "phase={} rank={} backend={} tasks={} workers={} threads={}\n",
       reference ? "reference" : "execution", context.Rank(),
-      static_cast<unsigned>(backend), local_tasks, work,
-      context.Stats().actual_threads);
+      as<unsigned>(backend), local_tasks, work, context.Stats().actual_threads);
   return result;
 }
 static RuntimeOptions GtoConsumerRuntime(bool mpi) {
@@ -1026,13 +1024,12 @@ static int CheckIntegralConsumer(GtoBackend backend, bool parallel, bool mpi) {
           std::array<char, 160> path{};
           const auto nonce =
               std::chrono::steady_clock::now().time_since_epoch().count();
-          const auto formatted = msg::format_to_n(
-              path.data(), path.size() - 1, "gto-input-{}-{}.h5",
-              static_cast<unsigned>(backend), nonce);
+          const auto formatted = msg::format_to_n(path.data(), path.size() - 1,
+                                                  "gto-input-{}-{}.h5",
+                                                  as<unsigned>(backend), nonce);
           *formatted.out = '\0';
           const auto length = formatted.size;
-          ArrayRequire(length > 0 &&
-                       static_cast<std::size_t>(length) < path.size());
+          ArrayRequire(length > 0 && as<std::size_t>(length) < path.size());
           {
             HdfFile file(serial, budget.GetAllocator(), path.data(),
                          HdfFileMode::kCreateExclusive);

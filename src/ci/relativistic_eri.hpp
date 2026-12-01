@@ -15,6 +15,7 @@
 
 #include "scf/rkb.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/group_action.hpp"
 #include "utils/ndarray.hpp"
 
@@ -143,7 +144,7 @@ class CIRawKramersERI {
       const auto end =
           std::ranges::upper_bound(classes_.begin() + first, classes_.end(), id,
                                    {}, &DensityClass::charge);
-      const auto last = static_cast<std::size_t>(end - classes_.begin());
+      const auto last = as<std::size_t>(end - classes_.begin());
       roots_[id] = Build(first, last, offset);
       first = last;
     }

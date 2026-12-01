@@ -42,6 +42,7 @@
 #include "scf/x2csap.hpp"
 #include "scf/x2csnso.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/eigensolver.hpp"
 #include "utils/msg.hpp"
 #include "utils/ndarray.hpp"
@@ -130,7 +131,7 @@ TEST(HF, SMHMacroRunUsesModelMicroStepsAndFinishesWithTrueFock) {
       msg::println(
           "SMH macro channels={} algorithm={} exact={} model={} energy={:.12f} "
           "fock_max_abs={:.9e} normalized_norm={:.9e}",
-          result.Channels(), static_cast<int>(algorithm),
+          result.Channels(), as<int>(algorithm),
           result.Report().exact_fock_calls, result.Report().smh_model_builds,
           result.Report().energy, maximum,
           error_norm / std::max(1., reference_norm));
@@ -230,13 +231,12 @@ TEST(HF, RestrictedOpenShellEffectiveFockAndOrbitalDerivative) {
     for (std::size_t p = 0; p < 3; ++p) {
       for (std::size_t q = 0; q < 3; ++q) {
         c[spin * 9 + p * 3 + q] =
-            rotation[p * 3 + q] / std::sqrt(static_cast<double>(p + 1));
+            rotation[p * 3 + q] / std::sqrt(as<double>(p + 1));
         f[spin * 9 + p * 3 + q] =
-            std::sin(static_cast<double>((p + q + 1) * (spin + 1)));
+            std::sin(as<double>((p + q + 1) * (spin + 1)));
         for (std::size_t i = 0; i < filling[spin].count; ++i) {
-          d[spin * 9 + p * 3 + q] +=
-              rotation[p * 3 + i] * rotation[q * 3 + i] /
-              std::sqrt(static_cast<double>((p + 1) * (q + 1)));
+          d[spin * 9 + p * 3 + q] += rotation[p * 3 + i] * rotation[q * 3 + i] /
+                                     std::sqrt(as<double>((p + 1) * (q + 1)));
         }
       }
     }
@@ -254,10 +254,9 @@ TEST(HF, RestrictedOpenShellEffectiveFockAndOrbitalDerivative) {
                 c[p * 3 + i] * f[spin * 9 + p * 3 + q] * c[q * 3 + j];
           }
         }
-        errors[spin * 9 + i * 3 + j] =
-            mo_fock[spin * 9 + i * 3 + j] *
-            (static_cast<double>(j < filling[spin].count) -
-             static_cast<double>(i < filling[spin].count));
+        errors[spin * 9 + i * 3 + j] = mo_fock[spin * 9 + i * 3 + j] *
+                                       (as<double>(j < filling[spin].count) -
+                                        as<double>(i < filling[spin].count));
       }
     }
   }
@@ -273,8 +272,8 @@ TEST(HF, RestrictedOpenShellEffectiveFockAndOrbitalDerivative) {
           if ((i == 1 && j == 2) || (i == 2 && j == 1)) {
             value = mo_fock[i * 3 + j];
           }
-          expected += static_cast<double>((p + 1) * (q + 1)) * c[p * 3 + i] *
-                      value * c[q * 3 + j];
+          expected += as<double>((p + 1) * (q + 1)) * c[p * 3 + i] * value *
+                      c[q * 3 + j];
         }
       }
       EXPECT_NEAR(effective[p * 3 + q], expected, 1e-12);
@@ -586,7 +585,7 @@ TEST(HF, KDIISUsesTheSharedFiveMethodDriverWithoutDiagonalizingOrbitalSteps) {
       msg::println(
           "KDIIS method={} jk={} converged={} energy={:.15f} "
           "fock={} steps={} extrapolations={} diagonals={} limited={}",
-          name, static_cast<int>(algorithm), report.converged, report.energy,
+          name, as<int>(algorithm), report.converged, report.energy,
           report.exact_fock_calls, report.kdiis_steps,
           report.kdiis_extrapolations, report.orbital_diagonalizations,
           report.kdiis_limited_steps);
@@ -637,7 +636,7 @@ TEST(HF, CIAHUsesSharedDriverForAllFiveMethods) {
       msg::println(
           "CIAH method={} jk={} converged={} energy={:.15f} macro={} micro={} "
           "keyframes={} hv={} reject={} fallback={}",
-          name, static_cast<int>(algorithm), result.Report().converged,
+          name, as<int>(algorithm), result.Report().converged,
           result.Report().energy, result.Report().newton_steps,
           result.Report().ciah_micro_steps, result.Report().ciah_keyframes,
           result.Report().newton_hessian_calls, result.Report().newton_rejected,
@@ -672,7 +671,7 @@ TEST(HF, NativeTRAHUsesOrdinaryFiveMethodEntryAndRestart) {
       current.WithBackend(GtoBackend::kLibcint).WithJK(algorithm);
       const auto result = current.RunWithOptimizer(optimizer);
       ASSERT_TRUE(result.Report().converged)
-          << name << " " << static_cast<int>(algorithm);
+          << name << " " << as<int>(algorithm);
       EXPECT_NEAR(result.Report().energy, reference.Report().energy, 1e-9);
       EXPECT_LE(result.Report().gradient_norm, 1e-7);
       EXPECT_LE(result.Report().orthogonality_error, 1e-9);
@@ -695,7 +694,7 @@ TEST(HF, NativeTRAHUsesOrdinaryFiveMethodEntryAndRestart) {
       msg::println(
           "TRAH_ENTRY method={} jk={} energy={:.15f} steps={} trials={} "
           "rejected={} hv={} fallback={} radius={} ratio={}",
-          name, static_cast<int>(algorithm), result.Report().energy,
+          name, as<int>(algorithm), result.Report().energy,
           result.Report().newton_steps, result.Report().newton_trials,
           result.Report().newton_rejected, result.Report().newton_hessian_calls,
           result.Report().newton_fallbacks, result.Report().trah_radius,
@@ -883,7 +882,7 @@ TEST(HF,
       X2CAMF<physical, false> model;
       model.Into(molecule.View(), request, s, h, h, tracked.GetAllocator(),
                  context, 64'000'000);
-      constexpr auto magnetic = static_cast<std::size_t>(physical.interaction);
+      constexpr auto magnetic = as<std::size_t>(physical.interaction);
       for (std::size_t i = 0; i < locations.size(); ++i) {
         EXPECT_NEAR(std::abs(h.At({locations[i][0], locations[i][1]}) -
                              expected[3 * variant + magnetic][i]),

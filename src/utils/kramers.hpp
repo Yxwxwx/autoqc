@@ -10,6 +10,7 @@
 
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
+#include "utils/cast.hpp"
 #include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
 
@@ -22,7 +23,7 @@ struct KramersSubspaceReport {
 inline std::size_t KramersSubspaceWorkspace(std::size_t n, std::size_t rank) {
   ArrayRequire(n % 2 == 0 && rank % 2 == 0 && rank <= n,
                ArrayErrorCode::kShape);
-  ArrayRequire(n <= static_cast<std::size_t>(std::numeric_limits<int>::max()),
+  ArrayRequire(n <= as<std::size_t>(std::numeric_limits<int>::max()),
                ArrayErrorCode::kOverflow);
   return std::max(n, ArraySizeAdd(ArrayMultiply(4, ArrayMultiply(n, rank)),
                                   ArrayMultiply(rank, rank)));
@@ -141,9 +142,8 @@ inline KramersEigenWorkspaceSize KramersEighWorkspace(
     std::size_t dimension, std::size_t byte_limit = kMaxAllocation) {
   ArrayRequire(dimension % 2 == 0);
   const auto square = ArrayMultiply(dimension, dimension);
-  ArrayRequire(
-      square <= static_cast<std::size_t>(std::numeric_limits<int>::max()),
-      ArrayErrorCode::kOverflow);
+  ArrayRequire(square <= as<std::size_t>(std::numeric_limits<int>::max()),
+               ArrayErrorCode::kOverflow);
   KramersEigenWorkspaceSize size{
       {square, dimension / 2, 0},
       dimension
@@ -226,8 +226,8 @@ inline int KramersEighInto(
   const auto packed = ArrayColumnMatrix(workspace.scalar, dimension, dimension);
   ArrayPackFinite(input, packed);
   BlasThreadScope scope(1);
-  const int info = AutoqcZquatev(static_cast<int>(dimension), packed.data(),
-                                 workspace.real.data());
+  const int info =
+      AutoqcZquatev(as<int>(dimension), packed.data(), workspace.real.data());
   if (info) {
     return info;
   }

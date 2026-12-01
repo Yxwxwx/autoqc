@@ -28,6 +28,7 @@
 #include "ci/stp_space.hpp"
 #include "mol/basis.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/eigensolver.hpp"
 #include "utils/ga_space.hpp"
 #include "utils/group_action.hpp"
@@ -293,8 +294,7 @@ class CISTPOperator {
       context_->MatchWords(std::array<std::uint64_t, 7>{
           options_.spectators, options_.pair_rows, options_.roots,
           options_.cached_link_bytes, pair_input,
-          static_cast<std::uint64_t>(options_.csf_sigma),
-          options_.csf_page_link_bytes});
+          as<std::uint64_t>(options_.csf_sigma), options_.csf_page_link_bytes});
       basis_identity_ =
           BasisIdentity(widths, selection, alpha_electrons, coupled);
       geometry_.emplace(*context_, Dimension(), basis_identity_,
@@ -953,7 +953,7 @@ class CISTPOperator {
               ket_operator.csf_space_->TwiceSpin(),
               ket_operator.csf_space_->TargetIrrep(), right, first_right,
               csf_space_->OrbitalLabels(), true, budget_.GetAllocator(),
-              context_, root, outputs, static_cast<std::size_t>(max_deg));
+              context_, root, outputs, as<std::size_t>(max_deg));
         });
   }
 
@@ -1256,7 +1256,7 @@ class CISTPOperator {
           if (!count) {
             direct->ForColumn(address, [&](std::size_t target, T entry) {
               ArrayRequire(count < values.size(), ArrayErrorCode::kBounds);
-              targets[count] = static_cast<std::uint16_t>(target);
+              targets[count] = as<std::uint16_t>(target);
               values[count++] = entry;
             });
           }
@@ -1300,7 +1300,7 @@ class CISTPOperator {
           // Keep cache dot products coarse enough to amortize an OpenMP team.
           return std::max(
               1, std::min(ThreadingFor(context_->Policy()).outer_threads,
-                          static_cast<int>(used / 64)));
+                          as<int>(used / 64)));
         }
       }
       return 1;
@@ -1411,8 +1411,8 @@ class CISTPOperator {
     });
     if constexpr (std::same_as<Space, Geometry>) {
       space.MatchBank(initial);
-      space.MatchSolver(std::array{static_cast<std::uint64_t>(selected),
-                                   static_cast<std::uint64_t>(method)});
+      space.MatchSolver(
+          std::array{as<std::uint64_t>(selected), as<std::uint64_t>(method)});
     }
     double floor = 0.;
     const auto diagonal = PrepareDavidsonDiagonal(
@@ -1680,8 +1680,8 @@ class CISTPOperator {
         context_->Broadcast(packet_rows.Span(), leader);
         context_->Broadcast(packet_energies, leader);
         for (std::size_t i = 0; i < selected; ++i) {
-          insert(chosen, {packet_energies[i],
-                          static_cast<std::size_t>(packet_rows.Data()[i])});
+          insert(chosen,
+                 {packet_energies[i], as<std::size_t>(packet_rows.Data()[i])});
         }
       }
     }
@@ -2776,7 +2776,7 @@ class CISTPOperator {
   static std::uint32_t WeightedLinkCode(double weight) {
     const auto found = std::ranges::find(kWeightedLinks, weight);
     ArrayRequire(found != kWeightedLinks.end(), ArrayErrorCode::kLayout);
-    return static_cast<std::uint32_t>(found - kWeightedLinks.begin());
+    return as<std::uint32_t>(found - kWeightedLinks.begin());
   }
 
   struct ChannelBin {
@@ -2866,11 +2866,10 @@ class CISTPOperator {
       }
       for (auto word :
            {id.hamiltonian.revision, id.orbitals.revision,
-            static_cast<std::uint64_t>(id.channel),
-            static_cast<std::uint64_t>(id.projection),
-            static_cast<std::uint64_t>(id.frame.dimension),
-            static_cast<std::uint64_t>(id.frame.representation),
-            static_cast<std::uint64_t>(id.frame.layout),
+            as<std::uint64_t>(id.channel), as<std::uint64_t>(id.projection),
+            as<std::uint64_t>(id.frame.dimension),
+            as<std::uint64_t>(id.frame.representation),
+            as<std::uint64_t>(id.frame.layout),
             std::bit_cast<std::uint64_t>(id.frame.small_component_scale)}) {
         hash.Word(word);
       }
@@ -3237,7 +3236,7 @@ class CISTPOperator {
         auto& bin = bins[b];
         bin.first_channel = first;
         first += bin.channels;
-        const auto g = static_cast<std::uint16_t>(b % Group::kIrrepCount);
+        const auto g = as<std::uint16_t>(b % Group::kIrrepCount);
         bin.middle_irrep = Abelian::Product(active_irrep_, Group::Dual(g));
         if (bin.channels) {
           bin.spectators =
@@ -3384,7 +3383,7 @@ class CISTPOperator {
         if constexpr (kAbelianReal) {
           unsigned scale = 0;
           if (RealFolding(degree)) {
-            const auto irrep = static_cast<std::uint16_t>(group);
+            const auto irrep = as<std::uint16_t>(group);
             if (irrep == Group::Dual(irrep)) {
               const auto& index = kramers_map_->spectators[group];
               if (!index.Contains(middle)) {
@@ -3535,11 +3534,9 @@ class CISTPOperator {
             AllocateSolverBuffer<CompactCachedLink>(allocator, capacity);
         visit([&](auto& end, const auto& link) {
           bank.compact_links.Data()[--end] = {
-              static_cast<std::uint32_t>(link.row),
-              static_cast<std::uint16_t>(link.spectator),
-              weighted
-                  ? static_cast<std::int16_t>(WeightedLinkCode(link.weight))
-                  : static_cast<std::int16_t>(link.weight)};
+              as<std::uint32_t>(link.row), as<std::uint16_t>(link.spectator),
+              weighted ? as<std::int16_t>(WeightedLinkCode(link.weight))
+                       : as<std::int16_t>(link.weight)};
         });
       } else {
         bank.links = AllocateSolverBuffer<CachedLink>(allocator, capacity);
@@ -3841,7 +3838,7 @@ class CISTPOperator {
       }
     }
     if constexpr (kAbelianReal) {
-      const auto irrep = static_cast<std::uint16_t>(group % Group::kIrrepCount);
+      const auto irrep = as<std::uint16_t>(group % Group::kIrrepCount);
       if (RealFolding(degree) && irrep == Group::Dual(irrep)) {
         return kramers_map_->spectators[group].Select(address);
       }
@@ -3940,7 +3937,7 @@ class CISTPOperator {
     }
     const auto pair_links = ArrayMultiply(
         dimension, PairCount(h_.electrons, PairKind::kAntisymmetric));
-    const auto ranks = static_cast<std::size_t>(context_->Size());
+    const auto ranks = as<std::size_t>(context_->Size());
     using Panel = OwnerPreparedPanel<T>;
     const auto owner_words = ArrayMultiply(ranks, Panel::kMetadataWords);
     const auto layout_words = ArrayMultiply(ranks, Panel::kLayoutWords);
@@ -4082,10 +4079,10 @@ class CISTPOperator {
             if (last[window] != row) {
               last[window] = row;
               rows.Value().Data()[packet.row_offset + packet.rows++] =
-                  static_cast<std::uint32_t>(row);
+                  as<std::uint32_t>(row);
             }
             ArrayRequire(!slots.Value().Data()[index], ArrayErrorCode::kLayout);
-            auto code = static_cast<std::uint32_t>(packet.rows);
+            auto code = as<std::uint32_t>(packet.rows);
             if (index_limit == kWeightedPacketRows) {
               code |= WeightedLinkCode(weight) << kPacketScaleShift;
             } else {
@@ -4152,8 +4149,7 @@ class CISTPOperator {
                                    (std::endian::native ==
                                         std::endian::little ||
                                     std::endian::native == std::endian::big)) {
-                const auto sign = static_cast<std::uint64_t>(code & kPacketSign)
-                                  << 32;
+                const auto sign = as<std::uint64_t>(code & kPacketSign) << 32;
                 if constexpr (kComplexRowPackets) {
                   using Words = std::array<std::uint64_t, 2>;
                   const auto words = std::bit_cast<Words>(coefficient);
@@ -4225,8 +4221,8 @@ class CISTPOperator {
           row_packets_.rows.Span().subspan(packet.row_offset, packet.rows);
       const auto lo = std::ranges::lower_bound(rows, first_row);
       const auto hi = std::ranges::lower_bound(rows, first_row + x.shape()[0]);
-      const auto first = static_cast<std::size_t>(lo - rows.begin());
-      const auto count = static_cast<std::size_t>(hi - lo);
+      const auto first = as<std::size_t>(lo - rows.begin());
+      const auto count = as<std::size_t>(hi - lo);
       for (auto i = first; i < first + count; ++i) {
         for (auto j = 0UZ; j < columns; ++j) {
           staging[(i + 1) * columns + j] =
@@ -4719,14 +4715,14 @@ class CISTPOperator {
     const auto phase = TimeReverseOccupation(bits, partner);
     const auto mate = spaces_[0]->Rank(active_irrep_, partner);
     if (row == mate) {
-      return {static_cast<std::uint8_t>(phase / 2), kNoWeight};
+      return {as<std::uint8_t>(phase / 2), kNoWeight};
     }
     // For i<j, B_i=(D_i+lambda D_j)/sqrt(2) and
     // B_j=i*(D_i-lambda D_j)/sqrt(2). Theta^2=1 gives equal partner phases.
     if (row < mate) {
-      return {4, static_cast<std::uint8_t>(4 + phase)};
+      return {4, as<std::uint8_t>(4 + phase)};
     }
-    return {static_cast<std::uint8_t>(4 + ((phase + 3) & 3U)), 5};
+    return {as<std::uint8_t>(4 + ((phase + 3) & 3U)), 5};
   }
 
   double RealBasisDiagonal(std::size_t row)
@@ -4980,7 +4976,7 @@ class CISTPOperator {
                           std::uint64_t operation, int root, F&& use) {
     const auto& geometry = DistributedSpace();
     context_->MatchWords(std::array<std::uint64_t, 3>{
-        operation, static_cast<std::uint64_t>(root), this == &ket_operator});
+        operation, as<std::uint64_t>(root), this == &ket_operator});
     Phase([&] {
       ArrayRequire(ket_operator.context_ == context_, ArrayErrorCode::kLayout);
       geometry.ValidateVector(bra);
@@ -5616,8 +5612,8 @@ class CISTPOperator {
         graph_->AddInto(
             y,
             [&](std::size_t row, std::size_t root) {
-              return x.Read(static_cast<std::ptrdiff_t>(row) * row_stride +
-                            static_cast<std::ptrdiff_t>(root) * root_stride);
+              return x.Read(as<std::ptrdiff_t>(row) * row_stride +
+                            as<std::ptrdiff_t>(root) * root_stride);
             },
             context_, budget_);
         return;
@@ -6016,7 +6012,7 @@ class CISTPOperator {
       const auto address =
           fold ? PanelSpectatorAddress(bin, degree, group, first + i)
                : first + i;
-      const auto irrep = static_cast<std::uint16_t>(group % Group::kIrrepCount);
+      const auto irrep = as<std::uint16_t>(group % Group::kIrrepCount);
       order.Unrank(degree, bin.middle_irrep, address, bits,
                    group / Group::kIrrepCount);
       const auto spectator_weight = fold ? SpectatorWeight(degree, bits) : 1;
@@ -6049,9 +6045,9 @@ class CISTPOperator {
             if (address >= first_row && address - first_row < rows) {
               ArrayRequire(used < links.size(), ArrayErrorCode::kLayout);
               auto& head = heads[local];
-              links[used] = {address - first_row, i, head,
-                             static_cast<LinkWeight>(
-                                 (weight ^ (sign < 0 ? 2U : 0U)) | real_scale)};
+              links[used] = {
+                  address - first_row, i, head,
+                  as<LinkWeight>((weight ^ (sign < 0 ? 2U : 0U)) | real_scale)};
               head = used++;
             }
           };

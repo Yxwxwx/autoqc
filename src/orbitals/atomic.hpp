@@ -21,6 +21,7 @@
 #include "mol/selection.hpp"
 #include "orbitals/projection.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/kramers.hpp"
 #include "utils/lapack.hpp"
 #include "utils/memory_plan.hpp"
@@ -50,7 +51,7 @@ static void ForEachMinimalAtomicTarget(
     MoleView parent, MoleView source, std::span<const std::size_t> center_map,
     AoRepresentation representation,
     std::span<const AtomicOrbitalTarget> targets, Consume&& consume) {
-  const auto rep = static_cast<std::size_t>(representation);
+  const auto rep = as<std::size_t>(representation);
   ArrayRequire(center_map.size() == source.centers.size(),
                ArrayErrorCode::kShape);
   for (std::size_t center = 0; center < center_map.size(); ++center) {
@@ -266,7 +267,7 @@ class AtomicSubspace {
     for (std::size_t j = 0; j < columns_; ++j) {
       const auto& label = labels_.Span()[j];
       const auto reversed =
-          TimeReverseSpinor(static_cast<std::uint32_t>(label.l), label.angular);
+          TimeReverseSpinor(as<std::uint32_t>(label.l), label.angular);
       const auto index =
           ArraySizeAdd(label.reference_ao - label.angular, reversed.index);
       const auto match = std::ranges::lower_bound(
@@ -276,8 +277,7 @@ class AtomicSubspace {
                        match->center == label.center && match->n == label.n &&
                        match->l == label.l,
                    ArrayErrorCode::kLayout);
-      const auto partner =
-          static_cast<std::size_t>(match - labels_.Span().begin());
+      const auto partner = as<std::size_t>(match - labels_.Span().begin());
       double scale = 0;
       for (std::size_t i = 0; i < frame_.dimension; ++i) {
         scale = std::max(
@@ -296,9 +296,9 @@ class AtomicSubspace {
           const auto offset = input.layout.ao_loc[2][s] + c * angular;
           for (std::size_t k = 0; k < angular; ++k) {
             const auto tr = TimeReverseSpinor(shell.l, k);
-            const auto error = static_cast<double>(tr.phase) *
+            const auto error = as<double>(tr.phase) *
                                    std::conj(a.At({offset + k, j})) / scale -
-                               static_cast<double>(reversed.phase) *
+                               as<double>(reversed.phase) *
                                    a.At({offset + tr.index, partner}) / scale;
             ArrayRequire(std::abs(error) <= 1e-9, ArrayErrorCode::kNumeric);
           }
@@ -412,16 +412,15 @@ class AtomicValenceSelector {
       const auto angular = AngularSize(target.l, request_.representation);
       ArrayRequire(!target.angular || *target.angular < angular,
                    ArrayErrorCode::kBounds);
-      ArrayRequire(
-          target.kappa == 0 ||
-              (request_.representation == AoRepresentation::kSpinor &&
-               (target.kappa == -static_cast<int>(target.l) - 1 ||
-                (target.l > 0 && target.kappa == static_cast<int>(target.l)))),
-          ArrayErrorCode::kLayout);
+      ArrayRequire(target.kappa == 0 ||
+                       (request_.representation == AoRepresentation::kSpinor &&
+                        (target.kappa == -as<int>(target.l) - 1 ||
+                         (target.l > 0 && target.kappa == as<int>(target.l)))),
+                   ArrayErrorCode::kLayout);
       if (target.angular && target.kappa != 0) {
         ArrayRequire(
-            LabelSpinor(static_cast<std::uint32_t>(target.l), *target.angular)
-                    .kappa == target.kappa,
+            LabelSpinor(as<std::uint32_t>(target.l), *target.angular).kappa ==
+                target.kappa,
             ArrayErrorCode::kLayout);
       }
     }

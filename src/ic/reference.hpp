@@ -18,6 +18,7 @@
 #include "ic/integrals.hpp"
 #include "mcscf/mcscf.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
@@ -110,8 +111,7 @@ struct ICReferenceRDM {
     if (rank == 1) {
       const std::array sp{active_space, active_space};
       const std::array<std::size_t, 2> sh{n_active, n_active};
-      const std::array<std::ptrdiff_t, 2> st{
-          static_cast<std::ptrdiff_t>(n_active), 1};
+      const std::array<std::ptrdiff_t, 2> st{as<std::ptrdiff_t>(n_active), 1};
       return WickContractionInput<T, tensor_rank>::Dense(
           NDArray<const T>(rdm1.Span(), sh, st), sp);
     }
@@ -124,8 +124,7 @@ struct ICReferenceRDM {
       }
       const std::array<std::size_t, 2> groups{rank, rank};
       const std::array<std::size_t, 2> sh{n_c, n_c};
-      const std::array<std::ptrdiff_t, 2> st{static_cast<std::ptrdiff_t>(n_c),
-                                             1};
+      const std::array<std::ptrdiff_t, 2> st{as<std::ptrdiff_t>(n_c), 1};
       return WickContractionInput<T, tensor_rank>::Packed(
           NDArray<const T>(buf.Span(), sh, st),
           std::span<const IndexSpace>(sp).first(2 * rank), groups);
@@ -139,7 +138,7 @@ struct ICReferenceRDM {
         sp[k] = active_space;
         shape[k] = n_active;
         strides[k] = stride;
-        stride *= static_cast<std::ptrdiff_t>(n_active);
+        stride *= as<std::ptrdiff_t>(n_active);
       }
       return WickContractionInput<T, tensor_rank>::Dense(
           NDArray<const T>(
@@ -159,8 +158,7 @@ struct ICReferenceRDM {
       for (std::size_t p = 0; p < n_active; ++p) {
         tr += rdm1.Span()[p * n_active + p];
       }
-      max_err = std::max(max_err,
-                         std::abs(tr - static_cast<double>(n_act_elec) * rdm0));
+      max_err = std::max(max_err, std::abs(tr - as<double>(n_act_elec) * rdm0));
     }
     if (max_rank >= 2 && n_active >= 2) {
       if constexpr (!kSpinor) {
@@ -173,7 +171,7 @@ struct ICReferenceRDM {
                               r];
             }
             const double expected =
-                static_cast<double>(n_act_elec > 0 ? n_act_elec - 1 : 0) *
+                as<double>(n_act_elec > 0 ? n_act_elec - 1 : 0) *
                 rdm1.Span()[p * n_active + q];
             max_err = std::max(max_err, std::abs(acc - expected));
           }
@@ -187,8 +185,7 @@ struct ICReferenceRDM {
           tr2 += rdm2.Span()[pq * c2 + pq];
         }
         const double expected =
-            static_cast<double>(n_act_elec *
-                                (n_act_elec > 0 ? n_act_elec - 1 : 0)) /
+            as<double>(n_act_elec * (n_act_elec > 0 ? n_act_elec - 1 : 0)) /
             2.0;
         max_err = std::max(max_err, std::abs(tr2 - expected * rdm0));
       }
@@ -467,7 +464,7 @@ struct ICReference {
       std::ranges::copy(src, dst.begin());
     }
     for (auto& w : out.sa_weights.Span()) {
-      w = (wsum > 0.0) ? (w / wsum) : (1.0 / static_cast<double>(out.n_states));
+      w = (wsum > 0.0) ? (w / wsum) : (1.0 / as<double>(out.n_states));
     }
     out.PopulateReferenceHamiltonian(ints, allocator, context);
     return out;
@@ -497,8 +494,7 @@ struct ICReference {
           kSpinor ? std::max<std::size_t>(1, result.roots[t].level.multiplicity)
                   : 1UZ;
       total_states += mult;
-      total_weight +=
-          result.roots[t].level.member_weight * static_cast<double>(mult);
+      total_weight += result.roots[t].level.member_weight * as<double>(mult);
     }
     ref.n_states = total_states;
     ref.sa_weights = AllocateSolverBuffer<double>(allocator, total_states);

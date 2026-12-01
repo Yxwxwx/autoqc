@@ -21,6 +21,7 @@
 
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
+#include "utils/cast.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
 #include "utils/threading.hpp"
@@ -80,7 +81,7 @@ void ArrayMpiInto(const MpiArrayContext& context, const A& input,
             : MPI_Bcast(workspace.data() + base, chunk, ArrayMpiType<T>(), root,
                         context.Communicator());
     context.CheckTransport(status);
-    base += static_cast<std::size_t>(chunk);
+    base += as<std::size_t>(chunk);
   }
   UnpackRangeInto(workspace.first(count), 0, output);
 }
@@ -210,26 +211,25 @@ class GlobalArrayReadPattern {
                          std::span<const int> lengths,
                          std::span<const int> displacements)
       : context_(context) {
-    ArrayRequire(lengths.size() == displacements.size() && !lengths.empty() &&
-                     lengths.size() <= static_cast<std::size_t>(
-                                           std::numeric_limits<int>::max()),
-                 ArrayErrorCode::kShape);
+    ArrayRequire(
+        lengths.size() == displacements.size() && !lengths.empty() &&
+            lengths.size() <= as<std::size_t>(std::numeric_limits<int>::max()),
+        ArrayErrorCode::kShape);
     for (std::size_t i = 0; i < lengths.size(); ++i) {
       ArrayRequire(lengths[i] > 0 && displacements[i] >= 0 &&
-                       static_cast<std::size_t>(displacements[i]) >= extent_,
+                       as<std::size_t>(displacements[i]) >= extent_,
                    ArrayErrorCode::kLayout);
       extent_ = ArraySizeAdd(displacements[i], lengths[i]);
       elements_ = ArraySizeAdd(elements_, lengths[i]);
     }
-    ArrayRequire(elements_ <= context_.Policy().transfer_bytes / sizeof(T) &&
-                     elements_ <= static_cast<std::size_t>(
-                                      std::numeric_limits<int>::max()) /
-                                      sizeof(T),
-                 ArrayErrorCode::kWorkspace);
     ArrayRequire(
-        ArrayMultiply(extent_, sizeof(T)) <=
-            static_cast<std::size_t>(std::numeric_limits<MPI_Aint>::max()),
-        ArrayErrorCode::kOverflow);
+        elements_ <= context_.Policy().transfer_bytes / sizeof(T) &&
+            elements_ <=
+                as<std::size_t>(std::numeric_limits<int>::max()) / sizeof(T),
+        ArrayErrorCode::kWorkspace);
+    ArrayRequire(ArrayMultiply(extent_, sizeof(T)) <=
+                     as<std::size_t>(std::numeric_limits<MPI_Aint>::max()),
+                 ArrayErrorCode::kOverflow);
     context_.CheckTransport(
         MPI_Type_indexed(static_cast<int>(lengths.size()), lengths.data(),
                          displacements.data(), ArrayMpiType<T>(), &type_));
@@ -516,8 +516,8 @@ class GlobalArrayDescriptor {
                                                ArraySizeAdd(counts[axis], 1));
     }
     const auto tiles = ArrayProduct(counts);
-    const auto ranks = static_cast<std::size_t>(context.Size());
-    const auto process = static_cast<std::size_t>(context.Rank());
+    const auto ranks = as<std::size_t>(context.Size());
+    const auto process = as<std::size_t>(context.Rank());
     const auto local = spec.distribution == GlobalArrayDistribution::kReplicated
                            ? tiles
                            : tiles / ranks + (process < tiles % ranks);
@@ -576,12 +576,12 @@ class GlobalArrayDescriptor {
         state_(spec.state),
         has_payload_(backing != GlobalArrayBacking::kLayout) {
     std::array<std::uint64_t, 6 + rank> identity{
-        static_cast<std::uint64_t>(GlobalArrayOperation::kCreate),
+        as<std::uint64_t>(GlobalArrayOperation::kCreate),
         rank,
         ArrayMpiTypeTag<T>(),
-        static_cast<std::uint64_t>(distribution_),
-        static_cast<std::uint64_t>(state_),
-        static_cast<std::uint64_t>(backing)};
+        as<std::uint64_t>(distribution_),
+        as<std::uint64_t>(state_),
+        as<std::uint64_t>(backing)};
     std::ranges::copy(shape_, identity.begin() + 6);
     context.MatchWords(identity);
     context.ValidatePhase([&] {
@@ -591,8 +591,8 @@ class GlobalArrayDescriptor {
     // Each axis starts with zero and its remaining edges strictly increase.
     context.Match(boundaries_, 0, 0);
     context.ValidatePhase([&] {
-      const auto processes = static_cast<std::size_t>(context.Size());
-      const auto process = static_cast<std::size_t>(context.Rank());
+      const auto processes = as<std::size_t>(context.Size());
+      const auto process = as<std::size_t>(context.Rank());
       const auto quotient = tiles_ / processes, remainder = tiles_ % processes;
       local_begin_ = quotient * process + std::min(process, remainder);
       local_tiles_ = distribution_ == GlobalArrayDistribution::kReplicated
@@ -694,16 +694,15 @@ class GlobalArrayDescriptor {
   std::size_t TileCountForRank(int process) const {
     ArrayRequire(process >= 0 && process < context_.Size(),
                  ArrayErrorCode::kBounds);
-    const auto ranks = static_cast<std::size_t>(context_.Size());
+    const auto ranks = as<std::size_t>(context_.Size());
     return distribution_ == GlobalArrayDistribution::kReplicated
                ? tiles_
-               : tiles_ / ranks +
-                     (static_cast<std::size_t>(process) < tiles_ % ranks);
+               : tiles_ / ranks + (as<std::size_t>(process) < tiles_ % ranks);
   }
   std::size_t TileIdForRank(std::size_t local, int process) const {
     ArrayRequire(local < TileCountForRank(process), ArrayErrorCode::kBounds);
-    const auto ranks = static_cast<std::size_t>(context_.Size());
-    const auto owner = static_cast<std::size_t>(process);
+    const auto ranks = as<std::size_t>(context_.Size());
+    const auto owner = as<std::size_t>(process);
     return distribution_ == GlobalArrayDistribution::kCyclic
                ? local * ranks + owner
            : distribution_ == GlobalArrayDistribution::kBlock
@@ -730,7 +729,7 @@ class GlobalArrayDescriptor {
   std::size_t RemoteDisplacement(std::size_t tile, int owner) const {
     if (uniform_tile_elements_) {
       const auto index = distribution_ == GlobalArrayDistribution::kCyclic
-                             ? tile / static_cast<std::size_t>(context_.Size())
+                             ? tile / as<std::size_t>(context_.Size())
                              : tile - TileIdForRank(0, owner);
       return index * uniform_tile_elements_;
     }
@@ -748,8 +747,7 @@ class GlobalArrayDescriptor {
       const GlobalArrayReadPattern<T>* pattern = nullptr) const {
     const auto transfer = context_.Policy().transfer_bytes / sizeof(T);
     if (output.empty() || output.size() > transfer ||
-        output.size() >
-            static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
+        output.size() > as<std::size_t>(std::numeric_limits<int>::max()) ||
         IsLocal(tile)) {
       return false;
     }
@@ -836,7 +834,7 @@ class GlobalArrayDescriptor {
                                         ArrayMpiType<T>(), owner, at, count,
                                         ArrayMpiType<T>(), window_));
       }
-      base += static_cast<std::size_t>(count);
+      base += as<std::size_t>(count);
     }
     if constexpr (mode == GlobalArrayTileTransfer::kStage) {
       context_.CheckTransport(MPI_Win_flush_local(owner, window_));
@@ -855,10 +853,9 @@ class GlobalArrayDescriptor {
 #if defined(AUTOQC_USE_MPI)
     if (context_.Size() > 1) {
       context_.Validate([&] {
-        ArrayRequire(
-            data_.size_bytes() <=
-                static_cast<std::size_t>(std::numeric_limits<MPI_Aint>::max()),
-            ArrayErrorCode::kOverflow);
+        ArrayRequire(data_.size_bytes() <=
+                         as<std::size_t>(std::numeric_limits<MPI_Aint>::max()),
+                     ArrayErrorCode::kOverflow);
       });
       context_.CheckTransport(MPI_Win_create(
           data_.data(), static_cast<MPI_Aint>(data_.size_bytes()), sizeof(T),
@@ -909,8 +906,8 @@ class GlobalArrayDescriptor {
 #endif
     if (const auto error = context_.Enter(
             ExecutionContext::Protocol::kPublishArrayLocalWrites, {identity_},
-            valid ? 0 : static_cast<unsigned>(ArrayErrorCode::kBackend) + 1)) {
-      throw ArrayError(static_cast<ArrayErrorCode>(error - 1));
+            valid ? 0 : as<unsigned>(ArrayErrorCode::kBackend) + 1)) {
+      throw ArrayError(as<ArrayErrorCode>(error - 1));
     }
   }
 
@@ -983,13 +980,13 @@ class GlobalArrayDescriptor {
 #if defined(AUTOQC_USE_MPI)
         if constexpr (group_rows) {
           constexpr auto max_int =
-              static_cast<std::size_t>(std::numeric_limits<int>::max());
+              as<std::size_t>(std::numeric_limits<int>::max());
           const auto cap =
               std::min(max_int, context_.Policy().transfer_bytes / sizeof(T));
           if (window_ != MPI_WIN_NULL && elements && extent[0] > 1 &&
               extent[1] <= cap / 2 && local.strides()[1] == 1 &&
-              local.strides()[0] >= static_cast<std::ptrdiff_t>(extent[1]) &&
-              static_cast<std::size_t>(local.strides()[0]) <= max_int &&
+              local.strides()[0] >= as<std::ptrdiff_t>(extent[1]) &&
+              as<std::size_t>(local.strides()[0]) <= max_int &&
               tile_shape[1] <= max_int &&
               (read ? !conjugated : !local.IsConjugated())) {
             const auto remote = (begin[0] - tile_origin[0]) * tile_shape[1] +
@@ -1015,7 +1012,7 @@ class GlobalArrayDescriptor {
               const auto displacement = static_cast<MPI_Aint>(
                   window_offset_ + offset + remote + row * tile_shape[1]);
               auto* data = local.data() + position +
-                           static_cast<std::ptrdiff_t>(row) * local_stride;
+                           as<std::ptrdiff_t>(row) * local_stride;
               if constexpr (read) {
                 context_.CheckTransport(MPI_Get(data, 1, origin_type, process,
                                                 displacement, 1, target_type,
@@ -1052,13 +1049,12 @@ class GlobalArrayDescriptor {
           const auto width = std::min(
               {workspace.size(), context_.Policy().transfer_bytes / sizeof(T),
                extent.back() - first % extent.back(),
-               static_cast<std::size_t>(std::numeric_limits<int>::max())});
+               as<std::size_t>(std::numeric_limits<int>::max())});
           const auto position = local.Offset(index);
           if constexpr (!read) {
             for (std::size_t j = 0; j < width; ++j) {
-              workspace[j] =
-                  local.Read(position + static_cast<std::ptrdiff_t>(j) *
-                                            local.strides().back());
+              workspace[j] = local.Read(position + as<std::ptrdiff_t>(j) *
+                                                       local.strides().back());
             }
           }
 #if defined(AUTOQC_USE_MPI)
@@ -1092,8 +1088,8 @@ class GlobalArrayDescriptor {
           }
           if constexpr (read) {
             for (std::size_t j = 0; j < width; ++j) {
-              local.data()[position + static_cast<std::ptrdiff_t>(j) *
-                                          local.strides().back()] =
+              local.data()[position +
+                           as<std::ptrdiff_t>(j) * local.strides().back()] =
                   conjugated ? ArrayConjugate(workspace[j]) : workspace[j];
             }
           }
@@ -1226,8 +1222,8 @@ class GlobalArrayDescriptor {
   std::size_t LocalTileId(std::size_t local) const {
     ArrayRequire(local < local_tiles_, ArrayErrorCode::kBounds);
     return distribution_ == GlobalArrayDistribution::kCyclic
-               ? local * static_cast<std::size_t>(context_.Size()) +
-                     static_cast<std::size_t>(context_.Rank())
+               ? local * as<std::size_t>(context_.Size()) +
+                     as<std::size_t>(context_.Rank())
            : distribution_ == GlobalArrayDistribution::kBlock
                ? local_begin_ + local
                : local;
@@ -1238,9 +1234,9 @@ class GlobalArrayDescriptor {
       return 0;
     }
     if (distribution_ == GlobalArrayDistribution::kCyclic) {
-      return static_cast<int>(tile % static_cast<std::size_t>(context_.Size()));
+      return static_cast<int>(tile % as<std::size_t>(context_.Size()));
     }
-    const auto processes = static_cast<std::size_t>(context_.Size());
+    const auto processes = as<std::size_t>(context_.Size());
     const auto quotient = tiles_ / processes, remainder = tiles_ % processes;
     if (quotient == 0) {
       return static_cast<int>(tile);
@@ -1304,15 +1300,14 @@ class GlobalArrayDescriptor {
   template <class, std::size_t>
   friend class TileLease;
   void RemoteEntry(GlobalArrayOperation operation) const {
-    context_.MatchWords(
-        std::array<std::uint64_t, 4>{static_cast<std::uint64_t>(operation),
-                                     identity_, rank, ArrayMpiTypeTag<T>()});
+    context_.MatchWords(std::array<std::uint64_t, 4>{
+        as<std::uint64_t>(operation), identity_, rank, ArrayMpiTypeTag<T>()});
   }
   std::pair<std::size_t, std::size_t> LocalRange(std::size_t tile) const {
     ArrayRequire(has_payload_, ArrayErrorCode::kLayout);
     ArrayRequire(tile < tiles_ && IsLocal(tile), ArrayErrorCode::kBounds);
     const auto local = distribution_ == GlobalArrayDistribution::kCyclic
-                           ? tile / static_cast<std::size_t>(context_.Size())
+                           ? tile / as<std::size_t>(context_.Size())
                        : distribution_ == GlobalArrayDistribution::kBlock
                            ? tile - local_begin_
                            : tile;
@@ -1670,7 +1665,7 @@ static void GlobalArrayBegin(ExecutionContext& context,
                              GlobalArrayOperation operation,
                              GlobalArrayView<T, rank> tensor) {
   context.MatchWords(
-      std::array<std::uint64_t, 3>{static_cast<std::uint64_t>(operation), rank,
+      std::array<std::uint64_t, 3>{as<std::uint64_t>(operation), rank,
                                    ArrayMpiTypeTag<std::remove_const_t<T>>()});
   context.Validate([&] {
     ArrayRequire(tensor.IsBound() && &tensor.Descriptor().Context() == &context,
@@ -1768,7 +1763,7 @@ static void GlobalArrayCopyAxpy(ExecutionContext& context,
     auto from = source.AsConst().LocalTile(tile);
     auto to = GlobalArrayWriteTile(output, tile);
     for (std::size_t i = 0; i < to.View().Size(); ++i) {
-      const auto value = from.View().Read(static_cast<std::ptrdiff_t>(i));
+      const auto value = from.View().Read(as<std::ptrdiff_t>(i));
       auto& dest = to.View().data()[i];
       dest = copy ? value : dest + alpha * value;
     }
@@ -1864,7 +1859,7 @@ std::remove_const_t<T> Sum(ExecutionContext& context,
          ++tile) {
       auto lease = tensor.LocalTile(tensor.Descriptor().LocalTileId(tile));
       for (std::size_t i = 0; i < lease.View().Size(); ++i) {
-        result += lease.View().Read(static_cast<std::ptrdiff_t>(i));
+        result += lease.View().Read(as<std::ptrdiff_t>(i));
       }
     }
   }
@@ -1887,7 +1882,7 @@ ArrayReal<T> Norm(ExecutionContext& context, GlobalArrayView<T, rank> tensor) {
            ++tile) {
         auto lease = tensor.LocalTile(tensor.Descriptor().LocalTileId(tile));
         for (std::size_t i = 0; i < lease.View().Size(); ++i) {
-          function(std::abs(lease.View().Read(static_cast<std::ptrdiff_t>(i))));
+          function(std::abs(lease.View().Read(as<std::ptrdiff_t>(i))));
         }
       }
     }
@@ -1897,10 +1892,10 @@ ArrayReal<T> Norm(ExecutionContext& context, GlobalArrayView<T, rank> tensor) {
     infinite = infinite || std::isinf(value);
     scale = std::max(scale, value);
   });
-  if (context.Sum(static_cast<double>(nan)) != 0) {
+  if (context.Sum(as<double>(nan)) != 0) {
     return std::numeric_limits<Real>::quiet_NaN();
   }
-  if (context.Sum(static_cast<double>(infinite)) != 0) {
+  if (context.Sum(as<double>(infinite)) != 0) {
     return std::numeric_limits<Real>::infinity();
   }
   scale = context.Max(scale);
@@ -2087,7 +2082,7 @@ class GlobalArrayGemmPlan {
     context.MatchWords(
         std::array<std::uint64_t, 1>{context.Policy().transfer_bytes});
     context.MatchWords(
-        std::array<std::uint64_t, 1>{static_cast<std::uint64_t>(schedule)});
+        std::array<std::uint64_t, 1>{as<std::uint64_t>(schedule)});
     GlobalArrayGemmRequirements required;
     context.Validate([&] {
       required = Query(context, a_, b_, c_, block_,
@@ -2226,7 +2221,7 @@ class GlobalArrayGemmPlan {
     const auto aw = GlobalArrayScalarWords(alpha),
                bw = GlobalArrayScalarWords(beta);
     context_.MatchWords(std::array<std::uint64_t, 13>{
-        static_cast<std::uint64_t>(GlobalArrayOperation::kGemm), rank,
+        as<std::uint64_t>(GlobalArrayOperation::kGemm), rank,
         ArrayMpiTypeTag<T>(), identity_, operands[0], operands[1], operands[2],
         operands[3], operands[4], aw[0], aw[1], bw[0], bw[1]});
     context_.Execute(c_.Descriptor().LocalTileCount(), [&](std::size_t local,
@@ -2275,8 +2270,8 @@ class GlobalArrayGemmPlan {
     const auto aw = GlobalArrayScalarWords(alpha),
                bw = GlobalArrayScalarWords(beta);
     context_.MatchWords(std::array<std::uint64_t, 8>{
-        static_cast<std::uint64_t>(GlobalArrayOperation::kGemmOwnerRowsInto),
-        identity_, adjoint, diagonal.has_value(), aw[0], aw[1], bw[0], bw[1]});
+        as<std::uint64_t>(GlobalArrayOperation::kGemmOwnerRowsInto), identity_,
+        adjoint, diagonal.has_value(), aw[0], aw[1], bw[0], bw[1]});
     const auto& in = adjoint ? c_.Descriptor() : a_.Descriptor();
     const auto& out = adjoint ? a_.Descriptor() : c_.Descriptor();
     context_.Validate([&] {
@@ -2344,7 +2339,7 @@ class GlobalArrayGemmPlan {
       calls += count / block_[0] + (count % block_[0] != 0);
     }
     stats_.max_active_owners =
-        std::min(out.TileCount(), static_cast<std::size_t>(context_.Size()));
+        std::min(out.TileCount(), as<std::size_t>(context_.Size()));
     ForEachOwnerRowsPanel([&](auto, auto, std::size_t k0, std::size_t n0,
                               std::size_t k, std::size_t n, const T* panel,
                               std::size_t ldb) {
@@ -2378,8 +2373,8 @@ class GlobalArrayGemmPlan {
   {
     const auto aw = GlobalArrayScalarWords(alpha);
     context_.MatchWords(std::array<std::uint64_t, 6>{
-        static_cast<std::uint64_t>(GlobalArrayOperation::kGemmVjp), rank,
-        identity_, aw[0], aw[1], workspace.size()});
+        as<std::uint64_t>(GlobalArrayOperation::kGemmVjp), rank, identity_,
+        aw[0], aw[1], workspace.size()});
     context_.Validate([&] {
       ArrayRequire(workspace.size() >= OwnerRowsVjpWorkspaceElements(),
                    ArrayErrorCode::kWorkspace);
@@ -2546,7 +2541,7 @@ class GlobalArrayGemmPlan {
       RecordOwnerRowsPanel(local != 0, row_calls_);
     };
     stats_.max_active_owners =
-        std::min(output.TileCount(), static_cast<std::size_t>(context_.Size()));
+        std::min(output.TileCount(), as<std::size_t>(context_.Size()));
     ForEachOwnerRowsPanel(compute);
   }
 
@@ -2704,10 +2699,8 @@ class GlobalArrayGemmPlan {
                     T alpha, std::span<T> pa, std::span<T> pb, bool owner) {
     const bool outer = context_.Policy().mode == ExecutionMode::kOuterParallel;
     const auto tasks =
-        outer
-            ? std::min(rows,
-                       static_cast<std::size_t>(context_.Policy().max_threads))
-            : std::size_t{1};
+        outer ? std::min(rows, as<std::size_t>(context_.Policy().max_threads))
+              : std::size_t{1};
     context_.Execute(owner ? tasks : 0, [&](std::size_t task, WorkerContext&) {
       auto tile = GlobalArrayWriteTile(c_, output);
       const auto shape = c_.Descriptor().TileShape(output);
@@ -2818,7 +2811,7 @@ class GlobalArrayLeftMultiplyPlan {
                    ArrayErrorCode::kWorkspace);
     });
     context_.MatchWords(std::array<std::uint64_t, 6>{
-        static_cast<std::uint64_t>(GlobalArrayOperation::kPrepareLeftMultiply),
+        as<std::uint64_t>(GlobalArrayOperation::kPrepareLeftMultiply),
         ArrayMpiTypeTag<T>(), matrix_.Descriptor().Identity(),
         layout_.Descriptor().Identity(), panel_[0], panel_[1]});
     context_.Validate([&] {
@@ -2861,8 +2854,8 @@ class GlobalArrayLeftMultiplyPlan {
     const auto aw = GlobalArrayScalarWords(alpha);
     const auto bw = GlobalArrayScalarWords(beta);
     context_.MatchWords(std::array<std::uint64_t, 7>{
-        static_cast<std::uint64_t>(GlobalArrayOperation::kLeftMultiplyInto),
-        identity_, adjoint, aw[0], aw[1], bw[0], bw[1]});
+        as<std::uint64_t>(GlobalArrayOperation::kLeftMultiplyInto), identity_,
+        adjoint, aw[0], aw[1], bw[0], bw[1]});
     const auto& layout = layout_.Descriptor();
     context_.Validate([&] {
       const auto size = layout.LocalStorage().size();
@@ -2943,8 +2936,8 @@ class GlobalArrayLeftMultiplyPlan {
                           std::span<T> output, T alpha = T{1}) {
     const auto aw = GlobalArrayScalarWords(alpha);
     context_.MatchWords(std::array<std::uint64_t, 4>{
-        static_cast<std::uint64_t>(GlobalArrayOperation::kLeftCoefficientVjp),
-        identity_, aw[0], aw[1]});
+        as<std::uint64_t>(GlobalArrayOperation::kLeftCoefficientVjp), identity_,
+        aw[0], aw[1]});
     const auto& layout = layout_.Descriptor();
     context_.Validate([&] {
       ArrayRequire(
@@ -3014,8 +3007,8 @@ class GlobalArrayLeftMultiplyPlan {
       std::size_t offset = 0;
       if (context_.Rank() == owner) {
         const auto lease = layout_.LocalTile(tile);
-        offset = static_cast<std::size_t>(lease.View().data() -
-                                          layout.LocalStorage().data());
+        offset =
+            as<std::size_t>(lease.View().data() - layout.LocalStorage().data());
       }
       const auto origin = layout.TileOrigin(tile)[0];
       const auto height = layout.TileShape(tile)[0];
@@ -3043,10 +3036,10 @@ class GlobalArrayLeftMultiplyPlan {
 
   template <class F>
   void ForRows(std::size_t rows, F&& apply) {
-    const auto jobs = std::min(
-        rows, context_.Policy().mode == ExecutionMode::kOuterParallel
-                  ? static_cast<std::size_t>(context_.Policy().max_threads)
-                  : 1UZ);
+    const auto jobs =
+        std::min(rows, context_.Policy().mode == ExecutionMode::kOuterParallel
+                           ? as<std::size_t>(context_.Policy().max_threads)
+                           : 1UZ);
     context_.Execute(jobs, [&](std::size_t task, WorkerContext&) {
       const auto [first, count] = GlobalArrayRowSplit(rows, jobs, task);
       apply(first, count);
@@ -3144,7 +3137,7 @@ class GlobalArrayPhasePlan {
  private:
   void Match() {
     context_.MatchWords(std::array<std::uint64_t, 4>{
-        static_cast<std::uint64_t>(GlobalArrayOperation::kPhases), phases, rank,
+        as<std::uint64_t>(GlobalArrayOperation::kPhases), phases, rank,
         ArrayMpiTypeTag<T>()});
     context_.Validate([&] {
       using Kind = typename GlobalArrayPhase<T, rank>::Kind;
@@ -3187,8 +3180,7 @@ class GlobalArrayPhasePlan {
     });
     for (const auto& op : operations_) {
       context_.MatchWords(std::array<std::uint64_t, 5>{
-          static_cast<std::uint64_t>(op.kind),
-          op.output.Descriptor().Identity(),
+          as<std::uint64_t>(op.kind), op.output.Descriptor().Identity(),
           op.input.IsBound() ? op.input.Descriptor().Identity() : 0,
           op.gemm ? op.gemm->Identity() : 0, op.input.IsConjugated()});
       context_.MatchWords(GlobalArrayScalarWords(op.alpha));

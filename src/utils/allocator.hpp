@@ -21,11 +21,13 @@
 #include <type_traits>
 #include <utility>
 
+#include "utils/cast.hpp"
+
 namespace autoqc {
 
 inline constexpr std::size_t kDefaultAlignment = 64;
 inline constexpr std::size_t kMaxAllocation =
-    static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max());
+    as<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max());
 // Shared checked bounds and fixed diagnostics for arrays and execution
 // resources.
 enum class ArrayErrorCode : std::uint8_t {
@@ -63,7 +65,7 @@ class ArrayError final : public std::exception {
         "MPI communication unavailable or failed",
         "operation requires the owning thread outside OpenMP regions",
         "MPI placement or thread budget violates the configured node policy"};
-    const auto index = static_cast<std::size_t>(code_);
+    const auto index = as<std::size_t>(code_);
     return index < kMessages.size() ? kMessages[index] : "array error";
   }
 

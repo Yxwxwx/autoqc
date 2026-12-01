@@ -21,6 +21,7 @@
 #include "mol/mole.hpp"
 #include "spaces.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/ndarray.hpp"
 #include "wavefunction.hpp"
 
@@ -126,7 +127,7 @@ class ClassicalSources {
                                   a.position[1] - b.position[1],
                                   a.position[2] - b.position[2]);
         ArrayRequire(r > 0 && std::isfinite(r), ArrayErrorCode::kNumeric);
-        result += static_cast<double>(a.charge) * b.charge / r;
+        result += as<double>(a.charge) * b.charge / r;
       }
     }
     ArrayRequire(std::isfinite(result), ArrayErrorCode::kNumeric);
@@ -145,7 +146,7 @@ class ClassicalSources {
     for (std::size_t i = 0; i < Size(); ++i) {
       const auto& source = At(i);
       hash.Word(source.charge);
-      hash.Word(static_cast<std::uint64_t>(source.model));
+      hash.Word(as<std::uint64_t>(source.model));
       hash.Word(std::bit_cast<std::uint64_t>(source.zeta));
       for (auto x : source.position) {
         hash.Word(std::bit_cast<std::uint64_t>(x));
@@ -242,7 +243,7 @@ inline void GtoAxesInto(GtoRequest request, std::span<const MoleView> inputs,
   ArrayCheckOutput(output);
   ArrayCheckScratch(inputs, output);
   ArrayCheckScratch(slots, output);
-  const auto rep = static_cast<std::size_t>(request.representation);
+  const auto rep = as<std::size_t>(request.representation);
   std::array<std::size_t, 4> counts{};
   std::size_t tasks_count = 1;
   for (std::size_t a = 0; a < rank; ++a) {
@@ -308,17 +309,15 @@ inline void GtoAxesInto(GtoRequest request, std::span<const MoleView> inputs,
     }
     engine.ComputeBatch(inputs, first, std::span(blocks).first(size));
     for (std::size_t i = 0; i < size; ++i) {
-      std::ptrdiff_t origin = static_cast<std::ptrdiff_t>(output.Origin());
+      std::ptrdiff_t origin = as<std::ptrdiff_t>(output.Origin());
       for (std::size_t a = 0; a < rank; ++a) {
         const auto shell = tasks.Span()[first + i].axes[a];
         const auto offset = inputs[shell.slot].layout.ao_loc[rep][shell.shell];
-        origin = ArrayAdd(
-            origin, ArrayStrideProduct(static_cast<std::ptrdiff_t>(offset),
-                                       output.strides()[a]));
+        origin = ArrayAdd(origin, ArrayStrideProduct(as<std::ptrdiff_t>(offset),
+                                                     output.strides()[a]));
       }
       const NDArray<double> target(output.Storage(), plan.Shape(first + i),
-                                   output.strides(),
-                                   static_cast<std::size_t>(origin));
+                                   output.strides(), as<std::size_t>(origin));
       CopyInto(blocks[i].AsConst(), target);
     }
   }

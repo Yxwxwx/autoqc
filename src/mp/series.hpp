@@ -20,6 +20,7 @@
 #include "mp/mp.hpp"
 #include "mp/response.hpp"
 #include "mp/series_kernels.hpp"
+#include "utils/cast.hpp"
 #include "utils/einsum_response.hpp"
 #include "utils/linear_solver.hpp"
 #include "utils/memory_plan.hpp"
@@ -633,8 +634,7 @@ class MPSeriesResidualWorkspace {
                                          layout.Shape());
       for (std::size_t i = 0; i < seed.size(); ++i) {
         if (!active_.Span()[offsets_[b] + i]) {
-          target[static_cast<std::size_t>(full.Offset(layout.Coordinates(i)))] =
-              T{};
+          target[as<std::size_t>(full.Offset(layout.Coordinates(i)))] = T{};
         }
       }
     }
@@ -1482,8 +1482,7 @@ class MPSeriesMethod {
                     continue;
                   }
                   const NDArray<const T, 2> fock(
-                      values, {dim, dim},
-                      {static_cast<std::ptrdiff_t>(full_dim), 1},
+                      values, {dim, dim}, {as<std::ptrdiff_t>(full_dim), 1},
                       begin * (full_dim + 1));
                   for (std::size_t i = 0; i < dim; ++i) {
                     for (std::size_t j = 0; j < dim; ++j) {
@@ -1539,8 +1538,8 @@ class MPSeriesMethod {
                 int spin_change = 0;
                 for (std::size_t a = 0; a < r; ++a) {
                   spin_change +=
-                      static_cast<int>(result.Orbital(at[a])[0]) -
-                      static_cast<int>(result.Orbital(occupied + at[r + a])[0]);
+                      as<int>(result.Orbital(at[a])[0]) -
+                      as<int>(result.Orbital(occupied + at[r + a])[0]);
                 }
                 if (!independent || spin_change) {
                   continue;
@@ -1722,9 +1721,8 @@ class MPSeriesMethod {
                     int spin_change = 0;
                     for (std::size_t a = 0; a < r; ++a) {
                       spin_change +=
-                          static_cast<int>(result.Orbital(at[a])[0]) -
-                          static_cast<int>(
-                              result.Orbital(occupied + at[r + a])[0]);
+                          as<int>(result.Orbital(at[a])[0]) -
+                          as<int>(result.Orbital(occupied + at[r + a])[0]);
                     }
                     if (repeated || spin_change) {
                       t[p] = T{};

@@ -22,6 +22,7 @@
 #include "cc/rocc.hpp"
 #include "mol/mole_io.hpp"
 #include "scf/soscf.hpp"
+#include "utils/cast.hpp"
 #include "utils/ga.hpp"
 #include "utils/ga_solver.hpp"
 #include "utils/scratch.hpp"
@@ -112,7 +113,7 @@ void ApplyDistributedPSACCSDInto(
             [&](const auto& view) {
               const auto& desc = view.Descriptor();
               const auto rank =
-                  n == 9 ? PSACCSDStorageRank(static_cast<PSACCSDTensor>(block))
+                  n == 9 ? PSACCSDStorageRank(as<PSACCSDTensor>(block))
                          : (block < 2 ? 2UZ : 4UZ);
               const auto& expected = n == 9 ? packed[block] : native[block];
               ArrayRequire(std::ranges::equal(desc.Shape(),
@@ -575,7 +576,7 @@ class DistributedPSACCSDState {
     }();
     const auto rank = [&](std::size_t block) {
       if constexpr (compact) {
-        return PSACCSDStorageRank(static_cast<PSACCSDTensor>(block));
+        return PSACCSDStorageRank(as<PSACCSDTensor>(block));
       } else {
         return block < 2 ? 2UZ : 4UZ;
       }
@@ -1241,7 +1242,7 @@ RestrictedOpenShellCCSDMethod<Reference>::RunCollective(
       std::bit_cast<std::uint64_t>(options.mixing.rank_cutoff),
       std::bit_cast<std::uint64_t>(options.mixing.coefficient_limit),
       options.mixing.profile,
-      static_cast<std::uint64_t>(execution.max_threads),
+      as<std::uint64_t>(execution.max_threads),
       std::to_underlying(execution.threading),
       scratch != nullptr,
       restart != nullptr,
@@ -1476,7 +1477,7 @@ RestrictedOpenShellCCSDMethod<Reference>::RunCollective(
       const AO2MOSelection<T> select{frame, revision, c, active, 0};
       const std::array requests{GeneralAO2MO(select, select, select, select)};
       const auto pairs = PairCount(n, PairKind::kSymmetric);
-      const auto ranks = static_cast<std::size_t>(context.Size());
+      const auto ranks = as<std::size_t>(context.Size());
       AO2MOGtoOutcoreOptions schedule{
           .ao_panel = std::min(128UZ, pairs / ranks + (pairs % ranks != 0)),
           .row_tile = ArrayMultiply(m, width),
@@ -1615,7 +1616,7 @@ RestrictedOpenShellCCSDMethod<Reference>::RunCollective(
                 const auto tile_id = layout.LocalTileId(k);
                 const auto lease = x.LocalTile(tile_id);
                 const auto view = lease.View();
-                const auto offset = static_cast<std::size_t>(
+                const auto offset = as<std::size_t>(
                     view.data() - amplitudes.LocalValues().data());
                 std::array<std::size_t, 4> origin{};
                 std::ranges::copy(layout.TileOrigin(tile_id), origin.begin());

@@ -29,6 +29,7 @@
 #include "mol/mole.hpp"
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
+#include "utils/cast.hpp"
 #include "utils/lapack.hpp"
 #include "utils/linear_solver.hpp"
 #include "utils/msg.hpp"
@@ -206,7 +207,7 @@ void CASPT2FillIPEAWeights(std::size_t cls, std::span<const double> n_occ,
 
   std::size_t mu = 0;
   if constexpr (!std::same_as<T, double>) {
-    switch (static_cast<ICSector>(cls)) {
+    switch (as<ICSector>(cls)) {
       case ICSector::kCCVV:
         weights[0] = 0.0;
         break;
@@ -273,7 +274,7 @@ void CASPT2FillIPEAWeights(std::size_t cls, std::span<const double> n_occ,
         break;
     }
   } else {
-    switch (static_cast<ICScalarFamily>(cls)) {
+    switch (as<ICScalarFamily>(cls)) {
       case ICScalarFamily::kCCVVPlus:
       case ICScalarFamily::kCCVVMinus:
         weights[0] = 0.0;
@@ -490,7 +491,7 @@ CASPT2Result<T> RunCASPT2(
   if (options.ipea_kind != CASPT2IPEAKind::kNone && options.ipea_shift > 0.0) {
     msg::println<2>(
         "CASPT2 warning: nonzero IPEA shift ({:.4f} Eh, kind={}) modifies H0.",
-        options.ipea_shift, static_cast<int>(options.ipea_kind));
+        options.ipea_shift, as<int>(options.ipea_kind));
   }
 
   const bool is_ss = (options.variant == CASPT2Variant::kSS);
@@ -574,12 +575,10 @@ CASPT2Result<T> RunCASPT2(
   // and cross-state couplings in that state's semicanonical I/E frame.
   // The CAS reference is unchanged up to phase under these I/E rotations.
 
-  const std::size_t n_ranks = (context && context->Size() > 1)
-                                  ? static_cast<std::size_t>(context->Size())
-                                  : 1UZ;
-  const std::size_t my_rank = (context && context->Size() > 1)
-                                  ? static_cast<std::size_t>(context->Rank())
-                                  : 0UZ;
+  const std::size_t n_ranks =
+      (context && context->Size() > 1) ? as<std::size_t>(context->Size()) : 1UZ;
+  const std::size_t my_rank =
+      (context && context->Size() > 1) ? as<std::size_t>(context->Rank()) : 0UZ;
 
   PmrResource pmr(allocator);
   CASPT2Result<T> res;
@@ -819,7 +818,7 @@ CASPT2Result<T> RunCASPT2(
       std::ptrdiff_t st = 1;
       for (std::size_t k = desc.arity; k-- > 0;) {
         ch_strides[ch][k] = st;
-        st *= static_cast<std::ptrdiff_t>(ch_shapes[ch][k]);
+        st *= as<std::ptrdiff_t>(ch_shapes[ch][k]);
       }
     }
     for (std::size_t pair_id = my_rank; pair_id < n_pairs; pair_id += n_ranks) {
@@ -1265,10 +1264,10 @@ CASPT2Result<T> RunCASPT2(
           }
         }
       }
-      rep.energy = cls_e / static_cast<double>(n_m);
+      rep.energy = cls_e / as<double>(n_m);
       rep.min_denominator = std::isfinite(c_min_d) ? c_min_d : 0.0;
       rep.min_abs_denominator = std::isfinite(c_min_abs_d) ? c_min_abs_d : 0.0;
-      res.sector_energies[static_cast<std::size_t>(rep.sector)] += rep.energy;
+      res.sector_energies[as<std::size_t>(rep.sector)] += rep.energy;
     }
 
     if (n_m == 1) {
@@ -1443,8 +1442,7 @@ CASPT2Result<T> RunCASPT2(
               }
               y_mat.Span()[i * n_m + k] += acc;
               if (i == k) {
-                res.class_reports[c].energy +=
-                    std::real(acc) / static_cast<double>(n_m);
+                res.class_reports[c].energy += std::real(acc) / as<double>(n_m);
               }
             }
           }
@@ -1520,8 +1518,8 @@ CASPT2Result<T> RunCASPT2(
       }
     }
     for (std::size_t c = 0; c < kClasses; ++c) {
-      res.sector_energies[static_cast<std::size_t>(
-          res.class_reports[c].sector)] += res.class_reports[c].energy;
+      res.sector_energies[as<std::size_t>(res.class_reports[c].sector)] +=
+          res.class_reports[c].energy;
     }
   }
 

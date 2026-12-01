@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/ndarray.hpp"
 
 namespace autoqc {
@@ -206,7 +207,7 @@ class ModuleMemoryPlan {
     for (std::size_t purpose = 0; purpose < report.purpose_peak_bytes.size();
          ++purpose) {
       report.purpose_peak_bytes[purpose] =
-          LogicalPeak(static_cast<MemoryPurpose>(purpose), {});
+          LogicalPeak(as<MemoryPurpose>(purpose), {});
     }
     return report;
   }

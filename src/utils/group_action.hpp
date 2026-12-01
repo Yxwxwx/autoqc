@@ -11,6 +11,7 @@
 #include <span>
 
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/point_group.hpp"
 
@@ -65,9 +66,9 @@ class SignedPointGroupAction {
         for (std::size_t j = 0; j < n_; ++j) {
           const auto difference =
               matrix.At({Destination(g, i), Destination(g, j)}) *
-                  static_cast<double>(Phase(g, i) * Phase(g, j)) -
+                  as<double>(Phase(g, i) * Phase(g, j)) -
               matrix.At({i, j});
-          error = std::max(error, static_cast<double>(std::abs(difference)));
+          error = std::max(error, as<double>(std::abs(difference)));
         }
       }
     }
@@ -97,8 +98,7 @@ class SignedPointGroupAction {
       for (std::size_t p = 0; p < n_; ++p) {
         ArrayRequire(std::isfinite(std::abs(coefficients.At({p, j}))),
                      ArrayErrorCode::kNumeric);
-        scale = std::max(
-            scale, static_cast<double>(std::abs(coefficients.At({p, j}))));
+        scale = std::max(scale, as<double>(std::abs(coefficients.At({p, j}))));
       }
       ArrayRequire(scale > 0, ArrayErrorCode::kLayout);
       std::size_t match = Table::kIrrepCount;
@@ -107,7 +107,7 @@ class SignedPointGroupAction {
         for (std::uint16_t g = 0; g < Table::kOrder; ++g) {
           for (std::size_t p = 0; p < n_; ++p) {
             error = std::max(error,
-                             static_cast<double>(std::abs(
+                             as<double>(std::abs(
                                  T(Phase(g, p)) * coefficients.At({p, j}) -
                                  T(Table::Character(irrep, g)) *
                                      coefficients.At({Destination(g, p), j}))));
@@ -119,7 +119,7 @@ class SignedPointGroupAction {
         }
       }
       ArrayRequire(match < Table::kIrrepCount, ArrayErrorCode::kLayout);
-      labels[j] = static_cast<std::uint16_t>(match);
+      labels[j] = as<std::uint16_t>(match);
     }
   }
 

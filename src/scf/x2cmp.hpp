@@ -26,6 +26,7 @@
 #include "scf/rkb.hpp"
 #include "scf/x2c.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
@@ -359,7 +360,7 @@ class X2CMP {
       hash.Byte(byte);
     }
     hash.Word(std::bit_cast<std::uint64_t>(physical.light_speed));
-    hash.Word(static_cast<std::uint64_t>(physical.interaction));
+    hash.Word(as<std::uint64_t>(physical.interaction));
     hash.Word(physical.with_ssss);
     for (auto value : data_.Span()) {
       hash.Word(std::bit_cast<std::uint64_t>(value.real()));
@@ -518,11 +519,10 @@ class X2CCorrActiveSpace {
     const auto two_body_size = ArrayMultiply(rows, two_body_dimension);
     const auto payload = ArraySizeAdd(pairs, sink ? 0 : two_body_size);
     const auto selected = ArraySizeAdd(ncore_, nactive_);
-    ArrayRequire(
-        molecule.View().electrons >= 0 &&
-            ncore_ <= static_cast<std::size_t>(molecule.View().electrons),
-        ArrayErrorCode::kLayout);
-    electrons_ = static_cast<std::size_t>(molecule.View().electrons) - ncore_;
+    ArrayRequire(molecule.View().electrons >= 0 &&
+                     ncore_ <= as<std::size_t>(molecule.View().electrons),
+                 ArrayErrorCode::kLayout);
+    electrons_ = as<std::size_t>(molecule.View().electrons) - ncore_;
     const auto fixed = ArraySizeAdd(
         sizeof(*this) + sizeof(BudgetAllocator<true>) +
             sizeof(TensorMemoryPlan<Scalar, 6>) + sizeof(Buffer<Scalar>),
@@ -537,8 +537,8 @@ class X2CCorrActiveSpace {
     data_ = GtoAllocate<Scalar>(molecule.GetAllocator(), payload);
     indices_ = GtoAllocate<std::size_t>(molecule.GetAllocator(), selected);
     std::ranges::copy(inactive, indices_.Span().begin());
-    std::ranges::copy(
-        active, indices_.Span().begin() + static_cast<std::ptrdiff_t>(ncore_));
+    std::ranges::copy(active,
+                      indices_.Span().begin() + as<std::ptrdiff_t>(ncore_));
     BudgetAllocator budget(molecule.GetAllocator(), initial - fixed);
     const auto resource = budget.GetAllocator();
     const auto available = [&] {

@@ -786,7 +786,7 @@ configure_package_config_file(cmake/autoqcConfig.cmake.in
 write_basic_package_version_file(${CMAKE_CURRENT_BINARY_DIR}/autoqcConfigVersion.cmake
   COMPATIBILITY SameMajorVersion)
 set(autoqc_utils_headers
-  src/utils/allocator.hpp src/utils/ndarray.hpp src/utils/einsum.hpp
+  src/utils/allocator.hpp src/utils/cast.hpp src/utils/ndarray.hpp src/utils/einsum.hpp
   src/utils/symmetry.hpp src/utils/point_group.hpp src/utils/double_group.hpp src/utils/group_action.hpp src/utils/symmetry_basis.hpp src/utils/ga.hpp src/utils/blas.hpp src/utils/simd.hpp
   src/utils/timer.hpp src/utils/resources.hpp src/utils/solver.hpp
   src/utils/orthogonalization.hpp src/utils/linear_solver.hpp src/utils/ga_solver.hpp src/utils/linear_solver_storage.hpp

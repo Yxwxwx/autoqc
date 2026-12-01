@@ -22,6 +22,7 @@
 #include "scf/mean_field.hpp"
 #include "scf/soscf.hpp"
 #include "utils/blas.hpp"
+#include "utils/cast.hpp"
 #include "utils/lapack.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/mixing.hpp"
@@ -688,8 +689,8 @@ class SCFWorkspace {
       double electrons = 0, expected = 0;
       for (std::size_t channel = 0; channel < channels_; ++channel) {
         SCFCheckHermitian(state.Density(channel).AsConst());
-        expected += filling[channel].weight *
-                    static_cast<double>(filling[channel].count);
+        expected +=
+            filling[channel].weight * as<double>(filling[channel].count);
         for (std::size_t p = 0; p < n_; ++p) {
           for (std::size_t q = 0; q < n_; ++q) {
             electrons += std::real(state.Density(channel).At({q, p}) *
@@ -719,7 +720,7 @@ class SCFWorkspace {
       const auto cutoff = options_.overlap_cutoff * eigenvalues.back();
       ArrayRequire(eigenvalues.back() > 0 && eigenvalues.front() >= -cutoff,
                    ArrayErrorCode::kNumeric);
-      const auto first = static_cast<std::size_t>(
+      const auto first = as<std::size_t>(
           std::upper_bound(eigenvalues.begin(), eigenvalues.end(), cutoff) -
           eigenvalues.begin());
       rank_ = n_ - first;
@@ -789,8 +790,7 @@ class SCFWorkspace {
       initial_report.exact_fock_calls = initialization.exact_fock_calls;
       double expected_electrons = 0;
       for (const auto& occupation : filling) {
-        expected_electrons +=
-            occupation.weight * static_cast<double>(occupation.count);
+        expected_electrons += occupation.weight * as<double>(occupation.count);
       }
       bool have_previous_fock = false, have_current_fock = false;
       bool verify_stationary = false, stationary_canonicalized = false;
@@ -1167,12 +1167,11 @@ class SCFWorkspace {
                        std::size_t columns = 0) {
     return {Part(slot),
             {rows ? rows : n_, columns ? columns : n_},
-            {static_cast<std::ptrdiff_t>(n_), 1}};
+            {as<std::ptrdiff_t>(n_), 1}};
   }
   template <class U>
   NDArray<U, 2> Columns(NDArray<U, 2> matrix) {
-    return {
-        matrix.Storage(), {n_, rank_}, {static_cast<std::ptrdiff_t>(n_), 1}};
+    return {matrix.Storage(), {n_, rank_}, {as<std::ptrdiff_t>(n_), 1}};
   }
   LapackWorkspace<T> Lapack() {
     return {Part(6), real_plan_.Bind(real_.Span(), 1), integer_.Span()};
@@ -1229,13 +1228,12 @@ class SCFWorkspace {
     auto c = state.Coefficients(channel);
     std::ranges::fill(c.Storage(), T{});
     MatmulInto(Matrix(0, n_, rank_), Matrix(1, rank_, rank_), Columns(c));
-    std::fill(values.begin() + static_cast<std::ptrdiff_t>(rank_), values.end(),
+    std::fill(values.begin() + as<std::ptrdiff_t>(rank_), values.end(),
               std::numeric_limits<double>::infinity());
     auto occupations = state.occupations.subspan(channel * n_, n_);
     std::ranges::fill(occupations, 0.);
-    std::fill_n(
-        occupations.begin() + static_cast<std::ptrdiff_t>(filling.first),
-        filling.count, filling.weight);
+    std::fill_n(occupations.begin() + as<std::ptrdiff_t>(filling.first),
+                filling.count, filling.weight);
   }
   void Density(SCFStateView<T> state, std::size_t channel) {
     const auto occupations = state.occupations.subspan(channel * n_, rank_);

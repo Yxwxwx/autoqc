@@ -10,15 +10,17 @@
 
 #include <gtest/gtest.h>
 
+#include "utils/cast.hpp"
+
 namespace autoqc {
 
 template <class T>
 static T AdValue(double real, double imag = 0) {
   if constexpr (std::is_arithmetic_v<T>) {
-    return static_cast<T>(real);
+    return as<T>(real);
   } else {
     using Real = typename T::value_type;
-    return {static_cast<Real>(real), static_cast<Real>(imag)};
+    return {as<Real>(real), as<Real>(imag)};
   }
 }
 template <class T>
@@ -52,7 +54,7 @@ static void CheckAffineDerivatives() {
         }
         workspace.fill(T(91));
         for (std::size_t i = 0; i < count; ++i) {
-          const auto sample = static_cast<int>(i);
+          const auto sample = as<int>(i);
           x[i + 1] = AdValue<T>(.1 * (sample % 7), -.03 * (sample % 5));
           y[i + 1] = AdValue<T>(-.1 * (sample % 3), .05 * (sample % 11));
           dx[i + 1] = AdValue<T>(.03 * (sample % 2), -.07 * (sample % 4));

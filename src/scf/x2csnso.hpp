@@ -18,6 +18,7 @@
 #include "scf/jk.hpp"
 #include "scf/x2c.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
 #include "wavefunction.hpp"
@@ -114,7 +115,7 @@ void SNSOInto(MoleView molecule, const AOFrame& frame,
                                hcore.strides()[0] >= GtoInteger(n))),
                ArrayErrorCode::kLayout);
   if (n != 0) {
-    (void)GtoInteger(static_cast<std::size_t>(hcore.strides()[0]));
+    (void)GtoInteger(as<std::size_t>(hcore.strides()[0]));
   }
   ArrayCheckOutput(hcore);
   CheckJKMoleculeOutput(molecule, hcore);
@@ -214,7 +215,7 @@ struct X2CSNSO : private X2C1e<options> {
     for (auto byte : Base::Identity(method)) {
       hash.Byte(byte);
     }
-    hash.Word(static_cast<std::uint64_t>(scheme));
+    hash.Word(as<std::uint64_t>(scheme));
     return hash.Finish();
   }
   void Into(MoleView molecule, GtoRequest request,

@@ -33,6 +33,7 @@
 #include <utility>
 
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/parallel.hpp"
 
 #ifdef AUTOQC_USE_HDF5
@@ -63,7 +64,7 @@ class StorageError final : public std::exception {
         "storage backend unavailable", "storage I/O failed",
         "incompatible storage schema", "invalid logical storage name",
         "storage lifetime violation"};
-    const auto index = static_cast<std::size_t>(code_);
+    const auto index = as<std::size_t>(code_);
     return index < kMessages.size() ? kMessages[index] : "storage error";
   }
 
@@ -153,7 +154,7 @@ constexpr std::string_view StorageTypeName(StorageDtype type) {
       "float32", "float64", "complex64", "complex128", "int8",
       "uint8",   "int16",   "uint16",    "int32",      "uint32",
       "int64",   "uint64",  "byte"};
-  return kNames[static_cast<std::size_t>(type)];
+  return kNames[as<std::size_t>(type)];
 }
 template <StorageScalar T>
 inline constexpr bool kStorageComplex =
@@ -442,8 +443,7 @@ inline void StorageMatchText(const ExecutionContext& context,
     std::array<std::uint64_t, 32> words{};
     const auto count = std::min(value.size() - base, words.size() * 8);
     for (std::size_t i = 0; i < count; ++i) {
-      words[i / 8] |= static_cast<std::uint64_t>(
-                          static_cast<unsigned char>(value[base + i]))
+      words[i / 8] |= as<std::uint64_t>(as<unsigned char>(value[base + i]))
                       << (8 * (i % 8));
     }
     context.MatchWords(std::span(words).first((count + 7) / 8));
@@ -679,15 +679,14 @@ class HdfFile {
         faults_(faults),
         policy_(policy) {
     context_.MatchWords(std::array<std::uint64_t, 16>{
-        static_cast<std::uint64_t>(StorageOperation::kCreateFile),
-        static_cast<std::uint64_t>(mode),
-        static_cast<std::uint64_t>(policy.scope),
-        static_cast<std::uint64_t>(policy.backend), policy.allow_root_streaming,
-        policy.shared_path, static_cast<std::uint64_t>(policy.root), generation,
+        as<std::uint64_t>(StorageOperation::kCreateFile),
+        as<std::uint64_t>(mode), as<std::uint64_t>(policy.scope),
+        as<std::uint64_t>(policy.backend), policy.allow_root_streaming,
+        policy.shared_path, as<std::uint64_t>(policy.root), generation,
         limits.chunk_bytes, limits.metadata_bytes, limits.sieve_bytes,
-        context.Policy().transfer_bytes, 1, static_cast<std::uint64_t>(state),
-        static_cast<std::uint64_t>(policy.read_shard.rank),
-        static_cast<std::uint64_t>(policy.read_shard.writers)});
+        context.Policy().transfer_bytes, 1, as<std::uint64_t>(state),
+        as<std::uint64_t>(policy.read_shard.rank),
+        as<std::uint64_t>(policy.read_shard.writers)});
     context_.Validate([&] {
       StorageRequire(!path.empty() && path.find('\0') == path.npos,
                      StorageErrorCode::kName);
@@ -710,7 +709,7 @@ class HdfFile {
       path_.assign(path);
     });
     context_.MatchWords(
-        std::array<std::uint64_t, 1>{static_cast<std::uint64_t>(backend_)});
+        std::array<std::uint64_t, 1>{as<std::uint64_t>(backend_)});
     if (IsShared()) {
       StorageMatchText(context_, path_);
     }
@@ -807,7 +806,7 @@ class HdfFile {
     context_.CheckThread();
     if (IsShared()) {
       context_.MatchWords(std::array<std::uint64_t, 3>{
-          static_cast<std::uint64_t>(operation), identity_, dataset});
+          as<std::uint64_t>(operation), identity_, dataset});
     }
   }
   template <class F>
@@ -895,15 +894,14 @@ class HdfFile {
     if (mode_ == HdfFileMode::kCreateExclusive) {
       HdfWriteInteger(file_.Get(), "schema_version", 1, guard_);
       HdfWriteInteger(file_.Get(), "generation", generation_, guard_);
-      HdfWriteInteger(file_.Get(), "state", static_cast<std::uint64_t>(state_),
-                      guard_);
+      HdfWriteInteger(file_.Get(), "state", as<std::uint64_t>(state_), guard_);
       HdfWriteInteger(file_.Get(), "storage_scope",
-                      static_cast<std::uint64_t>(policy_.scope), guard_);
+                      as<std::uint64_t>(policy_.scope), guard_);
       if (policy_.scope == StorageScope::kRankLocal) {
         HdfWriteInteger(file_.Get(), "writer_rank",
-                        static_cast<std::uint64_t>(context_.Rank()), guard_);
+                        as<std::uint64_t>(context_.Rank()), guard_);
         HdfWriteInteger(file_.Get(), "writer_ranks",
-                        static_cast<std::uint64_t>(context_.Size()), guard_);
+                        as<std::uint64_t>(context_.Size()), guard_);
       }
       HdfHandle arrays(H5Gcreate2(file_.Get(), "/arrays", H5P_DEFAULT,
                                   H5P_DEFAULT, H5P_DEFAULT),
@@ -913,32 +911,30 @@ class HdfFile {
       guard_.Require(
           HdfReadInteger(file_.Get(), "schema_version", guard_) == 1 &&
               HdfReadInteger(file_.Get(), "state", guard_) ==
-                  static_cast<std::uint64_t>(state_),
+                  as<std::uint64_t>(state_),
           StorageErrorCode::kSchema);
       generation_ = HdfReadInteger(file_.Get(), "generation", guard_);
       const auto has_scope = H5Aexists(file_.Get(), "storage_scope");
       HdfCheck(has_scope, guard_);
       const auto stored_scope =
           has_scope ? HdfReadInteger(file_.Get(), "storage_scope", guard_) : 0;
-      guard_.Require(
-          stored_scope <= static_cast<std::uint64_t>(StorageScope::kShared),
-          StorageErrorCode::kSchema);
+      guard_.Require(stored_scope <= as<std::uint64_t>(StorageScope::kShared),
+                     StorageErrorCode::kSchema);
       if (policy_.scope == StorageScope::kRankLocal) {
         const auto shard = policy_.read_shard.writers
                                ? policy_.read_shard
                                : HdfRankShard{context_.Rank(), context_.Size()};
         guard_.Require(
-            stored_scope ==
-                    static_cast<std::uint64_t>(StorageScope::kRankLocal) &&
+            stored_scope == as<std::uint64_t>(StorageScope::kRankLocal) &&
                 HdfReadInteger(file_.Get(), "writer_rank", guard_) ==
-                    static_cast<std::uint64_t>(shard.rank) &&
+                    as<std::uint64_t>(shard.rank) &&
                 HdfReadInteger(file_.Get(), "writer_ranks", guard_) ==
-                    static_cast<std::uint64_t>(shard.writers),
+                    as<std::uint64_t>(shard.writers),
             StorageErrorCode::kSchema);
       } else {
-        guard_.Require(stored_scope !=
-                           static_cast<std::uint64_t>(StorageScope::kRankLocal),
-                       StorageErrorCode::kSchema);
+        guard_.Require(
+            stored_scope != as<std::uint64_t>(StorageScope::kRankLocal),
+            StorageErrorCode::kSchema);
       }
     }
   }
@@ -1045,7 +1041,7 @@ class HdfDataset {
       StorageMatchText(file_.context_, name);
       if (spec) {
         std::array<std::uint64_t, 2 * rank + 1> words{};
-        words.back() = static_cast<std::uint64_t>(spec->layout);
+        words.back() = as<std::uint64_t>(spec->layout);
         for (std::size_t i = 0; i < rank; ++i) {
           words[i] = spec->shape[i];
           words[rank + i] = spec->chunks[i];
@@ -1060,7 +1056,7 @@ class HdfDataset {
         words[i] = description_.shape[i];
         words[rank + i] = description_.chunks[i];
       }
-      words[2 * rank] = static_cast<std::uint64_t>(description_.layout);
+      words[2 * rank] = as<std::uint64_t>(description_.layout);
       words[2 * rank + 1] = description_.generation;
       file_.context_.Broadcast(std::span(words), file_.policy_.root);
       file_.Validate([&] {
@@ -1068,15 +1064,14 @@ class HdfDataset {
           ArrayRequire(
               words[i] <= kMaxAllocation && words[rank + i] <= kMaxAllocation,
               ArrayErrorCode::kOverflow);
-          description_.shape[i] = static_cast<std::size_t>(words[i]);
-          description_.chunks[i] = static_cast<std::size_t>(words[rank + i]);
+          description_.shape[i] = as<std::size_t>(words[i]);
+          description_.chunks[i] = as<std::size_t>(words[rank + i]);
         }
-        ArrayRequire(
-            words[2 * rank] <= static_cast<std::uint64_t>(HdfLayout::kChunked),
-            ArrayErrorCode::kLayout);
+        ArrayRequire(words[2 * rank] <= as<std::uint64_t>(HdfLayout::kChunked),
+                     ArrayErrorCode::kLayout);
         (void)ArrayMultiply(ArrayProduct(description_.shape), sizeof(T));
         description_.dtype = StorageType<T>();
-        description_.layout = static_cast<HdfLayout>(words[2 * rank]);
+        description_.layout = as<HdfLayout>(words[2 * rank]);
         description_.generation = words[2 * rank + 1];
       });
       identity_ = file_.context_.NewIdentity();
@@ -1174,14 +1169,14 @@ class HdfDataset {
       HdfHandle space(H5Dget_space(dataset_.Get()), H5Sclose, guard);
       guard.Require(
           H5Tequal(type.Get(), disk_type.Get()) > 0 &&
-              H5Sget_simple_extent_ndims(space.Get()) == static_cast<int>(rank),
+              H5Sget_simple_extent_ndims(space.Get()) == as<int>(rank),
           StorageErrorCode::kSchema);
       std::array<hsize_t, rank> shape{}, chunks{};
       HdfCheck(H5Sget_simple_extent_dims(space.Get(), shape.data(), nullptr),
                guard);
       for (std::size_t i = 0; i < rank; ++i) {
         ArrayRequire(shape[i] <= kMaxAllocation, ArrayErrorCode::kOverflow);
-        description_.shape[i] = static_cast<std::size_t>(shape[i]);
+        description_.shape[i] = as<std::size_t>(shape[i]);
       }
       (void)ArrayMultiply(ArrayProduct(description_.shape), sizeof(T));
       HdfMatchText(dataset_.Get(), "logical_dtype",
@@ -1204,7 +1199,7 @@ class HdfDataset {
       if (layout == H5D_CHUNKED) {
         HdfCheck(H5Pget_chunk(create.Get(), rank, chunks.data()), guard);
         for (std::size_t i = 0; i < rank; ++i) {
-          description_.chunks[i] = static_cast<std::size_t>(chunks[i]);
+          description_.chunks[i] = as<std::size_t>(chunks[i]);
         }
       }
       create.Close();
@@ -1399,8 +1394,7 @@ class HdfDataset {
       }
     }
 #endif
-    ++plan.stats_
-          .actual_modes[static_cast<std::size_t>(plan.stats_.actual_mode)];
+    ++plan.stats_.actual_modes[as<std::size_t>(plan.stats_.actual_mode)];
   }
   template <bool read, class U>
   void PackOrUnpack(NDArray<U, rank> view, std::size_t first, std::size_t width,
@@ -1518,8 +1512,8 @@ class HdfDataset {
       context.Broadcast(std::span(words), source);
       Shape block_offset{}, block_shape{};
       for (std::size_t i = 0; i < rank; ++i) {
-        block_offset[i] = static_cast<std::size_t>(words[i]);
-        block_shape[i] = static_cast<std::size_t>(words[rank + i]);
+        block_offset[i] = as<std::size_t>(words[i]);
+        block_shape[i] = as<std::size_t>(words[rank + i]);
       }
       const auto size = ArrayProduct(block_shape);
       for (std::size_t first = 0; first < size;) {
@@ -1556,8 +1550,8 @@ class HdfDataset {
     // Even RankLocal tensor operations are collective at the algorithm level.
     auto& context = file_.context_;
     context.MatchWords(std::array<std::uint64_t, 4>{
-        static_cast<std::uint64_t>(read ? StorageOperation::kReadArray
-                                        : StorageOperation::kWriteArray),
+        as<std::uint64_t>(read ? StorageOperation::kReadArray
+                               : StorageOperation::kWriteArray),
         rank, ArrayMpiTypeTag<T>(), identity_});
     context.Validate([&] {
       file_.CheckOpen();

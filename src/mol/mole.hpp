@@ -14,6 +14,7 @@
 
 #include "mol/basis.hpp"  // IWYU pragma: export
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 
 namespace autoqc {
 
@@ -110,9 +111,8 @@ inline AOFrame MakeAOFrame(MoleView molecule, AoRepresentation representation,
       hash.Word(std::bit_cast<std::uint64_t>(position == 0 ? 0. : position));
     }
   }
-  hash.Word(static_cast<std::uint64_t>(representation));
-  auto dimension =
-      molecule.layout.counts.nao[static_cast<std::size_t>(representation)];
+  hash.Word(as<std::uint64_t>(representation));
+  auto dimension = molecule.layout.counts.nao[as<std::size_t>(representation)];
   if (layout == AOFrameLayout::kSpinStacked) {
     hash.Text("alpha-then-beta-v1");
     dimension = ArrayMultiply(dimension, 2);
@@ -151,7 +151,7 @@ class Mole {
   }
   std::size_t NumAOs(AoRepresentation representation) const {
     ArrayRequire(representation <= AoRepresentation::kSpinor);
-    return counts_.nao[static_cast<std::size_t>(representation)];
+    return counts_.nao[as<std::size_t>(representation)];
   }
   std::size_t MaxMemory() const {
     return max_memory_;
@@ -260,18 +260,18 @@ inline Mole::Mole(std::span<const CenterBasis> assignments,
                    ArrayErrorCode::kNumeric);
     }
     ArrayRequire(
-        nuclear_charge <= static_cast<std::uint64_t>(
-                              std::numeric_limits<std::int64_t>::max()) -
-                              center.charge,
+        nuclear_charge <=
+            as<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) -
+                center.charge,
         ArrayErrorCode::kOverflow);
     nuclear_charge += center.charge;
   }
   if (charge >= 0) {
-    ArrayRequire(static_cast<std::uint64_t>(charge) <= nuclear_charge,
+    ArrayRequire(as<std::uint64_t>(charge) <= nuclear_charge,
                  ArrayErrorCode::kNumeric);
-    electrons_ = nuclear_charge - static_cast<std::uint64_t>(charge);
+    electrons_ = nuclear_charge - as<std::uint64_t>(charge);
   } else {
-    const auto extra = static_cast<std::uint64_t>(-(charge + 1)) + 1;
+    const auto extra = as<std::uint64_t>(-(charge + 1)) + 1;
     ArrayRequire(
         extra <= std::numeric_limits<std::uint64_t>::max() - nuclear_charge,
         ArrayErrorCode::kOverflow);
@@ -339,7 +339,7 @@ inline MoleIdentity IdentifyMole(MoleView input) {
     }
     const auto& center = input.centers[i];
     state.Word(center.charge);
-    state.Word(static_cast<std::uint64_t>(center.model));
+    state.Word(as<std::uint64_t>(center.model));
     state.Word(
         std::bit_cast<std::uint64_t>(center.zeta == 0 ? 0. : center.zeta));
     for (double position : center.position) {

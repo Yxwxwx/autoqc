@@ -11,8 +11,11 @@
 #include <system_error>
 #include <utility>
 
+#include "utils/cast.hpp"
+
 #if __has_include(<print>)
 #include <print>
+
 #endif
 #ifndef AUTOQC_USE_STD_PRINT
 #if defined(__cpp_lib_print) && __cpp_lib_print >= 202207L
@@ -124,7 +127,7 @@ struct Msg {
       return *this;
     }
     FileIterator& operator=(char value) {
-      if (std::fputc(static_cast<unsigned char>(value), output_) == EOF) {
+      if (std::fputc(as<unsigned char>(value), output_) == EOF) {
         throw std::system_error(errno == 0 ? EIO : errno,
                                 std::generic_category());
       }

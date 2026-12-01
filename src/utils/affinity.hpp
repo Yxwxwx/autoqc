@@ -16,6 +16,7 @@
 #include <utility>
 
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 
 #if defined(__linux__)
 #include <fcntl.h>
@@ -153,15 +154,14 @@ class CpuBindingBackend {
       std::ranges::fill(single.Span(), std::byte{});
       for (int p = 0; p < omp_get_num_places(); ++p) {
         const auto count = omp_get_place_num_procs(p);
-        ArrayRequire(
-            count > 0 && static_cast<std::size_t>(count) <= place.Size(),
-            ArrayErrorCode::kThread);
+        ArrayRequire(count > 0 && as<std::size_t>(count) <= place.Size(),
+                     ArrayErrorCode::kThread);
         omp_get_place_proc_ids(p, place.Data());
         for (const auto cpu : place.Span().first(count)) {
-          ArrayRequire(
-              cpu >= 0 && static_cast<std::size_t>(cpu) < selected.Size() * 8 &&
-                  Has(selected.Span(), cpu) && !Has(single.Span(), cpu),
-              ArrayErrorCode::kThread);
+          ArrayRequire(cpu >= 0 && as<std::size_t>(cpu) < selected.Size() * 8 &&
+                           Has(selected.Span(), cpu) &&
+                           !Has(single.Span(), cpu),
+                       ArrayErrorCode::kThread);
           Set(single.Span(), cpu);
         }
       }
@@ -246,7 +246,7 @@ class CpuBindingBackend {
     const auto bytes = read(file, text.data(), text.size());
     const auto closed = close(file);
     ArrayRequire(bytes > 0 && closed == 0, ArrayErrorCode::kBackend);
-    auto value = std::string_view(text.data(), static_cast<std::size_t>(bytes));
+    auto value = std::string_view(text.data(), as<std::size_t>(bytes));
     if (!field.empty()) {
       const auto start = value.find(field);
       ArrayRequire(start != std::string_view::npos, ArrayErrorCode::kBackend);
@@ -270,11 +270,10 @@ class CpuBindingBackend {
     std::array<char, 128> path{};
     auto* end = std::copy(kPrefix.begin(), kPrefix.end(), path.begin());
     const auto number = std::to_chars(end, path.data() + path.size(), cpu);
-    ArrayRequire(
-        number.ec == std::errc{} &&
-            suffix.size() < static_cast<std::size_t>(path.data() + path.size() -
+    ArrayRequire(number.ec == std::errc{} &&
+                     suffix.size() < as<std::size_t>(path.data() + path.size() -
                                                      number.ptr),
-        ArrayErrorCode::kBackend);
+                 ArrayErrorCode::kBackend);
     std::copy(suffix.begin(), suffix.end(), number.ptr);
     return ReadInteger(path.data());
   }

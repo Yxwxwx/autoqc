@@ -23,6 +23,7 @@
 #include "cc/distributed_uccsd.hpp"
 #include "cc/molecular_distributed.hpp"
 #include "cc/orbital.hpp"
+#include "utils/cast.hpp"
 
 namespace autoqc {
 
@@ -117,7 +118,7 @@ static std::array<std::size_t, 2> CCSDOrbitalShape(
     std::span<const double> occupations, std::size_t frozen) {
   constexpr double occupation = std::same_as<W, RhfWaveFunction> ? 2. : 1.;
   const auto occupied =
-      static_cast<std::size_t>(std::ranges::count(occupations, occupation));
+      as<std::size_t>(std::ranges::count(occupations, occupation));
   ArrayRequire(
       occupied + std::ranges::count(occupations, 0.) == occupations.size() &&
           frozen <= occupied,
@@ -579,7 +580,7 @@ OOCCSDMethod<Reference, singles, Work>::RunCollective(
       std::bit_cast<std::uint64_t>(options_.max_root_step),
       options_.adjoint.max_iterations,
       options_.adjoint.restart,
-      static_cast<std::uint64_t>(options_.adjoint.execution.max_threads),
+      as<std::uint64_t>(options_.adjoint.execution.max_threads),
       std::to_underlying(amplitude_storage_)});
   if (checkpoint) {
     const auto active = kUnrestricted ? full_shape : shapes[0];
@@ -1374,7 +1375,7 @@ struct OOCCSDCheckpointLayout {
       const auto shapes =
           PSACCSDStorageShapes(domains[0], domains[1], domains[2]);
       for (std::size_t b = 0; b < kBlocks; ++b) {
-        if (PSACCSDStorageRank(static_cast<PSACCSDTensor>(b)) == rank) {
+        if (PSACCSDStorageRank(as<PSACCSDTensor>(b)) == rank) {
           std::array<std::size_t, rank> dims;
           std::copy_n(shapes[b].begin(), rank, dims.begin());
           visit(names[left][b], b, (left ? kBlocks : 0) + b, dims);
@@ -1511,7 +1512,7 @@ static OOCCSDCheckpointHeader DescribeOOCCSDCheckpoint(
     scientific.Text("autoqc-oo-hierarchy-v1");
     scientific.Word(excitation_rank);
   }
-  scientific.Word(static_cast<std::uint64_t>(backend));
+  scientific.Word(as<std::uint64_t>(backend));
   const auto scale = reference.HamiltonianModel().CoulombScale();
   const auto& shape = layout.shape;
   const auto reference_words = [&] {
@@ -2297,7 +2298,7 @@ auto OOCCSDMethod<Reference, singles, Work>::LoadCheckpointImpl(
                    ArrayErrorCode::kNumeric);
     }
   });
-  report.status = static_cast<SolverStatus>(header[index(Key::kStatus)]);
+  report.status = as<SolverStatus>(header[index(Key::kStatus)]);
   report.iterations = header[index(Key::kIterations)];
   report.evaluations = header[index(Key::kEvaluations)];
   report.frozen_core = frozen_core_;

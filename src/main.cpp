@@ -35,6 +35,7 @@
 #endif
 
 #include "mol/basis.hpp"
+#include "utils/cast.hpp"
 #include "utils/msg.hpp"
 
 namespace autoqc {
@@ -66,17 +67,17 @@ static std::pmr::string ExecutableDirectory(
     std::pmr::memory_resource* resource) {
   std::array<char, 32768> buffer{};
 #if defined(__APPLE__)
-  auto size = static_cast<std::uint32_t>(buffer.size());
+  auto size = as<std::uint32_t>(buffer.size());
   if (_NSGetExecutablePath(buffer.data(), &size) != 0) {
     Fail("executable path is too long");
   }
 #else
   const auto bytes =
       readlink("/proc/self/exe", buffer.data(), buffer.size() - 1);
-  if (bytes <= 0 || static_cast<std::size_t>(bytes) == buffer.size() - 1) {
+  if (bytes <= 0 || as<std::size_t>(bytes) == buffer.size() - 1) {
     Fail("cannot locate autoqc executable");
   }
-  buffer[static_cast<std::size_t>(bytes)] = '\0';
+  buffer[as<std::size_t>(bytes)] = '\0';
 #endif
   auto path = Absolute(buffer.data(), resource);
   path.resize(path.find_last_of('/') + 1);
@@ -294,7 +295,7 @@ static void Memory(std::string_view text) {
   std::size_t value = 0;
   const auto [end, error] =
       std::from_chars(text.data(), text.data() + text.size(), value);
-  const auto suffix = text.substr(static_cast<std::size_t>(end - text.data()));
+  const auto suffix = text.substr(as<std::size_t>(end - text.data()));
   std::size_t scale = 1;
   if (suffix == "KiB") {
     scale = 1024;
@@ -312,8 +313,8 @@ static void Memory(std::string_view text) {
 static void CopyProgram(const char* source, const std::pmr::string& output,
                         std::pmr::memory_resource* resource) {
   std::array<char, 32> pid{};
-  const auto pid_text = msg::format_to_n(pid.data(), pid.size() - 1, "{}",
-                                         static_cast<int>(getpid()));
+  const auto pid_text =
+      msg::format_to_n(pid.data(), pid.size() - 1, "{}", as<int>(getpid()));
   *pid_text.out = '\0';
   std::pmr::string temporary(output, resource);
   temporary += ".autoqc-";
@@ -466,8 +467,8 @@ static int Cli(std::span<const char* const> arguments) {
   if (stat(compiler.c_str(), &compiler_stat) != 0) {
     Fail("cannot stat compiler");
   }
-  identity.Word(static_cast<std::uint64_t>(compiler_stat.st_size));
-  identity.Word(static_cast<std::uint64_t>(compiler_stat.st_mtime));
+  identity.Word(as<std::uint64_t>(compiler_stat.st_size));
+  identity.Word(as<std::uint64_t>(compiler_stat.st_mtime));
   std::pmr::string info(data, &resource);
   info += "/autoqc-build-info.txt";
   HashFile(identity, info.c_str());
@@ -487,8 +488,7 @@ static int Cli(std::span<const char* const> arguments) {
   cache = Absolute(cache.c_str(), &resource);
   cache += '/';
   for (auto byte : hash) {
-    msg::format_to(std::back_inserter(cache), "{:02x}",
-                   static_cast<unsigned>(byte));
+    msg::format_to(std::back_inserter(cache), "{:02x}", as<unsigned>(byte));
   }
   Directories(cache);
   std::pmr::string lock_path(cache, &resource);
@@ -614,7 +614,7 @@ static int Cli(std::span<const char* const> arguments) {
 
 int main(int argc, char** argv) {
   try {
-    return autoqc::Cli({argv, static_cast<std::size_t>(argc)});
+    return autoqc::Cli({argv, autoqc::as<std::size_t>(argc)});
   } catch (const autoqc::CliFailure& error) {
     return error.code;
   } catch (const std::exception& error) {

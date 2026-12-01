@@ -29,6 +29,7 @@
 #include "scf/soscf.hpp"
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
+#include "utils/cast.hpp"
 #include "utils/lapack.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
@@ -141,8 +142,7 @@ struct SCFOpenTrustRegionOptions {
   }
   void Validate(std::size_t dimension) const {
     static_assert(sizeof(c_int) == 4, "OpenTrustRegion requires LP64");
-    const auto maximum =
-        static_cast<std::size_t>(std::numeric_limits<c_int>::max());
+    const auto maximum = as<std::size_t>(std::numeric_limits<c_int>::max());
     ArrayRequire(dimension <= maximum && max_iterations > 0 &&
                      max_iterations < maximum && max_hessian_calls > 0 &&
                      max_hessian_calls < maximum &&
@@ -277,7 +277,7 @@ class SCFOpenTrustRegionWorkspace {
         diagonal.data(), Callback::Apply, static_cast<c_int>(dimension),
         &stable, &settings, &state, candidate.data());
     result.backend_hessian_calls =
-        static_cast<std::size_t>(std::max(c_int{0}, state.n_hess_x));
+        as<std::size_t>(std::max(c_int{0}, state.n_hess_x));
     result.backend_root = state.min_eigval;
     result.backend_residual_rms = state.residual_rms;
     if (context.error) {
@@ -286,7 +286,7 @@ class SCFOpenTrustRegionWorkspace {
     result.hessian_calls = context.calls;
     report.eigen.backend_info = result.backend_info;
     report.eigen.solve.iterations =
-        static_cast<std::size_t>(std::max(c_int{0}, state.iteration));
+        as<std::size_t>(std::max(c_int{0}, state.iteration));
     if (result.backend_info || context.limited) {
       report.eigen.termination = report.eigen.solve.status =
           context.limited ? SolverStatus::kMatvecLimit
@@ -458,8 +458,7 @@ struct SCFOpenTrustRegionOptimizerOptions {
     base.external_reserve_bytes = external_reserve_bytes;
     base.seed = seed;
     base.Validate(dimension);
-    const auto maximum =
-        static_cast<std::size_t>(std::numeric_limits<c_int>::max());
+    const auto maximum = as<std::size_t>(std::numeric_limits<c_int>::max());
     ArrayRequire(max_steps && max_micro_steps && max_micro_steps < maximum &&
                      max_fock_calls && max_fock_calls < maximum,
                  ArrayErrorCode::kShape);

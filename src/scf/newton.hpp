@@ -30,6 +30,7 @@
 #include "scf/soscf.hpp"
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
+#include "utils/cast.hpp"
 #include "utils/eigensolver.hpp"
 #include "utils/lapack.hpp"
 #include "utils/memory_plan.hpp"
@@ -467,14 +468,13 @@ class SCFNewtonWorkspace {
     if (progress_count_ == points.size()) {
       double mean_x = 0, mean_y = 0, variance = 0, covariance = 0;
       for (const auto& point : points) {
-        mean_x -= static_cast<double>(report.iterations - point.cycle);
+        mean_x -= as<double>(report.iterations - point.cycle);
         mean_y += point.gradient;
       }
-      mean_x /= static_cast<double>(points.size());
-      mean_y /= static_cast<double>(points.size());
+      mean_x /= as<double>(points.size());
+      mean_y /= as<double>(points.size());
       for (const auto& point : points) {
-        const double x =
-            -static_cast<double>(report.iterations - point.cycle) - mean_x;
+        const double x = -as<double>(report.iterations - point.cycle) - mean_x;
         variance += x * x;
         covariance += x * (point.gradient - mean_y);
       }
@@ -520,7 +520,7 @@ class SCFNewtonWorkspace {
     } else if constexpr (std::same_as<Options, SCFCIAHOptions>) {
       return 0;
     } else {
-      return std::min({static_cast<std::size_t>(2), space_.Dimension(),
+      return std::min({as<std::size_t>(2), space_.Dimension(),
                        options_.direction.max_subspace});
     }
   }
@@ -595,9 +595,9 @@ class SCFNewtonWorkspace {
     }
     if (columns > 1) {
       for (std::size_t i = 0; i < size; ++i) {
-        T value(std::sin(static_cast<double>(i + 1)));
+        T value(std::sin(as<double>(i + 1)));
         if constexpr (!std::same_as<T, double>) {
-          value += T(0, std::cos(static_cast<double>(i + 2)));
+          value += T(0, std::cos(as<double>(i + 2)));
         }
         initial.At({i, 1}) = value;
       }
@@ -1811,11 +1811,9 @@ auto WithSCFStabilityWorkspace(
           }
         }
       } else {
-        value =
-            std::sin(static_cast<double>(i + 1) * static_cast<double>(k + 1));
+        value = std::sin(as<double>(i + 1) * as<double>(k + 1));
         if constexpr (!std::same_as<T, double>) {
-          value += T(0, std::cos(static_cast<double>(i + 2) *
-                                 static_cast<double>(k + 1)));
+          value += T(0, std::cos(as<double>(i + 2) * as<double>(k + 1)));
         }
       }
       if constexpr (!std::same_as<T, double>) {
@@ -2309,9 +2307,9 @@ inline void MatchSCFStableOPTControl(ExecutionContext* context,
     const std::array<std::uint64_t, 6> words{
         options.max_cycles,
         options.step.allow_gradient_descent,
-        static_cast<std::uint64_t>(options.stability.channel),
-        static_cast<std::uint64_t>(options.stability.spatial_symmetry),
-        static_cast<std::uint64_t>(options.stability.orbitals),
+        as<std::uint64_t>(options.stability.channel),
+        as<std::uint64_t>(options.stability.spatial_symmetry),
+        as<std::uint64_t>(options.stability.orbitals),
         conventional};
     context->MatchWords(words);
   }

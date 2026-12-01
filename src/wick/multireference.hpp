@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "wick/graph.hpp"
 #include "wick/scalar.hpp"
 #include "wick/wick.hpp"
@@ -33,7 +34,7 @@ constexpr std::size_t MROrbitalDomainSlot(MROrbitalDomain domain) {
   ArrayRequire(domain >= MROrbitalDomain::kInactive &&
                    domain <= MROrbitalDomain::kExternal,
                ArrayErrorCode::kExpression);
-  return static_cast<std::size_t>(std::to_underlying(domain) - 1);
+  return as<std::size_t>(std::to_underlying(domain) - 1);
 }
 
 constexpr MROrbitalDomain MRDomainOf(const WickIndex& index) {
@@ -83,7 +84,7 @@ constexpr std::uint64_t MRRDMTensor(std::size_t rank) {
 constexpr bool MRIsRDMTensor(std::uint64_t id, std::size_t& rank) {
   const std::uint64_t base = std::to_underlying(MRTensorBase::kRDM0);
   if (id >= base && id <= base + 4) {
-    rank = static_cast<std::size_t>(id - base);
+    rank = as<std::size_t>(id - base);
     return true;
   }
   return false;
@@ -370,19 +371,17 @@ inline MRSpinorExpression MRSpinorCommutator(
             if (j % 2 == 1) {
               term.coefficient = -term.coefficient;
             }
-            term.operators.insert(
-                term.operators.end(), a.operators.begin(),
-                a.operators.begin() + static_cast<std::ptrdiff_t>(i));
-            term.operators.insert(
-                term.operators.end(), b.operators.begin(),
-                b.operators.begin() + static_cast<std::ptrdiff_t>(j));
+            term.operators.insert(term.operators.end(), a.operators.begin(),
+                                  a.operators.begin() + as<std::ptrdiff_t>(i));
+            term.operators.insert(term.operators.end(), b.operators.begin(),
+                                  b.operators.begin() + as<std::ptrdiff_t>(j));
             term.operators.insert(
                 term.operators.end(),
-                b.operators.begin() + static_cast<std::ptrdiff_t>(j) + 1,
+                b.operators.begin() + as<std::ptrdiff_t>(j) + 1,
                 b.operators.end());
             term.operators.insert(
                 term.operators.end(),
-                a.operators.begin() + static_cast<std::ptrdiff_t>(i) + 1,
+                a.operators.begin() + as<std::ptrdiff_t>(i) + 1,
                 a.operators.end());
             term.deltas.assign(a.deltas.begin(), a.deltas.end());
             term.deltas.insert(term.deltas.end(), b.deltas.begin(),
@@ -414,19 +413,17 @@ inline MRSpinorExpression MRSpinorCommutator(
             if (i % 2 == 1) {
               term.coefficient = -term.coefficient;
             }
-            term.operators.insert(
-                term.operators.end(), b.operators.begin(),
-                b.operators.begin() + static_cast<std::ptrdiff_t>(j));
-            term.operators.insert(
-                term.operators.end(), a.operators.begin(),
-                a.operators.begin() + static_cast<std::ptrdiff_t>(i));
+            term.operators.insert(term.operators.end(), b.operators.begin(),
+                                  b.operators.begin() + as<std::ptrdiff_t>(j));
+            term.operators.insert(term.operators.end(), a.operators.begin(),
+                                  a.operators.begin() + as<std::ptrdiff_t>(i));
             term.operators.insert(
                 term.operators.end(),
-                a.operators.begin() + static_cast<std::ptrdiff_t>(i) + 1,
+                a.operators.begin() + as<std::ptrdiff_t>(i) + 1,
                 a.operators.end());
             term.operators.insert(
                 term.operators.end(),
-                b.operators.begin() + static_cast<std::ptrdiff_t>(j) + 1,
+                b.operators.begin() + as<std::ptrdiff_t>(j) + 1,
                 b.operators.end());
             term.deltas.assign(a.deltas.begin(), a.deltas.end());
             term.deltas.insert(term.deltas.end(), b.deltas.begin(),
@@ -507,7 +504,7 @@ inline bool MRResolveFixedSpectatorDeltas(WickTerm& term,
   const auto id_of = [&](const WickIndex& x) -> std::size_t {
     const auto it = std::ranges::find(nodes, x);
     if (it != nodes.end()) {
-      return static_cast<std::size_t>(it - nodes.begin());
+      return as<std::size_t>(it - nodes.begin());
     }
     nodes.push_back(x);
     return nodes.size() - 1;
@@ -989,18 +986,18 @@ inline MRSpinFreeExpression MRSpinFreeCommutator(
             }
             term.generators.insert(
                 term.generators.end(), a.generators.begin(),
-                a.generators.begin() + static_cast<std::ptrdiff_t>(i));
+                a.generators.begin() + as<std::ptrdiff_t>(i));
             term.generators.insert(
                 term.generators.end(), b.generators.begin(),
-                b.generators.begin() + static_cast<std::ptrdiff_t>(j));
+                b.generators.begin() + as<std::ptrdiff_t>(j));
             term.generators.push_back(replacement);
             term.generators.insert(
                 term.generators.end(),
-                b.generators.begin() + static_cast<std::ptrdiff_t>(j) + 1,
+                b.generators.begin() + as<std::ptrdiff_t>(j) + 1,
                 b.generators.end());
             term.generators.insert(
                 term.generators.end(),
-                a.generators.begin() + static_cast<std::ptrdiff_t>(i) + 1,
+                a.generators.begin() + as<std::ptrdiff_t>(i) + 1,
                 a.generators.end());
             term.deltas.assign(a.deltas.begin(), a.deltas.end());
             term.deltas.insert(term.deltas.end(), b.deltas.begin(),
@@ -1056,7 +1053,7 @@ inline void MRCanonicalizeRealCoulombInteraction(MROwnedTensor& t) {
     std::array<std::uint64_t, 8> k{};
     for (std::size_t i = 0; i < 4; ++i) {
       const auto x = t.indices[perm[i]];
-      k[i] = static_cast<std::uint64_t>(rank_domain(MRDomainOf(x)));
+      k[i] = as<std::uint64_t>(rank_domain(MRDomainOf(x)));
       k[4 + i] = x.label;
     }
     return k;
@@ -1246,8 +1243,7 @@ inline TensorEquation MRSpinFreeExpectationToEquation(
             }
             const auto found = std::ranges::find(ac_slots, curr);
             ArrayRequire(found != ac_slots.end(), ArrayErrorCode::kExpression);
-            const auto u_idx =
-                static_cast<std::size_t>(found - ac_slots.begin());
+            const auto u_idx = as<std::size_t>(found - ac_slots.begin());
             matched_ad_for_ac[u_idx] = v_idx;
           }
 
@@ -1274,7 +1270,7 @@ inline TensorEquation MRSpinFreeExpectationToEquation(
             }
           }
 
-          WickRational factor{static_cast<std::int64_t>(1ULL << cycles), 1};
+          WickRational factor{as<std::int64_t>(1ULL << cycles), 1};
           if (perm_sign < 0) {
             factor = -factor;
           }

@@ -17,6 +17,7 @@
 
 #include "mol/basis_catalog.hpp"  // IWYU pragma: export
 #include "mol/mole.hpp"           // IWYU pragma: export
+#include "utils/cast.hpp"
 #include "utils/resources.hpp"
 
 namespace autoqc {
@@ -173,7 +174,7 @@ class MoleSpec {
   }
   constexpr std::size_t NumAOs(AoRepresentation representation) const {
     ArrayRequire(representation <= AoRepresentation::kSpinor);
-    return Counts().nao[static_cast<std::size_t>(representation)];
+    return Counts().nao[as<std::size_t>(representation)];
   }
   constexpr AORange ShellAOs(std::size_t shell,
                              AoRepresentation representation) const {

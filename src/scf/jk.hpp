@@ -24,6 +24,7 @@
 #include "mol/mole.hpp"
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
+#include "utils/cast.hpp"
 #include "utils/einsum.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
@@ -192,12 +193,12 @@ NDArray<T, 2> SpinorBlock(NDArray<T, 2> matrix, std::size_t row,
   const auto n = matrix.shape()[0];
   ArrayRequire(n == matrix.shape()[1] && n % 2 == 0 && row < 2 && column < 2,
                ArrayErrorCode::kLayout);
-  const auto m = static_cast<std::ptrdiff_t>(n / 2);
+  const auto m = as<std::ptrdiff_t>(n / 2);
   const std::array slices{
-      NDArraySlice::Range(static_cast<std::ptrdiff_t>(row) * m,
-                          static_cast<std::ptrdiff_t>(row + 1) * m),
-      NDArraySlice::Range(static_cast<std::ptrdiff_t>(column) * m,
-                          static_cast<std::ptrdiff_t>(column + 1) * m)};
+      NDArraySlice::Range(as<std::ptrdiff_t>(row) * m,
+                          as<std::ptrdiff_t>(row + 1) * m),
+      NDArraySlice::Range(as<std::ptrdiff_t>(column) * m,
+                          as<std::ptrdiff_t>(column + 1) * m)};
   std::array<std::size_t, 2> shape{};
   std::array<std::ptrdiff_t, 2> strides{};
   const auto view = matrix.Slice(slices, shape, strides);
@@ -257,7 +258,7 @@ class JKPlan {
           // This is a tuning grain, not a required system page size.
           constexpr auto kStep = 4096UZ / sizeof(A);
           const auto touches = count / kStep + (count % kStep != 0);
-          const auto workers = static_cast<std::size_t>(policy.max_threads);
+          const auto workers = as<std::size_t>(policy.max_threads);
           context.ForEach(workers, [&](std::size_t w, WorkerContext&) {
             const auto chunk = touches / workers, remainder = touches % workers;
             const auto begin = w * chunk + std::min(w, remainder);
@@ -562,8 +563,8 @@ class JKWorkspace {
     for (auto byte : plan_.Integrals().Key()) {
       hash.Byte(byte);
     }
-    hash.Word(static_cast<std::uint64_t>(order_));
-    hash.Word(static_cast<std::uint64_t>(plan_.Algorithm()));
+    hash.Word(as<std::uint64_t>(order_));
+    hash.Word(as<std::uint64_t>(plan_.Algorithm()));
     hash.Word(stream_s8_);
     hash.Word(spinor_orbit_);
     for (const auto* node : {&j_plan_, &k_plan_}) {
@@ -923,8 +924,9 @@ class JKWorkspace {
     }
   }
   static std::size_t IntegralBlockElements(const JKPlan<A>& plan) {
-    const auto offsets = plan.Molecule().layout.ao_loc[static_cast<std::size_t>(
-        plan.Frame().representation)];
+    const auto offsets =
+        plan.Molecule()
+            .layout.ao_loc[as<std::size_t>(plan.Frame().representation)];
     std::size_t extent = 0;
     for (std::size_t i = 1; i < offsets.size(); ++i) {
       extent = std::max(extent, offsets[i] - offsets[i - 1]);
@@ -995,7 +997,7 @@ class JKWorkspace {
     }
     return context->Policy().mode == ExecutionMode::kOuterParallel
                ? std::max(std::size_t{1},
-                          std::min(tasks, static_cast<std::size_t>(
+                          std::min(tasks, as<std::size_t>(
                                               context->Policy().max_threads)))
                : 1;
   }
@@ -1688,8 +1690,7 @@ class JKWorkspace {
     const auto molecule = plan_.Molecule();
     const std::array inputs{molecule};
     const auto offsets =
-        molecule.layout
-            .ao_loc[static_cast<std::size_t>(plan_.Frame().representation)];
+        molecule.layout.ao_loc[as<std::size_t>(plan_.Frame().representation)];
     std::size_t batches = 0;
     const auto count = range.Count();
     for (std::size_t ordinal = 0; ordinal < count; ++ordinal) {
@@ -2458,8 +2459,7 @@ class JKContractionWorkspace {
                  ArrayErrorCode::kLayout);
     const auto n = frame_.dimension, square = ArrayMultiply(n, n);
     const auto offsets =
-        molecule.layout
-            .ao_loc[static_cast<std::size_t>(request.representation)];
+        molecule.layout.ao_loc[as<std::size_t>(request.representation)];
     std::size_t extent = 0;
     for (std::size_t i = 1; i < offsets.size(); ++i) {
       extent = std::max(extent, offsets[i] - offsets[i - 1]);
@@ -2561,8 +2561,7 @@ class JKContractionWorkspace {
       }
     };
     const auto offsets =
-        molecule_.layout
-            .ao_loc[static_cast<std::size_t>(frame_.representation)];
+        molecule_.layout.ao_loc[as<std::size_t>(frame_.representation)];
     const bool coulomb = plan_.Request().op == GtoOperator::kCoulomb &&
                          frame_.representation != AoRepresentation::kSpinor;
     for (std::size_t task = 0; task < plan_.Size(); ++task) {

@@ -18,6 +18,7 @@
 #include "mrci/mrci.hpp"
 #include "nevpt2/nevpt2.hpp"
 #include "scf/rhf.hpp"
+#include "utils/cast.hpp"
 #include "utils/msg.hpp"
 #include "utils/parallel.hpp"
 
@@ -25,7 +26,7 @@ namespace autoqc {
 
 static int RunICMRLiF(int argc, char** argv) {
   const bool mpi = argc > 1 && std::string_view(argv[argc - 1]) == "mpi";
-  const int n_args = argc - static_cast<int>(mpi);
+  const int n_args = argc - as<int>(mpi);
   double bond_angstrom = 3.5;
   if (n_args > 1) {
     const std::string_view value(argv[1]);

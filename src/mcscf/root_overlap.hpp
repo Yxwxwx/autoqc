@@ -14,6 +14,7 @@
 
 #include "ci/space.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/group_action.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
@@ -108,8 +109,8 @@ inline double MCSCFSubspaceFidelity(std::size_t members, double squared_overlap,
                                     double frame_error = 0.) {
   ArrayRequire(members > 0 && squared_overlap >= 0. && frame_error >= 0.,
                ArrayErrorCode::kNumeric);
-  const auto lowest = std::sqrt(
-      std::clamp(squared_overlap - static_cast<double>(members - 1), 0., 1.));
+  const auto lowest =
+      std::sqrt(std::clamp(squared_overlap - as<double>(members - 1), 0., 1.));
   const auto lower = std::max(0., lowest - frame_error);
   return lower * lower;
 }
@@ -403,7 +404,7 @@ void WithMCSCFRootBank(std::span<const T> states, std::size_t dimension,
     double norm = 0.;
     for (auto& root : chosen) {
       const auto best = std::ranges::max_element(scores);
-      root = static_cast<std::size_t>(best - scores.begin());
+      root = as<std::size_t>(best - scores.begin());
       norm += *best;
       *best = -1.;
     }

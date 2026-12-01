@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "utils/cast.hpp"
 #include "wick/graph.hpp"
 #include "wick/scalar.hpp"
 #include "wick/wick.hpp"
@@ -99,7 +100,7 @@ inline TensorEquation MakeCanonicalCCEquation(
   }
   return TensorEquation::Generate(
       {std::to_underlying(CCTensor::kProjected) +
-           static_cast<std::uint64_t>(projection_rank),
+           as<std::uint64_t>(projection_rank),
        output},
       resource, [&](auto emit) {
         for (std::size_t body : {1UZ, 2UZ}) {
@@ -129,8 +130,8 @@ inline TensorEquation MakeCanonicalCCEquation(
                 root_sign = -root_sign;
               }
             }
-            const auto creators = static_cast<std::size_t>(
-                std::ranges::count_if(root, [](const auto& op) {
+            const auto creators =
+                as<std::size_t>(std::ranges::count_if(root, [](const auto& op) {
                   return op.IsQuasiparticleCreator();
                 }));
             const auto annihilators = arity - creators;
@@ -152,8 +153,8 @@ inline TensorEquation MakeCanonicalCCEquation(
                   }
                   ranks.push_back(rank);
                   self(self, remaining - rank,
-                       exponential / WickRational(static_cast<std::int64_t>(
-                                         ranks.size())));
+                       exponential /
+                           WickRational(as<std::int64_t>(ranks.size())));
                   ranks.pop_back();
                 }
                 return;
@@ -196,8 +197,7 @@ inline TensorEquation MakeCanonicalCCEquation(
                 term.tensors.push_back(
                     {CCClusterTensor(rank), axes, false, rank});
                 for (std::size_t p = 1; p <= rank; ++p) {
-                  const auto factor =
-                      WickRational(static_cast<std::int64_t>(p));
+                  const auto factor = WickRational(as<std::int64_t>(p));
                   term.coefficient.real =
                       term.coefficient.real / factor / factor;
                 }
@@ -237,8 +237,7 @@ inline TensorEquation MakeCanonicalCCEquation(
                 // cancelling CAR/tensor parities. Keep one exact orbit weight,
                 // for both H connections and the remaining external legs.
                 const WickExactScalar factor{
-                    WickRational(static_cast<std::int64_t>(equivalent)),
-                    WickRational{}};
+                    WickRational(as<std::int64_t>(equivalent)), WickRational{}};
                 for (std::size_t p = a + 1; p < b; ++p) {
                   if (!used[p]) {
                     sign = -sign;
@@ -351,8 +350,8 @@ inline TensorEquation SpinTraceClosedShellCCSD(
         }
       }
       const auto at = [&](const WickIndex& index) {
-        return static_cast<std::size_t>(std::ranges::find(labels, index) -
-                                        labels.begin());
+        return as<std::size_t>(std::ranges::find(labels, index) -
+                               labels.begin());
       };
       const auto root = [](const auto& parents, std::size_t p) {
         while (parents[p] != p) {
@@ -374,8 +373,8 @@ inline TensorEquation SpinTraceClosedShellCCSD(
           std::pmr::vector<std::int8_t> spin(labels.size(), -1, resource);
           for (std::size_t axis = 0; axis < output.indices.size(); ++axis) {
             const auto component = root(current, at(output.indices[axis]));
-            const auto fixed = static_cast<std::int8_t>(
-                output.indices.size() == 4 ? axis % 2 : 0);
+            const auto fixed =
+                as<std::int8_t>(output.indices.size() == 4 ? axis % 2 : 0);
             if (spin[component] != -1 && spin[component] != fixed) {
               return;
             }
@@ -493,9 +492,9 @@ inline PSACouplingBasis MakePSACouplingBasis(
                ArrayErrorCode::kLayout);
   const auto rank = holes.size();
   (void)ArrayMultiply(rank, 2);
-  ArrayRequire(rank <= static_cast<std::uint64_t>(
-                           std::numeric_limits<std::int64_t>::max()),
-               ArrayErrorCode::kOverflow);
+  ArrayRequire(
+      rank <= as<std::uint64_t>(std::numeric_limits<std::int64_t>::max()),
+      ArrayErrorCode::kOverflow);
   const auto spatial_less = [](const WickIndex& a, const WickIndex& b) {
     return a.space < b.space || (a.space == b.space && a.label < b.label);
   };
@@ -529,7 +528,7 @@ inline PSACouplingBasis MakePSACouplingBasis(
   }
   WickRational normalization(1);
   for (std::size_t k = 1; k <= rank; ++k) {
-    normalization = normalization / WickRational(static_cast<std::int64_t>(k));
+    normalization = normalization / WickRational(as<std::int64_t>(k));
   }
   std::pmr::vector<WickExpression> candidates(resource);
   std::pmr::vector<std::pmr::vector<WickFermion>> words(resource);
@@ -604,8 +603,7 @@ inline PSACouplingBasis MakePSACouplingBasis(
                        std::ranges::equal(*found, term.operators) &&
                        term.coefficient.imaginary == WickRational{},
                    ArrayErrorCode::kExpression);
-      row[static_cast<std::size_t>(found - words.begin())] =
-          term.coefficient.real;
+      row[as<std::size_t>(found - words.begin())] = term.coefficient.real;
     }
     std::ranges::copy(row, original.begin());
     for (std::size_t i = 0; i < pivots.size(); ++i) {
@@ -622,7 +620,7 @@ inline PSACouplingBasis MakePSACouplingBasis(
     if (pivot == row.end()) {
       continue;
     }
-    const auto position = static_cast<std::size_t>(pivot - row.begin());
+    const auto position = as<std::size_t>(pivot - row.begin());
     const auto scale = *pivot;
     for (auto& value : row) {
       value = value / scale;
@@ -710,7 +708,7 @@ inline UnrestrictedCCSDSlot DescribeUnrestrictedCCSDSlot(std::size_t slot) {
                      : slot < 56 ? (slot - 8) / 16
                      : slot < 58 ? 2 * (slot - 56)
                                  : slot - 58;
-  const auto spin = static_cast<CCSpinBlock>(slot < 8 ? 2 * group : group);
+  const auto spin = as<CCSpinBlock>(slot < 8 ? 2 * group : group);
   const auto block = slot < 8 ? slot % 4 : (slot - 8) % 16;
   const auto category = slot < 8 ? CCTensor::kFock : CCTensor::kInteraction;
   UnrestrictedCCSDSlot result{
@@ -773,7 +771,7 @@ inline TensorEquation SpinResolveUnrestrictedCCSD(
           const auto at = [&](WickIndex index) {
             const auto found = std::ranges::find(labels, index);
             ArrayRequire(found != labels.end(), ArrayErrorCode::kExpression);
-            return static_cast<std::size_t>(found - labels.begin());
+            return as<std::size_t>(found - labels.begin());
           };
           const auto root = [](const auto& parents, std::size_t p) {
             while (parents[p] != p) {
@@ -868,11 +866,10 @@ inline TensorEquation SpinResolveUnrestrictedCCSD(
                 const bool cluster =
                     category == std::to_underlying(CCTensor::kCluster);
                 const bool doubles = cluster && input.indices.size() == 4;
-                if (doubles &&
-                    (static_cast<int>(axes[0].spin == WickSpin::kBeta) +
-                         static_cast<int>(axes[1].spin == WickSpin::kBeta) !=
-                     static_cast<int>(axes[2].spin == WickSpin::kBeta) +
-                         static_cast<int>(axes[3].spin == WickSpin::kBeta))) {
+                if (doubles && (as<int>(axes[0].spin == WickSpin::kBeta) +
+                                    as<int>(axes[1].spin == WickSpin::kBeta) !=
+                                as<int>(axes[2].spin == WickSpin::kBeta) +
+                                    as<int>(axes[3].spin == WickSpin::kBeta))) {
                   return;
                 }
                 if (interaction) {

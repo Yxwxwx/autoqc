@@ -20,6 +20,7 @@
 #include "mol/mole.hpp"
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
+#include "utils/cast.hpp"
 #include "utils/einsum.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
@@ -123,7 +124,7 @@ class AO2MOArraySource {
           }
         }();
         output.At({i, j}) =
-            static_cast<T>(payload_.Read(payload_.Offset(std::array{address})));
+            autoqc::as<T>(payload_.Read(payload_.Offset(std::array{address})));
       }
     }
   }
@@ -153,8 +154,7 @@ class AO2MODirectBuffers {
     request.Validate({frame, frame, frame, frame});
     const auto shape = request.Shape();
     const auto n = frame.dimension;
-    const auto blas_limit =
-        static_cast<std::size_t>(std::numeric_limits<int>::max());
+    const auto blas_limit = as<std::size_t>(std::numeric_limits<int>::max());
     ArrayRequire(n <= blas_limit, ArrayErrorCode::kOverflow);
     TensorMemoryPlan<T, 9> memory;
     for (const auto width : shape) {
@@ -268,8 +268,7 @@ class AO2MODenseWorkspace {
     static_assert((std::is_convertible_v<C, T> && ...));
     request.Validate(frames);
     const auto shape = request.Shape();
-    const auto limit =
-        static_cast<std::size_t>(std::numeric_limits<int>::max());
+    const auto limit = as<std::size_t>(std::numeric_limits<int>::max());
     ArrayRequire(panel_rows > 0 && panel_rows <= limit,
                  ArrayErrorCode::kBounds);
     TensorMemoryPlan<T, 8> memory;
@@ -496,8 +495,7 @@ class AO2MODenseWorkspace {
                                             {n, width});
       auto next = step == 3 ? std::span<T>{}
                             : memory_.Bind(values_.Span(), 4 + step % 2);
-      constexpr auto limit =
-          static_cast<std::size_t>(std::numeric_limits<int>::max());
+      constexpr auto limit = as<std::size_t>(std::numeric_limits<int>::max());
       const bool mixed = step == 0 && !std::is_same_v<A, T>;
       // The rotated tensor is a transposed matrix view. Keep one large GEMM
       // when BLAS can consume it directly; panel packing handles other layouts.
@@ -508,8 +506,8 @@ class AO2MODenseWorkspace {
             step == 3 ? output.Storage().subspan(output.Origin(), output.Size())
                       : next;
         const NDArray<T, 2> result(target, {rows, width});
-        const std::array<std::ptrdiff_t, 2> strides{
-            1, static_cast<std::ptrdiff_t>(rows)};
+        const std::array<std::ptrdiff_t, 2> strides{1,
+                                                    as<std::ptrdiff_t>(rows)};
         if (step == 0) {
           const NDArray<const A, 2> matrix(source.Storage(), {rows, n}, strides,
                                            source.Origin(),
@@ -629,9 +627,9 @@ class AO2MORealPackedWorkspace {
       const std::array<EinsumPlan<double>::Input, 3> inputs{
           panel.AsDynamic(), a.AsDynamic(), b.AsDynamic()};
       const std::array<std::ptrdiff_t, 3> strides{
-          ArrayStrideProduct(static_cast<std::ptrdiff_t>(shape_[slot]),
-                             static_cast<std::ptrdiff_t>(shape_[slot + 1])),
-          static_cast<std::ptrdiff_t>(shape_[slot + 1]), 1};
+          ArrayStrideProduct(as<std::ptrdiff_t>(shape_[slot]),
+                             as<std::ptrdiff_t>(shape_[slot + 1])),
+          as<std::ptrdiff_t>(shape_[slot + 1]), 1};
       plan.emplace(budget_.GetAllocator(), "ijb,ip,jq->bpq", inputs,
                    budget_.AvailableBytes(), EinsumOptimize::kAuto, execution,
                    std::span<const std::ptrdiff_t>(strides));
@@ -687,8 +685,8 @@ class AO2MORealPackedWorkspace {
           panel.AsDynamic(), c[0].AsDynamic(), c[1].AsDynamic()};
       const NDArray<double, 3> destination(
           target, {rows_, shape_[slot], shape_[slot + 1]},
-          {static_cast<std::ptrdiff_t>(shape_[slot] * shape_[slot + 1]),
-           static_cast<std::ptrdiff_t>(shape_[slot + 1]), 1},
+          {as<std::ptrdiff_t>(shape_[slot] * shape_[slot + 1]),
+           as<std::ptrdiff_t>(shape_[slot + 1]), 1},
           origin);
       plan.Execute(bound, destination.AsDynamic(), scratch_.Span());
     };
@@ -789,8 +787,7 @@ class AO2MOPairWorkspace {
                        right[spin].columns.size() == c4.columns.size(),
                    ArrayErrorCode::kShape);
     }
-    const auto limit =
-        static_cast<std::size_t>(std::numeric_limits<int>::max());
+    const auto limit = as<std::size_t>(std::numeric_limits<int>::max());
     ArrayRequire(tile > 0 && tile <= limit && row_batch > 0,
                  ArrayErrorCode::kBounds);
     ArrayRequire(ArrayMultiply(tile, row_batch) <= limit &&
@@ -886,14 +883,14 @@ class AO2MOPairWorkspace {
         for (std::size_t l = 0; l < nl; l += tile_) {
           const auto ln = std::min(tile_, nl - l);
           NDArray<T, 2> partial(quarter.Storage(), {rn, ln},
-                                {static_cast<std::ptrdiff_t>(nl), 1}, l);
+                                {as<std::ptrdiff_t>(nl), 1}, l);
           for (std::size_t k = 0; k < nk; k += tile_) {
             const auto kn = std::min(tile_, nk - k);
             NDArray<T, 2> panel(memory_.Bind(values_.Span(), 2), {kn, ln});
             read(row, k, l, panel);
             const NDArray<const T, 2> left(
                 memory_.Bind(values_.Span(), 0), {rn, kn},
-                {1, static_cast<std::ptrdiff_t>(nr)}, k * nr + r);
+                {1, as<std::ptrdiff_t>(nr)}, k * nr + r);
             MatmulInto(execution, left, panel, partial, {}, T{1},
                        k == 0 ? T{} : T{1});
           }
@@ -904,9 +901,9 @@ class AO2MOPairWorkspace {
           if (nl == 0) {
             FillInto(output, T{});
           } else {
-            const NDArray<const T, 2> right(
-                memory_.Bind(values_.Span(), 1), {nl, sn},
-                {static_cast<std::ptrdiff_t>(ns), 1}, s);
+            const NDArray<const T, 2> right(memory_.Bind(values_.Span(), 1),
+                                            {nl, sn},
+                                            {as<std::ptrdiff_t>(ns), 1}, s);
             MatmulInto(execution, quarter, right, output);
           }
           write(row, r, s, output.AsConst());
@@ -953,7 +950,7 @@ class AO2MOPairWorkspace {
     }
     for (std::size_t row = 0; row < rows; row += row_batch_) {
       const auto batch = std::min(row_batch_, rows - row);
-      const auto batch_stride = static_cast<std::ptrdiff_t>(batch);
+      const auto batch_stride = as<std::ptrdiff_t>(batch);
       for (std::size_t r = 0; r < nr; r += tile_) {
         const auto rn = std::min(tile_, nr - r);
         const NDArray<T, 2> quarter(buffers[3], {rn, spins * nl * batch});
@@ -964,25 +961,24 @@ class AO2MOPairWorkspace {
           const auto ln = std::min(tile_, nl - l);
           std::array<NDArray<T, 2>, spins> partials;
           for (std::size_t spin = 0; spin < spins; ++spin) {
-            partials[spin] = NDArray<T, 2>(
-                buffers[3], {rn, ln * batch},
-                {static_cast<std::ptrdiff_t>(spins * nl * batch), 1},
-                spin * nl * batch + l * batch);
+            partials[spin] =
+                NDArray<T, 2>(buffers[3], {rn, ln * batch},
+                              {as<std::ptrdiff_t>(spins * nl * batch), 1},
+                              spin * nl * batch + l * batch);
           }
           for (std::size_t k = 0; k < nk; k += tile_) {
             const auto kn = std::min(tile_, nk - k);
             const NDArray<T, 2> panel(buffers[2], {kn, ln * batch});
             for (std::size_t b = 0; b < batch; ++b) {
               read(row + b, k, l,
-                   NDArray<T, 2>(
-                       buffers[2], {kn, ln},
-                       {static_cast<std::ptrdiff_t>(ln * batch), batch_stride},
-                       b));
+                   NDArray<T, 2>(buffers[2], {kn, ln},
+                                 {as<std::ptrdiff_t>(ln * batch), batch_stride},
+                                 b));
             }
             for (std::size_t spin = 0; spin < spins; ++spin) {
-              const NDArray<const T, 2> left(
-                  buffers[0], {rn, kn}, {1, static_cast<std::ptrdiff_t>(nr)},
-                  spin * nk * nr + k * nr + r);
+              const NDArray<const T, 2> left(buffers[0], {rn, kn},
+                                             {1, as<std::ptrdiff_t>(nr)},
+                                             spin * nk * nr + k * nr + r);
               MatmulInto(execution, left, panel, partials[spin], {}, T{1},
                          k == 0 ? T{} : T{1});
             }
@@ -995,8 +991,7 @@ class AO2MOPairWorkspace {
             FillInto(output, T{});
           } else {
             const NDArray<const T, 2> left(buffers[1], {sn, spins * nl},
-                                           {1, static_cast<std::ptrdiff_t>(ns)},
-                                           s);
+                                           {1, as<std::ptrdiff_t>(ns)}, s);
             for (std::size_t i = 0; i < rn; ++i) {
               const NDArray<const T, 2> right(buffers[3], {spins * nl, batch},
                                               {batch_stride, 1},
@@ -1011,7 +1006,7 @@ class AO2MOPairWorkspace {
             // batches.
             const NDArray<const T, 3> interleaved(
                 buffers[4], {batch, rn, sn},
-                {1, static_cast<std::ptrdiff_t>(sn * batch), batch_stride});
+                {1, as<std::ptrdiff_t>(sn * batch), batch_stride});
             const NDArray<T, 3> contiguous(buffers[2], {batch, rn, sn});
             CopyInto(interleaved, contiguous);
             write(row, r, s, contiguous.AsConst());
@@ -1020,8 +1015,7 @@ class AO2MOPairWorkspace {
               write(row + b, r, s,
                     NDArray<const T, 2>(
                         buffers[4], {rn, sn},
-                        {static_cast<std::ptrdiff_t>(sn * batch), batch_stride},
-                        b));
+                        {as<std::ptrdiff_t>(sn * batch), batch_stride}, b));
             }
           }
         }

@@ -9,6 +9,7 @@
 #include <string_view>
 
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/ndarray.hpp"
 #include "wick/contraction.hpp"
 
@@ -171,8 +172,7 @@ constexpr std::string_view ICScalarFamilyName(ICScalarFamily family) {
 inline double ICScalarSymmetricPairScale(bool equal_first,
                                          bool equal_second = false) {
   const double denom =
-      static_cast<double>((1 + static_cast<int>(equal_first)) *
-                          (1 + static_cast<int>(equal_second)));
+      as<double>((1 + as<int>(equal_first)) * (1 + as<int>(equal_second)));
   return 0.5 / std::sqrt(denom);
 }
 

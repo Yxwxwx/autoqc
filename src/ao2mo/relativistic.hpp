@@ -23,6 +23,7 @@
 #include "scf/rkb.hpp"
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
+#include "utils/cast.hpp"
 #include "utils/ga.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
@@ -56,8 +57,7 @@ class AO2MOSpinorWorkspace {
     ArrayRequire(alpha.Shape() == beta.Shape(), ArrayErrorCode::kShape);
     const auto n = scalar.dimension;
     const auto shape = alpha.Shape();
-    const auto limit =
-        static_cast<std::size_t>(std::numeric_limits<int>::max());
+    const auto limit = as<std::size_t>(std::numeric_limits<int>::max());
     for (const auto extent : {n, shape[0], shape[1], shape[2], shape[3]}) {
       ArrayRequire(extent <= limit, ArrayErrorCode::kOverflow);
     }
@@ -155,7 +155,7 @@ class AO2MOSpinorWorkspace {
     const auto matrix = [&](auto storage, std::size_t rows) {
       using Element = typename decltype(storage)::element_type;
       return NDArray<Element, 2>(storage, {rows, n_},
-                                 {1, static_cast<std::ptrdiff_t>(rows)});
+                                 {1, as<std::ptrdiff_t>(rows)});
     };
     const auto coefficient = [&](std::size_t slot, std::size_t spin) {
       return NDArray<const Scalar, 2>(
@@ -224,10 +224,9 @@ class AO2MOSpinorWorkspace {
       }
       MatmulInto(execution, NDArray<const double, 2>(raw, {n_, n_}), c1, first);
       PackQuarter(first.AsConst(), first_pack, p);
-      MatmulInto(
-          execution, first_pack, c2,
-          NDArray<Scalar, 2>(half, {p, q}, {static_cast<std::ptrdiff_t>(q), 1},
-                             pair * bra));
+      MatmulInto(execution, first_pack, c2,
+                 NDArray<Scalar, 2>(half, {p, q}, {as<std::ptrdiff_t>(q), 1},
+                                    pair * bra));
     }
     auto target = output.Storage().subspan(output.Origin());
     for (std::size_t row = 0; row < bra; ++row) {
@@ -240,10 +239,9 @@ class AO2MOSpinorWorkspace {
       }
       MatmulInto(execution, panel, c3, second);
       PackQuarter(second.AsConst(), second_pack, r);
-      MatmulInto(
-          execution, second_pack, c4,
-          NDArray<Scalar, 2>(target, {r, s},
-                             {static_cast<std::ptrdiff_t>(s), 1}, row * r * s));
+      MatmulInto(execution, second_pack, c4,
+                 NDArray<Scalar, 2>(target, {r, s}, {as<std::ptrdiff_t>(s), 1},
+                                    row * r * s));
     }
   }
 
@@ -316,10 +314,10 @@ inline JKReport ExecuteAO2MODirectInto(
     tasks = work.TaskCount(level);
   });
   context.MatchWords(std::array<std::uint64_t, 5>{
-      static_cast<std::uint64_t>(level),
+      as<std::uint64_t>(level),
       std::bit_cast<std::uint64_t>(plan.Options().light_speed),
-      static_cast<std::uint64_t>(plan.Options().interaction),
-      plan.Options().with_ssss, static_cast<std::uint64_t>(plan.Coulomb())});
+      as<std::uint64_t>(plan.Options().interaction), plan.Options().with_ssss,
+      as<std::uint64_t>(plan.Coulomb())});
   return ExecuteAO2MODirectBindingInto(
       context, plan, work, buffers, output, tasks,
       [&](const auto& densities, const auto& outputs, JKTaskRange range) {

@@ -11,6 +11,7 @@
 #include "mol/gto.hpp"
 #include "scf/iteration.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
@@ -55,7 +56,7 @@ std::pair<std::size_t, bool> WithCorrelatedAOERI(
                        std::min(byte_limit, owner->AvailableBytes()));
     const auto external = plan.ExternalMemory();
     const auto workers = execution.mode == ExecutionMode::kOuterParallel
-                             ? static_cast<std::size_t>(execution.max_threads)
+                             ? as<std::size_t>(execution.max_threads)
                              : 1UZ;
     external_bytes =
         ArrayMultiply(workers, ArraySizeAdd(external.packing_payload_bytes,

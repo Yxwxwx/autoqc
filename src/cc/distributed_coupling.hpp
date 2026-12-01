@@ -14,6 +14,7 @@
 #include <utility>
 
 #include "cc/coupling.hpp"
+#include "utils/cast.hpp"
 #include "utils/ga.hpp"
 #include "utils/solver.hpp"
 
@@ -35,8 +36,8 @@ static std::pair<std::size_t, std::size_t> PSAElementAddress(
   std::size_t offset = 0;
   for (std::size_t axis = 0; axis < rank; ++axis) {
     const auto edges = layout.Boundaries(axis);
-    const auto i = static_cast<std::size_t>(
-        std::ranges::upper_bound(edges, at[axis]) - edges.begin() - 1);
+    const auto i = as<std::size_t>(std::ranges::upper_bound(edges, at[axis]) -
+                                   edges.begin() - 1);
     tile[axis] = i;
     offset = offset * (edges[i + 1] - edges[i]) + at[axis] - edges[i];
   }
@@ -156,7 +157,7 @@ static constexpr std::size_t PSABalancedTileWidth(std::size_t no,
     for (std::size_t i = 0; i < used.size(); ++i) {
       const auto at = layout.Coordinates(i);
       for (std::size_t a = 0; a < at.size(); ++a) {
-        used[i][a] = static_cast<std::uint8_t>(at[a] / candidate);
+        used[i][a] = as<std::uint8_t>(at[a] / candidate);
       }
     }
     std::ranges::sort(used);
@@ -170,8 +171,7 @@ static constexpr std::size_t PSABalancedTileWidth(std::size_t no,
         const auto tile = (*it)[a];
         const auto tiles_per_axis = (extent - 1) / candidate + 1;
         owner = (owner * tiles_per_axis + tile) % ranks;
-        volume *=
-            static_cast<double>(std::min(candidate, extent - tile * candidate));
+        volume *= as<double>(std::min(candidate, extent - tile * candidate));
       }
       loads[owner] += volume;
     }
@@ -180,7 +180,7 @@ static constexpr std::size_t PSABalancedTileWidth(std::size_t no,
         std::ranges::max(loads)};
   };
   const auto [owners, peak] = score(width);
-  if (ranks > 1 && static_cast<std::size_t>(owners) == ranks) {
+  if (ranks > 1 && as<std::size_t>(owners) == ranks) {
     return width;
   }
   const auto [split_owners, split_peak] = score(3);

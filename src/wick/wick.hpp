@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "wick/scalar.hpp"
 
 namespace autoqc {
@@ -335,7 +336,7 @@ inline WickExpression WickVacuumExpectation(
       contracted.deltas.push_back(
           {term.operators.front().index, term.operators[j].index});
       contracted.operators.erase(contracted.operators.begin() +
-                                 static_cast<std::ptrdiff_t>(j));
+                                 as<std::ptrdiff_t>(j));
       contracted.operators.erase(contracted.operators.begin());
       if (j % 2 == 0) {
         contracted.coefficient = -contracted.coefficient;

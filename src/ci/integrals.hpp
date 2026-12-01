@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "ao2mo/plan.hpp"
+#include "utils/cast.hpp"
 #include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/symmetry.hpp"
@@ -527,11 +528,11 @@ Energy CINormalOrderClosedInto(NDArray<T, 2> output, std::size_t active_first,
       add((kFilling / 2) * interaction(i, i, j));
     }
   }
-  ArrayRequire(
-      std::isfinite(std::real(core)) && std::isfinite(std::imag(core)) &&
-          std::abs(std::imag(core)) <=
-              1e-10 * std::max(1., static_cast<double>(std::abs(core))),
-      ArrayErrorCode::kNumeric);
+  ArrayRequire(std::isfinite(std::real(core)) &&
+                   std::isfinite(std::imag(core)) &&
+                   std::abs(std::imag(core)) <=
+                       1e-10 * std::max(1., as<double>(std::abs(core))),
+               ArrayErrorCode::kNumeric);
   for (auto p = 0UZ; p < output.shape()[0]; ++p) {
     for (auto q = 0UZ; q < output.shape()[1]; ++q) {
       const auto i = active_first + p, j = active_first + q;

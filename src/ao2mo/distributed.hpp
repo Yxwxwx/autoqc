@@ -24,6 +24,7 @@
 #include "scf/jk.hpp"
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
+#include "utils/cast.hpp"
 #include "utils/ga.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
@@ -135,7 +136,7 @@ struct AO2MOStreamLayout {
     const auto shape = request.Shape();
     const auto rows = ArrayMultiply(shape[0], shape[1]);
     const auto stripe =
-        ArrayMultiply(static_cast<std::size_t>(context.Size()), panel_columns);
+        ArrayMultiply(as<std::size_t>(context.Size()), panel_columns);
     AO2MOStreamLayout result;
     result.contraction_tile = tile;
     result.ao_panel = panel_columns;
@@ -246,9 +247,8 @@ void MatchAO2MORequest(ExecutionContext& context, AO2MODataVersion source,
           word = std::ranges::copy(
                      std::array<std::uint64_t, 8>{
                          std::same_as<T, double> ? 0U : 1U,
-                         static_cast<std::uint64_t>(
-                             selection.frame.representation),
-                         static_cast<std::uint64_t>(selection.frame.layout),
+                         as<std::uint64_t>(selection.frame.representation),
+                         as<std::uint64_t>(selection.frame.layout),
                          std::bit_cast<std::uint64_t>(
                              selection.frame.small_component_scale),
                          selection.frame.dimension,
@@ -335,15 +335,14 @@ static JKReport ExecuteAO2MODirectBindingInto(ExecutionContext& context,
   for (std::size_t i = 0; i < identity.size(); ++i) {
     words[i] = identity[i];
   }
-  words.back() = static_cast<std::uint64_t>(work.DirectTaskRepresentation());
+  words.back() = as<std::uint64_t>(work.DirectTaskRepresentation());
   context.MatchWords(words);
   JKReport report;
   if (left == 0 || right == 0) {
     return report;
   }
-  const JKTaskRange tasks{
-      std::min(static_cast<std::size_t>(context.Rank()), task_count),
-      task_count, static_cast<std::size_t>(context.Size())};
+  const JKTaskRange tasks{std::min(as<std::size_t>(context.Rank()), task_count),
+                          task_count, as<std::size_t>(context.Size())};
   const auto& layout = output.Descriptor();
   const Timer<> timer;
   for (std::size_t r = 0; r < shape[2]; ++r) {
@@ -425,7 +424,7 @@ AO2MOHalfRelayReport AO2MOHalfRelay(
                  ArrayErrorCode::kLayout);
     rows = panel.shape()[0];
     width = panel.shape()[1];
-    stripe = ArrayMultiply(static_cast<std::size_t>(context.Size()), width);
+    stripe = ArrayMultiply(as<std::size_t>(context.Size()), width);
     const auto& layout = relay.Descriptor();
     ArrayRequire(
         width > 0 && panel.IsContiguous() && !panel.IsConjugated() &&
@@ -469,7 +468,7 @@ AO2MOHalfRelayReport AO2MOHalfRelay(
   constexpr bool adjoint = direction == AO2MOHalfRelayDirection::kAdjoint;
   context.MatchWords(std::array<std::uint64_t, 7>{
       relay.Descriptor().Identity(), generation, rows, width, ao_columns,
-      boundaries.size(), static_cast<std::uint64_t>(direction)});
+      boundaries.size(), as<std::uint64_t>(direction)});
   if (!boundaries.empty()) {
     context.Match(boundaries, 0x414f504e, 0);
   }
@@ -486,7 +485,7 @@ AO2MOHalfRelayReport AO2MOHalfRelay(
   // All throwing local work is coordinated before entering this catch. Close
   // explicitly on all ranks; no destructor may add a collective operation.
   try {
-    const auto ranks = static_cast<std::size_t>(context.Size());
+    const auto ranks = as<std::size_t>(context.Size());
     const auto panels = boundaries.empty()
                             ? ao_columns / width + (ao_columns % width != 0)
                             : boundaries.size() - 1;
@@ -504,9 +503,8 @@ AO2MOHalfRelayReport AO2MOHalfRelay(
       return std::array{first, count};
     };
     for (std::size_t round = 0; round < rounds; ++round) {
-      const auto slot = static_cast<std::size_t>(context.Rank()) * width;
-      const auto [begin, count] =
-          range(round, static_cast<std::size_t>(context.Rank()));
+      const auto slot = as<std::size_t>(context.Rank()) * width;
+      const auto [begin, count] = range(round, as<std::size_t>(context.Rank()));
       const NDArray<T, 2> valid(panel.Storage(), {rows, count},
                                 {panel.strides()[0], panel.strides()[1]},
                                 panel.Origin());
@@ -876,8 +874,8 @@ class AO2MOStreamWorkspace {
                 NDArray<const T, 2> block) {
               const auto width = layout_.relay.tile_shape[0];
               const auto global =
-                  (row / width * static_cast<std::size_t>(context_.Size()) +
-                   static_cast<std::size_t>(context_.Rank())) *
+                  (row / width * as<std::size_t>(context_.Size()) +
+                   as<std::size_t>(context_.Rank())) *
                       width +
                   row % width;
               if constexpr (request_count == 1) {
@@ -1116,7 +1114,7 @@ static T DistributedMOFieldsJvpInto(ExecutionContext& context, const auto& one,
           const auto bit = 1UZ << axis;
           const auto p0 = origin[axis] + ((mask & bit) ? occupied : 0);
           const auto p_extent = tile.shape()[axis];
-          const auto stride = static_cast<std::size_t>(tile.strides()[axis]);
+          const auto stride = as<std::size_t>(tile.strides()[axis]);
           const auto blocks = tile.Size() / (p_extent * stride);
           const auto saved = at[axis];
           for (std::size_t spin = 0; spin < domains.size(); ++spin) {
@@ -1295,8 +1293,7 @@ static void DistributedMOOrbitalGradient(
                 const auto flip = 1UZ << axis;
                 const bool is_virtual = (mask & flip) != 0;
                 const auto extent = bar.shape()[axis];
-                const auto stride =
-                    static_cast<std::size_t>(bar.strides()[axis]);
+                const auto stride = as<std::size_t>(bar.strides()[axis]);
                 const auto blocks = bar.Size() / (extent * stride);
                 const auto saved = at[axis];
                 const auto leg = [&](bool virtual_target) {

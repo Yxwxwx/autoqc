@@ -13,6 +13,7 @@
 
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
+#include "utils/cast.hpp"
 #include "utils/group_action.hpp"
 #include "utils/kramers.hpp"
 #include "utils/lapack.hpp"
@@ -193,7 +194,7 @@ void MonomialSALCInto(const MonomialGroupAction<Group>& action,
         CopyInto(vector, space.Column(q, accepted++));
         for (unsigned row = 0; row < d; ++row) {
           labels[column + row] = {Group::kConvention, copies, irrep,
-                                  static_cast<std::uint16_t>(row)};
+                                  as<std::uint16_t>(row)};
           for (std::uint16_t g = 0; g < Group::kOrder; ++g) {
             const C weight =
                 std::conj(C(Group::Representation(irrep, g)[row * d])) *
@@ -262,13 +263,13 @@ LapackWorkspaceSize SymmetryEighWorkspace(
 template <class T>
 NDArray<T, 2> SymmetryCopyBlock(NDArray<T, 2> matrix, std::size_t start,
                                 std::size_t count, unsigned dimension) {
-  const auto origin = ArrayAdd(static_cast<std::ptrdiff_t>(matrix.Origin()),
+  const auto origin = ArrayAdd(as<std::ptrdiff_t>(matrix.Origin()),
                                matrix.Offset(std::array{start, start}));
   return {matrix.Storage(),
           {count, count},
           {ArrayStrideProduct(dimension, matrix.strides()[0]),
            ArrayStrideProduct(dimension, matrix.strides()[1])},
-          static_cast<std::size_t>(origin),
+          as<std::size_t>(origin),
           matrix.IsConjugated()};
 }
 
@@ -321,11 +322,11 @@ int SymmetryEighCopiesInto(NDArray<const std::complex<double>, 2> matrix,
     }
     const auto count = (end - start) / d;
     const auto block = SymmetryCopyBlock(matrix, start, count, d);
-    const auto origin = ArrayAdd(static_cast<std::ptrdiff_t>(values.Origin()),
+    const auto origin = ArrayAdd(as<std::ptrdiff_t>(values.Origin()),
                                  values.Offset(std::array{start}));
     const NDArray<double, 1> block_values(
         values.Storage(), {count}, {ArrayStrideProduct(d, values.strides()[0])},
-        static_cast<std::size_t>(origin));
+        as<std::size_t>(origin));
     const auto block_vectors = SymmetryCopyBlock(vectors, start, count, d);
     const auto info = EighInto(block, block_values, block_vectors, workspace);
     if (info) {
@@ -606,7 +607,7 @@ SymmetryMetricReport SymmetryMetricInto(
       const auto factor = 1 / std::sqrt(eigenvalues[j]);
       for (unsigned row = 0; row < d; ++row) {
         output_labels[result.rank + row] = {Group::kConvention, kept, irrep,
-                                            static_cast<std::uint16_t>(row)};
+                                            as<std::uint16_t>(row)};
         for (std::size_t i = start; i < end; i += d) {
           candidate.At({i + row, result.rank + row}) =
               vectors.At({i, j}) * factor;

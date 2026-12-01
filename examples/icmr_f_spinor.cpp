@@ -28,6 +28,7 @@
 #include "scf/x2camf.hpp"
 #include "scf/x2chf.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/msg.hpp"
 #include "utils/parallel.hpp"
 
@@ -36,7 +37,7 @@ namespace autoqc {
 static int RunICMRFluorine(int argc, char** argv) {
   constexpr double kHartreeToCm1 = 219474.63136320;
   const bool mpi = argc > 1 && std::string_view(argv[argc - 1]) == "mpi";
-  const int n_args = argc - static_cast<int>(mpi);
+  const int n_args = argc - as<int>(mpi);
   const std::string_view mode = (n_args > 1) ? argv[1] : "small";
   const std::string_view stage = (n_args > 2) ? argv[2] : "pt2";
   const bool run_qd = (stage == "pt2" || stage == "mrci");

@@ -13,6 +13,7 @@
 
 #include "method.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 
 namespace autoqc {
 
@@ -28,10 +29,10 @@ template <class Irrep>
   requires(std::integral<Irrep> || std::is_enum_v<Irrep>)
 constexpr MCSCFRoot Root(Irrep irrep, std::size_t index,
                          std::optional<std::uint16_t> twice_spin = {}) {
-  const auto label = static_cast<std::uintmax_t>(irrep);
+  const auto label = as<std::uintmax_t>(irrep);
   ArrayRequire(label <= std::numeric_limits<std::uint16_t>::max(),
                ArrayErrorCode::kBounds);
-  return {static_cast<std::uint16_t>(label), index, twice_spin};
+  return {as<std::uint16_t>(label), index, twice_spin};
 }
 
 template <std::size_t n>
@@ -75,7 +76,7 @@ class MCSCFStates {
     for (auto i = 0UZ; i < n; ++i) {
       ArrayRequire(multiplicity[i] != 0, ArrayErrorCode::kShape);
       weights[i] = ratios_[i] / scale;
-      sum += weights[i] * static_cast<double>(multiplicity[i]);
+      sum += weights[i] * as<double>(multiplicity[i]);
     }
     for (auto& weight : weights) {
       weight /= sum;
@@ -113,7 +114,7 @@ constexpr auto States(Target... targets) {
     if constexpr (std::same_as<T, MCSCFRoot>) {
       roots[position] = target;
     } else {
-      const auto label = static_cast<std::uintmax_t>(target);
+      const auto label = as<std::uintmax_t>(target);
       auto index = 0UZ;
       for (auto i = 0UZ; i < position; ++i) {
         index += shorthand[i] && roots[i].irrep == label;

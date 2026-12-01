@@ -14,6 +14,7 @@
 #include <gtest/gtest.h>
 
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/eigensolver.hpp"
 #include "utils/msg.hpp"
 #include "utils/ndarray.hpp"
@@ -53,7 +54,7 @@ void CheckOrbitalChart(std::array<double, channels * 4> occupations,
   std::array<T, 6> coordinates{}, gradient{};
   std::array<T, 16> base{}, rotated{};
   for (std::size_t i = 0; i < kN; ++i) {
-    base[i * kN + i] = 1 / std::sqrt(1. + static_cast<double>(i));
+    base[i * kN + i] = 1 / std::sqrt(1. + as<double>(i));
   }
   const auto oracle_rotate = [&](const auto& x) {
     auto c = base;
@@ -90,11 +91,10 @@ void CheckOrbitalChart(std::array<double, channels * 4> occupations,
             d[ij] += c[i * kN + k] * occupations[h * kN + k] *
                      ArrayConjugate(c[j * kN + k]);
           }
-          hcore[ij] = (i == j ? static_cast<double>(i) - 2
-                              : .2 * static_cast<double>(i + j + h + 1));
+          hcore[ij] =
+              (i == j ? as<double>(i) - 2 : .2 * as<double>(i + j + h + 1));
           if constexpr (!std::is_same_v<T, double>) {
-            hcore[ij] +=
-                T(0, .1 * (static_cast<double>(i) - static_cast<double>(j)));
+            hcore[ij] += T(0, .1 * (as<double>(i) - as<double>(j)));
           }
         }
       }
@@ -104,7 +104,7 @@ void CheckOrbitalChart(std::array<double, channels * 4> occupations,
       for (std::size_t i = 0; i < kN; ++i) {
         for (std::size_t j = 0; j < kN; ++j) {
           const auto ij = h * 16 + i * kN + j;
-          const double factor = .07 * static_cast<double>((i + 1) * (j + 1));
+          const double factor = .07 * as<double>((i + 1) * (j + 1));
           f[ij] = hcore[ij] + factor * d[ij];
           if constexpr (channels == 2) {
             f[ij] += .3 * factor * d[(1 - h) * 16 + i * kN + j];
@@ -136,10 +136,9 @@ void CheckOrbitalChart(std::array<double, channels * 4> occupations,
   const auto allocations = budget.Stats().allocations;
   for (double amplitude : {0., 1e-10, .31}) {
     for (std::size_t k = 0; k < count; ++k) {
-      coordinates[k] = amplitude * std::sin(static_cast<double>(k + 1));
+      coordinates[k] = amplitude * std::sin(as<double>(k + 1));
       if constexpr (!std::is_same_v<T, double>) {
-        coordinates[k] +=
-            T(0, amplitude * std::cos(static_cast<double>(k + 2)));
+        coordinates[k] += T(0, amplitude * std::cos(as<double>(k + 2)));
       }
     }
     const NDArray<const T, 1> x(std::span(coordinates).first(count), {count});
@@ -158,8 +157,8 @@ void CheckOrbitalChart(std::array<double, channels * 4> occupations,
       for (std::size_t q = 0; q < kN; ++q) {
         T metric{};
         for (std::size_t i = 0; i < kN; ++i) {
-          metric += ArrayConjugate(rotated[i * kN + p]) *
-                    (1 + static_cast<double>(i)) * rotated[i * kN + q];
+          metric += ArrayConjugate(rotated[i * kN + p]) * (1 + as<double>(i)) *
+                    rotated[i * kN + q];
         }
         EXPECT_NEAR(std::abs(metric - T(p == q ? 1 : 0)), 0, 2e-12);
       }
@@ -238,7 +237,7 @@ void CheckOrbitalChart(std::array<double, channels * 4> occupations,
               }
               mo_response[h * 16 + p * kN + q] +=
                   ArrayConjugate(base[i * kN + p]) *
-                  (.07 * static_cast<double>((i + 1) * (j + 1))) * response *
+                  (.07 * as<double>((i + 1) * (j + 1))) * response *
                   base[j * kN + q];
             }
           }
@@ -260,11 +259,11 @@ void CheckOrbitalChart(std::array<double, channels * 4> occupations,
   };
   std::array<T, 6> v{}, hv{}, u{}, hu{};
   for (std::size_t k = 0; k < count; ++k) {
-    v[k] = .3 * std::sin(static_cast<double>(k + 1));
-    u[k] = .4 * std::cos(static_cast<double>(k + 1));
+    v[k] = .3 * std::sin(as<double>(k + 1));
+    u[k] = .4 * std::cos(as<double>(k + 1));
     if constexpr (!std::is_same_v<T, double>) {
-      v[k] += T(0, .2 * std::cos(static_cast<double>(k + 2)));
-      u[k] += T(0, .3 * std::sin(static_cast<double>(k + 2)));
+      v[k] += T(0, .2 * std::cos(as<double>(k + 2)));
+      u[k] += T(0, .3 * std::sin(as<double>(k + 2)));
     }
   }
   const auto run = [&](const auto& x, auto& y) {
@@ -525,8 +524,8 @@ static void CheckCoefficientPullback(
     const auto oracle = [&](const auto& raw) {
       auto c = base_dense;
       for (std::size_t k = 0; k < count; ++k) {
-        const auto index = static_cast<std::size_t>(
-            static_cast<std::ptrdiff_t>(origin) + stride * std::ptrdiff_t(k));
+        const auto index = as<std::size_t>(as<std::ptrdiff_t>(origin) +
+                                           stride * std::ptrdiff_t(k));
         const T z = kConjugate ? conjugate(raw[index]) : raw[index];
         const double radius = std::abs(z);
         const T b = (radius == 0 ? 1. : std::sin(radius) / radius) * z;
@@ -583,8 +582,8 @@ static void CheckCoefficientPullback(
         return product;
       };
       for (std::size_t k = 0; k < count; ++k) {
-        const auto index = static_cast<std::size_t>(
-            static_cast<std::ptrdiff_t>(origin) + stride * std::ptrdiff_t(k));
+        const auto index = as<std::size_t>(as<std::ptrdiff_t>(origin) +
+                                           stride * std::ptrdiff_t(k));
         const T z = kConjugate ? conjugate(point[index]) : point[index];
         const T u =
             index == address ? (kConjugate ? conjugate(unit) : unit) : T{};
@@ -961,8 +960,8 @@ void CheckKramersChart(std::array<double, n> occupations,
   for (std::size_t i = 0; i < n / 2; ++i) {
     order[i] = 2 * i + 1;
     order[n / 2 + i] = 2 * i;
-    base[(2 * i + 1) * n + 2 * i] = 1 / std::sqrt(1. + static_cast<double>(i));
-    base[(2 * i) * n + 2 * i + 1] = 1 / std::sqrt(1. + static_cast<double>(i));
+    base[(2 * i + 1) * n + 2 * i] = 1 / std::sqrt(1. + as<double>(i));
+    base[(2 * i) * n + 2 * i + 1] = 1 / std::sqrt(1. + as<double>(i));
   }
   const auto multiply = [](const Matrix& a, const Matrix& b) {
     Matrix c{};
@@ -1008,8 +1007,8 @@ void CheckKramersChart(std::array<double, n> occupations,
           const auto z = x[k];
           const auto r = std::abs(z);
           const auto b = (r == 0 ? 1. : std::sin(r) / r) * z;
-          const auto first_q = q + static_cast<std::size_t>(kind);
-          const auto second_q = q + 1 - static_cast<std::size_t>(kind);
+          const auto first_q = q + as<std::size_t>(kind);
+          const auto second_q = q + 1 - as<std::size_t>(kind);
           u[p * n + p] = u[(p + 1) * n + p + 1] = std::cos(r);
           u[q * n + q] = u[(q + 1) * n + q + 1] = std::cos(r);
           u[first_q * n + p] = b;
@@ -1037,9 +1036,8 @@ void CheckKramersChart(std::array<double, n> occupations,
     double value = 0;
     for (std::size_t i = 0; i < n; ++i) {
       for (std::size_t j = 0; j < n; ++j) {
-        const C h(i == j ? static_cast<double>(i) - 2
-                         : .13 * static_cast<double>(i + j + 1),
-                  .07 * (static_cast<double>(i) - static_cast<double>(j)));
+        const C h(i == j ? as<double>(i) - 2 : .13 * as<double>(i + j + 1),
+                  .07 * (as<double>(i) - as<double>(j)));
         f[i * n + j] = h + .37 * d[i * n + j];
         value += std::real((h + .185 * d[i * n + j]) * d[j * n + i]);
       }
@@ -1074,8 +1072,8 @@ void CheckKramersChart(std::array<double, n> occupations,
   double gradient_abs = 0, gradient_err = 0, gradient_norm = 0;
   for (double amplitude : {0., 1e-10, .16}) {
     for (std::size_t k = 0; k < count; ++k) {
-      x[k] = amplitude * C(std::sin(static_cast<double>(k + 1)),
-                           std::cos(static_cast<double>(k + 2)));
+      x[k] = amplitude *
+             C(std::sin(as<double>(k + 1)), std::cos(as<double>(k + 2)));
     }
     Matrix rotated{};
     chart.RotateInto(NDArray<const C, 2>(base, {n, n}), input(x),
@@ -1089,8 +1087,8 @@ void CheckKramersChart(std::array<double, n> occupations,
         C metric{};
         for (std::size_t i = 0; i < n; ++i) {
           const auto pair = i / 2;
-          metric += std::conj(rotated[i * n + p]) *
-                    (1 + static_cast<double>(pair)) * rotated[i * n + q];
+          metric += std::conj(rotated[i * n + p]) * (1 + as<double>(pair)) *
+                    rotated[i * n + q];
         }
         EXPECT_NEAR(std::abs(metric - C(p == q ? 1 : 0)), 0, 1e-12);
       }
@@ -1129,10 +1127,10 @@ void CheckKramersChart(std::array<double, n> occupations,
   Matrix f0{};
   (void)energy(x, &f0);
   for (std::size_t k = 0; k < count; ++k) {
-    v[k] = C(.31 * std::sin(static_cast<double>(k + 1)),
-             .23 * std::cos(static_cast<double>(k + 2)));
-    u[k] = C(.19 * std::cos(static_cast<double>(k + 1)),
-             .41 * std::sin(static_cast<double>(k + 2)));
+    v[k] =
+        C(.31 * std::sin(as<double>(k + 1)), .23 * std::cos(as<double>(k + 2)));
+    u[k] =
+        C(.19 * std::cos(as<double>(k + 1)), .41 * std::sin(as<double>(k + 2)));
   }
   const auto apply = [&](const auto& direction, auto& result) {
     Matrix dm{}, generator{};

@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/solver.hpp"
 
@@ -23,7 +24,7 @@ void CheckRestartedEigen() {
   NDArraySpace<T> space(kN);
   std::array<T, kN * kN> matrix{};
   for (std::size_t i = 0; i < kN; ++i) {
-    matrix[kN * i + i] = T(2. + .1 * static_cast<double>(i));
+    matrix[kN * i + i] = T(2. + .1 * as<double>(i));
     if (i + 1 < kN) {
       T off(-.6);
       if constexpr (!std::same_as<T, double>) {
@@ -60,11 +61,11 @@ void CheckRestartedEigen() {
   std::array<T, 2UZ * kN> initial_raw{}, output_raw{};
   auto initial = space.Bind(initial_raw, 2), output = space.Bind(output_raw, 2);
   for (std::size_t i = 0; i < kN; ++i) {
-    initial.At({i, 0}) = T(std::cos(1.3 * static_cast<double>(i + 1)));
-    initial.At({i, 1}) = T(std::sin(.7 * static_cast<double>(i + 1)));
+    initial.At({i, 0}) = T(std::cos(1.3 * as<double>(i + 1)));
+    initial.At({i, 1}) = T(std::sin(.7 * as<double>(i + 1)));
     if constexpr (!std::same_as<T, double>) {
-      initial.At({i, 0}) += T{0, std::sin(static_cast<double>(i * i + 1))};
-      initial.At({i, 1}) += T{0, std::cos(static_cast<double>(i + 2))};
+      initial.At({i, 0}) += T{0, std::sin(as<double>(i * i + 1))};
+      initial.At({i, 1}) += T{0, std::cos(as<double>(i + 2))};
     }
   }
   EigenSolverOptions options;

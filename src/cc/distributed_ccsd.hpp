@@ -20,6 +20,7 @@
 #include "cc/kernels.hpp"
 #include "method.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/ga_solver.hpp"
 #include "utils/memory_plan.hpp"
 #include "wick/distributed.hpp"
@@ -431,8 +432,7 @@ static void DistributedCollinearCCSDOrbitalGradient(
                 const auto flip = 1UZ << axis;
                 const bool virtual_axis = (mask & flip) != 0;
                 const auto extent = bar.shape()[axis];
-                const auto stride =
-                    static_cast<std::size_t>(bar.strides()[axis]);
+                const auto stride = as<std::size_t>(bar.strides()[axis]);
                 const auto blocks = bar.Size() / (extent * stride);
                 const auto saved = at[axis];
                 const auto sector = [&](std::size_t i) {
@@ -573,7 +573,7 @@ static void ProjectCCSDDoubles(GlobalArrayView<const T, 4> source,
     const auto lease = source.LocalTile(tile);
     const auto local = lease.View();
     const auto offset =
-        static_cast<std::size_t>(local.data() - array.LocalStorage().data());
+        as<std::size_t>(local.data() - array.LocalStorage().data());
     const NDArray<T, 4> output(projected.subspan(offset, local.Size()),
                                array.TileShape(tile));
     const auto coords = array.Coordinates(tile);
@@ -648,7 +648,7 @@ class DistributedCCSDResult {
   }
   T CorrelationEnergy() const {
     if constexpr (std::is_arithmetic_v<T>) {
-      return static_cast<T>(report_.correlation_energy);
+      return as<T>(report_.correlation_energy);
     } else {
       return T(report_.correlation_energy, report_.imaginary_energy);
     }
@@ -861,9 +861,9 @@ class DistributedCCSDResult {
         std::bit_cast<std::uint64_t>(options.mixing.damping),
         std::bit_cast<std::uint64_t>(options.mixing.rank_cutoff),
         std::bit_cast<std::uint64_t>(options.mixing.coefficient_limit),
-        static_cast<std::uint64_t>(execution.max_threads),
-        static_cast<std::uint64_t>(execution.threading),
-        static_cast<std::uint64_t>(options.mixing.execution.max_threads),
+        as<std::uint64_t>(execution.max_threads),
+        as<std::uint64_t>(execution.threading),
+        as<std::uint64_t>(options.mixing.execution.max_threads),
         options.mixing.profile, restoring});
   }
 
@@ -1175,8 +1175,7 @@ class DistributedCCSDResult {
         source.ReadTileInto(from, buffer);
         integrals = NDArray<const T, rank>(buffer, input.TileShape(from));
       }
-      const auto start =
-          static_cast<std::size_t>(values.data() - amplitudes.data());
+      const auto start = as<std::size_t>(values.data() - amplitudes.data());
       for (std::size_t p = 0; p < values.Size(); ++p) {
         std::array<std::size_t, rank> index{};
         auto entry = p;

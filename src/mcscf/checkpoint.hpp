@@ -1,6 +1,8 @@
 #ifndef AUTOQC_MCSCF_CHECKPOINT_HPP
 #define AUTOQC_MCSCF_CHECKPOINT_HPP
 
+#include "utils/cast.hpp"
+
 #if defined(AUTOQC_USE_HDF5)
 #include <algorithm>
 #include <array>
@@ -131,8 +133,8 @@ auto MCSCFCheckpointHeader(const Result& result) {
       result.closed,
       result.frozen,
       result.active_electrons,
-      static_cast<std::uint64_t>(result.active_backend),
-      static_cast<std::uint64_t>(result.integral_backend),
+      as<std::uint64_t>(result.active_backend),
+      as<std::uint64_t>(result.integral_backend),
       std::bit_cast<std::uint64_t>(result.light_speed)};
 }
 
@@ -326,7 +328,7 @@ ScratchPath SaveMCSCFCheckpoint(ScratchSession& session,
         output.close();
         ArrayRequire(bool(output), ArrayErrorCode::kBackend);
         mps.open(spool->Path(), std::ios::binary | std::ios::ate);
-        const auto bytes = static_cast<std::streamoff>(mps.tellg());
+        const auto bytes = as<std::streamoff>(mps.tellg());
         ArrayRequire(bytes > 0 && std::in_range<std::size_t>(bytes),
                      ArrayErrorCode::kBackend);
         mps_bytes = static_cast<std::size_t>(bytes);

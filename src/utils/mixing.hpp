@@ -16,6 +16,7 @@
 
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
+#include "utils/cast.hpp"
 #include "utils/lapack.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
@@ -81,7 +82,7 @@ class MixingWorkspacePlan {
     if constexpr (std::same_as<Scalar, double> &&
                   std::same_as<typename ErrorSpace::StorageScalar, double> &&
                   requires { errors.Context(); }) {
-      const auto ranks = static_cast<std::size_t>(errors.Context().Size());
+      const auto ranks = as<std::size_t>(errors.Context().Size());
       if (full_fit && resident == h && ranks > 1 && ranks <= h) {
         lapack.scalar =
             std::max(lapack.scalar, DistributedMixingFactorElements(h, ranks));
@@ -351,9 +352,8 @@ static void FoldMixingRows(std::span<double> factor, std::span<double> work,
   }
   auto tau = work.subspan(count, n);
   auto scratch = work.subspan(count + n, n);
-  ArrayRequire(LapackQr(static_cast<int>(rows), static_cast<int>(n),
-                        matrix.data(), tau.data(), scratch.data(),
-                        static_cast<int>(scratch.size())) == 0,
+  ArrayRequire(LapackQr(as<int>(rows), as<int>(n), matrix.data(), tau.data(),
+                        scratch.data(), as<int>(scratch.size())) == 0,
                ArrayErrorCode::kNumeric);
   std::ranges::fill(factor, 0.);
   for (std::size_t c = 0; c < n; ++c) {
@@ -397,13 +397,13 @@ static MixingReport SolveMixingFactorsInto(
           if (ls.info || !ls.rank) {
             std::ranges::fill(gamma.first(columns), Scalar{});
           }
-          status[0] = Scalar(static_cast<double>(ls.info));
-          status[1] = Scalar(static_cast<double>(ls.rank));
+          status[0] = Scalar(as<double>(ls.info));
+          status[1] = Scalar(as<double>(ls.rank));
         }
       });
       context.Broadcast(payload, 0);
-      ls = {static_cast<int>(std::real(status[0])),
-            static_cast<std::size_t>(std::real(status[1]))};
+      ls = {as<int>(std::real(status[0])),
+            as<std::size_t>(std::real(status[1]))};
     } else {
       ls = fit_small();
     }
@@ -479,7 +479,7 @@ static MixingReport FitMixingMatrixInto(Workspace& workspace,
                    space.Dotc(space.Column(fit, i), latest);
   }
   auto active_r = NDArray<Scalar, 2>(r.Storage(), {qr.rank, columns},
-                                     {1, static_cast<std::ptrdiff_t>(columns)});
+                                     {1, as<std::ptrdiff_t>(columns)});
   return SolveMixingFactorsInto(workspace, active_r, projected, report,
                                 options);
 }
@@ -496,10 +496,10 @@ static MixingReport FitDistributedDIISInto(Workspace& workspace,
   const auto n = history.size, columns = n - 1;
   const auto square = ArrayMultiply(n, n);
   auto backing = workspace.Lapack().scalar;
-  const auto ranks = static_cast<std::size_t>(context.Size());
+  const auto ranks = as<std::size_t>(context.Size());
   auto factors = backing.first(ArrayMultiply(ranks, square));
-  auto local = factors.subspan(
-      static_cast<std::size_t>(context.Rank()) * square, square);
+  auto local =
+      factors.subspan(as<std::size_t>(context.Rank()) * square, square);
   auto merged = backing.subspan(factors.size(), square);
   auto work = backing.subspan(factors.size() + square);
   MixingReport report;
@@ -521,10 +521,9 @@ static MixingReport FitDistributedDIISInto(Workspace& workspace,
           std::ranges::all_of(fit.Storage().first(rows * n),
                               [](double x) { return std::isfinite(x); }),
           ArrayErrorCode::kNumeric);
-      ArrayRequire(
-          LapackQr(static_cast<int>(rows), static_cast<int>(n), fit.data(),
-                   work.data(), work.data() + n, static_cast<int>(n)) == 0,
-          ArrayErrorCode::kNumeric);
+      ArrayRequire(LapackQr(as<int>(rows), as<int>(n), fit.data(), work.data(),
+                            work.data() + n, as<int>(n)) == 0,
+                   ArrayErrorCode::kNumeric);
       for (std::size_t c = 0; c < n; ++c) {
         std::ranges::copy_n(fit.data() + c * rows, std::min(rows, c + 1),
                             local.begin() + c * n);
@@ -601,7 +600,7 @@ MixingReport FitMixingDifferencesInto(Workspace& workspace,
                 std::same_as<decltype(fit), NDArray<double, 2>> &&
                 requires { space.Context(); }) {
     const auto n = history.size;
-    const auto processes = static_cast<std::size_t>(space.Context().Size());
+    const auto processes = as<std::size_t>(space.Context().Size());
     // One compact factor per rank replaces the per-column reductions.
     if (!consecutive && processes > 1 && processes <= n &&
         workspace.Lapack().scalar.size() >=
@@ -915,7 +914,7 @@ inline SimplexReport NativeSimplexInto(NDArray<const double, 1> linear,
       }
     }
     const auto margin = 64 * std::numeric_limits<double>::epsilon() *
-                        static_cast<long double>(n) * scale;
+                        as<long double>(n) * scale;
     convex =
         std::isfinite(scale) && quadratic.At({i, i}) - shift - radius > margin;
   }
@@ -925,16 +924,16 @@ inline SimplexReport NativeSimplexInto(NDArray<const double, 1> linear,
     long double value = 0;
     for (std::size_t i = 0; i < n; ++i) {
       const long double shifted =
-          static_cast<long double>(linear.At({i})) - linear.At({0});
+          as<long double>(linear.At({i})) - linear.At({0});
       long double g = shifted;
       for (std::size_t j = 0; j < n; ++j) {
         g += (.5L * quadratic.At({i, j}) + .5L * quadratic.At({j, i})) * c[j];
       }
-      gradient[i] = static_cast<double>(g);
+      gradient[i] = as<double>(g);
       value += .5L * c[i] * (g + shifted);
       ArrayRequire(std::isfinite(gradient[i]), ArrayErrorCode::kNumeric);
     }
-    const auto result = static_cast<double>(value);
+    const auto result = as<double>(value);
     ArrayRequire(std::isfinite(result), ArrayErrorCode::kNumeric);
     return result;
   };
@@ -945,9 +944,9 @@ inline SimplexReport NativeSimplexInto(NDArray<const double, 1> linear,
   std::size_t vertex = 0;
   for (std::size_t i = 0; i < n; ++i) {
     const long double shifted =
-        static_cast<long double>(linear.At({i})) - linear.At({0});
+        as<long double>(linear.At({i})) - linear.At({0});
     const auto value =
-        static_cast<double>(.5L * ((shifted + quadratic.At({i, i})) + shifted));
+        as<double>(.5L * ((shifted + quadratic.At({i, i})) + shifted));
     ArrayRequire(std::isfinite(value), ArrayErrorCode::kNumeric);
     if (value < vertex_value) {
       vertex_value = value;
@@ -956,7 +955,7 @@ inline SimplexReport NativeSimplexInto(NDArray<const double, 1> linear,
   }
   report.value = std::numeric_limits<double>::infinity();
   for (std::size_t start = 0; start <= n; ++start) {
-    std::ranges::fill(current, start == n ? 1. / static_cast<double>(n) : 0.);
+    std::ranges::fill(current, start == n ? 1. / as<double>(n) : 0.);
     if (start < n) {
       current[start] = 1.;
     }
@@ -1209,13 +1208,13 @@ SimplexReport EnergyDIISInto(MixingWorkspace<S, E>& workspace,
         feasible = feasible && std::isfinite(c) && c >= 0 && c <= 1;
         sum += c;
         const long double shifted =
-            static_cast<long double>(linear.At({i})) - linear.At({0});
+            as<long double>(linear.At({i})) - linear.At({0});
         long double g = shifted;
         for (std::size_t j = 0; j < n; ++j) {
           g += (.5L * quadratic.At({i, j}) + .5L * quadratic.At({j, i})) *
                coefficients.At({j});
         }
-        gradient[i] = static_cast<double>(g);
+        gradient[i] = as<double>(g);
         feasible = feasible && std::isfinite(gradient[i]);
         value += .5L * c * (g + shifted);
         vertex = std::min(vertex, shifted + .5L * quadratic.At({i, i}));
@@ -1226,7 +1225,7 @@ SimplexReport EnergyDIISInto(MixingWorkspace<S, E>& workspace,
           report.kkt_gap = std::max(report.kkt_gap, gradient[i] - least);
         }
       }
-      report.value = static_cast<double>(value + linear.At({0}));
+      report.value = as<double>(value + linear.At({0}));
       accepted = feasible && std::abs(sum - 1) <= 1e-12L &&
                  std::isfinite(report.value) && value <= vertex &&
                  report.kkt_gap <= options.gradient_tolerance;

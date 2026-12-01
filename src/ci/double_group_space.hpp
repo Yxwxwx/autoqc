@@ -20,6 +20,7 @@
 #include "ci/space.hpp"
 #include "method.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/double_group.hpp"
 #include "utils/group_action.hpp"
 #include "utils/solver.hpp"
@@ -276,7 +277,7 @@ struct CIDeterminantOrbitIndex {
   }
   std::size_t Select(std::size_t row) const {
     const auto bound = std::ranges::upper_bound(prefix.Span(), row);
-    const auto i = static_cast<std::size_t>(bound - prefix.Span().begin()) - 1;
+    const auto i = as<std::size_t>(bound - prefix.Span().begin()) - 1;
     auto word = leaders.Data()[i];
     for (auto skip = row - prefix.Data()[i]; skip; --skip) {
       word &= word - 1;
@@ -497,7 +498,7 @@ class CIDoubleGroupDeterminantSpace {
         if (count == occupied.size()) {
           return {};
         }
-        const auto p = static_cast<unsigned>(std::countr_zero(single));
+        const auto p = as<unsigned>(std::countr_zero(single));
         occupied[count++] = w * kBits + p + ((bits[w] >> p & 1) == 0);
         single &= single - 1;
       }

@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/ga.hpp"
 #include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
@@ -71,8 +72,7 @@ class GlobalArraySpace {
   static std::size_t LayoutBytes(const ExecutionContext& context,
                                  std::size_t dimension) {
     return ArrayMultiply(
-        ArraySizeAdd(
-            std::min(dimension, static_cast<std::size_t>(context.Size())), 1),
+        ArraySizeAdd(std::min(dimension, as<std::size_t>(context.Size())), 1),
         sizeof(std::size_t));
   }
 
@@ -95,7 +95,7 @@ class GlobalArraySpace {
     return local_.Dimension();
   }
   std::size_t LocalBegin() const {
-    const auto rank = static_cast<std::size_t>(context_.Rank());
+    const auto rank = as<std::size_t>(context_.Rank());
     return boundaries_.Span()[std::min(rank, boundaries_.Size() - 1)];
   }
   std::size_t StorageElements(std::size_t columns) const {
@@ -455,7 +455,7 @@ class GlobalArraySpace {
   template <class F>
   static void ForNormComponents(NDArray<const T, 1> column, F&& take) {
     for (std::size_t i = 0; i < column.Size(); ++i) {
-      const auto value = column.Read(static_cast<std::ptrdiff_t>(i));
+      const auto value = column.Read(as<std::ptrdiff_t>(i));
       take(std::abs(std::real(value)));
       if constexpr (!std::is_same_v<T, double>) {
         take(std::abs(std::imag(value)));
@@ -474,8 +474,8 @@ class GlobalArraySpace {
                             std::size_t limit) {
     MatchSolver(std::array<std::uint64_t, 2>{dimension_, ArrayMpiTypeTag<T>()});
     MatchSolver(basis_identity);
-    const auto ranks = static_cast<std::size_t>(context_.Size());
-    const auto rank = static_cast<std::size_t>(context_.Rank());
+    const auto ranks = as<std::size_t>(context_.Size());
+    const auto rank = as<std::size_t>(context_.Rank());
     const auto quotient = dimension_ / ranks, remainder = dimension_ % ranks;
     LocalPhase([&] {
       const auto bytes = LayoutBytes(context_, dimension_);

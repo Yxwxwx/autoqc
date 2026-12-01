@@ -50,6 +50,7 @@
 #include "scf/x2c.hpp"
 #include "scf/x2chf.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/double_group.hpp"
 #include "utils/msg.hpp"
 #include "utils/ndarray.hpp"
@@ -606,10 +607,9 @@ void CheckAdaptedNativeSpinorSCF() {
     auto displacement =
         AllocateSolverBuffer<C>(budget.GetAllocator(), trial.Coordinates());
     for (std::size_t i = 0; i < trial.Coordinates(); ++i) {
-      displacement.Span()[i] = C(
-          .03 * std::sin(static_cast<double>(i + 1)),
-          Chart::kRealCoordinates ? 0
-                                  : .02 * std::cos(static_cast<double>(i + 1)));
+      displacement.Span()[i] =
+          C(.03 * std::sin(as<double>(i + 1)),
+            Chart::kRealCoordinates ? 0 : .02 * std::cos(as<double>(i + 1)));
     }
     std::array<C, n * n> displaced{}, weighted{}, effective{};
     trial.RotateInto(
@@ -668,10 +668,9 @@ void CheckAdaptedNativeSpinorSCF() {
     const auto pairs = full_response.Chart(0).Pairs();
     for (std::size_t k = 0; k < nr; ++k) {
       ASSERT_EQ(reduced_chart.RotationMembers(k), 2U);
-      rv.Span()[k] = C(.1 * std::sin(static_cast<double>(k + 1)),
-                       Chart::kRealCoordinates
-                           ? 0
-                           : .07 * std::cos(static_cast<double>(k + 1)));
+      rv.Span()[k] =
+          C(.1 * std::sin(as<double>(k + 1)),
+            Chart::kRealCoordinates ? 0 : .07 * std::cos(as<double>(k + 1)));
       for (std::size_t row = 0; row < 2; ++row) {
         const auto pair = reduced_chart.RotationPair(k, row);
         const auto pos = std::lower_bound(pairs.begin(), pairs.end(), pair);
@@ -849,7 +848,7 @@ using LegacySMHSignature = SMHMicroReport (
     SCFStateView<std::complex<double>>, std::span<const std::complex<double>>,
     std::span<const std::complex<double>>, void (*&&)(), std::nullptr_t&&);
 static_assert(requires {
-  static_cast<LegacySMHSignature>(
+  as<LegacySMHSignature>(
       &SMHMicroWorkspace<std::complex<double>>::template RefineInto<
           void (*)()>);
 });

@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "wick/wick.hpp"
 
 namespace autoqc {
@@ -174,7 +175,7 @@ inline TensorEquationTerm WickNormalizeEquationTerm(
     const auto at = std::ranges::lower_bound(indices, index);
     ArrayRequire(at != indices.end() && *at == index,
                  ArrayErrorCode::kExpression);
-    return static_cast<std::size_t>(at - indices.begin());
+    return as<std::size_t>(at - indices.begin());
   };
   std::pmr::vector<std::size_t> parents(indices.size(), resource);
   std::iota(parents.begin(), parents.end(), 0);
@@ -186,9 +187,8 @@ inline TensorEquationTerm WickNormalizeEquationTerm(
   };
   const auto priority = [&](std::size_t at) {
     const auto free = std::ranges::find(output, indices[at]);
-    return free != output.end()
-               ? static_cast<std::size_t>(free - output.begin())
-               : ArraySizeAdd(output.size(), at);
+    return free != output.end() ? as<std::size_t>(free - output.begin())
+                                : ArraySizeAdd(output.size(), at);
   };
   for (const auto& delta : term.deltas) {
     auto a = root(position(delta.lhs)), b = root(position(delta.rhs));

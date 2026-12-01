@@ -14,6 +14,7 @@
 
 #include "ao2mo/kernels.hpp"
 #include "utils/autodiff.hpp"
+#include "utils/cast.hpp"
 #include "utils/symmetry.hpp"
 
 namespace autoqc {
@@ -23,7 +24,7 @@ TensorMemoryPlan<T, 3> AO2MOSymmetricKetVjpWorkspace(std::size_t nao,
                                                      std::size_t nr,
                                                      std::size_t ns) {
   constexpr auto limit = std::numeric_limits<int>::max();
-  ArrayRequire(std::max({nao, nr, ns}) <= static_cast<std::size_t>(limit),
+  ArrayRequire(std::max({nao, nr, ns}) <= as<std::size_t>(limit),
                ArrayErrorCode::kOverflow);
   TensorMemoryPlan<T, 3> memory;
   if (nao != 0 && nr != 0 && ns != 0) {
@@ -248,8 +249,7 @@ static auto AO2MOQuarterMatrix(std::span<const T> values,
                                const std::array<std::size_t, 4>& shape) {
   const auto rows = ArrayProduct(std::span(shape).subspan(1));
   return NDArray<const T, 2>(values.first(ArrayProduct(shape)),
-                             {rows, shape[0]},
-                             {1, static_cast<std::ptrdiff_t>(rows)});
+                             {rows, shape[0]}, {1, as<std::ptrdiff_t>(rows)});
 }
 
 template <AO2MOScalar A, AO2MOScalar T, std::size_t slots>
@@ -455,8 +455,7 @@ void AO2MOVjpInto(NDArray<const A, 4> source,
           value = ArrayConjugate(value);
         }
         const auto offset = layout.Offset(std::array{i, selection.columns[j]});
-        adjoints[step][static_cast<std::ptrdiff_t>(layout.Origin()) + offset] +=
-            value;
+        adjoints[step][as<std::ptrdiff_t>(layout.Origin()) + offset] += value;
       }
     }
     seed = input_adjoint;
@@ -464,7 +463,7 @@ void AO2MOVjpInto(NDArray<const A, 4> source,
   for (std::size_t i = 0; !source_adjoint.empty() && i < source.Size(); ++i) {
     auto value = source.IsConjugated() ? ArrayConjugate(seed[i]) : seed[i];
     const auto at =
-        static_cast<std::ptrdiff_t>(source.Origin()) + source.LinearOffset(i);
+        as<std::ptrdiff_t>(source.Origin()) + source.LinearOffset(i);
     if constexpr (std::same_as<A, T>) {
       source_adjoint[at] += value;
     } else {
@@ -603,8 +602,7 @@ void AO2MOVjpJvpInto(NDArray<const A, 4> source,
           value = ArrayConjugate(value);
         }
         const auto offset = layout.Offset(std::array{i, selection.columns[j]});
-        adjoints[step][static_cast<std::ptrdiff_t>(layout.Origin()) + offset] +=
-            value;
+        adjoints[step][as<std::ptrdiff_t>(layout.Origin()) + offset] += value;
       }
     }
     seed = ga;
@@ -614,7 +612,7 @@ void AO2MOVjpJvpInto(NDArray<const A, 4> source,
     auto value = source.IsConjugated() ? ArrayConjugate(seed_direction[i])
                                        : seed_direction[i];
     const auto at =
-        static_cast<std::ptrdiff_t>(source.Origin()) + source.LinearOffset(i);
+        as<std::ptrdiff_t>(source.Origin()) + source.LinearOffset(i);
     if constexpr (std::same_as<A, T>) {
       source_adjoint[at] += value;
     } else {

@@ -14,6 +14,7 @@
 #include <utility>
 
 #include "ao2mo/response.hpp"
+#include "utils/cast.hpp"
 #include "utils/memory_plan.hpp"
 #include "wick/integrals.hpp"
 #include "wick/orbital_kernels.hpp"
@@ -58,7 +59,7 @@ class CorrelatedOrbitalWorkspace {
         execution_(execution),
         rank_(reference_.SCF().Report().rank),
         matrix_shape_{rank_, rank_},
-        matrix_strides_{static_cast<std::ptrdiff_t>(rank_), 1},
+        matrix_strides_{as<std::ptrdiff_t>(rank_), 1},
         tensor_shape_{rank_, rank_, rank_, rank_},
         occupation_shape_{rank_} {
     reference_.Validate();
@@ -778,7 +779,7 @@ void CorrelatedOrbitalFieldsInto(
                          int sign) {
     const auto index = view.data() - fields.data() + view.Offset(at);
     ArrayRequire(!view.IsConjugated() && index >= 0 &&
-                     static_cast<std::size_t>(index) < fields.size(),
+                     as<std::size_t>(index) < fields.size(),
                  ArrayErrorCode::kLayout);
     if constexpr (reverse) {
       fields[index] += T(sign) * packed[target];

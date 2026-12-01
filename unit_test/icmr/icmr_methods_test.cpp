@@ -28,6 +28,7 @@
 #include "scf/symmetry.hpp"
 #include "scf/x2c.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/msg.hpp"
 #include "utils/parallel.hpp"
 
@@ -378,8 +379,7 @@ TEST(ICMRMethods, ScalarAllMethodsMatchHilbertOracleAndRotationInvariance) {
       const std::array ba{wa}, bb{wb};
       const auto ia = up.RankOccupation(ba);
       const auto ib = dn.RankOccupation(bb);
-      out[ia * nb + ib] =
-          static_cast<double>(sign) * full_vec[sys.cas_det_indices[idx]];
+      out[ia * nb + ib] = as<double>(sign) * full_vec[sys.cas_det_indices[idx]];
     }
     return out;
   };

@@ -20,6 +20,7 @@
 #include "ic/reference.hpp"
 #include "ic/spaces.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
@@ -87,27 +88,27 @@ constexpr std::size_t ICChannelCount() noexcept {
 template <LapackScalar T>
 constexpr ICSector ICClassSector(std::size_t cls) noexcept {
   if constexpr (std::same_as<T, double>) {
-    return ICScalarFamilySector(static_cast<ICScalarFamily>(cls));
+    return ICScalarFamilySector(as<ICScalarFamily>(cls));
   } else {
-    return static_cast<ICSector>(cls);
+    return as<ICSector>(cls);
   }
 }
 
 template <LapackScalar T>
 constexpr std::string_view ICClassName(std::size_t cls) noexcept {
   if constexpr (std::same_as<T, double>) {
-    return ICScalarFamilyName(static_cast<ICScalarFamily>(cls));
+    return ICScalarFamilyName(as<ICScalarFamily>(cls));
   } else {
-    return ICSectorName(static_cast<ICSector>(cls));
+    return ICSectorName(as<ICSector>(cls));
   }
 }
 
 template <LapackScalar T>
 constexpr std::size_t ICClassActiveDim(std::size_t cls, std::size_t n_a) {
   if constexpr (std::same_as<T, double>) {
-    return ICScalarActiveRawDimension(static_cast<ICScalarFamily>(cls), n_a);
+    return ICScalarActiveRawDimension(as<ICScalarFamily>(cls), n_a);
   } else {
-    return ICSpinorActiveRawDimension(static_cast<ICSector>(cls), n_a);
+    return ICSpinorActiveRawDimension(as<ICSector>(cls), n_a);
   }
 }
 
@@ -135,7 +136,7 @@ std::pmr::vector<ICExternalTuple> ICEnumerateExternalTuples(
   };
 
   if constexpr (!std::same_as<T, double>) {
-    switch (static_cast<ICSector>(cls)) {
+    switch (as<ICSector>(cls)) {
       case ICSector::kCCVV:
         for (std::size_t i = 0; i < ni; ++i) {
           for (std::size_t j = i + 1; j < ni; ++j) {
@@ -201,7 +202,7 @@ std::pmr::vector<ICExternalTuple> ICEnumerateExternalTuples(
         break;
     }
   } else {
-    switch (static_cast<ICScalarFamily>(cls)) {
+    switch (as<ICScalarFamily>(cls)) {
       case ICScalarFamily::kCCVVPlus:
         for (std::size_t i = 0; i < ni; ++i) {
           for (std::size_t j = i; j < ni; ++j) {
@@ -338,7 +339,7 @@ template <LapackScalar T, class Fn>
 void ICForEachActiveIndex(std::size_t cls, std::size_t n_a, Fn&& fn) {
   if constexpr (!std::same_as<T, double>) {
     std::size_t mu = 0;
-    switch (static_cast<ICSector>(cls)) {
+    switch (as<ICSector>(cls)) {
       case ICSector::kCCVV:
         fn(0UZ, 0UZ, 0UZ);
         break;
@@ -393,7 +394,7 @@ void ICForEachActiveIndex(std::size_t cls, std::size_t n_a, Fn&& fn) {
     }
   } else {
     std::size_t mu = 0;
-    switch (static_cast<ICScalarFamily>(cls)) {
+    switch (as<ICScalarFamily>(cls)) {
       case ICScalarFamily::kCCVVPlus:
       case ICScalarFamily::kCCVVMinus:
         fn(0UZ, 0UZ, 0UZ);
@@ -469,7 +470,7 @@ void ICAssembleActiveMatrixBlock(std::size_t cls, std::size_t n_a,
   // Collect component-pair block index -> (bra_comp, ket_comp, ket_stride).
   auto find_block = [&](std::size_t bc, std::size_t kc) -> std::size_t {
     if constexpr (kSpinor) {
-      const auto sec = static_cast<ICSector>(cls);
+      const auto sec = as<ICSector>(cls);
       for (std::size_t blk = 0; blk < kICSpinorActiveBlockCount; ++blk) {
         if (kICSpinorActiveBlocks[blk].sector == sec &&
             kICSpinorActiveBlocks[blk].bra_comp == bc &&
@@ -478,7 +479,7 @@ void ICAssembleActiveMatrixBlock(std::size_t cls, std::size_t n_a,
         }
       }
     } else {
-      const auto fam = static_cast<ICScalarFamily>(cls);
+      const auto fam = as<ICScalarFamily>(cls);
       for (std::size_t blk = 0; blk < kICScalarActiveBlockCount; ++blk) {
         if (kICScalarActiveBlocks[blk].family == fam &&
             kICScalarActiveBlocks[blk].bra_comp == bc &&
@@ -547,7 +548,7 @@ void ICMapClassChannelsImpl(std::size_t cls,
   };
 
   if constexpr (!std::same_as<T, double>) {
-    const auto sec = static_cast<ICSector>(cls);
+    const auto sec = as<ICSector>(cls);
     for (std::size_t t = 0; t < tuples.size(); ++t) {
       const auto& idx = tuples[t].idx;
       switch (sec) {
@@ -636,7 +637,7 @@ void ICMapClassChannelsImpl(std::size_t cls,
       }
     }
   } else {
-    const auto fam = static_cast<ICScalarFamily>(cls);
+    const auto fam = as<ICScalarFamily>(cls);
     for (std::size_t t = 0; t < tuples.size(); ++t) {
       const auto& idx = tuples[t].idx;
       const double sc = tuples[t].pair_scale;
@@ -804,7 +805,7 @@ void ICFillSCPerturberCoeffInto(std::size_t cls, const ICExternalTuple& tup,
   const auto external = MROrbitalDomain::kExternal;
 
   if constexpr (!std::same_as<T, double>) {
-    switch (static_cast<ICSector>(cls)) {
+    switch (as<ICSector>(cls)) {
       case ICSector::kCCVV: {
         const auto v = ints.ERIBlock(external, external, inactive, inactive);
         out[0] = v.At({idx[2], idx[3], idx[0], idx[1]});
@@ -899,7 +900,7 @@ void ICFillSCPerturberCoeffInto(std::size_t cls, const ICExternalTuple& tup,
     //   When equal (O_1 == O_2, only + exists): c_tot O_1 = h^+ (2 N^+ O_1)
     //     -> h^+ = c_tot / (2 N^+).
     const double sc = tup.pair_scale;
-    switch (static_cast<ICScalarFamily>(cls)) {
+    switch (as<ICScalarFamily>(cls)) {
       case ICScalarFamily::kCCVVPlus: {
         const auto g = ints.ERIBlock(external, inactive, external, inactive);
         const auto i = idx[0], j = idx[1], r = idx[2], s = idx[3];

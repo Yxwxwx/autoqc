@@ -16,6 +16,7 @@
 #include "mol/gto_types.hpp"
 #include "mol/mole_builder.hpp"
 #include "scf/rkb.hpp"
+#include "utils/cast.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
 #include "utils/threading.hpp"
@@ -233,7 +234,7 @@ TEST(JK, LibcintP1VXP1MatchesPySCFGeneralContractions) {
 
   std::array<double, 16> density{};
   for (std::size_t i = 0; i < density.size(); ++i) {
-    density[i] = .07 * static_cast<double>(i + 1);
+    density[i] = .07 * as<double>(i + 1);
   }
   std::array<double, 192> result{};
   GtoRequest request(GtoBackend::kLibcint, GtoOperator::kP1VXP1,
@@ -261,8 +262,7 @@ TEST(JK, LibcintP1VXP1MatchesPySCFGeneralContractions) {
     RecordProperty("max_absolute_error", max_error);
     RecordProperty("normalized_norm_error",
                    std::sqrt(error_norm / reference_norm));
-    RecordProperty("prepared_bytes",
-                   static_cast<int>(workspace.PreparedBytes()));
+    RecordProperty("prepared_bytes", as<int>(workspace.PreparedBytes()));
 
     for (std::size_t i = 0; i < result.size(); ++i) {
       EXPECT_NEAR(result[i], expected[i], 2e-13);
@@ -380,7 +380,7 @@ TEST(JK, PackedAndDirectMatchIndependentFullDomainComplexDensity) {
     const auto run = [&]<class A, class T>(GtoOperator op) {
       GtoRequest request{GtoBackend::kLibcint, op, representation};
       request.memory_mode = GtoMemoryMode::kAllowExternal;
-      SCOPED_TRACE(static_cast<int>(op));
+      SCOPED_TRACE(as<int>(op));
       const auto n = molecule.NumAOs(representation);
       const std::array<std::size_t, 4> shape{n, n, n, n};
       const GtoPlan dense_plan(request, molecule.View(), GtoSymmetry::kS1,
@@ -394,10 +394,10 @@ TEST(JK, PackedAndDirectMatchIndependentFullDomainComplexDensity) {
       auto actual = GtoAllocate<T>(allocator, 4 * n * n);
       for (std::size_t i = 0; i < d.Size(); ++i) {
         if constexpr (std::is_same_v<T, double>) {
-          d.Span()[i] = std::sin(static_cast<double>(i + 1));
+          d.Span()[i] = std::sin(as<double>(i + 1));
         } else {
-          d.Span()[i] = {std::sin(static_cast<double>(i + 1)),
-                         std::cos(static_cast<double>(2 * i + 1))};
+          d.Span()[i] = {std::sin(as<double>(i + 1)),
+                         std::cos(as<double>(2 * i + 1))};
         }
       }
       for (std::size_t p = 0; p < n; ++p) {
@@ -411,10 +411,10 @@ TEST(JK, PackedAndDirectMatchIndependentFullDomainComplexDensity) {
       }
       const auto frame = MakeAOFrame(molecule.View(), representation);
       const std::array inputs{
-          DensityView<T>{
-              frame, NDArray<const T, 2>(d.Span().first(n * n), {n, n},
-                                         {-static_cast<std::ptrdiff_t>(n), 1},
-                                         (n - 1) * n, true)},
+          DensityView<T>{frame,
+                         NDArray<const T, 2>(d.Span().first(n * n), {n, n},
+                                             {-as<std::ptrdiff_t>(n), 1},
+                                             (n - 1) * n, true)},
           DensityView<T>{frame,
                          NDArray<const T, 2>(d.Span().subspan(n * n), {n, n}),
                          DensitySymmetry::kHermitian}};
@@ -448,9 +448,9 @@ TEST(JK, PackedAndDirectMatchIndependentFullDomainComplexDensity) {
               storage != GtoSymmetry::kS1) {
             continue;
           }
-          SCOPED_TRACE(static_cast<int>(representation));
-          SCOPED_TRACE(static_cast<int>(algorithm));
-          SCOPED_TRACE(static_cast<int>(storage));
+          SCOPED_TRACE(as<int>(representation));
+          SCOPED_TRACE(as<int>(algorithm));
+          SCOPED_TRACE(as<int>(storage));
           BudgetAllocator tracked(allocator);
           const JKPlan<A> plan(molecule.View(), request, algorithm, storage,
                                tracked.GetAllocator(), context);
@@ -548,7 +548,7 @@ TEST(JK, PackedAndDirectMatchIndependentFullDomainComplexDensity) {
           auto strided = outputs;
           strided[0].k =
               NDArray<T, 2>(actual.Span().subspan(n * n, n * n), {n, n},
-                            {-static_cast<std::ptrdiff_t>(n), 1}, (n - 1) * n);
+                            {-as<std::ptrdiff_t>(n), 1}, (n - 1) * n);
           GetJKInto(workspace, std::span(inputs),
                     std::span<const JKOutput<T>>(strided), false, true);
           for (std::size_t p = 0; p < n; ++p) {
@@ -844,8 +844,8 @@ TEST(JK, PhysicalRkbBlocksMatchFullFourComponentOracle) {
   const NDArray<C, 4> eri(integrals.Span(), {n, n, n, n});
   const NDArray<C, 4> block(raw.Span(), {m, m, m, m});
   for (std::size_t i = 0; i < densities.Size(); ++i) {
-    densities.Span()[i] = {std::sin(static_cast<double>(i + 1)),
-                           std::cos(static_cast<double>(2 * i + 1))};
+    densities.Span()[i] = {std::sin(as<double>(i + 1)),
+                           std::cos(as<double>(2 * i + 1))};
   }
   for (std::size_t p = 0; p < n; ++p) {
     for (std::size_t q = 0; q <= p; ++q) {
@@ -858,9 +858,9 @@ TEST(JK, PhysicalRkbBlocksMatchFullFourComponentOracle) {
   }
   for (auto interaction : {DiracInteraction::kCoulomb, DiracInteraction::kGaunt,
                            DiracInteraction::kBreit}) {
-    SCOPED_TRACE(static_cast<int>(interaction));
+    SCOPED_TRACE(as<int>(interaction));
     for (auto coulomb : {RkbCoulomb::kFull, RkbCoulomb::kSpinFree}) {
-      SCOPED_TRACE(static_cast<int>(coulomb));
+      SCOPED_TRACE(as<int>(coulomb));
       const DiracOptions options{137.03599967994, interaction};
       const auto c2 = 1. / (4 * options.light_speed * options.light_speed);
       const auto frame =
@@ -869,7 +869,7 @@ TEST(JK, PhysicalRkbBlocksMatchFullFourComponentOracle) {
       const std::array input{
           DensityView<C>{
               frame, NDArray<const C, 2>(densities.Span().first(n * n), {n, n},
-                                         {-static_cast<std::ptrdiff_t>(n), 1},
+                                         {-as<std::ptrdiff_t>(n), 1},
                                          (n - 1) * n, true)},
           DensityView<C>{
               frame,
@@ -930,9 +930,9 @@ TEST(JK, PhysicalRkbBlocksMatchFullFourComponentOracle) {
       auto mo_coefficients = GtoAllocate<C>(allocator, n * 2);
       const NDArray<C, 2> mo(mo_coefficients.Span(), {n, 2});
       for (std::size_t i = 0; i < mo.Size(); ++i) {
-        mo_coefficients.Span()[i] = C{std::sin(static_cast<double>(i + 1)),
-                                      std::cos(static_cast<double>(i + 2))} /
-                                    static_cast<double>(n);
+        mo_coefficients.Span()[i] =
+            C{std::sin(as<double>(i + 1)), std::cos(as<double>(i + 2))} /
+            as<double>(n);
       }
       // Independent full-domain four-index transform, not the JK contraction.
       std::array<C, 16> mo_expected{};
@@ -965,9 +965,8 @@ TEST(JK, PhysicalRkbBlocksMatchFullFourComponentOracle) {
       for (std::size_t i = 0; i < n; ++i) {
         for (std::size_t j = 0; j < n; ++j) {
           core_d.At({i, j}) = mo.At({i, 0}) * std::conj(mo.At({j, 0}));
-          core_h.At({i, j}) =
-              C{1. / static_cast<double>(i + j + 1),
-                (static_cast<double>(i) - static_cast<double>(j)) * .01};
+          core_h.At({i, j}) = C{1. / as<double>(i + j + 1),
+                                (as<double>(i) - as<double>(j)) * .01};
         }
       }
       for (std::size_t i = 0; i < n; ++i) {
@@ -1027,7 +1026,7 @@ TEST(JK, PhysicalRkbBlocksMatchFullFourComponentOracle) {
         }
       };
       for (auto algorithm : {JKAlgorithm::kInCore, JKAlgorithm::kDirect}) {
-        SCOPED_TRACE(static_cast<int>(algorithm));
+        SCOPED_TRACE(as<int>(algorithm));
         {
           BudgetAllocator tracked(allocator);
           const RkbJKPlan plan(molecule.View(), request, algorithm, options,
@@ -1137,7 +1136,7 @@ TEST(JK, PhysicalRkbBlocksMatchFullFourComponentOracle) {
             const NDArray<C, 2> selected(coefficients.Span(), {n, kModes});
             for (std::size_t i = 0; i < n; ++i) {
               for (std::size_t j = 0; j < kModes; ++j) {
-                const auto x = static_cast<double>(1 + i * kModes + j);
+                const auto x = as<double>(1 + i * kModes + j);
                 selected.At({i, j}) = C{std::sin(x), std::cos(2 * x)};
               }
             }
@@ -1320,7 +1319,7 @@ TEST(JK, PhysicalRkbBlocksMatchFullFourComponentOracle) {
             EXPECT_EQ(plan.Coulomb(), coulomb);
             EXPECT_EQ(plan.KernelCount(),
                       (interaction == DiracInteraction::kCoulomb ? 2 : 6) +
-                          static_cast<std::size_t>(with_ssss));
+                          as<std::size_t>(with_ssss));
             RkbJKWorkspace workspace(plan, 2, tracked.GetAllocator());
             EXPECT_LE(workspace.AdmittedBytes(), plan.Limit());
             EXPECT_EQ(workspace.PreparedBytes() - sizeof(plan) -
@@ -1340,7 +1339,7 @@ TEST(JK, PhysicalRkbBlocksMatchFullFourComponentOracle) {
             for (auto level :
                  {DiracCoulombLevel::kLLLL, DiracCoulombLevel::kSSLL,
                   DiracCoulombLevel::kSSSS}) {
-              SCOPED_TRACE(static_cast<int>(level));
+              SCOPED_TRACE(as<int>(level));
               oracle(level, with_ssss);
               std::ranges::fill(actual.Span(),
                                 C{std::numeric_limits<double>::quiet_NaN()});
@@ -1368,10 +1367,10 @@ TEST(JK, PhysicalRkbBlocksMatchFullFourComponentOracle) {
             }
             EXPECT_EQ(tracked.Stats().allocations, allocations);
             std::ranges::fill(actual.Span(), C{71});
-            EXPECT_THROW(GetJKInto(workspace, input, output, false, false,
-                                   GtoWrite::kAssign,
-                                   static_cast<DiracCoulombLevel>(255)),
-                         ArrayError);
+            EXPECT_THROW(
+                GetJKInto(workspace, input, output, false, false,
+                          GtoWrite::kAssign, as<DiracCoulombLevel>(255)),
+                ArrayError);
             GetJKInto(workspace, input, output, false, false, GtoWrite::kAssign,
                       DiracCoulombLevel::kLLLL);
 
@@ -1558,7 +1557,7 @@ static void CheckPublicPauli(bool spd, bool cache = false,
       const auto n = plan.Frame().dimension, square = n * n;
       auto storage = GtoAllocate<C>(allocator, 5 * square);
       const NDArray<C, 2> density(storage.Span().first(square), {n, n});
-      const auto stride = static_cast<std::ptrdiff_t>(n);
+      const auto stride = as<std::ptrdiff_t>(n);
       // Writable outputs also exercise non-contiguous and reversed axes.
       const std::array out{JKOutput<C>{
           {storage.Span().subspan(square, square), {n, n}, {1, stride}},
@@ -1636,8 +1635,8 @@ static void CheckPublicPauli(bool spd, bool cache = false,
         };
         for (int kind = 0; kind < 3; ++kind) {
           const auto value = [](std::size_t p, std::size_t q) {
-            return C{std::sin(.7 * static_cast<double>(2 * p + 3 * q + 1)),
-                     std::cos(.3 * static_cast<double>(5 * p + q + 2))};
+            return C{std::sin(.7 * as<double>(2 * p + 3 * q + 1)),
+                     std::cos(.3 * as<double>(5 * p + q + 2))};
           };
           for (std::size_t p = 0; p < n; ++p) {
             for (std::size_t q = 0; q < n; ++q) {
@@ -1686,7 +1685,7 @@ static void CheckPublicPauli(bool spd, bool cache = false,
           EXPECT_THROW(candidate.Compute(input, alias), ArrayError);
           EXPECT_THROW(
               candidate.Compute(input, out, false, false, GtoWrite::kAssign,
-                                static_cast<DiracCoulombLevel>(255)),
+                                as<DiracCoulombLevel>(255)),
               ArrayError);
           for (auto item : storage.Span().subspan(square, 2 * square)) {
             EXPECT_EQ(item, C{71});

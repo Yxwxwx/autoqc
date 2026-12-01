@@ -31,6 +31,7 @@
 #include "scf/symmetry_orbitals.hpp"
 #include "scf/symmetry_state.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/double_group.hpp"
 #include "utils/group_action.hpp"
 #include "utils/lapack.hpp"
@@ -342,8 +343,7 @@ class SCFAdaptedOrbitals : public Physical {
               theta_, coefficients, retained_.first(rank)) <= tolerance_,
           ArrayErrorCode::kLayout);
     }
-    std::fill(active_.begin() + static_cast<std::ptrdiff_t>(rank),
-              active_.end(), 0);
+    std::fill(active_.begin() + as<std::ptrdiff_t>(rank), active_.end(), 0);
     rank_ = rank;
   }
   bool SOSCFActive(std::size_t rank, std::size_t column) const {
@@ -596,7 +596,7 @@ class SCFAdaptedOrbitals : public Physical {
             words[2] == Group::kConvention &&
             words[std::to_underlying(SCFPointGroupWord::kDimension)] == n &&
             words[std::to_underlying(SCFPointGroupWord::kChannels)] == 1 &&
-            words[8] < 4 && static_cast<bool>(words[8] & 2U) == kPaired,
+            words[8] < 4 && as<bool>(words[8] & 2U) == kPaired,
         ArrayErrorCode::kLayout);
     CheckExternal(NDArray<std::uint64_t, 1>(words, {words.size()}));
     ArrayCheckScratch(words, state.Density(0), state.Fock(0),
@@ -614,12 +614,12 @@ class SCFAdaptedOrbitals : public Physical {
       for (std::size_t g = 0; g < 10; ++g) {
         ArrayRequire(words[9 + g] <= std::numeric_limits<std::size_t>::max(),
                      ArrayErrorCode::kOverflow);
-        (*request.occupations)[g] = static_cast<std::size_t>(words[9 + g]);
+        (*request.occupations)[g] = as<std::size_t>(words[9 + g]);
       }
     }
     bool matched = false;
     SCFVisitPointGroup(
-        static_cast<PointGroup>(words[1]), [&]<PointGroup group>() {
+        as<PointGroup>(words[1]), [&]<PointGroup group>() {
           if constexpr (DoublePointGroupTable<group>::kConvention ==
                         Group::kConvention) {
             const auto expected =
@@ -660,7 +660,7 @@ class SCFAdaptedOrbitals : public Physical {
       const auto filling = state.occupations[j];
       const auto light_speed = .5 / frame_.small_component_scale;
       ArrayRequire(std::isfinite(state.energies[j]) &&
-                       static_cast<bool>(active_[j]) ==
+                       as<bool>(active_[j]) ==
                            (frame_.layout != AOFrameLayout::kRkb ||
                             state.energies[j] > -light_speed * light_speed),
                    ArrayErrorCode::kLayout);
@@ -691,7 +691,7 @@ class SCFAdaptedOrbitals : public Physical {
                     : SCFPointGroupStorage::kInvalidIrrep;
     }
     report.point_group = {true,
-                          static_cast<PointGroup>(words[1]),
+                          as<PointGroup>(words[1]),
                           Group::kConvention,
                           metric_error_,
                           core_error_,
@@ -1518,8 +1518,7 @@ class PointGroupSCFOrbitals : public SCFIndependentOrbitals {
     if (!words.empty()) {
       ArrayRequire(
           words.size() == SCFPointGroupStorage::Words(n_, state.channels) &&
-              words[1] == static_cast<std::uint64_t>(group_) &&
-              words[2] == convention_,
+              words[1] == as<std::uint64_t>(group_) && words[2] == convention_,
           ArrayErrorCode::kLayout);
       words[std::to_underlying(SCFPointGroupWord::kRank)] = rank_;
       const auto digest = SCFPointGroupOrbitalIdentity(
@@ -1735,7 +1734,7 @@ class PointGroupSCFModel
     for (auto byte : Base::Identity(base)) {
       hash.Byte(byte);
     }
-    hash.Word(static_cast<unsigned>(group_));
+    hash.Word(as<unsigned>(group_));
     SCFVisitPointGroup(group_, [&]<PointGroup g>() {
       hash.Word(PointGroupTable<g>::kConvention);
     });

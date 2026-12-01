@@ -9,6 +9,7 @@
 
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
+#include "utils/cast.hpp"
 
 namespace autoqc {
 
@@ -726,9 +727,9 @@ static void RangeDerivativeReverse(const RangeDerivativeCall<const T>* call,
       call->shape, call->strides, call->origin, call->conjugated);
   // Repeated affine addresses are deliberately accumulated by this one owner.
   for (std::size_t p = 0; p < call->count; ++p) {
-    const auto offset = ArrayAdd(static_cast<std::ptrdiff_t>(call->origin),
+    const auto offset = ArrayAdd(as<std::ptrdiff_t>(call->origin),
                                  view.LinearOffset(call->first + p));
-    const auto at = static_cast<std::size_t>(offset);
+    const auto at = as<std::size_t>(offset);
     if constexpr (unpack) {
       shadow->input[p] += shadow->output[at];
       shadow->output[at] = T{};
@@ -1094,8 +1095,7 @@ static void MatmulDerivativeAccumulate(NDArray<const T, 2> left,
                     T{}, gemm);
     for (std::size_t p = 0; p < values.size(); ++p) {
       const auto offset = target.LinearOffset(p);
-      adjoint[static_cast<std::ptrdiff_t>(target.Origin()) + offset] +=
-          values[p];
+      adjoint[as<std::ptrdiff_t>(target.Origin()) + offset] += values[p];
     }
   }
 }
@@ -1142,8 +1142,7 @@ static void MatmulDerivativeReverse(const MatmulDerivativeCall<const T>* call,
           value = ArrayConjugate(value);
         }
         const auto offset = c.LinearOffset(p);
-        shadow->input[2][static_cast<std::ptrdiff_t>(c.Origin()) + offset] +=
-            value;
+        shadow->input[2][as<std::ptrdiff_t>(c.Origin()) + offset] += value;
       }
     }
   }

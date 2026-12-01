@@ -19,6 +19,7 @@
 #include "cc/cc.hpp"
 #include "cc/response.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/linear_solver.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
@@ -780,7 +781,7 @@ class CCSDOrbitalWorkspace {
     if constexpr (std::same_as<W, RohfWaveFunction>) {
       compact_shapes_ = PSACCSDStorageShapes(dov_[0], dov_[1], dov_[2]);
       for (std::size_t b = 0; b < kBlocks; ++b) {
-        compact_ranks_[b] = PSACCSDStorageRank(static_cast<PSACCSDTensor>(b));
+        compact_ranks_[b] = PSACCSDStorageRank(as<PSACCSDTensor>(b));
       }
     } else {
       for (std::size_t b = 0; b < kBlocks; ++b) {
@@ -868,8 +869,8 @@ class CCSDOrbitalWorkspace {
     }
     const auto visit = [&](auto view, const auto& at, std::size_t target,
                            int sign = 1) {
-      const auto source = static_cast<std::size_t>(view.data() - fields.data() +
-                                                   view.Offset(at));
+      const auto source =
+          as<std::size_t>(view.data() - fields.data() + view.Offset(at));
       if constexpr (reverse) {
         fields[source] += sign == 1 ? local[target] : -local[target];
       } else {

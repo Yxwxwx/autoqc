@@ -22,6 +22,7 @@
 #include "mol/gto_types.hpp"
 #include "mp/kernels.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
@@ -273,10 +274,9 @@ class RestrictedMP2Method {
         const GtoPlan plan(integral_request, molecule.View(), GtoSymmetry::kS1,
                            phase.GetAllocator(), owner->AvailableBytes());
         const auto external = plan.ExternalMemory();
-        const auto workers =
-            execution_.mode == ExecutionMode::kOuterParallel
-                ? static_cast<std::size_t>(execution_.max_threads)
-                : 1UZ;
+        const auto workers = execution_.mode == ExecutionMode::kOuterParallel
+                                 ? as<std::size_t>(execution_.max_threads)
+                                 : 1UZ;
         report.external_payload_bytes =
             ArrayMultiply(workers, ArraySizeAdd(external.packing_payload_bytes,
                                                 external.batch_payload_bytes));

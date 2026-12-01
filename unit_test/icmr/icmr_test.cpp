@@ -20,6 +20,7 @@
 #include "ic/spaces.hpp"
 #include "icmr/l0_oracle.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
@@ -346,8 +347,7 @@ TEST(ICMRKernels, SpinorActiveMetricDyallFockRHSAndCASPT2OffDiagMatchL0) {
       rng ^= rng << 13;
       rng ^= rng >> 7;
       rng ^= rng << 17;
-      return (static_cast<double>(rng & 0xFFFFFFFFULL) /
-                  static_cast<double>(0xFFFFFFFFULL) -
+      return (as<double>(rng & 0xFFFFFFFFULL) / as<double>(0xFFFFFFFFULL) -
               0.5);
     };
     return C{r(), r()};
@@ -366,7 +366,7 @@ TEST(ICMRKernels, SpinorActiveMetricDyallFockRHSAndCASPT2OffDiagMatchL0) {
     std::ptrdiff_t st = 1;
     for (std::size_t k = cd.arity; k-- > 0;) {
       strides[k] = st;
-      st *= static_cast<std::ptrdiff_t>(shape[k]);
+      st *= as<std::ptrdiff_t>(shape[k]);
     }
     amp_bufs[ch] = AllocateSolverBuffer<C>(alloc, sz);
     for (std::size_t lin = 0; lin < sz; ++lin) {
@@ -641,9 +641,7 @@ TEST(ICMRKernels, ScalarRHSAndCASPT2OffDiagAndMRCISDSigmaMatchL0) {
     rng ^= rng << 13;
     rng ^= rng >> 7;
     rng ^= rng << 17;
-    return (static_cast<double>(rng & 0xFFFFFFFFULL) /
-                static_cast<double>(0xFFFFFFFFULL) -
-            0.5);
+    return (as<double>(rng & 0xFFFFFFFFULL) / as<double>(0xFFFFFFFFULL) - 0.5);
   };
   for (std::size_t ch = 0; ch < kICScalarChannelCount; ++ch) {
     const auto& cd = kICScalarChannels[ch];
@@ -658,7 +656,7 @@ TEST(ICMRKernels, ScalarRHSAndCASPT2OffDiagAndMRCISDSigmaMatchL0) {
     std::ptrdiff_t st = 1;
     for (std::size_t k = cd.arity; k-- > 0;) {
       strides[k] = st;
-      st *= static_cast<std::ptrdiff_t>(shape[k]);
+      st *= as<std::ptrdiff_t>(shape[k]);
     }
     amp_bufs[ch] = AllocateSolverBuffer<double>(alloc, sz);
     for (std::size_t lin = 0; lin < sz; ++lin) {

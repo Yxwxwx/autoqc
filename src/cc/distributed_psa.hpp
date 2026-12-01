@@ -20,6 +20,7 @@
 #include "cc/distributed_hierarchy.hpp"
 #include "cc/iteration_storage.hpp"
 #include "mol/mole_builder.hpp"
+#include "utils/cast.hpp"
 #include "utils/ga_solver.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/mixing_storage.hpp"
@@ -299,7 +300,7 @@ class DistributedPSAHierarchyResult {
 
   static GlobalArraySpec<1> CompactSpec(const ExecutionContext& context,
                                         std::size_t count) {
-    const auto ranks = static_cast<std::size_t>(context.Size());
+    const auto ranks = as<std::size_t>(context.Size());
     return {{count}, {std::clamp(count / ranks, 1UZ, kCompactTileSize)}};
   }
 
@@ -872,7 +873,7 @@ class DistributedPSAHierarchyResult {
                 return;
               }
               // Fixed-width 1D tiles are contiguous in owner order here.
-              const auto local = id / static_cast<std::size_t>(context.Size());
+              const auto local = id / as<std::size_t>(context.Size());
               values[local * compact[b].tile_shape[0] + offset] =
                   Gap(domains, energies, at);
             });
@@ -1245,7 +1246,7 @@ class DistributedPSAHierarchyResult {
     DistributedPSAHierarchyResult result;
     decltype(Layouts(std::make_index_sequence<kBlocks>{})) coupling;
     std::array<GlobalArraySpec<1>, kBlocks> compact;
-    const auto ranks = static_cast<std::size_t>(context.Size());
+    const auto ranks = as<std::size_t>(context.Size());
     context.MatchWords(std::array<std::uint64_t, 13>{
         0x5053414152434856ULL, d, o, v, width, options.max_iterations,
         std::bit_cast<std::uint64_t>(options.energy_tolerance),
@@ -1267,7 +1268,7 @@ class DistributedPSAHierarchyResult {
         map.ForEachCoordinate(
             [&](std::size_t index, const auto& at, std::size_t) {
               const auto id = index / tile;
-              if (id % ranks == static_cast<std::size_t>(context.Rank())) {
+              if (id % ranks == as<std::size_t>(context.Rank())) {
                 const auto gap = Gap(domains, energies, at);
                 ArrayRequire(std::isfinite(gap) && gap != 0.,
                              ArrayErrorCode::kNumeric);

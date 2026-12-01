@@ -10,6 +10,7 @@
 
 #include "ic/equations.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/symmetry.hpp"
 #include "wick/multireference.hpp"
@@ -105,8 +106,7 @@ static void CheckNormalOrdering(const WickTerm& word,
     ASSERT_EQ(term.coefficient.real.Denominator(), 1);
     ASSERT_EQ(term.coefficient.imaginary, WickRational{});
     for (std::size_t i = 0; i < actual.size(); ++i) {
-      actual[i] +=
-          static_cast<int>(term.coefficient.real.Numerator()) * contribution[i];
+      actual[i] += as<int>(term.coefficient.real.Numerator()) * contribution[i];
     }
     for (std::size_t i = 1; i < term.operators.size(); ++i) {
       EXPECT_FALSE(!term.operators[i - 1].IsQuasiparticleCreator() &&

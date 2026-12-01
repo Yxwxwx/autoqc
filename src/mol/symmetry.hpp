@@ -10,6 +10,7 @@
 
 #include "mol/gto_types.hpp"
 #include "mol/mole.hpp"
+#include "utils/cast.hpp"
 #include "utils/double_group.hpp"
 #include "utils/group_action.hpp"
 #include "utils/point_group.hpp"
@@ -32,7 +33,7 @@ constexpr int ScalarAOOperationPhase(std::uint32_t l, std::size_t component,
     ArrayRequire(representation == AoRepresentation::kSpherical,
                  ArrayErrorCode::kLayout);
     const int m = SphericalMagneticNumber(l, component);
-    const auto absolute_m = static_cast<std::uint32_t>(m < 0 ? -m : m);
+    const auto absolute_m = as<std::uint32_t>(m < 0 ? -m : m);
     parity = {absolute_m - (m < 0 ? 1U : 0U), m < 0 ? 1U : 0U, l - absolute_m};
   }
   unsigned power = 0;
@@ -220,8 +221,7 @@ MolecularPointGroupActionView<group> MolecularPointGroupActionInto(
     const auto instance = shells[shell];
     return input.bases[instance.basis_slot].shells[instance.radial_shell];
   };
-  const auto offsets =
-      input.layout.ao_loc[static_cast<std::size_t>(representation)];
+  const auto offsets = input.layout.ao_loc[as<std::size_t>(representation)];
   const auto frame = MakeAOFrame(input, representation);
   // All remaining phase/address operations have been bounded by Mole's layout.
   for (std::uint16_t g = 0; g < Table::kOrder; ++g) {
@@ -235,9 +235,8 @@ MolecularPointGroupActionView<group> MolecularPointGroupActionInto(
           for (std::size_t k = 0; k < angular; ++k) {
             const auto index = offsets[s] + c * angular + k;
             destination[g * n + index] = offsets[target] + c * angular + k;
-            phase[g * n + index] =
-                static_cast<std::int8_t>(ScalarAOOperationPhase(
-                    shell.l, k, representation, Table::CoordinateMask(g)));
+            phase[g * n + index] = as<std::int8_t>(ScalarAOOperationPhase(
+                shell.l, k, representation, Table::CoordinateMask(g)));
           }
         }
       }
@@ -263,7 +262,7 @@ constexpr SpinorAOOperation TransformSpinorAO(std::uint32_t l,
   const unsigned odd = std::popcount(coordinate_mask) & 1;
   const auto proper = coordinate_mask ^ (odd ? 7U : 0U);
   auto destination = index;
-  int phase = 2 * (static_cast<int>((l & 1) * odd) + static_cast<int>(barred));
+  int phase = 2 * (as<int>((l & 1) * odd) + as<int>(barred));
   if (proper == 3) {
     phase -= label.two_mj;
   }
@@ -274,7 +273,7 @@ constexpr SpinorAOOperation TransformSpinorAO(std::uint32_t l,
       phase -= label.two_mj;
     }
   }
-  return {destination, static_cast<std::uint8_t>((phase % 4 + 4) % 4)};
+  return {destination, as<std::uint8_t>((phase % 4 + 4) % 4)};
 }
 
 template <PointGroup group>

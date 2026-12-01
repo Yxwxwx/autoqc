@@ -25,6 +25,7 @@
 #include "cc/distributed_coupling.hpp"
 #include "mol/mole_io.hpp"
 #include "scf/soscf.hpp"
+#include "utils/cast.hpp"
 #include "utils/scratch.hpp"
 
 namespace autoqc {
@@ -608,7 +609,7 @@ Result CCSDMethod<Reference>::RunCollective(
               source_columns.Span()[dest] = column;
             }
             energies.Span()[dest] = level[column];
-            spin_labels.Span()[dest] = static_cast<std::uint8_t>(spin);
+            spin_labels.Span()[dest] = as<std::uint8_t>(spin);
             for (std::size_t ao = 0; ao < physical_rows; ++ao) {
               packed.At({spin * physical_rows + ao, dest}) =
                   mo.At({ao, column});
@@ -827,7 +828,7 @@ Result CCSDMethod<Reference>::RunCollective(
     }
     revision.identity = hash.Finish();
   });
-  std::array<std::uint64_t, 16> identity{static_cast<std::uint64_t>(backend_),
+  std::array<std::uint64_t, 16> identity{as<std::uint64_t>(backend_),
                                          frozen_core_,
                                          no,
                                          nv,
@@ -1076,8 +1077,8 @@ Result CCSDMethod<Reference>::RunCollective(
   if constexpr (kPSA) {
     if (may_archive && !orbital && !checkpoint &&
         context.NodeSize() == context.Size()) {
-      width = Result::ArchivedTileWidth(
-          no, nv, static_cast<std::size_t>(context.Size()), width);
+      width = Result::ArchivedTileWidth(no, nv, as<std::size_t>(context.Size()),
+                                        width);
     }
   }
   if constexpr (kHierarchy && !kCollinear && !std::is_arithmetic_v<T>) {
@@ -1089,7 +1090,7 @@ Result CCSDMethod<Reference>::RunCollective(
 #endif
       if (balanced) {
         width = PSABalancedTileWidth<Result::kBlocks>(
-            no, nv, static_cast<std::size_t>(context.Size()), width);
+            no, nv, as<std::size_t>(context.Size()), width);
       }
     }
   }
@@ -1101,7 +1102,7 @@ Result CCSDMethod<Reference>::RunCollective(
         return ArrayMultiply(pairs, pairs);
       };
       auto tiles = output_tiles(width);
-      const auto ranks = static_cast<std::size_t>(context.Size());
+      const auto ranks = as<std::size_t>(context.Size());
       // Merge small tiles while retaining at least one doubles tile per rank.
       constexpr std::size_t kMaxCoarseWidth = 8;
       for (auto candidate = width + 1; candidate <= kMaxCoarseWidth;
@@ -1566,7 +1567,7 @@ Result CCSDMethod<Reference>::RunCollective(
         plan.emplace(source, molecule.View(), GtoSymmetry::kS1, allocator,
                      available());
         const auto pairs = PairCount(frame.dimension, PairKind::kSymmetric);
-        const auto ranks = static_cast<std::size_t>(context.Size());
+        const auto ranks = as<std::size_t>(context.Size());
         schedule.ao_panel =
             std::min(128UZ, pairs / ranks + (pairs % ranks != 0));
         schedule.row_tile = ArrayMultiply(active, width);

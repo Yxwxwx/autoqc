@@ -20,6 +20,7 @@
 #include "ao2mo/kernels.hpp"
 #include "ao2mo/relativistic.hpp"
 #include "ao2mo/storage.hpp"
+#include "utils/cast.hpp"
 #if defined(AUTOQC_TEST_HAS_AUTODIFF)
 #include "ao2mo/response.hpp"
 #endif
@@ -57,8 +58,8 @@ TEST(AO2MO, HalfRelayAdjointReturnsEachComplexSeedToItsAOProducer) {
   {
     constexpr std::size_t rows = 5, cols = 9, width = 3;
     constexpr std::array<std::size_t, 5> bounds{0, 2, 5, 6, cols};
-    const auto ranks = static_cast<std::size_t>(context.Size());
-    const auto rank = static_cast<std::size_t>(context.Rank());
+    const auto ranks = as<std::size_t>(context.Size());
+    const auto rank = as<std::size_t>(context.Rank());
     BudgetAllocator budget(SystemAllocator(), 1UZ << 20);
     const GlobalArraySpec<2> spec{
         .shape = {rows, ranks * width},
@@ -112,7 +113,7 @@ TEST(AO2MO, HalfRelayAdjointReturnsEachComplexSeedToItsAOProducer) {
     };
     const auto receive = [&](std::size_t first, NDArray<const C, 2> in) {
       const auto it = std::ranges::find(bounds, first);
-      EXPECT_EQ(static_cast<std::size_t>(it - bounds.begin()) % ranks, rank);
+      EXPECT_EQ(as<std::size_t>(it - bounds.begin()) % ranks, rank);
       for (std::size_t i = 0; i < rows; ++i) {
         for (std::size_t j = 0; j < in.shape()[1]; ++j) {
           EXPECT_EQ(in.At({i, j}), seed(i, first + j));
@@ -163,9 +164,8 @@ TEST(AO2MO, PackedAOInputsFeedBoundedComplexTransformWithoutRestore) {
     std::array<std::array<C, n * 2>, 4> coefficients{};
     for (std::size_t slot = 0; slot < 4; ++slot) {
       for (std::size_t i = 0; i < n * 2; ++i) {
-        coefficients[slot][i] =
-            C(.1 + .03 * (static_cast<double>(slot) + static_cast<double>(i)),
-              .02 * (static_cast<double>(slot) + 2 * static_cast<double>(i)));
+        coefficients[slot][i] = C(.1 + .03 * (as<double>(slot) + as<double>(i)),
+                                  .02 * (as<double>(slot) + 2 * as<double>(i)));
       }
     }
     const std::array<std::size_t, 2> columns{1, 0};
@@ -181,15 +181,15 @@ TEST(AO2MO, PackedAOInputsFeedBoundedComplexTransformWithoutRestore) {
       const auto integral = [](std::size_t i, std::size_t j, std::size_t k,
                                std::size_t l) {
         if constexpr (packing == AO2MOPacking::kS1) {
-          return static_cast<double>(1 + i + 2 * j + 3 * k + 5 * l);
+          return as<double>(1 + i + 2 * j + 3 * k + 5 * l);
         } else if constexpr (packing == AO2MOPacking::kS2ij) {
-          return static_cast<double>(1 + i + j + 3 * k + 5 * l);
+          return as<double>(1 + i + j + 3 * k + 5 * l);
         } else if constexpr (packing == AO2MOPacking::kS2kl) {
-          return static_cast<double>(1 + i + 2 * j + 3 * (k + l));
+          return as<double>(1 + i + 2 * j + 3 * (k + l));
         } else if constexpr (packing == AO2MOPacking::kS4) {
-          return static_cast<double>(1 + i + j + 3 * (k + l));
+          return as<double>(1 + i + j + 3 * (k + l));
         } else {
-          return static_cast<double>((i + j + 1) * (k + l + 1) + i * j + k * l);
+          return as<double>((i + j + 1) * (k + l + 1) + i * j + k * l);
         }
       };
       std::array<C, 16> oracle{};
@@ -301,7 +301,7 @@ TEST(AO2MO, PackedAOInputsFeedBoundedComplexTransformWithoutRestore) {
 
 template <class T>
 static T AO2MOTestValue(std::size_t i) {
-  const double x = static_cast<double>(i + 1);
+  const double x = as<double>(i + 1);
   if constexpr (std::same_as<T, double>) {
     return std::sin(x) / 3.;
   } else {
@@ -322,7 +322,7 @@ static void CheckDenseFourQuarters() {
   constexpr std::array<std::size_t, 4> ao_shape{2, 3, 2, 1};
   for (std::size_t i = 0; i < 4; ++i) {
     frames[i] = {{}, AoRepresentation::kSpherical, ao_shape[i]};
-    frames[i].identity[0] = static_cast<std::uint8_t>(i + 1);
+    frames[i].identity[0] = as<std::uint8_t>(i + 1);
   }
   std::array<C0, 6> c0{};
   std::array<C1, 9> c1{};
@@ -569,8 +569,8 @@ TEST(AO2MO, GtoHalfPullbackReturnsAllFourCoefficientDirections) {
     };
     std::array<T, rows * m[2]> owner_seed{};
     for (std::size_t i = 0; i < count; ++i) {
-      const auto global = (i / 2 * static_cast<std::size_t>(context.Size()) +
-                           static_cast<std::size_t>(context.Rank())) *
+      const auto global = (i / 2 * as<std::size_t>(context.Size()) +
+                           as<std::size_t>(context.Rank())) *
                               2 +
                           i % 2;
       for (std::size_t r = 0; r < m[2]; ++r) {
@@ -721,7 +721,7 @@ static void CheckActiveCoefficientDerivatives() {
   std::array<AOFrame, 4> frames{};
   for (std::size_t i = 0; i < 4; ++i) {
     frames[i] = {{}, AoRepresentation::kSpherical, shape[i]};
-    frames[i].identity[0] = static_cast<std::uint8_t>(i + 1);
+    frames[i].identity[0] = as<std::uint8_t>(i + 1);
   }
   double max_error = 0, max_duality = 0, max_difference = 0, max_second = 0,
          max_second_difference = 0;
@@ -760,7 +760,7 @@ static void CheckActiveCoefficientDerivatives() {
         std::array<std::ptrdiff_t, 2> stride{4, 1};
         std::size_t start = 1;
         if (layout == 1) {
-          stride = {1, static_cast<std::ptrdiff_t>(shape[i])};
+          stride = {1, as<std::ptrdiff_t>(shape[i])};
         }
         if (layout == 2) {
           stride[0] = -4;
@@ -795,11 +795,11 @@ static void CheckActiveCoefficientDerivatives() {
       // This oracle directly addresses storage and enumerates all eight axes;
       // it does not call production Offset/Read/pack or derivative functions.
       const auto address = [](const auto& view, const auto& indices) {
-        auto at = static_cast<std::ptrdiff_t>(view.Origin());
+        auto at = as<std::ptrdiff_t>(view.Origin());
         for (std::size_t i = 0; i < indices.size(); ++i) {
-          at += static_cast<std::ptrdiff_t>(indices[i]) * view.strides()[i];
+          at += as<std::ptrdiff_t>(indices[i]) * view.strides()[i];
         }
-        return static_cast<std::size_t>(at);
+        return as<std::size_t>(at);
       };
       for (std::size_t out = 0; out < 12; ++out) {
         std::array<std::size_t, 4> mo{};
@@ -1306,7 +1306,7 @@ static void CheckScalarSpinStorageDerivatives() {
   }
   const auto select = [&](std::size_t leg, std::size_t spin) {
     AO2MODataVersion version{{}, 1};
-    version.identity[0] = static_cast<std::uint8_t>(leg + 1);
+    version.identity[0] = as<std::uint8_t>(leg + 1);
     return AO2MOSelection<T>{
         frame,
         version,
@@ -1589,11 +1589,11 @@ TEST(AO2MO, SpinorSharedHalfMatchesIndependentSpinSumAndFreezesCoefficients) {
     std::array<double, 256> ao{};
     std::array<C, 12> expected{}, actual{};
     for (std::size_t i = 0; i < coefficients.size(); ++i) {
-      coefficients[i] = {static_cast<double>(i % 13) / 19 - .3,
-                         static_cast<double>(i % 7) / 17 - .1};
+      coefficients[i] = {as<double>(i % 13) / 19 - .3,
+                         as<double>(i % 7) / 17 - .1};
     }
     for (std::size_t i = 0; i < ao.size(); ++i) {
-      ao[i] = static_cast<double>(i % 23) / 29 - .4;
+      ao[i] = as<double>(i % 23) / 29 - .4;
     }
     const auto selection = [&](std::size_t slot, std::size_t spin) {
       return AO2MOSelection<C>{
@@ -1745,11 +1745,11 @@ static void CheckPartialJKOwners() {
     std::array<C, n * 2> c3{};
     std::array<double, n> c4{};
     for (std::size_t i = 0; i < n; ++i) {
-      const double x = static_cast<double>(i + 1);
+      const double x = as<double>(i + 1);
       c2[i] = C{.2 * x, .7 - .3 * x};
       c4[i] = .6 - .4 * x;
       for (std::size_t j = 0; j < 3; ++j) {
-        c1[3 * i + j] = .1 * x - .3 * static_cast<double>(j);
+        c1[3 * i + j] = .1 * x - .3 * as<double>(j);
       }
       c3[2 * i] = C{.4 - .2 * x, .3 * x};
       c3[2 * i + 1] = C{.5 * x, .6 - .4 * x};
@@ -1890,7 +1890,7 @@ TEST(AO2MO, RkbPartialJKMatchesPhysicalFourIndexSum) {
          {DiracInteraction::kCoulomb, DiracInteraction::kGaunt,
           DiracInteraction::kBreit}) {
       for (const double light_speed : {10., 137.03599967994}) {
-        SCOPED_TRACE(static_cast<int>(interaction));
+        SCOPED_TRACE(as<int>(interaction));
         SCOPED_TRACE(light_speed);
         const DiracOptions options{light_speed, interaction};
         const RkbJKPlan plan(molecule.View(), source, JKAlgorithm::kDirect,
@@ -1905,7 +1905,7 @@ TEST(AO2MO, RkbPartialJKMatchesPhysicalFourIndexSum) {
             if (zero_small && i >= m) {
               continue;
             }
-            const double x = static_cast<double>(i + 1);
+            const double x = as<double>(i + 1);
             c1[2 * i] = C{.3 * x, .2 - .1 * x};
             c1[2 * i + 1] = C{.4 - .2 * x, -.3 * x};
             c2[i] = C{.2 * x, .7 - .3 * x};
@@ -1925,9 +1925,9 @@ TEST(AO2MO, RkbPartialJKMatchesPhysicalFourIndexSum) {
           GlobalArray<C, 2> result(context, allocator,
                                    {.shape = {2, 2}, .tile_shape = {1, 2}});
           Fill(context, result.Handle(), C{123, 45});
-          EXPECT_THROW(ExecuteAO2MODirectInto(
-                           context, plan, work, buffers, result.Handle(),
-                           static_cast<DiracCoulombLevel>(255)),
+          EXPECT_THROW(ExecuteAO2MODirectInto(context, plan, work, buffers,
+                                              result.Handle(),
+                                              as<DiracCoulombLevel>(255)),
                        ArrayError);
           if (context.Size() > 1) {
             const auto mismatched = context.Rank() == 0
@@ -1946,7 +1946,7 @@ TEST(AO2MO, RkbPartialJKMatchesPhysicalFourIndexSum) {
           for (const auto level :
                {DiracCoulombLevel::kLLLL, DiracCoulombLevel::kSSLL,
                 DiracCoulombLevel::kSSSS}) {
-            SCOPED_TRACE(static_cast<int>(level));
+            SCOPED_TRACE(as<int>(level));
             std::array<C, n * n * n * n> eri{};
             std::array<C, m * m * m * m> raw{};
             const NDArray<C, 4> full(eri, {n, n, n, n});
@@ -2092,8 +2092,8 @@ static void CheckGtoOutcore(ExecutionContext& context, const Mole& mol,
   };
   std::array<T, 4 * spins * n * 3> cs{};
   for (std::size_t i = 0; i < cs.size(); ++i) {
-    cs[i] = number(static_cast<double>(static_cast<int>(i % 17) - 8) / 13.,
-                   static_cast<double>(static_cast<int>(i % 13) - 6) / 11.);
+    cs[i] = number(as<double>(as<int>(i % 17) - 8) / 13.,
+                   as<double>(as<int>(i % 13) - 6) / 11.);
   }
   const std::array<std::size_t, 3> p{2, 0, 2}, scols{1, 0, 2};
   const std::array<std::size_t, 1> q{1};
@@ -2184,8 +2184,8 @@ static void CheckGtoOutcore(ExecutionContext& context, const Mole& mol,
               "half",
               {.scope = StorageScope::kRankLocal,
                .max_files = 1,
-               .advisory_bytes = 2UZ * 1024UZ * 1024 *
-                                 static_cast<std::size_t>(context.Size())});
+               .advisory_bytes =
+                   2UZ * 1024UZ * 1024 * as<std::size_t>(context.Size())});
           const auto id = session.Register("half");
           std::array<T, 18> out{};
           std::array<unsigned, 18> visits{};
@@ -2221,9 +2221,8 @@ static void CheckGtoOutcore(ExecutionContext& context, const Mole& mol,
             for (std::size_t a = 0; a < 3; ++a) {
               for (std::size_t b = 0; b < 6; ++b) {
                 const auto index = a * 6 + b;
-                const bool owned =
-                    (a / 2) % static_cast<std::size_t>(context.Size()) ==
-                    static_cast<std::size_t>(context.Rank());
+                const bool owned = (a / 2) % as<std::size_t>(context.Size()) ==
+                                   as<std::size_t>(context.Rank());
                 EXPECT_EQ(visits[index], owned ? 1U : 0U);
                 EXPECT_NEAR(
                     std::abs(out[index] - (owned ? expected[index] : T{99})),
@@ -2267,9 +2266,8 @@ static void CheckGtoOutcore(ExecutionContext& context, const Mole& mol,
                         before_files + !all_resident);
               EXPECT_EQ(work.Stats().allocations, allocations);
               for (std::size_t i = 0; i < out.size(); ++i) {
-                const bool owned =
-                    (i / 12) % static_cast<std::size_t>(context.Size()) ==
-                    static_cast<std::size_t>(context.Rank());
+                const bool owned = (i / 12) % as<std::size_t>(context.Size()) ==
+                                   as<std::size_t>(context.Rank());
                 EXPECT_EQ(visits[i], owned ? 1U : 0U);
                 EXPECT_NEAR(std::abs(out[i] - (owned ? expected[i] : T{99})),
                             0., 1e-12);
@@ -2401,8 +2399,8 @@ static void CheckGtoOutcore(ExecutionContext& context, const Mole& mol,
           nullptr, memory.Span());
       EXPECT_TRUE(report.complete);
       for (std::size_t i = 0; i < visits.size(); ++i) {
-        const auto owner = (i / 18) % static_cast<std::size_t>(context.Size());
-        EXPECT_EQ(visits[i], owner == static_cast<std::size_t>(context.Rank()));
+        const auto owner = (i / 18) % as<std::size_t>(context.Size());
+        EXPECT_EQ(visits[i], owner == as<std::size_t>(context.Rank()));
       }
       EXPECT_EQ(session.Stats().created_files, all_resident ? 0U : 1U);
       if (!all_resident) {
@@ -2450,10 +2448,10 @@ int main(int argc, char** argv) try {
   ::testing::InitGoogleTest(&argc, argv);
   const int result = RUN_ALL_TESTS();
   autoqc::ExecutionContext context(runtime);
-  const auto global = context.MaxCount(static_cast<std::size_t>(result));
+  const auto global = context.MaxCount(autoqc::as<std::size_t>(result));
   context.Close();
   runtime.Shutdown();
-  return static_cast<int>(global);
+  return autoqc::as<int>(global);
 } catch (...) {
   constexpr std::string_view message =
       "AO2MO tests failed during setup or execution\n";

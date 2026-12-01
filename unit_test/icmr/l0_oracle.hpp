@@ -19,6 +19,7 @@
 #include "ic/metric.hpp"
 #include "ic/spaces.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
 
@@ -45,8 +46,8 @@ struct L0DeterminantSpace {
     sp.det_to_index.assign(1UZ << n_orb, -1);
     const std::uint32_t limit = 1u << n_orb;
     for (std::uint32_t mask = 0; mask < limit; ++mask) {
-      if (static_cast<std::size_t>(std::popcount(mask)) == n_elec) {
-        sp.det_to_index[mask] = static_cast<int>(sp.dets.size());
+      if (as<std::size_t>(std::popcount(mask)) == n_elec) {
+        sp.det_to_index[mask] = as<int>(sp.dets.size());
         sp.dets.push_back(mask);
       }
     }
@@ -69,10 +70,9 @@ struct L0DeterminantSpace {
     constexpr std::uint32_t kAlphaMask = 0x55555555u;
     constexpr std::uint32_t kBetaMask = 0xAAAAAAAAu;
     for (std::uint32_t mask = 0; mask < limit; ++mask) {
-      if (static_cast<std::size_t>(std::popcount(mask & kAlphaMask)) ==
-              n_alpha &&
-          static_cast<std::size_t>(std::popcount(mask & kBetaMask)) == n_beta) {
-        sp.det_to_index[mask] = static_cast<int>(sp.dets.size());
+      if (as<std::size_t>(std::popcount(mask & kAlphaMask)) == n_alpha &&
+          as<std::size_t>(std::popcount(mask & kBetaMask)) == n_beta) {
+        sp.det_to_index[mask] = as<int>(sp.dets.size());
         sp.dets.push_back(mask);
       }
     }
@@ -143,8 +143,7 @@ struct L0DeterminantSpace {
       }
       const int target = det_to_index[m];
       ArrayRequire(target >= 0, ArrayErrorCode::kBounds);
-      out[static_cast<std::size_t>(target)] +=
-          scale * static_cast<double>(sign) * coeff;
+      out[as<std::size_t>(target)] += scale * as<double>(sign) * coeff;
     }
   }
 
@@ -250,8 +249,8 @@ struct L0SpinorSystem {
       return seed;
     };
     auto rand_real = [&]() -> double {
-      return (static_cast<double>(next_u64() & 0xFFFFFFFFULL) /
-                  static_cast<double>(0xFFFFFFFFULL) -
+      return (as<double>(next_u64() & 0xFFFFFFFFULL) /
+                  as<double>(0xFFFFFFFFULL) -
               0.5) *
              2.0;
     };
@@ -260,11 +259,11 @@ struct L0SpinorSystem {
     for (std::size_t p = 0; p < n; ++p) {
       double diag = 0.0;
       if (p < n_i) {
-        diag = -2.2 + 0.25 * static_cast<double>(p);
+        diag = -2.2 + 0.25 * as<double>(p);
       } else if (p < n_i + n_a) {
-        diag = -0.35 + 0.18 * static_cast<double>(p - n_i);
+        diag = -0.35 + 0.18 * as<double>(p - n_i);
       } else {
-        diag = 1.45 + 0.31 * static_cast<double>(p - n_i - n_a);
+        diag = 1.45 + 0.31 * as<double>(p - n_i - n_a);
       }
       sys.h1[p * n + p] = T{diag, 0.0};
       for (std::size_t q = p + 1; q < n; ++q) {
@@ -311,7 +310,7 @@ struct L0SpinorSystem {
               continue;
             }
             sys.v_phys[((p * n + q) * n + r) * n + s] =
-                static_cast<double>(spq * srs) * pair_mat[pq * n_pairs + rs];
+                as<double>(spq * srs) * pair_mat[pq * n_pairs + rs];
           }
         }
       }
@@ -796,8 +795,8 @@ struct L0ScalarSystem {
       return seed;
     };
     auto rand_real = [&]() -> double {
-      return (static_cast<double>(next_u64() & 0xFFFFFFFFULL) /
-                  static_cast<double>(0xFFFFFFFFULL) -
+      return (as<double>(next_u64() & 0xFFFFFFFFULL) /
+                  as<double>(0xFFFFFFFFULL) -
               0.5) *
              2.0;
     };
@@ -806,11 +805,11 @@ struct L0ScalarSystem {
     for (std::size_t p = 0; p < n; ++p) {
       double diag = 0.0;
       if (p < n_i) {
-        diag = -2.4 + 0.35 * static_cast<double>(p);
+        diag = -2.4 + 0.35 * as<double>(p);
       } else if (p < n_i + n_a) {
-        diag = -0.40 + 0.22 * static_cast<double>(p - n_i);
+        diag = -0.40 + 0.22 * as<double>(p - n_i);
       } else {
-        diag = 1.50 + 0.37 * static_cast<double>(p - n_i - n_a);
+        diag = 1.50 + 0.37 * as<double>(p - n_i - n_a);
       }
       sys.h1[p * n + p] = diag;
       for (std::size_t q = p + 1; q < n; ++q) {

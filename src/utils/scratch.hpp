@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/parallel.hpp"
 #include "utils/storage.hpp"
 
@@ -97,8 +98,7 @@ class ScratchPath {
     const auto result =
         std::to_chars(number.data(), number.data() + number.size(), value);
     StorageRequire(result.ec == std::errc{}, StorageErrorCode::kName);
-    Append(
-        {number.data(), static_cast<std::size_t>(result.ptr - number.data())});
+    Append({number.data(), as<std::size_t>(result.ptr - number.data())});
   }
   std::string_view View() const noexcept {
     return {text_.data(), size_};
@@ -239,10 +239,10 @@ class ScratchSession {
         policy_(policy),
         faults_(faults) {
     context_.MatchWords(std::array<std::uint64_t, 7>{
-        0x53534352, static_cast<std::uint64_t>(policy.scope),
-        static_cast<std::uint64_t>(policy.retention), policy.max_files,
+        0x53534352, as<std::uint64_t>(policy.scope),
+        as<std::uint64_t>(policy.retention), policy.max_files,
         policy.advisory_bytes, policy.shared_path,
-        static_cast<std::uint64_t>(policy.root)});
+        as<std::uint64_t>(policy.root)});
     context_.Validate([&] {
       StorageRequire(ScratchFilesystemAvailable(),
                      StorageErrorCode::kUnavailable);
@@ -367,8 +367,7 @@ class ScratchSession {
       ArrayRequire(use <= ScratchUse::kCheckpoint, ArrayErrorCode::kLayout);
     });
     StorageMatchText(context_, name);
-    context_.MatchWords(
-        std::array<std::uint64_t, 1>{static_cast<std::uint64_t>(use)});
+    context_.MatchWords(std::array<std::uint64_t, 1>{as<std::uint64_t>(use)});
     for (std::size_t i = 0; i < stats_.registered_files; ++i) {
       if (EntryName(entries_[i]) == name) {
         context_.Require(entries_[i].use == use, ArrayErrorCode::kLayout);
@@ -616,7 +615,7 @@ class ScratchSession {
       run_name_.Assign(key);
       if (policy_.scope == StorageScope::kRankLocal) {
         run_name_.Append("-rank-");
-        run_name_.Number(static_cast<std::uint64_t>(context_.Rank()));
+        run_name_.Number(as<std::uint64_t>(context_.Rank()));
       }
       if (attempt) {
         run_name_.Append("-");
@@ -632,8 +631,7 @@ class ScratchSession {
 #endif
   void Acquire(ScratchFileId id, HdfFileMode mode) {
     Enter(5, id);
-    context_.MatchWords(
-        std::array<std::uint64_t, 1>{static_cast<std::uint64_t>(mode)});
+    context_.MatchWords(std::array<std::uint64_t, 1>{as<std::uint64_t>(mode)});
     context_.Validate([&] {
       const auto& entry = Get(id);
       StorageRequire(!entry.leased && (mode == HdfFileMode::kCreateExclusive

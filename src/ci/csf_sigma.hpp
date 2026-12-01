@@ -19,6 +19,7 @@
 #include "ci/csf_space.hpp"
 #include "ci/integrals.hpp"
 #include "ci/sigma.hpp"
+#include "utils/cast.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
 #include "utils/solver.hpp"
@@ -168,8 +169,7 @@ class CISpinGraphSigma {
     packed_links_ = shift <= bits && middle_bits <= bits;
     if (packed_links_) {
       channel_shift_ = channel_bits;
-      channel_mask_ =
-          static_cast<std::uint32_t>((std::uint64_t{1} << channel_bits) - 1);
+      channel_mask_ = as<std::uint32_t>((std::uint64_t{1} << channel_bits) - 1);
     }
     const auto flat_capacity =
         cache_bytes / (packed_links_ ? sizeof(PackedLink) : sizeof(Link));
@@ -595,9 +595,9 @@ class CISpinGraphSigma {
 #if defined(AUTOQC_USE_MPI)
       if (combine && CanTrySharedPanels(*context)) {
         constexpr auto kMaximumSharedPanels = 8UZ;
-        const auto maximum = std::min(
-            {kMaximumSharedPanels, static_cast<std::size_t>(context->Size()),
-             kMaxAllocation / buffer.size()});
+        const auto maximum =
+            std::min({kMaximumSharedPanels, as<std::size_t>(context->Size()),
+                      kMaxAllocation / buffer.size()});
         for (auto panels = std::bit_floor(maximum); panels; panels /= 2) {
           if (AddSharedRanges(output, *context, budget, gather, panels,
                               buffer.size(), root_tile)) {
@@ -811,7 +811,7 @@ class CISpinGraphSigma {
   void PrepareRankPanels(ExecutionContext& context, std::size_t cache_bytes,
                          Allocator allocator) {
     using Packet = OwnerPreparedPanel<T>;
-    const auto ranks = static_cast<std::size_t>(context.Size());
+    const auto ranks = as<std::size_t>(context.Size());
     Buffer<std::uint64_t> masks, metadata;
     Buffer<int> layout;
     Buffer<T> payload;
@@ -847,7 +847,7 @@ class CISpinGraphSigma {
       return;
     }
     auto own = masks.Span().subspan(
-        static_cast<std::size_t>(context.Rank()) * mask_.Size(), mask_.Size());
+        as<std::size_t>(context.Rank()) * mask_.Size(), mask_.Size());
     context.Validate([&] {
       std::ranges::fill(own, std::uint64_t{});
       for (auto& bin : bins_) {
@@ -861,10 +861,9 @@ class CISpinGraphSigma {
       }
     });
     for (int rank = 0; rank < context.Size(); ++rank) {
-      context.Broadcast(
-          masks.Span().subspan(static_cast<std::size_t>(rank) * mask_.Size(),
-                               mask_.Size()),
-          rank);
+      context.Broadcast(masks.Span().subspan(
+                            as<std::size_t>(rank) * mask_.Size(), mask_.Size()),
+                        rank);
     }
     if (!context.AgreePrepared([&] {
           // Each supported rank partial occupies one entry. Charge duplicate
@@ -873,8 +872,7 @@ class CISpinGraphSigma {
           const auto first = context.Rank() - context.NodeRank();
           for (auto rank = first; rank < first + context.NodeSize(); ++rank) {
             for (auto bits : masks.Span().subspan(
-                     static_cast<std::size_t>(rank) * mask_.Size(),
-                     mask_.Size())) {
+                     as<std::size_t>(rank) * mask_.Size(), mask_.Size())) {
               outgoing += std::popcount(bits);
             }
           }
@@ -922,8 +920,8 @@ class CISpinGraphSigma {
                      Allocator allocator) {
     // Exchange each needed coefficient once per group of intermediate rows.
     constexpr auto width = 12'288UZ;
-    const auto ranks = static_cast<std::size_t>(context.Size());
-    const auto local = static_cast<std::size_t>(context.Rank());
+    const auto ranks = as<std::size_t>(context.Size());
+    const auto local = as<std::size_t>(context.Rank());
     if (!context.AgreePrepared([&] {
           constexpr auto kMaxAddress =
               std::numeric_limits<std::uint32_t>::max();
@@ -998,7 +996,7 @@ class CISpinGraphSigma {
             ++link_count;
             auto& hit = marks.Data()[address];
             if (hit != pi) {
-              hit = static_cast<std::uint32_t>(pi);
+              hit = as<std::uint32_t>(pi);
               ++unique;
             }
           });
@@ -1012,7 +1010,7 @@ class CISpinGraphSigma {
       }
     });
     for (auto rank = 0UZ; rank < ranks; ++rank) {
-      context.Broadcast(info_r(rank), static_cast<int>(rank));
+      context.Broadcast(info_r(rank), as<int>(rank));
     }
     Buffer<std::uint32_t> links, offsets;
     Buffer<std::uint16_t> codes;
@@ -1098,13 +1096,13 @@ class CISpinGraphSigma {
     for (auto rank = 0UZ; rank < ranks; ++rank) {
       context.Broadcast(
           weights.Span().subspan(rank * kReplayWeightTable, kReplayWeightTable),
-          static_cast<int>(rank));
+          as<int>(rank));
     }
     context.Validate([&] {
       std::ranges::fill(marks.Span(), kUnseen);
       const auto own_offsets = rank_offsets(local);
       auto index = bounds[local];
-      own_offsets.front() = static_cast<std::uint32_t>(index);
+      own_offsets.front() = as<std::uint32_t>(index);
       for (auto pi = 0UZ; pi < n; ++pi) {
         const auto& packet = packets.Data()[pi];
         const auto& page = packet.page;
@@ -1118,24 +1116,23 @@ class CISpinGraphSigma {
           const auto original = cache_offsets_.Span().subspan(
               bin.offset_begin + page.first, page.count + 1);
           for (auto i = 0UZ; i < page.count; ++i) {
-            end_rows[i] = static_cast<std::uint32_t>(first + original[i + 1] -
-                                                     original[0]);
+            end_rows[i] =
+                as<std::uint32_t>(first + original[i + 1] - original[0]);
           }
         } else {
-          std::ranges::fill(end_rows, static_cast<std::uint32_t>(first));
+          std::ranges::fill(end_rows, as<std::uint32_t>(first));
         }
         auto unique = 0UZ;
         ArrayRequire(links_r(pi, local) == end_rows.back() - first);
         visit_codes(page, [&](auto channel, auto address, auto code) {
           auto& mark = marks.Data()[address];
           if (mark == kUnseen) {
-            mark = static_cast<std::uint32_t>(packet.outgoing_first + unique);
+            mark = as<std::uint32_t>(packet.outgoing_first + unique);
             local_rows.Data()[packet.local_first + unique++] = address;
           }
-          links.Data()[index] =
-              (mark << shift) | static_cast<std::uint32_t>(channel);
+          links.Data()[index] = (mark << shift) | as<std::uint32_t>(channel);
           codes.Data()[index++] =
-              static_cast<std::uint16_t>(local * kReplayWeightTable + code);
+              as<std::uint16_t>(local * kReplayWeightTable + code);
         });
         ArrayRequire(index == end_rows.back() &&
                      unique == packet.outgoing_count);
@@ -1148,11 +1145,9 @@ class CISpinGraphSigma {
     for (auto rank = 0UZ; rank < ranks; ++rank) {
       const auto first = bounds[rank];
       const auto count = bounds[rank + 1] - first;
-      context.Broadcast(rank_offsets(rank), static_cast<int>(rank));
-      context.Broadcast(links.Span().subspan(first, count),
-                        static_cast<int>(rank));
-      context.Broadcast(codes.Span().subspan(first, count),
-                        static_cast<int>(rank));
+      context.Broadcast(rank_offsets(rank), as<int>(rank));
+      context.Broadcast(links.Span().subspan(first, count), as<int>(rank));
+      context.Broadcast(codes.Span().subspan(first, count), as<int>(rank));
     }
     replay_offset_stride_ = offset_stride;
     replay_codes_ = std::move(codes);
@@ -1167,7 +1162,7 @@ class CISpinGraphSigma {
   template <class Read>
   bool TryReplay(NDArray<T, 2> output, ExecutionContext& context,
                  const Read& read) {
-    const auto ranks = static_cast<std::size_t>(context.Size());
+    const auto ranks = as<std::size_t>(context.Size());
     const auto workspace = panels_.Span().first(panels_.Size() / 2);
     auto index = 0UZ, root = 0UZ, roots = 0UZ;
     std::optional<std::size_t> prepared_bin;
@@ -1592,8 +1587,7 @@ class CISpinGraphSigma {
     // The validated output and prepared links bound both coordinates.
     const auto row_stride = output.strides()[0];
     const auto root_stride = output.strides()[1];
-    auto* const column =
-        output.data() + static_cast<std::ptrdiff_t>(root) * root_stride;
+    auto* const column = output.data() + as<std::ptrdiff_t>(root) * root_stride;
     WithRootCount(roots, [&](auto nroots) {
       const auto lanes = std::size_t(nroots);
       VisitSigmaPage(bin, links, first, first + count, [&](Link link) {
@@ -1602,7 +1596,7 @@ class CISpinGraphSigma {
         const auto* const values = panel + lane * channels + link.channel;
         const auto weight = T(link.weight);
         for (std::size_t j = 0; j < lanes; ++j) {
-          row[static_cast<std::ptrdiff_t>(j) * root_stride] +=
+          row[as<std::ptrdiff_t>(j) * root_stride] +=
               weight * values[j * channels];
         }
       });
@@ -1661,8 +1655,7 @@ class CISpinGraphSigma {
               const auto parts =
                   dim <= rows
                       ? 1UZ
-                      : std::min({kMaxRanges,
-                                  static_cast<std::size_t>(context.Size()),
+                      : std::min({kMaxRanges, as<std::size_t>(context.Size()),
                                   rows});
               const auto full = dim / parts, tail = dim % parts;
               if (first >= full + (tail != 0)) {
@@ -1996,7 +1989,7 @@ class CISpinGraphSigma {
     }
     return std::min(
         (bytes - (initial - available) * sizeof(std::uint32_t)) / link_bytes,
-        static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max()));
+        as<std::size_t>(std::numeric_limits<std::uint32_t>::max()));
   }
 
   std::optional<std::size_t> PlanCompleteOwnerCache(std::size_t capacity) {
@@ -2183,7 +2176,7 @@ class CISpinGraphSigma {
       const std::uint64_t hash = (bits ^ (bits >> 32)) * 0x9e3779b97f4a7c15ULL;
       constexpr auto kShift = std::numeric_limits<std::uint64_t>::digits -
                               std::countr_zero(kWeightSlots);
-      auto slot = static_cast<std::size_t>(hash >> kShift);
+      auto slot = as<std::size_t>(hash >> kShift);
       while (weights.Data()[2 * slot] &&
              weights.Data()[2 * slot] != magnitude) {
         slot = (slot + 1) % kWeightSlots;
@@ -2196,7 +2189,7 @@ class CISpinGraphSigma {
         weights.Data()[2 * slot] = magnitude;
         weights.Data()[2 * slot + 1] = -magnitude;
       }
-      return static_cast<std::uint16_t>(2 * slot + std::signbit(weight));
+      return as<std::uint16_t>(2 * slot + std::signbit(weight));
     };
     const auto store = [&](std::size_t index, std::uint32_t address,
                            std::uint16_t code) {
@@ -2251,8 +2244,8 @@ class CISpinGraphSigma {
             ArrayRequire(size < staging.size(), ArrayErrorCode::kBackend);
             if constexpr (compact) {
               if (auto code = weight_code(weight)) {
-                staging[size++] = {static_cast<std::uint32_t>(middle),
-                                   static_cast<std::uint16_t>(channel), *code};
+                staging[size++] = {as<std::uint32_t>(middle),
+                                   as<std::uint16_t>(channel), *code};
               } else {
                 ready = false;
                 return;
@@ -2267,11 +2260,11 @@ class CISpinGraphSigma {
           return false;
         }
         // One header supplies the record count for this owner row.
-        staging[header].middle = static_cast<std::uint32_t>(size - header - 1);
+        staging[header].middle = as<std::uint32_t>(size - header - 1);
       }
     }
     ArrayRequire(size == staging.size(), ArrayErrorCode::kBackend);
-    auto start = static_cast<std::uint32_t>(bin.cache_begin);
+    auto start = as<std::uint32_t>(bin.cache_begin);
     for (auto& offset : offsets) {
       const auto next = start + offset;
       offset = start;
@@ -2299,7 +2292,7 @@ class CISpinGraphSigma {
     }
     // The fill cursors now hold the ends of their rows.
     std::move_backward(offsets.begin(), offsets.end() - 1, offsets.end());
-    offsets.front() = static_cast<std::uint32_t>(bin.cache_begin);
+    offsets.front() = as<std::uint32_t>(bin.cache_begin);
     return true;
   }
 
@@ -2340,15 +2333,14 @@ class CISpinGraphSigma {
       if (!Enumerate(bin, 0, bin.cached_rows, [&](Link link) {
             ArrayRequire(index < bin.cache_end, ArrayErrorCode::kBackend);
             while (middle <= link.middle) {
-              row_offsets[middle++] = static_cast<std::uint32_t>(index);
+              row_offsets[middle++] = as<std::uint32_t>(index);
             }
             return encode(index++, link);
           })) {
         return false;
       }
       ArrayRequire(index == bin.cache_end, ArrayErrorCode::kBackend);
-      std::ranges::fill(row_offsets.subspan(middle),
-                        static_cast<std::uint32_t>(index));
+      std::ranges::fill(row_offsets.subspan(middle), as<std::uint32_t>(index));
     }
     return true;
   }
@@ -2385,12 +2377,11 @@ class CISpinGraphSigma {
   std::uint32_t PackRowChannel(Link link) const {
     const auto row_channel =
         (std::uint64_t{link.row} << channel_shift_) | link.channel;
-    return static_cast<std::uint32_t>(row_channel);
+    return as<std::uint32_t>(row_channel);
   }
 
   PackedLink Pack(Link link) const {
-    return {static_cast<std::uint32_t>(link.middle), PackRowChannel(link),
-            link.weight};
+    return {as<std::uint32_t>(link.middle), PackRowChannel(link), link.weight};
   }
 
   template <class Entry>

@@ -9,6 +9,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "utils/cast.hpp"
 #include "utils/ndarray.hpp"
 
 namespace autoqc {
@@ -148,8 +149,8 @@ class WickExcitationLayout {
       }
       double density = 1;
       for (std::size_t i = 1; i < rank; ++i) {
-        density *= (1. - static_cast<double>(i) / double(shape_[0])) *
-                   (1. - static_cast<double>(i) / double(shape_[rank]));
+        density *= (1. - as<double>(i) / double(shape_[0])) *
+                   (1. - as<double>(i) / double(shape_[rank]));
       }
       // Avoid mapping Pauli zeros; enumerate only signed valid permutations.
       if (density < .25) {
@@ -282,9 +283,9 @@ class WickExcitationLayout {
   template <class T, std::size_t axes>
   static void Add(const NDArray<const T, axes>& source, std::span<T> adjoint,
                   const std::array<std::size_t, axes>& at, T value) {
-    const auto offset = ArrayAdd(static_cast<std::ptrdiff_t>(source.Origin()),
-                                 source.Offset(at));
-    adjoint[static_cast<std::size_t>(offset)] +=
+    const auto offset =
+        ArrayAdd(as<std::ptrdiff_t>(source.Origin()), source.Offset(at));
+    adjoint[as<std::size_t>(offset)] +=
         source.IsConjugated() ? ArrayConjugate(value) : value;
   }
   std::array<std::size_t, 2 * rank> shape_{};
@@ -323,9 +324,9 @@ class WickInputTile {
       const auto begin = flat;
       for (std::size_t axis = 0; axis < source.Rank(); ++axis, ++flat) {
         const auto free = free_axes[flat];
-        ArrayRequire(free >= -1 && (free < 0 || static_cast<std::size_t>(free) <
-                                                    shape.size()),
-                     ArrayErrorCode::kBounds);
+        ArrayRequire(
+            free >= -1 && (free < 0 || as<std::size_t>(free) < shape.size()),
+            ArrayErrorCode::kBounds);
         shape_[flat] = source.shape()[axis];
         if (free >= 0) {
           ArrayRequire(origin[free] <= source.shape()[axis] &&
@@ -335,21 +336,20 @@ class WickInputTile {
         }
       }
       const auto selected = std::span(shape_).subspan(begin, source.Rank());
-      auto at = static_cast<std::ptrdiff_t>(source.Origin());
+      auto at = as<std::ptrdiff_t>(source.Origin());
       if (ArrayProduct(selected)) {
         for (std::size_t axis = 0; axis < source.Rank(); ++axis) {
           const auto free = free_axes[begin + axis];
           if (free >= 0) {
-            at = ArrayAdd(at, ArrayStrideProduct(
-                                  source.strides()[axis],
-                                  static_cast<std::ptrdiff_t>(origin[free])));
+            at = ArrayAdd(at,
+                          ArrayStrideProduct(source.strides()[axis],
+                                             as<std::ptrdiff_t>(origin[free])));
           }
         }
       }
       ArrayRequire(at >= 0, ArrayErrorCode::kBounds);
-      values_[input] =
-          Input(source.Storage(), selected, source.strides(),
-                static_cast<std::size_t>(at), source.IsConjugated());
+      values_[input] = Input(source.Storage(), selected, source.strides(),
+                             as<std::size_t>(at), source.IsConjugated());
     }
     ArrayRequire(flat == free_axes.size(), ArrayErrorCode::kShape);
   }

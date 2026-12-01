@@ -25,6 +25,7 @@
 #include "mol/gto.hpp"
 #include "scf/jk.hpp"
 #include "scf/rkb.hpp"
+#include "utils/cast.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
@@ -1124,10 +1125,10 @@ inline Buffer<double> MCSCFPrepareSphericalCoulomb(const Mole& molecule,
       request.memory_mode = GtoMemoryMode::kAllowExternal;
       const GtoPlan plan(request, mol, GtoSymmetry::kS4, allocator,
                          budget.AvailableBytes());
-      const auto workers = std::min(
-          plan.Size(), policy.mode == ExecutionMode::kOuterParallel
-                           ? static_cast<std::size_t>(policy.max_threads)
-                           : 1UZ);
+      const auto workers =
+          std::min(plan.Size(), policy.mode == ExecutionMode::kOuterParallel
+                                    ? as<std::size_t>(policy.max_threads)
+                                    : 1UZ);
       const auto payload = plan.ExternalMemory();
       const auto external_bytes = ArraySizeAdd(
           ArrayMultiply(backend == GtoBackend::kLibcint ? 1UZ : workers,
@@ -1140,8 +1141,8 @@ inline Buffer<double> MCSCFPrepareSphericalCoulomb(const Mole& molecule,
       const NDArray<double, 2> source(storage.Span(), {pairs, pairs});
       if (partitioned && context.Size() > 1) {
         plan.Into(mol, source.AsDynamic(), allocator, local,
-                  static_cast<std::size_t>(context.Rank()),
-                  static_cast<std::size_t>(context.Size()));
+                  as<std::size_t>(context.Rank()),
+                  as<std::size_t>(context.Size()));
       } else {
         plan.Into(mol, source.AsDynamic(), allocator, local);
       }
@@ -1201,8 +1202,8 @@ inline bool TryMCSCFSpatialPackedCoulombInto(
                                           EinsumThreading::kAuto, policy.blas};
     const auto transform = [&](NDArray<double, 4> output, auto p, const auto& q,
                                const auto& r, const auto& s) {
-      const auto workers = static_cast<std::size_t>(context.Size());
-      const auto rank = static_cast<std::size_t>(context.Rank());
+      const auto workers = as<std::size_t>(context.Size());
+      const auto rank = as<std::size_t>(context.Rank());
       const auto rows = p.columns.size();
       const auto quotient = rows / workers, remainder = rows % workers;
       const auto begin = rank * quotient + std::min(rank, remainder);
@@ -1353,8 +1354,8 @@ void WithMCSCFSpatialMixedFrame(const SCFResult<double>& reference,
   });
   context.Match(occupied, 0, 0);
   context.MatchWords(std::array<std::uint64_t, 4>{
-      static_cast<std::uint64_t>(backend),
-      std::bit_cast<std::uint64_t>(coulomb_scale), wmk, occupied_only});
+      as<std::uint64_t>(backend), std::bit_cast<std::uint64_t>(coulomb_scale),
+      wmk, occupied_only});
   const auto version = MCSCFMixedVersion(reference, c);
   const NDArray<double, 2> h(layout.Bind(values.Span(), 0),
                              {wmk ? width : o, width});
@@ -1491,8 +1492,8 @@ bool TryMCSCFSpinorCoulombInto(const Mole& molecule, GtoBackend backend,
   const auto allocator = budget.GetAllocator();
   const auto pairs = PairCount(frame.dimension, PairKind::kSymmetric);
   const auto segment = [&](std::size_t size, int rank) {
-    const auto workers = static_cast<std::size_t>(context.Size());
-    const auto worker = static_cast<std::size_t>(rank);
+    const auto workers = as<std::size_t>(context.Size());
+    const auto worker = as<std::size_t>(rank);
     const auto quotient = size / workers, remainder = size % workers;
     const auto first = worker * quotient + std::min(worker, remainder);
     return std::pair{first, first + quotient + (worker < remainder)};
@@ -1612,7 +1613,7 @@ void WithMCSCFSpinorMixedFrame(
   NDArray<const T, 2> c;
   context.Match(occupied, 0, 0);
   context.MatchWords(
-      std::array<std::uint64_t, 2>{static_cast<std::uint64_t>(backend), wmk});
+      std::array<std::uint64_t, 2>{as<std::uint64_t>(backend), wmk});
   context.Validate([&] {
     ArrayRequire(reference.Report().converged &&
                      !reference.Report().energy_corrected &&
@@ -1732,9 +1733,8 @@ void WithMCSCFSpinorMixedFrame(
     }
     const auto rows = ArrayMultiply(wmk ? extent : o, extent);
     const auto cols = ArrayMultiply(wmk ? extent : o, o);
-    const JKTaskRange tasks{static_cast<std::size_t>(context.Rank()),
-                            kMaxAllocation,
-                            static_cast<std::size_t>(context.Size())};
+    const JKTaskRange tasks{as<std::size_t>(context.Rank()), kMaxAllocation,
+                            as<std::size_t>(context.Size())};
     auto local = context.Local();
     const auto transform = [&]<class Plan>(const Plan& plan, double scale) {
       using Workspace = SpinorMOIntegralWorkspace<Plan>;

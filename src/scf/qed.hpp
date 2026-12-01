@@ -10,6 +10,7 @@
 #include <numbers>
 
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 
 namespace autoqc {
 
@@ -72,8 +73,8 @@ class QEDRadialPotential {
                        std::abs(value) <= std::numeric_limits<double>::max(),
                    ArrayErrorCode::kNumeric);
     }
-    return {static_cast<double>(a[0]), static_cast<double>(a[1]),
-            static_cast<double>(a[2]), static_cast<double>(a[3])};
+    return {as<double>(a[0]), as<double>(a[1]), as<double>(a[2]),
+            as<double>(a[3])};
   }
   template <class F>
   static long double Integrate(F&& f, long double a, long double b,
@@ -165,8 +166,8 @@ class QEDRadialPotential {
                  ArrayErrorCode::kNumeric);
     std::array<long double, 4> result{};
     for (std::size_t i = 0; i < nodes; ++i) {
-      auto x = std::cos(pi * (static_cast<long double>(i) + .75L) /
-                        (static_cast<long double>(nodes) + .5L));
+      auto x = std::cos(pi * (as<long double>(i) + .75L) /
+                        (as<long double>(nodes) + .5L));
       long double derivative = 0;
       bool converged = false;
       for (int iteration = 0; iteration < 32; ++iteration) {

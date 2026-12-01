@@ -14,6 +14,7 @@
 #include <utility>
 
 #include "cc/distributed_psa.hpp"
+#include "utils/cast.hpp"
 #include "utils/linear_solver_storage.hpp"
 
 namespace autoqc {
@@ -812,8 +813,8 @@ class DistributedPSAHierarchyResponse {
     }
     const auto values = model.LocalTile(id);
     return layout.offsets[b] +
-           static_cast<std::size_t>(values.View().Storage().data() -
-                                    model.Descriptor().LocalStorage().data());
+           as<std::size_t>(values.View().Storage().data() -
+                           model.Descriptor().LocalStorage().data());
   }
 
   static void WriteRowPadding(const FileRows& file, std::size_t row,

@@ -19,6 +19,7 @@
 #include "mol/basis.hpp"
 #include "mol/mole.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
 
@@ -51,26 +52,23 @@ constexpr std::size_t SpinorAngularSize(std::uint32_t l, int kappa = 0) {
   if (kappa == 0) {
     return AngularSize(l, AoRepresentation::kSpinor);
   }
-  ArrayRequire(kappa == -static_cast<int>(l) - 1 ||
-                   (l > 0 && kappa == static_cast<int>(l)),
+  ArrayRequire(kappa == -as<int>(l) - 1 || (l > 0 && kappa == as<int>(l)),
                ArrayErrorCode::kLayout);
-  return kappa > 0 ? 2 * static_cast<std::size_t>(l)
-                   : 2 * static_cast<std::size_t>(l) + 2;
+  return kappa > 0 ? 2 * as<std::size_t>(l) : 2 * as<std::size_t>(l) + 2;
 }
 constexpr SpinorLabel LabelSpinor(std::uint32_t l, std::size_t index,
                                   int kappa = 0) {
   ArrayRequire(index < SpinorAngularSize(l, kappa), ArrayErrorCode::kBounds);
   if (kappa == 0) {
-    if (index < 2 * static_cast<std::size_t>(l)) {
-      kappa = static_cast<int>(l);
+    if (index < 2 * as<std::size_t>(l)) {
+      kappa = as<int>(l);
     } else {
-      kappa = -static_cast<int>(l) - 1;
-      index -= 2 * static_cast<std::size_t>(l);
+      kappa = -as<int>(l) - 1;
+      index -= 2 * as<std::size_t>(l);
     }
   }
-  const int two_j =
-      kappa > 0 ? 2 * static_cast<int>(l) - 1 : 2 * static_cast<int>(l) + 1;
-  return {kappa, two_j, -two_j + 2 * static_cast<int>(index)};
+  const int two_j = kappa > 0 ? 2 * as<int>(l) - 1 : 2 * as<int>(l) + 1;
+  return {kappa, two_j, -two_j + 2 * as<int>(index)};
 }
 
 struct SpinorPartner {
@@ -82,8 +80,8 @@ struct SpinorPartner {
 constexpr SpinorPartner TimeReverseSpinor(std::uint32_t l, std::size_t index,
                                           int kappa = 0) {
   const auto label = LabelSpinor(l, index, kappa);
-  return {label.two_mj < 0 ? index + static_cast<std::size_t>(-label.two_mj)
-                           : index - static_cast<std::size_t>(label.two_mj),
+  return {label.two_mj < 0 ? index + as<std::size_t>(-label.two_mj)
+                           : index - as<std::size_t>(label.two_mj),
           (l + index) % 2 == 0 ? -1 : 1};
 }
 
@@ -160,8 +158,7 @@ constexpr std::array<std::uint32_t, 3> CartesianPowers(std::uint32_t l,
                ArrayErrorCode::kBounds);
   for (std::uint32_t yz = 0; yz <= l; ++yz) {
     if (index <= yz) {
-      return {l - yz, yz - static_cast<std::uint32_t>(index),
-              static_cast<std::uint32_t>(index)};
+      return {l - yz, yz - as<std::uint32_t>(index), as<std::uint32_t>(index)};
     }
     index -= yz + 1;
   }
@@ -173,7 +170,7 @@ constexpr int SphericalMagneticNumber(std::uint32_t l, std::size_t index) {
   if (l == 1) {
     return std::array{1, -1, 0}[index];
   }
-  return static_cast<int>(index) - static_cast<int>(l);
+  return as<int>(index) - as<int>(l);
 }
 
 // Unit-normalized angular Cartesian monomial, including s/p. The radial part
@@ -228,8 +225,7 @@ constexpr std::size_t GtoRank(GtoOperator op) {
              : 2;
 }
 #ifdef AUTOQC_GTO_BACKEND
-inline constexpr GtoBackend kGtoBackend =
-    static_cast<GtoBackend>(AUTOQC_GTO_BACKEND);
+inline constexpr GtoBackend kGtoBackend = as<GtoBackend>(AUTOQC_GTO_BACKEND);
 #endif
 enum class GtoSupport : std::uint8_t {
   kNative,
@@ -485,16 +481,15 @@ class GtoEngine {
 inline long double GtoAngularLogNorm(std::array<std::uint32_t, 3> powers) {
   const auto l = ArraySizeAdd(ArraySizeAdd(powers[0], powers[1]), powers[2]);
   ArrayRequire(l <= 24, ArrayErrorCode::kLayout);
-  long double result =
-      std::lgamma(static_cast<long double>(l) + 1.5L) - std::log(2.L);
+  long double result = std::lgamma(as<long double>(l) + 1.5L) - std::log(2.L);
   for (auto power : powers) {
-    result -= std::lgamma(static_cast<long double>(power) + .5L);
+    result -= std::lgamma(as<long double>(power) + .5L);
   }
   return result / 2;
 }
 inline double CartesianAngularNormalization(
     std::array<std::uint32_t, 3> powers) {
-  return static_cast<double>(std::exp(GtoAngularLogNorm(powers)));
+  return as<double>(std::exp(GtoAngularLogNorm(powers)));
 }
 
 inline void GtoCompensatedAdd(long double value, long double& sum,
@@ -527,7 +522,7 @@ inline void NormalizeRadialCoefficientsInto(BasisView basis,
       basis.exponents.subspan(shell.exponent_offset, shell.nprim);
   const auto coefficients =
       basis.coefficients.subspan(shell.coefficient_offset, output.size());
-  const long double power = static_cast<long double>(shell.l) + 1.5L;
+  const long double power = as<long double>(shell.l) + 1.5L;
   for (std::size_t c = 0; c < shell.nctr; ++c) {
     double scale = 0;
     for (std::size_t p = 0; p < shell.nprim; ++p) {
@@ -536,10 +531,10 @@ inline void NormalizeRadialCoefficientsInto(BasisView basis,
     long double norm = 0, correction = 0, absolute_sum = 0;
     for (std::size_t p = 0; p < shell.nprim; ++p) {
       const long double cp =
-          static_cast<long double>(coefficients[c * shell.nprim + p]) / scale;
+          as<long double>(coefficients[c * shell.nprim + p]) / scale;
       for (std::size_t q = 0; q <= p; ++q) {
         const long double cq =
-            static_cast<long double>(coefficients[c * shell.nprim + q]) / scale;
+            as<long double>(coefficients[c * shell.nprim + q]) / scale;
         const long double a = exponents[p], b = exponents[q];
         const auto ratio =
             std::sqrt(std::min(a, b)) / std::sqrt(std::max(a, b));
@@ -559,15 +554,14 @@ inline void NormalizeRadialCoefficientsInto(BasisView basis,
                  ArrayErrorCode::kNumeric);
     for (std::size_t p = 0; p < shell.nprim; ++p) {
       const long double cp =
-          static_cast<long double>(coefficients[c * shell.nprim + p]) / scale;
+          as<long double>(coefficients[c * shell.nprim + p]) / scale;
       if (cp == 0) {
         output[c * shell.nprim + p] = 0;
         continue;
       }
       const auto log_primitive =
           (std::log(2.L) +
-           power * (std::log(2.L) +
-                    std::log(static_cast<long double>(exponents[p]))) -
+           power * (std::log(2.L) + std::log(as<long double>(exponents[p]))) -
            std::lgamma(power)) /
           2;
       const auto value = std::copysign(
@@ -576,7 +570,7 @@ inline void NormalizeRadialCoefficientsInto(BasisView basis,
       ArrayRequire(std::isfinite(value) &&
                        std::abs(value) <= std::numeric_limits<double>::max(),
                    ArrayErrorCode::kNumeric);
-      const auto coefficient = static_cast<double>(value);
+      const auto coefficient = as<double>(value);
       ArrayRequire(coefficient != 0, ArrayErrorCode::kNumeric);
       output[c * shell.nprim + p] = coefficient;
     }
@@ -589,8 +583,8 @@ inline void NormalizeRadialCoefficientsInto(BasisView basis,
 inline long double GtoSolidHarmonic(
     std::uint32_t angular, int signed_m, std::array<std::uint32_t, 3> powers,
     const std::array<long double, 49>& factorial) {
-  const int l = static_cast<int>(angular), m = std::abs(signed_m);
-  const int x = static_cast<int>(powers[0]), y = static_cast<int>(powers[1]);
+  const int l = as<int>(angular), m = std::abs(signed_m);
+  const int x = as<int>(powers[0]), y = as<int>(powers[1]);
   long double sum = 0, correction = 0;
   for (int k = 0; k <= (l - m) / 2; ++k) {
     for (int j = 0; j <= m; ++j) {
@@ -632,9 +626,9 @@ inline void CartesianToSphericalInto(std::uint32_t l,
     const auto angular_norm = std::exp(GtoAngularLogNorm(powers));
     for (std::size_t b = 0; b < sph; ++b) {
       output.At({a, b}) =
-          static_cast<double>(GtoSolidHarmonic(l, SphericalMagneticNumber(l, b),
-                                               powers, factorial) /
-                              angular_norm);
+          as<double>(GtoSolidHarmonic(l, SphericalMagneticNumber(l, b), powers,
+                                      factorial) /
+                     angular_norm);
     }
   }
 }
@@ -650,7 +644,7 @@ inline void SphericalToSpinorInto(std::uint32_t l,
     const auto label = LabelSpinor(l, column, kappa);
     for (int spin = 0; spin < 2; ++spin) {
       const int magnetic = (label.two_mj + (spin == 0 ? -1 : 1)) / 2;
-      const auto ll = static_cast<double>(2 * l + 1);
+      const auto ll = as<double>(2 * l + 1);
       const double fraction =
           (ll + (spin == 0 ? 1 : -1) * label.two_mj) / (2 * ll);
       const double cg = label.kappa < 0
@@ -669,7 +663,7 @@ inline void SphericalToSpinorInto(std::uint32_t l,
                       : std::complex<double>(
                             0, magnetic > 0 ? coefficient : -coefficient);
         }
-        output.At({static_cast<std::size_t>(spin) * sph + row, column}) = value;
+        output.At({as<std::size_t>(spin) * sph + row, column}) = value;
       }
     }
   }

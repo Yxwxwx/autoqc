@@ -12,6 +12,7 @@
 
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
+#include "utils/cast.hpp"
 #include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/resources.hpp"
@@ -176,9 +177,8 @@ OrthogonalizationReport OrthogonalizeBlockInto(
   const auto needed = OrthogonalizeBlockWorkspace(previous, columns);
   ArrayRequire(scratch.size() >= needed && accepted.size() >= columns,
                ArrayErrorCode::kWorkspace);
-  ArrayRequire(
-      columns <= static_cast<std::size_t>(std::numeric_limits<int>::max()),
-      ArrayErrorCode::kOverflow);
+  ArrayRequire(columns <= as<std::size_t>(std::numeric_limits<int>::max()),
+               ArrayErrorCode::kOverflow);
   ArrayRequire(h.shape()[0] == previous && h.shape()[1] == columns &&
                r.shape()[0] == columns && r.shape()[1] == columns);
   ArrayRequire(!space.Overlaps(old, w), ArrayErrorCode::kAliasing);
@@ -243,7 +243,7 @@ OrthogonalizationReport OrthogonalizeBlockInto(
       if (report.rank != j) {
         space.Copy(vector, space.Column(w, report.rank));
       }
-      accepted[report.rank++] = static_cast<int>(j);
+      accepted[report.rank++] = as<int>(j);
     } else {
       ++report.dropped;
     }

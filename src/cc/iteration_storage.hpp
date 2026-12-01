@@ -1,6 +1,8 @@
 #ifndef AUTOQC_CC_ITERATION_STORAGE_HPP
 #define AUTOQC_CC_ITERATION_STORAGE_HPP
 
+#include "utils/cast.hpp"
+
 #if defined(AUTOQC_USE_HDF5)
 #include <algorithm>
 #include <array>
@@ -40,7 +42,7 @@ static IOStats WithCCRankVectorSnapshot(ScratchSession& parent,
                                         const Work& work) {
   auto& context = parent.Context();
   const auto a = budget.GetAllocator();
-  const auto ranks = static_cast<std::size_t>(context.Size());
+  const auto ranks = as<std::size_t>(context.Size());
   const auto cache_bytes = ArrayMultiply(ranks, kGmresFileCacheBytes);
   std::optional<BudgetAllocator<>::Reservation> held;
   std::optional<decltype(owner.ReserveExternalBytes(0))> external;
@@ -217,7 +219,7 @@ static void RunArchivedCC(
   constexpr HdfCacheLimits caches{8UZ << 10, 16UZ << 10, 16UZ << 10};
   constexpr auto cache_bytes =
       caches.chunk_bytes + caches.metadata_bytes + caches.sieve_bytes;
-  const auto ranks = static_cast<std::size_t>(context.Size());
+  const auto ranks = as<std::size_t>(context.Size());
   const auto external =
       ArraySizeAdd(ArrayMultiply(ranks + 1, cache_bytes), 64UZ << 10);
   std::optional<BudgetAllocator<>::Reservation> held;

@@ -29,6 +29,7 @@
 #include "spaces.hpp"
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
+#include "utils/cast.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/mixing.hpp"
 #include "utils/ndarray.hpp"
@@ -189,13 +190,11 @@ class CrossSpeciesCoulombPlan {
     ArrayRequire(std::ranges::equal(eri.shape(), std::array{n, n, m, m}),
                  ArrayErrorCode::kShape);
     const auto a = ArrayMultiply(n, n), b = ArrayMultiply(m, m);
-    ArrayRequire(
-        a <= static_cast<std::size_t>(std::numeric_limits<int>::max()) &&
-            b <= static_cast<std::size_t>(std::numeric_limits<int>::max()),
-        ArrayErrorCode::kOverflow);
+    ArrayRequire(a <= as<std::size_t>(std::numeric_limits<int>::max()) &&
+                     b <= as<std::size_t>(std::numeric_limits<int>::max()),
+                 ArrayErrorCode::kOverflow);
     return NDArray<const double, 2>(eri.Storage(), {a, b},
-                                    {static_cast<std::ptrdiff_t>(b), 1},
-                                    eri.Origin());
+                                    {as<std::ptrdiff_t>(b), 1}, eri.Origin());
   }
   void Validate(std::span<const SpeciesDensityView<S>> ds,
                 std::span<const SpeciesDensityView<T>> dt,
@@ -447,9 +446,9 @@ class SCFProductFunctional {
       for (const auto& occupation : filling[s]) {
         ArrayRequire(occupation.weight == B::kOccupationWeights[s],
                      ArrayErrorCode::kLayout);
-        particles += occupation.weight * static_cast<double>(occupation.count);
+        particles += occupation.weight * as<double>(occupation.count);
       }
-      ArrayRequire(particles == static_cast<double>(expected[s]),
+      ArrayRequire(particles == as<double>(expected[s]),
                    ArrayErrorCode::kShape);
     }
   }
@@ -512,7 +511,7 @@ class SCFProductFunctional {
                1.);
     } else {
       std::ranges::copy(states[1].fock,
-                        effective.begin() + static_cast<std::ptrdiff_t>(a));
+                        effective.begin() + as<std::ptrdiff_t>(a));
     }
   }
   void ApplyDensityResponseInto(
@@ -602,10 +601,10 @@ class SCFProductFunctional {
         return NDArray<const double, 2>(
             density.Storage(), {n, n},
             {density.strides()[1], density.strides()[2]},
-            static_cast<std::size_t>(
-                ArrayAdd(static_cast<std::ptrdiff_t>(density.Origin()),
+            as<std::size_t>(
+                ArrayAdd(as<std::ptrdiff_t>(density.Origin()),
                          ArrayStrideProduct(density.strides()[0],
-                                            static_cast<std::ptrdiff_t>(h)))));
+                                            as<std::ptrdiff_t>(h)))));
       };
       return std::array{SpeciesDensityView<S>(spec, block(i))...};
     }(std::make_index_sequence<channels>{});
@@ -702,7 +701,7 @@ SCFProductReport RunProductSCFInto(
                        occupation.first <= n &&
                        occupation.count <= n - occupation.first,
                    ArrayErrorCode::kShape);
-      expected[s] += occupation.weight * static_cast<double>(occupation.count);
+      expected[s] += occupation.weight * as<double>(occupation.count);
     }
     if (initial_density) {
       double particles = 0;

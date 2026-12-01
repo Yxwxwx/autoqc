@@ -18,6 +18,7 @@
 #include "ci/stp_sigma.hpp"
 #include "ci/stp_space.hpp"
 #include "sparse_input_check.hpp"
+#include "utils/cast.hpp"
 #include "utils/double_group.hpp"
 
 namespace autoqc {
@@ -73,8 +74,7 @@ struct CIComplexFixture {
 
   CIComplexFixture() {
     const auto factor = [](std::size_t p, std::size_t q) {
-      return CIComplex(.04 * (p + 1) * (q + 1),
-                       .07 * (static_cast<double>(p) - q));
+      return CIComplex(.04 * (p + 1) * (q + 1), .07 * (as<double>(p) - q));
     };
     for (std::size_t p = 0; p < kModes; ++p) {
       for (std::size_t q = 0; q < kModes; ++q) {
@@ -346,7 +346,7 @@ static int OracleAction(std::span<const std::size_t> occupations,
   auto size = occupations.size();
   int phase = 1;
   for (const int action : actions) {
-    const auto mode = static_cast<std::size_t>(std::abs(action) - 1);
+    const auto mode = as<std::size_t>(std::abs(action) - 1);
     std::size_t i = 0;
     while (i < size && string[i] < mode) {
       ++i;
@@ -1260,9 +1260,8 @@ static void CheckAbelianSTP(ExecutionContext& context,
       });
       std::array<T, 36> local_data{};
       const auto sigma = ArrayColumnMatrix(std::span<T>(local_data), n, n);
-      const NDArray<const T, 2> initial(
-          identity_data, {n, n}, {1, static_cast<std::ptrdiff_t>(dimension)},
-          0);
+      const NDArray<const T, 2> initial(identity_data, {n, n},
+                                        {1, as<std::ptrdiff_t>(dimension)}, 0);
       local.ApplyBlock(initial, sigma);
       distributed.ApplyBlock(geometry.ReadOnly(x), y);
       double remote = 0;
@@ -1662,19 +1661,18 @@ static void CheckComplexBatchActionAndTransitionDensity() {
       const int sign = OracleAction(occupied, actions, target);
       if (sign) {
         const auto to = std::ranges::find(masks, target) - masks.begin();
-        ref.At({static_cast<std::size_t>(to), from}) +=
-            double(sign) * coefficient;
+        ref.At({as<std::size_t>(to), from}) += double(sign) * coefficient;
       }
     };
     for (int p = 1; p <= 4; ++p) {
       for (int q = 1; q <= 4; ++q) {
-        const auto a = static_cast<std::size_t>(p - 1);
-        const auto b = static_cast<std::size_t>(q - 1);
+        const auto a = as<std::size_t>(p - 1);
+        const auto b = as<std::size_t>(q - 1);
         add(std::array{-q, p}, fixture.h.At({a, b}));
         for (int r = 1; r <= 4; ++r) {
           for (int s = 1; s <= 4; ++s) {
-            const auto c = static_cast<std::size_t>(r - 1);
-            const auto d = static_cast<std::size_t>(s - 1);
+            const auto c = as<std::size_t>(r - 1);
+            const auto d = as<std::size_t>(s - 1);
             add(std::array{-q, -s, r, p}, .5 * fixture.g.At({a, b, c, d}));
           }
         }

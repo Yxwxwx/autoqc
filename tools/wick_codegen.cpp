@@ -20,6 +20,7 @@
 #include "ic/equations.hpp"
 #include "mp/equations.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/msg.hpp"
 #include "utils/resources.hpp"
 #include "wick/codegen.hpp"
@@ -305,7 +306,8 @@ static void EmitCCProvider(
             "#include <span>\n#include <type_traits>\n#include "
             "<tuple>\n#include "
             "<optional>\n"
-            "#include \"utils/einsum_response.hpp\"\nnamespace autoqc {\n");
+            "#include \"utils/cast.hpp\"\n#include "
+            "\"utils/einsum_response.hpp\"\nnamespace autoqc {\n");
         if (definitions != nullptr) {
           const std::string_view path(filename);
           const auto basename = path.substr(path.find_last_of('/') + 1);
@@ -540,9 +542,8 @@ static void EmitPSACouplingProvider(std::string_view rank_text,
                     });
                 ArrayRequire(found != indices.end(),
                              ArrayErrorCode::kExpression);
-                codes.push_back(
-                    2 * static_cast<std::size_t>(found - indices.begin()) +
-                    (word.index.spin == WickSpin::kBeta));
+                codes.push_back(2 * as<std::size_t>(found - indices.begin()) +
+                                (word.index.spin == WickSpin::kBeta));
               };
               if (particle) {
                 for (const auto& word : term.operators) {
@@ -907,8 +908,8 @@ static void EmitICMRProgram(std::FILE* header, std::FILE* manifest,
   ArrayRequire(equations.size() == names.size() && !equations.empty(),
                ArrayErrorCode::kExpression);
   std::pmr::vector<const TensorEquation*> non_empty(resource);
-  std::pmr::vector<std::size_t> output_map(
-      equations.size(), static_cast<std::size_t>(-1), resource);
+  std::pmr::vector<std::size_t> output_map(equations.size(),
+                                           as<std::size_t>(-1), resource);
   non_empty.reserve(equations.size());
 
   msg::print<0>(manifest, "[program {}]\n", symbol);
@@ -923,8 +924,7 @@ static void EmitICMRProgram(std::FILE* header, std::FILE* manifest,
             bindings.uses,
             [&](const auto& b) { return b.tensor == use.tensor; });
         ArrayRequire(found != bindings.uses.end(), ArrayErrorCode::kExpression);
-        const auto slot =
-            static_cast<std::size_t>(found - bindings.uses.begin());
+        const auto slot = as<std::size_t>(found - bindings.uses.begin());
         if (std::ranges::find(used_slots, slot) == used_slots.end()) {
           used_slots.push_back(slot);
         }
@@ -969,11 +969,11 @@ static void EmitICMRProgram(std::FILE* header, std::FILE* manifest,
                 "static constexpr std::size_t kLogicalOutputs = {};\n"
                 "static constexpr std::size_t kNonEmptyOutputs = {};\n"
                 "static constexpr std::size_t kEmptyOutput = "
-                "static_cast<std::size_t>(-1);\n"
+                "as<std::size_t>(-1);\n"
                 "static constexpr std::array<std::size_t, {}> kOutputIndex{{{{",
                 symbol, equations.size(), non_empty.size(), equations.size());
   for (std::size_t i = 0; i < output_map.size(); ++i) {
-    if (output_map[i] == static_cast<std::size_t>(-1)) {
+    if (output_map[i] == as<std::size_t>(-1)) {
       msg::print<0>(header, "{}kEmptyOutput", i ? "," : "");
     } else {
       msg::print<0>(header, "{}{}", i ? "," : "", output_map[i]);
@@ -1017,7 +1017,7 @@ static void EmitICMRProvider(std::string_view suite, const char* filename,
             "// Generated ICMR ({}) Wick contraction kernels; do not edit.\n"
             "#ifndef {}\n#define {}\n"
             "#include <array>\n#include <cstddef>\n#include <utility>\n"
-            "#include \"ic/equations.hpp\"\n"
+            "#include \"ic/equations.hpp\"\n#include \"utils/cast.hpp\"\n"
             "#include \"wick/program.hpp\"\nnamespace autoqc {{\n",
             suite, guard, guard);
         msg::print<0>(manifest, "# AutoQC ICMR Wick Codegen Manifest ({})\n",
@@ -1212,7 +1212,7 @@ int main(int argc, char** argv) {
         "#define AUTOQC_GENERATED_CANONICAL_MP2_HPP\n"
         "#include <algorithm>\n#include <array>\n#include <cstddef>\n#include "
         "<span>\n#include <type_traits>\n"
-        "#include \"utils/einsum_response.hpp\"\n"
+        "#include \"utils/cast.hpp\"\n#include \"utils/einsum_response.hpp\"\n"
         "#include \"utils/lapack.hpp\"\n#include "
         "\"utils/ndarray.hpp\"\nnamespace autoqc {\n");
     const auto emit_mp = [&](const auto& equation, auto symbol, auto inputs) {
@@ -1304,7 +1304,7 @@ int main(int argc, char** argv) {
           "OppositeSpinBlockFockMP2ResidualPlan"},
          {"BlockFockMP2SinglesEnergyPlan", "BlockFockMP2SinglesResidualPlan"}}};
     for (std::size_t mode = 0; mode < block_symbols.size(); ++mode) {
-      const auto block = static_cast<autoqc::MP2Block>(mode);
+      const auto block = autoqc::as<autoqc::MP2Block>(mode);
       const auto eq = autoqc::MakeBlockFockMP2Equations(block, &resource);
       const auto external = eq[1].Output().indices;
       std::array<autoqc::WickIndex, 4> source_axes{};
@@ -1360,7 +1360,7 @@ int main(int argc, char** argv) {
         "#define AUTOQC_GENERATED_CC_KERNELS_HPP\n"
         "#include <algorithm>\n#include <array>\n#include <cstddef>\n"
         "#include <span>\n#include <type_traits>\n"
-        "#include \"utils/einsum_response.hpp\"\n"
+        "#include \"utils/cast.hpp\"\n#include \"utils/einsum_response.hpp\"\n"
         "#include \"wick/program.hpp\"\nnamespace autoqc {\n";
     autoqc::ArrayRequire(
         autoqc::msg::write(cc_output.get(), cc_header) == cc_header.size(),
@@ -1541,11 +1541,11 @@ int main(int argc, char** argv) {
       u_bindings.push_back({description.tensor, axes});
       std::size_t virtuals = 0, spins = 0;
       for (std::size_t axis = 0; axis < axes.size(); ++axis) {
-        virtuals |= static_cast<std::size_t>(axes[axis].occupation ==
-                                             autoqc::WickOccupation::kVirtual)
+        virtuals |= autoqc::as<std::size_t>(axes[axis].occupation ==
+                                            autoqc::WickOccupation::kVirtual)
                     << axis;
         spins |=
-            static_cast<std::size_t>(axes[axis].spin == autoqc::WickSpin::kBeta)
+            autoqc::as<std::size_t>(axes[axis].spin == autoqc::WickSpin::kBeta)
             << axis;
       }
       autoqc::msg::print<0>(cc_output.get(), "{{{{{},{},{}}}}},\n",
@@ -1670,7 +1670,8 @@ int main(int argc, char** argv) {
         "AUTOQC_GENERATED_ORBITAL_KERNELS_HPP\n"
         "#include <algorithm>\n#include <array>\n#include <cstddef>\n#include "
         "<span>\n#include <type_traits>\n"
-        "#include \"utils/einsum_response.hpp\"\nnamespace autoqc {\n";
+        "#include \"utils/cast.hpp\"\n#include "
+        "\"utils/einsum_response.hpp\"\nnamespace autoqc {\n";
     autoqc::ArrayRequire(
         autoqc::msg::write(orbital_output.get(), orbital_header) ==
             orbital_header.size(),
@@ -1703,7 +1704,7 @@ int main(int argc, char** argv) {
         "CorrelatedSpinFockPlan", "CorrelatedClosedFockPlan",
         "CorrelatedCollinearFockPlan"};
     for (std::size_t f = 0; f < fock_symbols.size(); ++f) {
-      const auto kind = static_cast<autoqc::CorrelatedFockKind>(f);
+      const auto kind = autoqc::as<autoqc::CorrelatedFockKind>(f);
       autoqc::EmitContractionEquation(
           orbital_output.get(),
           autoqc::MakeCorrelatedFockEquation(kind, &resource), fock_symbols[f],

@@ -17,6 +17,7 @@
 
 #include "mp/mp.hpp"
 #include "scf/soscf.hpp"
+#include "utils/cast.hpp"
 #include "utils/linear_solver.hpp"
 #include "utils/newton.hpp"
 #include "utils/symmetry.hpp"
@@ -381,8 +382,8 @@ class MP2OrbitalWorkspace {
     void Parameters(std::span<U> fields, std::span<T> local) {
       const auto visit = [&](std::size_t port, std::size_t index, auto view,
                              const auto& at, int sign = 1) {
-        const auto source = static_cast<std::size_t>(
-            view.data() - fields.data() + view.Offset(at));
+        const auto source =
+            as<std::size_t>(view.data() - fields.data() + view.Offset(at));
         const auto target = memory_.offsets[port] + index;
         if constexpr (reverse) {
           fields[source] += sign == 1 ? local[target] : -local[target];

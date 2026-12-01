@@ -1,6 +1,7 @@
 #ifndef AUTOQC_CI_PAIR_STORAGE_HPP
 #define AUTOQC_CI_PAIR_STORAGE_HPP
 
+#include "utils/cast.hpp"
 #include "utils/scratch.hpp"
 
 #if defined(AUTOQC_USE_HDF5)
@@ -402,8 +403,8 @@ class CIPairScratch {
       if (first == last) {
         continue;
       }
-      const auto offset = static_cast<std::size_t>(first - order.begin());
-      const auto height = static_cast<std::size_t>(last - first);
+      const auto offset = as<std::size_t>(first - order.begin());
+      const auto height = as<std::size_t>(last - first);
       const NDArray<T, 2> tile(charge_stage_.Span(), {height, block.size});
       block.dataset->data.ReadBlockInto({offset, 0}, tile, *io_);
       for (auto i = 0UZ; i < height; ++i) {

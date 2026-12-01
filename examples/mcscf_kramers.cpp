@@ -11,6 +11,7 @@
 #include "mol/mole_builder.hpp"
 #include "scf/symmetry.hpp"
 #include "scf/x2chf.hpp"
+#include "utils/cast.hpp"
 #include "utils/msg.hpp"
 
 int main(int argc, char** argv) {
@@ -20,7 +21,7 @@ int main(int argc, char** argv) {
   constexpr auto gerade = Group::kBaseOrder, ungerade = gerade + 1;
   constexpr auto targets = States(gerade, ungerade).Weights(std::array{3., 1.});
   const bool mpi = argc > 1 && std::string_view(argv[argc - 1]) == "mpi";
-  const int arguments = argc - static_cast<int>(mpi);
+  const int arguments = argc - as<int>(mpi);
   const std::string_view strategy = arguments > 1 ? argv[1] : "wmk";
   const std::string_view backend = arguments > 2 ? argv[2] : "stp";
   if ((strategy != "wmk" && strategy != "sci" && strategy != "pt") ||

@@ -7,6 +7,7 @@
 #include <span>
 
 #include "utils/autodiff.hpp"
+#include "utils/cast.hpp"
 #include "utils/einsum.hpp"
 
 namespace autoqc {
@@ -212,7 +213,7 @@ struct EinsumDerivative {
     const auto index = right ? node.b : node.a;
     const auto layout = right ? node.lb : node.la;
     const auto offset =
-        ArrayAdd(static_cast<std::ptrdiff_t>(Origin(index)),
+        ArrayAdd(as<std::ptrdiff_t>(Origin(index)),
                  Plan::Offset(node, 0, node.batch_end, batch, right));
     ArrayRequire(offset >= 0, ArrayErrorCode::kBounds);
     if (!layout.leading) {
@@ -225,25 +226,22 @@ struct EinsumDerivative {
       return NDArray<const T, 2>(
           packed,
           right ? std::array{node.k, node.n} : std::array{node.m, node.k},
-          right ? std::array<std::ptrdiff_t, 2>{1, static_cast<std::ptrdiff_t>(
-                                                       node.k)}
-                : std::array<std::ptrdiff_t, 2>{
-                      static_cast<std::ptrdiff_t>(node.k), 1});
+          right ? std::array<std::ptrdiff_t, 2>{1, as<std::ptrdiff_t>(node.k)}
+                : std::array<std::ptrdiff_t, 2>{as<std::ptrdiff_t>(node.k), 1});
     }
     const bool transpose = layout.operation != BlasOperation::kNone;
-    const auto leading = static_cast<std::ptrdiff_t>(layout.leading);
+    const auto leading = as<std::ptrdiff_t>(layout.leading);
     return NDArray<const T, 2>(
         source, right ? std::array{node.k, node.n} : std::array{node.m, node.k},
         transpose ? std::array<std::ptrdiff_t, 2>{1, leading}
                   : std::array<std::ptrdiff_t, 2>{leading, 1},
-        static_cast<std::size_t>(offset),
-        layout.operation == BlasOperation::kAdjoint);
+        as<std::size_t>(offset), layout.operation == BlasOperation::kAdjoint);
   }
   void Scatter(const typename Plan::Node& node, bool right, std::size_t batch,
                std::span<const T> packed, std::span<T> target) const {
     const auto index = right ? node.b : node.a;
     const auto base =
-        ArrayAdd(static_cast<std::ptrdiff_t>(Origin(index)),
+        ArrayAdd(as<std::ptrdiff_t>(Origin(index)),
                  Plan::Offset(node, 0, node.batch_end, batch, right));
     const auto rows = right ? node.n : node.m;
     // The packing traversal preserves row and reduction order even when
@@ -279,10 +277,10 @@ struct EinsumDerivative {
         for (std::size_t m = 0; m < node.m; ++m) {
           T value{}, derivative{};
           const auto base =
-              ArrayAdd(static_cast<std::ptrdiff_t>(Origin(node.a)),
+              ArrayAdd(as<std::ptrdiff_t>(Origin(node.a)),
                        Plan::Offset(node, 0, node.m_end, m, false));
           for (std::size_t k = 0; k < node.k; ++k) {
-            const auto at = static_cast<std::size_t>(ArrayAdd(
+            const auto at = as<std::size_t>(ArrayAdd(
                 base,
                 Plan::Offset(node, node.m_end, node.axes.size(), k, false)));
             if (need_value) {
@@ -411,14 +409,13 @@ struct EinsumDerivative {
     if (node.b == plan.kNone) {
       auto target = adjoint(node.a);
       for (std::size_t m = 0; m < node.m; ++m) {
-        const auto base =
-            ArrayAdd(static_cast<std::ptrdiff_t>(call.Origin(node.a)),
-                     plan.Offset(node, 0, node.m_end, m, false));
+        const auto base = ArrayAdd(as<std::ptrdiff_t>(call.Origin(node.a)),
+                                   plan.Offset(node, 0, node.m_end, m, false));
         for (std::size_t k = 0; k < node.k; ++k) {
           const auto at = ArrayAdd(
               base, plan.Offset(node, node.m_end, node.axes.size(), k, false));
-          target[static_cast<std::size_t>(at)] +=
-              plan.nodes_[node.a].conjugated ? ArrayConjugate(gradient[m])
+          target[as<std::size_t>(at)] += plan.nodes_[node.a].conjugated
+                                             ? ArrayConjugate(gradient[m])
                                              : gradient[m];
         }
       }
@@ -487,7 +484,7 @@ struct EinsumDerivative {
     auto outer = dense || view.Rank() == 0 ? 0 : view.Rank() - 1;
     while (outer) {
       const auto stride = view.strides()[outer - 1];
-      const auto width = static_cast<std::ptrdiff_t>(run);
+      const auto width = as<std::ptrdiff_t>(run);
       if (view.shape()[outer - 1] != 1 &&
           (stride % width || stride / width != step)) {
         break;
@@ -502,7 +499,7 @@ struct EinsumDerivative {
       for (std::size_t j = 0; j < run; ++j) {
         const auto value = scale * seed[base + j];
         const auto mapped = view.IsConjugated() ? ArrayConjugate(value) : value;
-        auto& out = target[offset + static_cast<std::ptrdiff_t>(j) * step];
+        auto& out = target[offset + as<std::ptrdiff_t>(j) * step];
         out += mapped;
       }
       auto next = row;
@@ -514,7 +511,7 @@ struct EinsumDerivative {
           break;
         }
         next /= size;
-        offset -= static_cast<std::ptrdiff_t>(size - 1) * stride;
+        offset -= as<std::ptrdiff_t>(size - 1) * stride;
       }
     }
   }
@@ -538,7 +535,7 @@ struct EinsumDerivative {
     }
     while (outer) {
       const auto axis = outer - 1;
-      const auto width = static_cast<std::ptrdiff_t>(run);
+      const auto width = as<std::ptrdiff_t>(run);
       if (shape[axis] != 1 &&
           (strides[axis] % width || strides[axis] / width != step)) {
         break;
@@ -559,7 +556,7 @@ struct EinsumDerivative {
         const auto normalized =
             T{} + (conjugated ? ArrayConjugate(value) : value);
         if (normalized != T{}) {
-          target[offset + static_cast<std::ptrdiff_t>(i) * step] += normalized;
+          target[offset + as<std::ptrdiff_t>(i) * step] += normalized;
         }
       }
       for (auto axis = outer; axis-- > 0;) {
@@ -568,7 +565,7 @@ struct EinsumDerivative {
           offset += strides[axis];
           break;
         }
-        offset -= static_cast<std::ptrdiff_t>(coordinate[axis]) * strides[axis];
+        offset -= as<std::ptrdiff_t>(coordinate[axis]) * strides[axis];
         coordinate[axis] = 0;
       }
     }

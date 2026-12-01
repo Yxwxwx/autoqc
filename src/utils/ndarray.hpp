@@ -24,6 +24,7 @@
 
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
+#include "utils/cast.hpp"
 #include "utils/lapack.hpp"
 #include "utils/simd.hpp"
 #include "utils/threading.hpp"
@@ -50,8 +51,7 @@ constexpr std::ptrdiff_t ArrayAdd(std::ptrdiff_t a, std::ptrdiff_t b) {
   return a + b;
 }
 constexpr std::size_t ArrayMagnitude(std::ptrdiff_t value) {
-  return value < 0 ? static_cast<std::size_t>(-(value + 1)) + 1
-                   : static_cast<std::size_t>(value);
+  return value < 0 ? as<std::size_t>(-(value + 1)) + 1 : as<std::size_t>(value);
 }
 constexpr std::ptrdiff_t ArrayStrideProduct(std::ptrdiff_t a,
                                             std::ptrdiff_t b) {
@@ -116,7 +116,7 @@ constexpr void ContiguousStrides(std::span<const std::size_t> shape,
   std::size_t current = 1;
   for (std::size_t i = 0; i < shape.size(); ++i) {
     const auto axis = order == ArrayOrder::kRowMajor ? shape.size() - 1 - i : i;
-    strides[axis] = static_cast<std::ptrdiff_t>(current);
+    strides[axis] = as<std::ptrdiff_t>(current);
     current = ArrayMultiply(current, shape[axis]);
   }
 }
@@ -161,7 +161,7 @@ struct NDArraySlice {
   constexpr Normalized Normalize(std::ptrdiff_t extent) const {
     ArrayRequire(extent >= 0, ArrayErrorCode::kBounds);
     if (kind == Kind::kAll) {
-      return {0, 1, static_cast<std::size_t>(extent)};
+      return {0, 1, as<std::size_t>(extent)};
     }
     if (kind != Kind::kRange || step == 0 ||
         step == std::numeric_limits<std::ptrdiff_t>::min()) {
@@ -177,12 +177,12 @@ struct NDArraySlice {
     }
     const auto low = step > 0 ? 0 : -1;
     const auto high = step > 0 ? extent : extent - 1;
-    first = std::clamp(first, static_cast<std::ptrdiff_t>(low), high);
-    last = std::clamp(last, static_cast<std::ptrdiff_t>(low), high);
+    first = std::clamp(first, as<std::ptrdiff_t>(low), high);
+    last = std::clamp(last, as<std::ptrdiff_t>(low), high);
     const auto length =
         step > 0 ? (first < last ? (last - first - 1) / step + 1 : 0)
                  : (first > last ? (first - last - 1) / -step + 1 : 0);
-    return {first, step, static_cast<std::size_t>(length)};
+    return {first, step, as<std::size_t>(length)};
   }
   static std::size_t Parse(std::string_view text,
                            std::span<NDArraySlice> output) {
@@ -327,7 +327,7 @@ class NDArray {
     return origin_ ? storage_.data() + origin_ : storage_.data();
   }
   constexpr std::size_t MaxStorageSpan() const {
-    return size_ ? static_cast<std::size_t>(max_ - min_) + 1 : 0;
+    return size_ ? as<std::size_t>(max_ - min_) + 1 : 0;
   }
   constexpr T* StorageBegin() const {
     return size_ ? data() + min_ : data();
@@ -349,8 +349,7 @@ class NDArray {
     ArrayRequire(linear < Size(), ArrayErrorCode::kBounds);
     std::ptrdiff_t offset = 0;
     for (auto axis = Rank(); axis-- > 0;) {
-      offset +=
-          strides_[axis] * static_cast<std::ptrdiff_t>(linear % shape_[axis]);
+      offset += strides_[axis] * as<std::ptrdiff_t>(linear % shape_[axis]);
       linear /= shape_[axis];
     }
     return offset;
@@ -360,7 +359,7 @@ class NDArray {
     std::ptrdiff_t offset = 0;
     for (std::size_t axis = 0; axis < Rank(); ++axis) {
       ArrayRequire(indices[axis] < shape_[axis], ArrayErrorCode::kBounds);
-      offset += strides_[axis] * static_cast<std::ptrdiff_t>(indices[axis]);
+      offset += strides_[axis] * as<std::ptrdiff_t>(indices[axis]);
     }
     return offset;
   }
@@ -380,8 +379,7 @@ class NDArray {
     std::size_t expected = 1;
     for (std::size_t i = 0; i < Rank(); ++i) {
       const auto axis = order == ArrayOrder::kRowMajor ? Rank() - 1 - i : i;
-      if (shape_[axis] > 1 &&
-          strides_[axis] != static_cast<std::ptrdiff_t>(expected)) {
+      if (shape_[axis] > 1 && strides_[axis] != as<std::ptrdiff_t>(expected)) {
         return false;
       }
       expected *= shape_[axis];
@@ -403,9 +401,9 @@ class NDArray {
     MetadataOutput(shape_out, strides_out, Rank());
     ArrayRequire(permutation.size() == Rank());
     for (std::size_t i = 0; i < Rank(); ++i) {
-      ArrayRequire(permutation[i] >= 0 &&
-                       static_cast<std::size_t>(permutation[i]) < Rank(),
-                   ArrayErrorCode::kBounds);
+      ArrayRequire(
+          permutation[i] >= 0 && as<std::size_t>(permutation[i]) < Rank(),
+          ArrayErrorCode::kBounds);
       for (std::size_t j = 0; j < i; ++j) {
         ArrayRequire(permutation[i] != permutation[j]);
       }
@@ -450,7 +448,7 @@ class NDArray {
         strides_out[output++] = 0;
         continue;
       }
-      const auto extent = static_cast<std::ptrdiff_t>(shape_[source]);
+      const auto extent = as<std::ptrdiff_t>(shape_[source]);
       if (slice.kind == NDArraySlice::Kind::kIndex) {
         ArrayRequire(slice.start.has_value(), ArrayErrorCode::kBounds);
         auto index = *slice.start;
@@ -476,12 +474,11 @@ class NDArray {
     }
     // Empty views keep the original valid origin (even for empty/reversed
     // axes).
-    const auto origin =
-        ArrayProduct(shape_out.first(rank))
-            ? ArrayAdd(static_cast<std::ptrdiff_t>(origin_), offset)
-            : static_cast<std::ptrdiff_t>(origin_);
+    const auto origin = ArrayProduct(shape_out.first(rank))
+                            ? ArrayAdd(as<std::ptrdiff_t>(origin_), offset)
+                            : as<std::ptrdiff_t>(origin_);
     return {storage_, shape_out.first(rank), strides_out.first(rank),
-            static_cast<std::size_t>(origin), conjugated_};
+            as<std::size_t>(origin), conjugated_};
   }
   NDArray SliceAxis(std::size_t axis, NDArraySlice slice) const
     requires(r != std::dynamic_extent)
@@ -511,10 +508,9 @@ class NDArray {
         }
       }
       for (std::size_t j = 0; j < match; ++j) {
-        target += std::find(groups.begin(),
-                            groups.begin() + static_cast<std::ptrdiff_t>(j),
-                            groups[j]) ==
-                  groups.begin() + static_cast<std::ptrdiff_t>(j);
+        target +=
+            std::find(groups.begin(), groups.begin() + as<std::ptrdiff_t>(j),
+                      groups[j]) == groups.begin() + as<std::ptrdiff_t>(j);
       }
       if (match == axis) {
         shape_out[rank] = shape_[axis];
@@ -754,29 +750,28 @@ static void ArrayCopyRange(const Source& source, NDArray<T, r> output, T alpha,
       }
     }
     for (; j < run; ++j) {
-      auto& y = output.data()[out + static_cast<std::ptrdiff_t>(j) * out_step];
+      auto& y = output.data()[out + as<std::ptrdiff_t>(j) * out_step];
       const T value =
           alpha == T{}
               ? T{}
-              : alpha *
-                    source.Read(in + static_cast<std::ptrdiff_t>(j) * in_step);
+              : alpha * source.Read(in + as<std::ptrdiff_t>(j) * in_step);
       y = beta == T{} ? value : (alpha == T{} ? beta * y : value + beta * y);
     }
     if (base + run == last) {
       break;
     }
     if (source_dense && alpha != T{}) {
-      in += static_cast<std::ptrdiff_t>(run);
+      in += as<std::ptrdiff_t>(run);
     }
     if (output_dense) {
-      out += static_cast<std::ptrdiff_t>(run);
+      out += as<std::ptrdiff_t>(run);
     }
     auto next = ++row;
     for (auto axis = outer_axes; axis-- > 0;) {
       const auto extent = output.shape()[axis];
       const bool carry = next % extent == 0;
       const auto delta =
-          carry ? -static_cast<std::ptrdiff_t>(extent - 1) : std::ptrdiff_t{1};
+          carry ? -as<std::ptrdiff_t>(extent - 1) : std::ptrdiff_t{1};
       if (!source_dense && alpha != T{}) {
         in += delta * source.strides()[axis];
       }
@@ -835,7 +830,7 @@ static void ArrayTransferRange(const View& view, std::size_t first,
       if (view.shape()[axis - 2] == 1) {
         continue;
       }
-      const auto width = static_cast<std::ptrdiff_t>(run);
+      const auto width = as<std::ptrdiff_t>(run);
       const auto outer = view.strides()[axis - 2];
       if (outer % width || outer / width != step) {
         break;
@@ -848,10 +843,10 @@ static void ArrayTransferRange(const View& view, std::size_t first,
       std::min(dense ? packed.size() : run - first % run, packed.size());
   for (std::size_t base = 0; base < packed.size();) {
     const auto logical = first + base;
-    const auto offset = dense ? static_cast<std::ptrdiff_t>(logical)
-                              : view.LinearOffset(logical);
+    const auto offset =
+        dense ? as<std::ptrdiff_t>(logical) : view.LinearOffset(logical);
     for (std::size_t j = 0; j < count; ++j) {
-      const auto position = offset + static_cast<std::ptrdiff_t>(j) * step;
+      const auto position = offset + as<std::ptrdiff_t>(j) * step;
       if constexpr (unpack) {
         view.data()[position] = packed[base + j];
       } else {
@@ -1004,16 +999,15 @@ MatrixLayout DescribeMatrix(const View& view) {
   const bool conjugated =
       view.IsConjugated() && !std::is_arithmetic_v<typename View::ValueType>;
   if (!conjugated && (n <= 1 || view.strides()[1] == 1) &&
-      (m <= 1 || view.strides()[0] >= static_cast<std::ptrdiff_t>(n))) {
-    return {BlasOperation::kNone,
-            m <= 1 ? std::max(n, std::size_t{1})
-                   : static_cast<std::size_t>(view.strides()[0])};
+      (m <= 1 || view.strides()[0] >= as<std::ptrdiff_t>(n))) {
+    return {BlasOperation::kNone, m <= 1 ? std::max(n, std::size_t{1})
+                                         : as<std::size_t>(view.strides()[0])};
   }
   if ((m <= 1 || view.strides()[0] == 1) &&
-      (n <= 1 || view.strides()[1] >= static_cast<std::ptrdiff_t>(m))) {
+      (n <= 1 || view.strides()[1] >= as<std::ptrdiff_t>(m))) {
     return {conjugated ? BlasOperation::kAdjoint : BlasOperation::kTranspose,
             n <= 1 ? std::max(m, std::size_t{1})
-                   : static_cast<std::size_t>(view.strides()[1])};
+                   : as<std::size_t>(view.strides()[1])};
   }
   return {};
 }
@@ -1162,9 +1156,9 @@ void MatmulInto(const EinsumExecutionPolicy& execution, const A& a, const B& b,
             // CPUs.
             const long double work =
                 2.L * m * n * k * (std::is_arithmetic_v<T> ? 1 : 4);
-            threading.outer_threads = static_cast<int>(std::max(
-                1.L, std::min({static_cast<long double>(execution.max_threads),
-                               static_cast<long double>(m), work / 65536})));
+            threading.outer_threads = as<int>(
+                std::max(1.L, std::min({as<long double>(execution.max_threads),
+                                        as<long double>(m), work / 65536})));
           }
 #endif
         }
@@ -1175,7 +1169,7 @@ void MatmulInto(const EinsumExecutionPolicy& execution, const A& a, const B& b,
           return BlasGemm(op_a, op_b, m, n, k, scale, pa, lda, pb, ldb,
                           accumulate, pc, ldc);
         }
-        const auto tasks = static_cast<std::size_t>(threading.outer_threads);
+        const auto tasks = as<std::size_t>(threading.outer_threads);
         const auto stride = op_a == BlasOperation::kNone ? lda : 1;
         bool ok = true;
 #ifdef _OPENMP
@@ -1299,9 +1293,8 @@ void ArrayPackFinite(const Source& source, NDArray<T, 2> output,
   ArrayRequire(source.Rank() == 2);
   for (std::size_t j = 0; j < source.shape()[1]; ++j) {
     for (std::size_t i = lower ? j : 0; i < source.shape()[0]; ++i) {
-      T value =
-          source.Read(static_cast<std::ptrdiff_t>(i) * source.strides()[0] +
-                      static_cast<std::ptrdiff_t>(j) * source.strides()[1]);
+      T value = source.Read(as<std::ptrdiff_t>(i) * source.strides()[0] +
+                            as<std::ptrdiff_t>(j) * source.strides()[1]);
       if (lower && i == j) {
         value = T(std::real(value));
       }
@@ -1557,14 +1550,12 @@ class NDArraySpace {
     Validate(block);
     ArrayRequire(column < Columns(block), ArrayErrorCode::kBounds);
     const auto origin =
-        block.Size()
-            ? ArrayAdd(static_cast<std::ptrdiff_t>(block.Origin()),
-                       ArrayStrideProduct(static_cast<std::ptrdiff_t>(column),
-                                          block.strides()[1]))
-            : static_cast<std::ptrdiff_t>(block.Origin());
+        block.Size() ? ArrayAdd(as<std::ptrdiff_t>(block.Origin()),
+                                ArrayStrideProduct(as<std::ptrdiff_t>(column),
+                                                   block.strides()[1]))
+                     : as<std::ptrdiff_t>(block.Origin());
     return NDArray<U, 1>(block.Storage(), {dimension_}, {block.strides()[0]},
-                         static_cast<std::size_t>(origin),
-                         block.IsConjugated());
+                         as<std::size_t>(origin), block.IsConjugated());
   }
   template <class U>
   auto Slice(NDArray<U, 2> block, std::size_t first, std::size_t count) const {
@@ -1573,14 +1564,13 @@ class NDArraySpace {
                  ArrayErrorCode::kBounds);
     const auto origin =
         count && dimension_
-            ? ArrayAdd(static_cast<std::ptrdiff_t>(block.Origin()),
-                       ArrayStrideProduct(static_cast<std::ptrdiff_t>(first),
+            ? ArrayAdd(as<std::ptrdiff_t>(block.Origin()),
+                       ArrayStrideProduct(as<std::ptrdiff_t>(first),
                                           block.strides()[1]))
-            : static_cast<std::ptrdiff_t>(block.Origin());
+            : as<std::ptrdiff_t>(block.Origin());
     return NDArray<U, 2>(block.Storage(), {dimension_, count},
                          {block.strides()[0], block.strides()[1]},
-                         static_cast<std::size_t>(origin),
-                         block.IsConjugated());
+                         as<std::size_t>(origin), block.IsConjugated());
   }
   template <class A, class B>
   bool Overlaps(A a, B b) const {
@@ -1639,9 +1629,8 @@ class NDArraySpace {
     // Compensated accumulation helps cancellation without squaring a norm.
     for (std::size_t i = 0; i < x.Size(); ++i) {
       const auto product =
-          ArrayConjugate(
-              x.Read(static_cast<std::ptrdiff_t>(i) * x.strides()[0])) *
-          y.Read(static_cast<std::ptrdiff_t>(i) * y.strides()[0]);
+          ArrayConjugate(x.Read(as<std::ptrdiff_t>(i) * x.strides()[0])) *
+          y.Read(as<std::ptrdiff_t>(i) * y.strides()[0]);
       const auto value = product - correction;
       const auto next = sum + value;
       correction = (next - sum) - value;

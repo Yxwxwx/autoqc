@@ -14,6 +14,7 @@
 #include "mol/gto_backend.hpp"
 #include "mol/mole.hpp"
 #include "scf/jk.hpp"
+#include "utils/cast.hpp"
 #include "utils/lapack.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
@@ -73,7 +74,7 @@ class UNOWorkspace {
   UNOWorkspace(std::size_t n, Allocator allocator,
                std::size_t limit = kMaxAllocation)
       : n_(n) {
-    ArrayRequire(n <= static_cast<std::size_t>(std::numeric_limits<int>::max()),
+    ArrayRequire(n <= as<std::size_t>(std::numeric_limits<int>::max()),
                  ArrayErrorCode::kOverflow);
     const auto size = EighWorkspace<T>(n);
     for (int i = 0; i < 6; ++i) {
@@ -152,7 +153,7 @@ class UNOWorkspace {
     report.metric_cutoff = options.overlap_cutoff * values.back();
     ArrayRequire(values.back() > 0 && values.front() >= -report.metric_cutoff,
                  ArrayErrorCode::kNumeric);
-    const auto first = static_cast<std::size_t>(
+    const auto first = as<std::size_t>(
         std::upper_bound(values.begin(), values.end(), report.metric_cutoff) -
         values.begin());
     const auto rank = report.rank = n_ - first;
@@ -245,7 +246,7 @@ class UNOWorkspace {
   }
   NDArray<T, 2> Matrix(std::size_t slot, std::size_t rows,
                        std::size_t columns) {
-    return {Part(slot), {rows, columns}, {static_cast<std::ptrdiff_t>(n_), 1}};
+    return {Part(slot), {rows, columns}, {as<std::ptrdiff_t>(n_), 1}};
   }
   static double RelativeDifference(NDArray<T, 2> a, NDArray<T, 2> b) {
     double error = 0, scale = 0;
@@ -418,8 +419,7 @@ class NaturalOrbitals {
         workspace.Compute(frame, Matrix(0).AsConst(), densities,
                           {Matrix(1), Matrix(2), occupations_.Span()}, options);
     ArrayRequire(
-        std::abs(report_.electrons -
-                 static_cast<double>(molecule_.View().electrons)) <=
+        std::abs(report_.electrons - as<double>(molecule_.View().electrons)) <=
             options.occupation_tolerance * std::max(1., report_.electrons),
         ArrayErrorCode::kNumeric);
   }
@@ -453,7 +453,7 @@ class NaturalOrbitals {
   NDArray<const T, 2> Coefficients() const& {
     return {Read(1).Storage(),
             {frame_.dimension, report_.rank},
-            {static_cast<std::ptrdiff_t>(frame_.dimension), 1}};
+            {as<std::ptrdiff_t>(frame_.dimension), 1}};
   }
   std::span<const double> Occupations() const& {
     return occupations_.Span().first(report_.rank);

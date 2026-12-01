@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/checkpoint.hpp"
 #include "utils/parallel.hpp"
 #include "utils/scratch.hpp"
@@ -133,13 +134,11 @@ static std::array<CheckpointArraySpec, 2> CheckpointTestSpecs() {
 }
 template <class T>
 static T CheckpointTestValue(std::size_t i, std::size_t j, int seed) {
-  const auto real =
-      static_cast<double>(seed) * 100 + static_cast<double>(i * 7 + j);
+  const auto real = as<double>(seed) * 100 + as<double>(i * 7 + j);
   if constexpr (std::is_same_v<T, double>) {
     return real;
   } else {
-    return T(real, static_cast<double>(seed) + static_cast<double>(i) -
-                       static_cast<double>(j));
+    return T(real, as<double>(seed) + as<double>(i) - as<double>(j));
   }
 }
 template <class T>
@@ -291,7 +290,7 @@ TEST(Checkpoint, MultiarrayCommitRetilingAndRepeatedBoundedGenerations) {
           FillCheckpointTensor(context, real.Handle(), seed);
           FillCheckpointTensor(context, spinor.Handle(), seed);
           {
-            auto writer = plan.Begin(static_cast<std::uint64_t>(seed));
+            auto writer = plan.Begin(as<std::uint64_t>(seed));
             EXPECT_THROW(writer.Commit(), ArrayError);
             EXPECT_THROW(plan.Begin(99), ArrayError);
             writer.WriteArray("real", real.Handle(), real_io);
@@ -305,11 +304,10 @@ TEST(Checkpoint, MultiarrayCommitRetilingAndRepeatedBoundedGenerations) {
             EXPECT_FALSE(plan.Active());
           }
           ReadCheckpointPair(context, budget.GetAllocator(), plan.Path(),
-                             static_cast<std::uint64_t>(seed), seed);
+                             as<std::uint64_t>(seed), seed);
           EXPECT_EQ(budget.Stats().live_bytes, live);
           EXPECT_EQ(session.Stats().registered_files, 2);
-          EXPECT_THROW(plan.Begin(static_cast<std::uint64_t>(seed)),
-                       ArrayError);
+          EXPECT_THROW(plan.Begin(as<std::uint64_t>(seed)), ArrayError);
         }
       }
       session.Finish(true);

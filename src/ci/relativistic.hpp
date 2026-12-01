@@ -28,6 +28,7 @@
 #include "scf/symmetry_state.hpp"
 #include "scf/x2cmp.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/group_action.hpp"
 #include "utils/parallel.hpp"
 
@@ -279,8 +280,8 @@ class CIDenseSpinorInput {
     Stage stage = Stage::kPreparing;
 
     JKTaskRange Tasks() const {
-      return {static_cast<std::size_t>(context.Rank()), kMaxAllocation,
-              static_cast<std::size_t>(context.Size())};
+      return {as<std::size_t>(context.Rank()), kMaxAllocation,
+              as<std::size_t>(context.Size())};
     }
 
     void MatchFrame(std::span<const std::uint64_t> identity) {
@@ -407,7 +408,7 @@ class CIDenseSpinorInput {
     }
     context.MatchWords(std::array<std::uint64_t, 4>{
         inactive.size(), active.size(),
-        2 * static_cast<std::uint64_t>(transform_kind) + target.has_value(),
+        2 * as<std::uint64_t>(transform_kind) + target.has_value(),
         projector != nullptr});
     if (transform_kind == Transform::kKramersPacked) {
       context.Require(active.size() % 2 == 0, ArrayErrorCode::kLayout);
@@ -1270,8 +1271,7 @@ class CIDenseSpinorInput {
           if (begin != end) {
             const std::span<const SpinorMOPair> bra(begin, end);
             const auto elements = bra.size() * ket.size();
-            destinations[used] = {
-                label, static_cast<std::size_t>(begin - ket.begin())};
+            destinations[used] = {label, as<std::size_t>(begin - ket.begin())};
             blocks[used++] = {
                 bra,
                 ket,
@@ -1316,7 +1316,7 @@ class CIDenseSpinorInput {
             const auto end_row =
                 write_end == first + count
                     ? block.bra.size()
-                    : static_cast<std::size_t>(
+                    : as<std::size_t>(
                           std::ranges::lower_bound(block.bra.subspan(start_row),
                                                    write_end, {},
                                                    &SpinorMOPair::address) -
@@ -1380,7 +1380,7 @@ class CIDenseSpinorInput {
         const auto [column, sign] = state.KramersPartner(active[i]);
         const auto pos = std::ranges::find(active, column);
         ArrayRequire(pos != active.end(), ArrayErrorCode::kLayout);
-        modes[i] = {static_cast<std::size_t>(pos - active.begin()), sign < 0};
+        modes[i] = {as<std::size_t>(pos - active.begin()), sign < 0};
       }
     }
     for (auto q = 1UZ, i = 0UZ; q < modes.size(); ++q) {

@@ -26,6 +26,7 @@
 #include "spaces.hpp"
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
+#include "utils/cast.hpp"
 #include "utils/lapack.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
@@ -49,7 +50,7 @@ class X2CWorkspace {
                std::size_t byte_limit = kMaxAllocation)
       : n_(n) {
     const auto m = ArrayMultiply(2, n);
-    ArrayRequire(m <= static_cast<std::size_t>(std::numeric_limits<int>::max()),
+    ArrayRequire(m <= as<std::size_t>(std::numeric_limits<int>::max()),
                  ArrayErrorCode::kOverflow);
     const auto work = EighWorkspace<T>(m);
     for (int i = 0; i < 4; ++i) {

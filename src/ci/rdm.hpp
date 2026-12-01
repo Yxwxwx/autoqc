@@ -14,6 +14,7 @@
 #include "ci/csf_space.hpp"
 #include "ci/space.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
 #include "utils/solver.hpp"
@@ -138,10 +139,9 @@ void CIPackedRDMInto(std::size_t modes, std::size_t electrons,
     if (!owns) {
       return;
     }
-    direct_output =
-        output.IsContiguous() && !output.IsConjugated() &&
-        output.strides()[1] == 1 &&
-        output.strides()[0] == static_cast<std::ptrdiff_t>(channels);
+    direct_output = output.IsContiguous() && !output.IsConjugated() &&
+                    output.strides()[1] == 1 &&
+                    output.strides()[0] == as<std::ptrdiff_t>(channels);
     if (direct_output) {
       FillInto(output, T{});
       gram_target = output;
@@ -251,8 +251,8 @@ void CIPackedRDMFromDeterminantsInto(std::size_t modes, std::size_t electrons,
   const bool share = bra.data() == ket.data() &&
                      bra.strides()[0] == ket.strides()[0] &&
                      bra.IsConjugated() == ket.IsConjugated();
-  const auto n_ranks = mpi ? static_cast<std::size_t>(context->Size()) : 1UZ;
-  const auto my_rank = mpi ? static_cast<std::size_t>(context->Rank()) : 0UZ;
+  const auto n_ranks = mpi ? as<std::size_t>(context->Size()) : 1UZ;
+  const auto my_rank = mpi ? as<std::size_t>(context->Rank()) : 0UZ;
   const auto dim = space->Dimension();
   const auto first_row = [&](std::size_t rank) {
     return (dim / n_ranks) * rank + (dim % n_ranks) * rank / n_ranks;
@@ -699,12 +699,10 @@ void CISpinFreeCanonicalRDMsFromCSFInto(
       }
     }
     const auto src_dim = spaces[src_irrep]->Dimension();
-    const std::size_t n_ranks = context && context->Size() > 1
-                                    ? static_cast<std::size_t>(context->Size())
-                                    : 1UZ;
-    const std::size_t my_rank = context && context->Size() > 1
-                                    ? static_cast<std::size_t>(context->Rank())
-                                    : 0UZ;
+    const std::size_t n_ranks =
+        context && context->Size() > 1 ? as<std::size_t>(context->Size()) : 1UZ;
+    const std::size_t my_rank =
+        context && context->Size() > 1 ? as<std::size_t>(context->Rank()) : 0UZ;
     const auto row_begin = (src_dim * my_rank) / n_ranks;
     const auto row_end = (src_dim * (my_rank + 1)) / n_ranks;
     for (std::uint16_t g = 0; g < Group::kIrrepCount; ++g) {
@@ -910,24 +908,22 @@ void CISpinFreeCanonicalRDMsFromCSFInto(
             if (is_bra) {
               // E_{a b} E_{c d} |bra> = (E_{d c} E_{b a})† |bra> ->
               // (p1,q1)=(d,c), (p2,q2)=(b,a)
-              plan.channels.Data()[cur[g2_ir]++] = {
-                  static_cast<std::uint16_t>(d),
-                  static_cast<std::uint16_t>(c),
-                  static_cast<std::uint16_t>(b),
-                  static_cast<std::uint16_t>(a),
-                  g1_ir,
-                  static_cast<std::uint32_t>(sc),
-                  static_cast<std::uint32_t>(vc)};
+              plan.channels.Data()[cur[g2_ir]++] = {as<std::uint16_t>(d),
+                                                    as<std::uint16_t>(c),
+                                                    as<std::uint16_t>(b),
+                                                    as<std::uint16_t>(a),
+                                                    g1_ir,
+                                                    as<std::uint32_t>(sc),
+                                                    as<std::uint32_t>(vc)};
             } else {
               // E_{a b} E_{c d} |ket> -> (p3,q3)=(a,b), (p4,q4)=(c,d)
-              plan.channels.Data()[cur[g2_ir]++] = {
-                  static_cast<std::uint16_t>(a),
-                  static_cast<std::uint16_t>(b),
-                  static_cast<std::uint16_t>(c),
-                  static_cast<std::uint16_t>(d),
-                  g1_ir,
-                  static_cast<std::uint32_t>(sc),
-                  static_cast<std::uint32_t>(vc)};
+              plan.channels.Data()[cur[g2_ir]++] = {as<std::uint16_t>(a),
+                                                    as<std::uint16_t>(b),
+                                                    as<std::uint16_t>(c),
+                                                    as<std::uint16_t>(d),
+                                                    g1_ir,
+                                                    as<std::uint32_t>(sc),
+                                                    as<std::uint32_t>(vc)};
             }
           }
         }
@@ -987,12 +983,10 @@ void CISpinFreeCanonicalRDMsFromCSFInto(
                                          orbitals, orbitals});
 
   constexpr std::size_t kPageRows = 64;
-  const std::size_t n_ranks = context && context->Size() > 1
-                                  ? static_cast<std::size_t>(context->Size())
-                                  : 1UZ;
-  const std::size_t my_rank = context && context->Size() > 1
-                                  ? static_cast<std::size_t>(context->Rank())
-                                  : 0UZ;
+  const std::size_t n_ranks =
+      context && context->Size() > 1 ? as<std::size_t>(context->Size()) : 1UZ;
+  const std::size_t my_rank =
+      context && context->Size() > 1 ? as<std::size_t>(context->Rank()) : 0UZ;
 
   std::size_t max_cols_b = 0, max_cols_k = 0;
   for (std::uint16_t g2 = 0; g2 < Group::kIrrepCount; ++g2) {
@@ -1281,10 +1275,10 @@ void CISpinFreeCanonicalRDMsFromDeterminantsInto(
           CIDeterminantSpace::Toggle(bits.Span(), p);
           const auto to = sp.RankOccupation(bits.Span());
           const auto pq = p * orbitals + q;
-          by_pq[pq].push_back({static_cast<std::uint32_t>(to),
-                               static_cast<std::uint32_t>(from), s});
-          by_row[to].push_back({static_cast<std::uint32_t>(pq),
-                                static_cast<std::uint32_t>(from), s});
+          by_pq[pq].push_back(
+              {as<std::uint32_t>(to), as<std::uint32_t>(from), s});
+          by_row[to].push_back(
+              {as<std::uint32_t>(pq), as<std::uint32_t>(from), s});
           CIDeterminantSpace::Toggle(bits.Span(), p);
         }
         CIDeterminantSpace::Toggle(bits.Span(), q);
@@ -1305,12 +1299,10 @@ void CISpinFreeCanonicalRDMsFromDeterminantsInto(
   const auto alpha_hops = build_hops(up);
   const auto beta_hops = build_hops(down);
 
-  const std::size_t n_ranks = context && context->Size() > 1
-                                  ? static_cast<std::size_t>(context->Size())
-                                  : 1UZ;
-  const std::size_t my_rank = context && context->Size() > 1
-                                  ? static_cast<std::size_t>(context->Rank())
-                                  : 0UZ;
+  const std::size_t n_ranks =
+      context && context->Size() > 1 ? as<std::size_t>(context->Size()) : 1UZ;
+  const std::size_t my_rank =
+      context && context->Size() > 1 ? as<std::size_t>(context->Rank()) : 0UZ;
 
   // Build V1[det, p*n + q] = <det | E_{pq} | state>.
   const auto build_v1 = [&](NDArray<const T, 1> state) {

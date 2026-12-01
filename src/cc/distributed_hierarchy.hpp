@@ -21,6 +21,7 @@
 #include "cc/distributed_coupling.hpp"
 #include "cc/iteration.hpp"
 #include "cc/iteration_storage.hpp"
+#include "utils/cast.hpp"
 #include "utils/ga_solver.hpp"
 #include "utils/linear_solver_storage.hpp"
 #include "wick/distributed.hpp"
@@ -577,7 +578,7 @@ class DistributedCCHierarchyResult {
     std::array<Buffer<std::size_t>, kBlocks> offsets;
     std::size_t tile_count = 0;
     [[maybe_unused]] bool projection_spans_tiles = false;
-    const auto ranks = static_cast<std::size_t>(context.Size());
+    const auto ranks = as<std::size_t>(context.Size());
     Plan::ForBlocks([&]<std::size_t b, std::size_t rank> {
       const auto model = std::get<b>(models);
       if (!model.IsBound()) {
@@ -1023,7 +1024,7 @@ class DistributedCCHierarchyResult {
         }
       }
       // Degree-weighted recurrence for the nilpotent exponential exp(T).
-      wave.Span()[i] = value / static_cast<double>(degree);
+      wave.Span()[i] = value / as<double>(degree);
       const auto magnitude = std::abs(wave.Span()[i]);
       norm2 += magnitude * magnitude;
     }
@@ -1032,7 +1033,7 @@ class DistributedCCHierarchyResult {
     }
     for (std::size_t i = 0; i < solution.size(); ++i) {
       const auto part = masks.Span()[first + i + 1];
-      const auto rank = static_cast<std::size_t>(std::popcount(part[0]));
+      const auto rank = as<std::size_t>(std::popcount(part[0]));
       T value{};
       for (std::size_t j = first + i + 1; j < size; ++j) {
         const auto target = masks.Span()[j];
@@ -1075,7 +1076,7 @@ class DistributedCCHierarchyResult {
       });
     });
     const auto total = offsets.back();
-    const auto ranks = static_cast<std::size_t>(context.Size());
+    const auto ranks = as<std::size_t>(context.Size());
     const auto width = (total - 1) / ranks + 1;
     const GlobalArraySpec<1> spec{{total}, {width}};
     GlobalArray<T, 1> local(context, a, spec, budget.AvailableBytes());
@@ -2343,7 +2344,7 @@ class DistributedCCHierarchyResult {
           if (stream_response) {
             using Rows = DiskKrylovRows<T>;
             constexpr auto columns = kBlocks + 1;
-            const auto ranks = static_cast<std::size_t>(context.Size());
+            const auto ranks = as<std::size_t>(context.Size());
             Buffer<std::size_t> lengths, offsets;
             std::array<std::size_t, kBlocks> strides{};
             context.Validate([&] {
@@ -2365,9 +2366,9 @@ class DistributedCCHierarchyResult {
                   if (q.IsBound()) {
                     lengths.Span()[owner] = ArraySizeAdd(
                         lengths.Span()[owner],
-                        ArrayMultiply(strides[b],
-                                      q.Descriptor().TileCountForRank(
-                                          static_cast<int>(owner))));
+                        ArrayMultiply(
+                            strides[b],
+                            q.Descriptor().TileCountForRank(as<int>(owner))));
                   }
                 }
               });
@@ -2669,7 +2670,7 @@ class DistributedCCHierarchyResult {
   static constexpr double ExcitationWeight(std::size_t rank) {
     double weight = 1.;
     for (std::size_t k = 2; k <= rank; ++k) {
-      weight *= static_cast<double>(k);
+      weight *= as<double>(k);
     }
     return weight;
   }
@@ -3940,8 +3941,7 @@ class DistributedCCHierarchyResult {
         std::bit_cast<std::uint64_t>(options.mixing.damping),
         std::bit_cast<std::uint64_t>(options.mixing.rank_cutoff),
         std::bit_cast<std::uint64_t>(options.mixing.coefficient_limit),
-        options.mixing.profile,
-        static_cast<std::uint64_t>(execution.max_threads),
+        options.mixing.profile, as<std::uint64_t>(execution.max_threads),
         std::to_underlying(execution.threading)});
     std::uint64_t spectrum = 14695981039346656037ULL;
     for (std::size_t s = 0; s < 2; ++s) {
@@ -4218,7 +4218,7 @@ class DistributedCCHierarchyResult {
           constexpr double weight = [] {
             double weight = 1.;
             for (std::size_t k = 2; k <= rank; ++k) {
-              weight /= static_cast<double>(k);
+              weight /= as<double>(k);
             }
             return weight;
           }();
@@ -4244,7 +4244,7 @@ class DistributedCCHierarchyResult {
       CheckRootLayout(context, previous);
       double weight = 1.;
       Plan::ForBlocks([&]<std::size_t b, std::size_t rank> {
-        weight /= static_cast<double>(rank);
+        weight /= as<double>(rank);
         const auto current =
             std::get<b>(blocks_)->Handle().Descriptor().LocalStorage();
         const auto prior =
@@ -4273,7 +4273,7 @@ class DistributedCCHierarchyResult {
       std::array<std::pair<std::array<int, rank>, int>, permutations> result;
       std::array<int, rank> order{};
       for (std::size_t i = 0; i < rank; ++i) {
-        order[i] = static_cast<int>(i);
+        order[i] = as<int>(i);
       }
       for (auto& [axes, sign] : result) {
         axes = order;
@@ -4297,11 +4297,11 @@ class DistributedCCHierarchyResult {
         std::array<int, 2 * rank> axes{}, inverse{};
         for (std::size_t j = 0; j < rank; ++j) {
           axes[j] = holes[j];
-          axes[rank + j] = static_cast<int>(rank) + particles[j];
+          axes[rank + j] = as<int>(rank) + particles[j];
         }
         for (std::size_t j = 0; j < axes.size(); ++j) {
           permuted[j] = coords[axes[j]];
-          inverse[axes[j]] = static_cast<int>(j);
+          inverse[axes[j]] = as<int>(j);
         }
         visit(descriptor.TileId(permuted), axes, inverse, T(factor * h * p));
       }

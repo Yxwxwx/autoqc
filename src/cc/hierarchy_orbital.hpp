@@ -28,6 +28,7 @@
 #include "cc/psa3.hpp"
 #include "cc/response.hpp"
 #include "method.hpp"
+#include "utils/cast.hpp"
 #include "utils/resources.hpp"
 #include "wick/orbital.hpp"
 
@@ -680,7 +681,7 @@ class CCHierarchyResult {
     using Kernels = CCHierarchyProfile<rank, T>::Kernels;
     const auto found = std::ranges::find(Kernels::kRanks, excitation_rank);
     ArrayRequire(found != Kernels::kRanks.end(), ArrayErrorCode::kBounds);
-    const auto b = static_cast<std::size_t>(found - Kernels::kRanks.begin());
+    const auto b = as<std::size_t>(found - Kernels::kRanks.begin());
     const auto values =
         amplitudes_.Span().subspan(offsets_[b], offsets_[b + 1] - offsets_[b]);
     return {values, {values.size()}};

@@ -16,6 +16,7 @@
 
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
+#include "utils/cast.hpp"
 #include "utils/lapack.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
@@ -246,12 +247,11 @@ class SCFOrbitalChart {
       RotatePair(a, pair, -z);
     }
     for (std::size_t k = 0; k < Coordinates(); ++k) {
-      const auto offset =
-          ArrayAdd(static_cast<std::ptrdiff_t>(coordinates.Origin()),
-                   coordinates.LinearOffset(k));
-      adjoint[static_cast<std::size_t>(offset)] +=
-          coordinates.IsConjugated() ? ArrayConjugate(gradient[k])
-                                     : gradient[k];
+      const auto offset = ArrayAdd(as<std::ptrdiff_t>(coordinates.Origin()),
+                                   coordinates.LinearOffset(k));
+      adjoint[as<std::size_t>(offset)] += coordinates.IsConjugated()
+                                              ? ArrayConjugate(gradient[k])
+                                              : gradient[k];
     }
   }
 
@@ -335,12 +335,11 @@ class SCFOrbitalChart {
       RotatePairJvp(a, da, pair, -z, -dz);
     }
     for (std::size_t k = 0; k < Coordinates(); ++k) {
-      const auto offset =
-          ArrayAdd(static_cast<std::ptrdiff_t>(coordinates.Origin()),
-                   coordinates.LinearOffset(k));
-      adjoint[static_cast<std::size_t>(offset)] +=
-          coordinates.IsConjugated() ? ArrayConjugate(gradient[k])
-                                     : gradient[k];
+      const auto offset = ArrayAdd(as<std::ptrdiff_t>(coordinates.Origin()),
+                                   coordinates.LinearOffset(k));
+      adjoint[as<std::size_t>(offset)] += coordinates.IsConjugated()
+                                              ? ArrayConjugate(gradient[k])
+                                              : gradient[k];
     }
   }
 

@@ -11,6 +11,7 @@
 #include <gtest/gtest.h>
 
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/solver.hpp"
 
@@ -23,11 +24,11 @@ void CheckLinearSolvers() {
   std::array<T, kN * kN> matrix{};
   std::array<T, kN> rhs{}, solution{}, truth{};
   for (std::size_t i = 0; i < kN; ++i) {
-    truth[i] = T(std::cos(static_cast<double>(i)));
+    truth[i] = T(std::cos(as<double>(i)));
     if constexpr (!std::same_as<T, double>) {
-      truth[i] += T{0, std::sin(static_cast<double>(i + 1))};
+      truth[i] += T{0, std::sin(as<double>(i + 1))};
     }
-    matrix[kN * i + i] = T(3. + static_cast<double>(i));
+    matrix[kN * i + i] = T(3. + as<double>(i));
     if (i + 1 < kN) {
       T off(.3);
       if constexpr (!std::same_as<T, double>) {

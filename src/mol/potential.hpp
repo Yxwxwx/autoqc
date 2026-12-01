@@ -14,6 +14,7 @@
 #include "mol/gto_backend.hpp"
 #include "mol/mole.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/lapack.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
@@ -162,7 +163,7 @@ void GaussianPotentialInto(MoleView molecule, GtoRequest request,
             function(nullptr, nullptr, indices.data(), atoms.data(), natm,
                      shells.data(), nbas, env.data(), nullptr, nullptr);
         ArrayRequire(required > 0, ArrayErrorCode::kBackend);
-        cache_count = std::max(cache_count, static_cast<std::size_t>(required));
+        cache_count = std::max(cache_count, as<std::size_t>(required));
       }
     }
   }

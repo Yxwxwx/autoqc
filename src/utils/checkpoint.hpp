@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
 #include "utils/scratch.hpp"
@@ -154,9 +155,9 @@ class CheckpointManifest {
     for (const auto& entry : entries_) {
       StorageMatchText(context, entry.name.data());
       std::array<std::uint64_t, 67> words{};
-      words[0] = static_cast<std::uint64_t>(entry.dtype);
+      words[0] = as<std::uint64_t>(entry.dtype);
       words[1] = entry.rank;
-      words[2] = static_cast<std::uint64_t>(entry.layout);
+      words[2] = as<std::uint64_t>(entry.layout);
       for (std::size_t i = 0; i < 32; ++i) {
         words[3 + i] = entry.shape[i];
         words[35 + i] = entry.chunks[i];
@@ -240,7 +241,7 @@ class CheckpointMetadata {
           HdfReadInteger(file.file_.Get(), "required_arrays", guard);
       guard.Require(required > 0 && required <= entries.size(),
                     StorageErrorCode::kSchema);
-      count = static_cast<std::size_t>(required);
+      count = as<std::size_t>(required);
       HdfHandle manifest(H5Gopen2(file.file_.Get(), "/manifest", H5P_DEFAULT),
                          H5Gclose, guard);
       for (auto& entry : entries.first(count)) {
@@ -399,10 +400,10 @@ class CheckpointMetadata {
         HdfHandle type(H5Dget_type(data.Get()), H5Tclose, guard);
         auto expected = CheckpointDiskType(entry.dtype, guard);
         HdfHandle space(H5Dget_space(data.Get()), H5Sclose, guard);
-        guard.Require(H5Tequal(type.Get(), expected.Get()) > 0 &&
-                          H5Sget_simple_extent_ndims(space.Get()) ==
-                              static_cast<int>(entry.rank),
-                      StorageErrorCode::kSchema);
+        guard.Require(
+            H5Tequal(type.Get(), expected.Get()) > 0 &&
+                H5Sget_simple_extent_ndims(space.Get()) == as<int>(entry.rank),
+            StorageErrorCode::kSchema);
         std::array<hsize_t, 32> shape{};
         HdfCheck(H5Sget_simple_extent_dims(space.Get(), shape.data(), nullptr),
                  guard);
@@ -433,9 +434,9 @@ class CheckpointMetadata {
                       StorageErrorCode::kSchema);
         if (layout == H5D_CHUNKED) {
           std::array<hsize_t, 32> chunks{};
-          HdfCheck(H5Pget_chunk(create.Get(), static_cast<int>(entry.rank),
-                                chunks.data()),
-                   guard);
+          HdfCheck(
+              H5Pget_chunk(create.Get(), as<int>(entry.rank), chunks.data()),
+              guard);
           for (std::size_t i = 0; i < entry.rank; ++i) {
             guard.Require(
                 chunks[i] > 0 &&
@@ -461,11 +462,10 @@ class CheckpointMetadata {
     Native(file, [&] {
       file.guard_.Require(
           HdfReadInteger(file.file_.Get(), "state", file.guard_) ==
-              static_cast<std::uint64_t>(HdfFileState::kStaging),
+              as<std::uint64_t>(HdfFileState::kStaging),
           StorageErrorCode::kSchema);
       HdfWriteInteger(file.file_.Get(), "state",
-                      static_cast<std::uint64_t>(HdfFileState::kComplete),
-                      file.guard_);
+                      as<std::uint64_t>(HdfFileState::kComplete), file.guard_);
     });
     file.state_ = HdfFileState::kComplete;
   }
@@ -532,7 +532,7 @@ class CheckpointPlan {
         allow_root_streaming_(allow_root_streaming),
         limits_(limits) {
     context_.MatchWords(std::array<std::uint64_t, 6>{
-        0x43484b50, static_cast<std::uint64_t>(backend), allow_root_streaming,
+        0x43484b50, as<std::uint64_t>(backend), allow_root_streaming,
         limits.chunk_bytes, limits.metadata_bytes, limits.sieve_bytes});
     context_.Validate([&] {
       session.CheckActive();
@@ -847,7 +847,7 @@ class CheckpointWriter {
         for (std::size_t i = 0; i < rank; ++i) {
           ArrayRequire(words[rank + i] <= kMaxAllocation,
                        ArrayErrorCode::kOverflow);
-          block[i] = static_cast<std::size_t>(words[rank + i]);
+          block[i] = as<std::size_t>(words[rank + i]);
         }
         const auto count = ArrayProduct(block);
         total = ArraySizeAdd(total, count);
@@ -917,7 +917,7 @@ class CheckpointReader {
       context_.Require(mode <= CheckpointReadMode::kDiscoverShapes,
                        ArrayErrorCode::kLayout);
       context_.MatchWords(
-          std::array<std::uint64_t, 1>{static_cast<std::uint64_t>(mode)});
+          std::array<std::uint64_t, 1>{as<std::uint64_t>(mode)});
       if (mode == CheckpointReadMode::kDiscoverShapes) {
         manifest_.DiscoverShapes(file_);
       }

@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "utils/cast.hpp"
 #include "utils/einsum.hpp"
 #include "utils/einsum_response.hpp"
 #include "utils/lapack.hpp"
@@ -409,10 +410,10 @@ class WickContractionWorkspace {
       for (std::size_t axis = arity; axis-- > 0;) {
         const auto [leaf, at] = Data::slots[slot].witnesses[axis];
         shapes_[slot][axis] = inputs[leaf].shape()[at];
-        ArrayRequire(size <= static_cast<std::size_t>(
-                                 std::numeric_limits<std::ptrdiff_t>::max()),
-                     ArrayErrorCode::kOverflow);
-        strides_[slot][axis] = static_cast<std::ptrdiff_t>(size);
+        ArrayRequire(
+            size <= as<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max()),
+            ArrayErrorCode::kOverflow);
+        strides_[slot][axis] = as<std::ptrdiff_t>(size);
         size = ArrayMultiply(size, shapes_[slot][axis]);
       }
       if (slot < Data::kLeaves) {
@@ -636,15 +637,14 @@ class WickContractionWorkspace {
         auto next = output.begin();
         for (std::size_t i = 0; i < no; ++i) {
           for (std::size_t a = 0; a < nv; ++a) {
-            const auto row = static_cast<std::ptrdiff_t>(i) * strides[0] +
-                             static_cast<std::ptrdiff_t>(a) * strides[2];
+            const auto row = as<std::ptrdiff_t>(i) * strides[0] +
+                             as<std::ptrdiff_t>(a) * strides[2];
             for (std::size_t j = 0; j <= i; ++j) {
-              const auto base =
-                  row + static_cast<std::ptrdiff_t>(j) * strides[1];
+              const auto base = row + as<std::ptrdiff_t>(j) * strides[1];
               for (std::size_t b = 0; b < (j == i ? a + 1 : nv); ++b) {
                 const auto value =
-                    alpha * source.Read(base + static_cast<std::ptrdiff_t>(b) *
-                                                   strides[3]);
+                    alpha *
+                    source.Read(base + as<std::ptrdiff_t>(b) * strides[3]);
                 *next = spec.first ? value : value + T{1} * *next;
                 ++next;
               }
@@ -659,9 +659,8 @@ class WickContractionWorkspace {
     }
     std::ptrdiff_t hole_offset = 0, particle_offset = 0;
     for (std::size_t axis = 0; axis < rank; ++axis) {
-      hole_offset += static_cast<std::ptrdiff_t>(axis) * strides[axis];
-      particle_offset +=
-          static_cast<std::ptrdiff_t>(axis) * strides[axis + rank];
+      hole_offset += as<std::ptrdiff_t>(axis) * strides[axis];
+      particle_offset += as<std::ptrdiff_t>(axis) * strides[axis + rank];
     }
     const auto initial_particle_offset = particle_offset;
     const auto advance = [&](std::size_t begin, std::size_t extent,
@@ -674,10 +673,9 @@ class WickContractionWorkspace {
           // Each coordinate update stays inside the validated affine view.
           offset += strides[begin + axis];
           for (std::size_t lower = 0; lower < axis; ++lower) {
-            offset +=
-                (static_cast<std::ptrdiff_t>(lower) -
-                 static_cast<std::ptrdiff_t>(coordinates[begin + lower])) *
-                strides[begin + lower];
+            offset += (as<std::ptrdiff_t>(lower) -
+                       as<std::ptrdiff_t>(coordinates[begin + lower])) *
+                      strides[begin + lower];
             coordinates[begin + lower] = lower;
           }
           return true;

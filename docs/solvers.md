@@ -14,13 +14,14 @@
 
 ```cpp
 #include <array>
+#include "utils/cast.hpp"
 #include "utils/linear_solver.hpp"
 #include "utils/msg.hpp"
 
 std::array<double, 3> rhs{1, 2, 3}, initial{};
 auto action = [](auto x, auto y) {
   for (std::size_t i = 0; i < 3; ++i) {
-    y.At({i}) = (2.0 + static_cast<double>(i)) * x.At({i});
+    y.At({i}) = (2.0 + autoqc::as<double>(i)) * x.At({i});
   }
 };
 auto result = autoqc::Pcg(action,

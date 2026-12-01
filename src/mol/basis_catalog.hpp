@@ -8,6 +8,7 @@
 #include <string_view>
 
 #include "mol/basis.hpp"  // IWYU pragma: export
+#include "utils/cast.hpp"
 
 namespace autoqc {
 
@@ -26,8 +27,8 @@ struct BasisCatalogEntry {
     for (std::size_t d = 0; d < digests.size(); ++d) {
       for (std::size_t b = 0; b < 32; ++b) {
         const auto i = d * 64 + b * 2;
-        (*digests[d])[b] = static_cast<std::uint8_t>(
-            16 * digit(identity_hex[i]) + digit(identity_hex[i + 1]));
+        (*digests[d])[b] = as<std::uint8_t>(16 * digit(identity_hex[i]) +
+                                            digit(identity_hex[i + 1]));
       }
     }
     return result;
@@ -86,9 +87,9 @@ constexpr std::size_t CatalogWord(
   std::size_t result = 0;
   for (std::size_t b = 0; b < bytes; ++b) {
     const auto index = offset + b;
-    result |= static_cast<std::size_t>(
-                  static_cast<unsigned char>(data[index / 4096][index % 4096]))
-              << (8 * b);
+    result |=
+        as<std::size_t>(as<unsigned char>(data[index / 4096][index % 4096]))
+        << (8 * b);
   }
   return result;
 }
@@ -100,7 +101,7 @@ struct CatalogShells {
     ArrayRequire(index < count, ArrayErrorCode::kBounds);
     const auto start = offset + index * 3;
     return {element,
-            static_cast<std::uint32_t>(CatalogWord(kCatalogTopology, start, 1)),
+            as<std::uint32_t>(CatalogWord(kCatalogTopology, start, 1)),
             CatalogWord(kCatalogTopology, start + 1, 1),
             CatalogWord(kCatalogTopology, start + 2, 1),
             0,

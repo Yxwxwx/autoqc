@@ -16,6 +16,7 @@
 
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
+#include "utils/cast.hpp"
 #include "utils/einsum.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
@@ -227,7 +228,7 @@ class SymmetryView {
         for (std::size_t axis = 0; axis < rank_; ++axis) {
           transformed[axis] = coordinate[permutation.axes[axis]];
         }
-        const auto value = static_cast<ValueType>(permutation.sign) *
+        const auto value = autoqc::as<ValueType>(permutation.sign) *
                            ReadUnchecked(transformed);
         ArrayRequire(std::isfinite(std::abs(expected)) &&
                          std::isfinite(std::abs(value)) &&
@@ -300,10 +301,10 @@ class SymmetryView {
           space.extent <= kMaxAllocation && space.first <= kMaxAllocation,
           ArrayErrorCode::kOverflow);
       if (space.extent > 1) {
-        ArrayRequire(ArrayAdd(static_cast<std::ptrdiff_t>(space.first),
-                              ArrayStrideProduct(space.step,
-                                                 static_cast<std::ptrdiff_t>(
-                                                     space.extent - 1))) >= 0,
+        ArrayRequire(ArrayAdd(as<std::ptrdiff_t>(space.first),
+                              ArrayStrideProduct(
+                                  space.step,
+                                  as<std::ptrdiff_t>(space.extent - 1))) >= 0,
                      ArrayErrorCode::kBounds);
       }
     }
@@ -388,8 +389,7 @@ class SymmetryView {
     if (layout_ == SymmetryLayout::kDense) {
       std::ptrdiff_t offset = 0;
       for (std::size_t axis = 0; axis < rank_; ++axis) {
-        offset +=
-            static_cast<std::ptrdiff_t>(index[axis]) * payload_.strides()[axis];
+        offset += as<std::ptrdiff_t>(index[axis]) * payload_.strides()[axis];
       }
       return {offset, 1, true};
     }
@@ -423,8 +423,8 @@ class SymmetryView {
         column = 0;
       }
     }
-    return {static_cast<std::ptrdiff_t>(row) * payload_.strides()[0] +
-                static_cast<std::ptrdiff_t>(column) * payload_.strides()[1],
+    return {as<std::ptrdiff_t>(row) * payload_.strides()[0] +
+                as<std::ptrdiff_t>(column) * payload_.strides()[1],
             sign, canonical};
   }
   constexpr ValueType ReadUnchecked(std::array<std::size_t, 4> index) const {
@@ -469,11 +469,11 @@ void ConvertSymmetryInto(const SymmetryView<A>& input,
         output.Layout() == SymmetryLayout::kPairs) {
       std::size_t packed = 0;
       for (std::size_t i = 0; i < destination.shape()[0]; ++i) {
-        const auto row = static_cast<std::ptrdiff_t>(i);
+        const auto row = as<std::ptrdiff_t>(i);
         for (std::size_t j = 0; j <= i; ++j, ++packed) {
-          const auto column = static_cast<std::ptrdiff_t>(j);
-          const T value = static_cast<T>(source.Read(
-              static_cast<std::ptrdiff_t>(packed) * source.strides()[0]));
+          const auto column = as<std::ptrdiff_t>(j);
+          const T value = autoqc::as<T>(
+              source.Read(as<std::ptrdiff_t>(packed) * source.strides()[0]));
           destination.data()[row * destination.strides()[0] +
                              column * destination.strides()[1]] = value;
           if (i != j) {
@@ -489,22 +489,22 @@ void ConvertSymmetryInto(const SymmetryView<A>& input,
     const auto index = output.Coordinates(linear);
     T value{};
     if (mode == SymmetryConversion::kCopy) {
-      value = static_cast<T>(input.Read(std::span(index).first(input.Rank())));
+      value = autoqc::as<T>(input.Read(std::span(index).first(input.Rank())));
     } else {
       for (const auto& permutation : permutations) {
         auto transformed = index;
         for (std::size_t axis = 0; axis < input.Rank(); ++axis) {
           transformed[axis] = index[permutation.axes[axis]];
         }
-        const T term = static_cast<T>(
+        const T term = autoqc::as<T>(
             input.Read(std::span(transformed).first(input.Rank())));
         value += permutation.sign == 1 ? term : -term;
       }
       if (mode == SymmetryConversion::kProject) {
         if constexpr (std::is_arithmetic_v<T>) {
-          value /= static_cast<T>(permutations.size());
+          value /= autoqc::as<T>(permutations.size());
         } else {
-          value /= static_cast<ArrayReal<T>>(permutations.size());
+          value /= as<ArrayReal<T>>(permutations.size());
         }
       }
     }
@@ -596,11 +596,11 @@ void ConvertSymmetryVjpInto(
     const auto mapped = input.Map(index);
     if (mapped.sign) {
       const auto offset =
-          ArrayAdd(static_cast<std::ptrdiff_t>(source.Origin()), mapped.offset);
+          ArrayAdd(as<std::ptrdiff_t>(source.Origin()), mapped.offset);
       if (mapped.sign < 0) {
         value = -value;
       }
-      adjoint[static_cast<std::size_t>(offset)] +=
+      adjoint[as<std::size_t>(offset)] +=
           source.IsConjugated() ? ArrayConjugate(value) : value;
     }
   };
@@ -609,10 +609,9 @@ void ConvertSymmetryVjpInto(
     if (mode == SymmetryConversion::kCopy) {
       add(index, seed[linear]);
     } else {
-      const T value =
-          mode == SymmetryConversion::kProject
-              ? seed[linear] / static_cast<ArrayReal<T>>(permutations.size())
-              : seed[linear];
+      const T value = mode == SymmetryConversion::kProject
+                          ? seed[linear] / as<ArrayReal<T>>(permutations.size())
+                          : seed[linear];
       for (const auto& permutation : permutations) {
         auto transformed = index;
         for (std::size_t axis = 0; axis < input.Rank(); ++axis) {
@@ -850,12 +849,12 @@ class SymmetryEinsumPlan {
       return 0;
     }
     return 2.L * sizeof(T) * batch_.count * k_.count *
-           ((ma_.layout.leading ? 0.L
-                                : m_.count * static_cast<long double>(
-                                                 Tiles(n_.count, tile_[1]))) +
-            (mb_.layout.leading ? 0.L
-                                : n_.count * static_cast<long double>(
-                                                 Tiles(m_.count, tile_[0]))));
+           ((ma_.layout.leading
+                 ? 0.L
+                 : m_.count * as<long double>(Tiles(n_.count, tile_[1]))) +
+            (mb_.layout.leading
+                 ? 0.L
+                 : n_.count * as<long double>(Tiles(m_.count, tile_[0]))));
   }
   constexpr long double MergeTraffic() const {
     return output_direct_ || direct_
@@ -978,7 +977,7 @@ class SymmetryEinsumPlan {
               const auto depth = std::min(tile_[2], k_.count - k0);
               ArrayRequire(
                   gemm(ma_.layout.operation, mb_.layout.operation, m_.count,
-                       n_.count, depth, alpha * static_cast<T>(multiplicity_),
+                       n_.count, depth, alpha * autoqc::as<T>(multiplicity_),
                        pa.data() + k0 * ma_.column, ma_.layout.leading,
                        pb.data() + k0 * mb_.row, mb_.layout.leading,
                        i ? T{1} : beta, pc.data(), mc_.layout.leading),
@@ -987,7 +986,7 @@ class SymmetryEinsumPlan {
           } else {
             ArrayRequire(
                 gemm(ma_.layout.operation, mb_.layout.operation, m_.count,
-                     n_.count, k_.count, alpha * static_cast<T>(multiplicity_),
+                     n_.count, k_.count, alpha * autoqc::as<T>(multiplicity_),
                      pa.data(), ma_.layout.leading, pb.data(),
                      mb_.layout.leading, beta, pc.data(), mc_.layout.leading),
                 ArrayErrorCode::kBackend);
@@ -1046,7 +1045,7 @@ class SymmetryEinsumPlan {
             lb = {BlasOperation::kNone, columns};
           }
           if (!gemm(la.operation, lb.operation, rows, columns, depth,
-                    alpha * static_cast<T>(multiplicity_), left, la.leading,
+                    alpha * autoqc::as<T>(multiplicity_), left, la.leading,
                     right, lb.leading,
                     i                ? T{1}
                     : output_direct_ ? beta
@@ -1081,7 +1080,7 @@ class SymmetryEinsumPlan {
         {
           BlasThreadScope scope(backend.local_thread_override ? 1 : 0);
           const auto scratch = workspace.subspan(
-              static_cast<std::size_t>(omp_get_thread_num()) * memory_.elements,
+              as<std::size_t>(omp_get_thread_num()) * memory_.elements,
               memory_.elements);
 #pragma omp for schedule(static)
           for (std::size_t task = 0; task < tasks; ++task) {
@@ -1164,7 +1163,7 @@ class SymmetryEinsumPlan {
       ArrayRequire((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'),
                    ArrayErrorCode::kExpression);
       const auto found = std::find(names.begin(), names.end(), c);
-      const auto id = static_cast<int>(found - names.begin());
+      const auto id = as<int>(found - names.begin());
       if (found == names.end()) {
         ArrayRequire(operand != 2, ArrayErrorCode::kExpression);
         names.push_back(c);
@@ -1278,11 +1277,10 @@ class SymmetryEinsumPlan {
         }
         if (run == 1) {
           step = spec.strides[axis];
-        } else if (run > static_cast<std::size_t>(
+        } else if (run > as<std::size_t>(
                              std::numeric_limits<std::ptrdiff_t>::max()) ||
                    spec.strides[axis] !=
-                       ArrayStrideProduct(step,
-                                          static_cast<std::ptrdiff_t>(run))) {
+                       ArrayStrideProduct(step, as<std::ptrdiff_t>(run))) {
           return {};
         }
         run = ArrayMultiply(run, group.extents[i]);
@@ -1296,18 +1294,16 @@ class SymmetryEinsumPlan {
     Matrix matrix{{}, *sr, *sc};
     const bool conjugated = spec.conjugated && !std::is_arithmetic_v<T>;
     if (!conjugated && (columns.count <= 1 || *sc == 1) &&
-        (rows.count <= 1 ||
-         *sr >= static_cast<std::ptrdiff_t>(columns.count))) {
+        (rows.count <= 1 || *sr >= as<std::ptrdiff_t>(columns.count))) {
       matrix.layout = {BlasOperation::kNone,
                        rows.count <= 1 ? std::max(columns.count, std::size_t{1})
-                                       : static_cast<std::size_t>(*sr)};
+                                       : as<std::size_t>(*sr)};
     } else if ((rows.count <= 1 || *sr == 1) &&
-               (columns.count <= 1 ||
-                *sc >= static_cast<std::ptrdiff_t>(rows.count))) {
+               (columns.count <= 1 || *sc >= as<std::ptrdiff_t>(rows.count))) {
       matrix.layout = {
           conjugated ? BlasOperation::kAdjoint : BlasOperation::kTranspose,
           columns.count <= 1 ? std::max(rows.count, std::size_t{1})
-                             : static_cast<std::size_t>(*sc)};
+                             : as<std::size_t>(*sc)};
     }
     return matrix;
   }
@@ -1342,13 +1338,13 @@ class SymmetryEinsumPlan {
         }
       }
       for (std::size_t j = copied; j < lower; ++j) {
-        panel[i * columns + j] = static_cast<T>(
-            payload.Read(static_cast<std::ptrdiff_t>(base + j) * stride));
+        panel[i * columns + j] =
+            autoqc::as<T>(payload.Read(as<std::ptrdiff_t>(base + j) * stride));
       }
       auto address = PairCount(column0 + lower, PairKind::kSymmetric) + row;
       for (std::size_t j = lower; j < columns; ++j) {
-        panel[i * columns + j] = static_cast<T>(
-            payload.Read(static_cast<std::ptrdiff_t>(address) * stride));
+        panel[i * columns + j] =
+            autoqc::as<T>(payload.Read(as<std::ptrdiff_t>(address) * stride));
         address += column0 + j + 1;
       }
     }
@@ -1363,8 +1359,8 @@ class SymmetryEinsumPlan {
                       ArrayMultiply(batch_.count, Tiles(m_.count, tile_[0])),
                       Tiles(n_.count, tile_[1]));
 #ifdef _OPENMP
-    const int outer = static_cast<int>(
-        std::min(tiles, static_cast<std::size_t>(execution_.max_threads)));
+    const int outer =
+        as<int>(std::min(tiles, as<std::size_t>(execution_.max_threads)));
 #else
     const int outer = 1;
 #endif
@@ -1422,17 +1418,16 @@ class SymmetryEinsumPlan {
       rows.Decode(row0, base);
       const auto strides = payload.strides();
       for (std::size_t row = 0; row < nr; ++row, rows.Advance(base)) {
-        const auto i = static_cast<std::ptrdiff_t>(base[rows.labels[0]]);
-        const auto j = static_cast<std::ptrdiff_t>(base[rows.labels[1]]);
+        const auto i = as<std::ptrdiff_t>(base[rows.labels[0]]);
+        const auto j = as<std::ptrdiff_t>(base[rows.labels[1]]);
         const auto offset = i * strides[0] + j * strides[1];
         const auto swapped = j * strides[0] + i * strides[1];
         for (std::size_t col = 0; col < nc; ++col) {
-          const auto position =
-              static_cast<std::ptrdiff_t>(column0 + col) * strides[2];
-          T value = static_cast<T>(payload.Read(offset + position));
+          const auto position = as<std::ptrdiff_t>(column0 + col) * strides[2];
+          T value = autoqc::as<T>(payload.Read(offset + position));
           if (i != j) {
-            value += static_cast<T>(pair_sign_) *
-                     static_cast<T>(payload.Read(swapped + position));
+            value += autoqc::as<T>(pair_sign_) *
+                     autoqc::as<T>(payload.Read(swapped + position));
           }
           panel[row * nc + col] = value;
         }
@@ -1448,7 +1443,7 @@ class SymmetryEinsumPlan {
           if (fold_ == operand && base[k_.labels[0]] != base[k_.labels[1]]) {
             auto swapped = base;
             std::swap(swapped[k_.labels[0]], swapped[k_.labels[1]]);
-            value += static_cast<T>(pair_sign_) * read(swapped);
+            value += autoqc::as<T>(pair_sign_) * read(swapped);
           }
           panel[row * nc + col] = value;
         }
@@ -1484,13 +1479,12 @@ class SymmetryEinsumPlan {
             const auto row = std::max(p, q), column = std::min(p, q);
             const auto base =
                 row % 2 ? row * ((row + 1) / 2) : (row / 2) * (row + 1);
-            offset = static_cast<std::ptrdiff_t>(base + column) *
-                     payload.strides()[0];
+            offset = as<std::ptrdiff_t>(base + column) * payload.strides()[0];
           } else {
-            offset = static_cast<std::ptrdiff_t>(p) * payload.strides()[0] +
-                     static_cast<std::ptrdiff_t>(q) * payload.strides()[1];
+            offset = as<std::ptrdiff_t>(p) * payload.strides()[0] +
+                     as<std::ptrdiff_t>(q) * payload.strides()[1];
           }
-          T value = static_cast<T>(payload.Read(offset));
+          T value = autoqc::as<T>(payload.Read(offset));
           return antisymmetric && negative ? -value : value;
         });
       };
@@ -1503,7 +1497,7 @@ class SymmetryEinsumPlan {
       }
     } else {
       fill([&](const Coordinates& indices) {
-        return static_cast<T>(
+        return autoqc::as<T>(
             view.ReadUnchecked(OperandIndices(operand, indices)));
       });
     }

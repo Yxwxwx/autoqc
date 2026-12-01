@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/eigensolver.hpp"
 #include "utils/msg.hpp"
 #include "utils/ndarray.hpp"
@@ -283,16 +284,15 @@ void CheckBFGSInverse() {
   std::array<std::array<double, kN>, 9> steps{}, changes{};
   std::array<double, kN * kN> initial{}, inverse{};
   for (std::size_t i = 0; i < kN; ++i) {
-    initial[i * kN + i] = .3 + .1 * static_cast<double>(i);
+    initial[i * kN + i] = .3 + .1 * as<double>(i);
   }
   initial[1] = initial[kN] = .07;
   const auto read = [](auto x, std::size_t i) {
     if constexpr (kComplex) {
-      const auto value =
-          x.Read(static_cast<std::ptrdiff_t>(i / 2) * x.strides()[0]);
+      const auto value = x.Read(as<std::ptrdiff_t>(i / 2) * x.strides()[0]);
       return i % 2 ? value.imag() : value.real();
     } else {
-      return x.Read(static_cast<std::ptrdiff_t>(i) * x.strides()[0]);
+      return x.Read(as<std::ptrdiff_t>(i) * x.strides()[0]);
     }
   };
   const auto put = [](const auto& values, auto x) {
@@ -317,9 +317,9 @@ void CheckBFGSInverse() {
   NDArray<T, 1> s(sb, {kStorage}), y(yb, {kStorage});
   NDArray<T, 1> output(out, {kStorage}, {-1}, kStorage - 1);
   for (std::size_t i = 0; i < kStorage; ++i) {
-    gb[i] = T(.2 + static_cast<double>(i));
+    gb[i] = T(.2 + as<double>(i));
     if constexpr (kComplex) {
-      gb[i] += T(0, .7 - static_cast<double>(i));
+      gb[i] += T(0, .7 - as<double>(i));
     }
   }
   const NDArray<const T, 1> gradient(gb, {kStorage}, {-1}, kStorage - 1,
@@ -328,11 +328,11 @@ void CheckBFGSInverse() {
     auto& step = steps[iteration];
     auto& change = changes[iteration];
     for (std::size_t i = 0; i < kN; ++i) {
-      step[i] = std::sin(static_cast<double>((iteration + 1) * (i + 2)));
+      step[i] = std::sin(as<double>((iteration + 1) * (i + 2)));
     }
     for (std::size_t i = 0; i < kN; ++i) {
       for (std::size_t j = 0; j < kN; ++j) {
-        change[i] += (i == j ? 2 + static_cast<double>(i) : .15) * step[j];
+        change[i] += (i == j ? 2 + as<double>(i) : .15) * step[j];
       }
     }
     put(step, s);
@@ -507,7 +507,7 @@ void CheckAugmentedHessian(double gradient_scale = 1) {
   NDArray<T, 1> gradient(gradient_raw, {kStorage});
   NDArray<T, 1> output(output_raw, {kStorage}), hstep(hstep_raw, {kStorage});
   for (std::size_t i = 0; i < kN; ++i) {
-    put(gradient, i, .1 * static_cast<double>(i + 1));
+    put(gradient, i, .1 * as<double>(i + 1));
   }
   NDArraySpace<double> oracle_space(kAugmented);
   const auto oracle_plan = SolverWorkspacePlan<decltype(oracle_space)>::Prepare(
@@ -524,7 +524,7 @@ void CheckAugmentedHessian(double gradient_scale = 1) {
   for (double diagonal : {1., -2., 1e-12}) {
     for (std::size_t i = 0; i < kN; ++i) {
       for (std::size_t j = 0; j < kN; ++j) {
-        h[i * kN + j] = i == j ? diagonal + .2 * static_cast<double>(i)
+        h[i * kN + j] = i == j ? diagonal + .2 * as<double>(i)
                                : (diagonal == 1e-12 ? 0. : .07);
         a[(i + 1) * kAugmented + j + 1] = h[i * kN + j];
       }

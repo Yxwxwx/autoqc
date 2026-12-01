@@ -24,6 +24,7 @@
 #include "scf/iteration.hpp"
 #include "scf/symmetry_state.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/parallel.hpp"
 
 namespace autoqc {
@@ -244,7 +245,7 @@ class CASCI {
                             std::ranges::find(orbitals.inactive, i) !=
                                 orbitals.inactive.end()),
                        ArrayErrorCode::kLayout);
-          active_electrons_[spin] += static_cast<std::size_t>(value);
+          active_electrons_[spin] += as<std::size_t>(value);
         }
       }
     }
@@ -618,7 +619,7 @@ class CASCI {
           auto labels = AllocateSolverBuffer<std::uint16_t>(
               budget.GetAllocator(), selected.size());
           for (auto i = 0UZ; i < selected.size(); ++i) {
-            labels.Span()[i] = static_cast<std::uint16_t>(irreps[selected[i]]);
+            labels.Span()[i] = as<std::uint16_t>(irreps[selected[i]]);
           }
           CIProjectSpatialPointGroup<Group>(one[0], eri[0], labels.Span());
         }

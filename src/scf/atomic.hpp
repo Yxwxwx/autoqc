@@ -26,6 +26,7 @@
 #include "scf/jk.hpp"
 #include "scf/mean_field.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/lapack.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
@@ -212,9 +213,9 @@ class AtomicHFOrbitals : public Physical {
   }
   double Occupation(std::size_t k, std::size_t radial) const {
     if constexpr (kDirac) {
-      return std::clamp(populations_[k] / static_cast<double>(Degeneracy(k)) -
-                            static_cast<double>(radial),
-                        0., 1.);
+      return std::clamp(
+          populations_[k] / as<double>(Degeneracy(k)) - as<double>(radial), 0.,
+          1.);
     } else {
       return AtomicSphericalOccupation(element_, k, radial);
     }
@@ -266,8 +267,7 @@ class AtomicHFOrbitals : public Physical {
         if constexpr (kDirac) {
           return k < populations.size() ? populations[k] : 0.;
         } else {
-          return k < 4 ? static_cast<double>(
-                             kAtomicReferences[element_].electrons[k])
+          return k < 4 ? as<double>(kAtomicReferences[element_].electrons[k])
                        : 0.;
         }
       }();
@@ -285,7 +285,7 @@ class AtomicHFOrbitals : public Physical {
       largest = std::max(largest, size);
       transforms = ArraySizeAdd(transforms, ArrayMultiply(size, size));
     }
-    ArrayRequire(std::abs(electrons - static_cast<double>(atom.electrons)) <=
+    ArrayRequire(std::abs(electrons - as<double>(atom.electrons)) <=
                      1e-12 * std::max(1., electrons),
                  ArrayErrorCode::kShape);
     const auto work = EighWorkspace<Scalar>(largest);
@@ -381,7 +381,7 @@ class AtomicHFOrbitals : public Physical {
     const auto n = kComponents * counts_[k], r = kComponents * ranks_[k];
     return {Part(0).subspan(transforms_[k], n * n),
             {n, r},
-            {static_cast<std::ptrdiff_t>(n), 1}};
+            {as<std::ptrdiff_t>(n), 1}};
   }
   std::span<double> Eigenvalues(std::size_t k) const {
     return real_.Span().subspan(real_work_count_ + kComponents * offsets_[k],
@@ -452,7 +452,7 @@ class AtomicHFOrbitals : public Physical {
         for (std::size_t mu = 0; mu < degeneracy; ++mu) {
           value += input.At({Row(k, i) + mu, Row(k, j) + mu});
         }
-        output.At({i, j}) = value / static_cast<double>(degeneracy);
+        output.At({i, j}) = value / as<double>(degeneracy);
       }
     }
   }
@@ -657,9 +657,9 @@ SCFReport RunAtomicHFReference(
     std::ranges::copy(current.fock, effective.begin());
   };
   const auto count = kDirac ? mol.electrons : (mol.electrons + 1) / 2;
-  const std::array filling{SCFOccupation{
-      static_cast<std::size_t>(count), 0,
-      static_cast<double>(mol.electrons) / static_cast<double>(count)}};
+  const std::array filling{
+      SCFOccupation{as<std::size_t>(count), 0,
+                    as<double>(mol.electrons) / as<double>(count)}};
   const SCFProblemView<T> problem{frame, overlap.AsConst(), hcore.AsConst(),
                                   SCFClassicalEnergy(mol, model)};
   const SCFModelFock<T, decltype(build), Model> physical{build, model};

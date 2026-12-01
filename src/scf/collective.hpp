@@ -20,6 +20,7 @@
 #include "scf/iteration.hpp"
 #include "scf/jk.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
 #include "utils/timer.hpp"
@@ -73,10 +74,9 @@ struct SCFReportWireFor {
       if constexpr (std::same_as<T, double>) {
         words[index++] = std::bit_cast<std::uint64_t>(value);
       } else if constexpr (std::is_signed_v<T>) {
-        words[index++] =
-            std::bit_cast<std::uint64_t>(static_cast<std::int64_t>(value));
+        words[index++] = std::bit_cast<std::uint64_t>(as<std::int64_t>(value));
       } else {
-        words[index++] = static_cast<std::uint64_t>(value);
+        words[index++] = as<std::uint64_t>(value);
       }
     };
     std::apply([&](auto&... field) { (put(field), ...); },
@@ -162,14 +162,14 @@ class SCFJKService {
         ArrayMpiTypeTag<T>(),
         rhs_,
         frame.dimension,
-        static_cast<std::uint64_t>(frame.representation),
-        static_cast<std::uint64_t>(frame.layout),
+        as<std::uint64_t>(frame.representation),
+        as<std::uint64_t>(frame.layout),
         std::bit_cast<std::uint64_t>(frame.small_component_scale),
         tasks_};
     std::copy(frame.identity.begin(), frame.identity.end(), words.begin() + 8);
     context_.MatchWords(words);
     const std::array kernel{
-        static_cast<std::uint64_t>(local_.DirectTaskRepresentation())};
+        as<std::uint64_t>(local_.DirectTaskRepresentation())};
     context_.MatchWords(kernel);
     identity_ = local_.DirectTaskIdentity();
     std::array<std::uint64_t, BasisDigest{}.size()> task_words{};
@@ -181,9 +181,8 @@ class SCFJKService {
         auto& plan = partitions_[stage];
         const auto level = StageLevel(stage);
         plan.tasks = TaskCount(level);
-        plan.range = {
-            std::min(static_cast<std::size_t>(context_.Rank()), plan.tasks),
-            plan.tasks, static_cast<std::size_t>(context_.Size())};
+        plan.range = {std::min(as<std::size_t>(context_.Rank()), plan.tasks),
+                      plan.tasks, as<std::size_t>(context_.Size())};
         plan.local_batches = ExpectedBatches(plan.range, level);
         plan.global_batches = ExpectedBatches({0, plan.tasks}, level);
       }
@@ -240,8 +239,7 @@ class SCFJKService {
             code = ArrayErrorCode::kBackend;
           }
           Header(Opcode::kFail);
-          header_[std::to_underlying(kFlags)] =
-              static_cast<std::uint64_t>(code);
+          header_[std::to_underlying(kFlags)] = as<std::uint64_t>(code);
           Exchange();
         }
         throw;
@@ -311,12 +309,12 @@ class SCFJKService {
     Header(Opcode::kBuildJK);
     header_[std::to_underlying(kFlags)] = (with_j ? 1 : 0) | (with_k ? 2 : 0);
     if constexpr (!std::same_as<Level, std::nullptr_t>) {
-      header_[std::to_underlying(kLevel)] = static_cast<std::uint64_t>(level);
+      header_[std::to_underlying(kLevel)] = as<std::uint64_t>(level);
     }
     for (std::size_t h = 0; h < rhs_; ++h) {
       CopyInto(densities[h].matrix, Matrix(0, h));
       header_[std::to_underlying(kSymmetry) + h] =
-          static_cast<std::uint64_t>(densities[h].symmetry);
+          as<std::uint64_t>(densities[h].symmetry);
       header_[std::to_underlying(kVersion) + h] = densities[h].version;
     }
     Exchange();
@@ -360,7 +358,7 @@ class SCFJKService {
     if constexpr (std::same_as<Level, std::nullptr_t>) {
       return 1UZ;
     } else {
-      return static_cast<std::size_t>(default_level) + 1;
+      return as<std::size_t>(default_level) + 1;
     }
   }();
   static_assert(kStages <= 3);
@@ -368,7 +366,7 @@ class SCFJKService {
     if constexpr (std::same_as<Level, std::nullptr_t>) {
       return 0;
     } else {
-      const auto stage = static_cast<std::size_t>(level);
+      const auto stage = as<std::size_t>(level);
       ArrayRequire(stage < kStages, ArrayErrorCode::kShape);
       return stage;
     }
@@ -377,7 +375,7 @@ class SCFJKService {
     if constexpr (std::same_as<Level, std::nullptr_t>) {
       return nullptr;
     } else {
-      return static_cast<Level>(stage);
+      return as<Level>(stage);
     }
   }
   std::size_t TaskCount(Level level) const {
@@ -438,8 +436,8 @@ class SCFJKService {
                  ArrayErrorCode::kOverflow);
     header_ = {2,
                sequence_,
-               static_cast<std::uint64_t>(opcode),
-               static_cast<std::uint64_t>(frame_.representation),
+               as<std::uint64_t>(opcode),
+               as<std::uint64_t>(frame_.representation),
                rhs_,
                count_};
   }
@@ -448,17 +446,16 @@ class SCFJKService {
     try {
       context_.Broadcast(std::span(header_), 0);
       context_.Validate([&] {
-        ArrayRequire(
-            header_[std::to_underlying(kSchema)] == 2 &&
-                header_[std::to_underlying(kSequence)] == sequence_ &&
-                header_[std::to_underlying(kOpcode)] <=
-                    static_cast<std::uint64_t>(Opcode::kFail) &&
-                header_[std::to_underlying(kRepresentation)] ==
-                    static_cast<std::uint64_t>(frame_.representation) &&
-                header_[std::to_underlying(kRightHandSides)] == rhs_ &&
-                header_[std::to_underlying(kElements)] == count_,
-            ArrayErrorCode::kCommunication);
-        if (static_cast<Opcode>(header_[std::to_underlying(kOpcode)]) ==
+        ArrayRequire(header_[std::to_underlying(kSchema)] == 2 &&
+                         header_[std::to_underlying(kSequence)] == sequence_ &&
+                         header_[std::to_underlying(kOpcode)] <=
+                             as<std::uint64_t>(Opcode::kFail) &&
+                         header_[std::to_underlying(kRepresentation)] ==
+                             as<std::uint64_t>(frame_.representation) &&
+                         header_[std::to_underlying(kRightHandSides)] == rhs_ &&
+                         header_[std::to_underlying(kElements)] == count_,
+                     ArrayErrorCode::kCommunication);
+        if (as<Opcode>(header_[std::to_underlying(kOpcode)]) ==
             Opcode::kBuildJK) {
           ArrayRequire(header_[std::to_underlying(kFlags)] > 0 &&
                            header_[std::to_underlying(kFlags)] <= 3,
@@ -467,25 +464,22 @@ class SCFJKService {
                        ArrayErrorCode::kLayout);
           Select(RequestLevel());
           for (std::size_t h = 0; h < rhs_; ++h) {
-            ArrayRequire(
-                header_[std::to_underlying(kSymmetry) + h] <=
-                    static_cast<std::uint64_t>(DensitySymmetry::kHermitian),
-                ArrayErrorCode::kCommunication);
+            ArrayRequire(header_[std::to_underlying(kSymmetry) + h] <=
+                             as<std::uint64_t>(DensitySymmetry::kHermitian),
+                         ArrayErrorCode::kCommunication);
           }
-        } else if (static_cast<Opcode>(header_[std::to_underlying(kOpcode)]) ==
+        } else if (as<Opcode>(header_[std::to_underlying(kOpcode)]) ==
                    Opcode::kFail) {
-          ArrayRequire(
-              header_[std::to_underlying(kFlags)] <=
-                  static_cast<std::uint64_t>(ArrayErrorCode::kTopology),
-              ArrayErrorCode::kCommunication);
+          ArrayRequire(header_[std::to_underlying(kFlags)] <=
+                           as<std::uint64_t>(ArrayErrorCode::kTopology),
+                       ArrayErrorCode::kCommunication);
         }
       });
       ++sequence_;
-      const auto opcode =
-          static_cast<Opcode>(header_[std::to_underlying(kOpcode)]);
+      const auto opcode = as<Opcode>(header_[std::to_underlying(kOpcode)]);
       if (opcode == Opcode::kFail) {
         throw ArrayError(
-            static_cast<ArrayErrorCode>(header_[std::to_underlying(kFlags)]));
+            as<ArrayErrorCode>(header_[std::to_underlying(kFlags)]));
       }
       if (opcode == Opcode::kFinish) {
         state_ = State::kFinished;
@@ -501,8 +495,8 @@ class SCFJKService {
       const bool with_j = header_[std::to_underlying(kFlags)] & 1,
                  with_k = header_[std::to_underlying(kFlags)] & 2;
       for (std::size_t h = 0; h < rhs_; ++h) {
-        densities_[h].symmetry = static_cast<DensitySymmetry>(
-            header_[std::to_underlying(kSymmetry) + h]);
+        densities_[h].symmetry =
+            as<DensitySymmetry>(header_[std::to_underlying(kSymmetry) + h]);
         densities_[h].version = header_[std::to_underlying(kVersion) + h];
       }
       context_.Broadcast(values_.Span().first(count_), 0);

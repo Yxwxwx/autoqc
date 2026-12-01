@@ -25,6 +25,7 @@
 #include "scf/soscf.hpp"
 #include "spaces.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
@@ -164,7 +165,7 @@ struct SCFDeterminantReference : SCFIndependentOrbitals {
   static std::array<SCFOccupation, 1> Filling(std::int64_t electrons,
                                               std::int64_t) {
     ArrayRequire(electrons >= 0, ArrayErrorCode::kNumeric);
-    return {SCFOccupation{static_cast<std::size_t>(electrons), 0, 1}};
+    return {SCFOccupation{as<std::size_t>(electrons), 0, 1}};
   }
   template <class T>
   static void EffectiveFockInto(const SCFProblemView<T>&, SCFStateView<T>,
@@ -179,7 +180,7 @@ struct SCFDeterminantReference<ClosedShell>
                                               std::int64_t spin) {
     ArrayRequire(spin == 0 && electrons >= 0 && electrons % 2 == 0,
                  ArrayErrorCode::kNumeric);
-    return {SCFOccupation{static_cast<std::size_t>(electrons / 2), 0, 2}};
+    return {SCFOccupation{as<std::size_t>(electrons / 2), 0, 2}};
   }
 };
 
@@ -194,8 +195,8 @@ struct SCFDeterminantReference<CollinearUnrestricted>
                  ArrayErrorCode::kNumeric);
     const auto alpha =
         electrons / 2 + spin / 2 + (electrons % 2 + spin % 2) / 2;
-    return {SCFOccupation{static_cast<std::size_t>(alpha), 0, 1},
-            SCFOccupation{static_cast<std::size_t>(electrons - alpha), 0, 1}};
+    return {SCFOccupation{as<std::size_t>(alpha), 0, 1},
+            SCFOccupation{as<std::size_t>(electrons - alpha), 0, 1}};
   }
 };
 
@@ -206,7 +207,7 @@ struct SCFDeterminantReference<KramersPaired>
                                               std::int64_t spin) {
     ArrayRequire(electrons >= 0 && electrons % 2 == 0 && spin == 0,
                  ArrayErrorCode::kShape);
-    return {SCFOccupation{static_cast<std::size_t>(electrons), 0, 1}};
+    return {SCFOccupation{as<std::size_t>(electrons), 0, 1}};
   }
 };
 
@@ -262,7 +263,7 @@ struct SCFDeterminantReference<HighSpinRohf>
       for (std::size_t i = 0; i < state.frame.dimension; ++i) {
         trace += product.At({i, i});
       }
-      const auto count = static_cast<double>(filling[h].count);
+      const auto count = as<double>(filling[h].count);
       ArrayRequire(std::abs(trace - count) <= 1e-8 * std::max(1., count),
                    ArrayErrorCode::kNumeric);
       MatmulInto(product, d, scratch);
@@ -346,7 +347,7 @@ struct SCFDeterminantReference<HighSpinRohf>
       return;
     }
     const NDArray<const double, 2> c(state.Coefficients(0).Storage(), {n, rank},
-                                     {static_cast<std::ptrdiff_t>(n), 1});
+                                     {as<std::ptrdiff_t>(n), 1});
     const NDArray<double, 2> fc(scratch.Storage(), {n, rank},
                                 {scratch.strides()[0], scratch.strides()[1]},
                                 scratch.Origin());

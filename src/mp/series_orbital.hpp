@@ -17,6 +17,7 @@
 #include "mp/molecular_distributed.hpp"
 #include "mp/orbital.hpp"
 #include "mp/series.hpp"
+#include "utils/cast.hpp"
 #include "utils/lapack.hpp"
 #include "wick/oo.hpp"
 #include "wick/orbital.hpp"
@@ -311,8 +312,8 @@ class MPSeriesOrbitalWorkspace {
     }
     int change = 0;
     for (std::size_t i = 0; i < r; ++i) {
-      change += static_cast<int>(Orbital(at[i])[0]) -
-                static_cast<int>(Orbital(no_ + at[r + i])[0]);
+      change +=
+          as<int>(Orbital(at[i])[0]) - as<int>(Orbital(no_ + at[r + i])[0]);
     }
     return change == 0;
   }
@@ -470,7 +471,7 @@ class MPSeriesOrbitalWorkspace {
           continue;
         }
         const NDArray<const T, 2> fock(memory_.Bind(Data(0), slot), {dim, dim},
-                                       {static_cast<std::ptrdiff_t>(width), 1},
+                                       {as<std::ptrdiff_t>(width), 1},
                                        start * (width + 1));
         for (std::size_t i = 0; i < dim; ++i) {
           for (std::size_t j = 0; j < dim; ++j) {
@@ -655,9 +656,8 @@ static std::array<std::size_t, 2> DistributedOOMPChartCounts(
   for (std::size_t spin = 0; spin < spins; ++spin) {
     const auto levels = scf.Occupations(spin);
     const auto occupied =
-        static_cast<std::size_t>(std::ranges::count(levels, rhf ? 2. : 1.));
-    const auto virtuals =
-        static_cast<std::size_t>(std::ranges::count(levels, 0.));
+        as<std::size_t>(std::ranges::count(levels, rhf ? 2. : 1.));
+    const auto virtuals = as<std::size_t>(std::ranges::count(levels, 0.));
     ArrayRequire(occupied + virtuals == levels.size() && frozen <= occupied,
                  ArrayErrorCode::kLayout);
     report.spin_occupied[spin] = occupied - frozen;

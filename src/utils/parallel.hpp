@@ -25,6 +25,7 @@
 
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
+#include "utils/cast.hpp"
 #include "utils/threading.hpp"
 
 #ifdef _OPENMP
@@ -538,10 +539,10 @@ class ExecutionContext {
   // Collective. Every public protocol starts with the same fixed-size header.
   void Require(bool valid,
                ArrayErrorCode code = ArrayErrorCode::kWorkspace) const {
-    const auto error = Enter(Protocol::kRequire, {},
-                             valid ? 0 : static_cast<unsigned>(code) + 1);
+    const auto error =
+        Enter(Protocol::kRequire, {}, valid ? 0 : as<unsigned>(code) + 1);
     if (error) {
-      throw ArrayError(static_cast<ArrayErrorCode>(error - 1));
+      throw ArrayError(as<ArrayErrorCode>(error - 1));
     }
   }
   template <class F>
@@ -575,13 +576,13 @@ class ExecutionContext {
   }
   void Match(std::span<const std::size_t> shape, int type, int root) const {
     const auto first = std::min(shape.size(), 1UZ);
-    Enter(Protocol::kMatchArray, {static_cast<std::uint64_t>(root) + 1,
-                                  static_cast<std::uint64_t>(type),
-                                  shape.size(), first ? shape.front() : 0});
+    Enter(Protocol::kMatchArray,
+          {as<std::uint64_t>(root) + 1, as<std::uint64_t>(type), shape.size(),
+           first ? shape.front() : 0});
     for (std::size_t base = first; base < shape.size(); base += 32) {
       std::array<std::uint64_t, 32> dims{};
       const auto count = std::min(shape.size() - base, dims.size());
-      std::copy_n(shape.begin() + static_cast<std::ptrdiff_t>(base), count,
+      std::copy_n(shape.begin() + as<std::ptrdiff_t>(base), count,
                   dims.begin());
       Equal(std::span(dims).first(count));
     }
@@ -628,7 +629,7 @@ class ExecutionContext {
     if (threading.outer_threads > 1) {
 #ifdef _OPENMP
       const int threads = static_cast<int>(
-          std::min(count, static_cast<std::size_t>(threading.outer_threads)));
+          std::min(count, as<std::size_t>(threading.outer_threads)));
 #pragma omp parallel num_threads(threads)
       {
         const int worker = omp_get_thread_num();
@@ -669,7 +670,7 @@ class ExecutionContext {
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
             .count();
     if (const int failure = error.load(std::memory_order_relaxed)) {
-      throw ArrayError(static_cast<ArrayErrorCode>(failure - 1));
+      throw ArrayError(as<ArrayErrorCode>(failure - 1));
     }
   }
   // Collective; local task counts may differ, including zero on some ranks.
@@ -682,8 +683,8 @@ class ExecutionContext {
   template <MpiTransferScalar T, std::size_t extent = std::dynamic_extent>
   void Broadcast(std::span<T, extent> values, int root) {
     Enter(Protocol::kBroadcast,
-          {values.size(), ArrayMpiTypeTag<T>(),
-           static_cast<std::uint64_t>(root), policy_.transfer_bytes});
+          {values.size(), ArrayMpiTypeTag<T>(), as<std::uint64_t>(root),
+           policy_.transfer_bytes});
     ValidatePhase([&] {
       ArrayRequire(root >= 0 && root < size_, ArrayErrorCode::kBounds);
       ArrayRequire(policy_.transfer_bytes >= sizeof(T),
@@ -698,14 +699,14 @@ class ExecutionContext {
                                         policy_.transfer_bytes / sizeof(T));
         Call(MPI_Bcast(values.data() + base, count, ArrayMpiType<T>(), root,
                        communicator_));
-        const auto bytes = static_cast<std::uint64_t>(count) * sizeof(T);
+        const auto bytes = as<std::uint64_t>(count) * sizeof(T);
         if (rank_ == root) {
-          stats_.sent_bytes += bytes * static_cast<std::uint64_t>(size_ - 1);
+          stats_.sent_bytes += bytes * as<std::uint64_t>(size_ - 1);
         } else {
           stats_.received_bytes += bytes;
         }
         ++stats_.messages;
-        base += static_cast<std::size_t>(count);
+        base += as<std::size_t>(count);
       }
       stats_.communication_seconds +=
           std::chrono::duration<double>(std::chrono::steady_clock::now() -
@@ -827,7 +828,7 @@ class ExecutionContext {
     if (size_ <= max_node_size_) {
       return false;
     }
-    const auto ranks = static_cast<std::size_t>(size_);
+    const auto ranks = as<std::size_t>(size_);
     using Panel = OwnerPreparedPanel<T>;
     constexpr auto kWords = Panel::kMetadataWords;
     const auto check_distinct = [](auto a, auto b) {
@@ -845,7 +846,7 @@ class ExecutionContext {
     const auto metadata = [&](std::size_t rank) {
       return ownership.subspan(rank * kWords, kWords);
     };
-    const auto local = metadata(static_cast<std::size_t>(rank_));
+    const auto local = metadata(as<std::size_t>(rank_));
     const auto share_metadata = [&] {
       const auto start = std::chrono::steady_clock::now();
       Call(MPI_Allgather(MPI_IN_PLACE, 0, MPI_UINT64_T, ownership.data(),
@@ -856,8 +857,8 @@ class ExecutionContext {
                                      std::chrono::steady_clock::now() - start)
                                      .count();
     };
-    const auto node_first = static_cast<std::size_t>(rank_ - node_rank_);
-    const auto local_ranks = static_cast<std::size_t>(node_size_);
+    const auto node_first = as<std::size_t>(rank_ - node_rank_);
+    const auto local_ranks = as<std::size_t>(node_size_);
     local[0] = node_first;
     local[1] = local_ranks;
     local[2] = local[3] = 0;
@@ -865,7 +866,7 @@ class ExecutionContext {
     const auto node_ends = layout.last(ranks);
     auto nodes = 0UZ;
     for (auto first = 0UZ; first < ranks;) {
-      const auto count = static_cast<std::size_t>(metadata(first)[1]);
+      const auto count = as<std::size_t>(metadata(first)[1]);
       if (!count || count > ranks - first) {
         return false;
       }
@@ -909,7 +910,7 @@ class ExecutionContext {
           failure = std::max(failure, metadata(rank)[0]);
         }
         if (failure) {
-          throw ArrayError(static_cast<ArrayErrorCode>(failure - 1));
+          throw ArrayError(as<ArrayErrorCode>(failure - 1));
         }
         auto end = 0UZ;
         for (auto rank = 0UZ; rank < ranks; ++rank) {
@@ -924,8 +925,7 @@ class ExecutionContext {
         ArrayRequire(end == panel->values.size(), ArrayErrorCode::kShape);
         const auto start = std::chrono::steady_clock::now();
         const auto boundary = [&](std::size_t rank) {
-          return rank == ranks ? end
-                               : static_cast<std::size_t>(metadata(rank)[2]);
+          return rank == ranks ? end : as<std::size_t>(metadata(rank)[2]);
         };
         const auto nonleader_begin = boundary(node_first + 1);
         const auto nonleader_end = boundary(node_first + local_ranks);
@@ -938,7 +938,7 @@ class ExecutionContext {
             const auto offsets =
                 layout.subspan((2 * queued + 1) * ranks, ranks);
             const auto length =
-                static_cast<std::size_t>(ArrayMpiCount(end - first, chunk));
+                as<std::size_t>(ArrayMpiCount(end - first, chunk));
             const auto place = [&](std::size_t slot, std::size_t begin,
                                    std::size_t last) {
               begin = std::clamp(begin, first, first + length);
@@ -953,7 +953,7 @@ class ExecutionContext {
                 place(rank, boundary(node_first + rank),
                       boundary(node_first + rank + 1));
               }
-              const auto own = static_cast<std::size_t>(node_rank_);
+              const auto own = as<std::size_t>(node_rank_);
               Call(MPI_Gatherv(leader ? MPI_IN_PLACE : slice + offsets[own],
                                counts[own], type, leader ? slice : nullptr,
                                counts.data(), offsets.data(), type, 0,
@@ -962,7 +962,7 @@ class ExecutionContext {
             if (leader) {
               auto node_begin = 0UZ;
               for (auto node = 0UZ; node < nodes; ++node) {
-                const auto node_end = static_cast<std::size_t>(node_ends[node]);
+                const auto node_end = as<std::size_t>(node_ends[node]);
                 place(node, boundary(node_begin), boundary(node_end));
                 node_begin = node_end;
               }
@@ -982,7 +982,7 @@ class ExecutionContext {
               const int length = ArrayMpiCount(first - at, chunk);
               Call(MPI_Bcast(panel->values.data() + at, length, type, 0,
                              groups.node));
-              at += static_cast<std::size_t>(length);
+              at += as<std::size_t>(length);
             }
           }
           stats_.messages += queued;
@@ -1060,7 +1060,7 @@ class ExecutionContext {
                              Mark&& mark) const {
     Enter(Protocol::kResolvePanelOwnership,
           {workspace.size(), policy_.transfer_bytes});
-    std::uint32_t label = static_cast<std::uint32_t>(rank_) + 1;
+    std::uint32_t label = as<std::uint32_t>(rank_) + 1;
 #if defined(AUTOQC_USE_MPI)
     if (size_ > 1) {
       MPI_Comm node = MPI_COMM_NULL;
@@ -1191,7 +1191,7 @@ class ExecutionContext {
 
     MPI_Win window = MPI_WIN_NULL;
     void* address = nullptr;
-    Call(MPI_Win_allocate_shared(static_cast<MPI_Aint>(local_bytes), sizeof(T),
+    Call(MPI_Win_allocate_shared(as<MPI_Aint>(local_bytes), sizeof(T),
                                  MPI_INFO_NULL, communicator_, &address,
                                  &window));
     const int* model = nullptr;
@@ -1206,7 +1206,7 @@ class ExecutionContext {
       Call(MPI_Win_shared_query(window, r, &extent, &displacement, &base));
       compatible = base &&
                    reinterpret_cast<std::uintptr_t>(base) % alignof(T) == 0 &&
-                   extent >= static_cast<MPI_Aint>(r == 0 ? 2 * bytes : bytes);
+                   extent >= as<MPI_Aint>(r == 0 ? 2 * bytes : bytes);
       peer[r] = static_cast<T*>(base);
     }
     if (CoordinateCount(!compatible, 0)) {
@@ -1336,7 +1336,7 @@ class ExecutionContext {
   std::size_t MaxCount(std::size_t value) const {
     const auto maximum = Enter(Protocol::kMaxCount, {}, value);
     ArrayRequire(maximum <= kMaxAllocation, ArrayErrorCode::kOverflow);
-    return static_cast<std::size_t>(maximum);
+    return as<std::size_t>(maximum);
   }
   void Close() {
     ArrayRequire(!validating_ && (!runtime_ || !runtime_->validating_),
@@ -1445,7 +1445,7 @@ class ExecutionContext {
                   bool all, Prepare&& prepare) const {
     Enter(maximum ? Protocol::kMaxSpan
                   : (all ? Protocol::kSumSpan : Protocol::kReduceSum),
-          {input.size(), ArrayMpiTypeTag<T>(), static_cast<std::uint64_t>(root),
+          {input.size(), ArrayMpiTypeTag<T>(), as<std::uint64_t>(root),
            policy_.transfer_bytes});
     ValidatePhase([&] {
       ArrayRequire((all ? root == -1 : root >= 0 && root < size_),
@@ -1551,7 +1551,7 @@ class ExecutionContext {
 #if defined(AUTOQC_USE_MPI)
     if (node_size_ > 1) {
       std::array<std::uint64_t, 3> bounds{length, ~length,
-                                          static_cast<std::uint64_t>(error)};
+                                          as<std::uint64_t>(error)};
       const auto start = std::chrono::steady_clock::now();
       Call(MPI_Allreduce(MPI_IN_PLACE, bounds.data(),
                          static_cast<int>(bounds.size()), MPI_UINT64_T, MPI_MAX,
@@ -1590,12 +1590,12 @@ class ExecutionContext {
                                           std::span<T> scratch,
                                           bool local_sparse) const {
     using Real = decltype(std::real(T{}));
-    const auto ranks = static_cast<std::size_t>(size_);
-    const auto limit = std::min(
-        {scratch.size() / (ranks + 1) / 2,
-         policy_.transfer_bytes / sizeof(T) / ranks / 2,
-         values.size() / ranks / 8,
-         static_cast<std::size_t>(std::numeric_limits<int>::max()) / 2});
+    const auto ranks = as<std::size_t>(size_);
+    const auto limit =
+        std::min({scratch.size() / (ranks + 1) / 2,
+                  policy_.transfer_bytes / sizeof(T) / ranks / 2,
+                  values.size() / ranks / 8,
+                  as<std::size_t>(std::numeric_limits<int>::max()) / 2});
     if constexpr (std::numeric_limits<Real>::radix != 2) {
       local_sparse = false;
     }
@@ -1614,7 +1614,7 @@ class ExecutionContext {
           return {limit + 1, limit};
         }
         // Transport indices exactly in the scalar type. Zero denotes padding.
-        scratch[2 * used] = T(static_cast<Real>(i + 1));
+        scratch[2 * used] = T(as<Real>(i + 1));
         scratch[2 * used + 1] = values[i];
         ++used;
       }
@@ -1632,7 +1632,7 @@ class ExecutionContext {
       ReducePayload<T>(values, values, -1);
       return true;
     }
-    const auto ranks = static_cast<std::size_t>(size_);
+    const auto ranks = as<std::size_t>(size_);
     const auto width = 2 * count, used = 2 * support.used;
     std::ranges::fill(scratch.subspan(used, width - used), T{});
     const auto received = scratch.subspan(width, width * ranks);
@@ -1650,7 +1650,7 @@ class ExecutionContext {
             .count();
     std::ranges::fill(values, T{});
     for (std::size_t i = 0; i < received.size(); i += 2) {
-      const auto address = static_cast<std::size_t>(std::real(received[i]));
+      const auto address = as<std::size_t>(std::real(received[i]));
       if (address) {
         values[address - 1] += received[i + 1];
       }
@@ -1664,7 +1664,7 @@ class ExecutionContext {
     Enter(node_grouped ? Protocol::kReduceNodeGroupedPreparedPanels
                        : Protocol::kReducePreparedPanels,
           {ArrayMpiTypeTag<T>(), policy_.transfer_bytes,
-           static_cast<std::uint64_t>(root)});
+           as<std::uint64_t>(root)});
     ArrayRequire(0 <= root && root < size_, ArrayErrorCode::kBounds);
 #if defined(AUTOQC_USE_MPI)
     if constexpr (node_grouped) {
@@ -1768,7 +1768,7 @@ class ExecutionContext {
                             MPI_SUM, root, communicator_));
           }
           ++stats_.messages;
-          base += static_cast<std::size_t>(count);
+          base += as<std::size_t>(count);
         }
       }
       stats_.communication_seconds +=
@@ -1843,7 +1843,7 @@ class ExecutionContext {
       std::array<std::uint64_t, match_width ? 5
                                 : sparse    ? 4
                                             : 3>
-          match{static_cast<std::uint64_t>(error), size, ~size};
+          match{as<std::uint64_t>(error), size, ~size};
       if constexpr (sparse) {
         match[3] = used;
       }
@@ -1871,7 +1871,7 @@ class ExecutionContext {
           ArrayRequire(match[3] == ~match[4], ArrayErrorCode::kShape);
         }
         if constexpr (sparse) {
-          used = static_cast<std::size_t>(match[3]);
+          used = as<std::size_t>(match[3]);
         }
       }
     }
@@ -1881,7 +1881,7 @@ class ExecutionContext {
     (void)width;
 #endif
     if (error) {
-      throw ArrayError(static_cast<ArrayErrorCode>(error - 1));
+      throw ArrayError(as<ArrayErrorCode>(error - 1));
     }
     return used;
   }
@@ -1909,8 +1909,7 @@ class ExecutionContext {
   }
 #if defined(AUTOQC_USE_MPI)
   std::size_t CoordinateCount(std::size_t count, int error) const {
-    std::array<std::uint64_t, 2> record{static_cast<std::uint64_t>(error),
-                                        count};
+    std::array<std::uint64_t, 2> record{as<std::uint64_t>(error), count};
     const auto start = std::chrono::steady_clock::now();
     Call(MPI_Allreduce(MPI_IN_PLACE, record.data(),
                        static_cast<int>(record.size()), MPI_UINT64_T, MPI_MAX,
@@ -1920,9 +1919,9 @@ class ExecutionContext {
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
             .count();
     if (record[0]) {
-      throw ArrayError(static_cast<ArrayErrorCode>(record[0] - 1));
+      throw ArrayError(as<ArrayErrorCode>(record[0] - 1));
     }
-    return static_cast<std::size_t>(record[1]);
+    return as<std::size_t>(record[1]);
   }
 #endif
   template <class, std::size_t>
@@ -1937,7 +1936,7 @@ class ExecutionContext {
 #if defined(AUTOQC_USE_MPI)
     if (size_ > 1) {
       // Every operation must enter with the same MPI count and datatype.
-      const auto code = static_cast<std::uint64_t>(operation);
+      const auto code = as<std::uint64_t>(operation);
       std::array<std::uint64_t, 13> bounds{
           epoch_,       ~epoch_,      code,         ~code,       metadata[0],
           ~metadata[0], metadata[1],  ~metadata[1], metadata[2], ~metadata[2],
@@ -1975,7 +1974,7 @@ class ExecutionContext {
     }
 #endif
     if (error) {
-      throw ArrayError(static_cast<ArrayErrorCode>(error - 1));
+      throw ArrayError(as<ArrayErrorCode>(error - 1));
     }
   }
   void Equal(std::span<const std::uint64_t> values) const {
@@ -2059,7 +2058,7 @@ class ExecutionContext {
                         count, type, MPI_SUM, 0, groups.leaders));
       }
       ++stats_.messages;
-      first += static_cast<std::size_t>(count);
+      first += as<std::size_t>(count);
     }
     stats_.communication_seconds +=
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
@@ -2068,8 +2067,8 @@ class ExecutionContext {
 
   void MatchGroupedPanel(std::uint64_t shared, std::uint64_t total, int error,
                          const PanelGroups& groups) const {
-    std::array<std::uint64_t, 5> match{static_cast<std::uint64_t>(error),
-                                       shared, ~shared, total, ~total};
+    std::array<std::uint64_t, 5> match{as<std::uint64_t>(error), shared,
+                                       ~shared, total, ~total};
     const auto start = std::chrono::steady_clock::now();
     const bool leader = groups.leaders != MPI_COMM_NULL;
     Call(MPI_Reduce(
@@ -2088,7 +2087,7 @@ class ExecutionContext {
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
             .count();
     if (match[0]) {
-      throw ArrayError(static_cast<ArrayErrorCode>(match[0] - 1));
+      throw ArrayError(as<ArrayErrorCode>(match[0] - 1));
     }
     ArrayRequire(match[1] == ~match[2], ArrayErrorCode::kShape);
   }
@@ -2100,8 +2099,8 @@ class ExecutionContext {
       return 0;
     }
     const auto type = ArrayMpiType<T>();
-    const auto chunk = static_cast<std::size_t>(
-        ArrayMpiCount(policy_.transfer_bytes / sizeof(T)));
+    const auto chunk =
+        as<std::size_t>(ArrayMpiCount(policy_.transfer_bytes / sizeof(T)));
     // The shared count agrees across nodes, while the packet length may vary.
     if (shared_size <= chunk) {
       std::size_t slices = 0;
@@ -2172,8 +2171,8 @@ class ExecutionContext {
     Call(MPI_Comm_rank(communicator_, &rank_));
     Call(MPI_Comm_size(communicator_, &size_));
     Equal(std::array<std::uint64_t, 3>{
-        static_cast<std::uint64_t>(topology_.max_ranks_per_node),
-        static_cast<std::uint64_t>(topology_.node_threads),
+        as<std::uint64_t>(topology_.max_ranks_per_node),
+        as<std::uint64_t>(topology_.node_threads),
         topology_.node_memory_bytes});
     if (size_ > 1) {
       MPI_Comm node = MPI_COMM_NULL;
@@ -2198,9 +2197,8 @@ class ExecutionContext {
           std::min(thread_limit_, topology_.node_threads / node_size_);
     }
     if (topology_.node_memory_bytes > 0) {
-      memory_limit_ =
-          std::min(memory_limit_, topology_.node_memory_bytes /
-                                      static_cast<std::size_t>(node_size_));
+      memory_limit_ = std::min(memory_limit_, topology_.node_memory_bytes /
+                                                  as<std::size_t>(node_size_));
     }
   }
   void Call(int status) const {
@@ -2309,8 +2307,8 @@ class MpiPanelExchange {
       }
       auto packet = Packet(slot);
       auto count = ArrayMpiCount(values.size() - offset, capacity_);
-      const std::array<std::uint64_t, 4> header{
-          key[0], key[1], first + offset, static_cast<std::uint64_t>(count)};
+      const std::array<std::uint64_t, 4> header{key[0], key[1], first + offset,
+                                                as<std::uint64_t>(count)};
       int position = 0;
       context_.CheckTransport(MPI_Pack(header.data(), header.size(),
                                        MPI_UINT64_T, packet.data(),
@@ -2371,7 +2369,7 @@ class MpiPanelExchange {
     context_.CheckTransport(MPI_Unpack(packet.data(), length, &position,
                                        header.data(), header.size(),
                                        MPI_UINT64_T, comm_));
-    if (!header[3] || header[3] > static_cast<std::uint64_t>(capacity_)) {
+    if (!header[3] || header[3] > as<std::uint64_t>(capacity_)) {
       context_.Abort();
     }
     const auto count = static_cast<int>(header[3]);

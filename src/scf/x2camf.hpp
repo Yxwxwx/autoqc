@@ -20,6 +20,7 @@
 #include "scf/rkb.hpp"
 #include "scf/x2c.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
 #include "wavefunction.hpp"
@@ -56,7 +57,7 @@ struct X2CAMF
     for (auto byte : Base::Identity(method)) {
       hash.Byte(byte);
     }
-    hash.Word(static_cast<std::uint64_t>(physical.interaction));
+    hash.Word(as<std::uint64_t>(physical.interaction));
     if constexpr (!physical.with_ssss) {
       hash.Text("omit-ssss");
     }

@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/einsum.hpp"
 #include "utils/msg.hpp"
 #include "wick/graph.hpp"
@@ -55,7 +56,7 @@ inline void EmitPointwiseEquation(
       return WickSameDomain(index, item.index);
     });
     ArrayRequire(found != domains.end(), ArrayErrorCode::kExpression);
-    return static_cast<std::size_t>(found - domains.begin());
+    return as<std::size_t>(found - domains.begin());
   };
   const auto add_domain = [&](const WickIndex& index, std::size_t input,
                               std::size_t axis, bool from_output) {
@@ -90,7 +91,7 @@ inline void EmitPointwiseEquation(
       ArrayRequire(WickSameDomain(found->indices[i], input.indices[i]),
                    ArrayErrorCode::kExpression);
     }
-    return static_cast<std::size_t>(found - bindings.begin());
+    return as<std::size_t>(found - bindings.begin());
   };
   bool complex_coefficient = false;
   // All representability checks precede writing any source text.
@@ -176,14 +177,13 @@ inline void EmitPointwiseEquation(
     const auto variable = [&](const auto& term, const WickIndex& index) {
       const auto free = std::ranges::find(output.indices, index);
       if (free != output.indices.end()) {
-        return static_cast<std::size_t>(free - output.indices.begin());
+        return as<std::size_t>(free - output.indices.begin());
       }
       const auto reduced = std::ranges::find(term.ReductionIndices(), index);
       ArrayRequire(reduced != term.ReductionIndices().end(),
                    ArrayErrorCode::kExpression);
       return output.indices.size() +
-             static_cast<std::size_t>(reduced -
-                                      term.ReductionIndices().begin());
+             as<std::size_t>(reduced - term.ReductionIndices().begin());
     };
     const auto dense_offset = [&](std::span<const WickIndex> indices,
                                   const auto& var) {
@@ -218,7 +218,7 @@ inline void EmitPointwiseEquation(
         write(") {\n");
       }
       const auto number = [&](WickRational x) {
-        msg::print<0>(file, "static_cast<Real>({}.0)/static_cast<Real>({}.0)",
+        msg::print<0>(file, "autoqc::as<Real>({}.0)/autoqc::as<Real>({}.0)",
                       x.Numerator(), x.Denominator());
       };
       write("Real term_r = ");
@@ -242,8 +242,8 @@ inline void EmitPointwiseEquation(
       }
       for (const auto& index : term.DimensionFactors()) {
         msg::print<0>(file,
-                      "term_r *= static_cast<Real>(n{});\nif "
-                      "constexpr(complex) term_i *= static_cast<Real>(n{});\n",
+                      "term_r *= autoqc::as<Real>(n{});\nif "
+                      "constexpr(complex) term_i *= autoqc::as<Real>(n{});\n",
                       domain(index), domain(index));
       }
       write("value_r += term_r; if constexpr(complex) value_i += term_i;\n");
@@ -258,8 +258,8 @@ inline void EmitPointwiseEquation(
     }
     write("const auto at = ");
     dense_offset(output.indices, [&](const auto& index) {
-      return static_cast<std::size_t>(std::ranges::find(output.indices, index) -
-                                      output.indices.begin());
+      return as<std::size_t>(std::ranges::find(output.indices, index) -
+                             output.indices.begin());
     });
     write(
         ";\noutput[components*at] = value_r;\nif constexpr(complex) "
@@ -320,7 +320,7 @@ inline void EmitPointwiseEquation(
     write("0");
     for (std::size_t axis = 0; axis < indices.size(); ++axis) {
       msg::print<0>(file,
-                    " + static_cast<std::ptrdiff_t>(idx{}) * {}.strides()[{}]",
+                    " + autoqc::as<std::ptrdiff_t>(idx{}) * {}.strides()[{}]",
                     variable(indices[axis]), view, axis);
     }
   };
@@ -328,14 +328,13 @@ inline void EmitPointwiseEquation(
     const auto variable = [&](const WickIndex& index) {
       const auto free = std::ranges::find(output.indices, index);
       if (free != output.indices.end()) {
-        return static_cast<std::size_t>(free - output.indices.begin());
+        return as<std::size_t>(free - output.indices.begin());
       }
       const auto reduced = std::ranges::find(term.ReductionIndices(), index);
       ArrayRequire(reduced != term.ReductionIndices().end(),
                    ArrayErrorCode::kExpression);
       return output.indices.size() +
-             static_cast<std::size_t>(reduced -
-                                      term.ReductionIndices().begin());
+             as<std::size_t>(reduced - term.ReductionIndices().begin());
     };
     for (std::size_t i = 0; i < term.ReductionIndices().size(); ++i) {
       const auto var = output.indices.size() + i;
@@ -353,7 +352,7 @@ inline void EmitPointwiseEquation(
     const auto real = [&](WickRational number) {
       msg::print<0>(
           file,
-          "static_cast<ArrayReal<T>>({}.0) / static_cast<ArrayReal<T>>({}.0)",
+          "autoqc::as<ArrayReal<T>>({}.0) / autoqc::as<ArrayReal<T>>({}.0)",
           number.Numerator(), number.Denominator());
     };
     write("value += T{");
@@ -380,7 +379,7 @@ inline void EmitPointwiseEquation(
       write("))");
     }
     for (const auto& dimension : term.DimensionFactors()) {
-      msg::print<0>(file, " * static_cast<ArrayReal<T>>(n{})",
+      msg::print<0>(file, " * autoqc::as<ArrayReal<T>>(n{})",
                     domain(dimension));
     }
     write(";\n");
@@ -395,8 +394,8 @@ inline void EmitPointwiseEquation(
   emit_offset(
       output.indices,
       [&](const WickIndex& index) {
-        return static_cast<std::size_t>(
-            std::ranges::find(output.indices, index) - output.indices.begin());
+        return as<std::size_t>(std::ranges::find(output.indices, index) -
+                               output.indices.begin());
       },
       "output");
   write("] = value;\n");
@@ -506,7 +505,7 @@ inline void EmitContractionEquation(
       ArrayRequire(WickSameDomain(found->indices[axis], input.indices[axis]),
                    ArrayErrorCode::kExpression);
     }
-    return static_cast<std::size_t>(found - bindings.begin());
+    return as<std::size_t>(found - bindings.begin());
   };
   for (std::size_t b = 0; b < bindings.size(); ++b) {
     ArrayRequire(!bindings[b].conjugates, ArrayErrorCode::kExpression);
@@ -836,8 +835,7 @@ inline void EmitContractionEquation(
     }
     msg::print<0>(file, "}};\npath.output_rank = {};\n", output.indices.size());
     const auto label = [&](const WickIndex& index) {
-      return static_cast<std::size_t>(std::ranges::find(labels, index) -
-                                      labels.begin());
+      return as<std::size_t>(std::ranges::find(labels, index) - labels.begin());
     };
     const auto order = WickContractionOrder(term, output.indices, resource);
     for (std::size_t node = 0; node < order.size(); ++node) {
@@ -919,7 +917,7 @@ inline void EmitContractionEquation(
       const auto found = std::ranges::find_if(domains, [&](const auto& prior) {
         return WickSameDomain(prior, index);
       });
-      const auto d = static_cast<std::size_t>(found - domains.begin());
+      const auto d = as<std::size_t>(found - domains.begin());
       if (found == domains.end()) {
         domains.push_back(index);
         msg::print<0>(
@@ -936,14 +934,14 @@ inline void EmitContractionEquation(
       return WickSameDomain(prior, output.indices[axis]);
     });
     if (tiled) {
-      const auto d = static_cast<std::size_t>(found - domains.begin());
+      const auto d = as<std::size_t>(found - domains.begin());
       msg::print<0>(file,
                     "ArrayRequire(origin[{}] <= n{} && output.shape()[{}] <= "
                     "n{} - origin[{}], ArrayErrorCode::kBounds);\n",
                     axis, d, axis, d, axis);
     } else {
       msg::print<0>(file, "ArrayRequire(output.shape()[{}] == n{});\n", axis,
-                    static_cast<std::size_t>(found - domains.begin()));
+                    as<std::size_t>(found - domains.begin()));
     }
   }
   write("ArrayCheckOutput(output);\n");
@@ -1116,20 +1114,20 @@ inline void EmitContractionEquation(
           file,
           "{{ const auto selected = Select{}(inputs, origin, "
           "output_shape_);\nterm{}_.Execute(selected.Views(), output, "
-          "workspace, alpha * T{{static_cast<ArrayReal<T>>({}.0) / "
-          "static_cast<ArrayReal<T>>({}.0)",
+          "workspace, alpha * T{{autoqc::as<ArrayReal<T>>({}.0) / "
+          "autoqc::as<ArrayReal<T>>({}.0)",
           n, n, coefficient.real.Numerator(), coefficient.real.Denominator());
     } else {
       msg::print<0>(
           file,
           "term{}_.Execute(Select{}(inputs), output, workspace, alpha * T{{"
-          "static_cast<ArrayReal<T>>({}.0) / static_cast<ArrayReal<T>>({}.0)",
+          "autoqc::as<ArrayReal<T>>({}.0) / autoqc::as<ArrayReal<T>>({}.0)",
           n, n, coefficient.real.Numerator(), coefficient.real.Denominator());
     }
     if (coefficient.imaginary != WickRational{}) {
       msg::print<0>(
           file,
-          ", static_cast<ArrayReal<T>>({}.0) / static_cast<ArrayReal<T>>({}.0)",
+          ", autoqc::as<ArrayReal<T>>({}.0) / autoqc::as<ArrayReal<T>>({}.0)",
           coefficient.imaginary.Numerator(),
           coefficient.imaginary.Denominator());
     }
@@ -1355,12 +1353,12 @@ inline void EmitContractionEquation(
       }
       msg::print<0>(
           file,
-          "T{{static_cast<ArrayReal<T>>({}.0)/static_cast<ArrayReal<T>>({}.0)",
+          "T{{autoqc::as<ArrayReal<T>>({}.0)/autoqc::as<ArrayReal<T>>({}.0)",
           coefficient.real.Numerator(), coefficient.real.Denominator());
       if (coefficient.imaginary != WickRational{}) {
         msg::print<0>(
             file,
-            ", static_cast<ArrayReal<T>>({}.0)/static_cast<ArrayReal<T>>({}.0)",
+            ", autoqc::as<ArrayReal<T>>({}.0)/autoqc::as<ArrayReal<T>>({}.0)",
             coefficient.imaginary.Numerator(),
             coefficient.imaginary.Denominator());
       }
@@ -1464,7 +1462,7 @@ inline void EmitContractionProgram(std::FILE* file,
     const auto found = std::ranges::find_if(
         slots, [&](const auto& x) { return x.tensor == id; });
     ArrayRequire(found != slots.end(), ArrayErrorCode::kExpression);
-    return static_cast<std::size_t>(found - slots.begin());
+    return as<std::size_t>(found - slots.begin());
   };
   const auto witness = [&](const WickIndex& x) {
     for (std::size_t leaf = 0; leaf < leaves.size(); ++leaf) {

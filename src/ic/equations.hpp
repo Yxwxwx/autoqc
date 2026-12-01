@@ -13,6 +13,7 @@
 
 #include "ic/spaces.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "wick/graph.hpp"
 #include "wick/multireference.hpp"
 
@@ -985,14 +986,14 @@ inline std::pmr::vector<TensorEquation> MakeICSpinorRHSEquations(
       [](MROrbitalDomain d0, MROrbitalDomain d1, MROrbitalDomain d2,
          MROrbitalDomain d3) {
         // Only terms with net dN_I <= 0, dN_E >= 0 and at least one I/E change.
-        const auto c_i = static_cast<int>(d0 == MROrbitalDomain::kInactive) +
-                         static_cast<int>(d1 == MROrbitalDomain::kInactive);
-        const auto d_i = static_cast<int>(d2 == MROrbitalDomain::kInactive) +
-                         static_cast<int>(d3 == MROrbitalDomain::kInactive);
-        const auto c_e = static_cast<int>(d0 == MROrbitalDomain::kExternal) +
-                         static_cast<int>(d1 == MROrbitalDomain::kExternal);
-        const auto d_e = static_cast<int>(d2 == MROrbitalDomain::kExternal) +
-                         static_cast<int>(d3 == MROrbitalDomain::kExternal);
+        const auto c_i = as<int>(d0 == MROrbitalDomain::kInactive) +
+                         as<int>(d1 == MROrbitalDomain::kInactive);
+        const auto d_i = as<int>(d2 == MROrbitalDomain::kInactive) +
+                         as<int>(d3 == MROrbitalDomain::kInactive);
+        const auto c_e = as<int>(d0 == MROrbitalDomain::kExternal) +
+                         as<int>(d1 == MROrbitalDomain::kExternal);
+        const auto d_e = as<int>(d2 == MROrbitalDomain::kExternal) +
+                         as<int>(d3 == MROrbitalDomain::kExternal);
         return c_i == 0 && d_e == 0 && (d_i > 0 || c_e > 0);
       },
       resource);
@@ -1031,14 +1032,14 @@ inline std::pmr::vector<TensorEquation> MakeICScalarRHSEquations(
          MROrbitalDomain d3) {
         // In chemists' (d0 d1 | d2 d3), creators are (d0, d2) and annihilators
         // are (d1, d3).
-        const auto c_i = static_cast<int>(d0 == MROrbitalDomain::kInactive) +
-                         static_cast<int>(d2 == MROrbitalDomain::kInactive);
-        const auto d_i = static_cast<int>(d1 == MROrbitalDomain::kInactive) +
-                         static_cast<int>(d3 == MROrbitalDomain::kInactive);
-        const auto c_e = static_cast<int>(d0 == MROrbitalDomain::kExternal) +
-                         static_cast<int>(d2 == MROrbitalDomain::kExternal);
-        const auto d_e = static_cast<int>(d1 == MROrbitalDomain::kExternal) +
-                         static_cast<int>(d3 == MROrbitalDomain::kExternal);
+        const auto c_i = as<int>(d0 == MROrbitalDomain::kInactive) +
+                         as<int>(d2 == MROrbitalDomain::kInactive);
+        const auto d_i = as<int>(d1 == MROrbitalDomain::kInactive) +
+                         as<int>(d3 == MROrbitalDomain::kInactive);
+        const auto c_e = as<int>(d0 == MROrbitalDomain::kExternal) +
+                         as<int>(d2 == MROrbitalDomain::kExternal);
+        const auto d_e = as<int>(d1 == MROrbitalDomain::kExternal) +
+                         as<int>(d3 == MROrbitalDomain::kExternal);
         return c_i == 0 && d_e == 0 && (d_i > 0 || c_e > 0);
       },
       resource);
@@ -1231,14 +1232,14 @@ inline std::pmr::vector<TensorEquation> MakeICSpinorMRCISDEquations(
       [&](MROrbitalDomain d0, MROrbitalDomain d1, MROrbitalDomain d2,
           MROrbitalDomain d3) {
         // Diagonal sector needs dN_I == 0 and dN_E == 0.
-        const int di = static_cast<int>(d0 == MROrbitalDomain::kInactive) +
-                       static_cast<int>(d1 == MROrbitalDomain::kInactive) -
-                       static_cast<int>(d2 == MROrbitalDomain::kInactive) -
-                       static_cast<int>(d3 == MROrbitalDomain::kInactive);
-        const int de = static_cast<int>(d0 == MROrbitalDomain::kExternal) +
-                       static_cast<int>(d1 == MROrbitalDomain::kExternal) -
-                       static_cast<int>(d2 == MROrbitalDomain::kExternal) -
-                       static_cast<int>(d3 == MROrbitalDomain::kExternal);
+        const int di = as<int>(d0 == MROrbitalDomain::kInactive) +
+                       as<int>(d1 == MROrbitalDomain::kInactive) -
+                       as<int>(d2 == MROrbitalDomain::kInactive) -
+                       as<int>(d3 == MROrbitalDomain::kInactive);
+        const int de = as<int>(d0 == MROrbitalDomain::kExternal) +
+                       as<int>(d1 == MROrbitalDomain::kExternal) -
+                       as<int>(d2 == MROrbitalDomain::kExternal) -
+                       as<int>(d3 == MROrbitalDomain::kExternal);
         if (di != 0 || de != 0) {
           return false;
         }
@@ -1310,26 +1311,22 @@ inline std::pmr::vector<TensorEquation> MakeICSpinorMRCISDEquations(
         auto h_cross = MRMakeSpinorHamiltonian(
             false,
             [&](MROrbitalDomain d0, MROrbitalDomain d1) {
-              const int h_di =
-                  static_cast<int>(d0 == MROrbitalDomain::kInactive) -
-                  static_cast<int>(d1 == MROrbitalDomain::kInactive);
-              const int h_de =
-                  static_cast<int>(d0 == MROrbitalDomain::kExternal) -
-                  static_cast<int>(d1 == MROrbitalDomain::kExternal);
+              const int h_di = as<int>(d0 == MROrbitalDomain::kInactive) -
+                               as<int>(d1 == MROrbitalDomain::kInactive);
+              const int h_de = as<int>(d0 == MROrbitalDomain::kExternal) -
+                               as<int>(d1 == MROrbitalDomain::kExternal);
               return h_di == di && h_de == de;
             },
             [&](MROrbitalDomain d0, MROrbitalDomain d1, MROrbitalDomain d2,
                 MROrbitalDomain d3) {
-              const int h_di =
-                  static_cast<int>(d0 == MROrbitalDomain::kInactive) +
-                  static_cast<int>(d1 == MROrbitalDomain::kInactive) -
-                  static_cast<int>(d2 == MROrbitalDomain::kInactive) -
-                  static_cast<int>(d3 == MROrbitalDomain::kInactive);
-              const int h_de =
-                  static_cast<int>(d0 == MROrbitalDomain::kExternal) +
-                  static_cast<int>(d1 == MROrbitalDomain::kExternal) -
-                  static_cast<int>(d2 == MROrbitalDomain::kExternal) -
-                  static_cast<int>(d3 == MROrbitalDomain::kExternal);
+              const int h_di = as<int>(d0 == MROrbitalDomain::kInactive) +
+                               as<int>(d1 == MROrbitalDomain::kInactive) -
+                               as<int>(d2 == MROrbitalDomain::kInactive) -
+                               as<int>(d3 == MROrbitalDomain::kInactive);
+              const int h_de = as<int>(d0 == MROrbitalDomain::kExternal) +
+                               as<int>(d1 == MROrbitalDomain::kExternal) -
+                               as<int>(d2 == MROrbitalDomain::kExternal) -
+                               as<int>(d3 == MROrbitalDomain::kExternal);
               return h_di == di && h_de == de;
             },
             resource);
@@ -1373,14 +1370,14 @@ inline std::pmr::vector<TensorEquation> MakeICScalarMRCISDEquations(
       [&](MROrbitalDomain d0, MROrbitalDomain d1, MROrbitalDomain d2,
           MROrbitalDomain d3) {
         // Chemists' (d0 d1 | d2 d3): creators (d0, d2), annihilators (d1, d3).
-        const int di = static_cast<int>(d0 == MROrbitalDomain::kInactive) +
-                       static_cast<int>(d2 == MROrbitalDomain::kInactive) -
-                       static_cast<int>(d1 == MROrbitalDomain::kInactive) -
-                       static_cast<int>(d3 == MROrbitalDomain::kInactive);
-        const int de = static_cast<int>(d0 == MROrbitalDomain::kExternal) +
-                       static_cast<int>(d2 == MROrbitalDomain::kExternal) -
-                       static_cast<int>(d1 == MROrbitalDomain::kExternal) -
-                       static_cast<int>(d3 == MROrbitalDomain::kExternal);
+        const int di = as<int>(d0 == MROrbitalDomain::kInactive) +
+                       as<int>(d2 == MROrbitalDomain::kInactive) -
+                       as<int>(d1 == MROrbitalDomain::kInactive) -
+                       as<int>(d3 == MROrbitalDomain::kInactive);
+        const int de = as<int>(d0 == MROrbitalDomain::kExternal) +
+                       as<int>(d2 == MROrbitalDomain::kExternal) -
+                       as<int>(d1 == MROrbitalDomain::kExternal) -
+                       as<int>(d3 == MROrbitalDomain::kExternal);
         if (di != 0 || de != 0) {
           return false;
         }
@@ -1448,26 +1445,22 @@ inline std::pmr::vector<TensorEquation> MakeICScalarMRCISDEquations(
         auto h_cross = MRMakeSpinFreeHamiltonian(
             false,
             [&](MROrbitalDomain d0, MROrbitalDomain d1) {
-              const int h_di =
-                  static_cast<int>(d0 == MROrbitalDomain::kInactive) -
-                  static_cast<int>(d1 == MROrbitalDomain::kInactive);
-              const int h_de =
-                  static_cast<int>(d0 == MROrbitalDomain::kExternal) -
-                  static_cast<int>(d1 == MROrbitalDomain::kExternal);
+              const int h_di = as<int>(d0 == MROrbitalDomain::kInactive) -
+                               as<int>(d1 == MROrbitalDomain::kInactive);
+              const int h_de = as<int>(d0 == MROrbitalDomain::kExternal) -
+                               as<int>(d1 == MROrbitalDomain::kExternal);
               return h_di == di && h_de == de;
             },
             [&](MROrbitalDomain d0, MROrbitalDomain d1, MROrbitalDomain d2,
                 MROrbitalDomain d3) {
-              const int h_di =
-                  static_cast<int>(d0 == MROrbitalDomain::kInactive) +
-                  static_cast<int>(d2 == MROrbitalDomain::kInactive) -
-                  static_cast<int>(d1 == MROrbitalDomain::kInactive) -
-                  static_cast<int>(d3 == MROrbitalDomain::kInactive);
-              const int h_de =
-                  static_cast<int>(d0 == MROrbitalDomain::kExternal) +
-                  static_cast<int>(d2 == MROrbitalDomain::kExternal) -
-                  static_cast<int>(d1 == MROrbitalDomain::kExternal) -
-                  static_cast<int>(d3 == MROrbitalDomain::kExternal);
+              const int h_di = as<int>(d0 == MROrbitalDomain::kInactive) +
+                               as<int>(d2 == MROrbitalDomain::kInactive) -
+                               as<int>(d1 == MROrbitalDomain::kInactive) -
+                               as<int>(d3 == MROrbitalDomain::kInactive);
+              const int h_de = as<int>(d0 == MROrbitalDomain::kExternal) +
+                               as<int>(d2 == MROrbitalDomain::kExternal) -
+                               as<int>(d1 == MROrbitalDomain::kExternal) -
+                               as<int>(d3 == MROrbitalDomain::kExternal);
               return h_di == di && h_de == de;
             },
             resource);

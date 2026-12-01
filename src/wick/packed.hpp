@@ -14,6 +14,7 @@
 #include <omp.h>
 #endif
 
+#include "utils/cast.hpp"
 #include "utils/symmetry.hpp"
 #include "wick/contraction.hpp"
 
@@ -139,8 +140,7 @@ class WickContractionInput {
     std::ptrdiff_t offset = 0;
     if (!packed_) {
       for (std::size_t axis = 0; axis < arity_; ++axis) {
-        offset +=
-            static_cast<std::ptrdiff_t>(coordinates[axis]) * strides_[axis];
+        offset += as<std::ptrdiff_t>(coordinates[axis]) * strides_[axis];
       }
       return ReadPayload(offset);
     }
@@ -175,7 +175,7 @@ class WickContractionInput {
           code = index;
         }
       }
-      offset += static_cast<std::ptrdiff_t>(code) * strides_[group];
+      offset += as<std::ptrdiff_t>(code) * strides_[group];
       begin += width;
     }
     const auto value = ReadPayload(offset);
@@ -256,10 +256,9 @@ class WickContractionInput {
           }
           const auto [code, sign] =
               GroupAddress(std::span(coordinates).first(width));
-          table[tuple] =
-              sign ? (sign < 0 ? -static_cast<std::ptrdiff_t>(code + 1)
-                               : static_cast<std::ptrdiff_t>(code + 1))
-                   : 0;
+          table[tuple] = sign ? (sign < 0 ? -as<std::ptrdiff_t>(code + 1)
+                                          : as<std::ptrdiff_t>(code + 1))
+                              : 0;
         }
         maps_[group] = table.data();
         left -= count * sizeof(std::ptrdiff_t);
@@ -294,10 +293,10 @@ class WickContractionInput {
           domain.extent <= kMaxAllocation && domain.first <= kMaxAllocation,
           ArrayErrorCode::kOverflow);
       if (domain.extent > 1) {
-        ArrayRequire(ArrayAdd(static_cast<std::ptrdiff_t>(domain.first),
-                              ArrayStrideProduct(domain.step,
-                                                 static_cast<std::ptrdiff_t>(
-                                                     domain.extent - 1))) >= 0,
+        ArrayRequire(ArrayAdd(as<std::ptrdiff_t>(domain.first),
+                              ArrayStrideProduct(
+                                  domain.step,
+                                  as<std::ptrdiff_t>(domain.extent - 1))) >= 0,
                      ArrayErrorCode::kBounds);
       }
     }
@@ -547,9 +546,8 @@ class WickContractionPanels {
               Decode(n + j, 2, coord);
               std::ptrdiff_t offset = 0;
               for (std::size_t axis = 0; axis < output_rank_; ++axis) {
-                offset +=
-                    static_cast<std::ptrdiff_t>(coord[output_axes_[axis]]) *
-                    output.strides()[axis];
+                offset += as<std::ptrdiff_t>(coord[output_axes_[axis]]) *
+                          output.strides()[axis];
               }
               if (has_free_groups_) {
                 Scatter(1, 0, 0, coord, label_strides, output.data(), offset,
@@ -604,7 +602,7 @@ class WickContractionPanels {
         auto id =
             std::find(labels_.begin(), labels_.begin() + labels_count_, label) -
             labels_.begin();
-        if (static_cast<std::size_t>(id) == labels_count_) {
+        if (as<std::size_t>(id) == labels_count_) {
           ArrayRequire(labels_count_ < labels_.size(),
                        ArrayErrorCode::kExpression);
           labels_[labels_count_] = label;
@@ -612,7 +610,7 @@ class WickContractionPanels {
         }
         ArrayRequire(domains_[id] == ports[port]->Domains()[axis],
                      ArrayErrorCode::kShape);
-        axes_[port][axis] = static_cast<std::size_t>(id);
+        axes_[port][axis] = as<std::size_t>(id);
         present_[id] |= 1U << port;
       }
     }
@@ -621,7 +619,7 @@ class WickContractionPanels {
       const auto found =
           std::find(labels_.begin(), end, step.free_labels[axis]);
       ArrayRequire(found != end, ArrayErrorCode::kExpression);
-      const auto id = static_cast<std::size_t>(found - labels_.begin());
+      const auto id = as<std::size_t>(found - labels_.begin());
       ArrayRequire(!free_[id], ArrayErrorCode::kExpression);
       free_[id] = true;
       output_axes_[axis] = id;
@@ -731,14 +729,14 @@ class WickContractionPanels {
       const auto id = groups_[group][begin + at];
       permutation[at] = coordinate[id];
       // Zero one coordinate at a time, retaining a valid affine output index.
-      zero -= static_cast<std::ptrdiff_t>(coordinate[id]) * strides[id];
+      zero -= as<std::ptrdiff_t>(coordinate[id]) * strides[id];
     }
     auto indices = std::span(permutation).first(width);
     do {
       int parity = sign;
       auto target = zero;
       for (std::size_t at = 0; at < width; ++at) {
-        target += static_cast<std::ptrdiff_t>(indices[at]) *
+        target += as<std::ptrdiff_t>(indices[at]) *
                   strides[groups_[group][begin + at]];
         for (std::size_t prior = 0; prior < at; ++prior) {
           if (indices[prior] > indices[at]) {

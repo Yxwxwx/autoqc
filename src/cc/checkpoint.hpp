@@ -2,6 +2,7 @@
 #define AUTOQC_CC_CHECKPOINT_HPP
 
 #include "cc/cc.hpp"
+#include "utils/cast.hpp"
 
 #if defined(AUTOQC_USE_HDF5)
 #include <algorithm>
@@ -82,8 +83,8 @@ static auto CCSDCheckpointHeader(const SCFResult<T>& scf, double scale,
     }
   }
   std::array<std::uint64_t, 8 + sizeof...(Dimensions)> header{
-      0x41514343435344, 1, static_cast<std::uint64_t>(family), frozen,
-      static_cast<std::uint64_t>(dimensions)...};
+      0x41514343435344, 1, as<std::uint64_t>(family), frozen,
+      as<std::uint64_t>(dimensions)...};
   EncodeMoleDigest(hash.Finish(), std::span(header).last(4));
   return header;
 }
@@ -369,7 +370,7 @@ static auto PSACCSDCheckpointArrays(const std::array<std::size_t, 3>& domains,
   for (std::size_t block = 0; block < names.size(); ++block) {
     const auto& shape = shapes[block];
     auto& spec = specs[block + 1];
-    switch (PSACCSDStorageRank(static_cast<PSACCSDTensor>(block))) {
+    switch (PSACCSDStorageRank(as<PSACCSDTensor>(block))) {
       case 1:
         spec = CheckpointArray<T, 1>(names[block], {shape[0]});
         break;
@@ -448,7 +449,7 @@ enum class DistributedCCSDCheckpointField : std::uint8_t {
 
 static constexpr auto DistributedCCSDCheckpointIndex(
     DistributedCCSDCheckpointField field) {
-  return static_cast<std::size_t>(field);
+  return as<std::size_t>(field);
 }
 
 using DistributedCCSDCheckpointHeader = std::array<std::uint64_t, 26>;
@@ -879,10 +880,8 @@ UnrestrictedCCSDMethod<Reference>::RunCollectiveFromCheckpoint(
     ArrayRequire(bool(mol.ResourceOwner()), ArrayErrorCode::kWorkspace);
     for (std::size_t spin = 0; spin < no.size(); ++spin) {
       const auto occupation = scf.Occupations(spin);
-      const auto filled =
-          static_cast<std::size_t>(std::ranges::count(occupation, 1.));
-      const auto empty =
-          static_cast<std::size_t>(std::ranges::count(occupation, 0.));
+      const auto filled = as<std::size_t>(std::ranges::count(occupation, 1.));
+      const auto empty = as<std::size_t>(std::ranges::count(occupation, 0.));
       ArrayRequire(
           filled + empty == occupation.size() && frozen_core_ <= filled,
           ArrayErrorCode::kLayout);
@@ -1004,7 +1003,7 @@ DistributedCCSDResult<T, form>::RunAndSaveCheckpointImpl(
   using Key = DistributedCCSDCheckpointField;
   const auto index = DistributedCCSDCheckpointIndex;
   const auto& report = result.Report();
-  header[index(Key::kStatus)] = static_cast<std::uint64_t>(report.status);
+  header[index(Key::kStatus)] = as<std::uint64_t>(report.status);
   header[index(Key::kIterations)] = report.iterations;
   header[index(Key::kEnergyReal)] =
       std::bit_cast<std::uint64_t>(report.correlation_energy);

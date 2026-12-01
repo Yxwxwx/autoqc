@@ -29,6 +29,7 @@
 #include "scf/smh.hpp"
 #include "scf/soscf.hpp"
 #include "spaces.hpp"
+#include "utils/cast.hpp"
 #include "utils/lapack.hpp"
 #include "utils/mixing.hpp"
 #include "utils/ndarray.hpp"
@@ -108,7 +109,7 @@ class HartreeFock : public SCFIndependentOrbitals {
   explicit HartreeFock(const Mole& molecule)
       : molecule_(
             molecule.WithGeometry(molecule.View().centers, LengthUnit::kBohr)),
-        spin_(static_cast<int>(molecule.View().electrons % 2)) {}
+        spin_(as<int>(molecule.View().electrons % 2)) {}
 
  protected:
   ~HartreeFock() = default;
@@ -267,7 +268,7 @@ class HartreeFock : public SCFIndependentOrbitals {
           for (double value : reference.Occupations(h)) {
             count += value;
           }
-          ArrayRequire(count == static_cast<double>(filling[h].count),
+          ArrayRequire(count == as<double>(filling[h].count),
                        ArrayErrorCode::kLayout);
         }
       }
@@ -628,9 +629,9 @@ class HartreeFock : public SCFIndependentOrbitals {
     for (auto byte : molecule_.View().state_hash) {
       hash.Byte(byte);
     }
-    hash.Word(static_cast<std::uint64_t>(Frame().representation));
+    hash.Word(as<std::uint64_t>(Frame().representation));
     hash.Word(Derived::kIdentity);
-    hash.Word(std::bit_cast<std::uint64_t>(static_cast<std::int64_t>(spin_)));
+    hash.Word(std::bit_cast<std::uint64_t>(as<std::int64_t>(spin_)));
     return hash.Finish();
   }
   Derived& WithInitialDensity(std::span<const DensityView<Scalar>> densities) {
@@ -950,9 +951,9 @@ class HartreeFock : public SCFIndependentOrbitals {
     std::array<std::uint64_t, BasisDigest{}.size() + 4> words{};
     std::copy(reference.Identity().begin(), reference.Identity().end(),
               words.begin());
-    words[BasisDigest{}.size()] = static_cast<std::uint64_t>(algorithm);
-    words[BasisDigest{}.size() + 1] = static_cast<std::uint64_t>(backend_);
-    words[BasisDigest{}.size() + 2] = static_cast<std::uint64_t>(channel);
+    words[BasisDigest{}.size()] = as<std::uint64_t>(algorithm);
+    words[BasisDigest{}.size() + 1] = as<std::uint64_t>(backend_);
+    words[BasisDigest{}.size() + 2] = as<std::uint64_t>(channel);
     words[BasisDigest{}.size() + 3] = pairs.size();
     context.MatchWords(words);
     WithCollectiveJK(
@@ -1286,10 +1287,8 @@ class HartreeFock : public SCFIndependentOrbitals {
       });
       std::array<std::uint64_t, BasisDigest{}.size() + 3> identity_words{};
       std::copy(identity.begin(), identity.end(), identity_words.begin());
-      identity_words[BasisDigest{}.size()] =
-          static_cast<std::uint64_t>(algorithm_);
-      identity_words[BasisDigest{}.size() + 1] =
-          static_cast<std::uint64_t>(backend_);
+      identity_words[BasisDigest{}.size()] = as<std::uint64_t>(algorithm_);
+      identity_words[BasisDigest{}.size() + 1] = as<std::uint64_t>(backend_);
       identity_words[BasisDigest{}.size() + 2] = Derived::kChannels;
       context.MatchWords(identity_words);
       const auto point_definition = SCFPointGroupDefinition(hamiltonian);
@@ -1418,7 +1417,7 @@ class HartreeFock : public SCFIndependentOrbitals {
                    ArrayErrorCode::kOverflow);
       const auto electrons =
           static_cast<std::int64_t>(molecule_.View().electrons);
-      const auto spin = static_cast<std::int64_t>(spin_);
+      const auto spin = as<std::int64_t>(spin_);
       constexpr std::size_t channels = Derived::kChannels;
       const auto filling = Derived::Filling(electrons, spin);
       const auto point_definition = SCFPointGroupDefinition(hamiltonian);

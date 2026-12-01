@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "utils/cast.hpp"
 #include "utils/einsum.hpp"
 #include "wick/graph.hpp"
 namespace autoqc {
@@ -378,10 +379,9 @@ class WickContractionProgram {
                   for (const auto& index : operand->indices) {
                     const auto at =
                         std::ranges::find(labels, index) - labels.begin();
-                    ArrayRequire(
-                        at >= 0 && static_cast<std::size_t>(at) < labels.size(),
-                        ArrayErrorCode::kExpression);
-                    if (live(mask, static_cast<std::size_t>(at)) &&
+                    ArrayRequire(at >= 0 && as<std::size_t>(at) < labels.size(),
+                                 ArrayErrorCode::kExpression);
+                    if (live(mask, as<std::size_t>(at)) &&
                         !Has(output, index)) {
                       output.push_back(index);
                     }

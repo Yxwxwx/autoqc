@@ -20,6 +20,7 @@
 #include "scf/jk.hpp"
 #include "scf/qed.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/ndarray.hpp"
 
 namespace autoqc {
@@ -74,11 +75,11 @@ class QEDIntegralGrid {
       const auto rule = Legendre(polar_nodes, i);
       const auto sine = std::sqrt(1 - rule[0] * rule[0]);
       for (std::size_t j = 0; j < azimuths; ++j) {
-        const auto phi = 2 * std::numbers::pi * static_cast<double>(j) /
-                         static_cast<double>(azimuths);
+        const auto phi =
+            2 * std::numbers::pi * as<double>(j) / as<double>(azimuths);
         angular_.Span()[i * azimuths + j] = {
             {sine * std::cos(phi), sine * std::sin(phi), rule[0]},
-            rule[1] * 2 * std::numbers::pi / static_cast<double>(azimuths)};
+            rule[1] * 2 * std::numbers::pi / as<double>(azimuths)};
       }
     }
   }
@@ -224,9 +225,8 @@ class QEDIntegralGrid {
       const auto derivative = nodes * (x * p - old) / (x * x - 1);
       const auto change = p / derivative;
       if (std::abs(change) < 4 * std::numeric_limits<long double>::epsilon()) {
-        return {
-            static_cast<double>(x),
-            static_cast<double>(2 / ((1 - x * x) * derivative * derivative))};
+        return {as<double>(x),
+                as<double>(2 / ((1 - x * x) * derivative * derivative))};
       }
       x -= change;
     }
@@ -318,7 +318,7 @@ inline AOFrame QEDOneBodyInto(
   std::pmr::vector<GtoSpinorShellValues> shells(&metadata);
   shells.reserve(view.layout.shells.size());
   const auto offsets =
-      view.layout.ao_loc[static_cast<std::size_t>(AoRepresentation::kSpinor)];
+      view.layout.ao_loc[as<std::size_t>(AoRepresentation::kSpinor)];
   std::size_t largest = 0;
   for (const auto& shell : view.layout.shells) {
     shells.emplace_back(

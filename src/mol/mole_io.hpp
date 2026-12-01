@@ -15,6 +15,7 @@
 #include "mol/basis.hpp"
 #include "mol/mole.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/parallel.hpp"
 #include "utils/storage.hpp"
 
@@ -92,7 +93,7 @@ inline void EncodeMoleDigest(BasisDigest digest,
 inline BasisDigest DecodeMoleDigest(std::span<const std::uint64_t> words) {
   BasisDigest digest{};
   for (std::size_t i = 0; i < digest.size(); ++i) {
-    digest[i] = static_cast<std::uint8_t>(words[i / 8] >> (56 - 8 * (i % 8)));
+    digest[i] = as<std::uint8_t>(words[i / 8] >> (56 - 8 * (i % 8)));
   }
   return digest;
 }
@@ -178,7 +179,7 @@ struct MoleInput::Payload {
                     ? input.assignments[i].basis_slot
                     : std::numeric_limits<std::uint64_t>::max();
       w[wi++] = center.charge;
-      w[wi++] = static_cast<std::uint64_t>(center.model);
+      w[wi++] = as<std::uint64_t>(center.model);
       for (double x : center.position) {
         result.values.Span()[vi++] = x;
       }
@@ -188,8 +189,8 @@ struct MoleInput::Payload {
       w[wi++] = basis.shells.size();
       w[wi++] = basis.exponents.size();
       w[wi++] = basis.coefficients.size();
-      w[wi++] = static_cast<std::uint64_t>(basis.representation);
-      w[wi++] = static_cast<std::uint64_t>(basis.identity.transform);
+      w[wi++] = as<std::uint64_t>(basis.representation);
+      w[wi++] = as<std::uint64_t>(basis.identity.transform);
       for (const auto& digest :
            {basis.identity.source_hash, basis.identity.value_hash,
             basis.identity.layout_hash}) {
@@ -197,10 +198,9 @@ struct MoleInput::Payload {
         wi += 4;
       }
       for (const auto& shell : basis.shells) {
-        for (auto field :
-             {static_cast<std::size_t>(shell.element),
-              static_cast<std::size_t>(shell.l), shell.nprim, shell.nctr,
-              shell.exponent_offset, shell.coefficient_offset}) {
+        for (auto field : {as<std::size_t>(shell.element),
+                           as<std::size_t>(shell.l), shell.nprim, shell.nctr,
+                           shell.exponent_offset, shell.coefficient_offset}) {
           w[wi++] = field;
         }
       }
@@ -264,11 +264,11 @@ inline void MoleInput::Decode(Payload& payload, Allocator allocator,
         payload.header[1] == 3 &&
         w[wi + 1] == std::numeric_limits<std::uint64_t>::max();
     ArrayRequire(no_basis || w[wi + 1] < bases, ArrayErrorCode::kBounds);
-    assignments.Span()[i] = {static_cast<std::uint32_t>(w[wi]),
+    assignments.Span()[i] = {as<std::uint32_t>(w[wi]),
                              no_basis ? kNoBasis : MoleInputSize(w[wi + 1])};
     auto& center = centers.Span()[i];
-    center.charge = static_cast<std::uint32_t>(w[wi + 2]);
-    center.model = static_cast<NuclearModel>(w[wi + 3]);
+    center.charge = as<std::uint32_t>(w[wi + 2]);
+    center.model = as<NuclearModel>(w[wi + 3]);
     wi += 4;
     for (double& x : center.position) {
       x = values_.Span()[vi++];
@@ -280,8 +280,8 @@ inline void MoleInput::Decode(Payload& payload, Allocator allocator,
     const auto ns = MoleInputSize(w[wi++]), ne = MoleInputSize(w[wi++]),
                nc = MoleInputSize(w[wi++]);
     ArrayRequire(w[wi] <= 1 && w[wi + 1] <= 1, ArrayErrorCode::kLayout);
-    basis.representation = static_cast<AoRepresentation>(w[wi++]);
-    basis.identity.transform = static_cast<BasisTransform>(w[wi++]);
+    basis.representation = as<AoRepresentation>(w[wi++]);
+    basis.identity.transform = as<BasisTransform>(w[wi++]);
     basis.identity.source_hash = DecodeMoleDigest(w.subspan(wi, 4));
     basis.identity.value_hash = DecodeMoleDigest(w.subspan(wi + 4, 4));
     basis.identity.layout_hash = DecodeMoleDigest(w.subspan(wi + 8, 4));
@@ -293,12 +293,9 @@ inline void MoleInput::Decode(Payload& payload, Allocator allocator,
     auto radial = shells_.Span().subspan(si, ns);
     for (auto& shell : radial) {
       ArrayRequire(w[wi] <= 118 && w[wi + 1] <= 24, ArrayErrorCode::kLayout);
-      shell = {static_cast<std::uint32_t>(w[wi]),
-               static_cast<std::uint32_t>(w[wi + 1]),
-               MoleInputSize(w[wi + 2]),
-               MoleInputSize(w[wi + 3]),
-               MoleInputSize(w[wi + 4]),
-               MoleInputSize(w[wi + 5])};
+      shell = {as<std::uint32_t>(w[wi]), as<std::uint32_t>(w[wi + 1]),
+               MoleInputSize(w[wi + 2]), MoleInputSize(w[wi + 3]),
+               MoleInputSize(w[wi + 4]), MoleInputSize(w[wi + 5])};
       wi += 6;
     }
     basis.shells = radial;
@@ -333,8 +330,8 @@ inline MoleInput MoleInput::Broadcast(ExecutionContext& context,
                                       Allocator allocator,
                                       std::size_t byte_limit) {
   Payload payload;
-  context.MatchWords(std::array<std::uint64_t, 2>{
-      0x4d4f4c42, static_cast<std::uint64_t>(root)});
+  context.MatchWords(
+      std::array<std::uint64_t, 2>{0x4d4f4c42, as<std::uint64_t>(root)});
   context.Validate([&] {
     ArrayRequire(root >= 0 && root < context.Size(), ArrayErrorCode::kBounds);
     ArrayRequire((context.Rank() == root) == (input != nullptr),

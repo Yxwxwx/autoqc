@@ -14,6 +14,7 @@
 #include "scf/soscf.hpp"
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
+#include "utils/cast.hpp"
 #include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/solver.hpp"
@@ -629,8 +630,7 @@ class SCFMultipletOrbitalChart {
         dimensions_.Span()[coordinates_] =
             Group::Dimension(labels[pair[0]].irrep);
         scales_.Span()[coordinates_] =
-            1 /
-            std::sqrt(static_cast<double>(dimensions_.Span()[coordinates_]));
+            1 / std::sqrt(as<double>(dimensions_.Span()[coordinates_]));
         ++coordinates_;
       } else {
         const Pair root{pair[0] - row, pair[1] - row};

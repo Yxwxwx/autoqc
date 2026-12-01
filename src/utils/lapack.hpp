@@ -12,10 +12,14 @@
 #include <span>
 #include <type_traits>
 #include <utility>
+
+#include "utils/cast.hpp"
+
 #if defined(AUTOQC_USE_MKL)
 #include <mkl_lapacke.h>
 #elif defined(AUTOQC_USE_CBLAS)
 #include <lapacke.h>
+
 #endif
 
 namespace autoqc {
@@ -280,7 +284,7 @@ LapackWorkspaceSize LapackEighWorkspace(std::size_t n, bool optimal = true,
                                 : std::max(std::size_t{1}, 2 * n - 1),
       std::is_same_v<T, double> ? 0 : std::max(std::size_t{1}, 3 * n - 2)};
   if (driver == EighDriver::kDivideConquer) {
-    const double order = static_cast<double>(n);
+    const double order = as<double>(n);
     const double scalar = n == 1 ? 1
                           : std::is_same_v<T, double>
                               ? 1 + 6 * order + 2 * order * order
@@ -336,8 +340,8 @@ LapackWorkspaceSize LapackSvdWorkspace(std::size_t m, std::size_t n,
   if (!r) {
     return {};
   }
-  const double rank = static_cast<double>(r);
-  const double longest = static_cast<double>(std::max(m, n));
+  const double rank = as<double>(r);
+  const double longest = as<double>(std::max(m, n));
   const double minimum = std::is_same_v<T, double>
                              ? std::max(3. * rank + longest, 5. * rank)
                              : 2. * rank + longest;

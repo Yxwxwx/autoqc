@@ -95,7 +95,7 @@ add_executable(molecular_symmetry_test mol/symmetry_test.cpp)
 target_link_libraries(molecular_symmetry_test PRIVATE autoqc::core GTest::gtest_main)
 autoqc_core_test(molecular_symmetry_test "mol;symmetry" 60)
 
-set(utils_tests allocator msg timer simd point_group ndarray memory_plan blas lapack parallel storage
+set(utils_tests allocator cast msg timer simd point_group ndarray memory_plan blas lapack parallel storage
   scratch checkpoint ga orthogonalization linear_solver newton)
 if(AUTOQC_ENABLE_AUTODIFF)
   list(APPEND utils_tests autodiff)

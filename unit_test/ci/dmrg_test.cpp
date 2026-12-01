@@ -19,6 +19,7 @@
 
 #include "ci/sigma.hpp"
 #include "mcscf/root_overlap.hpp"
+#include "utils/cast.hpp"
 #include "utils/msg.hpp"
 #include "utils/ndarray.hpp"
 
@@ -212,7 +213,7 @@ static void CheckDMRGSolver(ExecutionContext& context,
           }
         }
       }
-      EXPECT_LT(error, 1e-6) << "mode " << static_cast<int>(mode);
+      EXPECT_LT(error, 1e-6) << "mode " << as<int>(mode);
     }
   } else {
     if (sparse) {
@@ -243,7 +244,7 @@ static void CheckDMRGSolver(ExecutionContext& context,
       for (auto i = 0UZ; i < pair.size(); ++i) {
         defect = std::max(defect, std::abs(ref_pair[i] - pair[i]));
       }
-      EXPECT_LT(defect, 1e-5) << "mode " << static_cast<int>(mode);
+      EXPECT_LT(defect, 1e-5) << "mode " << as<int>(mode);
     }
   }
 }
@@ -724,7 +725,7 @@ TEST(DMRGSolver, NativeHamiltonianModes) {
   const auto check =
       [&]<block2::ElemOpTypes mode, class T = double>(bool sparse = false) {
         const auto scratch =
-            base / (std::to_string(static_cast<int>(mode)) + "-" +
+            base / (std::to_string(as<int>(mode)) + "-" +
                     std::to_string(sizeof(T)) + (sparse ? "-sparse" : ""));
         CheckDMRGSolver<mode, T>(context, scratch, sparse);
       };

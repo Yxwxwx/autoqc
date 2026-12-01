@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <stdexcept>
 
+#include "utils/cast.hpp"
 #include "utils/point_group.hpp"
 
 namespace autoqc {
@@ -59,7 +60,7 @@ class DoublePointGroupTable {
   static constexpr std::uint16_t kIdentity = 0, kCentral = kBaseOrder;
   // Includes axes, lift section, fermion row/parity ordering and CG gauge.
   static constexpr std::uint64_t kConvention =
-      0x4151434447000100ULL + static_cast<unsigned>(group);
+      0x4151434447000100ULL + as<unsigned>(group);
   static constexpr auto Generators() {
     std::array<std::uint16_t, Base::kRank + 1> generators{};
     for (std::size_t i = 0; i < Base::kRank; ++i) {
@@ -84,7 +85,7 @@ class DoublePointGroupTable {
     CheckElement(element);
     return Multiply(element, element) == kIdentity
                ? element
-               : static_cast<std::uint16_t>(element ^ kCentral);
+               : as<std::uint16_t>(element ^ kCentral);
   }
   static constexpr unsigned Dimension(std::uint16_t irrep) {
     CheckIrrep(irrep);
@@ -148,7 +149,7 @@ class DoublePointGroupTable {
         sum = Add(sum, Product(Product(Character(a, g), Character(b, g)),
                                C(x.real(), -x.imag())));
       }
-      Append(result, c, Scale(sum, 1. / static_cast<double>(kOrder)));
+      Append(result, c, Scale(sum, 1. / as<double>(kOrder)));
     }
     return result;
   }
@@ -293,15 +294,14 @@ class DoublePointGroupTable {
   static constexpr void Append(IrrepChannels& result, std::uint16_t irrep,
                                C n) {
     if (n.imag() != 0 || n.real() < 0 || n.real() > 2 ||
-        n.real() != static_cast<unsigned>(n.real())) {
+        n.real() != as<unsigned>(n.real())) {
       throw std::logic_error("Nonintegral double-group multiplicity");
     }
     if (n.real() != 0) {
       if (result.count == result.channels.size()) {
         throw std::logic_error("Double-group channel capacity");
       }
-      result.channels[result.count++] = {irrep,
-                                         static_cast<std::uint16_t>(n.real())};
+      result.channels[result.count++] = {irrep, as<std::uint16_t>(n.real())};
     }
   }
   template <PointGroup parent, PointGroup subgroup>

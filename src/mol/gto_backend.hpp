@@ -17,6 +17,7 @@
 #include "mol/gto_types.hpp"
 #include "mol/mole.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/memory_plan.hpp"
 
 #ifdef AUTOQC_USE_LIBCINT
@@ -78,9 +79,8 @@ inline Buffer<T> GtoAllocate(Allocator allocator, std::size_t count) {
   return std::move(result).Value();
 }
 inline int GtoInteger(std::size_t value) {
-  ArrayRequire(
-      value <= static_cast<std::size_t>(std::numeric_limits<int>::max()),
-      ArrayErrorCode::kOverflow);
+  ArrayRequire(value <= as<std::size_t>(std::numeric_limits<int>::max()),
+               ArrayErrorCode::kOverflow);
   return static_cast<int>(value);
 }
 
@@ -423,15 +423,15 @@ inline CINTIntegralFunction* CintFunction(const GtoRequest& request) {
         int2e_sps1ssp2_spinor,       int2e_sps1sps2_spinor,
         int2e_breit_ssp1ssp2_spinor, int2e_breit_ssp1sps2_spinor,
         int2e_breit_sps1ssp2_spinor, int2e_breit_sps1sps2_spinor};
-    return kSpinor[static_cast<std::size_t>(request.op) - 4];
+    return kSpinor[as<std::size_t>(request.op) - 4];
   }
   static const std::array<std::array<CINTIntegralFunction*, 3>, 4> kFunctions{
       {{int1e_ovlp_cart, int1e_ovlp_sph, int1e_ovlp_spinor},
        {int1e_kin_cart, int1e_kin_sph, int1e_kin_spinor},
        {int1e_nuc_cart, int1e_nuc_sph, int1e_nuc_spinor},
        {int2e_cart, int2e_sph, int2e_spinor}}};
-  return kFunctions[static_cast<std::size_t>(request.op)]
-                   [static_cast<std::size_t>(request.representation)];
+  return kFunctions[as<std::size_t>(request.op)]
+                   [as<std::size_t>(request.representation)];
 }
 inline std::array<std::size_t, 4> CintPackingCounts(
     std::span<const MoleView> inputs, AoRepresentation representation) {
@@ -480,13 +480,11 @@ inline std::size_t CintOptimizerBytes(std::span<const int> shells) {
   const auto n = shells.size() / BAS_SLOTS;
   std::size_t primitives = 0, coefficients = 0, max_l = 0;
   for (std::size_t i = 0; i < n; ++i) {
-    const auto count =
-        static_cast<std::size_t>(shells[i * BAS_SLOTS + NPRIM_OF]);
+    const auto count = as<std::size_t>(shells[i * BAS_SLOTS + NPRIM_OF]);
     primitives = ArraySizeAdd(primitives, count);
     coefficients = ArraySizeAdd(
         coefficients, ArrayMultiply(count, shells[i * BAS_SLOTS + NCTR_OF]));
-    max_l = std::max(max_l,
-                     static_cast<std::size_t>(shells[i * BAS_SLOTS + ANG_OF]));
+    max_l = std::max(max_l, as<std::size_t>(shells[i * BAS_SLOTS + ANG_OF]));
   }
   // libcint 6.x caches angular indices through l=6 and pairs up to 2048
   // primitives.
@@ -533,7 +531,7 @@ inline void PackCint(std::span<const MoleView> inputs,
           slot == request.nuclear_slot ? static_cast<int>(center.charge) : 0;
       atoms[a + PTR_COORD] = GtoInteger(offset);
       std::copy(center.position.begin(), center.position.end(),
-                env.begin() + static_cast<std::ptrdiff_t>(offset));
+                env.begin() + as<std::ptrdiff_t>(offset));
       offset += 3;
       atoms[a + NUC_MOD_OF] =
           center.model == NuclearModel::kPoint ? POINT_NUC : GAUSSIAN_NUC;
@@ -713,10 +711,9 @@ struct GtoMdState {
     std::size_t nctr = 1;
     for (const auto& input : inputs) {
       for (const auto instance : input.layout.shells) {
-        nctr = std::max(
-            nctr, static_cast<std::size_t>(input.bases[instance.basis_slot]
-                                               .shells[instance.radial_shell]
-                                               .nctr));
+        nctr = std::max(nctr, as<std::size_t>(input.bases[instance.basis_slot]
+                                                  .shells[instance.radial_shell]
+                                                  .nctr));
       }
     }
     return ArrayMultiply(64, ArrayMultiply(nctr, nctr));
@@ -775,7 +772,7 @@ struct GtoMdState {
         bool whole = true;
         for (std::size_t axis = 0; axis < 4; ++axis) {
           const bool keep =
-              eligible(shape(static_cast<std::size_t>(block.shells[axis])));
+              eligible(shape(as<std::size_t>(block.shells[axis])));
           axes[axis] = axes[axis] || keep;
           whole = whole && keep;
         }
@@ -797,8 +794,8 @@ struct GtoMdState {
       std::size_t count = plan.Request().components;
       for (const auto& s : shapes) {
         count = ArrayMultiply(
-            count, ArrayMultiply(static_cast<std::size_t>(s.contractions),
-                                 2 * s.angular + 1));
+            count,
+            ArrayMultiply(as<std::size_t>(s.contractions), 2 * s.angular + 1));
       }
       return ArraySizeAdd(mdgint::PauliWorkspaceBytes(op, shapes, accuracy),
                           ArrayMultiply(count, sizeof(double)));
@@ -808,7 +805,7 @@ struct GtoMdState {
       for (const auto& block : plan.blocks_.Span()) {
         std::array<mdgint::ShellShape, 4> shapes{};
         for (std::size_t axis = 0; axis < 4; ++axis) {
-          shapes[axis] = shape(static_cast<std::size_t>(block.shells[axis]));
+          shapes[axis] = shape(as<std::size_t>(block.shells[axis]));
         }
         result = std::max(result, bytes(shapes));
       }
@@ -818,7 +815,7 @@ struct GtoMdState {
     std::array<std::array<mdgint::ShellShape, 7>, 4> maxima{};
     for (const auto& block : plan.blocks_.Span()) {
       for (std::size_t axis = 0; axis < 4; ++axis) {
-        const auto value = shape(static_cast<std::size_t>(block.shells[axis]));
+        const auto value = shape(as<std::size_t>(block.shells[axis]));
         auto& bound = maxima[axis][value.angular];
         bound.angular = value.angular;
         bound.primitives = std::max(bound.primitives, value.primitives);
@@ -956,9 +953,10 @@ struct GtoMdState {
           shell.exponents.reserve(source.exponents.size());
           shell.coefficients.reserve(source.exponents.size());
           for (std::size_t q = 0; q < source.exponents.size(); ++q) {
-            const auto value = source.coefficients[static_cast<std::size_t>(c) *
-                                                       source.exponents.size() +
-                                                   q];
+            const auto value =
+                source
+                    .coefficients[as<std::size_t>(c) * source.exponents.size() +
+                                  q];
             if (value != 0) {
               shell.exponents.push_back(source.exponents[q]);
               shell.coefficients.push_back(value);
@@ -976,7 +974,7 @@ struct GtoMdState {
     nuclei_.reserve(inputs[plan.Request().nuclear_slot].centers.size());
     for (const auto center : inputs[plan.Request().nuclear_slot].centers) {
       nuclei_.push_back(
-          {center.position, static_cast<double>(center.charge),
+          {center.position, as<double>(center.charge),
            center.model == NuclearModel::kGaussian ? center.zeta : 0.});
     }
     ArrayRequire(
@@ -1023,7 +1021,7 @@ struct GtoMdState {
   }
   bool PauliPacket(const GtoPlan::Block& block) const {
     for (const auto index : block.shells) {
-      const auto& shell = shells_[static_cast<std::size_t>(index)];
+      const auto& shell = shells_[as<std::size_t>(index)];
       if (shell.angular != 0 || shell.contractions != 1 ||
           shell.exponents.size() != 1 || shell.coefficients.size() != 1) {
         return false;
@@ -1045,13 +1043,13 @@ struct GtoMdState {
                           std::size_t first, std::size_t count,
                           std::size_t axis, std::size_t step = 1) {
     ArrayRequire(CanBatch(count), ArrayErrorCode::kBackend);
-    const auto id = static_cast<std::size_t>(blocks[first].shells[axis]);
+    const auto id = as<std::size_t>(blocks[first].shells[axis]);
     if (count == 1) {
       return {std::span(shells_).subspan(id, 1), {}};
     }
     auto ids = std::span(indices_[axis]).first(count);
     for (std::size_t i = 0; i < count; ++i) {
-      ids[i] = static_cast<std::size_t>(blocks[first + i * step].shells[axis]);
+      ids[i] = as<std::size_t>(blocks[first + i * step].shells[axis]);
     }
     return {shells_, ids};
   }
@@ -1066,16 +1064,14 @@ struct GtoMdState {
       return false;
     }
     for (std::size_t a = 0; a < 4; a += 2) {
-      const auto ca = static_cast<std::size_t>(batch[a][0].contractions);
-      const auto cb = static_cast<std::size_t>(batch[a + 1][0].contractions);
+      const auto ca = as<std::size_t>(batch[a][0].contractions);
+      const auto cb = as<std::size_t>(batch[a + 1][0].contractions);
       const auto count = ArrayMultiply(batch[a].size(), ArrayMultiply(ca, cb));
       ArrayRequire(count <= order_.size(), ArrayErrorCode::kWorkspace);
       std::size_t next = 0;
       for (std::size_t pair = 0; pair < batch[a].size(); ++pair) {
-        const auto ia =
-            static_cast<std::size_t>(&batch[a][pair] - shells_.data());
-        const auto ib =
-            static_cast<std::size_t>(&batch[a + 1][pair] - shells_.data());
+        const auto ia = as<std::size_t>(&batch[a][pair] - shells_.data());
+        const auto ib = as<std::size_t>(&batch[a + 1][pair] - shells_.data());
         for (std::size_t i = 0; i < ca; ++i) {
           for (std::size_t j = 0; j < cb; ++j, ++next) {
             expanded_[a][next] = offsets_[ia] + i;
@@ -1208,7 +1204,7 @@ inline void ScalarSpinorInto(std::span<const double> scalar,
   const auto initial = ArrayProduct(shape);
   std::array<std::span<std::complex<double>>, 4> transforms{};
   for (std::size_t axis = 0; axis < rank; ++axis) {
-    const auto ns = 2 * static_cast<std::size_t>(angular[axis]) + 1;
+    const auto ns = 2 * as<std::size_t>(angular[axis]) + 1;
     const auto count = 4 * ns * ns;
     transforms[axis] = matrices.first(count);
     matrices = matrices.subspan(count);
@@ -1221,7 +1217,7 @@ inline void ScalarSpinorInto(std::span<const double> scalar,
     std::copy_n(scalar.begin(), initial, a.begin());
     auto dimensions = shape;
     for (std::size_t axis = 0; axis < rank; ++axis) {
-      const auto ns = 2 * static_cast<std::size_t>(angular[axis]) + 1;
+      const auto ns = 2 * as<std::size_t>(angular[axis]) + 1;
       const auto spin = axis < 2 ? term % 2 : term / 2;
       const auto size = dimensions[axis];
       const auto inner = ArrayProduct(std::span(dimensions).subspan(axis + 1));
@@ -1261,7 +1257,7 @@ inline void ScalarSpinorInto(std::span<const double> scalar,
 
 #ifdef AUTOQC_USE_LIBINTX
 inline RadialShell LibintxRadial(std::span<const MoleView> inputs, int shell) {
-  auto index = static_cast<std::size_t>(shell);
+  auto index = as<std::size_t>(shell);
   for (const auto& input : inputs) {
     if (index < input.layout.shells.size()) {
       const auto item = input.layout.shells[index];
@@ -1383,8 +1379,8 @@ struct GtoLibintxState {
           packed.K = GtoInteger(shell.nprim);
           packed.prims.size_ = shell.nprim;
           for (int a = 0; a < 3; ++a) {
-            packed.r[a] = input.centers[instance.center]
-                              .position[static_cast<std::size_t>(a)];
+            packed.r[a] =
+                input.centers[instance.center].position[as<std::size_t>(a)];
           }
           for (std::size_t p = 0; p < shell.nprim; ++p) {
             packed.prims[p] = {basis.exponents[shell.exponent_offset + p],
@@ -1444,9 +1440,9 @@ struct GtoLibintxState {
       return;
     }
     const auto info = [&](int id) {
-      const auto& shell = basis_[offsets_[static_cast<std::size_t>(id)]];
-      return std::array<std::size_t, 2>{static_cast<std::size_t>(shell.L),
-                                        static_cast<std::size_t>(shell.K)};
+      const auto& shell = basis_[offsets_[as<std::size_t>(id)]];
+      return std::array<std::size_t, 2>{as<std::size_t>(shell.L),
+                                        as<std::size_t>(shell.K)};
     };
     for (std::size_t t = 0; t < outputs.size();) {
       const auto run = [&](bool fixed_bra) {
@@ -1506,9 +1502,9 @@ struct GtoLibintxState {
       std::array<std::uint32_t, 4> ls{};
       for (std::size_t axis = 0; axis < plan.Rank(); ++axis) {
         dimensions[axis] /= 2;
-        const auto id = static_cast<std::size_t>(
-            plan.blocks_.Span()[first + t].shells[axis]);
-        ls[axis] = static_cast<std::uint32_t>(basis_[offsets_[id]].L);
+        const auto id =
+            as<std::size_t>(plan.blocks_.Span()[first + t].shells[axis]);
+        ls[axis] = as<std::uint32_t>(basis_[offsets_[id]].L);
       }
       const auto n = ArrayProduct(dimensions);
       std::array<std::ptrdiff_t, 4> strides{};
@@ -1536,14 +1532,12 @@ struct GtoLibintxState {
       const auto& block = plan.blocks_.Span()[first + t];
       bra_.clear();
       AppendPair(bra_, block.shells[0], block.shells[1]);
-      engine2_->compute(kOperators[static_cast<std::size_t>(plan.Request().op)],
-                        bra_, raw.data());
-      const auto na = static_cast<std::size_t>(
-          2 * basis_[offsets_[static_cast<std::size_t>(block.shells[0])]].L +
-          1);
-      const auto nb = static_cast<std::size_t>(
-          2 * basis_[offsets_[static_cast<std::size_t>(block.shells[1])]].L +
-          1);
+      engine2_->compute(kOperators[as<std::size_t>(plan.Request().op)], bra_,
+                        raw.data());
+      const auto na = as<std::size_t>(
+          2 * basis_[offsets_[as<std::size_t>(block.shells[0])]].L + 1);
+      const auto nb = as<std::size_t>(
+          2 * basis_[offsets_[as<std::size_t>(block.shells[1])]].L + 1);
       const auto map = [](std::size_t n, std::size_t i) {
         return n == 3 ? std::array<std::size_t, 3>{2, 0, 1}[i] : i;
       };
@@ -1555,9 +1549,8 @@ struct GtoLibintxState {
                                                        na * map(nb, j % nb))];
           ArrayRequire(std::isfinite(value), ArrayErrorCode::kNumeric);
           auto& element =
-              target
-                  .data()[static_cast<std::ptrdiff_t>(i) * target.strides()[0] +
-                          static_cast<std::ptrdiff_t>(j) * target.strides()[1]];
+              target.data()[as<std::ptrdiff_t>(i) * target.strides()[0] +
+                            as<std::ptrdiff_t>(j) * target.strides()[1]];
           if (write == GtoWrite::kAssign) {
             element = value;
           } else {
@@ -1568,11 +1561,11 @@ struct GtoLibintxState {
     }
   }
   std::size_t Contractions(int id) const {
-    const auto i = static_cast<std::size_t>(id);
-    return static_cast<std::size_t>(offsets_[i + 1] - offsets_[i]);
+    const auto i = as<std::size_t>(id);
+    return as<std::size_t>(offsets_[i + 1] - offsets_[i]);
   }
   void AppendPair(std::vector<libintx::Index2>& pairs, int a, int b) const {
-    const auto i = static_cast<std::size_t>(a), j = static_cast<std::size_t>(b);
+    const auto i = as<std::size_t>(a), j = as<std::size_t>(b);
     for (auto p = offsets_[i]; p < offsets_[i + 1]; ++p) {
       for (auto q = offsets_[j]; q < offsets_[j + 1]; ++q) {
         pairs.push_back({p, q});
@@ -1596,8 +1589,8 @@ struct GtoLibintxState {
         const auto b = map(angular[1], j % angular[1]), cb = j / angular[1];
         const auto ab = a + angular[0] * b;
         const auto bra = bra_offset + ca * contractions[1] + cb;
-        const auto address = static_cast<std::ptrdiff_t>(i) * strides[0] +
-                             static_cast<std::ptrdiff_t>(j) * strides[1];
+        const auto address = as<std::ptrdiff_t>(i) * strides[0] +
+                             as<std::ptrdiff_t>(j) * strides[1];
         for (std::size_t k = 0; k < shape[2]; ++k) {
           const auto c = map(angular[2], k % angular[2]), cc = k / angular[2];
           for (std::size_t l = 0; l < shape[3]; ++l) {
@@ -1610,9 +1603,8 @@ struct GtoLibintxState {
             const auto value = raw[at];
             finite &= std::isfinite(value);
             auto& target =
-                output.data()[address +
-                              static_cast<std::ptrdiff_t>(k) * strides[2] +
-                              static_cast<std::ptrdiff_t>(l) * strides[3]];
+                output.data()[address + as<std::ptrdiff_t>(k) * strides[2] +
+                              as<std::ptrdiff_t>(l) * strides[3]];
             if (write == GtoWrite::kAssign) {
               target = value;
             } else {
@@ -1714,16 +1706,15 @@ struct GtoLibint2State {
     static constexpr std::array kOperators{
         libint2::Operator::overlap, libint2::Operator::kinetic,
         libint2::Operator::nuclear, libint2::Operator::coulomb};
-    engine_.emplace(kOperators[static_cast<std::size_t>(plan.Request().op)],
-                    max_prim, max_l);
+    engine_.emplace(kOperators[as<std::size_t>(plan.Request().op)], max_prim,
+                    max_l);
     engine_->set(libint2::CartesianShellNormalization::uniform);
     engine_->set_precision(0.);
     if (plan.Request().op == GtoOperator::kNuclear) {
       std::vector<std::pair<double, std::array<double, 3>>> charges;
       for (const auto center : inputs[plan.Request().nuclear_slot].centers) {
         if (center.charge != 0) {
-          charges.emplace_back(static_cast<double>(center.charge),
-                               center.position);
+          charges.emplace_back(as<double>(center.charge), center.position);
         }
       }
       engine_->set_params(charges);
@@ -1740,11 +1731,11 @@ struct GtoLibint2State {
           ctr{1, 1, 1, 1};
       std::array<std::uint32_t, 4> ls{};
       for (std::size_t axis = 0; axis < plan.Rank(); ++axis) {
-        const auto id = static_cast<std::size_t>(block.shells[axis]);
-        const auto& shell = shells_[static_cast<std::size_t>(offsets_[id])];
-        ls[axis] = static_cast<std::uint32_t>(shell.contr[0].l);
+        const auto id = as<std::size_t>(block.shells[axis]);
+        const auto& shell = shells_[as<std::size_t>(offsets_[id])];
+        ls[axis] = as<std::uint32_t>(shell.contr[0].l);
         angular[axis] = shell.size();
-        ctr[axis] = static_cast<std::size_t>(offsets_[id + 1] - offsets_[id]);
+        ctr[axis] = as<std::size_t>(offsets_[id + 1] - offsets_[id]);
         dimensions[axis] = angular[axis] * ctr[axis];
       }
       for (std::size_t c = 0; c < ArrayProduct(ctr); ++c) {
@@ -1754,10 +1745,10 @@ struct GtoLibint2State {
         for (std::size_t axis = plan.Rank(); axis-- > 0;) {
           ci[axis] = remaining % ctr[axis];
           remaining /= ctr[axis];
-          native[axis] = &shells_[static_cast<std::size_t>(
-                                      offsets_[static_cast<std::size_t>(
-                                          block.shells[axis])]) +
-                                  ci[axis]];
+          native[axis] =
+              &shells_[as<std::size_t>(
+                           offsets_[as<std::size_t>(block.shells[axis])]) +
+                       ci[axis]];
         }
         const auto* source = plan.Rank() == 2
                                  ? engine_->compute(*native[0], *native[1])[0]

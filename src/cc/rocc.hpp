@@ -8,6 +8,7 @@
 #include <span>
 #include <utility>
 
+#include "utils/cast.hpp"
 #include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/symmetry.hpp"
@@ -57,8 +58,8 @@ constexpr std::array<std::array<std::size_t, 4>, 9> PSACCSDStorageShapes(
        {o, d, v, o},
        {oo, vv}}};
   for (std::size_t b = 0; b < shapes.size(); ++b) {
-    (void)ArrayProduct(std::span(shapes[b]).first(
-        PSACCSDStorageRank(static_cast<PSACCSDTensor>(b))));
+    (void)ArrayProduct(
+        std::span(shapes[b]).first(PSACCSDStorageRank(as<PSACCSDTensor>(b))));
   }
   return shapes;
 }
@@ -72,7 +73,7 @@ std::array<std::size_t, 3> CheckPSACCSDStorage(
              v = blocks[0].shape()[1];
   const auto shapes = PSACCSDStorageShapes(d, o, v);
   for (std::size_t b = 0; b < blocks.size(); ++b) {
-    const auto rank = PSACCSDStorageRank(static_cast<PSACCSDTensor>(b));
+    const auto rank = PSACCSDStorageRank(as<PSACCSDTensor>(b));
     ArrayRequire(blocks[b].Rank() == rank &&
                      std::ranges::equal(blocks[b].shape(),
                                         std::span(shapes[b]).first(rank)),

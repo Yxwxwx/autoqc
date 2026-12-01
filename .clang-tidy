@@ -62,7 +62,7 @@ CheckOptions:
 
   # Google functions are PascalCase, except STL-compatible APIs and accessors.
   readability-identifier-naming.FunctionCase: CamelCase
-  readability-identifier-naming.FunctionIgnoredRegexp: '^(main|swap|begin|end|cbegin|cend)$'
+  readability-identifier-naming.FunctionIgnoredRegexp: '^(main|as|swap|begin|end|cbegin|cend)$'
   readability-identifier-naming.MethodCase: CamelCase
   readability-identifier-naming.MethodIgnoredRegexp: '^(operator.*|begin|end|cbegin|cend|rbegin|rend|crbegin|crend|size|empty|data|front|back|at|swap|count|find|contains|shape|strides|rank|rows|cols|ndim|extent|get_[a-z0-9_]+|set_[a-z0-9_]+|print|println|format_to|format_to_n|write)$'
 

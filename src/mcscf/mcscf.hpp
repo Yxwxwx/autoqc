@@ -29,6 +29,7 @@
 #include "mcscf/root_overlap.hpp"
 #include "mcscf/states.hpp"
 #include "mcscf/superci.hpp"
+#include "utils/cast.hpp"
 #include "utils/group_action.hpp"
 #include "utils/mixing.hpp"
 #include "utils/newton.hpp"
@@ -277,11 +278,11 @@ class MCSCF {
     save_checkpoint = options.checkpoint_output != nullptr;
 #endif
     context.MatchWords(std::array<std::uint64_t, 19>{
-        static_cast<std::uint64_t>(algorithm), options.max_cycles,
+        as<std::uint64_t>(algorithm), options.max_cycles,
         options.max_backtracks, std::bit_cast<std::uint64_t>(radius),
         std::bit_cast<std::uint64_t>(options.energy_tolerance),
         std::bit_cast<std::uint64_t>(options.gradient_tolerance),
-        static_cast<std::uint64_t>(options.integrals),
+        as<std::uint64_t>(options.integrals),
         options.fixed_projector_electrons.value_or(kMaxAllocation),
         options.wmk_microsteps,
         std::bit_cast<std::uint64_t>(options.dmrg_energy_accuracy),
@@ -387,8 +388,8 @@ class MCSCF {
                                  RohfWaveFunction>) {
         const auto alpha = reference_.Occupations(0);
         const auto beta = reference_.Occupations(1);
-        spin = static_cast<std::uint16_t>(std::ranges::count(alpha, 1.) -
-                                          std::ranges::count(beta, 1.));
+        spin = as<std::uint16_t>(std::ranges::count(alpha, 1.) -
+                                 std::ranges::count(beta, 1.));
       }
       levels = MCSCFLevels<Symmetry, kSpatial>(targets, electrons, spin);
       if constexpr (requires { hf_.HamiltonianModel(); }) {
@@ -441,8 +442,7 @@ class MCSCF {
         // shortcut: subgroup setup is measured from six active orbitals.
         // Keep small sectors together until their setup cost is characterized.
         if (a >= 6 && sector_count > 1) {
-          return std::min(sector_count,
-                          static_cast<std::size_t>(active_context.Size()));
+          return std::min(sector_count, as<std::size_t>(active_context.Size()));
         }
       }
       return 1UZ;
@@ -713,8 +713,8 @@ class MCSCF {
                 } else {
                   const auto group = reference_.PointGroupState();
                   for (auto p = 0UZ; p < o; ++p) {
-                    labels.Span()[p] = static_cast<std::uint16_t>(
-                        group.Irreps(0)[occupied[p]]);
+                    labels.Span()[p] =
+                        as<std::uint16_t>(group.Irreps(0)[occupied[p]]);
                   }
                   CIProjectSpatialPointGroup<Group>(
                       one(0), two(1), labels.Span().subspan(closed_count));
@@ -877,8 +877,7 @@ class MCSCF {
                 });
                 const DMRGSector binding{
                     site_charges, charge, weights.Span(),
-                    static_cast<int>(
-                        levels[first].target.twice_spin.value_or(0)),
+                    as<int>(levels[first].target.twice_spin.value_or(0)),
                     options.dmrg_davidson_threshold, row_swap_sign,
                     // shortcut: measured for the compact, lowest-root 2C chart.
                     kSingleC1Spinor && physical_mps_homing && a >= 8 &&
@@ -939,8 +938,7 @@ class MCSCF {
                       for (auto p = begin + 1; p < end; ++p) {
                         sum += v[p] - v[begin];
                       }
-                      const auto mean =
-                          v[begin] + sum / static_cast<double>(size);
+                      const auto mean = v[begin] + sum / as<double>(size);
                       for (auto i = first; i < n; ++i) {
                         if (!sector(first, i)) {
                           continue;
@@ -971,7 +969,7 @@ class MCSCF {
                                 higher ? &ordinary : nullptr);
                             if (higher) {
                               valid = std::abs(ordinary - (p == q ? 1. : 0.)) <=
-                                      1e-8 / static_cast<double>(size);
+                                      1e-8 / as<double>(size);
                             }
                             if (p != q) {
                               norm += 2 * overlap * overlap;
@@ -1198,7 +1196,7 @@ class MCSCF {
                   ci_context.Validate([&] {
                     if (ci_context.Rank() == 0) {
                       if (count > 1) {
-                        const T inv_count(1. / static_cast<double>(count));
+                        const T inv_count(1. / as<double>(count));
                         CopyInto(d1.AsConst(), group_one, inv_count, T{1});
                         CopyInto(d2.AsConst(), group_two, inv_count, T{1});
                         if constexpr (kDouble) {
@@ -1233,8 +1231,8 @@ class MCSCF {
                     if (!sector(first, i) || density_groups[i] != i) {
                       continue;
                     }
-                    const auto count = static_cast<std::size_t>(
-                        std::ranges::count(density_groups, i));
+                    const auto count =
+                        as<std::size_t>(std::ranges::count(density_groups, i));
                     const auto& level = levels[i];
                     Buffer<T> aggregate;
                     NDArray<T, 2> group_one;
@@ -1357,8 +1355,7 @@ class MCSCF {
                       for (auto row = begin + 1; row < end; ++row) {
                         shift += values[row] - values[begin];
                       }
-                      return values[begin] +
-                             shift / static_cast<double>(end - begin);
+                      return values[begin] + shift / as<double>(end - begin);
                     };
                     const auto root_residual = [&](std::size_t root) {
                       const auto [begin, end] = cluster(root);
@@ -1554,7 +1551,7 @@ class MCSCF {
                 solve_sectors(ci_context, 0);
               } else if constexpr (n > 1) {
                 std::ranges::fill(member_storage, T{});
-                const auto rank = static_cast<std::size_t>(ci_context.Rank());
+                const auto rank = as<std::size_t>(ci_context.Rank());
                 const auto lane = rank % groups;
                 const auto prior_search = ci_search;
                 const auto solve_group = [&](bool local) {
@@ -1568,8 +1565,8 @@ class MCSCF {
                     child.Close();
                   };
                   if (!local) {
-                    solve_child(ci_context.Split(static_cast<int>(lane),
-                                                 ci_context.Rank()));
+                    solve_child(
+                        ci_context.Split(as<int>(lane), ci_context.Rank()));
                   } else if (rank < groups) {
                     solve_child(ci_context.Local(ci_context.Policy()));
                   }
@@ -1617,14 +1614,14 @@ class MCSCF {
                 }
                 for (auto i = 0UZ; i < n; ++i) {
                   // The first parent rank in each lane has its lane index.
-                  const auto owner = static_cast<int>(slots[i] % groups);
+                  const auto owner = as<int>(slots[i] % groups);
                   std::array<double, 3> quality{};
                   std::array<std::size_t, 3> indices{};
                   if (ci_context.Rank() == owner) {
                     const auto& root = reports[i];
                     quality = {root.energy, root.residual, root.fidelity};
                     indices = {root.sector_root, root.subspace_size,
-                               static_cast<std::size_t>(ci_search[i])};
+                               as<std::size_t>(ci_search[i])};
                   }
                   ci_context.Broadcast(std::span(quality), owner);
                   ci_context.Broadcast(std::span(indices), owner);
@@ -1632,7 +1629,7 @@ class MCSCF {
                   reports[i] = {levels[i], quality[0], quality[1], quality[2],
                                 indices[0]};
                   reports[i].subspace_size = indices[1];
-                  ci_search[i] = static_cast<MCSCFCISearch>(indices[2]);
+                  ci_search[i] = as<MCSCFCISearch>(indices[2]);
                 }
               }
             }
@@ -1684,14 +1681,13 @@ class MCSCF {
                     using Abelian = CIAbelianDeterminantSpace<Group>;
                     auto frozen = Group::kIdentity;
                     for (auto j = 0UZ; j < closed_count; ++j) {
-                      const auto label =
-                          static_cast<std::uint16_t>(mo[occupied[j]]);
+                      const auto label = as<std::uint16_t>(mo[occupied[j]]);
                       frozen = Abelian::Product(frozen,
                                                 Abelian::Product(label, label));
                     }
                     for (auto j = 0UZ; j < a; ++j) {
-                      labels[j] = static_cast<std::uint16_t>(
-                          mo[occupied[closed_count + j]]);
+                      labels[j] =
+                          as<std::uint16_t>(mo[occupied[closed_count + j]]);
                     }
                     try {
                       return std::ranges::all_of(
@@ -2106,7 +2102,7 @@ class MCSCF {
                             ++members;
                           }
                         }
-                        origin /= static_cast<double>(members);
+                        origin /= as<double>(members);
                       }
                     }
                     const NDArray<const T, 2> rd(
@@ -2966,7 +2962,7 @@ class MCSCF {
                                     bool convergence_step = false) {
             restart_density = {};
             for (auto line = first_line; line < lines; ++line) {
-              const auto scale = std::ldexp(1., -static_cast<int>(line));
+              const auto scale = std::ldexp(1., -as<int>(line));
               for (auto k = 0UZ; k < m; ++k) {
                 const auto proposed = scale * proposal[k];
                 if constexpr (kDouble) {
@@ -3122,7 +3118,7 @@ class MCSCF {
             }
             const auto scale =
                 -std::min(cap, .5 * radius / result.gradient_rms /
-                                   std::sqrt(static_cast<double>(m)));
+                                   std::sqrt(as<double>(m)));
             for (auto k = 0UZ; k < m; ++k) {
               const auto g = coupling.Span()[k];
               if constexpr (kDouble) {

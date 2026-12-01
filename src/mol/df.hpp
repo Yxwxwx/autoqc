@@ -15,6 +15,7 @@
 #include "mol/gto_types.hpp"
 #include "mol/mole.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
 
@@ -59,10 +60,8 @@ class GtoDFWorkspace {
     backing_ = GtoAllocate<std::byte>(resource, memory_->Bytes());
     resources_.emplace(*memory_, backing_.Span());
     resources_->BeginPhase(0);
-    const auto p =
-        primary.layout.ao_loc[static_cast<std::size_t>(representation)];
-    const auto a =
-        auxiliary.layout.ao_loc[static_cast<std::size_t>(representation)];
+    const auto p = primary.layout.ao_loc[as<std::size_t>(representation)];
+    const auto a = auxiliary.layout.ao_loc[as<std::size_t>(representation)];
     offsets_ =
         GtoAllocate<std::size_t>(resource, ArraySizeAdd(p.size(), a.size()));
     std::ranges::copy(p, offsets_.Data());
@@ -136,7 +135,7 @@ class GtoDFWorkspace {
                                   GtoInteger(primary_shells_ + r), 0};
         const auto required = Call(false, shells, nullptr, nullptr);
         ArrayRequire(required > 0, ArrayErrorCode::kBackend);
-        cache = std::max(cache, static_cast<std::size_t>(required));
+        cache = std::max(cache, as<std::size_t>(required));
         block =
             std::max(block, ArrayMultiply(a[q + 1] - a[q], a[r + 1] - a[r]));
       }
@@ -146,7 +145,7 @@ class GtoDFWorkspace {
                                     GtoInteger(primary_shells_ + q)};
           const auto required = Call(true, shells, nullptr, nullptr);
           ArrayRequire(required > 0, ArrayErrorCode::kBackend);
-          cache = std::max(cache, static_cast<std::size_t>(required));
+          cache = std::max(cache, as<std::size_t>(required));
           block = std::max(
               block, ArrayProduct(std::array{p[i + 1] - p[i], p[j + 1] - p[j],
                                              a[q + 1] - a[q]}));
@@ -250,9 +249,9 @@ class GtoDFWorkspace {
     const auto a = AuxiliaryOffsets();
     for (std::size_t p = 0; p < auxiliary_shells_; ++p) {
       for (std::size_t q = 0; q < auxiliary_shells_; ++q) {
-        const auto origin = static_cast<std::size_t>(
-            ArrayAdd(static_cast<std::ptrdiff_t>(output.Origin()),
-                     output.Offset(std::array{a[p], a[q]})));
+        const auto origin =
+            as<std::size_t>(ArrayAdd(as<std::ptrdiff_t>(output.Origin()),
+                                     output.Offset(std::array{a[p], a[q]})));
         MetricShellInto(p, q,
                         {output.Storage(),
                          {a[p + 1] - a[p], a[q + 1] - a[q]},
@@ -328,7 +327,7 @@ class GtoDFWorkspace {
     }
 #ifdef AUTOQC_USE_LIBCINT
     const auto a = AuxiliaryOffsets(), p = PrimaryOffsets();
-    const auto shell_q = static_cast<std::size_t>(
+    const auto shell_q = as<std::size_t>(
         std::upper_bound(a.begin(), a.end(), q) - a.begin() - 1);
     const bool cached = output.shape()[0] <= panel_extent_ &&
                         output.shape()[1] <= panel_extent_;

@@ -36,6 +36,7 @@
 #include "scf/uhf.hpp"
 #include "scf/x2c.hpp"
 #include "scf/x2chf.hpp"
+#include "utils/cast.hpp"
 #include "utils/msg.hpp"
 #include "utils/newton.hpp"
 
@@ -1795,7 +1796,7 @@ static void CheckMCSCFSameIrrepKramers(ExecutionContext& context) {
     const auto occupied = reference.Occupations();
     const auto first = std::ranges::find(occupied, 1.);
     ASSERT_NE(first, occupied.end());
-    active[2 * levels] = static_cast<std::size_t>(first - occupied.begin());
+    active[2 * levels] = as<std::size_t>(first - occupied.begin());
     active[2 * levels + 1] = state.KramersPartner(active[2 * levels]).first;
   }
   const auto one_body = reference.Hcore();
@@ -1874,8 +1875,8 @@ static void CheckMCSCFSameIrrepKramers(ExecutionContext& context) {
       msg::println(
           "Ci* same-irrep KR algorithm {} over {} rank(s), "
           "{} macros, |dEroot| {:.3e} Eh, |g| {:.3e} Eh",
-          static_cast<unsigned>(algorithm), context.Size(), result.iterations,
-          max_error, result.gradient_max);
+          as<unsigned>(algorithm), context.Size(), result.iterations, max_error,
+          result.gradient_max);
     }
     if (!restart_backend.empty()) {
       EXPECT_GT(result.fixed_ci_restarts, 0UZ);
@@ -2215,7 +2216,7 @@ TEST(MCSCF, ScalarOrbitalChartsCommuteWithCartesianSignFlips) {
                                   0x99U, 0x0fU, 0x69U, 0xffU};
   for (auto group_id = 0UZ; group_id < operations.size(); ++group_id) {
     SCFVisitPointGroup(
-        static_cast<PointGroup>(group_id), [&]<PointGroup group>() {
+        as<PointGroup>(group_id), [&]<PointGroup group>() {
           using Group = PointGroupTable<group>;
           const auto allowed = operations[group_id];
           const auto invariant = [&](std::size_t p, std::size_t q) {
@@ -2643,7 +2644,7 @@ TEST(MCSCF, WMKRefreshesLastCurvaturePair) {
   const auto evaluate = [](auto x, auto gradient) {
     double energy = 0.;
     for (auto i = 0UZ; i < n; ++i) {
-      const auto weight = static_cast<double>(i + 1);
+      const auto weight = as<double>(i + 1);
       const auto delta = x.At({i}) - .06 * weight;
       gradient.At({i}) = weight * delta;
       energy += .5 * weight * delta * delta;
@@ -3468,7 +3469,7 @@ TEST(MCSCF, ComplexFrozenCoreOrbitalDerivative) {
   const NDArray<T, 2> h(h_data, {n, n});
   const NDArray<T, 4> g(g_data, {n, n, n, n});
   const auto phase = [](std::size_t p, std::size_t q) {
-    return .23 * (static_cast<double>(q) - static_cast<double>(p));
+    return .23 * (as<double>(q) - as<double>(p));
   };
   for (auto p = 0UZ; p < n; ++p) {
     for (auto q = 0UZ; q < n; ++q) {

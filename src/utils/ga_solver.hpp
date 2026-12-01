@@ -12,6 +12,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "utils/cast.hpp"
 #include "utils/ga.hpp"
 #include "utils/linear_solver.hpp"
 
@@ -177,7 +178,7 @@ SolverReport GlobalArrayFgmresInto(
       std::bit_cast<std::uint64_t>(options.tolerance.absolute),
       std::bit_cast<std::uint64_t>(options.tolerance.relative),
       std::bit_cast<std::uint64_t>(options.breakdown_cutoff),
-      static_cast<std::uint64_t>(options.orthogonalization.method),
+      as<std::uint64_t>(options.orthogonalization.method),
       std::bit_cast<std::uint64_t>(options.orthogonalization.absolute_cutoff),
       std::bit_cast<std::uint64_t>(options.orthogonalization.relative_cutoff),
       !std::same_as<Monitor, SolverContinue>, identity});

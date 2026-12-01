@@ -1,6 +1,8 @@
 #ifndef AUTOQC_CI_DMRG_HPP
 #define AUTOQC_CI_DMRG_HPP
 
+#include "utils/cast.hpp"
+
 #if defined(AUTOQC_USE_BLOCK2) && AUTOQC_USE_BLOCK2
 
 #include <algorithm>
@@ -153,7 +155,7 @@ class DMRGSolver {
               std::isfinite(options.davidson_tolerance) &&
               options.davidson_tolerance >= 0,
           ArrayErrorCode::kNumeric);
-      const auto sweeps = static_cast<std::size_t>(options.sweeps);
+      const auto sweeps = as<std::size_t>(options.sweeps);
       ArrayRequire(options.bond_dimensions.size() <= sweeps &&
                        options.noises.size() <= sweeps &&
                        options.davidson_thresholds.size() <= sweeps,
@@ -181,7 +183,7 @@ class DMRGSolver {
     });
     if (context_) {
       context_->MatchWords(std::array<std::uint64_t, 15>{
-          static_cast<std::uint64_t>(mode), sizeof(Scalar), options.stack_bytes,
+          as<std::uint64_t>(mode), sizeof(Scalar), options.stack_bytes,
           options.bond_dimension, std::uint64_t(options.sweeps),
           std::uint64_t(options.threads),
           std::bit_cast<std::uint64_t>(options.energy_tolerance),
@@ -358,10 +360,9 @@ class DMRGSolver {
                 return;
               }
               std::ifstream input(path, std::ios::binary | std::ios::ate);
-              const auto length = static_cast<std::streamoff>(input.tellg());
+              const auto length = as<std::streamoff>(input.tellg());
               ArrayRequire(length > 0, ArrayErrorCode::kBackend);
-              WriteArchiveWords(archive,
-                                std::array{static_cast<std::uint64_t>(length)});
+              WriteArchiveWords(archive, std::array{as<std::uint64_t>(length)});
               input.seekg(0);
               CopyArchiveBytes(input, archive, buffer, length);
             });
@@ -625,8 +626,7 @@ class DMRGSolver {
       std::vector<std::uint8_t> key(state.sites);
       const auto visit = [&](auto&& take) {
         for (auto mask = 0UZ; mask < (1UZ << state.sites); ++mask) {
-          if (static_cast<std::size_t>(std::popcount(mask)) !=
-              state.electrons) {
+          if (as<std::size_t>(std::popcount(mask)) != state.electrons) {
             continue;
           }
           take(mask);
@@ -805,9 +805,9 @@ class DMRGSolver {
   void MatchAcceptedDensity(std::size_t kind, DMRGStateRoot bra,
                             DMRGStateRoot ket, int root) const {
     if (context_) {
-      context_->MatchWords(std::array<std::uint64_t, 6>{
-          kind, bra.sector, bra.root, ket.sector, ket.root,
-          static_cast<std::uint64_t>(root)});
+      context_->MatchWords(
+          std::array<std::uint64_t, 6>{kind, bra.sector, bra.root, ket.sector,
+                                       ket.root, as<std::uint64_t>(root)});
     }
     Phase([&] {
       ArrayRequire(
@@ -1282,12 +1282,11 @@ class DMRGSolver {
         for (auto q = 0UZ; q < 2; ++q) {
           branch.clear();
           const auto phase =
-              swap_sites
-                  ? static_cast<unsigned>(
-                        (p * (antiunitary ? phases[i] : 3) +
-                         q * (antiunitary ? phases[i + 1] : 3) + 2 * p * q) &
-                        3)
-                  : 0U;
+              swap_sites ? as<unsigned>((p * (antiunitary ? phases[i] : 3) +
+                                         q * (antiunitary ? phases[i + 1] : 3) +
+                                         2 * p * q) &
+                                        3)
+                         : 0U;
           advance(prefix, branch, b0->data[swap_sites ? q : p], k0->data[p],
                   Scalar{1});
           advance(branch, next, b1->data[swap_sites ? p : q], k1->data[q],
@@ -1314,7 +1313,7 @@ class DMRGSolver {
                     int root) const {
     if (context_) {
       context_->MatchWords(std::array<std::uint64_t, 4>{
-          kind, bra, ket, static_cast<std::uint64_t>(root)});
+          kind, bra, ket, as<std::uint64_t>(root)});
     }
     Phase([&] {
       ArrayRequire(Current().accepted && bra < Current().roots &&
@@ -1479,7 +1478,7 @@ class DMRGSolver {
     const auto last_threshold = options_.energy_tolerance == 0.
                                     ? 1e-9
                                     : options_.energy_tolerance / 10.;
-    const auto sweeps = static_cast<std::size_t>(options_.sweeps);
+    const auto sweeps = as<std::size_t>(options_.sweeps);
     if (HasSweepSchedule()) {
       bonds.assign(bond_dimensions_.begin(), bond_dimensions_.end());
       noises.assign(noises_.begin(), noises_.end());
@@ -1601,7 +1600,7 @@ class DMRGSolver {
       for (auto i = 0UZ; i < sweep.energies.back().size(); ++i) {
         const auto delta =
             sweep.energies.back()[i] - sweep.energies[count - 2][i];
-        maximum = std::max(maximum, static_cast<double>(std::abs(delta)));
+        maximum = std::max(maximum, as<double>(std::abs(delta)));
       }
       report.energy_change = maximum;
     }
@@ -1675,15 +1674,14 @@ class DMRGSolver {
   }
 
   auto MPSArchiveHeader() const {
-    return std::array<std::uint64_t, 8>{
-        0x4151434d50534152,
-        1,
-        static_cast<std::uint64_t>(mode),
-        sizeof(T),
-        sizeof(Symmetry),
-        sizeof(block2::ubond_t),
-        static_cast<std::uint64_t>(std::endian::native),
-        states_.size()};
+    return std::array<std::uint64_t, 8>{0x4151434d50534152,
+                                        1,
+                                        as<std::uint64_t>(mode),
+                                        sizeof(T),
+                                        sizeof(Symmetry),
+                                        sizeof(block2::ubond_t),
+                                        as<std::uint64_t>(std::endian::native),
+                                        states_.size()};
   }
 
   template <class Word, std::size_t n>
@@ -1806,9 +1804,9 @@ class DMRGSolver {
     }
     const auto site_identity = site_hash.Finish();
     BasisHash hash;
-    hash.Word(static_cast<std::uint64_t>(spin));
+    hash.Word(as<std::uint64_t>(spin));
     hash.Word(sector.irrep);
-    hash.Word(static_cast<std::uint64_t>(sector.row_swap_sign));
+    hash.Word(as<std::uint64_t>(sector.row_swap_sign));
     hash.Word(sector.site_irreps.size());
     for (auto label : sector.site_irreps) {
       hash.Word(label);
@@ -1824,7 +1822,7 @@ class DMRGSolver {
       for (auto byte : orbitals.molecule_state) {
         hash.Byte(byte);
       }
-      hash.Word(static_cast<std::uint64_t>(orbitals.projection));
+      hash.Word(as<std::uint64_t>(orbitals.projection));
       hash.Word(orbitals.channel);
       for (auto list : {orbitals.columns, orbitals.frozen_columns}) {
         hash.Word(list.size());
@@ -1850,12 +1848,12 @@ class DMRGSolver {
           }
         }
         frame.Word(orbitals.orbitals.revision);
-        frame.Word(static_cast<std::uint64_t>(orbitals.frame.representation));
+        frame.Word(as<std::uint64_t>(orbitals.frame.representation));
         frame.Word(orbitals.frame.dimension);
-        frame.Word(static_cast<std::uint64_t>(orbitals.frame.layout));
+        frame.Word(as<std::uint64_t>(orbitals.frame.layout));
         frame.Word(
             std::bit_cast<std::uint64_t>(orbitals.frame.small_component_scale));
-        frame.Word(static_cast<std::uint64_t>(orbitals.projection));
+        frame.Word(as<std::uint64_t>(orbitals.projection));
         frame.Word(orbitals.channel);
         for (auto list : {orbitals.columns, orbitals.frozen_columns}) {
           frame.Word(list.size());
@@ -1875,7 +1873,7 @@ class DMRGSolver {
     if (context_) {
       context_->MatchWords(std::array<std::uint64_t, 7>{
           sites, electrons, energies.size(), std::bit_cast<std::uint64_t>(core),
-          static_cast<std::uint64_t>(update),
+          as<std::uint64_t>(update),
           std::bit_cast<std::uint64_t>(sector.final_davidson_threshold),
           std::bit_cast<std::uint64_t>(sector.model_sweep_energy_tolerance)});
       std::array<std::uint64_t, digest.size()> words{};
@@ -2006,7 +2004,7 @@ class DMRGSolver {
         }
         for (auto& terms : expression->data) {
           for (auto& value : terms) {
-            value /= static_cast<double>(ranks);
+            value /= as<double>(ranks);
           }
         }
       });
@@ -2017,8 +2015,7 @@ class DMRGSolver {
       if constexpr (std::same_as<Scalar, std::complex<double>>) {
         if (row_shift > 0.) {
           mpo = RowSwapMPO(expression, sector.site_irreps,
-                           row_shift / static_cast<double>(ranks),
-                           sector.row_swap_sign);
+                           row_shift / as<double>(ranks), sector.row_swap_sign);
           return;
         }
       }
@@ -2111,7 +2108,7 @@ class DMRGSolver {
       ArrayRequire(roots.size() == energies.size() && target == driver_->target,
                    ArrayErrorCode::kBackend);
       for (auto i = 0UZ; i < roots.size(); ++i) {
-        const auto energy = static_cast<double>(roots[i]) + row_shift;
+        const auto energy = as<double>(roots[i]) + row_shift;
         ArrayRequire(std::isfinite(energy), ArrayErrorCode::kNumeric);
         energies[i] = energy;
       }

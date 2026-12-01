@@ -22,6 +22,7 @@
 #include "mol/mole.hpp"
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
+#include "utils/cast.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
 #include "utils/threading.hpp"
@@ -64,11 +65,11 @@ inline void GtoPlan::Prepare(std::span<const MoleView> inputs,
   BasisHash key;
   key.Text("autoqc-gto-plan-v3");
   key.Text(capability.build);
-  key.Word(static_cast<std::uint64_t>(request.backend));
-  key.Word(static_cast<std::uint64_t>(request.op));
-  key.Word(static_cast<std::uint64_t>(request.representation));
-  key.Word(static_cast<std::uint64_t>(request.precision));
-  key.Word(static_cast<std::uint64_t>(request.memory_mode));
+  key.Word(as<std::uint64_t>(request.backend));
+  key.Word(as<std::uint64_t>(request.op));
+  key.Word(as<std::uint64_t>(request.representation));
+  key.Word(as<std::uint64_t>(request.precision));
+  key.Word(as<std::uint64_t>(request.memory_mode));
   key.Word(std::bit_cast<std::uint64_t>(request.boys_tolerance));
   key.Word(request.derivative_order);
   key.Word(request.derivative_center);
@@ -232,7 +233,7 @@ inline void GtoPlan::Prepare(std::span<const MoleView> inputs,
           GtoInteger(counts[1] / BAS_SLOTS), resources.Get<double>(2).data(),
           nullptr, nullptr);
       ArrayRequire(required > 0, ArrayErrorCode::kBackend);
-      cache = std::max(cache, static_cast<std::size_t>(required));
+      cache = std::max(cache, as<std::size_t>(required));
     }
     if (request.op >= GtoOperator::kBreitLSLS &&
         request.op <= GtoOperator::kBreitSLSL) {
@@ -265,8 +266,8 @@ inline void GtoPlan::Prepare(std::span<const MoleView> inputs,
     std::size_t factors = 0;
     for (const auto& input : inputs) {
       factors = ArraySizeAdd(
-          factors, input.layout.counts
-                       .nao[static_cast<std::size_t>(request.representation)]);
+          factors,
+          input.layout.counts.nao[as<std::size_t>(request.representation)]);
     }
     if (GtoPauli(request)) {
       external_.batch_payload_bytes = 0;
@@ -490,12 +491,12 @@ inline void CopyIntegralOutput(std::span<const T> source, NDArray<T> output,
   for (std::size_t i = 0; i < shape[0]; ++i) {
     for (std::size_t j = 0; j < shape[1]; ++j) {
       const auto scale_ij = factors[offsets[0] + i] * factors[offsets[1] + j];
-      const auto address_ij = static_cast<std::ptrdiff_t>(i) * strides[0] +
-                              static_cast<std::ptrdiff_t>(j) * strides[1];
+      const auto address_ij = as<std::ptrdiff_t>(i) * strides[0] +
+                              as<std::ptrdiff_t>(j) * strides[1];
       for (std::size_t k = 0; k < n2; ++k) {
         const auto scale_ijk =
             scale_ij * (rank == 4 ? factors[offsets[2] + k] : 1.);
-        const auto address = address_ij + static_cast<std::ptrdiff_t>(k) * s2;
+        const auto address = address_ij + as<std::ptrdiff_t>(k) * s2;
         auto native = exchange_pairs ? ((k * n3) * shape[0] + i) * shape[1] + j
                       : column_major ? i + shape[0] * (j + shape[1] * k)
                                      : ((i * shape[1] + j) * n2 + k) * n3;
@@ -508,7 +509,7 @@ inline void CopyIntegralOutput(std::span<const T> source, NDArray<T> output,
           const auto value = source[native] * scale;
           finite &= std::isfinite(scale) && std::isfinite(std::real(value)) &&
                     std::isfinite(std::imag(value));
-          auto& element = target[address + static_cast<std::ptrdiff_t>(l) * s3];
+          auto& element = target[address + as<std::ptrdiff_t>(l) * s3];
           if (write == GtoWrite::kAssign) {
             element = value;
           } else {
@@ -561,8 +562,8 @@ inline void GtoEngine::ComputeTasksInto(std::span<const MoleView> current,
   ArrayRequire(tasks.size() <= kBatchLimit && tasks.size() == outputs.size(),
                ArrayErrorCode::kBounds);
   plan_.RequireInputs(current);
-  const auto offsets = current[0].layout.ao_loc[static_cast<std::size_t>(
-      plan_.Request().representation)];
+  const auto offsets =
+      current[0].layout.ao_loc[as<std::size_t>(plan_.Request().representation)];
   // Only the fully assigned prefix is passed to the kernel.
   std::array<GtoPlan::Block, kBatchLimit> blocks;
   for (std::size_t t = 0; t < tasks.size(); ++t) {
@@ -595,9 +596,8 @@ inline void GtoEngine::ComputeTasksInto(std::span<const MoleView> current,
           nullptr, nullptr, indices.data(), atoms.data(),
           GtoInteger(atoms.size() / ATM_SLOTS), shells.data(),
           GtoInteger(shells.size() / BAS_SLOTS), env.data(), nullptr, nullptr);
-      ArrayRequire(
-          required > 0 && static_cast<std::size_t>(required) <= cache.size(),
-          ArrayErrorCode::kWorkspace);
+      ArrayRequire(required > 0 && as<std::size_t>(required) <= cache.size(),
+                   ArrayErrorCode::kWorkspace);
     }
   }
 #endif
@@ -648,8 +648,7 @@ inline void GtoEngine::ComputeBlocks(std::span<const MoleView> current,
                      packed->values.size() == plan_.whole_->shape[0],
                  ArrayErrorCode::kLayout);
     const auto expected_offsets =
-        current[0].layout.ao_loc[static_cast<std::size_t>(
-            AoRepresentation::kSpherical)];
+        current[0].layout.ao_loc[as<std::size_t>(AoRepresentation::kSpherical)];
     ArrayRequire(!packed->ao_offsets.empty() &&
                      packed->ao_offsets.data() == expected_offsets.data() &&
                      packed->ao_offsets.size() == expected_offsets.size(),
@@ -658,7 +657,7 @@ inline void GtoEngine::ComputeBlocks(std::span<const MoleView> current,
     // must match its bound AO ranges; no intermediate output views are used.
     for (const auto& block : blocks) {
       for (std::size_t axis = 0; axis < 4; ++axis) {
-        const auto shell = static_cast<std::size_t>(block.shells[axis]);
+        const auto shell = as<std::size_t>(block.shells[axis]);
         ArrayRequire(shell < packed->ao_offsets.size() - 1 &&
                          block.shape[axis] == packed->ao_offsets[shell + 1] -
                                                   packed->ao_offsets[shell],
@@ -874,15 +873,13 @@ inline void GtoEngine::ComputeBlocks(std::span<const MoleView> current,
                     const auto& output = outputs[t + j];
                     for (std::size_t component = 0;
                          component < request.components; ++component) {
-                      const auto origin =
-                          ArrayAdd(static_cast<std::ptrdiff_t>(output.Origin()),
-                                   ArrayStrideProduct(
-                                       output.strides()[0],
-                                       static_cast<std::ptrdiff_t>(component)));
+                      const auto origin = ArrayAdd(
+                          as<std::ptrdiff_t>(output.Origin()),
+                          ArrayStrideProduct(output.strides()[0],
+                                             as<std::ptrdiff_t>(component)));
                       const NDArray<double> selected(
                           output.Storage(), output.shape().subspan(1),
-                          output.strides().subspan(1),
-                          static_cast<std::size_t>(origin));
+                          output.strides().subspan(1), as<std::size_t>(origin));
                       CopyIntegralOutput<double, 4, false>(
                           std::span<const double>(raw).subspan(
                               j * request.components + component, 1),
@@ -918,13 +915,13 @@ inline void GtoEngine::ComputeBlocks(std::span<const MoleView> current,
           const auto count = ArrayProduct(blocks[t].shape);
           for (std::size_t component = 0; component < request.components;
                ++component) {
-            const auto origin = ArrayAdd(
-                static_cast<std::ptrdiff_t>(output.Origin()),
-                ArrayStrideProduct(output.strides()[0],
-                                   static_cast<std::ptrdiff_t>(component)));
+            const auto origin =
+                ArrayAdd(as<std::ptrdiff_t>(output.Origin()),
+                         ArrayStrideProduct(output.strides()[0],
+                                            as<std::ptrdiff_t>(component)));
             const NDArray<double> selected(
                 output.Storage(), output.shape().subspan(1),
-                output.strides().subspan(1), static_cast<std::size_t>(origin));
+                output.strides().subspan(1), as<std::size_t>(origin));
             CopyIntegralOutput<double, 4, false>(
                 std::span<const double>(raw).subspan(component * count, count),
                 selected, blocks[t].shape, blocks[t].factors, factors, write);
@@ -994,9 +991,8 @@ inline void GtoEngine::ComputeBlocks(std::span<const MoleView> current,
       const auto expanded_pairs = [&](std::size_t axis) {
         return ArrayMultiply(
             batch[axis].size(),
-            ArrayMultiply(
-                static_cast<std::size_t>(batch[axis][0].contractions),
-                static_cast<std::size_t>(batch[axis + 1][0].contractions)));
+            ArrayMultiply(as<std::size_t>(batch[axis][0].contractions),
+                          as<std::size_t>(batch[axis + 1][0].contractions)));
       };
       const bool exchange_pairs = vector_pairs && std::is_same_v<T, double> &&
                                   request.op == GtoOperator::kCoulomb &&
@@ -1007,8 +1003,7 @@ inline void GtoEngine::ComputeBlocks(std::span<const MoleView> current,
       }
       std::array<std::size_t, 4> contractions{};
       for (std::size_t axis = 0; axis < plan_.Rank(); ++axis) {
-        contractions[axis] =
-            static_cast<std::size_t>(batch[axis][0].contractions);
+        contractions[axis] = as<std::size_t>(batch[axis][0].contractions);
       }
       const bool prepared = md_->PrepareBatch(batch, vector_pairs, kDirectS8);
       // The library owns these returned values and all of its hidden scratch;
@@ -1058,8 +1053,7 @@ inline void GtoEngine::ComputeBlocks(std::span<const MoleView> current,
           std::array<std::size_t, 4> begin{}, end{};
           for (std::size_t axis = 0; axis < 4; ++axis) {
             begin[axis] =
-                packed
-                    ->ao_offsets[static_cast<std::size_t>(block.shells[axis])] +
+                packed->ao_offsets[as<std::size_t>(block.shells[axis])] +
                 indices[axis] * dimensions[axis];
             end[axis] = begin[axis] + dimensions[axis];
           }
@@ -1116,9 +1110,8 @@ inline void GtoEngine::ComputeBlocks(std::span<const MoleView> current,
             for (std::size_t axis = 0; axis < 4; ++axis) {
               const auto start = indices[axis] * angular[axis];
               target_offset = ArrayAdd(
-                  target_offset,
-                  ArrayStrideProduct(static_cast<std::ptrdiff_t>(start),
-                                     output.strides()[axis]));
+                  target_offset, ArrayStrideProduct(as<std::ptrdiff_t>(start),
+                                                    output.strides()[axis]));
               factor_offsets[axis] += start;
             }
             if (exchange_pairs) {
@@ -1201,13 +1194,13 @@ inline void GtoEngine::ComputeBlocks(std::span<const MoleView> current,
       const auto count = ArrayProduct(block.shape);
       for (std::size_t component = 0; component < plan_.Request().components;
            ++component) {
-        const auto origin = ArrayAdd(
-            static_cast<std::ptrdiff_t>(output.Origin()),
-            ArrayStrideProduct(output.strides()[0],
-                               static_cast<std::ptrdiff_t>(component)));
+        const auto origin =
+            ArrayAdd(as<std::ptrdiff_t>(output.Origin()),
+                     ArrayStrideProduct(output.strides()[0],
+                                        as<std::ptrdiff_t>(component)));
         const NDArray<T> selected(output.Storage(), output.shape().subspan(1),
                                   output.strides().subspan(1),
-                                  static_cast<std::size_t>(origin));
+                                  as<std::size_t>(origin));
         CopyIntegralOutput<T, 4, true>(raw.subspan(component * count, count),
                                        selected, block.shape, block.factors,
                                        factors, write);
@@ -1303,10 +1296,10 @@ inline bool GtoPlan::Keep(const Block& block) const {
   if (schwarz_.Size() == 0) {
     return true;
   }
-  const auto bra = GtoPair(static_cast<std::size_t>(block.shells[0]),
-                           static_cast<std::size_t>(block.shells[1]));
-  const auto ket = GtoPair(static_cast<std::size_t>(block.shells[2]),
-                           static_cast<std::size_t>(block.shells[3]));
+  const auto bra = GtoPair(as<std::size_t>(block.shells[0]),
+                           as<std::size_t>(block.shells[1]));
+  const auto ket = GtoPair(as<std::size_t>(block.shells[2]),
+                           as<std::size_t>(block.shells[3]));
   // Round the quotient down; avoid overflow/underflow in a double product.
   return schwarz_.Span()[bra] >
          std::nextafter(request_.schwarz_cutoff / schwarz_.Span()[ket], 0.);
@@ -1326,8 +1319,8 @@ inline GtoPlan::GtoPlan(GtoRequest request, MoleView molecule,
   ArrayRequire(capability.support == GtoSupport::kNative ||
                    capability.support == GtoSupport::kAdapted,
                ArrayErrorCode::kBackend);
-  const auto n = molecule.layout.counts
-                     .nao[static_cast<std::size_t>(request.representation)];
+  const auto n =
+      molecule.layout.counts.nao[as<std::size_t>(request.representation)];
   whole.rank = GtoRank(request.op);
   std::fill_n(whole.shape.begin(), whole.rank, n);
   if (symmetry != GtoSymmetry::kS1) {
@@ -1410,8 +1403,9 @@ inline GtoPlan::GtoPlan(GtoRequest request, MoleView molecule,
       const auto shape_key = [&](std::size_t p) {
         std::array<std::size_t, 4> result{};
         for (std::size_t axis = 0; axis < 2; ++axis) {
-          const auto instance = molecule.layout.shells[static_cast<std::size_t>(
-              blocks_.Span()[p].shells[axis])];
+          const auto instance =
+              molecule.layout
+                  .shells[as<std::size_t>(blocks_.Span()[p].shells[axis])];
           const auto radial =
               molecule.bases[instance.basis_slot].shells[instance.radial_shell];
           result[2 * axis] = radial.l;
@@ -1458,7 +1452,7 @@ inline GtoPlan::GtoPlan(GtoRequest request, MoleView molecule,
   for (auto byte : key_) {
     key.Byte(byte);
   }
-  key.Word(static_cast<std::uint64_t>(symmetry));
+  key.Word(as<std::uint64_t>(symmetry));
   key_ = key.Finish();
 }
 
@@ -1499,7 +1493,7 @@ inline GtoTask GtoPlan::ShellTask(std::size_t index) const {
   const auto block = whole_->compact ? Quartet(index) : blocks_.Span()[index];
   GtoTask task{};
   for (std::size_t axis = 0; axis < Rank(); ++axis) {
-    task.axes[axis] = {0, static_cast<std::size_t>(block.shells[axis])};
+    task.axes[axis] = {0, as<std::size_t>(block.shells[axis])};
   }
   return task;
 }
@@ -1596,10 +1590,10 @@ inline void GtoPlan::Compute(MoleView molecule, NDArray<T> output,
   for (const auto& block : blocks_.Span()) {
     block_size = std::max(block_size, ArrayProduct(block.shape));
   }
-  const auto count = std::min(
-      Size(), context.Policy().mode == ExecutionMode::kOuterParallel
-                  ? static_cast<std::size_t>(context.Policy().max_threads)
-                  : std::size_t{1});
+  const auto count =
+      std::min(Size(), context.Policy().mode == ExecutionMode::kOuterParallel
+                           ? as<std::size_t>(context.Policy().max_threads)
+                           : std::size_t{1});
   constexpr std::size_t kBatchLimit = 64;
   const bool symmetric = Request().op == GtoOperator::kCoulomb &&
                          Request().representation != AoRepresentation::kSpinor;
@@ -1633,8 +1627,7 @@ inline void GtoPlan::Compute(MoleView molecule, NDArray<T> output,
     std::optional<std::pmr::vector<NDArray<T>>> views;
   };
   const auto offsets =
-      molecule.layout
-          .ao_loc[static_cast<std::size_t>(Request().representation)];
+      molecule.layout.ao_loc[as<std::size_t>(Request().representation)];
   GtoEngine::S8Output packed{};
 #ifdef AUTOQC_USE_MD
   if constexpr (std::is_same_v<T, double>) {
@@ -1677,8 +1670,8 @@ inline void GtoPlan::Compute(MoleView molecule, NDArray<T> output,
     worker.engine.emplace(*this, inputs, allocator,
                           GtoEngine::ValidatedInputs{});
   }
-  const auto n = molecule.layout.counts
-                     .nao[static_cast<std::size_t>(Request().representation)];
+  const auto n =
+      molecule.layout.counts.nao[as<std::size_t>(Request().representation)];
   // Do this only after all validation and resource admission have succeeded.
   // Filtered pair tiles do not visit every skipped output orbit.
   if (partitions > 1 || schwarz_.Size() != 0) {
@@ -1727,7 +1720,7 @@ inline void GtoPlan::Compute(MoleView molecule, NDArray<T> output,
         const auto& block = blocks[b];
         std::array<std::size_t, 4> begin{}, end{};
         for (std::size_t axis = 0; axis < Rank(); ++axis) {
-          begin[axis] = offsets[static_cast<std::size_t>(block.shells[axis])];
+          begin[axis] = offsets[as<std::size_t>(block.shells[axis])];
           end[axis] = begin[axis] + block.shape[axis];
         }
         const auto* source = batch[b].data();
@@ -1825,7 +1818,7 @@ inline void GtoPlan::Compute(MoleView molecule, NDArray<T> output,
         for (std::size_t begin = 0; begin < bra.size();) {
           const auto rows =
               bra.subspan(begin, std::min(cells, bra.size() - begin));
-          const auto prefix = static_cast<std::size_t>(
+          const auto prefix = as<std::size_t>(
               std::upper_bound(ket.begin(), ket.end(), rows.front()) -
               ket.begin());
           for (std::size_t q = 0; q < prefix;) {
@@ -1834,7 +1827,7 @@ inline void GtoPlan::Compute(MoleView molecule, NDArray<T> output,
             q += nk;
           }
           for (std::size_t r = 1; r < rows.size(); ++r) {
-            const auto stop = static_cast<std::size_t>(
+            const auto stop = as<std::size_t>(
                 std::upper_bound(ket.begin(), ket.end(), rows[r]) -
                 ket.begin());
             for (auto q = prefix; q < stop;) {
@@ -1947,7 +1940,7 @@ void CrossOverlapInto(MoleView bra, MoleView ket, GtoRequest request,
                    (request.representation == AoRepresentation::kSpinor) ==
                        std::is_same_v<T, std::complex<double>>,
                ArrayErrorCode::kLayout);
-  const auto rep = static_cast<std::size_t>(request.representation);
+  const auto rep = as<std::size_t>(request.representation);
   ArrayRequire(!output.IsConjugated() &&
                    output.shape()[0] == bra.layout.counts.nao[rep] &&
                    output.shape()[1] == ket.layout.counts.nao[rep],

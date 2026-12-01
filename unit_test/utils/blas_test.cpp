@@ -9,6 +9,8 @@
 
 #include <gtest/gtest.h>
 
+#include "utils/cast.hpp"
+
 #if defined(AUTOQC_USE_MKL)
 #include <mkl_service.h>
 #endif
@@ -72,10 +74,10 @@ void CheckBlasLayouts(std::size_t first = 1, std::size_t last = 9,
               const auto ldc = n + 2;
               std::array<T, 1536> a{}, b{}, c{};
               for (std::size_t i = 0; i < a.size(); ++i) {
-                a[i] = BlasTestValue<T>(static_cast<double>(i % 17) / 19 - .4,
-                                        static_cast<double>(i % 7) / 11 - .2);
-                b[i] = BlasTestValue<T>(static_cast<double>(i % 13) / 17 - .3,
-                                        static_cast<double>(i % 5) / 7 - .1);
+                a[i] = BlasTestValue<T>(as<double>(i % 17) / 19 - .4,
+                                        as<double>(i % 7) / 11 - .2);
+                b[i] = BlasTestValue<T>(as<double>(i % 13) / 17 - .3,
+                                        as<double>(i % 5) / 7 - .1);
                 c[i] = BlasTestValue<T>(-91, 13);
               }
               const T alpha = BlasTestValue<T>(.7, -.3),
@@ -155,8 +157,8 @@ TEST(Blas, InvalidArgumentsNeverWriteOutput) {
   const auto n = BlasOperation::kNone;
   // Deliberately unnamed enum value tests argument rejection before writing.
   // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
-  EXPECT_FALSE(BlasGemm(static_cast<BlasOperation>(99), n, 1, 1, 1, 1., &a, 1,
-                        &b, 1, 0., &c, 1));
+  EXPECT_FALSE(
+      BlasGemm(as<BlasOperation>(99), n, 1, 1, 1, 1., &a, 1, &b, 1, 0., &c, 1));
   EXPECT_FALSE(BlasGemm(n, n, 1, 1, 1, 1., &a, 0, &b, 1, 0., &c, 1));
   EXPECT_FALSE(BlasGemm(n, n, 1, 1, 1, 1., &a, 1, &b, 0, 0., &c, 1));
   EXPECT_FALSE(BlasGemm(n, n, 1, 1, 1, 1., &a, 1, &b, 1, 0., &c, 0));

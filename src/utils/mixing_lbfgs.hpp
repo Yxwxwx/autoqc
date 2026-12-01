@@ -17,6 +17,7 @@
 #include <LBFGSpp/Param.h>
 
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/mixing.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/solver.hpp"
@@ -34,8 +35,8 @@ class WeightLBFGS {
               Allocator allocator)
       : backend_(backend), capacity_(capacity) {
     ArrayRequire(
-        capacity > 0 && capacity <= static_cast<std::size_t>(
-                                        std::numeric_limits<int>::max()),
+        capacity > 0 &&
+            capacity <= as<std::size_t>(std::numeric_limits<int>::max()),
         ArrayErrorCode::kShape);
     ArrayRequire(backend == WeightLBFGSBackend::kLite ||
                      backend == WeightLBFGSBackend::kPlusPlus,
@@ -65,7 +66,7 @@ class WeightLBFGS {
                      quadratic.shape()[0] == n && quadratic.shape()[1] == n,
                  ArrayErrorCode::kShape);
     ArrayRequire(options.max_iterations <=
-                     static_cast<std::size_t>(std::numeric_limits<int>::max()),
+                     as<std::size_t>(std::numeric_limits<int>::max()),
                  ArrayErrorCode::kNumeric);
     ArrayCheckOutput(coefficients, linear, quadratic);
     ArrayCheckScratch(scratch_.Span(), linear, quadratic, coefficients);
@@ -83,14 +84,14 @@ class WeightLBFGS {
     status_ = 0;
     Model model{linear, quadratic, scratch_.Span().first(n),
                 scratch_.Span().subspan(n, n), evaluations_};
-    Eigen::VectorXd x = Eigen::VectorXd::Ones(static_cast<Eigen::Index>(n));
+    Eigen::VectorXd x = Eigen::VectorXd::Ones(as<Eigen::Index>(n));
     double value = 0;
     try {
       if (backend_ == WeightLBFGSBackend::kLite) {
         lbfgs::lbfgs_parameter_t parameters;
         parameters.g_epsilon = options.gradient_tolerance * .1;
         parameters.past = 0;
-        parameters.max_iterations = static_cast<int>(options.max_iterations);
+        parameters.max_iterations = as<int>(options.max_iterations);
         status_ = lbfgs::lbfgs_optimize(x, value, Model::Evaluate, nullptr,
                                         nullptr, &model, parameters);
 
@@ -99,7 +100,7 @@ class WeightLBFGS {
         parameters.epsilon = options.gradient_tolerance * .1;
         parameters.epsilon_rel = 0;
         parameters.past = 0;
-        parameters.max_iterations = static_cast<int>(options.max_iterations);
+        parameters.max_iterations = as<int>(options.max_iterations);
         LBFGSpp::LBFGSSolver<double> solver(parameters);
         status_ = solver.minimize(model, x, value);
       }
@@ -111,8 +112,8 @@ class WeightLBFGS {
       return false;
     }
     for (std::size_t i = 0; i < n; ++i) {
-      coefficients.At({i}) = x[static_cast<Eigen::Index>(i)] *
-                             x[static_cast<Eigen::Index>(i)] / norm;
+      coefficients.At({i}) =
+          x[as<Eigen::Index>(i)] * x[as<Eigen::Index>(i)] / norm;
     }
     // Minimize the quadratic along the segment to the dominant vertex.
     // Publish that endpoint only if it minimizes the whole segment; no weight
@@ -133,8 +134,8 @@ class WeightLBFGS {
     for (std::size_t i = 0; i < n; ++i) {
       const long double di = i == vertex ? tail : direction[i];
       // Subtract the vertex gradient to avoid common energy offsets.
-      slope += di * (static_cast<long double>(linear.At({i})) -
-                     linear.At({vertex}) + .5L * quadratic.At({i, vertex}) +
+      slope += di * (as<long double>(linear.At({i})) - linear.At({vertex}) +
+                     .5L * quadratic.At({i, vertex}) +
                      .5L * quadratic.At({vertex, i}) -
                      quadratic.At({vertex, vertex}));
       for (std::size_t j = 0; j < n; ++j) {
@@ -167,32 +168,30 @@ class WeightLBFGS {
         throw std::runtime_error("Invalid weight coordinates");
       }
       for (std::size_t i = 0; i < weights.size(); ++i) {
-        const auto v = x[static_cast<Eigen::Index>(i)];
+        const auto v = x[as<Eigen::Index>(i)];
         weights[i] = v * v / norm;
       }
       long double value = 0, average = 0;
       for (std::size_t i = 0; i < weights.size(); ++i) {
-        const long double b =
-            static_cast<long double>(linear.At({i})) - linear.At({0});
+        const long double b = as<long double>(linear.At({i})) - linear.At({0});
         long double g = b;
         for (std::size_t j = 0; j < weights.size(); ++j) {
           g += (.5L * quadratic.At({i, j}) + .5L * quadratic.At({j, i})) *
                weights[j];
         }
-        gradient[i] = static_cast<double>(g);
+        gradient[i] = as<double>(g);
         average += weights[i] * g;
         value += .5L * weights[i] * (g + b);
       }
       for (std::size_t i = 0; i < weights.size(); ++i) {
-        derivative[static_cast<Eigen::Index>(i)] =
-            2 * x[static_cast<Eigen::Index>(i)] *
-            (gradient[i] - static_cast<double>(average)) / norm;
+        derivative[as<Eigen::Index>(i)] = 2 * x[as<Eigen::Index>(i)] *
+                                          (gradient[i] - as<double>(average)) /
+                                          norm;
       }
-      if (!std::isfinite(static_cast<double>(value)) ||
-          !derivative.allFinite()) {
+      if (!std::isfinite(as<double>(value)) || !derivative.allFinite()) {
         throw std::runtime_error("Nonfinite weight objective");
       }
-      return static_cast<double>(value);
+      return as<double>(value);
     }
     static double Evaluate(void* context, const Eigen::VectorXd& x,
                            Eigen::VectorXd& derivative) {

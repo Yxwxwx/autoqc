@@ -22,6 +22,7 @@
 #include "scf/soscf.hpp"
 #include "spaces.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
 #include "wavefunction.hpp"
@@ -117,7 +118,7 @@ struct RkbSCFOrbitals : SCFIndependentOrbitals {
     const auto first = ElectronicFirst(state.energies.first(rank),
                                        .5 / state.frame.small_component_scale);
     std::ranges::fill(state.occupations, 0.);
-    std::fill_n(state.occupations.begin() + static_cast<std::ptrdiff_t>(first),
+    std::fill_n(state.occupations.begin() + as<std::ptrdiff_t>(first),
                 filling[0].count, 1.);
   }
   static std::size_t ElectronicFirst(std::span<const double> energies,
@@ -190,7 +191,7 @@ inline BasisDigest DiracHamiltonianIdentity(DiracOptions options,
     hash.Byte(byte);
   }
   hash.Word(std::bit_cast<std::uint64_t>(options.light_speed));
-  hash.Word(static_cast<std::uint64_t>(options.interaction));
+  hash.Word(as<std::uint64_t>(options.interaction));
   hash.Word(options.with_ssss);
   return hash.Finish();
 }

@@ -13,6 +13,7 @@
 #include <gtest/gtest.h>
 
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/eigensolver.hpp"
 #include "utils/ga_space.hpp"
 #include "utils/msg.hpp"
@@ -111,7 +112,7 @@ TEST(GlobalArrayEigen, GeometryAndEmptyRank) {
       EXPECT_THROW(space.ProjectVectorInto(
                        a, second, std::span(projection).first(available)),
                    ArrayError);
-      const auto count = static_cast<std::size_t>(context.Rank() != 0);
+      const auto count = as<std::size_t>(context.Rank() != 0);
       const NDArray<T, 2> partial_gram(data, {count, 2},
                                        ArrayOrder::kColumnMajor);
       EXPECT_THROW(space.GramInto(space.Slice(a, 0, count), a, partial_gram),
@@ -305,10 +306,10 @@ int main(int argc, char** argv) try {
   ::testing::InitGoogleTest(&argc, argv);
   const auto result = RUN_ALL_TESTS();
   autoqc::ExecutionContext context(runtime);
-  const auto global = context.MaxCount(static_cast<std::size_t>(result));
+  const auto global = context.MaxCount(autoqc::as<std::size_t>(result));
   context.Close();
   runtime.Shutdown();
-  return static_cast<int>(global);
+  return autoqc::as<int>(global);
 } catch (const std::exception& error) {
   autoqc::msg::println<0>(stderr, "Distributed eigensolver test error: {}",
                           error.what());

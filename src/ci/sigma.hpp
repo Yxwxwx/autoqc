@@ -12,6 +12,7 @@
 #include "ci/integrals.hpp"
 #include "ci/rdm.hpp"
 #include "ci/space.hpp"
+#include "utils/cast.hpp"
 #include "utils/ndarray.hpp"
 
 namespace autoqc {
@@ -126,13 +127,11 @@ class CIDeterminantOperator {
       return;
     }
     for (std::size_t source = 0; source < space_.Dimension(); ++source) {
-      const auto x_offset =
-          static_cast<std::ptrdiff_t>(source) * x.strides()[0];
+      const auto x_offset = as<std::ptrdiff_t>(source) * x.strides()[0];
       const auto accumulate = [&](std::size_t target, T value) {
-        const auto y_offset =
-            static_cast<std::ptrdiff_t>(target) * y.strides()[0];
+        const auto y_offset = as<std::ptrdiff_t>(target) * y.strides()[0];
         for (std::size_t j = 0; j < columns; ++j) {
-          const auto column = static_cast<std::ptrdiff_t>(j);
+          const auto column = as<std::ptrdiff_t>(j);
           y.data()[y_offset + column * y.strides()[1]] +=
               value * x.Read(x_offset + column * x.strides()[1]);
         }
@@ -369,21 +368,20 @@ class CIDeterminantOperator {
         // Disjoint creation uses the original empty orbitals. Preserve the
         // r, s, q, p visit order and apply creation from right to left.
         for (auto r_set = occupied; r_set; r_set &= r_set - 1) {
-          const auto r = static_cast<std::size_t>(std::countr_zero(r_set));
+          const auto r = as<std::size_t>(std::countr_zero(r_set));
           const auto rb = Word{1} << r;
           for (auto s_set = r_set & (r_set - 1); s_set; s_set &= s_set - 1) {
-            const auto s = static_cast<std::size_t>(std::countr_zero(s_set));
+            const auto s = as<std::size_t>(std::countr_zero(s_set));
             const auto sb = Word{1} << s;
             const auto removed = occupied ^ rb ^ sb;
             const auto phase = below(occupied, rb) + below(occupied, sb) - 1;
             for (auto q_set = spin_empty(s); q_set; q_set &= q_set - 1) {
-              const auto q = static_cast<std::size_t>(std::countr_zero(q_set));
+              const auto q = as<std::size_t>(std::countr_zero(q_set));
               const auto qb = Word{1} << q;
               const auto right = phase + below(removed, qb);
               for (auto p_set = spin_empty(r) & (qb - 1); p_set;
                    p_set &= p_set - 1) {
-                const auto p =
-                    static_cast<std::size_t>(std::countr_zero(p_set));
+                const auto p = as<std::size_t>(std::countr_zero(p_set));
                 const auto pb = Word{1} << p;
                 bits.front() = removed | qb | pb;
                 const auto sign = ((right + below(removed, pb)) & 1) ? -1 : 1;

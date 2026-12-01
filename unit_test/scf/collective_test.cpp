@@ -1,3 +1,5 @@
+#include "utils/cast.hpp"
+
 #if defined(AUTOQC_USE_MPI)
 #include <mpi.h>
 
@@ -165,12 +167,11 @@ TEST(CollectiveSCF, DirectServiceMatchesDenseOracleAndOwnsUniqueTasks) {
     std::array<JKOutput<T>, 4> outputs;
     for (std::size_t h = 0; h < rhs; ++h) {
       for (std::size_t i = 0; i < square; ++i) {
-        const auto real = std::sin(static_cast<double>(i + h + 1));
+        const auto real = std::sin(as<double>(i + h + 1));
         if constexpr (std::same_as<T, double>) {
           input[h * square + i] = real;
         } else {
-          input[h * square + i] = {real,
-                                   std::cos(static_cast<double>(2 * i + h))};
+          input[h * square + i] = {real, std::cos(as<double>(2 * i + h))};
         }
       }
       if (hermitian) {
@@ -188,7 +189,7 @@ TEST(CollectiveSCF, DirectServiceMatchesDenseOracleAndOwnsUniqueTasks) {
           frame,
           {input.subspan(h * square, square),
            {n, n},
-           {-static_cast<std::ptrdiff_t>(n), hermitian ? -1 : 1},
+           {-as<std::ptrdiff_t>(n), hermitian ? -1 : 1},
            hermitian ? square - 1 : (n - 1) * n,
            true},
           hermitian ? DensitySymmetry::kHermitian : DensitySymmetry::kGeneral,
@@ -196,7 +197,7 @@ TEST(CollectiveSCF, DirectServiceMatchesDenseOracleAndOwnsUniqueTasks) {
       outputs[h] = {{actual.subspan(2 * h * square, square), {n, n}},
                     {actual.subspan((2 * h + 1) * square, square),
                      {n, n},
-                     {-static_cast<std::ptrdiff_t>(n), 1},
+                     {-as<std::ptrdiff_t>(n), 1},
                      (n - 1) * n}};
     }
     // No production pair indexing or symmetry expansion in this reference.
@@ -344,7 +345,7 @@ TEST(CollectiveSCF, DirectServiceMatchesDenseOracleAndOwnsUniqueTasks) {
   check.template operator()<C, C>(water, AoRepresentation::kSpinor, 1, false,
                                   JKAlgorithm::kInCore);
   // The scalar bridge requires at least one spatial AO per local worker.
-  if (static_cast<std::size_t>(context.Policy().max_threads) <=
+  if (as<std::size_t>(context.Policy().max_threads) <=
       water.NumAOs(AoRepresentation::kSpherical)) {
     for (bool hermitian : {false, true}) {
       check.template operator()<C, C>(water, AoRepresentation::kSpinor, 1,
@@ -668,7 +669,7 @@ TEST(CollectiveSCF, ConvergenceStrategiesUseTheSharedDistributedResponse) {
         .WithExecution(context.Policy())
         .WithInitialGuess(InitialGuessKind::kCore);
     for (auto algorithm : {JKAlgorithm::kDirect, JKAlgorithm::kInCore}) {
-      SCOPED_TRACE(static_cast<int>(algorithm));
+      SCOPED_TRACE(as<int>(algorithm));
       method.WithJK(algorithm);
       const auto bound = Method<
           std::remove_reference_t<decltype(h)>,

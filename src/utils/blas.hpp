@@ -11,6 +11,7 @@
 #include <string_view>
 #include <type_traits>
 
+#include "utils/cast.hpp"
 #include "utils/simd.hpp"
 #if defined(AUTOQC_USE_OPENBLAS) &&               \
     (defined(__i386__) || defined(__x86_64__)) && \
@@ -41,7 +42,7 @@ struct BlasCapabilities {
   BlasSupport concurrent_calls = BlasSupport::kUnknown;
   int fixed_threads = 0;  // Zero means unknown or a thread-local override.
   static constexpr std::size_t kIntegerLimit =
-      static_cast<std::size_t>(std::numeric_limits<int>::max());
+      as<std::size_t>(std::numeric_limits<int>::max());
   constexpr bool SupportsThreads(int threads) const {
     return threads > 0 && (local_thread_override || threads == fixed_threads);
   }
@@ -414,8 +415,7 @@ bool BlasGemm(BlasOperation op_a, BlasOperation op_b, std::size_t m,
   if (m == 0 || n == 0) {
     return true;
   }
-  constexpr auto limit =
-      static_cast<std::size_t>(std::numeric_limits<int>::max());
+  constexpr auto limit = as<std::size_t>(std::numeric_limits<int>::max());
   if (m > limit || n > limit || k > limit || lda > limit || ldb > limit ||
       ldc > limit || ldc < n || !c) {
     return false;
@@ -503,7 +503,7 @@ bool BlasGemm(BlasOperation op_a, BlasOperation op_b, std::size_t m,
               std::size_t lda, const Complex* b, std::size_t ldb, Complex beta,
               Complex* c, std::size_t ldc) {
   constexpr auto half_limit =
-      static_cast<std::size_t>(std::numeric_limits<int>::max()) / 2;
+      as<std::size_t>(std::numeric_limits<int>::max()) / 2;
   if (op_b != BlasOperation::kNone || alpha.imag() != Real{} ||
       beta.imag() != Real{} || n > half_limit || ldb > half_limit ||
       ldc > half_limit) {
@@ -526,21 +526,20 @@ bool BlasDotc(std::size_t n, const T* x, std::ptrdiff_t incx, const T* y,
     incx = incy = 1;
   }
   constexpr auto kLimit = std::numeric_limits<int>::max();
-  if (n > static_cast<std::size_t>(kLimit) || !incx || !incy ||
-      incx < -kLimit || incx > kLimit || incy < -kLimit || incy > kLimit) {
+  if (n > as<std::size_t>(kLimit) || !incx || !incy || incx < -kLimit ||
+      incx > kLimit || incy < -kLimit || incy > kLimit) {
     return false;
   }
   for (auto step : {incx, incy}) {
-    const auto magnitude = static_cast<std::size_t>(step < 0 ? -step : step);
-    if (n - 1 >
-        static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max()) /
-            magnitude) {
+    const auto magnitude = as<std::size_t>(step < 0 ? -step : step);
+    if (n - 1 > as<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max()) /
+                    magnitude) {
       return false;
     }
   }
 #if defined(AUTOQC_USE_MKL) || defined(AUTOQC_USE_CBLAS)
-  const auto* px = incx < 0 ? x + static_cast<std::ptrdiff_t>(n - 1) * incx : x;
-  const auto* py = incy < 0 ? y + static_cast<std::ptrdiff_t>(n - 1) * incy : y;
+  const auto* px = incx < 0 ? x + as<std::ptrdiff_t>(n - 1) * incx : x;
+  const auto* py = incy < 0 ? y + as<std::ptrdiff_t>(n - 1) * incy : y;
   if constexpr (std::is_same_v<T, double>) {
     (void)conjugate_first;
     result = cblas_ddot(static_cast<int>(n), px, static_cast<int>(incx), py,
@@ -557,14 +556,13 @@ bool BlasDotc(std::size_t n, const T* x, std::ptrdiff_t incx, const T* y,
 #else
   T sum{}, correction{};
   for (std::size_t i = 0; i < n; ++i) {
-    T first = x[static_cast<std::ptrdiff_t>(i) * incx];
+    T first = x[as<std::ptrdiff_t>(i) * incx];
     if constexpr (!std::is_same_v<T, double>) {
       if (conjugate_first) {
         first = std::conj(first);
       }
     }
-    const T value =
-        first * y[static_cast<std::ptrdiff_t>(i) * incy] - correction;
+    const T value = first * y[as<std::ptrdiff_t>(i) * incy] - correction;
     const T next = sum + value;
     correction = (next - sum) - value;
     sum = next;

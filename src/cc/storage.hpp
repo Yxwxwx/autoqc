@@ -2,6 +2,7 @@
 #define AUTOQC_CC_STORAGE_HPP
 
 #include "cc/cc.hpp"
+#include "utils/cast.hpp"
 
 #if defined(AUTOQC_USE_HDF5)
 #include <algorithm>
@@ -190,8 +191,7 @@ class RCCSDDiskIntegrals {
                                               r - first_s + 1);
                   const std::array indices{row, i, first_s - s0};
                   const auto origin =
-                      block.Origin() +
-                      static_cast<std::size_t>(block.Offset(indices));
+                      block.Origin() + as<std::size_t>(block.Offset(indices));
                   const NDArray<const double, 2> values(
                       block.Storage(), {1, width}, {0, block.strides()[2]},
                       origin);
@@ -270,7 +270,7 @@ class RCCSDDiskIntegrals {
     const NDArray<double, 2> integral(work.Span().subspan(strip, vv), {nv, nv});
     const auto output = [&](std::size_t a) {
       return NDArray<double, 2>(residual.Storage(), {occupied_pairs, nv},
-                                {static_cast<std::ptrdiff_t>(vv), 1},
+                                {as<std::ptrdiff_t>(vv), 1},
                                 residual.Origin() + a * nv);
     };
     ArrayRequire(

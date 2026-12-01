@@ -15,6 +15,7 @@
 #include <type_traits>
 
 #include "mol/mole.hpp"
+#include "utils/cast.hpp"
 #include "utils/lapack.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
@@ -405,9 +406,9 @@ class MetricProjectorWorkspace {
     bool finite = true;
     for (std::size_t i = 0; i < view.shape()[0]; ++i) {
       for (std::size_t j = 0; j < view.shape()[1]; ++j) {
-        finite &= SolverFinite(
-            view.Read(static_cast<std::ptrdiff_t>(i) * view.strides()[0] +
-                      static_cast<std::ptrdiff_t>(j) * view.strides()[1]));
+        finite &=
+            SolverFinite(view.Read(as<std::ptrdiff_t>(i) * view.strides()[0] +
+                                   as<std::ptrdiff_t>(j) * view.strides()[1]));
       }
     }
     ArrayRequire(finite, ArrayErrorCode::kNumeric);
@@ -566,9 +567,8 @@ class MetricProjector {
   TensorMemoryPlan<T, 3> ExecutionPlan(std::size_t columns,
                                        bool weights) const {
     for (auto n : {frame_.dimension, report_.target_rank, columns}) {
-      ArrayRequire(
-          n <= static_cast<std::size_t>(std::numeric_limits<int>::max()),
-          ArrayErrorCode::kOverflow);
+      ArrayRequire(n <= as<std::size_t>(std::numeric_limits<int>::max()),
+                   ArrayErrorCode::kOverflow);
     }
     TensorMemoryPlan<T, 3> plan;
     plan.Add(std::array{frame_.dimension, columns}, alignof(T));
@@ -605,8 +605,8 @@ class MetricProjector {
     for (std::size_t i = 0; i < n; ++i) {
       for (std::size_t j = 0; j < columns; ++j) {
         finite &= SolverFinite(coefficients.Read(
-            static_cast<std::ptrdiff_t>(i) * coefficients.strides()[0] +
-            static_cast<std::ptrdiff_t>(j) * coefficients.strides()[1]));
+            as<std::ptrdiff_t>(i) * coefficients.strides()[0] +
+            as<std::ptrdiff_t>(j) * coefficients.strides()[1]));
       }
     }
     ArrayRequire(finite, ArrayErrorCode::kNumeric);

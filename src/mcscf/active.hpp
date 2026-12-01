@@ -16,6 +16,7 @@
 #include "ci/fcisolver.hpp"
 #include "ci/relativistic.hpp"
 #include "mcscf/states.hpp"
+#include "utils/cast.hpp"
 #include "utils/eigensolver.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/orthogonalization.hpp"
@@ -46,7 +47,7 @@ void MCSCFOneRDMFromTwoInto(NDArray<const T, 4> two, std::size_t electrons,
                ArrayErrorCode::kShape);
   ArrayRequire(electrons > 1, ArrayErrorCode::kNumeric);
   ArrayCheckOutput(one, two);
-  const auto normalization = static_cast<double>(electrons - 1);
+  const auto normalization = as<double>(electrons - 1);
   for (auto p = 0UZ; p < n; ++p) {
     for (auto q = 0UZ; q < n; ++q) {
       one.At({p, q}) = MCSCFRDM2PartialTrace(two, p, q) / normalization;
@@ -59,7 +60,7 @@ bool MCSCFConsistentRDM(NDArray<const T, 2> one, NDArray<const T, 4> two,
                         std::size_t electrons) {
   constexpr double kTolerance = 1e-8;
   const auto n = one.shape()[0];
-  const auto particles = static_cast<double>(electrons);
+  const auto particles = as<double>(electrons);
   ArrayRequire(one.shape()[1] == n &&
                    std::ranges::equal(two.shape(), std::array{n, n, n, n}),
                ArrayErrorCode::kShape);

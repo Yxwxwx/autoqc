@@ -21,6 +21,7 @@
 #include "scf/jk.hpp"
 #include "scf/symmetry_state.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/checkpoint.hpp"
 #include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
@@ -124,14 +125,13 @@ ScratchPath SaveSCFCheckpoint(ScratchSession& session,
                    std::span(header).subspan(16, 4));
   EncodeMoleDigest(result.Molecule().View().state_hash,
                    std::span(header).subspan(20, 4));
-  std::array<double, 7> diagnostics{
-      report.energy,
-      report.energy_change,
-      report.gradient_norm,
-      report.density_change,
-      report.electrons,
-      report.orthogonality_error,
-      static_cast<double>(result.Frame().representation)};
+  std::array<double, 7> diagnostics{report.energy,
+                                    report.energy_change,
+                                    report.gradient_norm,
+                                    report.density_change,
+                                    report.electrons,
+                                    report.orthogonality_error,
+                                    as<double>(result.Frame().representation)};
   auto writer = plan.Begin(generation);
   try {
     const auto write = [&]<class U, std::size_t rank>(std::string_view key,
@@ -148,8 +148,8 @@ ScratchPath SaveSCFCheckpoint(ScratchSession& session,
     }
     if (rkb || report.energy_corrected || point_group) {
       std::array<double, 3> frame_definition{
-          static_cast<double>(result.Frame().representation),
-          static_cast<double>(result.Frame().layout),
+          as<double>(result.Frame().representation),
+          as<double>(result.Frame().layout),
           result.Frame().small_component_scale};
       write("scf_frame", NDArray<double, 1>(frame_definition, {3}));
     }
@@ -277,7 +277,7 @@ ScratchPath SaveSCFCheckpoint(ExecutionContext& context,
       [&] { ArrayRequire(length < text.size(), ArrayErrorCode::kShape); });
   context.Broadcast(std::as_writable_bytes(std::span(text).first(length)), 0);
   context.Validate(
-      [&] { path.Assign({text.data(), static_cast<std::size_t>(length)}); });
+      [&] { path.Assign({text.data(), as<std::size_t>(length)}); });
   return path;
 }
 
@@ -367,7 +367,7 @@ class SCFRestart {
                    ArrayErrorCode::kWorkspace);
       if (context.Rank() != 0) {
         const auto allocator = Molecule().GetAllocator();
-        rank_ = static_cast<std::size_t>(sizes[0]);
+        rank_ = as<std::size_t>(sizes[0]);
         values_ = GtoAllocate<T>(allocator, count);
         if (with_orbitals) {
           coefficients_ = GtoAllocate<T>(allocator, count);
@@ -508,7 +508,7 @@ class SCFRestart {
                 DecodeMoleDigest(std::span(header).subspan(20, 4)) ==
                     Molecule().View().state_hash,
             ArrayErrorCode::kLayout);
-        rank_ = static_cast<std::size_t>(header[4]);
+        rank_ = as<std::size_t>(header[4]);
         if (energy_corrected || point_group) {
           std::array<double, 2> correction{};
           IOPlan<double, 1> correction_io(allocator, io_bytes);
@@ -526,11 +526,10 @@ class SCFRestart {
           IOPlan<double, 1> frame_io(allocator, io_bytes);
           reader.ReadBlockInto("scf_frame", {0},
                                NDArray<double, 1>(definition, {3}), frame_io);
-          ArrayRequire(
-              definition[0] == static_cast<double>(frame.representation) &&
-                  definition[1] == static_cast<double>(frame.layout) &&
-                  definition[2] == frame.small_component_scale,
-              ArrayErrorCode::kLayout);
+          ArrayRequire(definition[0] == as<double>(frame.representation) &&
+                           definition[1] == as<double>(frame.layout) &&
+                           definition[2] == frame.small_component_scale,
+                       ArrayErrorCode::kLayout);
         }
         values_ = GtoAllocate<T>(allocator,
                                  ArrayMultiply(channels, ArrayMultiply(n, n)));
@@ -779,7 +778,7 @@ class SCFCheckpointOrbitals {
         ArrayRequire(std::isfinite(report[6]) && report[6] >= 0 &&
                          report[6] <= 2 && report[6] == std::floor(report[6]),
                      ArrayErrorCode::kLayout);
-        auto representation = static_cast<AoRepresentation>(report[6]);
+        auto representation = as<AoRepresentation>(report[6]);
         auto layout = AOFrameLayout::kNative;
         double scale = 1.;
         if (header[1] >= 2) {
@@ -787,23 +786,21 @@ class SCFCheckpointOrbitals {
           reader.ReadBlockInto("scf_frame", {0},
                                NDArray<double, 1>(definition, {3}), real);
           const bool native = header[1] >= 4 && header[1] != 6;
-          const auto native_layout =
-              static_cast<double>(AOFrameLayout::kNative);
-          const auto rkb_layout = static_cast<double>(AOFrameLayout::kRkb);
+          const auto native_layout = as<double>(AOFrameLayout::kNative);
+          const auto rkb_layout = as<double>(AOFrameLayout::kRkb);
           const bool valid_layout =
               header[1] == 6
                   ? (definition[1] == native_layout ||
                      definition[1] == rkb_layout)
-                  : (native
-                         ? (definition[1] == native_layout ||
-                            definition[1] == static_cast<double>(
-                                                 AOFrameLayout::kSpinStacked))
-                         : definition[1] == rkb_layout);
+                  : (native ? (definition[1] == native_layout ||
+                               definition[1] ==
+                                   as<double>(AOFrameLayout::kSpinStacked))
+                            : definition[1] == rkb_layout);
           ArrayRequire(definition[0] == report[6] && valid_layout &&
                            std::isfinite(definition[2]) && definition[2] > 0 &&
                            (definition[1] == rkb_layout || definition[2] == 1),
                        ArrayErrorCode::kLayout);
-          layout = static_cast<AOFrameLayout>(definition[1]);
+          layout = as<AOFrameLayout>(definition[1]);
           scale = definition[2];
         } else if (representation == AoRepresentation::kSpherical &&
                    n == ArrayMultiply(2, mol.layout.counts.nao[1])) {
@@ -837,7 +834,7 @@ class SCFCheckpointOrbitals {
                        ArrayErrorCode::kNumeric);
           electrons += value;
         }
-        ArrayRequire(std::abs(electrons - static_cast<double>(mol.electrons)) <=
+        ArrayRequire(std::abs(electrons - as<double>(mol.electrons)) <=
                          1e-10 * std::max(1., electrons),
                      ArrayErrorCode::kNumeric);
         if (header[1] >= 5) {

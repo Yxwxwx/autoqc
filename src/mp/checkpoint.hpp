@@ -2,6 +2,7 @@
 #define AUTOQC_MP_CHECKPOINT_HPP
 
 #include "mp/distributed.hpp"
+#include "utils/cast.hpp"
 
 #if defined(AUTOQC_USE_HDF5)
 #include <algorithm>
@@ -49,11 +50,10 @@ enum class RMP2CheckpointField : std::size_t {
 };
 
 using RMP2CheckpointHeader =
-    std::array<std::uint64_t,
-               static_cast<std::size_t>(RMP2CheckpointField::kCount)>;
+    std::array<std::uint64_t, as<std::size_t>(RMP2CheckpointField::kCount)>;
 
 static constexpr std::size_t RMP2CheckpointIndex(RMP2CheckpointField field) {
-  return static_cast<std::size_t>(field);
+  return as<std::size_t>(field);
 }
 
 template <LapackScalar T>
@@ -788,7 +788,7 @@ class MPSeriesCheckpointLayout {
         const auto number =
             std::to_chars(name.data() + 1, name.data() + name.size(), b);
         ArrayRequire(number.ec == std::errc{}, ArrayErrorCode::kOverflow);
-        name_size_[slot] = static_cast<std::size_t>(number.ptr - name.data());
+        name_size_[slot] = as<std::size_t>(number.ptr - name.data());
         add(CheckpointArray<T>(Name(b, left), spec.shape));
       });
     }
@@ -1180,7 +1180,7 @@ auto MPSeriesMethod<order, Ref>::RunToCheckpoint(
     auto& report = result.report_;
     const auto a = phase.GetAllocator();
     const Layout layout(report, result.Frame().dimension, false);
-    const auto ranks = static_cast<std::size_t>(context.Size());
+    const auto ranks = as<std::size_t>(context.Size());
     constexpr HdfCacheLimits caches{8192, 16384, 16384};
     constexpr auto cache_bytes =
         caches.chunk_bytes + caches.metadata_bytes + caches.sieve_bytes;

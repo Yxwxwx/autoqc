@@ -27,6 +27,7 @@
 #include "mcscf/mcscf.hpp"
 #include "mol/mole.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/eigensolver.hpp"
 #include "utils/lapack.hpp"
 #include "utils/msg.hpp"
@@ -349,18 +350,16 @@ MRCIResult<T> RunMRCI(const ICMOIntegrals<T>& ints_in,
     std::ptrdiff_t st = 1;
     for (std::size_t k = desc.arity; k-- > 0;) {
       ch_strides[ch][k] = st;
-      st *= static_cast<std::ptrdiff_t>(ch_shapes[ch][k]);
+      st *= as<std::ptrdiff_t>(ch_shapes[ch][k]);
     }
   }
 
   // Precompute rank 1..4 RDMs for each unique pair (b <= k) if within budget,
   // otherwise stream per matvec (keeping packed spinor 4-RDM compact!).
-  const std::size_t n_ranks = (context && context->Size() > 1)
-                                  ? static_cast<std::size_t>(context->Size())
-                                  : 1UZ;
-  const std::size_t my_rank = (context && context->Size() > 1)
-                                  ? static_cast<std::size_t>(context->Rank())
-                                  : 0UZ;
+  const std::size_t n_ranks =
+      (context && context->Size() > 1) ? as<std::size_t>(context->Size()) : 1UZ;
+  const std::size_t my_rank =
+      (context && context->Size() > 1) ? as<std::size_t>(context->Rank()) : 0UZ;
   const std::size_t n_pairs = n_m * n_m;
 
   // Estimate per-pair 1..4 RDM bytes

@@ -25,6 +25,7 @@
 #include "method.hpp"
 #include "mol/gto.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/linear_solver.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/mixing.hpp"
@@ -1429,7 +1430,7 @@ class RestrictedOpenShellCCSDResult {
   }
   std::span<const std::size_t> Columns() const&& = delete;
   NDArray<const T> Amplitudes(PSACCSDTensor tensor) const& {
-    const auto block = static_cast<std::size_t>(tensor),
+    const auto block = as<std::size_t>(tensor),
                rank = PSACCSDStorageRank(tensor);
     return {amplitudes_.Span().subspan(memory_.offsets[block],
                                        memory_.counts[block]),
@@ -1455,7 +1456,7 @@ class RestrictedOpenShellCCSDResult {
         report_(report),
         coulomb_scale_(coulomb_scale) {
     for (std::size_t b = 0; b < 9; ++b) {
-      const auto rank = PSACCSDStorageRank(static_cast<PSACCSDTensor>(b));
+      const auto rank = PSACCSDStorageRank(as<PSACCSDTensor>(b));
       ContiguousStrides(std::span(shapes_[b]).first(rank),
                         std::span(strides_[b]).first(rank));
     }
@@ -1680,7 +1681,7 @@ class RestrictedOpenShellCCSDMethod {
     std::array<std::array<std::ptrdiff_t, 4>, 9> compact_strides{};
     TensorMemoryPlan<T, 9> compact;
     for (std::size_t b = 0; b < 9; ++b) {
-      const auto arity = PSACCSDStorageRank(static_cast<PSACCSDTensor>(b));
+      const auto arity = PSACCSDStorageRank(as<PSACCSDTensor>(b));
       const auto shape = std::span(compact_shapes[b]).first(arity);
       compact.Add(shape);
       ContiguousStrides(shape, std::span(compact_strides[b]).first(arity));
@@ -1786,8 +1787,7 @@ class RestrictedOpenShellCCSDMethod {
           if (virtual_mask & (1UZ << axis)) {
             origins[slot] = ArraySizeAdd(
                 origins[slot],
-                ArrayMultiply(no[spin],
-                              static_cast<std::size_t>(strides[slot][axis])));
+                ArrayMultiply(no[spin], as<std::size_t>(strides[slot][axis])));
           }
         }
       }
@@ -1832,9 +1832,9 @@ class RestrictedOpenShellCCSDMethod {
         return std::array{NDArray<T>(
             compact.Bind(storage, b),
             std::span(compact_shapes[b])
-                .first(PSACCSDStorageRank(static_cast<PSACCSDTensor>(b))),
+                .first(PSACCSDStorageRank(as<PSACCSDTensor>(b))),
             std::span(compact_strides[b])
-                .first(PSACCSDStorageRank(static_cast<PSACCSDTensor>(b))))...};
+                .first(PSACCSDStorageRank(as<PSACCSDTensor>(b))))...};
       }(std::make_index_sequence<9>{});
     };
     const auto compact_t = compact_views(amplitudes.Span()),
@@ -1905,7 +1905,7 @@ class RestrictedOpenShellCCSDMethod {
         const auto& shape = compact_shapes[b];
         std::array<std::size_t, 4> at{};
         auto code = p;
-        const auto arity = PSACCSDStorageRank(static_cast<PSACCSDTensor>(b));
+        const auto arity = PSACCSDStorageRank(as<PSACCSDTensor>(b));
         for (std::size_t axis = arity; axis-- > 0;) {
           at[axis] = code % shape[axis];
           code /= shape[axis];

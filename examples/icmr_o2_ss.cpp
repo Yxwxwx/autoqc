@@ -17,6 +17,7 @@
 #include "mrci/mrci.hpp"
 #include "nevpt2/nevpt2.hpp"
 #include "scf/rohf.hpp"
+#include "utils/cast.hpp"
 #include "utils/msg.hpp"
 #include "utils/parallel.hpp"
 
@@ -24,7 +25,7 @@ namespace autoqc {
 
 static int RunICMROxygen(int argc, char** argv) {
   const bool mpi = argc > 1 && std::string_view(argv[argc - 1]) == "mpi";
-  const int arguments = argc - static_cast<int>(mpi);
+  const int arguments = argc - as<int>(mpi);
   std::size_t frozen = 0;
   if (arguments > 1) {
     const std::string_view value(argv[1]);

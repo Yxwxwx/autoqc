@@ -10,6 +10,7 @@
 #include <gtest/gtest.h>
 
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/ndarray.hpp"
 #if defined(AUTOQC_USE_HDF5)
 #include "utils/mixing_storage.hpp"
@@ -105,7 +106,7 @@ TEST(Mixing, DiskHistoryPreservesTheResidentFit) {
           MixingHistory a, b;
           for (std::size_t step = 1; step <= 15; ++step) {
             for (std::size_t i = 0; i < n; ++i) {
-              const auto x = static_cast<double>((i + 1) * step);
+              const auto x = as<double>((i + 1) * step);
               states[i] = std::sin(.0013 * x);
               errors[i] = std::cos(.0017 * x);
             }

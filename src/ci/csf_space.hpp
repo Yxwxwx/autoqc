@@ -13,6 +13,7 @@
 #include "ci/integrals.hpp"
 #include "ci/space.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/solver.hpp"
 
 namespace autoqc {
@@ -61,7 +62,7 @@ class CISpinCSFSpace {
         recoupling_(AllocateSolverBuffer<Recoupling>(
             allocator, ArraySizeAdd(max_spin_, 1))) {
     for (std::size_t spin = 0; spin <= max_spin_; ++spin) {
-      const double s = static_cast<double>(spin);
+      const double s = as<double>(spin);
       const double inverse = 1. / (s + 1.);
       recoupling_.Data()[spin] = {std::sqrt(s * inverse), inverse,
                                   std::sqrt(s * (s + 2.)) * inverse};
@@ -125,8 +126,8 @@ class CISpinCSFSpace {
     Mask raises = 0, lowers = 0;
     if (narrow) {
       for (std::size_t p = 0; p < orbitals_; ++p) {
-        raises |= static_cast<Mask>(path[p] == CISpinStep::kRaise) << p;
-        lowers |= static_cast<Mask>(path[p] == CISpinStep::kLower) << p;
+        raises |= as<Mask>(path[p] == CISpinStep::kRaise) << p;
+        lowers |= as<Mask>(path[p] == CISpinStep::kLower) << p;
       }
     }
     for (std::size_t i = 0; i < channels.size(); ++i) {
@@ -281,8 +282,8 @@ class CISpinCSFSpace {
           // P_pq = 1/2 + 2 s_p·s_q. In the fixed prefix multiplet,
           // s_p projects to `projection` times the prefix total spin.
           const double dot = next == CISpinStep::kRaise
-                                 ? 0.5 * static_cast<double>(prefix_spin)
-                                 : -0.5 * static_cast<double>(prefix_spin + 2);
+                                 ? 0.5 * as<double>(prefix_spin)
+                                 : -0.5 * as<double>(prefix_spin + 2);
           exchange = 0.5 + projection * dot;
           prefix_spin = NextSpin(prefix_spin, next);
           projection =
@@ -363,13 +364,13 @@ class CISpinCSFSpace {
         if (count > capacity - size) {
           return false;
         }
-        size += static_cast<std::size_t>(count);
+        size += as<std::size_t>(count);
         if constexpr (all_charges) {
           if (forward) {
-            (*counts)[pair] += static_cast<std::size_t>(closed);
+            (*counts)[pair] += as<std::size_t>(closed);
           }
           if (reverse) {
-            (*counts)[Group::Dual(pair)] += static_cast<std::size_t>(closed);
+            (*counts)[Group::Dual(pair)] += as<std::size_t>(closed);
           }
         }
         // Treat this endpoint as a spectator for the next candidate. A
@@ -540,8 +541,8 @@ class CISpinCSFSpace {
     if (!spin) {
       return 0.;
     }
-    return step == CISpinStep::kRaise ? 1. / static_cast<double>(spin)
-                                      : -1. / static_cast<double>(spin + 2);
+    return step == CISpinStep::kRaise ? 1. / as<double>(spin)
+                                      : -1. / as<double>(spin + 2);
   }
 
   template <bool bounded, class F>
@@ -553,8 +554,8 @@ class CISpinCSFSpace {
     const auto ket_step = path_.Data()[site];
     const auto count = SiteElectrons(ket_step);
     const auto next_ket = count == 1 ? NextSpin(ket_spin, ket_step) : ket_spin;
-    const auto occupied = count + static_cast<unsigned>(site == p) -
-                          static_cast<unsigned>(site == q);
+    const auto occupied =
+        count + as<unsigned>(site == p) - as<unsigned>(site == q);
     const auto next_site = site + 1;
     if (site == upper) {
       // The closing edge must restore the ket spin. The untouched suffix
@@ -771,20 +772,18 @@ class CISpinCSFSpace {
   // Condon–Shortley coupling of (j,m) and (1/2, ±1/2), using twice-spins.
   static double CG(std::size_t spin, std::ptrdiff_t m, int electron,
                    CISpinStep step) {
-    const auto next = static_cast<std::ptrdiff_t>(spin) +
-                      (step == CISpinStep::kRaise ? 1 : -1);
+    const auto next =
+        as<std::ptrdiff_t>(spin) + (step == CISpinStep::kRaise ? 1 : -1);
     if (std::abs(m + electron) > next) {
       return 0.;
     }
-    const double denominator = 2. * static_cast<double>(spin + 1);
+    const double denominator = 2. * as<double>(spin + 1);
     if (step == CISpinStep::kRaise) {
-      return std::sqrt(static_cast<double>(static_cast<std::ptrdiff_t>(spin) +
-                                           electron * m + 2) /
+      return std::sqrt(as<double>(as<std::ptrdiff_t>(spin) + electron * m + 2) /
                        denominator);
     }
     return -electron *
-           std::sqrt(static_cast<double>(static_cast<std::ptrdiff_t>(spin) -
-                                         electron * m) /
+           std::sqrt(as<double>(as<std::ptrdiff_t>(spin) - electron * m) /
                      denominator);
   }
   template <class F>

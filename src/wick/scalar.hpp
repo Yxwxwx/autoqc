@@ -6,6 +6,7 @@
 #include <numeric>
 
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 
 namespace autoqc {
 
@@ -38,8 +39,8 @@ class WickRational {
   }
   constexpr WickRational operator*(WickRational rhs) const {
     const auto a = Magnitude(numerator_), b = Magnitude(rhs.numerator_);
-    const auto c = static_cast<std::uint64_t>(denominator_);
-    const auto d = static_cast<std::uint64_t>(rhs.denominator_);
+    const auto c = as<std::uint64_t>(denominator_);
+    const auto d = as<std::uint64_t>(rhs.denominator_);
     const auto g = std::gcd(a, d), h = std::gcd(b, c);
     return FromMagnitude(Product(a / g, b / h), Product(c / h, d / g),
                          (numerator_ < 0) != (rhs.numerator_ < 0));
@@ -47,8 +48,8 @@ class WickRational {
   constexpr WickRational operator/(WickRational rhs) const {
     ArrayRequire(rhs.numerator_ != 0, ArrayErrorCode::kNumeric);
     const auto a = Magnitude(numerator_), b = Magnitude(rhs.numerator_);
-    const auto c = static_cast<std::uint64_t>(denominator_);
-    const auto d = static_cast<std::uint64_t>(rhs.denominator_);
+    const auto c = as<std::uint64_t>(denominator_);
+    const auto d = as<std::uint64_t>(rhs.denominator_);
     const auto g = std::gcd(a, b), h = std::gcd(c, d);
     return FromMagnitude(Product(a / g, d / h), Product(c / h, b / g),
                          (numerator_ < 0) != (rhs.numerator_ < 0));
@@ -56,8 +57,8 @@ class WickRational {
 
  private:
   static constexpr std::uint64_t Magnitude(std::int64_t value) {
-    return value < 0 ? std::uint64_t{0} - static_cast<std::uint64_t>(value)
-                     : static_cast<std::uint64_t>(value);
+    return value < 0 ? std::uint64_t{0} - as<std::uint64_t>(value)
+                     : as<std::uint64_t>(value);
   }
   static constexpr std::uint64_t Product(std::uint64_t a, std::uint64_t b) {
     ArrayRequire(b == 0 || a <= std::numeric_limits<std::uint64_t>::max() / b,
@@ -78,18 +79,17 @@ class WickRational {
     numerator /= divisor;
     denominator /= divisor;
     constexpr auto limit =
-        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+        as<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
     ArrayRequire(denominator <= limit && numerator <= limit + negative,
                  ArrayErrorCode::kOverflow);
-    denominator_ = static_cast<std::int64_t>(denominator);
-    numerator_ = numerator > limit
-                     ? std::numeric_limits<std::int64_t>::min()
-                     : (negative ? -static_cast<std::int64_t>(numerator)
-                                 : static_cast<std::int64_t>(numerator));
+    denominator_ = as<std::int64_t>(denominator);
+    numerator_ = numerator > limit ? std::numeric_limits<std::int64_t>::min()
+                                   : (negative ? -as<std::int64_t>(numerator)
+                                               : as<std::int64_t>(numerator));
   }
   constexpr WickRational Add(WickRational rhs, bool subtract) const {
-    const auto c = static_cast<std::uint64_t>(denominator_);
-    const auto d = static_cast<std::uint64_t>(rhs.denominator_);
+    const auto c = as<std::uint64_t>(denominator_);
+    const auto d = as<std::uint64_t>(rhs.denominator_);
     const auto divisor = std::gcd(c, d);
     const auto a = Product(Magnitude(numerator_), d / divisor);
     const auto b = Product(Magnitude(rhs.numerator_), c / divisor);

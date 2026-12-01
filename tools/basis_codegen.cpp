@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "mol/basis.hpp"
+#include "utils/cast.hpp"
 #include "utils/msg.hpp"
 
 namespace autoqc {
@@ -35,7 +36,7 @@ static BasisFile OpenFile(const char* path, const char* mode) {
 static void Digest(std::FILE* file, const BasisDigest& digest) {
   autoqc::msg::print<0>(file, "{}", "BasisDigest{");
   for (auto byte : digest) {
-    autoqc::msg::print<0>(file, "0x{:02x},", static_cast<unsigned>(byte));
+    autoqc::msg::print<0>(file, "0x{:02x},", as<unsigned>(byte));
   }
   autoqc::msg::print<0>(file, "{}", "}");
 }
@@ -67,7 +68,7 @@ static void Generate(BasisView basis, const char* header_path,
   std::array<char, 81> guard{};
   const std::string_view name(symbol);
   std::transform(name.begin(), name.end(), guard.begin(), [](char c) {
-    return c >= 'a' && c <= 'z' ? static_cast<char>(c - 'a' + 'A') : c;
+    return c >= 'a' && c <= 'z' ? as<char>(c - 'a' + 'A') : c;
   });
   autoqc::msg::print<0>(
       header.get(),
@@ -166,7 +167,7 @@ static int BasisCodegen(std::span<const char* const> args) {
 
 int main(int argc, char** argv) {
   try {
-    return autoqc::BasisCodegen({argv, static_cast<std::size_t>(argc)});
+    return autoqc::BasisCodegen({argv, autoqc::as<std::size_t>(argc)});
   } catch (const std::exception& error) {
     const std::array<std::string_view, 2> parts{error.what(), "\n"};
     for (const auto part : parts) {
@@ -195,18 +196,18 @@ static void JsonString(std::FILE* file, std::string_view text) {
   for (unsigned char c : text) {
     if (c == '"' || c == '\\') {
       autoqc::msg::print<0>(file, "{}", '\\');
-      autoqc::msg::print<0>(file, "{}", static_cast<char>(c));
+      autoqc::msg::print<0>(file, "{}", as<char>(c));
     } else if (c < 32) {
       autoqc::msg::print<0>(file, "\\u{:04x}", c);
     } else {
-      autoqc::msg::print<0>(file, "{}", static_cast<char>(c));
+      autoqc::msg::print<0>(file, "{}", as<char>(c));
     }
   }
   autoqc::msg::print<0>(file, "{}", '"');
 }
 static void Hex(std::FILE* file, const BasisDigest& digest) {
   for (auto byte : digest) {
-    autoqc::msg::print<0>(file, "{:02x}", static_cast<unsigned>(byte));
+    autoqc::msg::print<0>(file, "{:02x}", as<unsigned>(byte));
   }
 }
 static void Blob(std::FILE* file, const char* name,
@@ -223,7 +224,7 @@ static void Blob(std::FILE* file, const char* name,
       if (i && i % 96 == 0) {
         autoqc::msg::print<0>(file, "{}", "\"\n\"");
       }
-      autoqc::msg::print<0>(file, "\\{:03o}", static_cast<unsigned>(chunk[i]));
+      autoqc::msg::print<0>(file, "\\{:03o}", as<unsigned>(chunk[i]));
     }
     autoqc::msg::print<0>(file, "\",{}}},\n", chunk.size());
   }
@@ -232,7 +233,7 @@ static void Blob(std::FILE* file, const char* name,
 static void Word(std::pmr::vector<unsigned char>& bytes, std::size_t value,
                  std::size_t width) {
   for (std::size_t b = 0; b < width; ++b) {
-    bytes.push_back(static_cast<unsigned char>(value & 255));
+    bytes.push_back(as<unsigned char>(value & 255));
     value >>= 8;
   }
   ArrayRequire(value == 0, ArrayErrorCode::kOverflow);
@@ -277,7 +278,7 @@ int GenerateBasisCatalog(std::span<const char* const> args) {
     record.name.assign(suffix.substr(0, dot));
     for (auto& c : record.name) {
       if (c >= 'A' && c <= 'Z') {
-        c = static_cast<char>(c + 32);
+        c = as<char>(c + 32);
       }
     }
     const auto version = suffix.substr(dot + 1);
@@ -312,9 +313,9 @@ int GenerateBasisCatalog(std::span<const char* const> args) {
             ArrayRequire(
                 shell.l <= 255 && shell.nprim <= 255 && shell.nctr <= 255,
                 ArrayErrorCode::kOverflow);
-            sequence.push_back(static_cast<char>(shell.l));
-            sequence.push_back(static_cast<char>(shell.nprim));
-            sequence.push_back(static_cast<char>(shell.nctr));
+            sequence.push_back(as<char>(shell.l));
+            sequence.push_back(as<char>(shell.nprim));
+            sequence.push_back(as<char>(shell.nctr));
           }
         }
         if (sequence.empty()) {
@@ -357,7 +358,7 @@ int GenerateBasisCatalog(std::span<const char* const> args) {
         hash.Byte(byte);
       }
     }
-    hash.Word(static_cast<std::uint64_t>(record.representation));
+    hash.Word(as<std::uint64_t>(record.representation));
     hash.Word(record.reason.size());
     hash.Text(record.reason);
   }
@@ -402,7 +403,7 @@ int GenerateBasisCatalog(std::span<const char* const> args) {
     }
     autoqc::msg::print<0>(header.get(), "\",{},{},AoRepresentation({})}},\n",
                           record.elements_offset, record.elements_count,
-                          static_cast<unsigned>(record.representation));
+                          as<unsigned>(record.representation));
     autoqc::msg::print<0>(manifest.get(), "{}{{\"name\":", comma ? ",\n" : "");
     JsonString(manifest.get(), record.name);
     autoqc::msg::print<0>(manifest.get(),

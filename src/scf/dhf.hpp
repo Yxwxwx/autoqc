@@ -32,6 +32,7 @@
 #include "scf/smh.hpp"
 #include "scf/soscf.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/msg.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
@@ -65,7 +66,7 @@ inline double DiracVisscherCorrection(
   SCFCheckHermitian(density.matrix);
   SCFCheckHermitian(overlap);
   const auto offsets =
-      mol.layout.ao_loc[static_cast<std::size_t>(AoRepresentation::kSpinor)];
+      mol.layout.ao_loc[as<std::size_t>(AoRepresentation::kSpinor)];
   for (std::size_t a = 0; a < atoms; ++a) {
     double population = 0;
     const auto first = offsets[mol.layout.atom_shell_offsets[a]];
@@ -161,7 +162,7 @@ class RkbReferenceDriver
       hash.Byte(byte);
     }
     hash.Word(std::bit_cast<std::uint64_t>(kDirac.light_speed));
-    hash.Word(static_cast<std::uint64_t>(kDirac.interaction));
+    hash.Word(as<std::uint64_t>(kDirac.interaction));
     if (!kDirac.with_ssss) {
       hash.Text("omit-ssss");
     }
@@ -342,8 +343,8 @@ class RkbReferenceDriver
     });
     std::array<std::uint64_t, BasisDigest{}.size() + 3> words{};
     std::copy(identity.begin(), identity.end(), words.begin());
-    words[BasisDigest{}.size()] = static_cast<std::uint64_t>(algorithm_);
-    words[BasisDigest{}.size() + 1] = static_cast<std::uint64_t>(backend_);
+    words[BasisDigest{}.size()] = as<std::uint64_t>(algorithm_);
+    words[BasisDigest{}.size() + 1] = as<std::uint64_t>(backend_);
     words[BasisDigest{}.size() + 2] = coulomb_staging_cycles_;
     context.MatchWords(words);
     const auto point_definition = SCFPointGroupDefinition(hamiltonian);
@@ -956,7 +957,7 @@ inline DiracElectronicSpace ElectronicOrbitals(
   const auto full = result.Coefficients();
   const auto n = result.Frame().dimension;
   const NDArray<const std::complex<double>, 2> coefficients(
-      full.Storage(), {n, first}, {static_cast<std::ptrdiff_t>(n), 1}, first);
+      full.Storage(), {n, first}, {as<std::ptrdiff_t>(n), 1}, first);
 
   return {result.Frame(),
           result.Identity(),

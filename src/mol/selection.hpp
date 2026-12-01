@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "mol/mole_builder.hpp"
+#include "utils/cast.hpp"
 #include "utils/ndarray.hpp"
 
 namespace autoqc {
@@ -278,8 +279,8 @@ inline AOLabel LabelAO(const Mole& molecule, AOIndex ao) {
                ArrayErrorCode::kLayout);
   ArrayRequire(ao.index < ao.frame.dimension, ArrayErrorCode::kBounds);
   const auto offsets =
-      input.layout.ao_loc[static_cast<std::size_t>(ao.frame.representation)];
-  const auto shell = static_cast<std::size_t>(
+      input.layout.ao_loc[as<std::size_t>(ao.frame.representation)];
+  const auto shell = as<std::size_t>(
       std::upper_bound(offsets.begin(), offsets.end(), ao.index) -
       offsets.begin() - 1);
   const auto instance = input.layout.shells[shell];
@@ -399,7 +400,7 @@ class AOSelection {
   void Expand(const Mole& molecule, std::span<const std::size_t> indices) {
     const auto input = molecule.View();
     const auto offsets =
-        input.layout.ao_loc[static_cast<std::size_t>(parent_.representation)];
+        input.layout.ao_loc[as<std::size_t>(parent_.representation)];
     const auto range = [&](std::size_t i) {
       if constexpr (entity == MolecularEntity::kCenter) {
         ArrayRequire(i < input.centers.size(), ArrayErrorCode::kBounds);
@@ -515,8 +516,8 @@ class MoleFragment {
         spec_(spec),
         molecule_(Build(parent_, centers_, spec_)) {
     const auto electrons = molecule_.View().electrons;
-    const auto magnitude = static_cast<std::uint64_t>(
-        spec.spin < 0 ? -static_cast<std::int64_t>(spec.spin) : spec.spin);
+    const auto magnitude = as<std::uint64_t>(
+        spec.spin < 0 ? -as<std::int64_t>(spec.spin) : spec.spin);
     ArrayRequire(magnitude <= electrons && (electrons - magnitude) % 2 == 0,
                  ArrayErrorCode::kNumeric);
     const auto minority = (electrons - magnitude) / 2;
@@ -538,8 +539,7 @@ class MoleFragment {
     for (const auto byte : molecule_.View().state_hash) {
       hash.Byte(byte);
     }
-    hash.Word(
-        std::bit_cast<std::uint64_t>(static_cast<std::int64_t>(spec.spin)));
+    hash.Word(std::bit_cast<std::uint64_t>(as<std::int64_t>(spec.spin)));
     identity_ = hash.Finish();
   }
   ~MoleFragment() = default;

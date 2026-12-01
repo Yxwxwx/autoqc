@@ -20,6 +20,7 @@
 #include "scf/soscf.hpp"
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
+#include "utils/cast.hpp"
 #include "utils/lapack.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/mixing.hpp"
@@ -362,9 +363,9 @@ class SCFKDIISWorkspace {
       const auto g = orbitals.OrbitalGroup(h);
       ArrayRequire(g == (groups_ == 1 ? 0 : h), ArrayErrorCode::kLayout);
       for (std::size_t i = 0; check_binding && i < n_; ++i) {
-        ArrayRequire(static_cast<bool>(active_.Span()[i]) ==
-                         bool(orbitals.SOSCFActive(rank_, i)),
-                     ArrayErrorCode::kLayout);
+        ArrayRequire(
+            as<bool>(active_.Span()[i]) == bool(orbitals.SOSCFActive(rank_, i)),
+            ArrayErrorCode::kLayout);
         ArrayRequire(state.occupations[h * n_ + i] ==
                          charts_[g]->Occupation(groups_ == 1 ? h : 0, i),
                      ArrayErrorCode::kLayout);

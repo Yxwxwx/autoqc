@@ -19,6 +19,7 @@
 #include "mol/mole.hpp"
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
+#include "utils/cast.hpp"
 #include "utils/lapack.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
@@ -82,20 +83,18 @@ class AO2MOFactorSource {
       // NDArray validated the complete affine bounds; the panel preflight
       // proves these indices stay inside them. One checked pair start per row
       // suffices; moving across the diagonal changes only the index increment.
-      const auto* source =
-          data_.values.data() +
-          static_cast<std::ptrdiff_t>(q) * data_.values.strides()[0];
+      const auto* source = data_.values.data() +
+                           as<std::ptrdiff_t>(q) * data_.values.strides()[0];
       const auto stride = data_.values.strides()[1];
       for (std::size_t i = 0; i < output.shape()[0]; ++i) {
         const auto row = mu + i;
         auto pair = PairIndex(std::max(row, nu), std::min(row, nu),
                               PairKind::kSymmetric);
-        auto* target = output.data() +
-                       static_cast<std::ptrdiff_t>(i) * output.strides()[0];
+        auto* target =
+            output.data() + as<std::ptrdiff_t>(i) * output.strides()[0];
         for (std::size_t j = 0; j < output.shape()[1]; ++j) {
-          target[static_cast<std::ptrdiff_t>(j) * output.strides()[1]] =
-              static_cast<T>(
-                  source[static_cast<std::ptrdiff_t>(pair) * stride]);
+          target[as<std::ptrdiff_t>(j) * output.strides()[1]] =
+              autoqc::as<T>(source[as<std::ptrdiff_t>(pair) * stride]);
           pair += nu + j < row ? 1 : nu + j + 1;
         }
       }
@@ -103,7 +102,7 @@ class AO2MOFactorSource {
       for (std::size_t i = 0; i < output.shape()[0]; ++i) {
         for (std::size_t j = 0; j < output.shape()[1]; ++j) {
           const auto pair = (mu + i) * frames_[1].dimension + nu + j;
-          output.At({i, j}) = static_cast<T>(
+          output.At({i, j}) = autoqc::as<T>(
               data_.values.Read(data_.values.Offset(std::array{q, pair})));
         }
       }
@@ -208,8 +207,7 @@ class AO2MOMetricWorkspace {
     options.Validate();
     ArrayRequire(version.revision != 0, ArrayErrorCode::kLayout);
     ArrayRequire(metric.shape()[1] == auxiliary_, ArrayErrorCode::kShape);
-    const auto limit =
-        static_cast<std::size_t>(std::numeric_limits<int>::max());
+    const auto limit = as<std::size_t>(std::numeric_limits<int>::max());
     ArrayRequire(tile_ > 0, ArrayErrorCode::kBounds);
     ArrayRequire(auxiliary_ <= limit && tile_ <= limit,
                  ArrayErrorCode::kOverflow);
@@ -275,8 +273,7 @@ class AO2MOMetricWorkspace {
         version.revision != 0 && report.status == SolverStatus::kConverged &&
             report.rank == transform.shape()[0] && report.rank <= auxiliary_,
         ArrayErrorCode::kLayout);
-    const auto limit =
-        static_cast<std::size_t>(std::numeric_limits<int>::max());
+    const auto limit = as<std::size_t>(std::numeric_limits<int>::max());
     ArrayRequire(tile_ > 0, ArrayErrorCode::kBounds);
     ArrayRequire(auxiliary_ <= limit && tile_ <= limit,
                  ArrayErrorCode::kOverflow);
@@ -363,7 +360,7 @@ class AO2MOMetricWorkspace {
         [&](std::size_t first, NDArray<T, 2> input) {
           for (std::size_t q = 0; q < auxiliary_; ++q) {
             for (std::size_t j = 0; j < input.shape()[1]; ++j) {
-              input.At({q, j}) = static_cast<T>(
+              input.At({q, j}) = autoqc::as<T>(
                   integrals.Read(integrals.Offset(std::array{q, first + j})));
             }
           }
@@ -413,8 +410,7 @@ class AO2MOFactorReconstruction {
     const auto m = std::min(tile_, left_pairs),
                n = std::min(tile_, right_pairs);
     const auto k = std::min(aux_tile_, auxiliary);
-    const auto limit =
-        static_cast<std::size_t>(std::numeric_limits<int>::max());
+    const auto limit = as<std::size_t>(std::numeric_limits<int>::max());
     ArrayRequire(m <= limit && n <= limit && k <= limit,
                  ArrayErrorCode::kOverflow);
     (void)ArrayMultiply(ArrayMultiply(left_pairs, right_pairs), sizeof(T));
@@ -470,14 +466,14 @@ class AO2MOFactorReconstruction {
               const double weight = weights.empty() ? 1 : weights[q + k];
               for (std::size_t r = 0; r < mi; ++r) {
                 a.At({r, k}) =
-                    static_cast<T>(left.values.Read(
+                    autoqc::as<T>(left.values.Read(
                         left.values.Offset(std::array{q + k, i + r}))) *
                     weight;
               }
               for (std::size_t s = 0; s < nj; ++s) {
                 const auto value = right.values.Read(
                     right.values.Offset(std::array{q + k, j + s}));
-                b.At({k, s}) = static_cast<T>(
+                b.At({k, s}) = autoqc::as<T>(
                     product_ == AO2MOFactorProduct::kConjugateRight
                         ? ArrayConjugate(value)
                         : value);

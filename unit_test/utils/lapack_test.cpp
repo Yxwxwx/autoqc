@@ -14,6 +14,7 @@
 #include <gtest/gtest.h>
 
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/kramers.hpp"
 #include "utils/msg.hpp"
 #include "utils/ndarray.hpp"
@@ -60,10 +61,10 @@ void CheckEigh() {
   for (std::size_t i = 0; i < 3; ++i) {
     for (std::size_t j = 0; j <= i; ++j) {
       a.At({i, j}) =
-          i == j ? LapackTestValue<T>(static_cast<double>(3 + i),
+          i == j ? LapackTestValue<T>(as<double>(3 + i),
                                       std::numeric_limits<double>::quiet_NaN())
-                 : LapackTestValue<T>(.2 * static_cast<double>(i + j + 1),
-                                      .3 * static_cast<double>(i - j));
+                 : LapackTestValue<T>(.2 * as<double>(i + j + 1),
+                                      .3 * as<double>(i - j));
     }
   }
   const auto original = raw;
@@ -113,9 +114,9 @@ void CheckSvd() {
     NDArray<T, 2> a(raw, shape, {8, -2}, 2 * (n - 1));
     for (std::size_t i = 0; i < m; ++i) {
       for (std::size_t j = 0; j < n; ++j) {
-        a.At({i, j}) = LapackTestValue<T>(
-            static_cast<double>((i * 3 + j * 2) % 7) + .3,
-            static_cast<double>(i + 1) * .2 - static_cast<double>(j) * .4);
+        a.At({i, j}) =
+            LapackTestValue<T>(as<double>((i * 3 + j * 2) % 7) + .3,
+                               as<double>(i + 1) * .2 - as<double>(j) * .4);
       }
     }
     NDArray<T, 2> u(uu, {m, r}, {1, 5}), vh(vv, {r, n}, {8, 1});
@@ -206,11 +207,9 @@ TEST(Lapack, KramersGeneralizedComplexMetricAndKnownSpectrum) {
   // General, nonunitary self-dual L; S=L†L, H=L† diag(e,e) L.
   for (std::size_t i = 0; i < kHalf; ++i) {
     for (std::size_t j = 0; j < kHalf; ++j) {
-      const Complex a(
-          2 * static_cast<double>(i == j) + .05 * static_cast<double>(i + j),
-          .02 * static_cast<double>(i + j + 1));
-      const Complex b(.03 * static_cast<double>(i + 1),
-                      -.04 * static_cast<double>(j + 1));
+      const Complex a(2 * as<double>(i == j) + .05 * as<double>(i + j),
+                      .02 * as<double>(i + j + 1));
+      const Complex b(.03 * as<double>(i + 1), -.04 * as<double>(j + 1));
       transform[i * 6 + j] = a;
       transform[(i + 3) * 6 + j + 3] = std::conj(a);
       transform[(i + 3) * 6 + j] = b;
@@ -244,8 +243,8 @@ TEST(Lapack, KramersGeneralizedComplexMetricAndKnownSpectrum) {
           gram += std::conj(x.At({p, i})) * s[p * 6 + q] * x.At({q, j});
         }
       }
-      whitening_defect = std::max(whitening_defect,
-                                  std::abs(gram - static_cast<double>(i == j)));
+      whitening_defect =
+          std::max(whitening_defect, std::abs(gram - as<double>(i == j)));
     }
   }
   EXPECT_LT(whitening_defect, 1e-12);
@@ -311,8 +310,8 @@ TEST(Lapack, KramersGeneralizedComplexMetricAndKnownSpectrum) {
           }
         }
         residual = std::max(residual, std::abs(hc - eigen[j % 3] * sc));
-        metric_defect = std::max(metric_defect,
-                                 std::abs(gram - static_cast<double>(i == j)));
+        metric_defect =
+            std::max(metric_defect, std::abs(gram - as<double>(i == j)));
       }
     }
     for (std::size_t i = 0; i < 3; ++i) {

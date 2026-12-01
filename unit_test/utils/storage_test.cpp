@@ -1,3 +1,5 @@
+#include "utils/cast.hpp"
+
 #if defined(AUTOQC_TEST_DISTRIBUTED)
 #include <stdlib.h>
 #if defined(AUTOQC_USE_HDF5)
@@ -64,7 +66,7 @@ static bool CreateStorageTestDirectory(std::span<char> directory) {
                          "storage-shared-{}-{}", nonce, attempt);
     *formatted.out = '\0';
     const auto size = formatted.size;
-    if (size <= 0 || static_cast<std::size_t>(size) >= directory.size()) {
+    if (size <= 0 || as<std::size_t>(size) >= directory.size()) {
       return false;
     }
     if (_mkdir(directory.data()) == 0) {
@@ -112,12 +114,12 @@ class SharedStorageTestPath {
       if (context.Rank() == 0) {
         StorageRequire(CreateStorageTestDirectory(directory_),
                        StorageErrorCode::kIo);
-        const auto formatted = msg::format_to_n(
-            path_.data(), static_cast<std::ptrdiff_t>(path_.size() - 1),
-            "{}/data.h5", directory_.data());
+        const auto formatted =
+            msg::format_to_n(path_.data(), as<std::ptrdiff_t>(path_.size() - 1),
+                             "{}/data.h5", directory_.data());
         *formatted.out = '\0';
         const auto size = formatted.size;
-        ArrayRequire(size > 0 && static_cast<std::size_t>(size) < path_.size());
+        ArrayRequire(size > 0 && as<std::size_t>(size) < path_.size());
       }
     });
     context.Broadcast(std::as_writable_bytes(std::span(path_)), 0);
@@ -144,13 +146,12 @@ class SharedStorageTestPath {
 };
 template <class T>
 static T StorageMpiValue(std::size_t i, std::size_t j) {
-  const auto real = static_cast<double>((3 * i + j) % 13) * 0.1 - 0.3;
+  const auto real = as<double>((3 * i + j) % 13) * 0.1 - 0.3;
   if constexpr (std::is_arithmetic_v<T>) {
-    return static_cast<T>(real);
+    return as<T>(real);
   } else {
-    return T(
-        static_cast<ArrayReal<T>>(real),
-        static_cast<ArrayReal<T>>(static_cast<double>((i + j) % 7) * 0.03));
+    return T(as<ArrayReal<T>>(real),
+             as<ArrayReal<T>>(as<double>((i + j) % 7) * 0.03));
   }
 }
 template <class T>
@@ -199,7 +200,7 @@ static void CheckStoredGemm() {
       auto previous_rounds = io.Stats().tensor_rounds;
       auto previous_tiles = io.Stats().local_tensor_tiles;
       data.WriteArray(c.Handle().Conjugate(), io);
-      const auto ranks = static_cast<std::size_t>(context.Size());
+      const auto ranks = as<std::size_t>(context.Size());
       EXPECT_EQ(io.Stats().tensor_rounds - previous_rounds,
                 (9 + ranks - 1) / ranks);
       EXPECT_EQ(io.Stats().local_tensor_tiles - previous_tiles,
@@ -343,12 +344,12 @@ class StorageTestPath {
   explicit StorageTestPath(const char* key) {
     const auto nonce =
         std::chrono::steady_clock::now().time_since_epoch().count();
-    const auto formatted = msg::format_to_n(
-        path_.data(), static_cast<std::ptrdiff_t>(path_.size() - 1),
-        "storage-{}-{}.h5", key, nonce);
+    const auto formatted =
+        msg::format_to_n(path_.data(), as<std::ptrdiff_t>(path_.size() - 1),
+                         "storage-{}-{}.h5", key, nonce);
     *formatted.out = '\0';
     const auto size = formatted.size;
-    if (size <= 0 || static_cast<std::size_t>(size) >= path_.size()) {
+    if (size <= 0 || as<std::size_t>(size) >= path_.size()) {
       throw StorageError(StorageErrorCode::kName);
     }
   }
@@ -369,9 +370,9 @@ template <StorageScalar T>
 static T StorageTestValue(std::size_t i) {
   if constexpr (kStorageComplex<T>) {
     using Real = typename T::value_type;
-    return T(static_cast<Real>(i) - Real{7}, static_cast<Real>(i % 5));
+    return T(as<Real>(i) - Real{7}, as<Real>(i % 5));
   } else {
-    return static_cast<T>(i);
+    return as<T>(i);
   }
 }
 template <StorageScalar T>

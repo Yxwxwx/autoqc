@@ -23,6 +23,7 @@
 #include "scf/jk.hpp"
 #include "scf/mean_field.hpp"
 #include "scf/soscf.hpp"
+#include "utils/cast.hpp"
 #include "utils/resources.hpp"
 
 namespace autoqc {
@@ -501,7 +502,7 @@ MPSeriesMethod<order, Ref>::RunCollective(ExecutionContext& context,
       const auto j = dest(spin, i);
       energies.Span()[j] = value;
       if constexpr (!spin_mixed) {
-        labels.Span()[j] = static_cast<std::uint8_t>(spin);
+        labels.Span()[j] = as<std::uint8_t>(spin);
       }
       for (std::size_t mu = 0; mu < rows; ++mu) {
         c.At({spin * n + mu, j}) = c_in.At({mu, column});
@@ -658,7 +659,7 @@ MPSeriesMethod<order, Ref>::RunCollective(ExecutionContext& context,
                 ArrayRequire(found != ordered.Span().end() && *found == col,
                              ArrayErrorCode::kLayout);
                 chart_index.Span()[dest(spin, p)] =
-                    static_cast<std::size_t>(found - ordered.Span().begin());
+                    as<std::size_t>(found - ordered.Span().begin());
               }
             }
           } else {
@@ -921,7 +922,7 @@ MPSeriesMethod<order, Ref>::RunCollective(ExecutionContext& context,
         src.emplace(req, mol.View(), GtoSymmetry::kS1, allocator, available());
       });
       const auto pairs = PairCount(n, PairKind::kSymmetric);
-      const auto ranks = static_cast<std::size_t>(context.Size());
+      const auto ranks = as<std::size_t>(context.Size());
       AO2MOGtoOutcoreOptions schedule{
           .ao_panel = std::min(128UZ, pairs / ranks + (pairs % ranks != 0)),
           .row_tile = ArrayMultiply(m, width),

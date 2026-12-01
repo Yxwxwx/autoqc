@@ -20,6 +20,7 @@
 #include "mol/mole.hpp"
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
+#include "utils/cast.hpp"
 #include "utils/ga.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
@@ -232,8 +233,8 @@ class AO2MOGtoOutcoreWorkspace {
     const auto rows = options.symmetric_bra
                           ? PairCount(shape[0], PairKind::kSymmetric)
                           : ArrayMultiply(shape[0], shape[1]);
-    const auto stripe = ArrayMultiply(static_cast<std::size_t>(context.Size()),
-                                      options.ao_panel);
+    const auto stripe =
+        ArrayMultiply(as<std::size_t>(context.Size()), options.ao_panel);
     layout.relay = {.shape = {rows, stripe},
                     .tile_shape = {options.row_tile, stripe},
                     .distribution = GlobalArrayDistribution::kCyclic};
@@ -598,9 +599,9 @@ class AO2MOGtoOutcoreWorkspace {
           const auto keep =
               row < retained ? std::min(count, retained - row) : 0UZ;
           if (keep) {
-            const NDArray<const T, 2> values(
-                resident, {keep, out.shape()[1]},
-                {static_cast<std::ptrdiff_t>(pairs), 1}, row * pairs + first);
+            const NDArray<const T, 2> values(resident, {keep, out.shape()[1]},
+                                             {as<std::ptrdiff_t>(pairs), 1},
+                                             row * pairs + first);
             CopyInto(values, out.SliceAxis(0, NDArraySlice::Range(0, keep)));
           }
           if (keep < count) {
@@ -644,11 +645,10 @@ class AO2MOGtoOutcoreWorkspace {
                              NDArray<const T, 3> block,
                              NDArray<T, 2> half = {}) {
       const auto width = layout_.options.row_tile;
-      const auto global =
-          (local / width * static_cast<std::size_t>(context_.Size()) +
-           static_cast<std::size_t>(context_.Rank())) *
-              width +
-          local % width;
+      const auto global = (local / width * as<std::size_t>(context_.Size()) +
+                           as<std::size_t>(context_.Rank())) *
+                              width +
+                          local % width;
       if constexpr (replace) {
         write(global, r, s, block, half);
       } else {

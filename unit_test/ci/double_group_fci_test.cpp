@@ -15,6 +15,7 @@
 
 #include "ci/fcisolver.hpp"
 #include "sparse_input_check.hpp"
+#include "utils/cast.hpp"
 #include "utils/double_group.hpp"
 
 namespace autoqc {
@@ -1057,7 +1058,7 @@ static void CheckOddPairRowsWithTightCache(ExecutionContext& context) {
     check_action(complex_op, dense, CISTPSectorSelection{}, true, 3);
 
     using Abelian = DoublePointGroupTable<PointGroup::kC2h>;
-    constexpr auto irrep = static_cast<std::uint16_t>(Abelian::kBaseOrder);
+    constexpr auto irrep = as<std::uint16_t>(Abelian::kBaseOrder);
     std::array<std::uint16_t, kModes> abelian_labels;
     for (auto p = 0UZ; p < kModes; ++p) {
       abelian_labels[p] = p % 2 ? Abelian::Dual(irrep) : irrep;
@@ -1255,7 +1256,7 @@ static void CheckAbelianRealSector(ExecutionContext& context,
       }
       const auto where = std::ranges::find(occupations, raw[k]);
       ASSERT_NE(where, occupations.end());
-      const auto p = static_cast<std::size_t>(where - occupations.begin());
+      const auto p = as<std::size_t>(where - occupations.begin());
       u.At({p, i}) = weights[k];
       T phase = -1.;  // The fixture's occupied frozen pair.
       Word partner = 0;
@@ -1385,7 +1386,7 @@ static void CheckAbelianKramersPartners(ExecutionContext& context) {
   static_assert(LocalCIBinding<
                 T, SpinorFCI,
                 SymmetrySpec<Group, NoSpinRestriction, RequireTimeReversal>>);
-  constexpr auto g = static_cast<std::uint16_t>(Group::kBaseOrder);
+  constexpr auto g = as<std::uint16_t>(Group::kBaseOrder);
   constexpr auto dual = Group::Dual(g);
   constexpr std::array labels{g, g, dual, g, dual, dual};
   constexpr std::array<std::size_t, kSpinors> permutation{4, 5, 3, 2, 0, 1};

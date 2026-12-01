@@ -25,6 +25,7 @@
 #include "mcscf/mcscf.hpp"
 #include "mol/mole.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
@@ -207,12 +208,10 @@ NEVPT2Result<T> RunSCOrQDSCNEVPT2(const ICMOIntegrals<T>& ints_in,
   std::array<bool, kICExternalSectorCount> sector_has_den{};
   sector_min_den.fill(std::numeric_limits<double>::infinity());
 
-  const std::size_t n_ranks = (context && context->Size() > 1)
-                                  ? static_cast<std::size_t>(context->Size())
-                                  : 1UZ;
-  const std::size_t my_rank = (context && context->Size() > 1)
-                                  ? static_cast<std::size_t>(context->Rank())
-                                  : 0UZ;
+  const std::size_t n_ranks =
+      (context && context->Size() > 1) ? as<std::size_t>(context->Size()) : 1UZ;
+  const std::size_t my_rank =
+      (context && context->Size() > 1) ? as<std::size_t>(context->Rank()) : 0UZ;
 
   auto delta_heff = AllocateSolverBuffer<T>(allocator, n_m * n_m);
   std::ranges::fill(delta_heff.Span(), T{});
@@ -288,7 +287,7 @@ NEVPT2Result<T> RunSCOrQDSCNEVPT2(const ICMOIntegrals<T>& ints_in,
             const T contrib = -c_ij / T(denom);
             delta_heff.Span()[row * n_m + col] += contrib;
             if (col == row) {
-              sector_e[sec] += std::real(contrib) / static_cast<double>(n_m);
+              sector_e[sec] += std::real(contrib) / as<double>(n_m);
             }
           }
         }
@@ -300,7 +299,7 @@ NEVPT2Result<T> RunSCOrQDSCNEVPT2(const ICMOIntegrals<T>& ints_in,
       // Block2!
       auto run_paired = [&](ICSector sec, ICScalarFamily f_plus,
                             std::optional<ICScalarFamily> f_minus) {
-        const auto cp = static_cast<std::size_t>(f_plus);
+        const auto cp = as<std::size_t>(f_plus);
         const auto dp = bundle.classes[cp].d_act;
         if (dp == 0) {
           return;
@@ -333,7 +332,7 @@ NEVPT2Result<T> RunSCOrQDSCNEVPT2(const ICMOIntegrals<T>& ints_in,
         std::size_t dm = 0;
         Buffer<double> km, sm_tiles, hm_vec;
         if (f_minus.has_value()) {
-          const auto cm = static_cast<std::size_t>(*f_minus);
+          const auto cm = as<std::size_t>(*f_minus);
           dm = bundle.classes[cm].d_act;
           if (dm > 0) {
             km = AllocateSolverBuffer<double>(allocator, dm * dm);
@@ -374,7 +373,7 @@ NEVPT2Result<T> RunSCOrQDSCNEVPT2(const ICMOIntegrals<T>& ints_in,
           }
         };
 
-        const auto sec_id = static_cast<std::size_t>(sec);
+        const auto sec_id = as<std::size_t>(sec);
         for (std::size_t t = my_rank; t < tuples_p.size(); t += n_ranks) {
           const auto& tup = tuples_p[t];
           ICFillSCPerturberCoeffInto<double>(cp, tup, ints_row, hp_vec.Span());
@@ -386,9 +385,8 @@ NEVPT2Result<T> RunSCOrQDSCNEVPT2(const ICMOIntegrals<T>& ints_in,
           if (use_m) {
             ICExternalTuple tup_m = tup;
             tup_m.pair_scale = 0.5;
-            ICFillSCPerturberCoeffInto<double>(
-                static_cast<std::size_t>(*f_minus), tup_m, ints_row,
-                hm_vec.Span());
+            ICFillSCPerturberCoeffInto<double>(as<std::size_t>(*f_minus), tup_m,
+                                               ints_row, hm_vec.Span());
             const auto sm_ii = sm_tiles.Span().subspan(row * dm * dm, dm * dm);
             norm_sq += NEVPT2QuadForm<double>(hm_vec.Span(), sm_ii, dm);
             k_val += NEVPT2QuadForm<double>(hm_vec.Span(), km.Span(), dm);
@@ -418,7 +416,7 @@ NEVPT2Result<T> RunSCOrQDSCNEVPT2(const ICMOIntegrals<T>& ints_in,
             const double contrib = -c_ij / denom;
             delta_heff.Span()[row * n_m + col] += contrib;
             if (col == row) {
-              sector_e[sec_id] += contrib / static_cast<double>(n_m);
+              sector_e[sec_id] += contrib / as<double>(n_m);
             }
           }
         }
@@ -499,7 +497,7 @@ NEVPT2Result<T> RunSCOrQDSCNEVPT2(const ICMOIntegrals<T>& ints_in,
   res.class_report_count = kICExternalSectorCount;
   for (std::size_t s = 0; s < kICExternalSectorCount; ++s) {
     auto& cr = res.class_reports[s];
-    cr.sector = static_cast<ICSector>(s);
+    cr.sector = as<ICSector>(s);
     cr.name = ICSectorName(cr.sector);
     cr.energy = sector_e[s];
     cr.min_denominator = sector_has_den[s] ? sector_min_den[s] : 0.0;
@@ -559,19 +557,17 @@ NEVPT2Result<T> SolveFICOrMSFICFromPrepared(const ICMOIntegrals<T>& ints,
     for (std::size_t i = 0; i < n_m; ++i) {
       e_origin += e_act.Span()[i];
     }
-    e_origin /= static_cast<double>(n_m);
+    e_origin /= as<double>(n_m);
   }
   auto e_shifted = AllocateSolverBuffer<double>(allocator, n_m);
   for (std::size_t i = 0; i < n_m; ++i) {
     e_shifted.Span()[i] = e_act.Span()[i] - e_origin;
   }
 
-  const std::size_t n_ranks = (context && context->Size() > 1)
-                                  ? static_cast<std::size_t>(context->Size())
-                                  : 1UZ;
-  const std::size_t my_rank = (context && context->Size() > 1)
-                                  ? static_cast<std::size_t>(context->Rank())
-                                  : 0UZ;
+  const std::size_t n_ranks =
+      (context && context->Size() > 1) ? as<std::size_t>(context->Size()) : 1UZ;
+  const std::size_t my_rank =
+      (context && context->Size() > 1) ? as<std::size_t>(context->Rank()) : 0UZ;
 
   auto y_total = AllocateSolverBuffer<T>(allocator, n_m * n_m);
   auto n_total = AllocateSolverBuffer<T>(allocator, n_m * n_m);
@@ -979,13 +975,13 @@ NEVPT2Result<T> SolveFICOrMSFICFromPrepared(const ICMOIntegrals<T>& ints,
         }
       }
     }
-    const double cls_e = cls_diag_sum / static_cast<double>(n_m);
+    const double cls_e = cls_diag_sum / as<double>(n_m);
     rep.energy = cls_e;
     rep.min_denominator = std::isfinite(min_den) ? min_den : 0.0;
     rep.min_abs_denominator = std::isfinite(min_abs_den) ? min_abs_den : 0.0;
     rep.max_residual = max_res;
     rep.max_null_rhs = max_null;
-    res.sector_energies[static_cast<std::size_t>(rep.sector)] += cls_e;
+    res.sector_energies[as<std::size_t>(rep.sector)] += cls_e;
   }
 
   // Assemble H_eff = H_ref + 1/2 (Y + Y^H) - eta * N

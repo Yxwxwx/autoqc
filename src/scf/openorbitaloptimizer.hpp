@@ -25,6 +25,7 @@
 #include "scf/soscf.hpp"
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
+#include "utils/cast.hpp"
 #include "utils/lapack.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
@@ -52,8 +53,7 @@ struct SCFOpenOrbitalOptimizerOptions {
   std::size_t max_iterations = 64, max_fock_calls = 256, history = 8;
   std::size_t external_reserve_bytes = 16 * 1024 * 1024;
   void Validate() const {
-    const auto maximum =
-        static_cast<std::size_t>(std::numeric_limits<int>::max());
+    const auto maximum = as<std::size_t>(std::numeric_limits<int>::max());
     ArrayRequire(max_iterations && max_iterations < maximum && max_fock_calls &&
                      max_fock_calls < maximum && history >= 2 &&
                      history < maximum && external_reserve_bytes,
@@ -89,9 +89,8 @@ class SCFOpenOrbitalOptimizerWorkspace {
     for (std::size_t i = 0; i < rank; ++i) {
       active_ += physical_.Active(i);
     }
-    ArrayRequire(
-        n_ <= static_cast<std::size_t>(std::numeric_limits<int>::max()),
-        ArrayErrorCode::kOverflow);
+    ArrayRequire(n_ <= as<std::size_t>(std::numeric_limits<int>::max()),
+                 ArrayErrorCode::kOverflow);
     memory_.Add(std::array{
         ArrayMultiply(4, ArrayMultiply(channels_, ArrayMultiply(n_, n_)))});
     memory_.Add(
@@ -219,31 +218,30 @@ class SCFOpenOrbitalOptimizerWorkspace {
     // The following are the foreign API's required owning container types.
     // Their Eigen/STL allocations use the separately reserved external budget.
     OpenOrbitalOptimizer::IndexVector blocks(
-        static_cast<typename Vector::Index>(channels_));
-    Vector capacity(static_cast<typename Vector::Index>(channels_)),
-        particles(static_cast<typename Vector::Index>(channels_));
+        as<typename Vector::Index>(channels_));
+    Vector capacity(as<typename Vector::Index>(channels_)),
+        particles(as<typename Vector::Index>(channels_));
     OpenOrbitalOptimizer::Orbitals<T> initial;
     OpenOrbitalOptimizer::OrbitalOccupations<double> filling;
     std::array<double, 2> weights{}, counts{};
     for (std::size_t h = 0; h < channels_; ++h) {
-      blocks(static_cast<typename Vector::Index>(h)) = 1;
-      capacity(static_cast<typename Vector::Index>(h)) = 0;
-      Vector values(static_cast<typename Vector::Index>(active_));
+      blocks(as<typename Vector::Index>(h)) = 1;
+      capacity(as<typename Vector::Index>(h)) = 0;
+      Vector values(as<typename Vector::Index>(active_));
       for (std::size_t j = 0; j < active_; ++j) {
-        values(static_cast<typename Vector::Index>(j)) =
+        values(as<typename Vector::Index>(j)) =
             occupations_.Span()[h * n_ + indices_.Span()[j]];
-        capacity(static_cast<typename Vector::Index>(h)) =
-            std::max(capacity(static_cast<typename Vector::Index>(h)),
-                     values(static_cast<typename Vector::Index>(j)));
+        capacity(as<typename Vector::Index>(h)) =
+            std::max(capacity(as<typename Vector::Index>(h)),
+                     values(as<typename Vector::Index>(j)));
       }
-      counts[h] = particles(static_cast<typename Vector::Index>(h)) =
-          values.sum();
+      counts[h] = particles(as<typename Vector::Index>(h)) = values.sum();
       // An empty spin channel still admits an orbital basis with capacity1.
-      weights[h] = capacity(static_cast<typename Vector::Index>(h)) =
-          std::max(1., capacity(static_cast<typename Vector::Index>(h)));
+      weights[h] = capacity(as<typename Vector::Index>(h)) =
+          std::max(1., capacity(as<typename Vector::Index>(h)));
       initial.emplace_back(
-          Matrix::Identity(static_cast<typename Matrix::Index>(active_),
-                           static_cast<typename Matrix::Index>(active_)));
+          Matrix::Identity(as<typename Matrix::Index>(active_),
+                           as<typename Matrix::Index>(active_)));
       filling.emplace_back(std::move(values));
     }
     std::exception_ptr callback_error;
@@ -255,10 +253,9 @@ class SCFOpenOrbitalOptimizerWorkspace {
       for (std::size_t h = 0; h < channels_; ++h) {
         const auto& u = input.first[h];
         const auto& occ = input.second[h];
-        ArrayRequire(
-            u.rows() == static_cast<OpenOrbitalOptimizer::Index>(active_) &&
-                u.cols() == u.rows() && occ.size() == u.rows(),
-            ArrayErrorCode::kShape);
+        ArrayRequire(u.rows() == as<OpenOrbitalOptimizer::Index>(active_) &&
+                         u.cols() == u.rows() && occ.size() == u.rows(),
+                     ArrayErrorCode::kShape);
         ArrayRequire(u.allFinite() && occ.allFinite(),
                      ArrayErrorCode::kNumeric);
         if (final) {
@@ -271,13 +268,13 @@ class SCFOpenOrbitalOptimizerWorkspace {
         double count = 0;
         for (std::size_t j = 0; j < active_; ++j) {
           const auto index = indices_.Span()[j];
-          const double value = occ(static_cast<typename Vector::Index>(j));
+          const double value = occ(as<typename Vector::Index>(j));
           ArrayRequire(value >= -1e-10 && value <= weights[h] + 1e-10,
                        ArrayErrorCode::kNumeric);
           if (final) {
             ArrayRequire(
-                std::abs(value - filling[h](static_cast<typename Vector::Index>(
-                                     j))) <= 1e-10,
+                std::abs(value - filling[h](as<typename Vector::Index>(j))) <=
+                    1e-10,
                 ArrayErrorCode::kNumeric);
           }
           state.occupations[h * n_ + index] = value;
@@ -288,7 +285,7 @@ class SCFOpenOrbitalOptimizerWorkspace {
             ArrayErrorCode::kNumeric);
         const NDArray<const T, 2> rotation(
             std::span<const T>(u.data(), active_ * active_), {active_, active_},
-            {1, static_cast<std::ptrdiff_t>(active_)});
+            {1, as<std::ptrdiff_t>(active_)});
         MatmulInto(Base(h), rotation, Scratch());
         for (std::size_t i = 0; i < n_; ++i) {
           for (std::size_t j = 0; j < active_; ++j) {
@@ -333,7 +330,7 @@ class SCFOpenOrbitalOptimizerWorkspace {
                 MatmulInto(state.Fock(h), Base(h), Scratch());
                 NDArray<T, 2> output(std::span<T>(f.data(), active_ * active_),
                                      {active_, active_},
-                                     {1, static_cast<std::ptrdiff_t>(active_)});
+                                     {1, as<std::ptrdiff_t>(active_)});
                 MatmulInto(Base(h).Adjoint(), Scratch(), output,
                            memory_.Bind(storage_.Span(), 3));
                 projected.emplace_back(std::move(f));
@@ -359,13 +356,11 @@ class SCFOpenOrbitalOptimizerWorkspace {
         }
       });
       solver.set("verbosity", 0);
-      solver.set("maximum_iterations",
-                 static_cast<int>(options_.max_iterations));
-      solver.set("maximum_history_length", static_cast<int>(options_.history));
+      solver.set("maximum_iterations", as<int>(options_.max_iterations));
+      solver.set("maximum_history_length", as<int>(options_.history));
       solver.set("frozen_occupations", 1);
-      solver.set(
-          "convergence_threshold",
-          tolerance / std::sqrt(static_cast<double>(active_ * channels_)));
+      solver.set("convergence_threshold",
+                 tolerance / std::sqrt(as<double>(active_ * channels_)));
       solver.set("methods", std::string("DIIS"));
       ++report.ooo_calls;
       solver.initialize_with_orbitals(initial, filling);

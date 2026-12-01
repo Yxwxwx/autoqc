@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "cc/equations.hpp"
+#include "utils/cast.hpp"
 #include "wick/graph.hpp"
 #include "wick/scalar.hpp"
 #include "wick/wick.hpp"
@@ -533,7 +534,7 @@ inline TensorEquation MakeMPMomentEquation(
           }
           factors.push_back(next);
           self(self, remaining - grade, next,
-               weight / WickRational(static_cast<std::int64_t>(multiplicity)));
+               weight / WickRational(as<std::int64_t>(multiplicity)));
           factors.pop_back();
         }
       }
@@ -594,8 +595,7 @@ inline TensorEquation MakeMPMomentEquation(
                   term.tensors.push_back(
                       {MPAmplitudeTensor(f), axes, adjoint, f.rank});
                   for (std::size_t p = 1; p <= f.rank; ++p) {
-                    const auto factor =
-                        WickRational(static_cast<std::int64_t>(p));
+                    const auto factor = WickRational(as<std::int64_t>(p));
                     term.coefficient.real =
                         term.coefficient.real / factor / factor;
                   }
@@ -701,11 +701,11 @@ inline TensorEquation MakeMPMomentEquation(
                     term.deltas.push_back({word[a].index, word[b].index});
                     // CAR and (possibly conjugated) T antisymmetry cancel
                     // for exchanges within this one unpaired endpoint group.
-                    self(self, parity,
-                         weight * WickExactScalar{
-                                      WickRational(static_cast<std::int64_t>(
-                                          equivalent)),
-                                      WickRational{}});
+                    self(
+                        self, parity,
+                        weight * WickExactScalar{
+                                     WickRational(as<std::int64_t>(equivalent)),
+                                     WickRational{}});
                     term.deltas.pop_back();
                     used[a] = used[b] = 0;
                   }

@@ -14,6 +14,7 @@
 
 #include "mol/basis.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/checkpoint.hpp"
 #include "utils/eigensolver.hpp"
 #include "utils/ga_space.hpp"
@@ -59,7 +60,7 @@ inline FCICheckpointHeader EncodeFCICheckpoint(
           controls.max_matvecs,
           bits(controls.tolerance.absolute),
           bits(controls.tolerance.relative),
-          static_cast<std::uint64_t>(controls.orthogonalization.method),
+          as<std::uint64_t>(controls.orthogonalization.method),
           bits(controls.orthogonalization.absolute_cutoff),
           bits(controls.orthogonalization.relative_cutoff),
           bits(controls.hermitian_relative),
@@ -76,7 +77,7 @@ inline EigenSolverOptions DecodeFCICheckpoint(
                    version == kFCICheckpointVersion && rows == dimension &&
                    saved == roots && std::array{b0, b1, b2, b3} == basis &&
                    roots <= wanted &&
-                   gram <= static_cast<std::uint64_t>(GramSchmidt::kCgs2),
+                   gram <= as<std::uint64_t>(GramSchmidt::kCgs2),
                ArrayErrorCode::kLayout);
   for (auto x : {wanted, block, subspace, keep, iterations, matvecs}) {
     ArrayRequire(std::in_range<std::size_t>(x), ArrayErrorCode::kOverflow);

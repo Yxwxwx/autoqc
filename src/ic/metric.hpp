@@ -11,6 +11,7 @@
 #include <type_traits>
 
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/lapack.hpp"
 #include "utils/msg.hpp"
 #include "utils/ndarray.hpp"
@@ -98,11 +99,10 @@ void ICMetricExtendedCongruenceInto(NDArray<const T, 2> x,
         }
       }
       if constexpr (std::is_same_v<T, double>) {
-        out.At({i, j}) = static_cast<double>(total);
+        out.At({i, j}) = as<double>(total);
       } else {
-        out.At({i, j}) =
-            std::complex<double>(static_cast<double>(total.real()),
-                                 static_cast<double>(total.imag()));
+        out.At({i, j}) = std::complex<double>(as<double>(total.real()),
+                                              as<double>(total.imag()));
       }
     }
   }

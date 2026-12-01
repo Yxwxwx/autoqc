@@ -22,6 +22,7 @@
 #include "mol/gto.hpp"
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
+#include "utils/cast.hpp"
 #include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
@@ -43,16 +44,14 @@ enum class ICIntegralDemand : std::uint8_t {
 constexpr bool ICBlockRequired(ICIntegralDemand demand, MROrbitalDomain d0,
                                MROrbitalDomain d1, MROrbitalDomain d2,
                                MROrbitalDomain d3) noexcept {
-  const std::size_t n_ext =
-      static_cast<std::size_t>(d0 == MROrbitalDomain::kExternal) +
-      static_cast<std::size_t>(d1 == MROrbitalDomain::kExternal) +
-      static_cast<std::size_t>(d2 == MROrbitalDomain::kExternal) +
-      static_cast<std::size_t>(d3 == MROrbitalDomain::kExternal);
-  const std::size_t n_act =
-      static_cast<std::size_t>(d0 == MROrbitalDomain::kActive) +
-      static_cast<std::size_t>(d1 == MROrbitalDomain::kActive) +
-      static_cast<std::size_t>(d2 == MROrbitalDomain::kActive) +
-      static_cast<std::size_t>(d3 == MROrbitalDomain::kActive);
+  const std::size_t n_ext = as<std::size_t>(d0 == MROrbitalDomain::kExternal) +
+                            as<std::size_t>(d1 == MROrbitalDomain::kExternal) +
+                            as<std::size_t>(d2 == MROrbitalDomain::kExternal) +
+                            as<std::size_t>(d3 == MROrbitalDomain::kExternal);
+  const std::size_t n_act = as<std::size_t>(d0 == MROrbitalDomain::kActive) +
+                            as<std::size_t>(d1 == MROrbitalDomain::kActive) +
+                            as<std::size_t>(d2 == MROrbitalDomain::kActive) +
+                            as<std::size_t>(d3 == MROrbitalDomain::kActive);
   switch (demand) {
     case ICIntegralDemand::kActiveOnly:
       return n_act == 4;
@@ -1228,7 +1227,7 @@ struct ICMOIntegrals {
       const auto& buf = (slot == 5) ? delta_i : (slot == 6) ? delta_a : delta_e;
       const std::array sp{SpaceFor(d), SpaceFor(d)};
       const std::array<std::size_t, 2> sh{n, n};
-      const std::array<std::ptrdiff_t, 2> st{static_cast<std::ptrdiff_t>(n), 1};
+      const std::array<std::ptrdiff_t, 2> st{as<std::ptrdiff_t>(n), 1};
       return WickContractionInput<T, tensor_rank>::Dense(
           NDArray<const T>(buf.Span(), sh, st), sp);
     }

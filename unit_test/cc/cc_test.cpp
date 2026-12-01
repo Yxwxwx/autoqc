@@ -16,6 +16,7 @@
 #include "scf/jk.hpp"
 #include "scf/rhf.hpp"
 #include "scf/uhf.hpp"
+#include "utils/cast.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
 #include "wick/reference.hpp"
@@ -142,7 +143,7 @@ TEST(CCSDT, OrbitalOptimized) {
   const auto fixed = method.WithMaxIterations(0);
   std::array<double, 4> point{};
   for (std::size_t i = 0; i < point.size(); ++i) {
-    point[i] = .009 * std::sin(static_cast<double>(i + 1));
+    point[i] = .009 * std::sin(as<double>(i + 1));
   }
   const auto initial = fixed.Run(point);
   ASSERT_TRUE(initial.Report().output_valid);

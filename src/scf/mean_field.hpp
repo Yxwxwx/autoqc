@@ -19,6 +19,7 @@
 #include "scf/jk.hpp"
 #include "spaces.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
@@ -72,8 +73,7 @@ inline double NuclearRepulsion(MoleView molecule) {
                                          a.position[2] - b.position[2]);
       ArrayRequire(std::isfinite(distance) && distance > 0,
                    ArrayErrorCode::kNumeric);
-      energy += static_cast<double>(a.charge) * static_cast<double>(b.charge) /
-                distance;
+      energy += as<double>(a.charge) * as<double>(b.charge) / distance;
     }
   }
   ArrayRequire(std::isfinite(energy), ArrayErrorCode::kNumeric);
@@ -91,8 +91,8 @@ inline void NonrelativisticCoreInto(
   ArrayRequire(request.representation <= AoRepresentation::kSpherical &&
                    request.derivative_order == 0 && request.components == 1,
                ArrayErrorCode::kLayout);
-  const auto n = molecule.layout.counts
-                     .nao[static_cast<std::size_t>(request.representation)];
+  const auto n =
+      molecule.layout.counts.nao[as<std::size_t>(request.representation)];
   for (auto output : {hcore, scratch}) {
     ArrayRequire(output.shape()[0] == n && output.shape()[1] == n,
                  ArrayErrorCode::kShape);
@@ -372,7 +372,7 @@ struct TermEvaluator<OneBody<ElectronSpecies, Model>,
   {
     // The MMF snapshot and its reconstruction constant are one fixed model.
     ArrayRequire(term.scale == 1., ArrayErrorCode::kLayout);
-    const auto offset = static_cast<double>(ProviderOf(term).EnergyOffset());
+    const auto offset = as<double>(ProviderOf(term).EnergyOffset());
     ArrayRequire(std::isfinite(offset), ArrayErrorCode::kNumeric);
     return offset;
   }

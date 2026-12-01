@@ -24,6 +24,7 @@
 #include "mol/gto_backend.hpp"
 #include "mol/mole_builder.hpp"
 #include "utils/blas.hpp"
+#include "utils/cast.hpp"
 #include "utils/ga.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
@@ -44,7 +45,7 @@ inline std::size_t AO2MOGtoPanelElements(const GtoPlan& plan,
                     request.backend == GtoBackend::kMd),
                ArrayErrorCode::kBackend);
   const auto offsets =
-      molecule.layout.ao_loc[static_cast<std::size_t>(request.representation)];
+      molecule.layout.ao_loc[as<std::size_t>(request.representation)];
   ArrayRequire(!offsets.empty(), ArrayErrorCode::kLayout);
   std::size_t largest = 0;
   for (std::size_t i = 1; i < offsets.size(); ++i) {
@@ -210,8 +211,7 @@ class AO2MOGtoHalfWorkspace {
     const auto shell_elements = ArrayMultiply(largest, largest);
     (void)ArrayProduct(std::array{shell_pairs, shell_pairs, tiles,
                                   shell_elements / columns + 1});
-    const auto blas_limit =
-        static_cast<std::size_t>(std::numeric_limits<int>::max());
+    const auto blas_limit = as<std::size_t>(std::numeric_limits<int>::max());
     for (const auto dimension :
          {n, p, q, tile, requested_columns, ArrayMultiply(n, spins),
           ArrayMultiply(pc, spins), ArrayMultiply(n, columns),
@@ -231,7 +231,7 @@ class AO2MOGtoHalfWorkspace {
     for (const auto elements :
          {memory.values.elements, memory.integrals.elements,
           memory.indices.elements}) {
-      ArrayRequire(elements <= static_cast<std::size_t>(
+      ArrayRequire(elements <= as<std::size_t>(
                                    std::numeric_limits<std::ptrdiff_t>::max()),
                    ArrayErrorCode::kOverflow);
     }
@@ -554,17 +554,17 @@ class AO2MOGtoHalfWorkspace {
         const auto coefficient_origin = (begin / tile) * n * spins * pc;
         const NDArray<const double, 2> a(pack, {loc[is + 1] * count, ni});
         const NDArray<const T, 2> c(c1, {ni, width},
-                                    {static_cast<std::ptrdiff_t>(width), 1},
+                                    {as<std::ptrdiff_t>(width), 1},
                                     coefficient_origin + loc[is] * width);
         const NDArray<T, 2> out(quarter, {loc[is + 1] * count, width});
         MatmulInto(execution_, a, c, out, {}, T{1}, T{1});
         if (prefix != 0) {
           const NDArray<const double, 2> ma(mirror, {ni * count, prefix});
           const NDArray<const T, 2> mc(c1, {prefix, width},
-                                       {static_cast<std::ptrdiff_t>(width), 1},
+                                       {as<std::ptrdiff_t>(width), 1},
                                        coefficient_origin);
           const NDArray<T, 2> mo(quarter, {ni * count, width},
-                                 {static_cast<std::ptrdiff_t>(width), 1},
+                                 {as<std::ptrdiff_t>(width), 1},
                                  prefix * count * width);
           MatmulInto(execution_, ma, mc, mo, {}, T{1}, T{1});
         }
@@ -593,8 +593,8 @@ class AO2MOGtoHalfWorkspace {
                          : NDArray<const T, 2>(packed, {count * pb, spins * n});
       for (std::size_t begin_q = 0; begin_q < q; begin_q += tile) {
         const auto qb = std::min(tile, q - begin_q);
-        const NDArray<const T, 2> c(
-            c2, {spins * n, qb}, {static_cast<std::ptrdiff_t>(q), 1}, begin_q);
+        const NDArray<const T, 2> c(c2, {spins * n, qb},
+                                    {as<std::ptrdiff_t>(q), 1}, begin_q);
         const NDArray<T, 2> out(half, {count * pb, qb});
         MatmulInto(execution_, a, c, out);
         write(ks, indices, begin, begin_q,
@@ -634,7 +634,7 @@ std::size_t ReadAO2MOGtoPanelInto(const GtoPlan& plan, GtoEngine& engine,
                    (!std::same_as<A, double>),
                ArrayErrorCode::kLayout);
   const auto offsets =
-      molecule.layout.ao_loc[static_cast<std::size_t>(request.representation)];
+      molecule.layout.ao_loc[as<std::size_t>(request.representation)];
   const auto n = offsets.back();
   ArrayRequire(component < request.components &&
                    ket_pair < ArrayMultiply(n, n) && mu_begin <= n &&
@@ -650,7 +650,7 @@ std::size_t ReadAO2MOGtoPanelInto(const GtoPlan& plan, GtoEngine& engine,
     return 0;
   }
   const auto shell_of = [&](std::size_t ao) {
-    return static_cast<std::size_t>(
+    return as<std::size_t>(
         std::upper_bound(offsets.begin(), offsets.end(), ao) - offsets.begin() -
         1);
   };
@@ -870,8 +870,7 @@ class AO2MODFDistributedWorkspace {
                       {left.frame, right.frame, left.frame, right.frame},
                       request);
     context.MatchWords(std::array<std::uint64_t, 9>{
-        tile, auxiliary_panel, pair_tile,
-        static_cast<std::uint64_t>(options.method),
+        tile, auxiliary_panel, pair_tile, as<std::uint64_t>(options.method),
         std::bit_cast<std::uint64_t>(options.absolute_cutoff),
         std::bit_cast<std::uint64_t>(options.relative_cutoff),
         std::bit_cast<std::uint64_t>(options.negative_absolute),
@@ -940,7 +939,7 @@ class AO2MODFDistributedWorkspace {
     GlobalArraySpec<2> relay_spec, raw_spec, result_spec;
     context.Validate([&] {
       const auto stripe =
-          ArrayMultiply(static_cast<std::size_t>(context.Size()), panel_width_);
+          ArrayMultiply(as<std::size_t>(context.Size()), panel_width_);
       relay_spec = {.shape = {columns_, stripe},
                     .tile_shape = {row_tile_, stripe}};
       raw_spec = {.shape = {auxiliary_, columns_},

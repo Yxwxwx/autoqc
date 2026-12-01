@@ -10,6 +10,7 @@
 #include <type_traits>
 
 #include "mcscf/orbital.hpp"
+#include "utils/cast.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/solver.hpp"
@@ -78,9 +79,9 @@ void MCSCFSuperCIBlocksInto(
   ArrayCheckScratch(scratch, metric, block, f, d1, d2, mean_density,
                     active_eri);
   ValidateCIColumns(active, {}, n);
-  ArrayRequire(static_cast<std::size_t>(
-                   std::ranges::count(orbital, MCSCFOrbital::kActive)) == a,
-               ArrayErrorCode::kLayout);
+  ArrayRequire(
+      as<std::size_t>(std::ranges::count(orbital, MCSCFOrbital::kActive)) == a,
+      ArrayErrorCode::kLayout);
   for (const auto p : active) {
     ArrayRequire(orbital[p] == MCSCFOrbital::kActive, ArrayErrorCode::kLayout);
   }
@@ -95,8 +96,7 @@ void MCSCFSuperCIBlocksInto(
   }
   constexpr double kFilling = spatial ? 2. : 1.;
   const auto index = [&](std::size_t p) {
-    return static_cast<std::size_t>(std::ranges::find(active, p) -
-                                    active.begin());
+    return as<std::size_t>(std::ranges::find(active, p) - active.begin());
   };
   const auto hole = [&](std::size_t p, std::size_t q) {
     return T(p == q ? kFilling : 0.) - d1.At({p, q});

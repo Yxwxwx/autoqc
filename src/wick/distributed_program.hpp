@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/einsum.hpp"
 #include "utils/ga.hpp"
 #include "utils/parallel.hpp"
@@ -281,11 +282,10 @@ class DistributedWickValueProgram {
 
   static constexpr T Coefficient(const auto& step) {
     if constexpr (std::is_floating_point_v<T>) {
-      return static_cast<T>(step.real);
+      return as<T>(step.real);
     } else {
       using Scalar = T::value_type;
-      return {static_cast<Scalar>(step.real),
-              static_cast<Scalar>(step.imaginary)};
+      return {as<Scalar>(step.real), as<Scalar>(step.imaginary)};
     }
   }
 
@@ -509,11 +509,10 @@ class DistributedWickValueProgram {
           }
           choice = std::min(
               choice,
-              std::tuple{delta,
-                         static_cast<double>(steady_load[rank]) -
-                             double(steady_load[old]),
-                         static_cast<double>(load[rank]) - double(load[old]),
-                         rank});
+              std::tuple{
+                  delta,
+                  as<double>(steady_load[rank]) - double(steady_load[old]),
+                  as<double>(load[rank]) - double(load[old]), rank});
         }
         const auto chosen = std::get<3>(choice);
         if (chosen != old) {
@@ -577,11 +576,9 @@ class DistributedWickValueProgram {
       return std::pair{group(dep), dep.tile};
     });
     const auto end = std::ranges::unique(dependencies).begin();
-    constexpr auto max_int =
-        static_cast<std::size_t>(std::numeric_limits<int>::max());
+    constexpr auto max_int = as<std::size_t>(std::numeric_limits<int>::max());
     constexpr auto max_extent =
-        static_cast<std::size_t>(std::numeric_limits<MPI_Aint>::max()) /
-        sizeof(T);
+        as<std::size_t>(std::numeric_limits<MPI_Aint>::max()) / sizeof(T);
     const auto limit = std::min({context_.Policy().transfer_bytes / sizeof(T),
                                  max_int / sizeof(T), max_extent});
     const auto max_displacement = std::min(max_int, max_extent - limit);
@@ -622,10 +619,10 @@ class DistributedWickValueProgram {
           }
           const auto take = std::min(tile.count - done, limit - count);
           if (blocks && adjacent) {
-            lengths[blocks - 1] += static_cast<int>(take);
+            lengths[blocks - 1] += as<int>(take);
           } else {
-            displacements[blocks] = static_cast<int>(offset - start);
-            lengths[blocks++] = static_cast<int>(take);
+            displacements[blocks] = as<int>(offset - start);
+            lengths[blocks++] = as<int>(take);
           }
           count += take;
           done += take;

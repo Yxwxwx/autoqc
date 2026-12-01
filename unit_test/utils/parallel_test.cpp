@@ -1,3 +1,5 @@
+#include "utils/cast.hpp"
+
 #if defined(AUTOQC_TEST_MPI)
 #include "utils/allocator.hpp"
 #if defined(AUTOQC_USE_MPI)
@@ -44,15 +46,15 @@ TEST(ParallelMpi, EntryChecksOperationDescriptorsAndMaximum) {
       EXPECT_EQ(error.Code(), expected);
     }
   };
-  const auto rank = static_cast<std::size_t>(context.Rank());
+  const auto rank = as<std::size_t>(context.Rank());
   rejects([&] { context.Require(rank != 0, ArrayErrorCode::kNumeric); },
           ArrayErrorCode::kNumeric);
   rejects([&] { (void)context.MaxCount(rank ? 0 : kMaxAllocation + 1); },
           ArrayErrorCode::kOverflow);
   constexpr auto base = std::min(std::uint64_t{kMaxAllocation} - 64,
                                  (std::uint64_t{1} << 53) + 1);
-  EXPECT_EQ(context.MaxCount(static_cast<std::size_t>(base) + rank),
-            static_cast<std::size_t>(base) + context.Size() - 1);
+  EXPECT_EQ(context.MaxCount(as<std::size_t>(base) + rank),
+            as<std::size_t>(base) + context.Size() - 1);
   std::array<std::uint64_t, 36> words{};
   context.MatchWords(words);
   if (context.Size() > 1) {
@@ -175,7 +177,7 @@ TEST(ParallelMpi, ExactZeroSumSkipsEmptyPayloadAndAgreesOnFallback) {
   constexpr T tiny(1e-24, -1e-24);
   context.SumExactZeros(values, scratch, true, [&] {
     values[5] = context.Rank() == 0 ? tiny : context.Rank() == 1 ? -tiny : T{};
-    values[7 + static_cast<std::size_t>(context.Rank())] = T(0., 1.);
+    values[7 + as<std::size_t>(context.Rank())] = T(0., 1.);
     if (context.Rank() == 0) {
       values[99] = tiny;
     }
@@ -183,11 +185,11 @@ TEST(ParallelMpi, ExactZeroSumSkipsEmptyPayloadAndAgreesOnFallback) {
   EXPECT_EQ(values[5], context.Size() == 1 ? tiny : T{});
   EXPECT_EQ(values[99], tiny);
   for (int rank = 0; rank < context.Size(); ++rank) {
-    EXPECT_EQ(values[7 + static_cast<std::size_t>(rank)], T(0., 1.));
+    EXPECT_EQ(values[7 + as<std::size_t>(rank)], T(0., 1.));
   }
   const auto sparse = context.Stats();
   EXPECT_EQ(sparse.sent_bytes - initial.sent_bytes,
-            6 * sizeof(T) * static_cast<std::size_t>(context.Size() - 1));
+            6 * sizeof(T) * as<std::size_t>(context.Size() - 1));
 
   EXPECT_THROW(
       context.SumExactZeros(values, scratch, true,
@@ -219,8 +221,8 @@ TEST(ParallelMpi, ExactZeroPanelSweepAgreesOnSupportAndTermination) {
   std::array<T, 64> workspace{};
   const std::span<T> values(storage), scratch(workspace);
   constexpr T tiny(1e-24, -1e-24);
-  const auto rank = static_cast<std::size_t>(context.Rank());
-  const auto size = static_cast<std::size_t>(context.Size());
+  const auto rank = as<std::size_t>(context.Rank());
+  const auto size = as<std::size_t>(context.Size());
   const auto run = [&](std::size_t fail_at) {
     auto step = 0UZ;
     context.SumExactZeroPreparedPanels<T>(
@@ -372,8 +374,8 @@ TEST(ParallelMpi, PreparedOwnerGatherChecksCoverageAndCoordinatesFailure) {
   policy.transfer_bytes = 4 * sizeof(T);
   ExecutionContext context(runtime, policy);
   constexpr auto kRanks = 8UZ;
-  const auto ranks = static_cast<std::size_t>(context.Size());
-  const auto rank = static_cast<std::size_t>(context.Rank());
+  const auto ranks = as<std::size_t>(context.Size());
+  const auto rank = as<std::size_t>(context.Rank());
   ArrayRequire(ranks <= kRanks, ArrayErrorCode::kTopology);
   std::array<std::uint64_t, kRanks * Panel::kMetadataWords> ownership{};
   std::array<int, kRanks * Panel::kLayoutWords> layout{};
@@ -387,7 +389,7 @@ TEST(ParallelMpi, PreparedOwnerGatherChecksCoverageAndCoordinatesFailure) {
   const auto begin = rank ? 3 * (rank - 1) : 0;
   const auto count = rank ? 3UZ : 0UZ;
   const auto expected = [](std::size_t index) {
-    return T(static_cast<double>(index + 1), -static_cast<double>(index + 3));
+    return T(as<double>(index + 1), -as<double>(index + 3));
   };
   std::size_t calls = 0;
   const auto success = [&]() -> std::optional<Panel> {
@@ -868,13 +870,12 @@ TEST(ParallelMpi, BoundedTypedBroadcastAndEmptyRanks) {
   const int root = context.Size() - 1;
   if (context.Rank() == root) {
     for (std::size_t i = 0; i < values.size(); ++i) {
-      values[i] = {static_cast<double>(i), -static_cast<double>(i)};
+      values[i] = {as<double>(i), -as<double>(i)};
     }
   }
   context.Broadcast(std::span<std::complex<double>>(values), root);
   for (std::size_t i = 0; i < values.size(); ++i) {
-    EXPECT_EQ(values[i], (std::complex<double>(static_cast<double>(i),
-                                               -static_cast<double>(i))));
+    EXPECT_EQ(values[i], (std::complex<double>(as<double>(i), -as<double>(i))));
   }
   EXPECT_EQ(context.Stats().messages, context.Size() > 1 ? 6 : 0);
   EXPECT_EQ(context.Stats().received_bytes,
@@ -1065,16 +1066,15 @@ static void CheckStartupBinding() {
       failures += syscall(SYS_getcpu, &actual, nullptr, nullptr) != 0;
       const int place = omp_get_place_num();
       const auto offset =
-          static_cast<std::size_t>(omp_get_thread_num()) * info.logical_cpus;
+          as<std::size_t>(omp_get_thread_num()) * info.logical_cpus;
       auto members = backing.Value().Span().subspan(offset, info.logical_cpus);
       const auto count = omp_get_place_num_procs(place);
-      if (place < 0 || count <= 0 || count > static_cast<int>(members.size())) {
+      if (place < 0 || count <= 0 || count > as<int>(members.size())) {
         ++failures;
       } else {
         omp_get_place_proc_ids(place, members.data());
-        failures +=
-            std::find(members.begin(), members.begin() + count,
-                      static_cast<int>(actual)) == members.begin() + count;
+        failures += std::find(members.begin(), members.begin() + count,
+                              as<int>(actual)) == members.begin() + count;
       }
     }
     ArrayRequire(failures == 0);

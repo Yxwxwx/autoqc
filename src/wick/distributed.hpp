@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/einsum.hpp"
 #include "utils/einsum_response.hpp"
 #include "utils/ga.hpp"
@@ -377,7 +378,7 @@ class DistributedWickEquationPlan {
         resource_(budget_.GetAllocator()) {
     constexpr auto header = 5UZ;
     std::array<std::uint64_t, header + 3 * Data::kBindings> words{
-        static_cast<std::uint64_t>(Operation::kPrepare), ArrayMpiTypeTag<T>(),
+        as<std::uint64_t>(Operation::kPrepare), ArrayMpiTypeTag<T>(),
         RecipeIdentity(), derivatives, std::to_underlying(bindings_)};
     context_.Validate([&] {
       ArrayRequire(bindings_ <= Bindings::kStructuralZeros,
@@ -728,7 +729,7 @@ class DistributedWickEquationPlan {
             local[a] = n % shape[a];
             n /= shape[a];
             at[a] += local[a];
-            offset += local[a] * static_cast<std::size_t>(output_strides_[a]);
+            offset += local[a] * as<std::size_t>(output_strides_[a]);
           }
           if (select_element(at)) {
             work.elements.push_back({local, offset});
@@ -1008,8 +1009,8 @@ class DistributedWickEquationPlan {
         mode == Evaluation::kJvp || mode == Evaluation::kVjpJvp;
     const auto bits = GlobalArrayScalarWords(seed);
     context_.MatchWords(std::array<std::uint64_t, 5>{
-        static_cast<std::uint64_t>(Operation::kValue), identity_,
-        static_cast<std::uint64_t>(mode), bits[0], bits[1]});
+        as<std::uint64_t>(Operation::kValue), identity_,
+        as<std::uint64_t>(mode), bits[0], bits[1]});
     if constexpr (mode == Evaluation::kVjpJvp) {
       context_.MatchWords(GlobalArrayScalarWords(seed_direction));
       CheckDirectionalPullback(*directions, *bars);
@@ -1035,8 +1036,8 @@ class DistributedWickEquationPlan {
       }
       RunState state{directions, cotangents, shared};
       state.direction_sources = direction_sources;
-      Evaluate<mode>({}, static_cast<std::size_t>(context_.Rank()),
-                     static_cast<std::size_t>(context_.Size()), state);
+      Evaluate<mode>({}, as<std::size_t>(context_.Rank()),
+                     as<std::size_t>(context_.Size()), state);
       if constexpr (reverse) {
         FlushCotangents(cotangents);
       }
@@ -1145,9 +1146,8 @@ class DistributedWickEquationPlan {
                            : local_seed ? Operation::kPackedSeed
                                         : Operation::kResidual;
     context_.MatchWords(std::array<std::uint64_t, 6>{
-        static_cast<std::uint64_t>(operation), identity_,
-        static_cast<std::uint64_t>(mode), output.Descriptor().Identity(),
-        output.IsConjugated(), accumulate});
+        as<std::uint64_t>(operation), identity_, as<std::uint64_t>(mode),
+        output.Descriptor().Identity(), output.IsConjugated(), accumulate});
     if constexpr (forward) {
       CheckBindings(*directions, direction_sources);
     }
@@ -1548,7 +1548,7 @@ class DistributedWickEquationPlan {
             if (free != term.free_labels.end()) {
               point.shape[i][axis] = 1;
               point.strides[i][free - term.free_labels.begin()] +=
-                  static_cast<std::size_t>(port.strides[axis]);
+                  as<std::size_t>(port.strides[axis]);
             }
           }
         }
@@ -1668,7 +1668,7 @@ class DistributedWickEquationPlan {
         for (std::size_t a = 0; a < port.rank; ++a) {
           const auto d = Data::binding_domains[axes_[port.binding] + a];
           port.shape[a] = domains_[d].width;
-          const auto id = static_cast<std::size_t>(port.labels[a]);
+          const auto id = as<std::size_t>(port.labels[a]);
           ArrayRequire(id < kLabels, ArrayErrorCode::kExpression);
           ArrayRequire(!assigned[id] || label_domains[id] == d,
                        ArrayErrorCode::kExpression);
@@ -1693,8 +1693,7 @@ class DistributedWickEquationPlan {
       }
       for (std::size_t a = 0; a < kRank; ++a) {
         const auto label = term.free_labels[a];
-        ArrayRequire(static_cast<std::size_t>(label) < kLabels &&
-                         assigned[label] &&
+        ArrayRequire(as<std::size_t>(label) < kLabels && assigned[label] &&
                          label_domains[label] == Data::output_domains[a],
                      ArrayErrorCode::kExpression);
         assigned[label] = false;
@@ -1848,7 +1847,7 @@ class DistributedWickEquationPlan {
           if (context_.Size() > 1 || source) {
             const auto reuse = std::ranges::find(cache, key);
             if (reuse != cache.end()) {
-              const auto peer = static_cast<std::size_t>(reuse - cache.begin());
+              const auto peer = as<std::size_t>(reuse - cache.begin());
               const auto values = Panel(first_panel + peer, port);
 #if defined(AUTOQC_USE_MPI)
               if (deferred) {
@@ -2013,10 +2012,10 @@ class DistributedWickEquationPlan {
       ArrayRequire(key[0] < target.bars->size(), ArrayErrorCode::kBounds);
       std::visit(
           [&](auto view) {
-            AddOwnedCotangent(target, view,
-                              {static_cast<std::size_t>(key[0]),
-                               static_cast<std::size_t>(key[1])},
-                              offset, values);
+            AddOwnedCotangent(
+                target, view,
+                {as<std::size_t>(key[0]), as<std::size_t>(key[1])}, offset,
+                values);
           },
           (*target.bars)[key[0]]);
     };
@@ -2200,7 +2199,7 @@ class DistributedWickEquationPlan {
                                      const EinsumPlan<T>& point,
                                      const EinsumPlan<T>& full) {
     // The small contractions give up the dense GEMM's batching and locality.
-    return 8 * static_cast<long double>(count) *
+    return 8 * as<long double>(count) *
                std::max<long double>(2, point.Operations()) >=
            full.Operations();
   }
@@ -2339,7 +2338,7 @@ class DistributedWickEquationPlan {
       const auto store = [&](const Selected& x) {
         std::size_t offset = 0;
         for (std::size_t a = 0; a < kRank; ++a) {
-          offset += x.local[a] * static_cast<std::size_t>(output_strides_[a]);
+          offset += x.local[a] * as<std::size_t>(output_strides_[a]);
         }
         output[offset] += x.seed;
       };
@@ -2495,8 +2494,7 @@ class DistributedWickEquationPlan {
                  .subspan(target.first, target.last - target.first)) {
           std::size_t source = 0;
           for (std::size_t a = 0; a < kRank; ++a) {
-            source +=
-                element.local[a] * static_cast<std::size_t>(strides[axes[a]]);
+            source += element.local[a] * as<std::size_t>(strides[axes[a]]);
           }
           element.value += coefficient * result[source];
         }
