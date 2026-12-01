@@ -31,7 +31,8 @@ namespace autoqc {
 //       rdm0 = <bra | ket>
 //       rdm1[p, q] = <bra | a†_p a_q | ket>
 //       packed_k[P, Q] = <bra | a†_{p_1}..a†_{p_k} a_{q_k}..a_{q_1} | ket>
-//       in strict colexicographic order [C(n_A, k), C(n_A, k)], ZERO dense n_A^8!
+//       in strict colexicographic order [C(n_A, k), C(n_A, k)], ZERO dense
+//       n_A^8!
 //   - Scalar (T = double):
 //       rdm0 = <bra | ket>
 //       rdm_k[p_1..p_k, q_1..q_k] = <bra | e_{p_1 q_1, ..., p_k q_k} | ket>
@@ -93,7 +94,8 @@ struct ICReferenceRDM {
   }
 
   // Bind RDM leaf slot in [0..4] to WickContractionInput<T, Rank> (using
-  // WickContractionInput::Packed for spinor 2..4 RDMs without dense expansion!).
+  // WickContractionInput::Packed for spinor 2..4 RDMs without dense
+  // expansion!).
   template <std::size_t Rank>
   WickContractionInput<T, Rank> BindRDMLeaf(std::size_t rank,
                                             IndexSpace active_space) const {
@@ -117,7 +119,8 @@ struct ICReferenceRDM {
       const auto n_c = WickCombinationCount(n_active, rank);
       const auto& buf = (rank == 2) ? rdm2 : (rank == 3) ? rdm3 : rdm4;
       std::array<IndexSpace, 8> sp{};
-      for (std::size_t k = 0; k < 2 * rank; ++k) sp[k] = active_space;
+      for (std::size_t k = 0; k < 2 * rank; ++k)
+        sp[k] = active_space;
       const std::array<std::size_t, 2> groups{rank, rank};
       const std::array<std::size_t, 2> sh{n_c, n_c};
       const std::array<std::ptrdiff_t, 2> st{static_cast<std::ptrdiff_t>(n_c),
@@ -155,8 +158,8 @@ struct ICReferenceRDM {
       for (std::size_t p = 0; p < n_active; ++p) {
         tr += rdm1.Span()[p * n_active + p];
       }
-      max_err = std::max(
-          max_err, std::abs(tr - static_cast<double>(n_act_elec) * rdm0));
+      max_err = std::max(max_err,
+                         std::abs(tr - static_cast<double>(n_act_elec) * rdm0));
     }
     if (max_rank >= 2 && n_active >= 2) {
       if constexpr (!kSpinor) {
@@ -164,9 +167,9 @@ struct ICReferenceRDM {
           for (std::size_t q = 0; q < n_active; ++q) {
             double acc = 0.0;
             for (std::size_t r = 0; r < n_active; ++r) {
-              acc += rdm2.Span()[((p * n_active + r) * n_active + q) *
-                                     n_active +
-                                 r];
+              acc +=
+                  rdm2.Span()[((p * n_active + r) * n_active + q) * n_active +
+                              r];
             }
             const double expected =
                 static_cast<double>(n_act_elec > 0 ? n_act_elec - 1 : 0) *
@@ -175,14 +178,16 @@ struct ICReferenceRDM {
           }
         }
       } else {
-        // Packed spinor 2-RDM trace: sum_{p<q} Gamma2[pq, pq] = C(N_A, 2) * Gamma0
+        // Packed spinor 2-RDM trace: sum_{p<q} Gamma2[pq, pq] = C(N_A, 2) *
+        // Gamma0
         const auto c2 = WickCombinationCount(n_active, 2);
         T tr2{};
         for (std::size_t pq = 0; pq < c2; ++pq) {
           tr2 += rdm2.Span()[pq * c2 + pq];
         }
         const double expected =
-            static_cast<double>(n_act_elec * (n_act_elec > 0 ? n_act_elec - 1 : 0)) /
+            static_cast<double>(n_act_elec *
+                                (n_act_elec > 0 ? n_act_elec - 1 : 0)) /
             2.0;
         max_err = std::max(max_err, std::abs(tr2 - expected * rdm0));
       }
@@ -246,8 +251,9 @@ struct ICReference {
     const NDArray<const T, 1> ket_arr(kvec, {ci_dim});
 
     if constexpr (kSpinor) {
-      ArrayRequire(CIDeterminantSpace::Dimension(n_active, n_act_elec) == ci_dim,
-                   ArrayErrorCode::kShape);
+      ArrayRequire(
+          CIDeterminantSpace::Dimension(n_active, n_act_elec) == ci_dim,
+          ArrayErrorCode::kShape);
       auto compute_k = [&]<std::size_t degree>(Buffer<T>& dst) {
         const auto c = WickCombinationCount(n_active, degree);
         dst = AllocateSolverBuffer<T>(allocator, c * c);
@@ -259,15 +265,20 @@ struct ICReference {
           std::fill(dst.Span().begin(), dst.Span().end(), T{});
         }
       };
-      if (max_rank >= 1) compute_k.template operator()<1>(out.rdm1);
-      if (max_rank >= 2) compute_k.template operator()<2>(out.rdm2);
-      if (max_rank >= 3) compute_k.template operator()<3>(out.rdm3);
-      if (max_rank >= 4) compute_k.template operator()<4>(out.rdm4);
+      if (max_rank >= 1)
+        compute_k.template operator()<1>(out.rdm1);
+      if (max_rank >= 2)
+        compute_k.template operator()<2>(out.rdm2);
+      if (max_rank >= 3)
+        compute_k.template operator()<3>(out.rdm3);
+      if (max_rank >= 4)
+        compute_k.template operator()<4>(out.rdm4);
     } else {
-      ArrayRequire(CIDeterminantSpace::Dimension(n_active, n_act_alpha) *
-                           CIDeterminantSpace::Dimension(n_active, n_act_beta) ==
-                       ci_dim,
-                   ArrayErrorCode::kShape);
+      ArrayRequire(
+          CIDeterminantSpace::Dimension(n_active, n_act_alpha) *
+                  CIDeterminantSpace::Dimension(n_active, n_act_beta) ==
+              ci_dim,
+          ArrayErrorCode::kShape);
       CISpinFreeRDMOutputs<double> targets{};
       if (max_rank >= 1) {
         out.rdm1 = AllocateSolverBuffer<double>(allocator, n_active * n_active);
@@ -306,10 +317,14 @@ struct ICReference {
           n_active, n_act_alpha, n_act_beta, bra_arr, ket_arr, allocator,
           context, 0, targets, max_rank);
       if (mpi) {
-        if (max_rank >= 1 && out.rdm1.Size()) context->Broadcast(out.rdm1.Span(), 0);
-        if (max_rank >= 2 && out.rdm2.Size()) context->Broadcast(out.rdm2.Span(), 0);
-        if (max_rank >= 3 && out.rdm3.Size()) context->Broadcast(out.rdm3.Span(), 0);
-        if (max_rank >= 4 && out.rdm4.Size()) context->Broadcast(out.rdm4.Span(), 0);
+        if (max_rank >= 1 && out.rdm1.Size())
+          context->Broadcast(out.rdm1.Span(), 0);
+        if (max_rank >= 2 && out.rdm2.Size())
+          context->Broadcast(out.rdm2.Span(), 0);
+        if (max_rank >= 3 && out.rdm3.Size())
+          context->Broadcast(out.rdm3.Span(), 0);
+        if (max_rank >= 4 && out.rdm4.Size())
+          context->Broadcast(out.rdm4.Span(), 0);
       }
     }
     return out;
@@ -325,11 +340,11 @@ struct ICReference {
     sa_rdm1 = AllocateSolverBuffer<T>(allocator, n_active * n_active);
     std::fill(sa_rdm1.Span().begin(), sa_rdm1.Span().end(), T{});
 
-    const auto f_aa = ints.OneBodyBlock(MROrbitalDomain::kActive,
-                                        MROrbitalDomain::kActive);
-    const auto g_aa = ints.ERIBlock(
-        MROrbitalDomain::kActive, MROrbitalDomain::kActive,
-        MROrbitalDomain::kActive, MROrbitalDomain::kActive);
+    const auto f_aa =
+        ints.OneBodyBlock(MROrbitalDomain::kActive, MROrbitalDomain::kActive);
+    const auto g_aa =
+        ints.ERIBlock(MROrbitalDomain::kActive, MROrbitalDomain::kActive,
+                      MROrbitalDomain::kActive, MROrbitalDomain::kActive);
 
     for (std::size_t b = 0; b < n_states; ++b) {
       for (std::size_t a = b; a < n_states; ++a) {
@@ -450,7 +465,8 @@ struct ICReference {
   }
 
   // Construct directly from an AutoQC MCSCFResult<targets, T> (expanding
-  // Kramers doublets into both physical states when root.level.multiplicity==2).
+  // Kramers doublets into both physical states when
+  // root.level.multiplicity==2).
   template <std::size_t targets>
   static ICReference FromMCSCF(const MCSCFResult<targets, T>& result,
                                const ICMOIntegrals<T>& ints,
@@ -477,15 +493,15 @@ struct ICReference {
     }
     ref.n_states = total_states;
     ref.sa_weights = AllocateSolverBuffer<double>(allocator, total_states);
-    ref.ci_vectors = AllocateSolverBuffer<T>(allocator, total_states * ref.ci_dim);
+    ref.ci_vectors =
+        AllocateSolverBuffer<T>(allocator, total_states * ref.ci_dim);
 
     if constexpr (!kSpinor) {
       // Infer (n_act_alpha, n_act_beta) from twice_spin of root 0 (all states
       // in a single-sector scalar MCSCF share Sz = S).
       const std::size_t two_s =
           result.roots[0].level.target.twice_spin.value_or(0);
-      ArrayRequire(ref.n_act_elec >= two_s &&
-                       (ref.n_act_elec - two_s) % 2 == 0,
+      ArrayRequire(ref.n_act_elec >= two_s && (ref.n_act_elec - two_s) % 2 == 0,
                    ArrayErrorCode::kLayout);
       ref.n_act_alpha = (ref.n_act_elec + two_s) / 2;
       ref.n_act_beta = (ref.n_act_elec - two_s) / 2;
@@ -531,22 +547,22 @@ struct ICReference {
         const auto src = result.coefficients[t].Span();
         ArrayRequire(src.size() == ref.ci_dim, ArrayErrorCode::kShape);
         ref.sa_weights.Span()[out_idx] = w_each;
-        std::ranges::copy(
-            src,
-            ref.ci_vectors.Span()
-                .subspan(out_idx * ref.ci_dim, ref.ci_dim)
-                .begin());
+        std::ranges::copy(src, ref.ci_vectors.Span()
+                                   .subspan(out_idx * ref.ci_dim, ref.ci_dim)
+                                   .begin());
         ++out_idx;
         if (mult == 2) {
           ArrayRequire(has_kramers, ArrayErrorCode::kLayout);
           ref.sa_weights.Span()[out_idx] = w_each;
-          auto dst = ref.ci_vectors.Span().subspan(out_idx * ref.ci_dim,
-                                                   ref.ci_dim);
+          auto dst =
+              ref.ci_vectors.Span().subspan(out_idx * ref.ci_dim, ref.ci_dim);
           std::fill(dst.begin(), dst.end(), T{});
-          // Apply antiunitary Kramers operator K via exact monomial exterior map.
+          // Apply antiunitary Kramers operator K via exact monomial exterior
+          // map.
           for (std::size_t idx = 0; idx < ref.ci_dim; ++idx) {
             const T val = src[idx];
-            if (val == T{}) continue;
+            if (val == T{})
+              continue;
             sp.UnrankInto(idx, bits_a.Span());
             const unsigned phase = CIDeterminantSpace::TransformOccupationInto(
                 bits_a.Span(), bits_b.Span(), partners.Span(), phases.Span());

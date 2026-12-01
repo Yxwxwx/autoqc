@@ -71,77 +71,123 @@ struct ICChannelDesc {
 
 inline constexpr std::array<ICChannelDesc, kICSpinorChannelCount>
     kICSpinorChannels{{
-        {ICSector::kCCVV, "ccvv", 4,
+        {ICSector::kCCVV,
+         "ccvv",
+         4,
          {MROrbitalDomain::kInactive, MROrbitalDomain::kInactive,
           MROrbitalDomain::kExternal, MROrbitalDomain::kExternal}},
-        {ICSector::kCAVV, "cavv", 4,
+        {ICSector::kCAVV,
+         "cavv",
+         4,
          {MROrbitalDomain::kInactive, MROrbitalDomain::kActive,
           MROrbitalDomain::kExternal, MROrbitalDomain::kExternal}},
-        {ICSector::kCCAV, "ccav", 4,
+        {ICSector::kCCAV,
+         "ccav",
+         4,
          {MROrbitalDomain::kInactive, MROrbitalDomain::kInactive,
           MROrbitalDomain::kActive, MROrbitalDomain::kExternal}},
-        {ICSector::kAAVV, "aavv", 4,
+        {ICSector::kAAVV,
+         "aavv",
+         4,
          {MROrbitalDomain::kActive, MROrbitalDomain::kActive,
           MROrbitalDomain::kExternal, MROrbitalDomain::kExternal}},
-        {ICSector::kCCAA, "ccaa", 4,
+        {ICSector::kCCAA,
+         "ccaa",
+         4,
          {MROrbitalDomain::kInactive, MROrbitalDomain::kInactive,
           MROrbitalDomain::kActive, MROrbitalDomain::kActive}},
-        {ICSector::kCAAV, "caav1", 2,
+        {ICSector::kCAAV,
+         "caav1",
+         2,
          {MROrbitalDomain::kInactive, MROrbitalDomain::kExternal,
           MROrbitalDomain::kInactive, MROrbitalDomain::kInactive}},
-        {ICSector::kCAAV, "caav2", 4,
+        {ICSector::kCAAV,
+         "caav2",
+         4,
          {MROrbitalDomain::kInactive, MROrbitalDomain::kActive,
           MROrbitalDomain::kActive, MROrbitalDomain::kExternal}},
-        {ICSector::kAAAV, "aaav1", 2,
+        {ICSector::kAAAV,
+         "aaav1",
+         2,
          {MROrbitalDomain::kActive, MROrbitalDomain::kExternal,
           MROrbitalDomain::kInactive, MROrbitalDomain::kInactive}},
-        {ICSector::kAAAV, "aaav2", 4,
+        {ICSector::kAAAV,
+         "aaav2",
+         4,
          {MROrbitalDomain::kActive, MROrbitalDomain::kActive,
           MROrbitalDomain::kActive, MROrbitalDomain::kExternal}},
-        {ICSector::kCAAA, "caaa1", 2,
+        {ICSector::kCAAA,
+         "caaa1",
+         2,
          {MROrbitalDomain::kInactive, MROrbitalDomain::kActive,
           MROrbitalDomain::kInactive, MROrbitalDomain::kInactive}},
-        {ICSector::kCAAA, "caaa2", 4,
+        {ICSector::kCAAA,
+         "caaa2",
+         4,
          {MROrbitalDomain::kInactive, MROrbitalDomain::kActive,
           MROrbitalDomain::kActive, MROrbitalDomain::kActive}},
     }};
 
 inline constexpr std::array<ICChannelDesc, kICScalarChannelCount>
     kICScalarChannels{{
-        {ICSector::kCCVV, "ccvv", 4,
+        {ICSector::kCCVV,
+         "ccvv",
+         4,
          {MROrbitalDomain::kInactive, MROrbitalDomain::kInactive,
           MROrbitalDomain::kExternal, MROrbitalDomain::kExternal}},
-        {ICSector::kCAVV, "cavv", 4,
+        {ICSector::kCAVV,
+         "cavv",
+         4,
          {MROrbitalDomain::kInactive, MROrbitalDomain::kActive,
           MROrbitalDomain::kExternal, MROrbitalDomain::kExternal}},
-        {ICSector::kCCAV, "ccav", 4,
+        {ICSector::kCCAV,
+         "ccav",
+         4,
          {MROrbitalDomain::kInactive, MROrbitalDomain::kInactive,
           MROrbitalDomain::kActive, MROrbitalDomain::kExternal}},
-        {ICSector::kAAVV, "aavv", 4,
+        {ICSector::kAAVV,
+         "aavv",
+         4,
          {MROrbitalDomain::kActive, MROrbitalDomain::kActive,
           MROrbitalDomain::kExternal, MROrbitalDomain::kExternal}},
-        {ICSector::kCCAA, "ccaa", 4,
+        {ICSector::kCCAA,
+         "ccaa",
+         4,
          {MROrbitalDomain::kInactive, MROrbitalDomain::kInactive,
           MROrbitalDomain::kActive, MROrbitalDomain::kActive}},
-        {ICSector::kCAAV, "caav0", 2,
+        {ICSector::kCAAV,
+         "caav0",
+         2,
          {MROrbitalDomain::kInactive, MROrbitalDomain::kExternal,
           MROrbitalDomain::kInactive, MROrbitalDomain::kInactive}},
-        {ICSector::kCAAV, "caav1", 4,
+        {ICSector::kCAAV,
+         "caav1",
+         4,
          {MROrbitalDomain::kInactive, MROrbitalDomain::kActive,
           MROrbitalDomain::kActive, MROrbitalDomain::kExternal}},
-        {ICSector::kCAAV, "caav2", 4,
+        {ICSector::kCAAV,
+         "caav2",
+         4,
          {MROrbitalDomain::kInactive, MROrbitalDomain::kActive,
           MROrbitalDomain::kActive, MROrbitalDomain::kExternal}},
-        {ICSector::kAAAV, "aaav1", 2,
+        {ICSector::kAAAV,
+         "aaav1",
+         2,
          {MROrbitalDomain::kActive, MROrbitalDomain::kExternal,
           MROrbitalDomain::kInactive, MROrbitalDomain::kInactive}},
-        {ICSector::kAAAV, "aaav2", 4,
+        {ICSector::kAAAV,
+         "aaav2",
+         4,
          {MROrbitalDomain::kActive, MROrbitalDomain::kActive,
           MROrbitalDomain::kActive, MROrbitalDomain::kExternal}},
-        {ICSector::kCAAA, "caaa1", 2,
+        {ICSector::kCAAA,
+         "caaa1",
+         2,
          {MROrbitalDomain::kInactive, MROrbitalDomain::kActive,
           MROrbitalDomain::kInactive, MROrbitalDomain::kInactive}},
-        {ICSector::kCAAA, "caaa2", 4,
+        {ICSector::kCAAA,
+         "caaa2",
+         4,
          {MROrbitalDomain::kInactive, MROrbitalDomain::kActive,
           MROrbitalDomain::kActive, MROrbitalDomain::kActive}},
     }};
@@ -318,8 +364,10 @@ inline void MRSpinorNormalOrderInactive(MRSpinorTerm& term) {
 }
 
 // Build spinor H - E_closed normal-ordered wrt closed inactive core I:
-//   sum_{p,q} f_core[p,q] :a†_p a_q:_I + 1/4 sum_{p,q,r,s} v[p,q,r,s] :a†_p a†_q a_s a_r:_I
-// Domain filters allow selecting active-only H_act, omitting H_act, or omitting EEEE.
+//   sum_{p,q} f_core[p,q] :a†_p a_q:_I + 1/4 sum_{p,q,r,s} v[p,q,r,s] :a†_p
+//   a†_q a_s a_r:_I
+// Domain filters allow selecting active-only H_act, omitting H_act, or omitting
+// EEEE.
 template <class Pred1, class Pred2>
 inline MRSpinorExpression MRMakeSpinorHamiltonian(
     bool use_fock_tensor, Pred1&& allow1, Pred2&& allow2,
@@ -329,7 +377,8 @@ inline MRSpinorExpression MRMakeSpinorHamiltonian(
                            MROrbitalDomain::kExternal};
   for (auto d0 : domains) {
     for (auto d1 : domains) {
-      if (!allow1(d0, d1)) continue;
+      if (!allow1(d0, d1))
+        continue;
       const auto p = MRMakeIndex(500, d0);
       const auto q = MRMakeIndex(501, d1);
       MRSpinorTerm t(resource);
@@ -349,7 +398,8 @@ inline MRSpinorExpression MRMakeSpinorHamiltonian(
     for (auto d1 : domains) {
       for (auto d2 : domains) {
         for (auto d3 : domains) {
-          if (!allow2(d0, d1, d2, d3)) continue;
+          if (!allow2(d0, d1, d2, d3))
+            continue;
           const auto p = MRMakeIndex(510, d0);
           const auto q = MRMakeIndex(511, d1);
           const auto r = MRMakeIndex(512, d2);
@@ -374,14 +424,16 @@ inline MRSpinorExpression MRMakeSpinorHamiltonian(
   return expr;
 }
 
-// Build spin-free H - E_closed normal-ordered wrt doubly-occupied inactive core I:
+// Build spin-free H - E_closed normal-ordered wrt doubly-occupied inactive core
+// I:
 //   sum_{p,q} f_core[p,q] :E_{pq}:_I + 1/2 sum_{p,q,r,s} (pq|rs) :e_{pq,rs}:_I
 // using exact unitary-group identities:
 //   :E_{pq}:_I = E_{pq} - 2 delta_{p,q in I}
 //   :e_{pq,rs}:_I = E_{pq} E_{rs} - delta_{qr} E_{ps}
 //                   - 2 delta_{p,q in I} E_{rs} - 2 delta_{r,s in I} E_{pq}
 //                   + delta_{p,s in I} E_{rq} + delta_{r,q in I} E_{ps}
-//                   + (4 delta_{p,q in I} delta_{r,s in I} - 2 delta_{p,s in I} delta_{r,q in I}).
+//                   + (4 delta_{p,q in I} delta_{r,s in I} - 2 delta_{p,s in I}
+//                   delta_{r,q in I}).
 template <class Pred1, class Pred2>
 inline MRSpinFreeExpression MRMakeSpinFreeHamiltonian(
     bool use_fock_tensor, Pred1&& allow1, Pred2&& allow2,
@@ -391,7 +443,8 @@ inline MRSpinFreeExpression MRMakeSpinFreeHamiltonian(
                            MROrbitalDomain::kExternal};
   for (auto d0 : domains) {
     for (auto d1 : domains) {
-      if (!allow1(d0, d1)) continue;
+      if (!allow1(d0, d1))
+        continue;
       const auto p = MRMakeIndex(500, d0);
       const auto q = MRMakeIndex(501, d1);
       const std::array axes{p, q};
@@ -423,7 +476,8 @@ inline MRSpinFreeExpression MRMakeSpinFreeHamiltonian(
     for (auto d1 : domains) {
       for (auto d2 : domains) {
         for (auto d3 : domains) {
-          if (!allow2(d0, d1, d2, d3)) continue;
+          if (!allow2(d0, d1, d2, d3))
+            continue;
           const auto p = MRMakeIndex(510, d0);
           const auto q = MRMakeIndex(511, d1);
           const auto r = MRMakeIndex(512, d2);
@@ -456,16 +510,22 @@ inline MRSpinFreeExpression MRMakeSpinFreeHamiltonian(
           const bool rq_i = (d2 == MROrbitalDomain::kInactive &&
                              d1 == MROrbitalDomain::kInactive);
           // -2 * 1/2 delta_{p,q in I} E_{rs} = -1 delta_{pq} E_{rs}
-          if (pq_i) add_term(WickRational{-1, 1}, {{r, s}}, {{p, q}});
+          if (pq_i)
+            add_term(WickRational{-1, 1}, {{r, s}}, {{p, q}});
           // -2 * 1/2 delta_{r,s in I} E_{pq} = -1 delta_{rs} E_{pq}
-          if (rs_i) add_term(WickRational{-1, 1}, {{p, q}}, {{r, s}});
+          if (rs_i)
+            add_term(WickRational{-1, 1}, {{p, q}}, {{r, s}});
           // +1/2 delta_{p,s in I} E_{rq}
-          if (ps_i) add_term(WickRational{1, 2}, {{r, q}}, {{p, s}});
+          if (ps_i)
+            add_term(WickRational{1, 2}, {{r, q}}, {{p, s}});
           // +1/2 delta_{r,q in I} E_{ps}
-          if (rq_i) add_term(WickRational{1, 2}, {{p, s}}, {{r, q}});
+          if (rq_i)
+            add_term(WickRational{1, 2}, {{p, s}}, {{r, q}});
           // +1/2 * (4 delta_{pq} delta_{rs} - 2 delta_{ps} delta_{rq})
-          if (pq_i && rs_i) add_term(WickRational{2, 1}, {}, {{p, q}, {r, s}});
-          if (ps_i && rq_i) add_term(WickRational{-1, 1}, {}, {{p, s}, {r, q}});
+          if (pq_i && rs_i)
+            add_term(WickRational{2, 1}, {}, {{p, q}, {r, s}});
+          if (ps_i && rq_i)
+            add_term(WickRational{-1, 1}, {}, {{p, s}, {r, q}});
         }
       }
     }
@@ -571,28 +631,29 @@ inline MRSpinFreeTerm MRScalarChannelOp(std::size_t channel,
 }
 
 // ============================================================================
-// 3. Active-Only Metric (M_act), Dyall Commutator (K_act), and Active Fock (F_act)
+// 3. Active-Only Metric (M_act), Dyall Commutator (K_act), and Active Fock
+// (F_act)
 // ============================================================================
 
 enum class ICActiveKernelKind : std::uint8_t {
-  kMetric = 0,       // <B | O† O | A>
-  kDyall = 1,        // <B | O† [H_act, O] | A>
-  kActiveFock = 2,   // <B | O† F_AA O | A>
+  kMetric = 0,      // <B | O† O | A>
+  kDyall = 1,       // <B | O† [H_act, O] | A>
+  kActiveFock = 2,  // <B | O† F_AA O | A>
 };
 
 // Build fixed spectator spinor operator for sector + component using active
 // indices `act` and fixed distinct spectators i0, j0, r0, s0.
-inline MRSpinorExpression MRSpinorActiveOp(ICSector sector, std::size_t comp,
-                                           std::span<const WickIndex> act,
-                                           std::pmr::memory_resource* resource) {
-  const auto i0 = MRMakeIndex(kMRFixedSpectatorLabelBase + 0,
-                              MROrbitalDomain::kInactive);
-  const auto j0 = MRMakeIndex(kMRFixedSpectatorLabelBase + 1,
-                              MROrbitalDomain::kInactive);
-  const auto r0 = MRMakeIndex(kMRFixedSpectatorLabelBase + 10,
-                              MROrbitalDomain::kExternal);
-  const auto s0 = MRMakeIndex(kMRFixedSpectatorLabelBase + 11,
-                              MROrbitalDomain::kExternal);
+inline MRSpinorExpression MRSpinorActiveOp(
+    ICSector sector, std::size_t comp, std::span<const WickIndex> act,
+    std::pmr::memory_resource* resource) {
+  const auto i0 =
+      MRMakeIndex(kMRFixedSpectatorLabelBase + 0, MROrbitalDomain::kInactive);
+  const auto j0 =
+      MRMakeIndex(kMRFixedSpectatorLabelBase + 1, MROrbitalDomain::kInactive);
+  const auto r0 =
+      MRMakeIndex(kMRFixedSpectatorLabelBase + 10, MROrbitalDomain::kExternal);
+  const auto s0 =
+      MRMakeIndex(kMRFixedSpectatorLabelBase + 11, MROrbitalDomain::kExternal);
   MRSpinorExpression expr(resource);
   switch (sector) {
     case ICSector::kCCVV: {
@@ -660,12 +721,12 @@ inline MRSpinorExpression MRSpinorActiveOp(ICSector sector, std::size_t comp,
 inline std::pair<MRSpinFreeExpression, WickRational> MRScalarActiveOp(
     ICScalarFamily family, std::size_t comp, std::span<const WickIndex> act,
     bool equal_i, bool equal_r, std::pmr::memory_resource* resource) {
-  const auto i0 = MRMakeIndex(kMRFixedSpectatorLabelBase + 0,
-                              MROrbitalDomain::kInactive);
+  const auto i0 =
+      MRMakeIndex(kMRFixedSpectatorLabelBase + 0, MROrbitalDomain::kInactive);
   const auto j0 = MRMakeIndex(kMRFixedSpectatorLabelBase + (equal_i ? 0 : 1),
                               MROrbitalDomain::kInactive);
-  const auto r0 = MRMakeIndex(kMRFixedSpectatorLabelBase + 10,
-                              MROrbitalDomain::kExternal);
+  const auto r0 =
+      MRMakeIndex(kMRFixedSpectatorLabelBase + 10, MROrbitalDomain::kExternal);
   const auto s0 = MRMakeIndex(kMRFixedSpectatorLabelBase + (equal_r ? 10 : 11),
                               MROrbitalDomain::kExternal);
   MRSpinFreeExpression expr(resource);
@@ -673,7 +734,8 @@ inline std::pair<MRSpinFreeExpression, WickRational> MRScalarActiveOp(
                             std::array<WickIndex, 4> b, int sign) {
     expr.push_back(MRScalarChannelOp(ch, a, resource));
     auto t2 = MRScalarChannelOp(ch, b, resource);
-    if (sign < 0) t2.coefficient = -t2.coefficient;
+    if (sign < 0)
+      t2.coefficient = -t2.coefficient;
     expr.push_back(std::move(t2));
   };
   const WickRational plus_scale_sq_i{1, equal_i ? 8 : 4};
@@ -790,10 +852,11 @@ inline std::pmr::vector<TensorEquation> MakeICSpinorActiveEquations(
     const auto ket_act =
         std::span<const WickIndex>(out_axes).last(desc.ket_arity);
 
-    auto bra_raw = MRSpinorActiveOp(desc.sector, desc.bra_comp, bra_act,
-                                    resource);
+    auto bra_raw =
+        MRSpinorActiveOp(desc.sector, desc.bra_comp, bra_act, resource);
     MRSpinorExpression bra(resource);
-    for (const auto& t : bra_raw) bra.push_back(t.Adjoint(resource));
+    for (const auto& t : bra_raw)
+      bra.push_back(t.Adjoint(resource));
     auto ket = MRSpinorActiveOp(desc.sector, desc.ket_comp, ket_act, resource);
 
     MRSpinorExpression full(resource);
@@ -806,8 +869,8 @@ inline std::pmr::vector<TensorEquation> MakeICSpinorActiveEquations(
       auto mid_ket = MRSpinorMultiply(op_mid, ket, out_axes, resource);
       full = MRSpinorMultiply(bra, mid_ket, out_axes, resource);
     }
-    auto eq = MRSpinorExpectationToEquation(full, {MROutputTensor(blk), out_axes},
-                                            resource);
+    auto eq = MRSpinorExpectationToEquation(
+        full, {MROutputTensor(blk), out_axes}, resource);
     ArrayRequire(MRMaxRDMRank(eq) <= 4, ArrayErrorCode::kExpression);
     equations.push_back(std::move(eq));
   }
@@ -858,14 +921,13 @@ inline std::pmr::vector<TensorEquation> MakeICScalarActiveEquations(
     const auto ket_act =
         std::span<const WickIndex>(out_axes).last(desc.ket_arity);
 
-    auto [bra_raw, scale_sq] = MRScalarActiveOp(desc.family, desc.bra_comp,
-                                                bra_act, equal_i, equal_r,
-                                                resource);
+    auto [bra_raw, scale_sq] = MRScalarActiveOp(
+        desc.family, desc.bra_comp, bra_act, equal_i, equal_r, resource);
     MRSpinFreeExpression bra(resource);
-    for (const auto& t : bra_raw) bra.push_back(t.Adjoint(resource));
-    auto [ket, scale_sq_k] = MRScalarActiveOp(desc.family, desc.ket_comp,
-                                              ket_act, equal_i, equal_r,
-                                              resource);
+    for (const auto& t : bra_raw)
+      bra.push_back(t.Adjoint(resource));
+    auto [ket, scale_sq_k] = MRScalarActiveOp(
+        desc.family, desc.ket_comp, ket_act, equal_i, equal_r, resource);
     ArrayRequire(scale_sq == scale_sq_k, ArrayErrorCode::kExpression);
 
     MRSpinFreeExpression full(resource);
@@ -896,8 +958,8 @@ inline std::pmr::vector<TensorEquation> MakeICScalarActiveEquations(
         ArrayRequire(eq.Terms().size() == alt.Terms().size(),
                      ArrayErrorCode::kExpression);
         for (const auto& a : eq.Terms()) {
-          const bool found = std::ranges::any_of(
-              alt.Terms(), [&](const auto& b) {
+          const bool found =
+              std::ranges::any_of(alt.Terms(), [&](const auto& b) {
                 return a.SameForm(b) && a.Coefficient() == b.Coefficient();
               });
           ArrayRequire(found, ArrayErrorCode::kExpression);
@@ -961,8 +1023,8 @@ inline std::pmr::vector<TensorEquation> MakeICSpinorRHSEquations(
     bra.push_back(MRSpinorChannelOp(ch, out_axes, resource).Adjoint(resource));
     // O_ch† |Psi_A> == 0 identically -> O_ch† H |Psi_A> == [O_ch†, H] |Psi_A>.
     auto comm = MRSpinorCommutator(bra, ham, out_axes, resource);
-    auto eq = MRSpinorExpectationToEquation(comm, {MROutputTensor(ch), out_axes},
-                                            resource);
+    auto eq = MRSpinorExpectationToEquation(
+        comm, {MROutputTensor(ch), out_axes}, resource);
     ArrayRequire(MRMaxRDMRank(eq) <= 3, ArrayErrorCode::kExpression);
     equations.push_back(std::move(eq));
   }
@@ -981,7 +1043,8 @@ inline std::pmr::vector<TensorEquation> MakeICScalarRHSEquations(
       },
       [](MROrbitalDomain d0, MROrbitalDomain d1, MROrbitalDomain d2,
          MROrbitalDomain d3) {
-        // In chemists' (d0 d1 | d2 d3), creators are (d0, d2) and annihilators are (d1, d3).
+        // In chemists' (d0 d1 | d2 d3), creators are (d0, d2) and annihilators
+        // are (d1, d3).
         const auto c_i = int(d0 == MROrbitalDomain::kInactive) +
                          int(d2 == MROrbitalDomain::kInactive);
         const auto d_i = int(d1 == MROrbitalDomain::kInactive) +
@@ -1014,15 +1077,15 @@ inline std::pmr::vector<TensorEquation> MakeICScalarRHSEquations(
 }
 
 // ============================================================================
-// 5. Matrix-Free CASPT2 Off-Diagonal Full-Fock Action (all 26 cross-class pairs)
+// 5. Matrix-Free CASPT2 Off-Diagonal Full-Fock Action (all 26 cross-class
+// pairs)
 // ============================================================================
 
 inline std::pmr::vector<TensorEquation> MakeICSpinorCASPT2OffDiagEquations(
     std::pmr::memory_resource* resource) {
   // Only off-diagonal Fock blocks (d0 != d1) couple distinct external sectors.
   auto f_off = MRMakeSpinorHamiltonian(
-      true,
-      [](MROrbitalDomain d0, MROrbitalDomain d1) { return d0 != d1; },
+      true, [](MROrbitalDomain d0, MROrbitalDomain d1) { return d0 != d1; },
       [](MROrbitalDomain, MROrbitalDomain, MROrbitalDomain, MROrbitalDomain) {
         return false;
       },
@@ -1044,11 +1107,13 @@ inline std::pmr::vector<TensorEquation> MakeICSpinorCASPT2OffDiagEquations(
     const auto db = ICSectorDeltaParticles(bdesc.sector);
     for (std::size_t ket_ch = 0; ket_ch < kICSpinorChannelCount; ++ket_ch) {
       const auto& kdesc = kICSpinorChannels[ket_ch];
-      if (kdesc.sector == bdesc.sector) continue;
+      if (kdesc.sector == bdesc.sector)
+        continue;
       const auto dk = ICSectorDeltaParticles(kdesc.sector);
       const int l1 = std::abs(db[0] - dk[0]) + std::abs(db[1] - dk[1]) +
                      std::abs(db[2] - dk[2]);
-      if (l1 != 2) continue;  // 1-body F_off changes exactly 2 particle counts.
+      if (l1 != 2)
+        continue;  // 1-body F_off changes exactly 2 particle counts.
 
       std::pmr::vector<WickIndex> ket_axes(resource);
       for (std::size_t k = 0; k < kdesc.arity; ++k) {
@@ -1063,7 +1128,8 @@ inline std::pmr::vector<TensorEquation> MakeICSpinorCASPT2OffDiagEquations(
 
       auto mid = MRSpinorMultiply(f_off, ket, out_axes, resource);
       auto prod = MRSpinorMultiply(bra, mid, out_axes, resource);
-      for (auto& t : prod) total.push_back(std::move(t));
+      for (auto& t : prod)
+        total.push_back(std::move(t));
     }
     auto eq = MRSpinorExpectationToEquation(
         total, {MROutputTensor(bra_ch), out_axes}, resource);
@@ -1076,8 +1142,7 @@ inline std::pmr::vector<TensorEquation> MakeICSpinorCASPT2OffDiagEquations(
 inline std::pmr::vector<TensorEquation> MakeICScalarCASPT2OffDiagEquations(
     std::pmr::memory_resource* resource) {
   auto f_off = MRMakeSpinFreeHamiltonian(
-      true,
-      [](MROrbitalDomain d0, MROrbitalDomain d1) { return d0 != d1; },
+      true, [](MROrbitalDomain d0, MROrbitalDomain d1) { return d0 != d1; },
       [](MROrbitalDomain, MROrbitalDomain, MROrbitalDomain, MROrbitalDomain) {
         return false;
       },
@@ -1099,11 +1164,13 @@ inline std::pmr::vector<TensorEquation> MakeICScalarCASPT2OffDiagEquations(
     const auto db = ICSectorDeltaParticles(bdesc.sector);
     for (std::size_t ket_ch = 0; ket_ch < kICScalarChannelCount; ++ket_ch) {
       const auto& kdesc = kICScalarChannels[ket_ch];
-      if (kdesc.sector == bdesc.sector) continue;
+      if (kdesc.sector == bdesc.sector)
+        continue;
       const auto dk = ICSectorDeltaParticles(kdesc.sector);
       const int l1 = std::abs(db[0] - dk[0]) + std::abs(db[1] - dk[1]) +
                      std::abs(db[2] - dk[2]);
-      if (l1 != 2) continue;
+      if (l1 != 2)
+        continue;
 
       std::pmr::vector<WickIndex> ket_axes(resource);
       for (std::size_t k = 0; k < kdesc.arity; ++k) {
@@ -1118,7 +1185,8 @@ inline std::pmr::vector<TensorEquation> MakeICScalarCASPT2OffDiagEquations(
 
       auto mid = MRSpinFreeMultiply(f_off, ket, out_axes, resource);
       auto prod = MRSpinFreeMultiply(bra, mid, out_axes, resource);
-      for (auto& t : prod) total.push_back(std::move(t));
+      for (auto& t : prod)
+        total.push_back(std::move(t));
     }
     auto eq = MRSpinFreeExpectationToEquation(
         total, {MROutputTensor(bra_ch), out_axes}, resource);
@@ -1179,7 +1247,8 @@ inline std::pmr::vector<TensorEquation> MakeICSpinorMRCISDEquations(
                        int(d1 == MROrbitalDomain::kExternal) -
                        int(d2 == MROrbitalDomain::kExternal) -
                        int(d3 == MROrbitalDomain::kExternal);
-        if (di != 0 || de != 0) return false;
+        if (di != 0 || de != 0)
+          return false;
         if (part == ICMRCISDPart::kEEEELadder) {
           return is_eeee(d0, d1, d2, d3);
         }
@@ -1209,8 +1278,10 @@ inline std::pmr::vector<TensorEquation> MakeICSpinorMRCISDEquations(
     for (std::size_t ket_ch = 0; ket_ch < kICSpinorChannelCount; ++ket_ch) {
       const auto& kdesc = kICSpinorChannels[ket_ch];
       const bool same_sector = (kdesc.sector == bdesc.sector);
-      if (part == ICMRCISDPart::kEEEELadder && !same_sector) continue;
-      if (part == ICMRCISDPart::kEEEELadder && db[2] < 2) continue;
+      if (part == ICMRCISDPart::kEEEELadder && !same_sector)
+        continue;
+      if (part == ICMRCISDPart::kEEEELadder && db[2] < 2)
+        continue;
 
       const auto dk = ICSectorDeltaParticles(kdesc.sector);
       const int di = db[0] - dk[0];
@@ -1218,7 +1289,8 @@ inline std::pmr::vector<TensorEquation> MakeICSpinorMRCISDEquations(
       const int de = db[2] - dk[2];
       // Particle-number change required from H is (di, da, de) with sum = 0.
       const int pos = std::max(0, di) + std::max(0, da) + std::max(0, de);
-      if (pos > 2) continue;
+      if (pos > 2)
+        continue;
 
       std::pmr::vector<WickIndex> ket_axes(resource);
       for (std::size_t k = 0; k < kdesc.arity; ++k) {
@@ -1234,7 +1306,8 @@ inline std::pmr::vector<TensorEquation> MakeICSpinorMRCISDEquations(
       if (same_sector) {
         auto comm = MRSpinorCommutator(h_diag, ket, out_axes, resource);
         auto prod = MRSpinorMultiply(bra, comm, out_axes, resource);
-        for (auto& t : prod) total.push_back(std::move(t));
+        for (auto& t : prod)
+          total.push_back(std::move(t));
       } else {
         // Filter H blocks strictly to exact (di, de) change for speed!
         auto h_cross = MRMakeSpinorHamiltonian(
@@ -1261,7 +1334,8 @@ inline std::pmr::vector<TensorEquation> MakeICSpinorMRCISDEquations(
             resource);
         auto mid = MRSpinorMultiply(h_cross, ket, out_axes, resource);
         auto prod = MRSpinorMultiply(bra, mid, out_axes, resource);
-        for (auto& t : prod) total.push_back(std::move(t));
+        for (auto& t : prod)
+          total.push_back(std::move(t));
       }
     }
     auto eq = MRSpinorExpectationToEquation(
@@ -1305,7 +1379,8 @@ inline std::pmr::vector<TensorEquation> MakeICScalarMRCISDEquations(
                        int(d2 == MROrbitalDomain::kExternal) -
                        int(d1 == MROrbitalDomain::kExternal) -
                        int(d3 == MROrbitalDomain::kExternal);
-        if (di != 0 || de != 0) return false;
+        if (di != 0 || de != 0)
+          return false;
         if (part == ICMRCISDPart::kEEEELadder) {
           return is_eeee(d0, d1, d2, d3);
         }
@@ -1333,15 +1408,18 @@ inline std::pmr::vector<TensorEquation> MakeICScalarMRCISDEquations(
     for (std::size_t ket_ch = 0; ket_ch < kICScalarChannelCount; ++ket_ch) {
       const auto& kdesc = kICScalarChannels[ket_ch];
       const bool same_sector = (kdesc.sector == bdesc.sector);
-      if (part == ICMRCISDPart::kEEEELadder && !same_sector) continue;
-      if (part == ICMRCISDPart::kEEEELadder && db[2] < 2) continue;
+      if (part == ICMRCISDPart::kEEEELadder && !same_sector)
+        continue;
+      if (part == ICMRCISDPart::kEEEELadder && db[2] < 2)
+        continue;
 
       const auto dk = ICSectorDeltaParticles(kdesc.sector);
       const int di = db[0] - dk[0];
       const int da = db[1] - dk[1];
       const int de = db[2] - dk[2];
       const int pos = std::max(0, di) + std::max(0, da) + std::max(0, de);
-      if (pos > 2) continue;
+      if (pos > 2)
+        continue;
 
       std::pmr::vector<WickIndex> ket_axes(resource);
       for (std::size_t k = 0; k < kdesc.arity; ++k) {
@@ -1357,7 +1435,8 @@ inline std::pmr::vector<TensorEquation> MakeICScalarMRCISDEquations(
       if (same_sector) {
         auto comm = MRSpinFreeCommutator(h_diag, ket, out_axes, resource);
         auto prod = MRSpinFreeMultiply(bra, comm, out_axes, resource);
-        for (auto& t : prod) total.push_back(std::move(t));
+        for (auto& t : prod)
+          total.push_back(std::move(t));
       } else {
         auto h_cross = MRMakeSpinFreeHamiltonian(
             false,
@@ -1383,7 +1462,8 @@ inline std::pmr::vector<TensorEquation> MakeICScalarMRCISDEquations(
             resource);
         auto mid = MRSpinFreeMultiply(h_cross, ket, out_axes, resource);
         auto prod = MRSpinFreeMultiply(bra, mid, out_axes, resource);
-        for (auto& t : prod) total.push_back(std::move(t));
+        for (auto& t : prod)
+          total.push_back(std::move(t));
       }
     }
     auto eq = MRSpinFreeExpectationToEquation(

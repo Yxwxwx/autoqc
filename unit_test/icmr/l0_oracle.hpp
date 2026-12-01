@@ -53,7 +53,8 @@ struct L0DeterminantSpace {
     return sp;
   }
 
-  // Exact spin-conserving full space for spatial orbitals (p_alpha = 2*p, p_beta = 2*p+1).
+  // Exact spin-conserving full space for spatial orbitals (p_alpha = 2*p,
+  // p_beta = 2*p+1).
   static L0DeterminantSpace BuildSpinConserving(std::size_t n_spatial,
                                                 std::size_t n_alpha,
                                                 std::size_t n_beta) {
@@ -78,23 +79,25 @@ struct L0DeterminantSpace {
     return sp;
   }
 
-  std::size_t Dim() const { return dets.size(); }
+  std::size_t Dim() const {
+    return dets.size();
+  }
 
   static std::pair<std::uint32_t, int> Annihilate(std::uint32_t mask,
                                                   std::size_t p) {
     const std::uint32_t bit = 1u << p;
-    if ((mask & bit) == 0) return {0u, 0};
-    const int sign =
-        (std::popcount(mask & (bit - 1u)) & 1) != 0 ? -1 : 1;
+    if ((mask & bit) == 0)
+      return {0u, 0};
+    const int sign = (std::popcount(mask & (bit - 1u)) & 1) != 0 ? -1 : 1;
     return {mask ^ bit, sign};
   }
 
   static std::pair<std::uint32_t, int> Create(std::uint32_t mask,
                                               std::size_t p) {
     const std::uint32_t bit = 1u << p;
-    if ((mask & bit) != 0) return {0u, 0};
-    const int sign =
-        (std::popcount(mask & (bit - 1u)) & 1) != 0 ? -1 : 1;
+    if ((mask & bit) != 0)
+      return {0u, 0};
+    const int sign = (std::popcount(mask & (bit - 1u)) & 1) != 0 ? -1 : 1;
     return {mask ^ bit, sign};
   }
 
@@ -107,7 +110,8 @@ struct L0DeterminantSpace {
     using T = std::remove_cvref_t<decltype(out[0])>;
     for (std::size_t idx = 0; idx < dets.size(); ++idx) {
       const T coeff = ket[idx];
-      if (coeff == T{}) continue;
+      if (coeff == T{})
+        continue;
       std::uint32_t m = dets[idx];
       int sign = 1;
       for (std::size_t j = 0; j < annihilators.size(); ++j) {
@@ -119,7 +123,8 @@ struct L0DeterminantSpace {
         m = nm;
         sign *= s;
       }
-      if (sign == 0) continue;
+      if (sign == 0)
+        continue;
       for (std::size_t j = creators.size(); j-- > 0;) {
         auto [nm, s] = Create(m, creators[j]);
         if (s == 0) {
@@ -129,7 +134,8 @@ struct L0DeterminantSpace {
         m = nm;
         sign *= s;
       }
-      if (sign == 0) continue;
+      if (sign == 0)
+        continue;
       const int target = det_to_index[m];
       ArrayRequire(target >= 0, ArrayErrorCode::kBounds);
       out[static_cast<std::size_t>(target)] +=
@@ -160,7 +166,8 @@ struct L0DeterminantSpace {
     for (std::size_t p = 0; p < n_orb_mat; ++p) {
       for (std::size_t q = 0; q < n_orb_mat; ++q) {
         const T val = h1[p * n_orb_mat + q];
-        if (val == T{}) continue;
+        if (val == T{})
+          continue;
         const std::array c{p}, a{q};
         ApplyStringAdd(ket, out, c, a, scale * val);
       }
@@ -168,22 +175,25 @@ struct L0DeterminantSpace {
   }
 
   template <class KetRange, class OutRange, class VRange>
-  void ApplyTwoBodyPhysAntisymAdd(
-      const KetRange& ket, OutRange& out, std::size_t n_orb_mat,
-      const VRange& v_phys,
-      std::remove_cvref_t<decltype(out[0])> scale =
-          std::remove_cvref_t<decltype(out[0])>{1}) const {
+  void ApplyTwoBodyPhysAntisymAdd(const KetRange& ket, OutRange& out,
+                                  std::size_t n_orb_mat, const VRange& v_phys,
+                                  std::remove_cvref_t<decltype(out[0])> scale =
+                                      std::remove_cvref_t<decltype(out[0])>{
+                                          1}) const {
     using T = std::remove_cvref_t<decltype(out[0])>;
     const auto n = n_orb_mat;
     const T factor = scale * T{0.25};
     for (std::size_t p = 0; p < n; ++p) {
       for (std::size_t q = 0; q < n; ++q) {
-        if (p == q) continue;
+        if (p == q)
+          continue;
         for (std::size_t r = 0; r < n; ++r) {
           for (std::size_t s = 0; s < n; ++s) {
-            if (r == s) continue;
+            if (r == s)
+              continue;
             const T val = v_phys[((p * n + q) * n + r) * n + s];
-            if (val == T{}) continue;
+            if (val == T{})
+              continue;
             const std::array c{p, q}, a{r, s};
             ApplyStringAdd(ket, out, c, a, factor * val);
           }
@@ -202,14 +212,14 @@ struct L0SpinorSystem {
   ICSpaceDimensions dims{};
   std::size_t n_act_elec = 0;
   double e_nuc = 0.0;
-  std::vector<T> h1;        // [n_mo, n_mo], Hermitian
-  std::vector<T> v_phys;    // [n_mo^4], antisymmetrized <pq||rs>
-  std::vector<T> f_core;    // [n_mo, n_mo], h1 + sum_{i in I} v[p,i,q,i]
+  std::vector<T> h1;      // [n_mo, n_mo], Hermitian
+  std::vector<T> v_phys;  // [n_mo^4], antisymmetrized <pq||rs>
+  std::vector<T> f_core;  // [n_mo, n_mo], h1 + sum_{i in I} v[p,i,q,i]
   double e_closed = 0.0;
   L0DeterminantSpace full_space;
   std::vector<std::size_t> cas_det_indices;  // indices in full_space
   std::vector<double> cas_energies;
-  std::vector<std::vector<T>> cas_states;    // full-space state vectors
+  std::vector<std::vector<T>> cas_states;  // full-space state vectors
 
   // Deterministic pseudo-random complex Hermitian spinor Hamiltonian.
   static L0SpinorSystem CreateRandom(std::size_t n_i, std::size_t n_a,
@@ -260,27 +270,33 @@ struct L0SpinorSystem {
     const std::size_t n_pairs = n * (n - 1) / 2;
     std::vector<T> pair_mat(n_pairs * n_pairs, T{});
     for (std::size_t a = 0; a < n_pairs; ++a) {
-      pair_mat[a * n_pairs + a] = T{two_body_scale * (0.6 + 0.4 * rand_real()), 0.0};
+      pair_mat[a * n_pairs + a] =
+          T{two_body_scale * (0.6 + 0.4 * rand_real()), 0.0};
       for (std::size_t b = a + 1; b < n_pairs; ++b) {
         const T val(two_body_scale * rand_real(), two_body_scale * rand_real());
         pair_mat[a * n_pairs + b] = val;
         pair_mat[b * n_pairs + a] = std::conj(val);
       }
     }
-    auto pair_id = [&](std::size_t p, std::size_t q) -> std::pair<std::size_t, int> {
-      if (p == q) return {0, 0};
-      if (p < q) return {q * (q - 1) / 2 + p, 1};
+    auto pair_id = [&](std::size_t p,
+                       std::size_t q) -> std::pair<std::size_t, int> {
+      if (p == q)
+        return {0, 0};
+      if (p < q)
+        return {q * (q - 1) / 2 + p, 1};
       return {p * (p - 1) / 2 + q, -1};
     };
     sys.v_phys.assign(n * n * n * n, T{});
     for (std::size_t p = 0; p < n; ++p) {
       for (std::size_t q = 0; q < n; ++q) {
         const auto [pq, spq] = pair_id(p, q);
-        if (spq == 0) continue;
+        if (spq == 0)
+          continue;
         for (std::size_t r = 0; r < n; ++r) {
           for (std::size_t s = 0; s < n; ++s) {
             const auto [rs, srs] = pair_id(r, s);
-            if (srs == 0) continue;
+            if (srs == 0)
+              continue;
             sys.v_phys[((p * n + q) * n + r) * n + s] =
                 static_cast<double>(spq * srs) * pair_mat[pq * n_pairs + rs];
           }
@@ -322,7 +338,8 @@ struct L0SpinorSystem {
     // Diagonalize exact CAS Hamiltonian
     const auto d_cas = sys.cas_det_indices.size();
     std::vector<T> h_cas(d_cas * d_cas, T{});
-    std::vector<T> ket(sys.full_space.Dim(), T{}), out(sys.full_space.Dim(), T{});
+    std::vector<T> ket(sys.full_space.Dim(), T{}),
+        out(sys.full_space.Dim(), T{});
     for (std::size_t j = 0; j < d_cas; ++j) {
       std::fill(ket.begin(), ket.end(), T{});
       std::fill(out.begin(), out.end(), T{});
@@ -338,11 +355,10 @@ struct L0SpinorSystem {
     std::vector<T> ws_s(ws_sz.scalar, T{});
     std::vector<double> ws_r(ws_sz.real, 0.0);
     std::vector<int> ws_i(ws_sz.integer, 0);
-    const int info = EighInto(
-        NDArray<const T, 2>(h_cas, {d_cas, d_cas}),
-        NDArray<double, 1>(sys.cas_energies, {d_cas}),
-        NDArray<T, 2>(vecs, {d_cas, d_cas}),
-        LapackWorkspace<T>{ws_s, ws_r, ws_i});
+    const int info = EighInto(NDArray<const T, 2>(h_cas, {d_cas, d_cas}),
+                              NDArray<double, 1>(sys.cas_energies, {d_cas}),
+                              NDArray<T, 2>(vecs, {d_cas, d_cas}),
+                              LapackWorkspace<T>{ws_s, ws_r, ws_i});
     ArrayRequire(info == 0, ArrayErrorCode::kBackend);
     sys.cas_states.resize(d_cas);
     for (std::size_t r = 0; r < d_cas; ++r) {
@@ -358,7 +374,8 @@ struct L0SpinorSystem {
                            bool include_e_nuc = true) const {
     const auto n = dims.Total();
     if (include_e_nuc) {
-      for (std::size_t i = 0; i < ket.size(); ++i) out[i] += e_nuc * ket[i];
+      for (std::size_t i = 0; i < ket.size(); ++i)
+        out[i] += e_nuc * ket[i];
     }
     full_space.ApplyOneBodyAdd(ket, out, n, h1);
     full_space.ApplyTwoBodyPhysAntisymAdd(ket, out, n, v_phys);
@@ -392,7 +409,8 @@ struct L0SpinorSystem {
     const auto n_i = dims.n_inactive;
     const auto n_a = dims.n_active;
     std::size_t total = 1;
-    for (std::size_t k = 0; k < 2 * rank; ++k) total *= n_a;
+    for (std::size_t k = 0; k < 2 * rank; ++k)
+      total *= n_a;
     std::vector<T> out(total, T{});
     if (rank == 0) {
       out[0] = L0DeterminantSpace::Inner(bra, ket);
@@ -401,7 +419,8 @@ struct L0SpinorSystem {
     std::vector<T> tmp(full_space.Dim(), T{});
     std::vector<std::size_t> cre(rank), ann(rank);
     std::size_t half = 1;
-    for (std::size_t k = 0; k < rank; ++k) half *= n_a;
+    for (std::size_t k = 0; k < rank; ++k)
+      half *= n_a;
     for (std::size_t p_lin = 0; p_lin < half; ++p_lin) {
       std::size_t rem = p_lin;
       for (std::size_t k = rank; k-- > 0;) {
@@ -453,9 +472,11 @@ struct L0SpinorSystem {
     std::vector<T> tmp(full_space.Dim(), T{});
     std::vector<std::size_t> cre(rank), ann(rank);
     for (std::size_t p = 0; p < n_comb; ++p) {
-      for (std::size_t j = 0; j < rank; ++j) cre[j] = n_i + combs[p][j];
+      for (std::size_t j = 0; j < rank; ++j)
+        cre[j] = n_i + combs[p][j];
       for (std::size_t q = 0; q < n_comb; ++q) {
-        for (std::size_t j = 0; j < rank; ++j) ann[j] = n_i + combs[q][j];
+        for (std::size_t j = 0; j < rank; ++j)
+          ann[j] = n_i + combs[q][j];
         std::fill(tmp.begin(), tmp.end(), T{});
         full_space.ApplyStringAdd(ket, tmp, cre, ann);
         out[p * n_comb + q] = L0DeterminantSpace::Inner(bra, tmp);
@@ -465,8 +486,7 @@ struct L0SpinorSystem {
   }
 
   // Apply spinor excitation channel ch (0..10) at local indices `idx` to |ket>.
-  std::vector<T> ApplyChannel(std::size_t ch,
-                              std::span<const std::size_t> idx,
+  std::vector<T> ApplyChannel(std::size_t ch, std::span<const std::size_t> idx,
                               std::span<const T> ket) const {
     const auto n_i = dims.n_inactive;
     const auto n_a = dims.n_active;
@@ -548,15 +568,18 @@ struct L0SpinorSystem {
     const auto n_a = dims.n_active;
     const auto n = dims.Total();
     std::size_t bra_dim = 1, ket_dim = 1;
-    for (std::size_t k = 0; k < desc.bra_arity; ++k) bra_dim *= n_a;
-    for (std::size_t k = 0; k < desc.ket_arity; ++k) ket_dim *= n_a;
+    for (std::size_t k = 0; k < desc.bra_arity; ++k)
+      bra_dim *= n_a;
+    for (std::size_t k = 0; k < desc.ket_arity; ++k)
+      ket_dim *= n_a;
 
     // Choose channel index corresponding to (sector, comp)
     auto find_ch = [&](ICSector sec, std::size_t comp) -> std::size_t {
       std::size_t seen = 0;
       for (std::size_t ch = 0; ch < kICSpinorChannelCount; ++ch) {
         if (kICSpinorChannels[ch].sector == sec) {
-          if (seen == comp) return ch;
+          if (seen == comp)
+            return ch;
           ++seen;
         }
       }
@@ -592,7 +615,8 @@ struct L0SpinorSystem {
     // Active-only operator H_act or F_act
     auto apply_op_act = [&](std::span<const T> v, std::span<T> out) {
       if (kind == ICActiveKernelKind::kDyall) {
-        // sum_{u,v in A} f_core[u,v] a†_u a_v + 1/4 sum_{u,v,w,x in A} v[u,v,w,x] a†_u a†_v a_x a_w
+        // sum_{u,v in A} f_core[u,v] a†_u a_v + 1/4 sum_{u,v,w,x in A}
+        // v[u,v,w,x] a†_u a†_v a_x a_w
         for (std::size_t u = 0; u < n_a; ++u) {
           for (std::size_t w = 0; w < n_a; ++w) {
             const T val = f_core[(n_i + u) * n + (n_i + w)];
@@ -604,10 +628,12 @@ struct L0SpinorSystem {
         }
         for (std::size_t u = 0; u < n_a; ++u) {
           for (std::size_t w = 0; w < n_a; ++w) {
-            if (u == w) continue;
+            if (u == w)
+              continue;
             for (std::size_t x = 0; x < n_a; ++x) {
               for (std::size_t y = 0; y < n_a; ++y) {
-                if (x == y) continue;
+                if (x == y)
+                  continue;
                 const T val =
                     v_phys[(((n_i + u) * n + (n_i + w)) * n + (n_i + x)) * n +
                            (n_i + y)];
@@ -653,7 +679,8 @@ struct L0SpinorSystem {
         // [H_act, O_nu] |ket> = H_act (O_nu |ket>) - O_nu (H_act |ket>)
         apply_op_act(o_ket, rhs);
         auto o_h_ket = ApplyChannel(kch, k_idx, h_act_ket);
-        for (std::size_t i = 0; i < rhs.size(); ++i) rhs[i] -= o_h_ket[i];
+        for (std::size_t i = 0; i < rhs.size(); ++i)
+          rhs[i] -= o_h_ket[i];
       } else {
         // F_act (O_nu |ket>)
         apply_op_act(o_ket, rhs);
@@ -706,9 +733,9 @@ struct L0ScalarSystem {
   std::size_t n_act_alpha = 0;
   std::size_t n_act_beta = 0;
   double e_nuc = 0.0;
-  std::vector<double> h1;        // [n_mo, n_mo], real symmetric
-  std::vector<double> g_chem;    // [n_mo^4], real 8-fold chemists' (pq|rs)
-  std::vector<double> f_core;    // [n_mo, n_mo]
+  std::vector<double> h1;      // [n_mo, n_mo], real symmetric
+  std::vector<double> g_chem;  // [n_mo^4], real 8-fold chemists' (pq|rs)
+  std::vector<double> f_core;  // [n_mo, n_mo]
   double e_closed = 0.0;
   L0DeterminantSpace full_space;
   std::vector<std::size_t> cas_det_indices;
@@ -773,7 +800,8 @@ struct L0ScalarSystem {
       }
     }
     auto pair_id = [](std::size_t p, std::size_t q) {
-      if (p < q) std::swap(p, q);
+      if (p < q)
+        std::swap(p, q);
       return p * (p + 1) / 2 + q;
     };
     sys.g_chem.assign(n * n * n * n, 0.0);
@@ -811,11 +839,10 @@ struct L0ScalarSystem {
     }
     sys.e_closed = ec;
 
-    sys.full_space = L0DeterminantSpace::BuildSpinConserving(
-        n, n_i + n_act_a, n_i + n_act_b);
+    sys.full_space = L0DeterminantSpace::BuildSpinConserving(n, n_i + n_act_a,
+                                                             n_i + n_act_b);
     const std::uint32_t i_mask = (1u << (2 * n_i)) - 1u;
-    const std::uint32_t e_mask =
-        ((1u << (2 * n_e)) - 1u) << (2 * (n_i + n_a));
+    const std::uint32_t e_mask = ((1u << (2 * n_e)) - 1u) << (2 * (n_i + n_a));
     for (std::size_t idx = 0; idx < sys.full_space.Dim(); ++idx) {
       const auto m = sys.full_space.dets[idx];
       if ((m & i_mask) == i_mask && (m & e_mask) == 0u) {
@@ -842,11 +869,10 @@ struct L0ScalarSystem {
     std::vector<double> ws_s(ws_sz.scalar, 0.0);
     std::vector<double> ws_r(ws_sz.real, 0.0);
     std::vector<int> ws_i(ws_sz.integer, 0);
-    const int info = EighInto(
-        NDArray<const double, 2>(h_cas, {d_cas, d_cas}),
-        NDArray<double, 1>(sys.cas_energies, {d_cas}),
-        NDArray<double, 2>(vecs, {d_cas, d_cas}),
-        LapackWorkspace<double>{ws_s, ws_r, ws_i});
+    const int info = EighInto(NDArray<const double, 2>(h_cas, {d_cas, d_cas}),
+                              NDArray<double, 1>(sys.cas_energies, {d_cas}),
+                              NDArray<double, 2>(vecs, {d_cas, d_cas}),
+                              LapackWorkspace<double>{ws_s, ws_r, ws_i});
     ArrayRequire(info == 0, ArrayErrorCode::kBackend);
     sys.cas_states.resize(d_cas);
     for (std::size_t r = 0; r < d_cas; ++r) {
@@ -867,7 +893,8 @@ struct L0ScalarSystem {
     }
   }
 
-  // Apply normal-ordered e_{p1 q1, p2 q2} = E_{p1 q1} E_{p2 q2} - delta_{q1 p2} E_{p1 q2}
+  // Apply normal-ordered e_{p1 q1, p2 q2} = E_{p1 q1} E_{p2 q2} - delta_{q1 p2}
+  // E_{p1 q2}
   void ApplySmallE2Add(std::size_t p1, std::size_t q1, std::size_t p2,
                        std::size_t q2, std::span<const double> ket,
                        std::span<double> out, double scale = 1.0) const {
@@ -885,12 +912,14 @@ struct L0ScalarSystem {
                            bool include_e_nuc = true) const {
     const auto n = dims.Total();
     if (include_e_nuc) {
-      for (std::size_t i = 0; i < ket.size(); ++i) out[i] += e_nuc * ket[i];
+      for (std::size_t i = 0; i < ket.size(); ++i)
+        out[i] += e_nuc * ket[i];
     }
     for (std::size_t p = 0; p < n; ++p) {
       for (std::size_t q = 0; q < n; ++q) {
         const double v = h1[p * n + q];
-        if (v != 0.0) ApplyEAdd(p, q, ket, out, v);
+        if (v != 0.0)
+          ApplyEAdd(p, q, ket, out, v);
       }
     }
     for (std::size_t p = 0; p < n; ++p) {
@@ -898,7 +927,8 @@ struct L0ScalarSystem {
         for (std::size_t r = 0; r < n; ++r) {
           for (std::size_t s = 0; s < n; ++s) {
             const double v = g_chem[((p * n + q) * n + r) * n + s];
-            if (v != 0.0) ApplySmallE2Add(p, q, r, s, ket, out, 0.5 * v);
+            if (v != 0.0)
+              ApplySmallE2Add(p, q, r, s, ket, out, 0.5 * v);
           }
         }
       }
@@ -915,9 +945,10 @@ struct L0ScalarSystem {
         double acc = 0.0;
         for (std::size_t u = 0; u < n_a; ++u) {
           for (std::size_t v = 0; v < n_a; ++v) {
-            acc += (g_chem[((p * n + q) * n + (n_i + u)) * n + (n_i + v)] -
-                    0.5 * g_chem[((p * n + (n_i + v)) * n + (n_i + u)) * n + q]) *
-                   rdm1[u * n_a + v];
+            acc +=
+                (g_chem[((p * n + q) * n + (n_i + u)) * n + (n_i + v)] -
+                 0.5 * g_chem[((p * n + (n_i + v)) * n + (n_i + u)) * n + q]) *
+                rdm1[u * n_a + v];
           }
         }
         f[p * n + q] += acc;
@@ -936,7 +967,8 @@ struct L0ScalarSystem {
     const auto n_i = dims.n_inactive;
     const auto n_a = dims.n_active;
     std::size_t half = 1;
-    for (std::size_t k = 0; k < rank; ++k) half *= n_a;
+    for (std::size_t k = 0; k < rank; ++k)
+      half *= n_a;
     std::vector<double> out(half * half, 0.0);
     if (rank == 0) {
       out[0] = L0DeterminantSpace::Inner(bra, ket);

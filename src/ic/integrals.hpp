@@ -108,7 +108,8 @@ struct ICOrbitalPartition {
     p.n_external = dims.n_external;
     const auto total = dims.Total();
     p.mo_order = AllocateSolverBuffer<std::size_t>(allocator, total);
-    for (std::size_t i = 0; i < total; ++i) p.mo_order.Span()[i] = i;
+    for (std::size_t i = 0; i < total; ++i)
+      p.mo_order.Span()[i] = i;
     return p;
   }
 
@@ -153,8 +154,8 @@ struct ICOrbitalPartition {
 // default so active CI vectors and 1-4 RDMs require zero rotation).
 template <LapackScalar T>
 struct ICCanonicalTransform {
-  Buffer<T> u_i;       // [n_I, n_I]
-  Buffer<T> u_e;       // [n_E, n_E]
+  Buffer<T> u_i;         // [n_I, n_I]
+  Buffer<T> u_e;         // [n_E, n_E]
   Buffer<double> eps_i;  // [n_I]
   Buffer<double> eps_e;  // [n_E]
   Buffer<double> eps_a;  // [n_A] diagonal of F_AA (or eigenvalues if rotated)
@@ -163,7 +164,8 @@ struct ICCanonicalTransform {
 // Correlation-space MO integrals and generalized Fock in [I, A, E] order.
 // Conventions:
 //   - Scalar (T = double): real 8-fold chemists' (pq|rs), core-folded f_core,
-//     generalized F[p,q] = f_core[p,q] + sum_{u,v} ((pq|uv) - 1/2 (pv|uq)) D1[u,v].
+//     generalized F[p,q] = f_core[p,q] + sum_{u,v} ((pq|uv) - 1/2 (pv|uq))
+//     D1[u,v].
 //   - Spinor (T = std::complex<double>): Hermitian antisymmetrized physicists'
 //     v[p,q,r,s] = <pq||rs> = (pr|qs) - (ps|qr), core-folded f_core,
 //     generalized F[p,q] = f_core[p,q] + sum_{u,v} v[p,u,q,v] D1[u,v].
@@ -174,15 +176,15 @@ struct ICMOIntegrals {
   ICSpaceDimensions dims{};
   ICIntegralDemand demand = ICIntegralDemand::kNEVPT2;
   double e_closed = 0.0;
-  Buffer<T> f_core;                      // [n_corr, n_corr]
-  Buffer<T> fock;                        // [n_corr, n_corr]
+  Buffer<T> f_core;  // [n_corr, n_corr]
+  Buffer<T> fock;    // [n_corr, n_corr]
   std::array<Buffer<T>, 9> f_core_blocks;
   std::array<Buffer<T>, 9> fock_blocks;
   std::array<Buffer<T>, 81> eri_blocks;
   std::array<bool, 81> has_eri{};
-  Buffer<T> delta_i;                     // [n_I, n_I]
-  Buffer<T> delta_a;                     // [n_A, n_A]
-  Buffer<T> delta_e;                     // [n_E, n_E]
+  Buffer<T> delta_i;  // [n_I, n_I]
+  Buffer<T> delta_a;  // [n_A, n_A]
+  Buffer<T> delta_e;  // [n_E, n_E]
 
   std::size_t DomainExtent(MROrbitalDomain d) const noexcept {
     switch (d) {
@@ -242,17 +244,17 @@ struct ICMOIntegrals {
                                MROrbitalDomain d2, MROrbitalDomain d3) const {
     const auto idx = Block2Index(d0, d1, d2, d3);
     ArrayRequire(has_eri[idx], ArrayErrorCode::kLayout);
-    return NDArray<const T, 4>(
-        eri_blocks[idx].Span(),
-        {DomainExtent(d0), DomainExtent(d1), DomainExtent(d2),
-         DomainExtent(d3)});
+    return NDArray<const T, 4>(eri_blocks[idx].Span(),
+                               {DomainExtent(d0), DomainExtent(d1),
+                                DomainExtent(d2), DomainExtent(d3)});
   }
 
   void InitDeltas(Allocator allocator) {
     auto make_id = [&](std::size_t n) {
       auto buf = AllocateSolverBuffer<T>(allocator, ArrayMultiply(n, n));
       std::fill(buf.Span().begin(), buf.Span().end(), T{});
-      for (std::size_t i = 0; i < n; ++i) buf.Span()[i * n + i] = T{1};
+      for (std::size_t i = 0; i < n; ++i)
+        buf.Span()[i * n + i] = T{1};
       return buf;
     };
     delta_i = make_id(dims.n_inactive);
@@ -304,7 +306,8 @@ struct ICMOIntegrals {
       const auto n0 = DomainExtent(d0), o0 = DomainOffset(d0);
       for (auto d1 : doms) {
         const auto n1 = DomainExtent(d1), o1 = DomainOffset(d1);
-        if (n0 == 0 || n1 == 0 || n_a == 0) continue;
+        if (n0 == 0 || n1 == 0 || n_a == 0)
+          continue;
         if constexpr (kSpinor) {
           const auto v = ERIBlock(d0, MROrbitalDomain::kActive, d1,
                                   MROrbitalDomain::kActive);
@@ -360,12 +363,14 @@ struct ICMOIntegrals {
     auto diag_block = [&](MROrbitalDomain dom, Buffer<T>& u_buf,
                           Buffer<double>& eps_buf) {
       const auto m = DomainExtent(dom);
-      if (m == 0) return;
+      if (m == 0)
+        return;
       auto f_blk = AllocateSolverBuffer<T>(allocator, m * m);
       const auto src = FockBlock(dom, dom);
       for (std::size_t p = 0; p < m; ++p) {
         for (std::size_t q = 0; q < m; ++q) {
-          const T v = T{0.5} * (src.At({p, q}) + ArrayConjugate(src.At({q, p})));
+          const T v =
+              T{0.5} * (src.At({p, q}) + ArrayConjugate(src.At({q, p})));
           f_blk.Span()[p * m + q] = v;
         }
       }
@@ -373,18 +378,17 @@ struct ICMOIntegrals {
       auto ws_s = AllocateSolverBuffer<T>(allocator, ws.scalar);
       auto ws_r = AllocateSolverBuffer<double>(allocator, ws.real);
       auto ws_i = AllocateSolverBuffer<int>(allocator, ws.integer);
-      const int info = EighInto(
-          NDArray<const T, 2>(f_blk.Span(), {m, m}),
-          NDArray<double, 1>(eps_buf.Span(), {m}),
-          NDArray<T, 2>(u_buf.Span(), {m, m}),
-          LapackWorkspace<T>{ws_s.Span(), ws_r.Span(), ws_i.Span()});
+      const int info =
+          EighInto(NDArray<const T, 2>(f_blk.Span(), {m, m}),
+                   NDArray<double, 1>(eps_buf.Span(), {m}),
+                   NDArray<T, 2>(u_buf.Span(), {m, m}),
+                   LapackWorkspace<T>{ws_s.Span(), ws_r.Span(), ws_i.Span()});
       ArrayRequire(info == 0, ArrayErrorCode::kBackend);
     };
     diag_block(MROrbitalDomain::kInactive, tr.u_i, tr.eps_i);
     diag_block(MROrbitalDomain::kExternal, tr.u_e, tr.eps_e);
     for (std::size_t u = 0; u < n_a; ++u) {
-      tr.eps_a.Span()[u] = std::real(
-          fock.Span()[(n_i + u) * n + (n_i + u)]);
+      tr.eps_a.Span()[u] = std::real(fock.Span()[(n_i + u) * n + (n_i + u)]);
     }
 
     // Build full block-diagonal U = diag(U_I, I_A, U_E)
@@ -414,8 +418,8 @@ struct ICMOIntegrals {
     RefreshOneBodyBlocks(allocator);
 
     // Rotate populated 2-body blocks along I and E axes.
-    // Spinor physicists' v[p,q,r,s] = <pq||rs> has bra=(p,q) -> U†, ket=(r,s) -> U.
-    // Scalar chemists' (pq|rs) is real orthogonal -> U^T on all 4 legs.
+    // Spinor physicists' v[p,q,r,s] = <pq||rs> has bra=(p,q) -> U†, ket=(r,s)
+    // -> U. Scalar chemists' (pq|rs) is real orthogonal -> U^T on all 4 legs.
     const std::array doms{MROrbitalDomain::kInactive, MROrbitalDomain::kActive,
                           MROrbitalDomain::kExternal};
     auto get_u = [&](MROrbitalDomain d) -> NDArray<const T, 2> {
@@ -433,30 +437,35 @@ struct ICMOIntegrals {
         for (auto d2 : doms) {
           for (auto d3 : doms) {
             const auto idx = Block2Index(d0, d1, d2, d3);
-            if (!has_eri[idx]) continue;
+            if (!has_eri[idx])
+              continue;
             const std::array ds{d0, d1, d2, d3};
             const std::array ext{DomainExtent(d0), DomainExtent(d1),
                                  DomainExtent(d2), DomainExtent(d3)};
             const std::size_t sz = ext[0] * ext[1] * ext[2] * ext[3];
-            if (sz == 0) continue;
-            const bool need_rot =
-                (d0 != MROrbitalDomain::kActive) ||
-                (d1 != MROrbitalDomain::kActive) ||
-                (d2 != MROrbitalDomain::kActive) ||
-                (d3 != MROrbitalDomain::kActive);
-            if (!need_rot) continue;
+            if (sz == 0)
+              continue;
+            const bool need_rot = (d0 != MROrbitalDomain::kActive) ||
+                                  (d1 != MROrbitalDomain::kActive) ||
+                                  (d2 != MROrbitalDomain::kActive) ||
+                                  (d3 != MROrbitalDomain::kActive);
+            if (!need_rot)
+              continue;
 
             auto buf_a = AllocateSolverBuffer<T>(allocator, sz);
             auto buf_b = AllocateSolverBuffer<T>(allocator, sz);
             std::ranges::copy(eri_blocks[idx].Span(), buf_a.Span().begin());
             // Transform one axis at a time.
             for (std::size_t axis = 0; axis < 4; ++axis) {
-              if (ds[axis] == MROrbitalDomain::kActive) continue;
+              if (ds[axis] == MROrbitalDomain::kActive)
+                continue;
               const auto u = get_u(ds[axis]);
               const auto m = ext[axis];
               std::size_t left = 1, right = 1;
-              for (std::size_t k = 0; k < axis; ++k) left *= ext[k];
-              for (std::size_t k = axis + 1; k < 4; ++k) right *= ext[k];
+              for (std::size_t k = 0; k < axis; ++k)
+                left *= ext[k];
+              for (std::size_t k = axis + 1; k < 4; ++k)
+                right *= ext[k];
               const bool bra_leg = kSpinor ? (axis < 2) : (axis % 2 == 0);
               const auto* src = buf_a.Span().data();
               auto* dst = buf_b.Span().data();
@@ -481,6 +490,23 @@ struct ICMOIntegrals {
       }
     }
     return tr;
+  }
+
+  // Broadcast semicanonicalized 1e/2e integrals from rank 0 so all MPI ranks
+  // share an identical gauge across degenerate inactive/external subspaces.
+  void BroadcastFromRoot(ExecutionContext& context, Allocator allocator) {
+    if (context.Size() <= 1)
+      return;
+    if (f_core.Size() > 0)
+      context.Broadcast(f_core.Span(), 0);
+    if (fock.Size() > 0)
+      context.Broadcast(fock.Span(), 0);
+    RefreshOneBodyBlocks(allocator);
+    for (std::size_t idx = 0; idx < 81; ++idx) {
+      if (has_eri[idx] && eri_blocks[idx].Size() > 0) {
+        context.Broadcast(eri_blocks[idx].Span(), 0);
+      }
+    }
   }
 
   // Construct from explicit full MO 1-body h1[n,n] and 2-body eri[n,n,n,n]
@@ -545,7 +571,8 @@ struct ICMOIntegrals {
         for (auto d2 : doms) {
           const auto n2 = res.DomainExtent(d2), o2 = res.DomainOffset(d2);
           for (auto d3 : doms) {
-            if (!ICBlockRequired(demand, d0, d1, d2, d3)) continue;
+            if (!ICBlockRequired(demand, d0, d1, d2, d3))
+              continue;
             const auto n3 = res.DomainExtent(d3), o3 = res.DomainOffset(d3);
             const auto idx = Block2Index(d0, d1, d2, d3);
             const auto sz = n0 * n1 * n2 * n3;
@@ -592,7 +619,8 @@ struct ICMOIntegrals {
     res.fock = AllocateSolverBuffer<double>(allocator, n_corr * n_corr);
     res.InitDeltas(allocator);
 
-    // 1. Core Fock (frozen + correlated inactive closed shell) via MCSCFFockInto
+    // 1. Core Fock (frozen + correlated inactive closed shell) via
+    // MCSCFFockInto
     const auto n_closed = partition.n_frozen + partition.n_inactive;
     const auto closed_cols = partition.mo_order.Span().first(n_closed);
     auto f_full = AllocateSolverBuffer<double>(allocator, n_mo * n_mo);
@@ -615,7 +643,8 @@ struct ICMOIntegrals {
     } else {
       e_nuc = SCFClassicalEnergy(mol);
     }
-    auto h_closed = AllocateSolverBuffer<double>(allocator, n_closed * n_closed);
+    auto h_closed =
+        AllocateSolverBuffer<double>(allocator, n_closed * n_closed);
     if (n_closed > 0) {
       MCSCFMixedOneBodyInto<true>(
           reference.Hcore(),
@@ -672,7 +701,8 @@ struct ICMOIntegrals {
       for (auto d1 : doms)
         for (auto d2 : doms)
           for (auto d3 : doms) {
-            if (!ICBlockRequired(demand, d0, d1, d2, d3)) continue;
+            if (!ICBlockRequired(demand, d0, d1, d2, d3))
+              continue;
             const auto idx = Block2Index(d0, d1, d2, d3);
             const auto sz = res.DomainExtent(d0) * res.DomainExtent(d1) *
                             res.DomainExtent(d2) * res.DomainExtent(d3);
@@ -688,11 +718,13 @@ struct ICMOIntegrals {
       for (std::size_t s0 = 0; s0 < 3; ++s0) {
         const auto d0 = doms[s0];
         const auto n0 = res.DomainExtent(d0);
-        if (n0 == 0) continue;
+        if (n0 == 0)
+          continue;
         for (std::size_t s1 = s0; s1 < 3; ++s1) {
           const auto d1 = doms[s1];
           const auto n1 = res.DomainExtent(d1);
-          if (n1 == 0) continue;
+          if (n1 == 0)
+            continue;
           // Check if any block with bra pair {d0, d1} is needed.
           bool any_needed = false;
           for (std::size_t s2 = 0; s2 < 3; ++s2)
@@ -700,7 +732,8 @@ struct ICMOIntegrals {
               if (ICBlockRequired(demand, d0, d1, doms[s2], doms[s3]))
                 any_needed = true;
             }
-          if (!any_needed) continue;
+          if (!any_needed)
+            continue;
 
           const auto rows = ArrayMultiply(n0, n1);
           auto half_buf = AllocateSolverBuffer<double>(
@@ -716,12 +749,15 @@ struct ICMOIntegrals {
           for (std::size_t s2 = 0; s2 < 3; ++s2) {
             const auto d2 = doms[s2];
             const auto n2 = res.DomainExtent(d2);
-            if (n2 == 0) continue;
+            if (n2 == 0)
+              continue;
             for (std::size_t s3 = s2; s3 < 3; ++s3) {
               const auto d3 = doms[s3];
               const auto n3 = res.DomainExtent(d3);
-              if (n3 == 0) continue;
-              if (!ICBlockRequired(demand, d0, d1, d2, d3)) continue;
+              if (n3 == 0)
+                continue;
+              if (!ICBlockRequired(demand, d0, d1, d2, d3))
+                continue;
 
               const auto idx0123 = Block2Index(d0, d1, d2, d3);
               auto out = NDArray<double, 4>(res.eri_blocks[idx0123].Span(),
@@ -753,7 +789,8 @@ struct ICMOIntegrals {
                   },
                   execution);
 
-              // Fill symmetry mirrors (d1,d0,d2,d3), (d0,d1,d3,d2), (d1,d0,d3,d2)
+              // Fill symmetry mirrors (d1,d0,d2,d3), (d0,d1,d3,d2),
+              // (d1,d0,d3,d2)
               if (d0 != d1) {
                 auto m = NDArray<double, 4>(
                     res.eri_blocks[Block2Index(d1, d0, d2, d3)].Span(),
@@ -830,24 +867,74 @@ struct ICMOIntegrals {
     res.fock = AllocateSolverBuffer<Scalar>(allocator, n_corr * n_corr);
     res.InitDeltas(allocator);
 
-    // 1. Core Fock (frozen + correlated inactive) via MCSCFFockInto
-    const auto n_closed = partition.n_frozen + partition.n_inactive;
-    const auto closed_cols = partition.mo_order.Span().first(n_closed);
-    auto f_full = AllocateSolverBuffer<Scalar>(allocator, n_mo * n_mo);
-    auto empty_d1 = AllocateSolverBuffer<Scalar>(allocator, 0);
-    MCSCFFockInto(hf, reference, trial, closed_cols, {},
-                  NDArray<const Scalar, 2>(empty_d1.Span(), {0, 0}),
-                  NDArray<Scalar, 2>(f_full.Span(), {n_mo, n_mo}), context,
-                  context.MemoryLimit());
-    if (context.Size() > 1) {
-      context.Broadcast(f_full.Span(), 0);
-    }
-
+    // 1. Core Fock (frozen + correlated inactive) in spinor MO basis, using a
+    // global-scale Hermiticity audit (required for uncontracted relativistic
+    // bases such as dyall-v3z whose tight s-exponents give O(10^5 Eh) virtual
+    // kinetic energies where elementwise 1e-12 off-diagonal checks
+    // over-reject).
+    const auto n_ao = reference.Frame().dimension;
     const auto c_mo =
         (trial ? trial->Coefficients(reference) : reference.Coefficients())
             .SliceAxis(1, NDArraySlice::Range(0, n_mo));
+    const auto n_closed = partition.n_frozen + partition.n_inactive;
+    const auto closed_cols = partition.mo_order.Span().first(n_closed);
+    auto f_full = AllocateSolverBuffer<Scalar>(allocator, n_mo * n_mo);
+    {
+      auto dens_buf = AllocateSolverBuffer<Scalar>(allocator, n_ao * n_ao);
+      auto pot_buf = AllocateSolverBuffer<Scalar>(allocator, n_ao * n_ao);
+      std::ranges::fill(dens_buf.Span(), Scalar{});
+      std::ranges::fill(pot_buf.Span(), Scalar{});
+      if (context.Rank() == 0 && n_closed > 0) {
+        auto c_cl_buf =
+            AllocateSolverBuffer<Scalar>(allocator, n_ao * n_closed);
+        const NDArray<Scalar, 2> c_cl(c_cl_buf.Span(), {n_ao, n_closed});
+        AO2MOSelection<Scalar>{
+            reference.Frame(), {reference.Identity(), 1}, c_mo, closed_cols}
+            .PackInto(c_cl);
+        MatmulInto(c_cl.AsConst(), c_cl.Adjoint(),
+                   NDArray<Scalar, 2>(dens_buf.Span(), {n_ao, n_ao}));
+      }
+      const NDArray<const Scalar, 3> d3(dens_buf.Span(), {1, n_ao, n_ao});
+      const NDArray<Scalar, 3> v3(pot_buf.Span(), {1, n_ao, n_ao});
+      hf.WithResponse(
+          context, reference,
+          [&](const auto& response, std::size_t) {
+            response(reference.Frame(), d3, v3);
+          },
+          context.MemoryLimit());
+      if (context.Rank() == 0) {
+        auto tmp_buf = AllocateSolverBuffer<Scalar>(allocator, n_ao * n_mo);
+        const NDArray<Scalar, 2> tmp(tmp_buf.Span(), {n_ao, n_mo});
+        const NDArray<const Scalar, 2> v2(pot_buf.Span(), {n_ao, n_ao});
+        MatmulInto(reference.Hcore(), c_mo, tmp);
+        MatmulInto(v2, c_mo, tmp, {}, Scalar{1}, Scalar{1});
+        const NDArray<Scalar, 2> f_mat(f_full.Span(), {n_mo, n_mo});
+        MatmulInto(c_mo.Adjoint(), tmp.AsConst(), f_mat);
+        double max_abs = 0.0;
+        double herm_err = 0.0;
+        for (std::size_t p = 0; p < n_mo; ++p) {
+          for (std::size_t q = p; q < n_mo; ++q) {
+            const Scalar a = f_mat.At({p, q});
+            const Scalar b = f_mat.At({q, p});
+            ArrayRequire(SolverFinite(a) && SolverFinite(b),
+                         ArrayErrorCode::kNumeric);
+            max_abs = std::max({max_abs, std::abs(a), std::abs(b)});
+            herm_err = std::max(herm_err, std::abs(a - std::conj(b)));
+            const Scalar avg = Scalar{0.5} * (a + std::conj(b));
+            f_mat.At({p, q}) = avg;
+            f_mat.At({q, p}) = std::conj(avg);
+          }
+        }
+        ArrayRequire(herm_err <= 1e-8 * std::max(1.0, max_abs),
+                     ArrayErrorCode::kNumeric);
+      }
+      if (context.Size() > 1) {
+        context.Broadcast(f_full.Span(), 0);
+      }
+    }
     const double e_nuc = SCFClassicalEnergy(mol, hf.HamiltonianModel());
-    auto h_closed = AllocateSolverBuffer<Scalar>(allocator, n_closed * n_closed);
+    auto h_closed =
+        AllocateSolverBuffer<Scalar>(allocator, n_closed * n_closed);
     if (n_closed > 0) {
       MCSCFMixedOneBodyInto<true>(
           reference.Hcore(),
@@ -858,8 +945,8 @@ struct ICMOIntegrals {
     Scalar ec(e_nuc, 0.0);
     for (std::size_t i = 0; i < n_closed; ++i) {
       const auto col = closed_cols[i];
-      ec += T{0.5} *
-            (h_closed.Span()[i * n_closed + i] + f_full.Span()[col * n_mo + col]);
+      ec += T{0.5} * (h_closed.Span()[i * n_closed + i] +
+                      f_full.Span()[col * n_mo + col]);
     }
     res.e_closed = std::real(ec);
 
@@ -873,8 +960,9 @@ struct ICMOIntegrals {
     std::ranges::copy(res.f_core.Span(), res.fock.Span().begin());
     res.RefreshOneBodyBlocks(allocator);
 
-    // 2. Transform 2c spinor chemists' (pq|rs) blocks using AO2MOSpinorWorkspace
-    // and form antisymmetrized physicists' v[p,q,r,s] = (pr|qs) - (ps|qr).
+    // 2. Transform 2c spinor chemists' (pq|rs) blocks using
+    // AO2MOSpinorWorkspace and form antisymmetrized physicists' v[p,q,r,s] =
+    // (pr|qs) - (ps|qr).
     const std::array doms{MROrbitalDomain::kInactive, MROrbitalDomain::kActive,
                           MROrbitalDomain::kExternal};
     auto cols_for = [&](MROrbitalDomain d) -> std::span<const std::size_t> {
@@ -910,7 +998,8 @@ struct ICMOIntegrals {
       for (auto d1 : doms)
         for (auto d2 : doms)
           for (auto d3 : doms) {
-            if (!ICBlockRequired(demand, d0, d1, d2, d3)) continue;
+            if (!ICBlockRequired(demand, d0, d1, d2, d3))
+              continue;
             const auto idx = Block2Index(d0, d1, d2, d3);
             const auto sz = res.DomainExtent(d0) * res.DomainExtent(d1) *
                             res.DomainExtent(d2) * res.DomainExtent(d3);
@@ -927,17 +1016,16 @@ struct ICMOIntegrals {
       local_ctx.Close();
       const NDArray<const double, 2> ao_view(ao_s4.Span(), {pairs, pairs});
       const auto policy = context.Policy();
-      const EinsumExecutionPolicy execution{policy.max_threads,
-                                            EinsumThreading::kAuto,
-                                            policy.blas};
+      const EinsumExecutionPolicy execution{
+          policy.max_threads, EinsumThreading::kAuto, policy.blas};
 
       // Cache needed chemists' blocks (d0, d2 | d1, d3) so each distinct
       // chemists' block is transformed once!
       std::array<Buffer<Scalar>, 81> chem_blocks;
       std::array<bool, 81> has_chem{};
       auto get_chem = [&](MROrbitalDomain a, MROrbitalDomain b,
-                          MROrbitalDomain c, MROrbitalDomain d)
-          -> NDArray<const Scalar, 4> {
+                          MROrbitalDomain c,
+                          MROrbitalDomain d) -> NDArray<const Scalar, 4> {
         const auto cidx = Block2Index(a, b, c, d);
         const auto na = res.DomainExtent(a), nb = res.DomainExtent(b),
                    nc = res.DomainExtent(c), nd = res.DomainExtent(d);
@@ -954,12 +1042,12 @@ struct ICMOIntegrals {
                                             cols_for(dom),
                                             0};
             };
-            const auto req_a = GeneralAO2MO(
-                mk_sel(c_alpha, a), mk_sel(c_alpha, b), mk_sel(c_alpha, c),
-                mk_sel(c_alpha, d));
-            const auto req_b = GeneralAO2MO(
-                mk_sel(c_beta, a), mk_sel(c_beta, b), mk_sel(c_beta, c),
-                mk_sel(c_beta, d));
+            const auto req_a =
+                GeneralAO2MO(mk_sel(c_alpha, a), mk_sel(c_alpha, b),
+                             mk_sel(c_alpha, c), mk_sel(c_alpha, d));
+            const auto req_b =
+                GeneralAO2MO(mk_sel(c_beta, a), mk_sel(c_beta, b),
+                             mk_sel(c_beta, c), mk_sel(c_beta, d));
             AO2MOSpinorWorkspace ws(scalar_frame, req_a, req_b, allocator,
                                     ao_budget.AvailableBytes(),
                                     AO2MOPacking::kS4);
@@ -980,9 +1068,11 @@ struct ICMOIntegrals {
           for (auto d2 : doms) {
             const auto n2 = res.DomainExtent(d2);
             for (auto d3 : doms) {
-              if (!ICBlockRequired(demand, d0, d1, d2, d3)) continue;
+              if (!ICBlockRequired(demand, d0, d1, d2, d3))
+                continue;
               const auto n3 = res.DomainExtent(d3);
-              if (n0 * n1 * n2 * n3 == 0) continue;
+              if (n0 * n1 * n2 * n3 == 0)
+                continue;
               const auto g_prqs = get_chem(d0, d2, d1, d3);
               const auto g_psqr = get_chem(d0, d3, d1, d2);
               auto out = NDArray<Scalar, 4>(

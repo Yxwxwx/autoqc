@@ -1,7 +1,7 @@
-// Single-file AutoQC ICMR example: O2 / cc-pVDZ triplet CAS(8,6) at R = 1.207 A.
-// Demonstrates reusing one accepted CASSCF result across SC-NEVPT2, FIC-NEVPT2,
-// SS-CASPT2 (full Fock, unshifted + real/imaginary shift + IPEA), and
-// matrix-free FIC-MRCISD (+Q).
+// Single-file AutoQC ICMR example: O2 / cc-pVDZ triplet CAS(8,6) at R = 1.207
+// A. Demonstrates reusing one accepted CASSCF result across SC-NEVPT2,
+// FIC-NEVPT2, SS-CASPT2 (full Fock, unshifted + real/imaginary shift + IPEA),
+// and matrix-free FIC-MRCISD (+Q).
 
 #include <array>
 #include <cstddef>
@@ -23,12 +23,11 @@
 int main(int argc, char** argv) {
   using namespace autoqc;
   const bool mpi = argc > 1 && std::string_view(argv[argc - 1]) == "mpi";
-  Runtime runtime(
-      RuntimeOptions{.use_mpi = mpi,
-                     .topology = {.max_ranks_per_node = 2,
-                                  .node_threads = 4,
-                                  .node_memory_bytes = 2UZ << 30}},
-      &argc, &argv);
+  Runtime runtime(RuntimeOptions{.use_mpi = mpi,
+                                 .topology = {.max_ranks_per_node = 4,
+                                              .node_threads = 16,
+                                              .node_memory_bytes = 8UZ << 30}},
+                  &argc, &argv);
   ExecutionContext context(runtime);
   int status = 0;
   try {
@@ -103,14 +102,16 @@ int main(int argc, char** argv) {
                    sc.e_total, sc.e_corr, sc.wall_seconds);
       msg::println("  FIC-NEVPT2   = {:.12f} Eh  (corr {:.12f}, {:.3f} s)",
                    fic.e_total, fic.e_corr, fic.wall_seconds);
-      msg::println("  SS-CASPT2    = {:.12f} Eh  (corr {:.12f}, iters={}, {:.3f} s)",
-                   pt0.e_total, pt0.e_corr, pt0.total_iterations,
-                   pt0.wall_seconds);
+      msg::println(
+          "  SS-CASPT2    = {:.12f} Eh  (corr {:.12f}, iters={}, {:.3f} s)",
+          pt0.e_total, pt0.e_corr, pt0.total_iterations, pt0.wall_seconds);
       msg::println("  SS-CASPT2(i) = {:.12f} Eh  (imag=0.2, corr {:.12f})",
                    pt_im.e_total, pt_im.e_corr);
-      msg::println("  FIC-MRCISD   = {:.12f} Eh  (c0^2={:.6f}, +Q {:.12f}, +Q_R {:.12f}, {:.3f} s)",
-                   ci.e_variational, ci.ref_weight, ci.e_plus_q, ci.e_plus_qr,
-                   ci.wall_seconds);
+      msg::println(
+          "  FIC-MRCISD   = {:.12f} Eh  (c0^2={:.6f}, +Q {:.12f}, +Q_R "
+          "{:.12f}, {:.3f} s)",
+          ci.e_variational, ci.ref_weight, ci.e_plus_q, ci.e_plus_qr,
+          ci.wall_seconds);
     }
   } catch (const std::exception& err) {
     msg::println<0>(stderr, "rank {}: {}", context.Rank(), err.what());

@@ -189,10 +189,10 @@ constexpr std::string_view ICScalarFamilyName(ICScalarFamily family) {
   return "unknown";
 }
 
-// Universal pair normalization factor N^+_{p,q} = 1 / (2 * sqrt(1 + delta_{pq}))
-// or N^+_{ij,rs} = 1 / (2 * sqrt((1 + delta_{ij}) * (1 + delta_{rs}))), which
-// makes the active metric and active Dyall commutator strictly independent of
-// whether p == q or p < q!
+// Universal pair normalization factor N^+_{p,q} = 1 / (2 * sqrt(1 +
+// delta_{pq})) or N^+_{ij,rs} = 1 / (2 * sqrt((1 + delta_{ij}) * (1 +
+// delta_{rs}))), which makes the active metric and active Dyall commutator
+// strictly independent of whether p == q or p < q!
 inline double ICScalarSymmetricPairScale(bool equal_first,
                                          bool equal_second = false) {
   const double denom =
@@ -210,7 +210,9 @@ struct ICSpaceDimensions {
   constexpr std::size_t Total() const {
     return ArraySizeAdd(ArraySizeAdd(n_inactive, n_active), n_external);
   }
-  constexpr std::size_t CorrelatedOrbitals() const { return Total(); }
+  constexpr std::size_t CorrelatedOrbitals() const {
+    return Total();
+  }
   constexpr std::size_t OccupiedOrbitals() const {
     return ArraySizeAdd(ArraySizeAdd(n_frozen, n_inactive), n_active);
   }
@@ -262,7 +264,8 @@ constexpr std::size_t ICSpinorActiveRawDimension(ICSector sector,
     case ICSector::kCCAA:
       return ca2;
     case ICSector::kCAAV:
-      return ArraySizeAdd(1, ArrayMultiply(na, na));  // C_r D_i + C_r C_a D_b D_i
+      return ArraySizeAdd(1,
+                          ArrayMultiply(na, na));  // C_r D_i + C_r C_a D_b D_i
     case ICSector::kAAAV:
     case ICSector::kCAAA:
       return ArraySizeAdd(na, ArrayMultiply(na, ca2));  // single + double

@@ -435,6 +435,12 @@ class WickContractionPanels {
     const auto backend = BlasCapabilitiesFor<T>(execution_.blas);
     const auto threading = ThreadingPlan{1, threads_}.ForCurrentTeam(
         backend, execution_.max_threads);
+    const int pack_threads =
+        execution_.threading == EinsumThreading::kSerial
+            ? 1
+            : ThreadingPlan{execution_.max_threads, 1}
+                  .ForCurrentTeam(backend, execution_.max_threads)
+                  .outer_threads;
     BlasThreadScope scope(backend.local_thread_override ? threading.blas_threads
                                                         : 0);
     auto* pa = scratch.data();
@@ -453,18 +459,73 @@ class WickContractionPanels {
           const auto cols = std::min(tile_[1], sizes_[2] - n);
           for (std::size_t k = 0; k < sizes_[3]; k += tile_[2]) {
             const auto depth = std::min(tile_[2], sizes_[3] - k);
-            for (std::size_t i = 0; i < rows; ++i) {
-              Decode(m + i, 1, coordinate);
-              for (std::size_t j = 0; j < depth; ++j) {
-                Decode(k + j, 3, coordinate);
-                pa[i * depth + j] = Load(a, 0, coordinate);
+            if (pack_threads > 1 && rows * depth >= 4096 && rows >= 8) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(pack_threads)
+#endif
+              for (std::size_t i = 0; i < rows; ++i) {
+                auto coord = coordinate;
+                Decode(m + i, 1, coord);
+                for (std::size_t j = 0; j < depth; ++j) {
+                  Decode(k + j, 3, coord);
+                  pa[i * depth + j] = Load(a, 0, coord);
+                }
+              }
+            } else if (pack_threads > 1 && rows * depth >= 4096 && depth >= 8) {
+              for (std::size_t i = 0; i < rows; ++i) {
+                auto row_coord = coordinate;
+                Decode(m + i, 1, row_coord);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(pack_threads)
+#endif
+                for (std::size_t j = 0; j < depth; ++j) {
+                  auto coord = row_coord;
+                  Decode(k + j, 3, coord);
+                  pa[i * depth + j] = Load(a, 0, coord);
+                }
+              }
+            } else {
+              for (std::size_t i = 0; i < rows; ++i) {
+                Decode(m + i, 1, coordinate);
+                for (std::size_t j = 0; j < depth; ++j) {
+                  Decode(k + j, 3, coordinate);
+                  pa[i * depth + j] = Load(a, 0, coordinate);
+                }
               }
             }
-            for (std::size_t i = 0; i < depth; ++i) {
-              Decode(k + i, 3, coordinate);
-              for (std::size_t j = 0; j < cols; ++j) {
-                Decode(n + j, 2, coordinate);
-                pb[i * cols + j] = inputs_ == 2 ? Load(b, 1, coordinate) : T{1};
+            if (pack_threads > 1 && depth * cols >= 4096 && depth >= 8) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(pack_threads)
+#endif
+              for (std::size_t i = 0; i < depth; ++i) {
+                auto coord = coordinate;
+                Decode(k + i, 3, coord);
+                for (std::size_t j = 0; j < cols; ++j) {
+                  Decode(n + j, 2, coord);
+                  pb[i * cols + j] = inputs_ == 2 ? Load(b, 1, coord) : T{1};
+                }
+              }
+            } else if (pack_threads > 1 && depth * cols >= 4096 && cols >= 8) {
+              for (std::size_t i = 0; i < depth; ++i) {
+                auto row_coord = coordinate;
+                Decode(k + i, 3, row_coord);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(pack_threads)
+#endif
+                for (std::size_t j = 0; j < cols; ++j) {
+                  auto coord = row_coord;
+                  Decode(n + j, 2, coord);
+                  pb[i * cols + j] = inputs_ == 2 ? Load(b, 1, coord) : T{1};
+                }
+              }
+            } else {
+              for (std::size_t i = 0; i < depth; ++i) {
+                Decode(k + i, 3, coordinate);
+                for (std::size_t j = 0; j < cols; ++j) {
+                  Decode(n + j, 2, coordinate);
+                  pb[i * cols + j] =
+                      inputs_ == 2 ? Load(b, 1, coordinate) : T{1};
+                }
               }
             }
             ArrayRequire(BlasGemm(BlasOperation::kNone, BlasOperation::kNone,
@@ -472,24 +533,37 @@ class WickContractionPanels {
                                   k ? T{1} : T{}, pc, cols),
                          ArrayErrorCode::kBackend);
           }
-          for (std::size_t i = 0; i < rows; ++i) {
-            Decode(m + i, 1, coordinate);
+          auto scatter_row = [&](std::size_t i,
+                                 std::array<std::size_t, 2 * rank> coord) {
+            Decode(m + i, 1, coord);
             for (std::size_t j = 0; j < cols; ++j) {
-              Decode(n + j, 2, coordinate);
+              Decode(n + j, 2, coord);
               std::ptrdiff_t offset = 0;
               for (std::size_t axis = 0; axis < output_rank_; ++axis) {
-                offset += static_cast<std::ptrdiff_t>(
-                              coordinate[output_axes_[axis]]) *
-                          output.strides()[axis];
+                offset +=
+                    static_cast<std::ptrdiff_t>(coord[output_axes_[axis]]) *
+                    output.strides()[axis];
               }
               if (has_free_groups_) {
-                Scatter(1, 0, 0, coordinate, label_strides, output.data(),
-                        offset, alpha * pc[i * cols + j], beta == T{});
+                Scatter(1, 0, 0, coord, label_strides, output.data(), offset,
+                        alpha * pc[i * cols + j], beta == T{});
               } else {
                 auto& value = output.data()[offset];
                 value = beta == T{} ? alpha * pc[i * cols + j]
                                     : alpha * pc[i * cols + j] + beta * value;
               }
+            }
+          };
+          if (pack_threads > 1 && rows * cols >= 4096 && rows >= 8) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(pack_threads)
+#endif
+            for (std::size_t i = 0; i < rows; ++i) {
+              scatter_row(i, coordinate);
+            }
+          } else {
+            for (std::size_t i = 0; i < rows; ++i) {
+              scatter_row(i, coordinate);
             }
           }
         }

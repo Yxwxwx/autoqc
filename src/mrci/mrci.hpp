@@ -39,19 +39,20 @@ struct MRCIOptions {
   bool davidson_correction = true;
   bool semicanonicalize = true;
   ICMetricOptions metric{
-      .threshold = 1e-12,
-      .negative_tolerance = 1e-10,
-      .hermitian_tolerance = 1e-10,
+      .threshold = 1e-8,
+      .negative_tolerance = 1e-8,
+      .hermitian_tolerance = 1e-8,
       .gram_refinement_tolerance = 1e-10,
       .null_rhs_tolerance = 1e-7,
       .refine_gram = true,
   };
   double residual_tolerance = 1e-8;
   std::size_t max_iterations = 200;
-  std::size_t max_subspace = 0;   // 0 => auto max(32, 8 * nroots)
-  std::size_t restart_keep = 0;   // 0 => auto max(2 * nroots, nroots + 4)
-  std::size_t block_size = 0;     // 0 => nroots
+  std::size_t max_subspace = 0;  // 0 => auto max(32, 8 * nroots)
+  std::size_t restart_keep = 0;  // 0 => auto max(2 * nroots, nroots + 4)
+  std::size_t block_size = 0;    // 0 => nroots
   double diagonal_floor = 1e-4;
+  double hermitian_relative = 1e-8;  // Accounts for X^H H X conditioning
   std::optional<double> restart_cluster_gap = 1e-4;
   std::size_t extra_frozen = 0;
   GtoBackend integral_backend = kGtoBackend;
@@ -59,7 +60,8 @@ struct MRCIOptions {
   std::size_t eeee_memory_budget = 2UZ * 1024 * 1024 * 1024;  // 2 GiB default
 
   void Validate() const {
-    ArrayRequire(std::isfinite(residual_tolerance) && residual_tolerance > 0.0 &&
+    ArrayRequire(std::isfinite(residual_tolerance) &&
+                     residual_tolerance > 0.0 &&
                      std::isfinite(diagonal_floor) && diagonal_floor > 0.0 &&
                      max_iterations > 0,
                  ArrayErrorCode::kNumeric);
@@ -83,17 +85,17 @@ struct MRCIResult {
   std::size_t n_roots = 0;
   std::size_t total_dimension = 0;
   std::size_t external_dimension = 0;
-  Buffer<double> ref_energies;          // Input CAS reference energies
-  Buffer<double> relaxed_ref_energies;  // <c_ref | H_ref | c_ref> / c0^2
-  Buffer<double> variational_energies;  // Raw variational FIC-MRCISD energies
-  Buffer<double> corr_energies;         // variational - relaxed_ref
-  Buffer<double> ref_weights;           // Physical reference weight c0^2
-  Buffer<double> davidson_q_corrections;       // (1 - c0^2) * dE
-  Buffer<double> davidson_q_energies;          // E_var + (1 - c0^2) * dE
-  Buffer<double> renormalized_q_corrections;   // ((1 - c0^2) / c0^2) * dE
-  Buffer<double> renormalized_q_energies;      // E_var + ((1-c0^2)/c0^2)*dE
+  Buffer<double> ref_energies;            // Input CAS reference energies
+  Buffer<double> relaxed_ref_energies;    // <c_ref | H_ref | c_ref> / c0^2
+  Buffer<double> variational_energies;    // Raw variational FIC-MRCISD energies
+  Buffer<double> corr_energies;           // variational - relaxed_ref
+  Buffer<double> ref_weights;             // Physical reference weight c0^2
+  Buffer<double> davidson_q_corrections;  // (1 - c0^2) * dE
+  Buffer<double> davidson_q_energies;     // E_var + (1 - c0^2) * dE
+  Buffer<double> renormalized_q_corrections;  // ((1 - c0^2) / c0^2) * dE
+  Buffer<double> renormalized_q_energies;     // E_var + ((1-c0^2)/c0^2)*dE
   Buffer<double> residuals;
-  Buffer<T> ref_coefficients;           // [n_model, n_roots] (col-major)
+  Buffer<T> ref_coefficients;  // [n_model, n_roots] (col-major)
   EigenSolverReport solver_report{};
   std::array<MRCIClassReport, kICScalarFamilyCount> class_reports{};
   std::size_t class_report_count = 0;
@@ -116,7 +118,8 @@ ICMOIntegrals<T> MRCICloneIntegrals(const ICMOIntegrals<T>& src,
   dst.e_closed = src.e_closed;
   auto copy_buf = [&](const Buffer<T>& b) {
     auto out = AllocateSolverBuffer<T>(allocator, b.Size());
-    if (b.Size() > 0) std::ranges::copy(b.Span(), out.Span().begin());
+    if (b.Size() > 0)
+      std::ranges::copy(b.Span(), out.Span().begin());
     return out;
   };
   dst.f_core = copy_buf(src.f_core);
@@ -127,7 +130,8 @@ ICMOIntegrals<T> MRCICloneIntegrals(const ICMOIntegrals<T>& src,
   }
   for (std::size_t i = 0; i < 81; ++i) {
     dst.has_eri[i] = src.has_eri[i];
-    if (src.has_eri[i]) dst.eri_blocks[i] = copy_buf(src.eri_blocks[i]);
+    if (src.has_eri[i])
+      dst.eri_blocks[i] = copy_buf(src.eri_blocks[i]);
   }
   dst.InitDeltas(allocator);
   return dst;
@@ -146,10 +150,10 @@ ICMOIntegrals<T> MRCICloneIntegrals(const ICMOIntegrals<T>& src,
 // are exact O(N_ext) diagonal operations!
 
 template <LapackScalar T>
-MRCIResult<T> RunMRCI(
-    const ICMOIntegrals<T>& ints_in, const ICReference<T>& ref,
-    const MRCIOptions& options, Allocator allocator,
-    ExecutionContext* context = nullptr) {
+MRCIResult<T> RunMRCI(const ICMOIntegrals<T>& ints_in,
+                      const ICReference<T>& ref, const MRCIOptions& options,
+                      Allocator allocator,
+                      ExecutionContext* context = nullptr) {
   const Timer<> timer;
   constexpr bool kSpinor = !std::same_as<T, double>;
   constexpr std::size_t kClasses = ICClassCount<T>();
@@ -163,11 +167,9 @@ MRCIResult<T> RunMRCI(
   const std::size_t n_roots = (options.nroots == 0) ? n_m : options.nroots;
 
   // Verify EEEE block availability or budget
-  const auto eeee_slot =
-      ICMOIntegrals<T>::Block2Index(MROrbitalDomain::kExternal,
-                                    MROrbitalDomain::kExternal,
-                                    MROrbitalDomain::kExternal,
-                                    MROrbitalDomain::kExternal);
+  const auto eeee_slot = ICMOIntegrals<T>::Block2Index(
+      MROrbitalDomain::kExternal, MROrbitalDomain::kExternal,
+      MROrbitalDomain::kExternal, MROrbitalDomain::kExternal);
   const bool need_eeee = (ne >= (kSpinor ? 2UZ : 1UZ));
   if (need_eeee) {
     ArrayRequire(ints_in.has_eri[eeee_slot], ArrayErrorCode::kLayout);
@@ -188,6 +190,13 @@ MRCIResult<T> RunMRCI(
     auto tr = ints.Semicanonicalize(allocator);
     eps_i = std::move(tr.eps_i);
     eps_e = std::move(tr.eps_e);
+    if (context && context->Size() > 1) {
+      ints.BroadcastFromRoot(*context, allocator);
+      if (eps_i.Size() > 0)
+        context->Broadcast(eps_i.Span(), 0);
+      if (eps_e.Size() > 0)
+        context->Broadcast(eps_e.Span(), 0);
+    }
   } else {
     const auto ni = ints.dims.n_inactive;
     eps_i = AllocateSolverBuffer<double>(allocator, ni);
@@ -209,11 +218,12 @@ MRCIResult<T> RunMRCI(
   prep_flags.need_active_fock = false;
   prep_flags.need_rhs = true;
   prep_flags.max_rdm_rank = 4;
-  const auto bundle = ICPrepareBundle<T>(ints, ref, prep_flags, eps_i.Span(),
-                                         eps_e.Span(), allocator, context,
-                                         options.workspace_limit);
+  const auto bundle =
+      ICPrepareBundle<T>(ints, ref, prep_flags, eps_i.Span(), eps_e.Span(),
+                         allocator, context, options.workspace_limit);
 
-  // Build orthonormalized, H_act-diagonalized active basis X_eff = X * Z per class.
+  // Build orthonormalized, H_act-diagonalized active basis X_eff = X * Z per
+  // class.
   PmrResource pmr(allocator);
   struct MRCIClassBasis {
     std::size_t cls = 0;
@@ -253,14 +263,16 @@ MRCIResult<T> RunMRCI(
     b.offset = n_ext;
     b.tuples = ICEnumerateExternalTuples<T>(c, ints.dims, eps_i.Span(),
                                             eps_e.Span(), &pmr);
-    if (b.d_raw == 0 || b.n_tuples == 0) continue;
+    if (b.d_raw == 0 || b.n_tuples == 0)
+      continue;
 
     const auto metric = ICMetricSpace<T>::Build(
         NDArray<const T, 2>(blk.metric.Span(), {b.d_raw, b.d_raw}), allocator,
         allocator, options.metric);
     b.r = metric.KeptDimension();
     rep.kept_active_dim = b.r;
-    if (b.r == 0) continue;
+    if (b.r == 0)
+      continue;
 
     // Diagonalize H_act_orth = X^H * dyall_active * X = Z diag(spec) Z^H
     const auto x_v = metric.Transform();
@@ -285,11 +297,11 @@ MRCIResult<T> RunMRCI(
       auto ws_s = AllocateSolverBuffer<T>(allocator, ws.scalar);
       auto ws_r = AllocateSolverBuffer<double>(allocator, ws.real);
       auto ws_i = AllocateSolverBuffer<int>(allocator, ws.integer);
-      const int info = EighInto(
-          NDArray<const T, 2>(h_orth.Span(), {b.r, b.r}),
-          NDArray<double, 1>(b.spec.Span(), {b.r}),
-          NDArray<T, 2>(z_buf.Span(), {b.r, b.r}),
-          LapackWorkspace<T>{ws_s.Span(), ws_r.Span(), ws_i.Span()});
+      const int info =
+          EighInto(NDArray<const T, 2>(h_orth.Span(), {b.r, b.r}),
+                   NDArray<double, 1>(b.spec.Span(), {b.r}),
+                   NDArray<T, 2>(z_buf.Span(), {b.r, b.r}),
+                   LapackWorkspace<T>{ws_s.Span(), ws_r.Span(), ws_i.Span()});
       ArrayRequire(info == 0, ArrayErrorCode::kBackend);
     }
 
@@ -314,7 +326,8 @@ MRCIResult<T> RunMRCI(
   std::ranges::fill(b_orth.Span(), T{});
   for (std::size_t c = 0; c < kClasses; ++c) {
     const auto& b = bases[c];
-    if (b.r == 0 || b.n_tuples == 0) continue;
+    if (b.r == 0 || b.n_tuples == 0)
+      continue;
     const auto& blk = bundle.classes[c];
     const NDArray<const T, 2> xe_v(b.x_eff.Span(), {b.d_raw, b.r});
     auto xtb = AllocateSolverBuffer<T>(allocator, b.r * n_m);
@@ -332,14 +345,16 @@ MRCIResult<T> RunMRCI(
     }
   }
 
-  // Exact Dyall diagonal approximation of (H - E_closed) for Davidson preconditioner
+  // Exact Dyall diagonal approximation of (H - E_closed) for Davidson
+  // preconditioner
   auto diag_h = AllocateSolverBuffer<double>(allocator, n_total);
   for (std::size_t i = 0; i < n_m; ++i) {
     diag_h.Span()[i] = std::real(bundle.active_h_ref.Span()[i * n_m + i]);
   }
   for (std::size_t c = 0; c < kClasses; ++c) {
     const auto& b = bases[c];
-    if (b.r == 0 || b.n_tuples == 0) continue;
+    if (b.r == 0 || b.n_tuples == 0)
+      continue;
     for (std::size_t t = 0; t < b.n_tuples; ++t) {
       for (std::size_t p = 0; p < b.r; ++p) {
         diag_h.Span()[n_m + b.offset + t * b.r + p] =
@@ -370,14 +385,12 @@ MRCIResult<T> RunMRCI(
 
   // Precompute rank 1..4 RDMs for each unique pair (b <= k) if within budget,
   // otherwise stream per matvec (keeping packed spinor 4-RDM compact!).
-  const std::size_t n_ranks =
-      (context && context->Size() > 1)
-          ? static_cast<std::size_t>(context->Size())
-          : 1UZ;
-  const std::size_t my_rank =
-      (context && context->Size() > 1)
-          ? static_cast<std::size_t>(context->Rank())
-          : 0UZ;
+  const std::size_t n_ranks = (context && context->Size() > 1)
+                                  ? static_cast<std::size_t>(context->Size())
+                                  : 1UZ;
+  const std::size_t my_rank = (context && context->Size() > 1)
+                                  ? static_cast<std::size_t>(context->Rank())
+                                  : 0UZ;
   const std::size_t n_pairs = n_m * n_m;
 
   // Estimate per-pair 1..4 RDM bytes
@@ -385,8 +398,7 @@ MRCIResult<T> RunMRCI(
       kSpinor ? WickCombinationCount(na, 4) : na * na * na * na;
   const std::size_t est_pair_bytes =
       (rdm4_side * rdm4_side + na * na) * sizeof(T);
-  const bool cache_rdms =
-      (n_pairs * est_pair_bytes <= options.workspace_limit);
+  const bool cache_rdms = (n_pairs * est_pair_bytes <= options.workspace_limit);
   std::pmr::vector<ICReferenceRDM<T>> rdm_cache(&pmr);
   if (cache_rdms) {
     rdm_cache.resize(n_pairs);
@@ -414,7 +426,8 @@ MRCIResult<T> RunMRCI(
       sig_out[i] = acc;
     }
 
-    if (n_ext == 0) return;
+    if (n_ext == 0)
+      return;
 
     // 2. Reference <-> External coupling via pre-projected B_orth
     for (std::size_t e = 0; e < n_ext; ++e) {
@@ -431,7 +444,8 @@ MRCIResult<T> RunMRCI(
     // 3. External H_act (strictly diagonal in X_eff basis!)
     for (std::size_t c = 0; c < kClasses; ++c) {
       const auto& b = bases[c];
-      if (b.r == 0 || b.n_tuples == 0) continue;
+      if (b.r == 0 || b.n_tuples == 0)
+        continue;
       for (std::size_t t = 0; t < b.n_tuples; ++t) {
         const auto off = n_m + b.offset + t * b.r;
         for (std::size_t p = 0; p < b.r; ++p) {
@@ -458,11 +472,13 @@ MRCIResult<T> RunMRCI(
         break;
       }
     }
-    if (!any_ext_nonzero) return;
+    if (!any_ext_nonzero)
+      return;
 
     for (std::size_t c = 0; c < kClasses; ++c) {
       const auto& b = bases[c];
-      if (b.r == 0 || b.n_tuples == 0) continue;
+      if (b.r == 0 || b.n_tuples == 0)
+        continue;
       const auto d_act = b.d_raw / n_m;
       auto t_prim = AllocateSolverBuffer<T>(allocator, b.n_tuples * b.d_raw);
       const NDArray<const T, 2> y_mat(
@@ -491,7 +507,8 @@ MRCIResult<T> RunMRCI(
     std::array<Buffer<T>, kClasses> sigma_prim;
     for (std::size_t c = 0; c < kClasses; ++c) {
       const auto& b = bases[c];
-      if (b.r == 0 || b.n_tuples == 0) continue;
+      if (b.r == 0 || b.n_tuples == 0)
+        continue;
       sigma_prim[c] = AllocateSolverBuffer<T>(allocator, b.n_tuples * b.d_raw);
       std::ranges::fill(sigma_prim[c].Span(), T{});
     }
@@ -499,7 +516,8 @@ MRCIResult<T> RunMRCI(
     auto accumulate_ws = [&](std::size_t bra_st, const auto& out_views) {
       for (std::size_t c = 0; c < kClasses; ++c) {
         const auto& b = bases[c];
-        if (b.r == 0 || b.n_tuples == 0) continue;
+        if (b.r == 0 || b.n_tuples == 0)
+          continue;
         const auto d_act = b.d_raw / n_m;
         auto g_tmp = AllocateSolverBuffer<T>(allocator, b.n_tuples * d_act);
         std::ranges::fill(g_tmp.Span(), T{});
@@ -510,7 +528,8 @@ MRCIResult<T> RunMRCI(
           auto* dst =
               sigma_prim[c].Span().data() + t * b.d_raw + bra_st * d_act;
           const auto* src = g_tmp.Span().data() + t * d_act;
-          for (std::size_t mu = 0; mu < d_act; ++mu) dst[mu] += src[mu];
+          for (std::size_t mu = 0; mu < d_act; ++mu)
+            dst[mu] += src[mu];
         }
       }
     };
@@ -546,17 +565,18 @@ MRCIResult<T> RunMRCI(
               std::array<std::optional<NDArray<const T>>, kChannels> out_v{};
               for (std::size_t ch = 0; ch < kChannels; ++ch) {
                 const auto slot = Meta::kOutputIndex[ch];
-                if (slot != Meta::kEmptyOutput) out_v[ch] = ws.Output(slot);
+                if (slot != Meta::kEmptyOutput)
+                  out_v[ch] = ws.Output(slot);
               }
               accumulate_ws(bra_st, out_v);
             });
       };
       if constexpr (kSpinor) {
-        run_core.template operator()<ICSpinorMRCISDSigmaData,
-                                     ICSpinorMRCISDSigmaMeta>();
+        run_core.template
+        operator()<ICSpinorMRCISDSigmaData, ICSpinorMRCISDSigmaMeta>();
       } else {
-        run_core.template operator()<ICScalarMRCISDSigmaData,
-                                     ICScalarMRCISDSigmaMeta>();
+        run_core.template
+        operator()<ICScalarMRCISDSigmaData, ICScalarMRCISDSigmaMeta>();
       }
 
       // EEEE particle-particle ladder (channels 0, 1, 3)
@@ -568,17 +588,18 @@ MRCIResult<T> RunMRCI(
                 std::array<std::optional<NDArray<const T>>, kChannels> out_v{};
                 for (std::size_t ch = 0; ch < 4; ++ch) {
                   const auto slot = Meta::kOutputIndex[ch];
-                  if (slot != Meta::kEmptyOutput) out_v[ch] = ws.Output(slot);
+                  if (slot != Meta::kEmptyOutput)
+                    out_v[ch] = ws.Output(slot);
                 }
                 accumulate_ws(bra_st, out_v);
               });
         };
         if constexpr (kSpinor) {
-          run_eeee.template operator()<ICSpinorMRCISDEEEEData,
-                                       ICSpinorMRCISDEEEEMeta>();
+          run_eeee.template
+          operator()<ICSpinorMRCISDEEEEData, ICSpinorMRCISDEEEEMeta>();
         } else {
-          run_eeee.template operator()<ICScalarMRCISDEEEEData,
-                                       ICScalarMRCISDEEEEMeta>();
+          run_eeee.template
+          operator()<ICScalarMRCISDEEEEData, ICScalarMRCISDEEEEMeta>();
         }
       }
     }
@@ -586,8 +607,10 @@ MRCIResult<T> RunMRCI(
     // Reduce across MPI ranks and project back into X_eff orthonormal basis
     for (std::size_t c = 0; c < kClasses; ++c) {
       const auto& b = bases[c];
-      if (b.r == 0 || b.n_tuples == 0) continue;
-      if (n_ranks > 1) context->Sum(sigma_prim[c].Span());
+      if (b.r == 0 || b.n_tuples == 0)
+        continue;
+      if (n_ranks > 1)
+        context->Sum(sigma_prim[c].Span());
       MatmulInto(
           NDArray<const T, 2>(sigma_prim[c].Span(), {b.n_tuples, b.d_raw}),
           NDArray<const T, 2>(b.x_eff_conj.Span(), {b.d_raw, b.r}),
@@ -601,9 +624,11 @@ MRCIResult<T> RunMRCI(
   auto vec_op = [&](NDArray<const T, 1> x_vec, NDArray<T, 1> y_vec) {
     auto v_col = AllocateSolverBuffer<T>(allocator, n_total);
     auto s_col = AllocateSolverBuffer<T>(allocator, n_total);
-    for (std::size_t i = 0; i < n_total; ++i) v_col.Span()[i] = x_vec.At({i});
+    for (std::size_t i = 0; i < n_total; ++i)
+      v_col.Span()[i] = x_vec.At({i});
     apply_one(v_col.Span(), s_col.Span());
-    for (std::size_t i = 0; i < n_total; ++i) y_vec.At({i}) = s_col.Span()[i];
+    for (std::size_t i = 0; i < n_total; ++i)
+      y_vec.At({i}) = s_col.Span()[i];
   };
 
   // Exact Dyall diagonal preconditioner for DavidsonInto
@@ -646,14 +671,16 @@ MRCIResult<T> RunMRCI(
   d_opts.block_size = (options.block_size == 0) ? n_roots : options.block_size;
   const std::size_t auto_sub =
       std::min(n_total, std::max<std::size_t>(32, 8 * n_roots));
-  d_opts.max_subspace =
-      (options.max_subspace == 0) ? auto_sub : std::min(n_total, options.max_subspace);
+  d_opts.max_subspace = (options.max_subspace == 0)
+                            ? auto_sub
+                            : std::min(n_total, options.max_subspace);
   d_opts.max_subspace = std::max(d_opts.max_subspace, init_cols);
-  const std::size_t auto_keep =
-      std::min(d_opts.max_subspace > n_roots ? d_opts.max_subspace - 1 : n_roots,
-               std::max(2 * n_roots, n_roots + 4));
-  d_opts.restart_keep =
-      (options.restart_keep == 0) ? std::max(n_roots, auto_keep) : options.restart_keep;
+  const std::size_t auto_keep = std::min(
+      d_opts.max_subspace > n_roots ? d_opts.max_subspace - 1 : n_roots,
+      std::max(2 * n_roots, n_roots + 4));
+  d_opts.restart_keep = (options.restart_keep == 0)
+                            ? std::max(n_roots, auto_keep)
+                            : options.restart_keep;
   if (d_opts.max_subspace == n_total) {
     d_opts.restart_keep = n_roots;
   } else {
@@ -661,10 +688,11 @@ MRCIResult<T> RunMRCI(
         std::clamp(d_opts.restart_keep, n_roots, d_opts.max_subspace - 1);
   }
   d_opts.max_iterations = options.max_iterations;
-  d_opts.max_matvecs = std::max<std::size_t>(options.max_iterations * n_roots * 2,
-                                             4000UZ);
+  d_opts.max_matvecs =
+      std::max<std::size_t>(options.max_iterations * n_roots * 2, 4000UZ);
   d_opts.tolerance.absolute = options.residual_tolerance;
   d_opts.tolerance.relative = options.residual_tolerance;
+  d_opts.hermitian_relative = options.hermitian_relative;
   d_opts.restart_cluster_gap = options.restart_cluster_gap;
 
   const NDArraySpace<T> space(n_total);
@@ -685,7 +713,8 @@ MRCIResult<T> RunMRCI(
   ArrayRequire(res.solver_report.converged_roots == n_roots,
                ArrayErrorCode::kNumeric);
 
-  // Extract variational energies, reference weights, and separate +Q corrections!
+  // Extract variational energies, reference weights, and separate +Q
+  // corrections!
   res.ref_energies = AllocateSolverBuffer<double>(allocator, n_m);
   std::ranges::copy(ref.cas_energies.Span(), res.ref_energies.Span().begin());
   res.relaxed_ref_energies = AllocateSolverBuffer<double>(allocator, n_roots);
@@ -696,7 +725,8 @@ MRCIResult<T> RunMRCI(
   res.davidson_q_energies = AllocateSolverBuffer<double>(allocator, n_roots);
   res.renormalized_q_corrections =
       AllocateSolverBuffer<double>(allocator, n_roots);
-  res.renormalized_q_energies = AllocateSolverBuffer<double>(allocator, n_roots);
+  res.renormalized_q_energies =
+      AllocateSolverBuffer<double>(allocator, n_roots);
   res.residuals = AllocateSolverBuffer<double>(allocator, n_roots);
   res.ref_coefficients = AllocateSolverBuffer<T>(allocator, n_m * n_roots);
 
@@ -756,7 +786,8 @@ MRCIResult<T> RunMRCI(
   return res;
 }
 
-// High-level molecular FIC-MRCISD facade composable directly from HF + MCSCFResult.
+// High-level molecular FIC-MRCISD facade composable directly from HF +
+// MCSCFResult.
 template <class HF, std::size_t targets, LapackScalar T>
 class MRCI {
   static constexpr bool kSpinor = !std::same_as<T, double>;
@@ -774,8 +805,7 @@ class MRCI {
     return res;
   }
 
-  MRCIResult<T> Run(ExecutionContext& context,
-                    const MRCIOptions& options = {},
+  MRCIResult<T> Run(ExecutionContext& context, const MRCIOptions& options = {},
                     std::span<const std::size_t> model_subset = {}) const {
     options.Validate();
     const auto allocator = mcscf_.reference.Molecule().GetAllocator();
@@ -787,7 +817,8 @@ class MRCI {
     // Preflight EEEE memory budget before running full AO2MO!
     const auto ne = partition.n_external;
     const std::size_t eeee_bytes =
-        (ne > 0 && ne * ne <= std::numeric_limits<std::size_t>::max() / (ne * ne))
+        (ne > 0 &&
+         ne * ne <= std::numeric_limits<std::size_t>::max() / (ne * ne))
             ? (ne * ne * ne * ne * sizeof(T))
             : std::numeric_limits<std::size_t>::max();
     ArrayRequire(eeee_bytes <= options.eeee_memory_budget,

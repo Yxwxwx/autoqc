@@ -49,7 +49,8 @@ void ICMRExecuteProgram(const ICMOIntegrals<T>& ints,
     } else {
       const auto ch = slot - 107;
       ArrayRequire(ch < amplitudes.size(), ArrayErrorCode::kBounds);
-      const auto& desc = kSpinor ? kICSpinorChannels[ch] : kICScalarChannels[ch];
+      const auto& desc =
+          kSpinor ? kICSpinorChannels[ch] : kICScalarChannels[ch];
       std::array<IndexSpace, 4> sp{};
       for (std::size_t k = 0; k < desc.arity; ++k) {
         sp[k] = ints.SpaceFor(desc.domains[k]);
@@ -63,7 +64,8 @@ void ICMRExecuteProgram(const ICMOIntegrals<T>& ints,
   auto values =
       AllocateSolverBuffer<T>(allocator, std::max<std::size_t>(1, val_elems));
   WickContractionWorkspace<T, Data> ws(
-      allocator, leaves, values.Span().first(val_elems), workspace_limit);
+      allocator, leaves, values.Span().first(val_elems), workspace_limit,
+      EinsumExecutionPolicy{DefaultThreadLimit(), EinsumThreading::kAuto});
   auto scratch = AllocateSolverBuffer<T>(
       allocator, std::max<std::size_t>(1, ws.WorkspaceElements()));
   ws.Execute(scratch.Span().first(ws.WorkspaceElements()));
@@ -72,12 +74,14 @@ void ICMRExecuteProgram(const ICMOIntegrals<T>& ints,
 
 template <LapackScalar T>
 constexpr std::size_t ICClassCount() noexcept {
-  return std::same_as<T, double> ? kICScalarFamilyCount : kICExternalSectorCount;
+  return std::same_as<T, double> ? kICScalarFamilyCount
+                                 : kICExternalSectorCount;
 }
 
 template <LapackScalar T>
 constexpr std::size_t ICChannelCount() noexcept {
-  return std::same_as<T, double> ? kICScalarChannelCount : kICSpinorChannelCount;
+  return std::same_as<T, double> ? kICScalarChannelCount
+                                 : kICSpinorChannelCount;
 }
 
 template <LapackScalar T>
@@ -112,8 +116,9 @@ constexpr std::size_t ICClassActiveDim(std::size_t cls,
 struct ICExternalTuple {
   std::array<std::size_t, 4> idx{};  // packed non-active indices
   std::size_t arity = 0;
-  double delta_orb = 0.0;   // sum eps_E - sum eps_I
-  double pair_scale = 1.0;  // N^+_{ij,rs} for scalar +, 0.5 for scalar -, 1.0 else
+  double delta_orb = 0.0;  // sum eps_E - sum eps_I
+  double pair_scale =
+      1.0;  // N^+_{ij,rs} for scalar +, 0.5 for scalar -, 1.0 else
 };
 
 template <LapackScalar T>
@@ -123,8 +128,12 @@ std::pmr::vector<ICExternalTuple> ICEnumerateExternalTuples(
     std::pmr::memory_resource* resource) {
   std::pmr::vector<ICExternalTuple> out(resource);
   const auto ni = dims.n_inactive, ne = dims.n_external;
-  const auto ei = [&](std::size_t i) { return i < eps_i.size() ? eps_i[i] : 0.0; };
-  const auto ee = [&](std::size_t r) { return r < eps_e.size() ? eps_e[r] : 0.0; };
+  const auto ei = [&](std::size_t i) {
+    return i < eps_i.size() ? eps_i[i] : 0.0;
+  };
+  const auto ee = [&](std::size_t r) {
+    return r < eps_e.size() ? eps_e[r] : 0.0;
+  };
 
   if constexpr (!std::same_as<T, double>) {
     switch (static_cast<ICSector>(cls)) {
@@ -133,7 +142,8 @@ std::pmr::vector<ICExternalTuple> ICEnumerateExternalTuples(
           for (std::size_t j = i + 1; j < ni; ++j)
             for (std::size_t r = 0; r < ne; ++r)
               for (std::size_t s = r + 1; s < ne; ++s)
-                out.push_back({{i, j, r, s}, 4, ee(r) + ee(s) - ei(i) - ei(j), 1.0});
+                out.push_back(
+                    {{i, j, r, s}, 4, ee(r) + ee(s) - ei(i) - ei(j), 1.0});
         break;
       case ICSector::kCAVV:
         for (std::size_t i = 0; i < ni; ++i)
@@ -190,7 +200,8 @@ std::pmr::vector<ICExternalTuple> ICEnumerateExternalTuples(
           for (std::size_t j = i + 1; j < ni; ++j)
             for (std::size_t r = 0; r < ne; ++r)
               for (std::size_t s = r + 1; s < ne; ++s)
-                out.push_back({{i, j, r, s}, 4, ee(r) + ee(s) - ei(i) - ei(j), 0.5});
+                out.push_back(
+                    {{i, j, r, s}, 4, ee(r) + ee(s) - ei(i) - ei(j), 0.5});
         break;
       case ICScalarFamily::kCAVVPlus:
         for (std::size_t i = 0; i < ni; ++i)
@@ -225,8 +236,10 @@ std::pmr::vector<ICExternalTuple> ICEnumerateExternalTuples(
       case ICScalarFamily::kAAVVPlus:
         for (std::size_t r = 0; r < ne; ++r)
           for (std::size_t s = r; s < ne; ++s)
-            out.push_back(
-                {{r, s, 0, 0}, 2, ee(r) + ee(s), ICScalarSymmetricPairScale(r == s)});
+            out.push_back({{r, s, 0, 0},
+                           2,
+                           ee(r) + ee(s),
+                           ICScalarSymmetricPairScale(r == s)});
         break;
       case ICScalarFamily::kAAVVMinus:
         for (std::size_t r = 0; r < ne; ++r)
@@ -236,8 +249,10 @@ std::pmr::vector<ICExternalTuple> ICEnumerateExternalTuples(
       case ICScalarFamily::kCCAAPlus:
         for (std::size_t i = 0; i < ni; ++i)
           for (std::size_t j = i; j < ni; ++j)
-            out.push_back(
-                {{i, j, 0, 0}, 2, -ei(i) - ei(j), ICScalarSymmetricPairScale(i == j)});
+            out.push_back({{i, j, 0, 0},
+                           2,
+                           -ei(i) - ei(j),
+                           ICScalarSymmetricPairScale(i == j)});
         break;
       case ICScalarFamily::kCCAAMinus:
         for (std::size_t i = 0; i < ni; ++i)
@@ -280,7 +295,8 @@ void ICForEachActiveIndex(std::size_t cls, std::size_t n_a, Fn&& fn) {
         break;
       case ICSector::kCAVV:
       case ICSector::kCCAV:
-        for (std::size_t a = 0; a < n_a; ++a) fn(mu++, 0UZ, a);
+        for (std::size_t a = 0; a < n_a; ++a)
+          fn(mu++, 0UZ, a);
         break;
       case ICSector::kAAVV:
       case ICSector::kCCAA:
@@ -295,14 +311,16 @@ void ICForEachActiveIndex(std::size_t cls, std::size_t n_a, Fn&& fn) {
             fn(mu++, 1UZ, a * n_a + b);
         break;
       case ICSector::kAAAV:
-        for (std::size_t a = 0; a < n_a; ++a) fn(mu++, 0UZ, a);
+        for (std::size_t a = 0; a < n_a; ++a)
+          fn(mu++, 0UZ, a);
         for (std::size_t a = 0; a < n_a; ++a)
           for (std::size_t b = 0; b < n_a; ++b)
             for (std::size_t c = b + 1; c < n_a; ++c)
               fn(mu++, 1UZ, (a * n_a + b) * n_a + c);
         break;
       case ICSector::kCAAA:
-        for (std::size_t a = 0; a < n_a; ++a) fn(mu++, 0UZ, a);
+        for (std::size_t a = 0; a < n_a; ++a)
+          fn(mu++, 0UZ, a);
         for (std::size_t a = 0; a < n_a; ++a)
           for (std::size_t b = a + 1; b < n_a; ++b)
             for (std::size_t c = 0; c < n_a; ++c)
@@ -322,7 +340,8 @@ void ICForEachActiveIndex(std::size_t cls, std::size_t n_a, Fn&& fn) {
       case ICScalarFamily::kCAVVMinus:
       case ICScalarFamily::kCCAVPlus:
       case ICScalarFamily::kCCAVMinus:
-        for (std::size_t a = 0; a < n_a; ++a) fn(mu++, 0UZ, a);
+        for (std::size_t a = 0; a < n_a; ++a)
+          fn(mu++, 0UZ, a);
         break;
       case ICScalarFamily::kAAVVPlus:
       case ICScalarFamily::kCCAAPlus:
@@ -347,7 +366,8 @@ void ICForEachActiveIndex(std::size_t cls, std::size_t n_a, Fn&& fn) {
         break;
       case ICScalarFamily::kAAAV:
       case ICScalarFamily::kCAAA:
-        for (std::size_t a = 0; a < n_a; ++a) fn(mu++, 0UZ, a);
+        for (std::size_t a = 0; a < n_a; ++a)
+          fn(mu++, 0UZ, a);
         for (std::size_t a = 0; a < n_a; ++a)
           for (std::size_t b = 0; b < n_a; ++b)
             for (std::size_t c = 0; c < n_a; ++c)
@@ -366,7 +386,8 @@ void ICAssembleActiveMatrixBlock(std::size_t cls, std::size_t n_a,
   ArrayRequire(dst.shape()[0] == d && dst.shape()[1] == d,
                ArrayErrorCode::kShape);
   FillInto(dst, T{});
-  if (d == 0) return;
+  if (d == 0)
+    return;
 
   constexpr bool kSpinor = !std::same_as<T, double>;
   // Collect component-pair block index -> (bra_comp, ket_comp, ket_stride).
@@ -398,7 +419,8 @@ void ICAssembleActiveMatrixBlock(std::size_t cls, std::size_t n_a,
     const std::size_t ar = kSpinor ? kICSpinorActiveBlocks[blk].ket_arity
                                    : kICScalarActiveBlocks[blk].ket_arity;
     std::size_t sz = 1;
-    for (std::size_t k = 0; k < ar; ++k) sz *= n_a;
+    for (std::size_t k = 0; k < ar; ++k)
+      sz *= n_a;
     return sz;
   };
 
@@ -408,10 +430,12 @@ void ICAssembleActiveMatrixBlock(std::size_t cls, std::size_t n_a,
             cls, n_a, [&](std::size_t nu, std::size_t kc, std::size_t klin) {
               const auto blk = find_block(bc, kc);
               const auto slot = Meta::kOutputIndex[blk];
-              if (slot == Meta::kEmptyOutput) return;
+              if (slot == Meta::kEmptyOutput)
+                return;
               const auto view = ws.Output(slot);
               const auto ksz = ket_full_size(blk);
-              dst.At({mu, nu}) = view.Read(view.LinearOffset(blin * ksz + klin));
+              dst.At({mu, nu}) =
+                  view.Read(view.LinearOffset(blin * ksz + klin));
             });
       });
 }
@@ -436,7 +460,8 @@ void ICMapClassChannelsImpl(std::size_t cls,
     if constexpr (kScatter) {
       ch_views[ch][lin] += T(scale) * cls_arr.At({t, mu});
     } else {
-      if (!ch_views[ch].has_value()) return;
+      if (!ch_views[ch].has_value())
+        return;
       const auto& v = *ch_views[ch];
       cls_arr.At({t, mu}) += T(scale) * v.Read(v.LinearOffset(lin));
     }
@@ -807,9 +832,9 @@ void ICFillSCPerturberCoeffInto(std::size_t cls, const ICExternalTuple& tup,
       case ICScalarFamily::kAAVVPlus: {
         const auto g = ints.ERIBlock(E, A, E, A);
         const auto r = idx[0], s = idx[1];
-        // H has 1/2 sum_{a,b} [(rb|sa) E_{rb} E_{sa} + (sb|ra) E_{sb} E_{ra}] for r<s,
-        // or 1/2 sum_{a,b} (rb|ra) E_{rb} E_{ra} for r==s.
-        // Summed over a <= b: off-diagonal a < b collects both (a,b) and (b,a)!
+        // H has 1/2 sum_{a,b} [(rb|sa) E_{rb} E_{sa} + (sb|ra) E_{sb} E_{ra}]
+        // for r<s, or 1/2 sum_{a,b} (rb|ra) E_{rb} E_{ra} for r==s. Summed over
+        // a <= b: off-diagonal a < b collects both (a,b) and (b,a)!
         std::size_t mu = 0;
         for (std::size_t a = 0; a < na; ++a) {
           for (std::size_t b = a; b < na; ++b, ++mu) {
@@ -817,8 +842,8 @@ void ICFillSCPerturberCoeffInto(std::size_t cls, const ICExternalTuple& tup,
             if (r == s) {
               out[mu] = mult * g.At({r, b, r, a}) / (2.0 * sc);
             } else {
-              out[mu] = mult * (g.At({r, b, s, a}) + g.At({s, b, r, a})) /
-                        (2.0 * sc);
+              out[mu] =
+                  mult * (g.At({r, b, s, a}) + g.At({s, b, r, a})) / (2.0 * sc);
             }
           }
         }
@@ -843,8 +868,8 @@ void ICFillSCPerturberCoeffInto(std::size_t cls, const ICExternalTuple& tup,
             if (i == j) {
               out[mu] = mult * g.At({b, i, a, i}) / (2.0 * sc);
             } else {
-              out[mu] = mult * (g.At({b, i, a, j}) + g.At({b, j, a, i})) /
-                        (2.0 * sc);
+              out[mu] =
+                  mult * (g.At({b, i, a, j}) + g.At({b, j, a, i})) / (2.0 * sc);
             }
           }
         }
@@ -928,17 +953,20 @@ struct ICPreparedClass {
   std::size_t n_model = 0;
   std::size_t d_act = 0;
   std::size_t n_tuples = 0;
-  Buffer<T> metric;        // [n_model * d_act, n_model * d_act]
-  Buffer<T> dyall_diag;    // [n_model, d_act, d_act] when dyall_diagonal_only
-  Buffer<T> dyall_active;  // [n_model * d_act, n_model * d_act] <I|O† H_act O|J>
-  Buffer<T> active_fock;   // [n_model * d_act, n_model * d_act] <I|O† F_AA O|J>
-  Buffer<T> source;        // [n_tuples, n_model * d_act, n_model]
+  Buffer<T> metric;      // [n_model * d_act, n_model * d_act]
+  Buffer<T> dyall_diag;  // [n_model, d_act, d_act] when dyall_diagonal_only
+  Buffer<T>
+      dyall_active;       // [n_model * d_act, n_model * d_act] <I|O† H_act O|J>
+  Buffer<T> active_fock;  // [n_model * d_act, n_model * d_act] <I|O† F_AA O|J>
+  Buffer<T> source;       // [n_tuples, n_model * d_act, n_model]
   double metric_herm_defect = 0.0;
   double dyall_adjoint_defect = 0.0;
   double dyall_restoration_defect = 0.0;
   double active_fock_herm_defect = 0.0;
 
-  std::size_t TotalActDim() const noexcept { return n_model * d_act; }
+  std::size_t TotalActDim() const noexcept {
+    return n_model * d_act;
+  }
 };
 
 template <LapackScalar T>
@@ -955,14 +983,12 @@ struct ICPreparedBundle {
 // reverse-pair adjoint reuse for I < J) so peak spinor 4-RDM memory is O(1)
 // packed pairs (~50-100 MiB for F CAS(7,16)), never storing all N^2 pairs!
 template <LapackScalar T>
-ICPreparedBundle<T> ICPrepareBundle(const ICMOIntegrals<T>& ints,
-                                    const ICReference<T>& ref,
-                                    const ICPrepareFlags& flags,
-                                    std::span<const double> eps_i,
-                                    std::span<const double> eps_e,
-                                    Allocator allocator,
-                                    ExecutionContext* context = nullptr,
-                                    std::size_t workspace_limit = 512UZ * 1024 * 1024) {
+ICPreparedBundle<T> ICPrepareBundle(
+    const ICMOIntegrals<T>& ints, const ICReference<T>& ref,
+    const ICPrepareFlags& flags, std::span<const double> eps_i,
+    std::span<const double> eps_e, Allocator allocator,
+    ExecutionContext* context = nullptr,
+    std::size_t workspace_limit = 512UZ * 1024 * 1024) {
   constexpr bool kSpinor = !std::same_as<T, double>;
   constexpr std::size_t kClasses = ICClassCount<T>();
   constexpr std::size_t kChannels = ICChannelCount<T>();
@@ -978,7 +1004,8 @@ ICPreparedBundle<T> ICPrepareBundle(const ICMOIntegrals<T>& ints,
   for (std::size_t i = 0; i < n_m; ++i) {
     for (std::size_t j = 0; j < n_m; ++j) {
       T v = ref.h_ref.Span()[i * n_m + j];
-      if (i == j) v -= T(ints.e_closed);
+      if (i == j)
+        v -= T(ints.e_closed);
       bundle.active_h_ref.Span()[i * n_m + j] = v;
     }
   }
@@ -1053,7 +1080,8 @@ ICPreparedBundle<T> ICPrepareBundle(const ICMOIntegrals<T>& ints,
             ints, rdm, {}, allocator, workspace_limit, [&](const auto& ws) {
               for (std::size_t c = 0; c < kClasses; ++c) {
                 const auto d = bundle.classes[c].d_act;
-                if (d == 0) continue;
+                if (d == 0)
+                  continue;
                 auto tmp = AllocateSolverBuffer<T>(allocator, d * d);
                 NDArray<T, 2> mat(tmp.Span(), {d, d});
                 ICAssembleActiveMatrixBlock<T, Meta>(c, na, ws, mat);
@@ -1063,11 +1091,11 @@ ICPreparedBundle<T> ICPrepareBundle(const ICMOIntegrals<T>& ints,
             });
       };
       if constexpr (kSpinor) {
-        run_m.template operator()<ICSpinorActiveMetricData,
-                                  ICSpinorActiveMetricMeta>();
+        run_m.template
+        operator()<ICSpinorActiveMetricData, ICSpinorActiveMetricMeta>();
       } else {
-        run_m.template operator()<ICScalarActiveMetricData,
-                                  ICScalarActiveMetricMeta>();
+        run_m.template
+        operator()<ICScalarActiveMetricData, ICScalarActiveMetricMeta>();
       }
     }
     if (do_dyall) {
@@ -1076,17 +1104,19 @@ ICPreparedBundle<T> ICPrepareBundle(const ICMOIntegrals<T>& ints,
             ints, rdm, {}, allocator, workspace_limit, [&](const auto& ws) {
               for (std::size_t c = 0; c < kClasses; ++c) {
                 const auto d = bundle.classes[c].d_act;
-                if (d == 0) continue;
+                if (d == 0)
+                  continue;
                 auto tmp = AllocateSolverBuffer<T>(allocator, d * d);
                 NDArray<T, 2> mat(tmp.Span(), {d, d});
                 ICAssembleActiveMatrixBlock<T, Meta>(c, na, ws, mat);
                 if (flags.dyall_diagonal_only) {
-                  std::ranges::copy(
-                      tmp.Span(),
-                      bundle.classes[c].dyall_diag.Span().subspan(b * d * d,
-                                                                  d * d).begin());
+                  std::ranges::copy(tmp.Span(), bundle.classes[c]
+                                                    .dyall_diag.Span()
+                                                    .subspan(b * d * d, d * d)
+                                                    .begin());
                 } else {
-                  // Store R = <I|O†[H_act,O]|J> into dyall_active; restored in-place below.
+                  // Store R = <I|O†[H_act,O]|J> into dyall_active; restored
+                  // in-place below.
                   place_tile(bundle.classes[c].dyall_active, d, b, k,
                              mat.AsConst(), false);
                 }
@@ -1094,11 +1124,11 @@ ICPreparedBundle<T> ICPrepareBundle(const ICMOIntegrals<T>& ints,
             });
       };
       if constexpr (kSpinor) {
-        run_d.template operator()<ICSpinorActiveDyallData,
-                                  ICSpinorActiveDyallMeta>();
+        run_d.template
+        operator()<ICSpinorActiveDyallData, ICSpinorActiveDyallMeta>();
       } else {
-        run_d.template operator()<ICScalarActiveDyallData,
-                                  ICScalarActiveDyallMeta>();
+        run_d.template
+        operator()<ICScalarActiveDyallData, ICScalarActiveDyallMeta>();
       }
     }
     if (do_fock) {
@@ -1107,7 +1137,8 @@ ICPreparedBundle<T> ICPrepareBundle(const ICMOIntegrals<T>& ints,
             ints, rdm, {}, allocator, workspace_limit, [&](const auto& ws) {
               for (std::size_t c = 0; c < kClasses; ++c) {
                 const auto d = bundle.classes[c].d_act;
-                if (d == 0) continue;
+                if (d == 0)
+                  continue;
                 auto tmp = AllocateSolverBuffer<T>(allocator, d * d);
                 NDArray<T, 2> mat(tmp.Span(), {d, d});
                 ICAssembleActiveMatrixBlock<T, Meta>(c, na, ws, mat);
@@ -1117,11 +1148,11 @@ ICPreparedBundle<T> ICPrepareBundle(const ICMOIntegrals<T>& ints,
             });
       };
       if constexpr (kSpinor) {
-        run_f.template operator()<ICSpinorActiveFockData,
-                                  ICSpinorActiveFockMeta>();
+        run_f.template
+        operator()<ICSpinorActiveFockData, ICSpinorActiveFockMeta>();
       } else {
-        run_f.template operator()<ICScalarActiveFockData,
-                                  ICScalarActiveFockMeta>();
+        run_f.template
+        operator()<ICScalarActiveFockData, ICScalarActiveFockMeta>();
       }
     }
     if (do_rhs) {
@@ -1137,7 +1168,8 @@ ICPreparedBundle<T> ICPrepareBundle(const ICMOIntegrals<T>& ints,
               }
               for (std::size_t c = 0; c < kClasses; ++c) {
                 auto& blk = bundle.classes[c];
-                if (blk.n_tuples == 0 || blk.d_act == 0) continue;
+                if (blk.n_tuples == 0 || blk.d_act == 0)
+                  continue;
                 auto tmp = AllocateSolverBuffer<T>(allocator,
                                                    blk.n_tuples * blk.d_act);
                 std::ranges::fill(tmp.Span(), T{});
@@ -1147,8 +1179,9 @@ ICPreparedBundle<T> ICPrepareBundle(const ICMOIntegrals<T>& ints,
                 const auto md = n_m * blk.d_act;
                 for (std::size_t t = 0; t < blk.n_tuples; ++t) {
                   for (std::size_t mu = 0; mu < blk.d_act; ++mu) {
-                    blk.source.Span()[(t * md + (b * blk.d_act + mu)) * n_m +
-                                      k] = gathered.At({t, mu});
+                    blk.source
+                        .Span()[(t * md + (b * blk.d_act + mu)) * n_m + k] =
+                        gathered.At({t, mu});
                   }
                 }
               }
@@ -1168,10 +1201,9 @@ ICPreparedBundle<T> ICPrepareBundle(const ICMOIntegrals<T>& ints,
     for (std::size_t k = b; k < n_m; ++k) {
       const bool pair_dyall =
           flags.need_dyall && (!flags.dyall_diagonal_only || b == k);
-      const auto pair_rank =
-          (pair_dyall || flags.need_active_fock)
-              ? flags.max_rdm_rank
-              : std::min<std::size_t>(flags.max_rdm_rank, 3);
+      const auto pair_rank = (pair_dyall || flags.need_active_fock)
+                                 ? flags.max_rdm_rank
+                                 : std::min<std::size_t>(flags.max_rdm_rank, 3);
       const auto rdm = ref.ComputeRDM(b, k, pair_rank, allocator, context);
       run_pair_active(b, k, rdm, flags.need_metric, pair_dyall,
                       flags.need_active_fock, flags.need_rhs);
@@ -1192,14 +1224,14 @@ ICPreparedBundle<T> ICPrepareBundle(const ICMOIntegrals<T>& ints,
   for (std::size_t c = 0; c < kClasses; ++c) {
     auto& blk = bundle.classes[c];
     const auto md = blk.TotalActDim();
-    if (md == 0) continue;
+    if (md == 0)
+      continue;
     auto herm_defect = [&](const Buffer<T>& m) {
       double err = 0.0;
       for (std::size_t i = 0; i < md; ++i)
         for (std::size_t j = 0; j < md; ++j)
-          err = std::max(
-              err, std::abs(m.Span()[i * md + j] -
-                            ArrayConjugate(m.Span()[j * md + i])));
+          err = std::max(err, std::abs(m.Span()[i * md + j] -
+                                       ArrayConjugate(m.Span()[j * md + i])));
       return err;
     };
     if (flags.need_metric) {
@@ -1243,6 +1275,103 @@ ICPreparedBundle<T> ICPrepareBundle(const ICMOIntegrals<T>& ints,
     }
   }
   return bundle;
+}
+
+// Restrict a prepared SA bundle to a subset of model roots (e.g. Fluorine 4+2
+// P3/2 / P1/2 groups) BEFORE solving, keeping the unchanged SA Fock/Dyall
+// operator and avoiding any 4-RDM or active-tensor recomputation.
+template <LapackScalar T>
+ICPreparedBundle<T> ICSubsetPreparedBundle(
+    const ICPreparedBundle<T>& full, std::span<const std::size_t> selected,
+    Allocator allocator) {
+  constexpr std::size_t kClasses = ICClassCount<T>();
+  const auto n_full = full.n_model;
+  const auto n_sub = selected.size();
+  ArrayRequire(n_sub > 0 && n_sub <= n_full, ArrayErrorCode::kShape);
+  for (std::size_t i = 0; i < n_sub; ++i) {
+    ArrayRequire(selected[i] < n_full, ArrayErrorCode::kBounds);
+  }
+
+  ICPreparedBundle<T> out;
+  out.n_model = n_sub;
+  out.h_ref = AllocateSolverBuffer<T>(allocator, n_sub * n_sub);
+  out.active_h_ref = AllocateSolverBuffer<T>(allocator, n_sub * n_sub);
+  for (std::size_t i = 0; i < n_sub; ++i) {
+    for (std::size_t j = 0; j < n_sub; ++j) {
+      out.h_ref.Span()[i * n_sub + j] =
+          full.h_ref.Span()[selected[i] * n_full + selected[j]];
+      out.active_h_ref.Span()[i * n_sub + j] =
+          full.active_h_ref.Span()[selected[i] * n_full + selected[j]];
+    }
+  }
+
+  auto slice_mat = [&](const Buffer<T>& src, std::size_t d) -> Buffer<T> {
+    if (src.Size() == 0)
+      return {};
+    const auto md_f = n_full * d;
+    const auto md_s = n_sub * d;
+    auto dst = AllocateSolverBuffer<T>(allocator, md_s * md_s);
+    for (std::size_t bi = 0; bi < n_sub; ++bi) {
+      const auto sb = selected[bi];
+      for (std::size_t mu = 0; mu < d; ++mu) {
+        const auto srow = sb * d + mu;
+        const auto drow = bi * d + mu;
+        for (std::size_t kj = 0; kj < n_sub; ++kj) {
+          const auto sk = selected[kj];
+          std::copy_n(src.Span().data() + srow * md_f + sk * d, d,
+                      dst.Span().data() + drow * md_s + kj * d);
+        }
+      }
+    }
+    return dst;
+  };
+
+  for (std::size_t c = 0; c < kClasses; ++c) {
+    const auto& src = full.classes[c];
+    auto& dst = out.classes[c];
+    dst.cls = src.cls;
+    dst.n_model = n_sub;
+    dst.d_act = src.d_act;
+    dst.n_tuples = src.n_tuples;
+    dst.metric_herm_defect = src.metric_herm_defect;
+    dst.dyall_adjoint_defect = src.dyall_adjoint_defect;
+    dst.dyall_restoration_defect = src.dyall_restoration_defect;
+    dst.active_fock_herm_defect = src.active_fock_herm_defect;
+    const auto d = src.d_act;
+    if (d == 0)
+      continue;
+    dst.metric = slice_mat(src.metric, d);
+    dst.dyall_active = slice_mat(src.dyall_active, d);
+    dst.active_fock = slice_mat(src.active_fock, d);
+    if (src.dyall_diag.Size() > 0) {
+      dst.dyall_diag = AllocateSolverBuffer<T>(allocator, n_sub * d * d);
+      for (std::size_t i = 0; i < n_sub; ++i) {
+        std::copy_n(src.dyall_diag.Span().data() + selected[i] * d * d, d * d,
+                    dst.dyall_diag.Span().data() + i * d * d);
+      }
+    }
+    if (src.source.Size() > 0 && src.n_tuples > 0) {
+      const auto md_f = n_full * d;
+      const auto md_s = n_sub * d;
+      dst.source =
+          AllocateSolverBuffer<T>(allocator, src.n_tuples * md_s * n_sub);
+      for (std::size_t t = 0; t < src.n_tuples; ++t) {
+        for (std::size_t bi = 0; bi < n_sub; ++bi) {
+          const auto sb = selected[bi];
+          for (std::size_t mu = 0; mu < d; ++mu) {
+            const auto srow = sb * d + mu;
+            const auto drow = bi * d + mu;
+            for (std::size_t kj = 0; kj < n_sub; ++kj) {
+              const auto sk = selected[kj];
+              dst.source.Span()[(t * md_s + drow) * n_sub + kj] =
+                  src.source.Span()[(t * md_f + srow) * n_full + sk];
+            }
+          }
+        }
+      }
+    }
+  }
+  return out;
 }
 
 }  // namespace autoqc

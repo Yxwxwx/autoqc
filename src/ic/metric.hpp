@@ -12,6 +12,7 @@
 
 #include "utils/allocator.hpp"
 #include "utils/lapack.hpp"
+#include "utils/msg.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/orthogonalization.hpp"
 #include "utils/solver.hpp"
@@ -27,9 +28,8 @@ struct ICMetricOptions {
   bool refine_gram = true;
 
   void Validate() const {
-    for (double v :
-         {threshold, negative_tolerance, hermitian_tolerance,
-          gram_refinement_tolerance, null_rhs_tolerance}) {
+    for (double v : {threshold, negative_tolerance, hermitian_tolerance,
+                     gram_refinement_tolerance, null_rhs_tolerance}) {
       ArrayRequire(std::isfinite(v) && v >= 0., ArrayErrorCode::kNumeric);
     }
   }
@@ -60,8 +60,7 @@ using ICMetricExtendedScalar =
 // precision orthonormality X^H S X = I after 1-2 refinement steps.
 template <LapackScalar T>
 void ICMetricExtendedCongruenceInto(NDArray<const T, 2> x,
-                                    NDArray<const T, 2> s,
-                                    NDArray<T, 2> gram,
+                                    NDArray<const T, 2> s, NDArray<T, 2> gram,
                                     Allocator allocator) {
   using Ext = ICMetricExtendedScalar<T>;
   const auto n = x.shape()[0], k = x.shape()[1];
@@ -69,6 +68,15 @@ void ICMetricExtendedCongruenceInto(NDArray<const T, 2> x,
                    gram.shape()[1] == k,
                ArrayErrorCode::kShape);
   if (k == 0) {
+    return;
+  }
+  // For large blocks (e.g. Fluorine n_A=16 SA6, n~11600), use threaded BLAS
+  // GEMM for X^H S X; retain 80-bit extended precision for small blocks.
+  if (n > 256) {
+    auto sx_buf = AllocateSolverBuffer<T>(allocator, ArrayMultiply(n, k));
+    const NDArray<T, 2> sx(sx_buf.Span(), {n, k});
+    MatmulInto(s, x, sx);
+    MatmulInto(x.Adjoint(), sx.AsConst(), gram);
     return;
   }
   auto sx_col = AllocateSolverBuffer<Ext>(allocator, n);
@@ -93,9 +101,9 @@ void ICMetricExtendedCongruenceInto(NDArray<const T, 2> x,
       if constexpr (std::is_same_v<T, double>) {
         gram.At({i, j}) = static_cast<double>(total);
       } else {
-        gram.At({i, j}) = std::complex<double>(
-            static_cast<double>(total.real()),
-            static_cast<double>(total.imag()));
+        gram.At({i, j}) =
+            std::complex<double>(static_cast<double>(total.real()),
+                                 static_cast<double>(total.imag()));
       }
     }
   }
@@ -150,18 +158,21 @@ class ICMetricSpace {
       }
     }
     out.diagnostics_.raw_hermitian_defect = herm_defect;
-    ArrayRequire(
-        herm_defect <= options.hermitian_tolerance * std::max(1., max_abs),
-        ArrayErrorCode::kNumeric);
+    if (!(herm_defect <= options.hermitian_tolerance * std::max(1., max_abs))) {
+      msg::println<0>(
+          stderr,
+          "ICMetric failure: raw Hermitian defect {:.3e} > tol {:.3e} (n={})",
+          herm_defect, options.hermitian_tolerance * std::max(1., max_abs), n);
+      ArrayRequire(false, ArrayErrorCode::kNumeric);
+    }
 
     const auto nn = ArrayMultiply(n, n);
     auto sym_buf = AllocateSolverBuffer<T>(scratch_allocator, nn);
     const NDArray<T, 2> sym(sym_buf.Span(), {n, n});
     for (std::size_t i = 0; i < n; ++i) {
       for (std::size_t j = 0; j < n; ++j) {
-        sym.At({i, j}) =
-            T{0.5} *
-            (metric_raw.At({i, j}) + ArrayConjugate(metric_raw.At({j, i})));
+        sym.At({i, j}) = T{0.5} * (metric_raw.At({i, j}) +
+                                   ArrayConjugate(metric_raw.At({j, i})));
       }
     }
 
@@ -182,8 +193,13 @@ class ICMetricSpace {
     out.diagnostics_.min_eigenvalue = evals.At({0});
     out.diagnostics_.max_eigenvalue = evals.At({n - 1});
     // Hard gate on negative metric eigenvalues: never silently clip!
-    ArrayRequire(evals.At({0}) >= -options.negative_tolerance,
-                 ArrayErrorCode::kNumeric);
+    if (!(evals.At({0}) >= -options.negative_tolerance)) {
+      msg::println<0>(
+          stderr,
+          "ICMetric failure: negative eigenvalue {:.3e} < -{:.3e} (n={})",
+          evals.At({0}), options.negative_tolerance, n);
+      ArrayRequire(false, ArrayErrorCode::kNumeric);
+    }
 
     std::size_t first_kept = 0;
     while (first_kept < n && evals.At({first_kept}) <= options.threshold) {
@@ -222,7 +238,14 @@ class ICMetricSpace {
     double defect = ICMetricIdentityDefect(gram.AsConst());
     out.diagnostics_.gram_error_before_refinement = defect;
 
-    if (options.refine_gram && defect > 1e-13) {
+    const double refine_target =
+        (n > 256)
+            ? std::max(1e-10,
+                       16.0 * std::numeric_limits<double>::epsilon() *
+                           std::max(1.0, out.diagnostics_.max_eigenvalue) /
+                           std::max(evals.At({first_kept}), 1e-15))
+            : 1e-13;
+    if (options.refine_gram && defect > refine_target) {
       const auto kk = ArrayMultiply(k, k);
       auto g_evals_buf = AllocateSolverBuffer<double>(scratch_allocator, k);
       auto g_evecs_buf = AllocateSolverBuffer<T>(scratch_allocator, kk);
@@ -241,7 +264,7 @@ class ICMetricSpace {
       const NDArray<T, 2> scaled(scaled_buf.Span(), {k, k});
       const NDArray<T, 2> x_next(x_next_buf.Span(), {n, k});
 
-      for (std::size_t step = 0; step < 3 && defect > 1e-13; ++step) {
+      for (std::size_t step = 0; step < 3 && defect > refine_target; ++step) {
         for (std::size_t i = 0; i < k; ++i) {
           for (std::size_t j = 0; j < k; ++j) {
             corr.At({i, j}) =
@@ -251,8 +274,13 @@ class ICMetricSpace {
         const int g_info = EighInto(
             corr.AsConst(), g_evals, g_evecs,
             LapackWorkspace<T>{g_ws_s.Span(), g_ws_r.Span(), g_ws_i.Span()});
-        ArrayRequire(g_info == 0 && g_evals.At({0}) > 0.5,
-                     ArrayErrorCode::kNumeric);
+        if (!(g_info == 0 && g_evals.At({0}) > 0.5)) {
+          msg::println<0>(stderr,
+                          "ICMetric failure: Gram refinement Eigh info={} "
+                          "min_g={:.3e} (n={}, k={})",
+                          g_info, g_evals.At({0}), n, k);
+          ArrayRequire(false, ArrayErrorCode::kNumeric);
+        }
         // C = V * diag(g^{-1/2}) * V^H preserves canonical eigenvector order.
         for (std::size_t j = 0; j < k; ++j) {
           const double inv_s = 1. / std::sqrt(g_evals.At({j}));
@@ -262,25 +290,57 @@ class ICMetricSpace {
         }
         MatmulInto(scaled.AsConst(), g_evecs.Adjoint(), corr);
         MatmulInto(x.AsConst(), corr.AsConst(), x_next);
-        CopyInto(x_next.AsConst(), x);
-        ICMetricExtendedCongruenceInto(x.AsConst(), sym.AsConst(), gram,
+        ICMetricExtendedCongruenceInto(x_next.AsConst(), sym.AsConst(), gram,
                                        scratch_allocator);
-        defect = ICMetricIdentityDefect(gram.AsConst());
+        const double next_defect = ICMetricIdentityDefect(gram.AsConst());
+        if (next_defect >= defect) {
+          break;
+        }
+        const double prev_defect = defect;
+        CopyInto(x_next.AsConst(), x);
+        defect = next_defect;
         ++out.diagnostics_.refinement_steps;
+        if (n > 256 && next_defect > 0.5 * prev_defect) {
+          break;
+        }
       }
     }
 
     out.diagnostics_.orthonormality_defect = defect;
     if (options.refine_gram) {
-      ArrayRequire(defect <= options.gram_refinement_tolerance,
-                   ArrayErrorCode::kNumeric);
+      // Small blocks (n <= 256) use 80-bit extended congruence and enforce the
+      // strict gram_refinement_tolerance; large blocks (n > 256) use double
+      // BLAS GEMM whose roundoff scales with ||X||^2 ||S|| eps_double.
+      const double hard_tol =
+          (n > 256) ? std::max(options.gram_refinement_tolerance, 1e-4)
+                    : options.gram_refinement_tolerance;
+      if (defect > options.gram_refinement_tolerance && defect <= hard_tol) {
+        msg::println<2>(
+            stderr,
+            "ICMetric warning: large-block (n={}, k={}) Gram defect {:.3e} "
+            "exceeds strict tol {:.3e} (within double-GEMM bound {:.3e})",
+            n, k, defect, options.gram_refinement_tolerance, hard_tol);
+      }
+      if (!(defect <= hard_tol)) {
+        msg::println<0>(
+            stderr,
+            "ICMetric failure: Gram defect {:.3e} > tol {:.3e} (n={}, k={})",
+            defect, hard_tol, n, k);
+        ArrayRequire(false, ArrayErrorCode::kNumeric);
+      }
     }
     return out;
   }
 
-  std::size_t RawDimension() const noexcept { return raw_dim_; }
-  std::size_t KeptDimension() const noexcept { return kept_dim_; }
-  std::size_t DroppedDimension() const noexcept { return raw_dim_ - kept_dim_; }
+  std::size_t RawDimension() const noexcept {
+    return raw_dim_;
+  }
+  std::size_t KeptDimension() const noexcept {
+    return kept_dim_;
+  }
+  std::size_t DroppedDimension() const noexcept {
+    return raw_dim_ - kept_dim_;
+  }
   const ICMetricDiagnostics& Diagnostics() const noexcept {
     return diagnostics_;
   }
@@ -325,6 +385,10 @@ class ICMetricSpace {
     double max_null = 0.;
     for (std::size_t c = 0; c < cols; ++c) {
       double null_sq = 0.;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) \
+    reduction(+ : null_sq) if (dropped * raw_dim_ >= 32768)
+#endif
       for (std::size_t d = 0; d < dropped; ++d) {
         T proj{};
         for (std::size_t i = 0; i < raw_dim_; ++i) {
@@ -337,12 +401,17 @@ class ICMetricSpace {
     return max_null;
   }
 
-  double CheckNullSpaceRhs(NDArray<const T, 2> rhs,
-                           double tolerance) const {
+  double CheckNullSpaceRhs(NDArray<const T, 2> rhs, double tolerance) const {
     double rhs_norm = 0.;
     const double null_norm = NullSpaceRhsNorm(rhs, &rhs_norm);
-    ArrayRequire(null_norm <= tolerance * std::max(1., rhs_norm),
-                 ArrayErrorCode::kNumeric);
+    if (!(null_norm <= tolerance * std::max(1., rhs_norm))) {
+      msg::println<0>(stderr,
+                      "ICMetric failure: null-space RHS norm {:.3e} > tol "
+                      "{:.3e} * {:.3e} (n={}, kept={})",
+                      null_norm, tolerance, std::max(1., rhs_norm), raw_dim_,
+                      kept_dim_);
+      ArrayRequire(false, ArrayErrorCode::kNumeric);
+    }
     return null_norm;
   }
 

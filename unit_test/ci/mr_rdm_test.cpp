@@ -54,11 +54,11 @@ TEST(MRRDM, SpinorPacked1To4RDMsAndTRDMsMatchL0Oracle) {
   const auto v1 = to_colex(sys.cas_states[1]);
 
   const bool use_mpi = MRRDMTestUseMpi();
-  Runtime runtime(RuntimeOptions{
-      .use_mpi = use_mpi,
-      .topology = {.max_ranks_per_node = 2,
-                   .node_threads = 4,
-                   .node_memory_bytes = 256UZ * 1024 * 1024}});
+  Runtime runtime(
+      RuntimeOptions{.use_mpi = use_mpi,
+                     .topology = {.max_ranks_per_node = 2,
+                                  .node_threads = 4,
+                                  .node_memory_bytes = 256UZ * 1024 * 1024}});
   ExecutionContext context(runtime);
   ExecutionContext* ctx_ptr = use_mpi ? &context : nullptr;
 
@@ -84,8 +84,8 @@ TEST(MRRDM, SpinorPacked1To4RDMsAndTRDMsMatchL0Oracle) {
         << "rank=" << k << " bra=" << bra_id << " ket=" << ket_id;
   };
 
-  for (const auto [b, k] :
-       std::array<std::pair<std::size_t, std::size_t>, 3>{{{0, 0}, {0, 1}, {1, 0}}}) {
+  for (const auto [b, k] : std::array<std::pair<std::size_t, std::size_t>, 3>{
+           {{0, 0}, {0, 1}, {1, 0}}}) {
     check_rank.template operator()<1>(b, k);
     check_rank.template operator()<2>(b, k);
     check_rank.template operator()<3>(b, k);
@@ -143,11 +143,11 @@ TEST(MRRDM, ScalarCanonical1To4RDMsAndTRDMsFromDeterminantsMatchL0Oracle) {
   const auto v1 = to_spatial_product(sys.cas_states[1]);
 
   const bool use_mpi = MRRDMTestUseMpi();
-  Runtime runtime(RuntimeOptions{
-      .use_mpi = use_mpi,
-      .topology = {.max_ranks_per_node = 2,
-                   .node_threads = 4,
-                   .node_memory_bytes = 256UZ * 1024 * 1024}});
+  Runtime runtime(
+      RuntimeOptions{.use_mpi = use_mpi,
+                     .topology = {.max_ranks_per_node = 2,
+                                  .node_threads = 4,
+                                  .node_memory_bytes = 256UZ * 1024 * 1024}});
   ExecutionContext context(runtime);
   ExecutionContext* ctx_ptr = use_mpi ? &context : nullptr;
   const bool owns = !use_mpi || context.Rank() == 0;
@@ -182,7 +182,7 @@ TEST(MRRDM, ScalarCanonical1To4RDMsAndTRDMsFromDeterminantsMatchL0Oracle) {
       for (std::size_t rank = 1; rank <= 4; ++rank) {
         const auto expected = sys.ComputeCanonicalRDM(rank, sys.cas_states[bi],
                                                       sys.cas_states[ki]);
-        const auto actual = (rank == 1) ? b1.Span()
+        const auto actual = (rank == 1)   ? b1.Span()
                             : (rank == 2) ? b2.Span()
                             : (rank == 3) ? b3.Span()
                                           : b4.Span();
@@ -191,8 +191,8 @@ TEST(MRRDM, ScalarCanonical1To4RDMsAndTRDMsFromDeterminantsMatchL0Oracle) {
         for (std::size_t i = 0; i < expected.size(); ++i) {
           max_err = std::max(max_err, std::abs(actual[i] - expected[i]));
         }
-        EXPECT_LT(max_err, 1e-12)
-            << "scalar canonical rank=" << rank << " bra=" << bi << " ket=" << ki;
+        EXPECT_LT(max_err, 1e-12) << "scalar canonical rank=" << rank
+                                  << " bra=" << bi << " ket=" << ki;
       }
     }
   }

@@ -38,7 +38,8 @@ struct L0MethodResult {
   std::vector<std::complex<double>> complex_energies;
 };
 
-// Apply spinor Dyall Hamiltonian H_D = e_nuc + H_act_full + sum_{i in I} f_ii n_i
+// Apply spinor Dyall Hamiltonian H_D = e_nuc + H_act_full + sum_{i in I} f_ii
+// n_i
 // + sum_{r in E} f_rr n_r + C_D, where H_D |Psi> = E_CAS |Psi> for CAS states!
 // Specifically: H_D = e_closed + H_act_no + sum_{i,j in I} F_ij :a†_i a_j:_I
 //                     + sum_{r,s in E} F_rs a†_r a_s!
@@ -53,7 +54,8 @@ inline void L0ApplySpinorDyallAdd(const L0SpinorSystem& sys,
   const auto ne = sys.dims.n_external;
 
   // e_closed * ket
-  for (std::size_t d = 0; d < ket.size(); ++d) out[d] += sys.e_closed * ket[d];
+  for (std::size_t d = 0; d < ket.size(); ++d)
+    out[d] += sys.e_closed * ket[d];
 
   // Inactive normal-ordered Fock: sum_{i,j in I} F_ij (a†_i a_j - delta_ij)
   for (std::size_t i = 0; i < ni; ++i) {
@@ -114,7 +116,8 @@ inline void L0ApplyScalarDyallAdd(const L0ScalarSystem& sys,
   const auto na = sys.dims.n_active;
   const auto ne = sys.dims.n_external;
 
-  for (std::size_t d = 0; d < ket.size(); ++d) out[d] += sys.e_closed * ket[d];
+  for (std::size_t d = 0; d < ket.size(); ++d)
+    out[d] += sys.e_closed * ket[d];
 
   // Inactive normal-ordered Fock: sum_{i,j in I} F_ij (E_ij - 2 delta_ij)
   for (std::size_t i = 0; i < ni; ++i) {
@@ -123,21 +126,24 @@ inline void L0ApplyScalarDyallAdd(const L0ScalarSystem& sys,
     }
     for (std::size_t j = 0; j < ni; ++j) {
       const double v = fock[i * n + j];
-      if (v != 0.0) sys.ApplyEAdd(i, j, ket, out, v);
+      if (v != 0.0)
+        sys.ApplyEAdd(i, j, ket, out, v);
     }
   }
   // External Fock: sum_{r,s in E} F_rs E_rs
   for (std::size_t r = 0; r < ne; ++r) {
     for (std::size_t s = 0; s < ne; ++s) {
       const double v = fock[(ni + na + r) * n + (ni + na + s)];
-      if (v != 0.0) sys.ApplyEAdd(ni + na + r, ni + na + s, ket, out, v);
+      if (v != 0.0)
+        sys.ApplyEAdd(ni + na + r, ni + na + s, ket, out, v);
     }
   }
   // Active core-folded 1-body + 2-body H_act
   for (std::size_t u = 0; u < na; ++u) {
     for (std::size_t v = 0; v < na; ++v) {
       const double val = sys.f_core[(ni + u) * n + (ni + v)];
-      if (val != 0.0) sys.ApplyEAdd(ni + u, ni + v, ket, out, val);
+      if (val != 0.0)
+        sys.ApplyEAdd(ni + u, ni + v, ket, out, val);
     }
   }
   for (std::size_t u = 0; u < na; ++u)
@@ -183,8 +189,10 @@ L0BuildSpinorContractedSpan(
         }
         auto v = sys.ApplyChannel(ch, coords, psi);
         double nrm = 0.0;
-        for (const auto& x : v) nrm += std::norm(x);
-        if (nrm > 1e-24) vecs.push_back(std::move(v));
+        for (const auto& x : v)
+          nrm += std::norm(x);
+        if (nrm > 1e-24)
+          vecs.push_back(std::move(v));
       }
     }
   }
@@ -192,8 +200,7 @@ L0BuildSpinorContractedSpan(
 }
 
 inline std::vector<std::vector<double>> L0BuildScalarContractedSpan(
-    const L0ScalarSystem& sys,
-    std::span<const std::vector<double>> states) {
+    const L0ScalarSystem& sys, std::span<const std::vector<double>> states) {
   std::vector<std::vector<double>> vecs;
   const auto ext = [&](MROrbitalDomain d) {
     return d == MROrbitalDomain::kInactive ? sys.dims.n_inactive
@@ -218,8 +225,10 @@ inline std::vector<std::vector<double>> L0BuildScalarContractedSpan(
         }
         auto v = sys.ApplyChannel(ch, coords, psi);
         double nrm = 0.0;
-        for (const auto& x : v) nrm += x * x;
-        if (nrm > 1e-24) vecs.push_back(std::move(v));
+        for (const auto& x : v)
+          nrm += x * x;
+        if (nrm > 1e-24)
+          vecs.push_back(std::move(v));
       }
     }
   }
@@ -233,14 +242,16 @@ std::vector<std::vector<T>> L0OrthonormalizeSpan(
     std::span<const std::vector<T>> vecs, double threshold,
     Allocator allocator) {
   const auto m = vecs.size();
-  if (m == 0) return {};
+  if (m == 0)
+    return {};
   const auto dim = vecs[0].size();
   std::vector<T> gram(m * m, T{});
   for (std::size_t i = 0; i < m; ++i) {
     for (std::size_t j = i; j < m; ++j) {
       const T v = L0DeterminantSpace::Inner(vecs[i], vecs[j]);
       gram[i * m + j] = v;
-      if (i != j) gram[j * m + i] = ArrayConjugate(v);
+      if (i != j)
+        gram[j * m + i] = ArrayConjugate(v);
     }
   }
   ICMetricOptions mo;
@@ -255,8 +266,10 @@ std::vector<std::vector<T>> L0OrthonormalizeSpan(
   for (std::size_t p = 0; p < r; ++p) {
     for (std::size_t a = 0; a < m; ++a) {
       const T xa = x.At({a, p});
-      if (xa == T{}) continue;
-      for (std::size_t d = 0; d < dim; ++d) basis[p][d] += xa * vecs[a][d];
+      if (xa == T{})
+        continue;
+      for (std::size_t d = 0; d < dim; ++d)
+        basis[p][d] += xa * vecs[a][d];
     }
   }
   return basis;
@@ -275,8 +288,10 @@ L0MethodResult L0SolveMRCISDOracle(std::span<const std::vector<T>> states,
 
   std::vector<const std::vector<T>*> all_vecs;
   all_vecs.reserve(nt);
-  for (const auto& s : states) all_vecs.push_back(&s);
-  for (const auto& e : ext_basis) all_vecs.push_back(&e);
+  for (const auto& s : states)
+    all_vecs.push_back(&s);
+  for (const auto& e : ext_basis)
+    all_vecs.push_back(&e);
 
   std::vector<T> hmat(nt * nt, T{});
   std::vector<T> hv(dim, T{});
@@ -286,7 +301,8 @@ L0MethodResult L0SolveMRCISDOracle(std::span<const std::vector<T>> states,
     for (std::size_t i = 0; i <= j; ++i) {
       const T val = L0DeterminantSpace::Inner(*all_vecs[i], hv);
       hmat[i * nt + j] = val;
-      if (i != j) hmat[j * nt + i] = ArrayConjugate(val);
+      if (i != j)
+        hmat[j * nt + i] = ArrayConjugate(val);
     }
   }
 
@@ -296,10 +312,10 @@ L0MethodResult L0SolveMRCISDOracle(std::span<const std::vector<T>> states,
   auto ws_s = AllocateSolverBuffer<T>(allocator, ws.scalar);
   auto ws_r = AllocateSolverBuffer<double>(allocator, ws.real);
   auto ws_i = AllocateSolverBuffer<int>(allocator, ws.integer);
-  const int info = EighInto(
-      NDArray<const T, 2>(hmat, {nt, nt}), NDArray<double, 1>(evals, {nt}),
-      NDArray<T, 2>(evecs, {nt, nt}),
-      LapackWorkspace<T>{ws_s.Span(), ws_r.Span(), ws_i.Span()});
+  const int info =
+      EighInto(NDArray<const T, 2>(hmat, {nt, nt}),
+               NDArray<double, 1>(evals, {nt}), NDArray<T, 2>(evecs, {nt, nt}),
+               LapackWorkspace<T>{ws_s.Span(), ws_r.Span(), ws_i.Span()});
   ArrayRequire(info == 0, ArrayErrorCode::kBackend);
 
   L0MethodResult out;
@@ -308,7 +324,8 @@ L0MethodResult L0SolveMRCISDOracle(std::span<const std::vector<T>> states,
   out.plus_q_energies.resize(nm);
   for (std::size_t r = 0; r < nm; ++r) {
     double c0_sq = 0.0;
-    for (std::size_t i = 0; i < nm; ++i) c0_sq += std::norm(evecs[i * nt + r]);
+    for (std::size_t i = 0; i < nm; ++i)
+      c0_sq += std::norm(evecs[i * nt + r]);
     out.ref_weights[r] = c0_sq;
     T href_exp{};
     for (std::size_t i = 0; i < nm; ++i)
@@ -358,7 +375,8 @@ L0MethodResult L0SolveMSMRPT2Oracle(std::span<const std::vector<T>> states,
     for (std::size_t p = 0; p <= q; ++p) {
       const T v = L0DeterminantSpace::Inner(ext_basis[p], tmp);
       a0[p * r + q] = v;
-      if (p != q) a0[q * r + p] = ArrayConjugate(v);
+      if (p != q)
+        a0[q * r + p] = ArrayConjugate(v);
     }
   }
 
@@ -370,24 +388,24 @@ L0MethodResult L0SolveMSMRPT2Oracle(std::span<const std::vector<T>> states,
     auto ws_s = AllocateSolverBuffer<T>(allocator, ws.scalar);
     auto ws_r = AllocateSolverBuffer<double>(allocator, ws.real);
     auto ws_i = AllocateSolverBuffer<int>(allocator, ws.integer);
-    ArrayRequire(EighInto(NDArray<const T, 2>(h0_mod, {nm, nm}),
-                          NDArray<double, 1>(e0, {nm}),
-                          NDArray<T, 2>(u_mod, {nm, nm}),
-                          LapackWorkspace<T>{ws_s.Span(), ws_r.Span(),
-                                             ws_i.Span()}) == 0,
-                 ArrayErrorCode::kBackend);
+    ArrayRequire(
+        EighInto(NDArray<const T, 2>(h0_mod, {nm, nm}),
+                 NDArray<double, 1>(e0, {nm}), NDArray<T, 2>(u_mod, {nm, nm}),
+                 LapackWorkspace<T>{ws_s.Span(), ws_r.Span(), ws_i.Span()}) ==
+            0,
+        ArrayErrorCode::kBackend);
   }
   if (r > 0) {
     const auto ws = EighWorkspace<T>(r);
     auto ws_s = AllocateSolverBuffer<T>(allocator, ws.scalar);
     auto ws_r = AllocateSolverBuffer<double>(allocator, ws.real);
     auto ws_i = AllocateSolverBuffer<int>(allocator, ws.integer);
-    ArrayRequire(EighInto(NDArray<const T, 2>(a0, {r, r}),
-                          NDArray<double, 1>(lam, {r}),
-                          NDArray<T, 2>(z_ext, {r, r}),
-                          LapackWorkspace<T>{ws_s.Span(), ws_r.Span(),
-                                             ws_i.Span()}) == 0,
-                 ArrayErrorCode::kBackend);
+    ArrayRequire(
+        EighInto(NDArray<const T, 2>(a0, {r, r}), NDArray<double, 1>(lam, {r}),
+                 NDArray<T, 2>(z_ext, {r, r}),
+                 LapackWorkspace<T>{ws_s.Span(), ws_r.Span(), ws_i.Span()}) ==
+            0,
+        ArrayErrorCode::kBackend);
   }
 
   // Rotate B_rot = Z^H * B * U [r, nm] and H_ref_rot = U^H * H_ref * U [nm, nm]
@@ -398,8 +416,7 @@ L0MethodResult L0SolveMSMRPT2Oracle(std::span<const std::vector<T>> states,
                NDArray<const T, 2>(u_mod, {nm, nm}),
                NDArray<T, 2>(bu, {r, nm}));
     MatmulInto(NDArray<const T, 2>(z_ext, {r, r}).Adjoint(),
-               NDArray<const T, 2>(bu, {r, nm}),
-               NDArray<T, 2>(b_rot, {r, nm}));
+               NDArray<const T, 2>(bu, {r, nm}), NDArray<T, 2>(b_rot, {r, nm}));
     for (std::size_t p = 0; p < r; ++p) {
       for (std::size_t k = 0; k < nm; ++k) {
         const double d = lam[p] - e0[k];
@@ -420,11 +437,9 @@ L0MethodResult L0SolveMSMRPT2Oracle(std::span<const std::vector<T>> states,
 
   std::vector<T> hu(nm * nm, T{}), h_eff(nm * nm, T{});
   MatmulInto(NDArray<const T, 2>(h_ref, {nm, nm}),
-             NDArray<const T, 2>(u_mod, {nm, nm}),
-             NDArray<T, 2>(hu, {nm, nm}));
+             NDArray<const T, 2>(u_mod, {nm, nm}), NDArray<T, 2>(hu, {nm, nm}));
   MatmulInto(NDArray<const T, 2>(u_mod, {nm, nm}).Adjoint(),
-             NDArray<const T, 2>(hu, {nm, nm}),
-             NDArray<T, 2>(h_eff, {nm, nm}));
+             NDArray<const T, 2>(hu, {nm, nm}), NDArray<T, 2>(h_eff, {nm, nm}));
 
   for (std::size_t i = 0; i < nm; ++i) {
     for (std::size_t j = 0; j < nm; ++j) {
@@ -448,12 +463,12 @@ L0MethodResult L0SolveMSMRPT2Oracle(std::span<const std::vector<T>> states,
   auto ws_s = AllocateSolverBuffer<T>(allocator, ws.scalar);
   auto ws_r = AllocateSolverBuffer<double>(allocator, ws.real);
   auto ws_i = AllocateSolverBuffer<int>(allocator, ws.integer);
-  ArrayRequire(EighInto(NDArray<const T, 2>(h_eff, {nm, nm}),
-                        NDArray<double, 1>(out.energies, {nm}),
-                        NDArray<T, 2>(mvecs, {nm, nm}),
-                        LapackWorkspace<T>{ws_s.Span(), ws_r.Span(),
-                                           ws_i.Span()}) == 0,
-               ArrayErrorCode::kBackend);
+  ArrayRequire(
+      EighInto(NDArray<const T, 2>(h_eff, {nm, nm}),
+               NDArray<double, 1>(out.energies, {nm}),
+               NDArray<T, 2>(mvecs, {nm, nm}),
+               LapackWorkspace<T>{ws_s.Span(), ws_r.Span(), ws_i.Span()}) == 0,
+      ArrayErrorCode::kBackend);
   return out;
 }
 

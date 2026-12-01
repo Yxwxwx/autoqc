@@ -513,7 +513,7 @@ class WickContractionWorkspace {
       }
     }
     if constexpr (std::is_same_v<Leaf, Binding>) {
-      auto left = std::min(workspace_limit, 64UZ * 1024);
+      auto left = std::min(workspace_limit, 4UZ * 1024 * 1024);
       for (std::size_t leaf = 0; leaf < Data::kLeaves; ++leaf) {
         packed_->bindings[leaf].PrepareMaps(packed_->maps, &packed_->resource,
                                             left);

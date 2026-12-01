@@ -79,7 +79,8 @@ ICEffectiveReport SolveEffectiveHamiltonianInto(
     for (std::size_t j = 0; j < n; ++j) {
       const T a = heff_raw.At({i, j});
       const T b = heff_raw.At({j, i});
-      ArrayRequire(SolverFinite(a) && SolverFinite(b), ArrayErrorCode::kNumeric);
+      ArrayRequire(SolverFinite(a) && SolverFinite(b),
+                   ArrayErrorCode::kNumeric);
       const T diff = a - ArrayConjugate(b);
       anti_sq += std::norm(diff);
     }
@@ -91,8 +92,8 @@ ICEffectiveReport SolveEffectiveHamiltonianInto(
     const NDArray<T, 2> sym(sym_buf.Span(), {n, n});
     for (std::size_t i = 0; i < n; ++i) {
       for (std::size_t j = 0; j < n; ++j) {
-        sym.At({i, j}) =
-            T{0.5} * (heff_raw.At({i, j}) + ArrayConjugate(heff_raw.At({j, i})));
+        sym.At({i, j}) = T{0.5} * (heff_raw.At({i, j}) +
+                                   ArrayConjugate(heff_raw.At({j, i})));
       }
     }
     const auto ws_size = EighWorkspace<T>(n);
@@ -159,15 +160,15 @@ ICEffectiveReport SolveEffectiveHamiltonianInto(
   ArrayRequire(ws.info == 0, ArrayErrorCode::kBackend);
   auto work = AllocateSolverBuffer<Z>(allocator, ws.scalar);
   auto rwork = AllocateSolverBuffer<double>(allocator, ws.real);
-  const int info =
-      LapackZgeev(static_cast<int>(n), a_buf.Data(), w_buf.Data(),
-                  vl_buf.Data(), vr_buf.Data(), work.Data(),
-                  static_cast<int>(work.Size()), rwork.Data());
+  const int info = LapackZgeev(static_cast<int>(n), a_buf.Data(), w_buf.Data(),
+                               vl_buf.Data(), vr_buf.Data(), work.Data(),
+                               static_cast<int>(work.Size()), rwork.Data());
   ArrayRequire(info == 0, ArrayErrorCode::kBackend);
 
   // Sort eigenvalues by ascending real part (tie-break by imaginary part).
   auto order = AllocateSolverBuffer<std::size_t>(allocator, n);
-  for (std::size_t i = 0; i < n; ++i) order.Data()[i] = i;
+  for (std::size_t i = 0; i < n; ++i)
+    order.Data()[i] = i;
   std::ranges::sort(order.Span(), [&](std::size_t a, std::size_t b) {
     const auto wa = w_buf.Data()[a], wb = w_buf.Data()[b];
     return wa.real() != wb.real() ? wa.real() < wb.real()
@@ -200,8 +201,9 @@ ICEffectiveReport SolveEffectiveHamiltonianInto(
       report.max_imaginary_eigenvalue <= options.imaginary_failure_tolerance,
       ArrayErrorCode::kNumeric);
 
-  // Biorthogonalize (vl, vr) via G = vl† * vr: transform vl_new = vl * (G^{-1})†
-  // so that vl_new† * vr = G^{-1} * (vl† * vr) = I, preserving right unit norms!
+  // Biorthogonalize (vl, vr) via G = vl† * vr: transform vl_new = vl *
+  // (G^{-1})† so that vl_new† * vr = G^{-1} * (vl† * vr) = I, preserving right
+  // unit norms!
   auto gram_buf = AllocateSolverBuffer<Z>(allocator, nn);
   const NDArray<Z, 2> gram(gram_buf.Span(), {n, n});
   MatmulInto(vl.Adjoint(), vr.AsConst(), gram);
@@ -228,13 +230,14 @@ ICEffectiveReport SolveEffectiveHamiltonianInto(
     CopyInto(vl_new.AsConst(), vl);
   }
 
-  // Measure biorthogonality defect ||vl† * vr - I||_max and left/right residuals.
+  // Measure biorthogonality defect ||vl† * vr - I||_max and left/right
+  // residuals.
   MatmulInto(vl.Adjoint(), vr.AsConst(), gram);
   double bio_defect = 0.;
   for (std::size_t i = 0; i < n; ++i) {
     for (std::size_t j = 0; j < n; ++j) {
-      bio_defect = std::max(
-          bio_defect, std::abs(gram.At({i, j}) - (i == j ? Z{1.} : Z{})));
+      bio_defect = std::max(bio_defect,
+                            std::abs(gram.At({i, j}) - (i == j ? Z{1.} : Z{})));
     }
   }
   report.biorthogonality_defect = bio_defect;
@@ -266,9 +269,9 @@ ICEffectiveReport SolveEffectiveHamiltonianInto(
     CopyInto(vr.AsConst(), right_vectors);
   }
   if (hermitian_vectors.Size()) {
-    ArrayRequire(hermitian_vectors.shape()[0] == n &&
-                     hermitian_vectors.shape()[1] == n,
-                 ArrayErrorCode::kShape);
+    ArrayRequire(
+        hermitian_vectors.shape()[0] == n && hermitian_vectors.shape()[1] == n,
+        ArrayErrorCode::kShape);
     for (std::size_t i = 0; i < n; ++i) {
       for (std::size_t j = 0; j < n; ++j) {
         if constexpr (std::is_same_v<T, double>) {

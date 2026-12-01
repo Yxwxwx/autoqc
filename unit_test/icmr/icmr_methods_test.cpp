@@ -14,8 +14,13 @@
 #include "ic/reference.hpp"
 #include "icmr/l0_method_oracle.hpp"
 #include "icmr/l0_oracle.hpp"
+#include "mcscf/mcscf.hpp"
+#include "mol/mole_builder.hpp"
 #include "mrci/mrci.hpp"
 #include "nevpt2/nevpt2.hpp"
+#include "scf/rhf.hpp"
+#include "scf/symmetry.hpp"
+#include "scf/x2c.hpp"
 #include "utils/allocator.hpp"
 #include "utils/msg.hpp"
 #include "utils/parallel.hpp"
@@ -42,11 +47,11 @@ TEST(ICMRMethods, SpinorAllMethodsMatchHilbertOracleAndRotationInvariance) {
   using C = std::complex<double>;
 
   const bool use_mpi = ICMRMethodsUseMpi();
-  Runtime runtime(RuntimeOptions{
-      .use_mpi = use_mpi,
-      .topology = {.max_ranks_per_node = 2,
-                   .node_threads = 4,
-                   .node_memory_bytes = 512UZ * 1024 * 1024}});
+  Runtime runtime(
+      RuntimeOptions{.use_mpi = use_mpi,
+                     .topology = {.max_ranks_per_node = 2,
+                                  .node_threads = 4,
+                                  .node_memory_bytes = 512UZ * 1024 * 1024}});
   ExecutionContext context(runtime);
   ExecutionContext* ctx = use_mpi ? &context : nullptr;
 
@@ -96,19 +101,19 @@ TEST(ICMRMethods, SpinorAllMethodsMatchHilbertOracleAndRotationInvariance) {
 
   const double th = 0.47;
   const C ph = std::exp(C{0.0, 0.83});
-  const std::array<C, 4> u_rot{
-      C{std::cos(th), 0.0}, -std::conj(ph) * std::sin(th),
-      ph * std::sin(th), C{std::cos(th), 0.0}};
+  const std::array<C, 4> u_rot{C{std::cos(th), 0.0},
+                               -std::conj(ph) * std::sin(th), ph * std::sin(th),
+                               C{std::cos(th), 0.0}};
   const auto ref2_rot =
       ref2.RotateStates(NDArray<const C, 2>(u_rot, {2, 2}), ints, alloc, ctx);
 
   // Build L0 exact Hilbert-space contracted spans (1-state and 2-state)
   const std::vector<std::vector<C>> l0_s1{sys.cas_states[0]};
   const std::vector<std::vector<C>> l0_s2{sys.cas_states[0], sys.cas_states[1]};
-  const auto ext1 =
-      L0OrthonormalizeSpan<C>(L0BuildSpinorContractedSpan(sys, l0_s1), 1e-12, alloc);
-  const auto ext2 =
-      L0OrthonormalizeSpan<C>(L0BuildSpinorContractedSpan(sys, l0_s2), 1e-12, alloc);
+  const auto ext1 = L0OrthonormalizeSpan<C>(
+      L0BuildSpinorContractedSpan(sys, l0_s1), 1e-12, alloc);
+  const auto ext2 = L0OrthonormalizeSpan<C>(
+      L0BuildSpinorContractedSpan(sys, l0_s2), 1e-12, alloc);
 
   const auto apply_h = [&](std::span<const C> ket, std::span<C> out) {
     sys.ApplyHamiltonianAdd(ket, out, true);
@@ -116,8 +121,8 @@ TEST(ICMRMethods, SpinorAllMethodsMatchHilbertOracleAndRotationInvariance) {
   const auto r1_0 = ref1.ComputeRDM(0, 0, 1, alloc, ctx);
   const auto fock_ss =
       sys.ComputeFock(std::span<const C>(r1_0.rdm1.Span().data(), n_a * n_a));
-  const auto fock_sa =
-      sys.ComputeFock(std::span<const C>(ref2.sa_rdm1.Span().data(), n_a * n_a));
+  const auto fock_sa = sys.ComputeFock(
+      std::span<const C>(ref2.sa_rdm1.Span().data(), n_a * n_a));
 
   const auto apply_hd_ss = [&](std::span<const C> ket, std::span<C> out) {
     L0ApplySpinorDyallAdd(sys, fock_ss, ket, out);
@@ -173,7 +178,8 @@ TEST(ICMRMethods, SpinorAllMethodsMatchHilbertOracleAndRotationInvariance) {
   c_opt.full_fock = true;
   const auto pt1 = RunCASPT2<C>(ints, ref1, c_opt, alloc, ctx);
   EXPECT_NEAR(pt1.e_total, l0_pt1.energies[0], 1e-10);
-  EXPECT_GT(std::abs(pt1.fock_e0.Span()[0] - (pt1.e_ref - ints.e_closed)), 1e-4);
+  EXPECT_GT(std::abs(pt1.fock_e0.Span()[0] - (pt1.e_ref - ints.e_closed)),
+            1e-4);
 
   c_opt.shift_kind = CASPT2ShiftKind::kReal;
   c_opt.shift = 0.25;
@@ -194,7 +200,8 @@ TEST(ICMRMethods, SpinorAllMethodsMatchHilbertOracleAndRotationInvariance) {
   EXPECT_TRUE(std::isfinite(pt1_ipea.e_total));
   EXPECT_GT(std::abs(pt1_ipea.e_total - pt1.e_total), 1e-6);
 
-  // --- M3: Multistate PT2 (QD-SC, MS-FIC, MS/XMS-CASPT2) + Rotation Invariance ---
+  // --- M3: Multistate PT2 (QD-SC, MS-FIC, MS/XMS-CASPT2) + Rotation Invariance
+  // ---
   const auto l0_msfic2 =
       L0SolveMSMRPT2Oracle<C>(l0_s2, ext2, apply_h, apply_hd_sa, 0, 0.0, alloc);
   const auto l0_msfic2_sh =
@@ -234,7 +241,8 @@ TEST(ICMRMethods, SpinorAllMethodsMatchHilbertOracleAndRotationInvariance) {
   n_opt.variant = NEVPT2Variant::kQDSCBloch;
   // On a general complex non-Kramers Hamiltonian, Bloch H_eff is genuinely
   // complex non-Hermitian (Im(H_01 * H_10) != 0), so eigenvalues can acquire a
-  // small imaginary component; audit residuals, biorthogonality, and imag bound.
+  // small imaginary component; audit residuals, biorthogonality, and imag
+  // bound.
   n_opt.effective.imaginary_failure_tolerance = 1e-2;
   const auto qd2_bl = RunNEVPT2<C>(ints, ref2, n_opt, alloc, ctx);
   EXPECT_LT(qd2_bl.effective_report.biorthogonality_defect, 1e-12);
@@ -261,7 +269,8 @@ TEST(ICMRMethods, SpinorAllMethodsMatchHilbertOracleAndRotationInvariance) {
   xms_opt.shift = 0.2;
   const auto xms2_sh = RunCASPT2<C>(ints, ref2, xms_opt, alloc, ctx);
   for (std::size_t r = 0; r < 2; ++r) {
-    EXPECT_NEAR(xms2_sh.total_energies.Span()[r], l0_xms2_sh.energies[r], 1e-10);
+    EXPECT_NEAR(xms2_sh.total_energies.Span()[r], l0_xms2_sh.energies[r],
+                1e-10);
   }
 
   xms_opt.shift_kind = CASPT2ShiftKind::kNone;
@@ -311,11 +320,11 @@ TEST(ICMRMethods, ScalarAllMethodsMatchHilbertOracleAndRotationInvariance) {
   const auto n_a = sys.dims.n_active;
 
   const bool use_mpi = ICMRMethodsUseMpi();
-  Runtime runtime(RuntimeOptions{
-      .use_mpi = use_mpi,
-      .topology = {.max_ranks_per_node = 2,
-                   .node_threads = 4,
-                   .node_memory_bytes = 512UZ * 1024 * 1024}});
+  Runtime runtime(
+      RuntimeOptions{.use_mpi = use_mpi,
+                     .topology = {.max_ranks_per_node = 2,
+                                  .node_threads = 4,
+                                  .node_memory_bytes = 512UZ * 1024 * 1024}});
   ExecutionContext context(runtime);
   ExecutionContext* ctx = use_mpi ? &context : nullptr;
 
@@ -344,12 +353,15 @@ TEST(ICMRMethods, ScalarAllMethodsMatchHilbertOracleAndRotationInvariance) {
           wb |= (CIDeterminantSpace::Word{1} << p);
       }
       // Compute Jordan-Wigner permutation sign between interleaved (a,b) in L0
-      // and separated (alpha-first, beta-second) in AutoQC product determinants!
+      // and separated (alpha-first, beta-second) in AutoQC product
+      // determinants!
       int sign = 1;
       for (std::size_t pa = 0; pa < n_a; ++pa) {
-        if ((wa & (CIDeterminantSpace::Word{1} << pa)) == 0) continue;
+        if ((wa & (CIDeterminantSpace::Word{1} << pa)) == 0)
+          continue;
         for (std::size_t pb = 0; pb < pa; ++pb) {
-          if ((wb & (CIDeterminantSpace::Word{1} << pb)) != 0) sign = -sign;
+          if ((wb & (CIDeterminantSpace::Word{1} << pb)) != 0)
+            sign = -sign;
         }
       }
       const std::array ba{wa}, bb{wb};
@@ -363,8 +375,9 @@ TEST(ICMRMethods, ScalarAllMethodsMatchHilbertOracleAndRotationInvariance) {
 
   // Pick 2 same-spin singlet CAS eigenstates (states 0 and 2, or states with
   // matching spin — let's select the two lowest singlets by checking <S^2> or
-  // simply states 0 and 2; wait: for (1a,1b) in 2 orbitals, there are 3 singlets
-  // and 1 triplet! Pick any two singlets where C[ia, ib] == C[ib, ia]!).
+  // simply states 0 and 2; wait: for (1a,1b) in 2 orbitals, there are 3
+  // singlets and 1 triplet! Pick any two singlets where C[ia, ib] == C[ib,
+  // ia]!).
   std::vector<std::size_t> singlet_ids;
   for (std::size_t r = 0; r < sys.cas_states.size(); ++r) {
     const auto v = extract_cas(sys.cas_states[r]);
@@ -373,7 +386,8 @@ TEST(ICMRMethods, ScalarAllMethodsMatchHilbertOracleAndRotationInvariance) {
     for (std::size_t ia = 0; ia < up.Dimension(); ++ia)
       for (std::size_t ib = 0; ib < nb; ++ib)
         asym = std::max(asym, std::abs(v[ia * nb + ib] - v[ib * nb + ia]));
-    if (asym < 1e-8) singlet_ids.push_back(r);
+    if (asym < 1e-8)
+      singlet_ids.push_back(r);
   }
   ASSERT_GE(singlet_ids.size(), 2UZ);
   const auto s0 = singlet_ids[0], s1 = singlet_ids[1];
@@ -402,10 +416,10 @@ TEST(ICMRMethods, ScalarAllMethodsMatchHilbertOracleAndRotationInvariance) {
   const auto ref1 = ref2.Subset(sel0, ints, alloc, ctx);
 
   const double th = 0.59;
-  const std::array<double, 4> u_rot{
-      std::cos(th), -std::sin(th), std::sin(th), std::cos(th)};
-  const auto ref2_rot =
-      ref2.RotateStates(NDArray<const double, 2>(u_rot, {2, 2}), ints, alloc, ctx);
+  const std::array<double, 4> u_rot{std::cos(th), -std::sin(th), std::sin(th),
+                                    std::cos(th)};
+  const auto ref2_rot = ref2.RotateStates(
+      NDArray<const double, 2>(u_rot, {2, 2}), ints, alloc, ctx);
 
   const std::vector<std::vector<double>> l0_s1{sys.cas_states[s0]};
   const std::vector<std::vector<double>> l0_s2{sys.cas_states[s0],
@@ -419,8 +433,8 @@ TEST(ICMRMethods, ScalarAllMethodsMatchHilbertOracleAndRotationInvariance) {
     sys.ApplyHamiltonianAdd(ket, out, true);
   };
   const auto r1_0 = ref1.ComputeRDM(0, 0, 1, alloc, ctx);
-  const auto fock_ss =
-      sys.ComputeFock(std::span<const double>(r1_0.rdm1.Span().data(), n_a * n_a));
+  const auto fock_ss = sys.ComputeFock(
+      std::span<const double>(r1_0.rdm1.Span().data(), n_a * n_a));
   const auto fock_sa = sys.ComputeFock(
       std::span<const double>(ref2.sa_rdm1.Span().data(), n_a * n_a));
 
@@ -448,8 +462,8 @@ TEST(ICMRMethods, ScalarAllMethodsMatchHilbertOracleAndRotationInvariance) {
   };
 
   // --- M1: Scalar SC-NEVPT2 & FIC-NEVPT2 ---
-  const auto l0_fic1 = L0SolveMSMRPT2Oracle<double>(
-      l0_s1, ext1, apply_h, apply_hd_ss, 0, 0.0, alloc);
+  const auto l0_fic1 = L0SolveMSMRPT2Oracle<double>(l0_s1, ext1, apply_h,
+                                                    apply_hd_ss, 0, 0.0, alloc);
   NEVPT2Options n_opt;
   n_opt.variant = NEVPT2Variant::kFIC;
   const auto fic1 = RunNEVPT2<double>(ints, ref1, n_opt, alloc, ctx);
@@ -460,8 +474,8 @@ TEST(ICMRMethods, ScalarAllMethodsMatchHilbertOracleAndRotationInvariance) {
   EXPECT_LE(fic1.e_total, sc1.e_total + 1e-11);
 
   // --- M2: Scalar SS-CASPT2 (full Fock, real shift, imag shift, IPEA) ---
-  const auto l0_pt1 = L0SolveMSMRPT2Oracle<double>(
-      l0_s1, ext1, apply_h, apply_f_ss, 0, 0.0, alloc);
+  const auto l0_pt1 = L0SolveMSMRPT2Oracle<double>(l0_s1, ext1, apply_h,
+                                                   apply_f_ss, 0, 0.0, alloc);
   const auto l0_pt1_real = L0SolveMSMRPT2Oracle<double>(
       l0_s1, ext1, apply_h, apply_f_ss, 1, 0.25, alloc);
   const auto l0_pt1_imag = L0SolveMSMRPT2Oracle<double>(
@@ -494,8 +508,8 @@ TEST(ICMRMethods, ScalarAllMethodsMatchHilbertOracleAndRotationInvariance) {
   // --- M3: Scalar Multistate PT2 + Exact Rotation Invariance ---
   const auto l0_msfic2 = L0SolveMSMRPT2Oracle<double>(
       l0_s2, ext2, apply_h, apply_hd_sa, 0, 0.0, alloc);
-  const auto l0_xms2 = L0SolveMSMRPT2Oracle<double>(
-      l0_s2, ext2, apply_h, apply_f_sa, 0, 0.0, alloc);
+  const auto l0_xms2 = L0SolveMSMRPT2Oracle<double>(l0_s2, ext2, apply_h,
+                                                    apply_f_sa, 0, 0.0, alloc);
 
   n_opt.variant = NEVPT2Variant::kMSFIC_MSMR;
   const auto msfic2 = RunNEVPT2<double>(ints, ref2, n_opt, alloc, ctx);
@@ -549,6 +563,225 @@ TEST(ICMRMethods, ScalarAllMethodsMatchHilbertOracleAndRotationInvariance) {
   context.Close();
   runtime.Shutdown();
 }
+
+#if defined(AUTOQC_USE_LIBCINT)
+// ============================================================================
+// 3. Fast Molecular End-to-End Smoke & Symmetry/Relativistic Verification
+// ============================================================================
+TEST(ICMRMethods, MolecularScalarH2H2OSymmetrySFX2C1eAndPreparedSubset) {
+  const bool use_mpi = ICMRMethodsUseMpi();
+  Runtime runtime(
+      RuntimeOptions{.use_mpi = use_mpi,
+                     .topology = {.max_ranks_per_node = 2,
+                                  .node_threads = 4,
+                                  .node_memory_bytes = 512UZ * 1024 * 1024}});
+  ExecutionContext ctx(runtime);
+
+  const auto h_nr =
+      Hamiltonian{OneBody<ElectronSpecies, NonrelativisticModel>{},
+                  SameSpeciesCoulomb<ElectronSpecies>{}, ClampedNucleiEnergy{}};
+  const MCSCFOptions mc_opts{.max_cycles = 80,
+                             .energy_tolerance = 1e-12,
+                             .gradient_tolerance = 1e-8,
+                             .integrals = GtoBackend::kLibcint};
+
+  // --- A. H2 / cc-pVDZ CAS(2,2) (0.9 A) + SA2 ICSubsetPreparedBundle ---
+  {
+    const auto mol = Mole::Create()
+                         .Atom("H", 0.0, 0.0, 0.0)
+                         .Atom("H", 0.0, 0.0, 0.9)
+                         .Angstrom()
+                         .Basis("cc-pvdz")
+                         .MaxMemory(128)
+                         .Build();
+    RHF rhf(mol);
+    rhf.WithBackend(GtoBackend::kLibcint);
+    const auto hf =
+        Method<decltype(h_nr), RhfWaveFunction, NoSymmetry>::Bind(h_nr, rhf);
+    const auto scf_res = hf.Run(ctx);
+    ASSERT_TRUE(scf_res.Report().converged);
+
+    constexpr std::array<std::size_t, 2> act{0, 1};
+    const MCSCF mc(hf, scf_res, MCSCFOrbitals{act}, MCSCFSTP<>{});
+    const auto cas =
+        mc.Run(ctx, States(Root(0, 0, 0)), MCSCFAlgorithm::kWMK, mc_opts);
+    ASSERT_TRUE(cas.Converged());
+    EXPECT_NEAR(cas.roots[0].energy, -1.139684317332, 1e-8);
+
+    NEVPT2Options no;
+    no.integral_backend = GtoBackend::kLibcint;
+    no.variant = NEVPT2Variant::kSC;
+    const auto sc = NEVPT2(hf, cas).Run(ctx, no);
+    no.variant = NEVPT2Variant::kFIC;
+    const auto fic = NEVPT2(hf, cas).Run(ctx, no);
+    EXPECT_NEAR(sc.e_total, -1.149082555598, 1e-7);
+    EXPECT_NEAR(fic.e_total, -1.149082555598, 1e-7);
+
+    CASPT2Options po;
+    po.integral_backend = GtoBackend::kLibcint;
+    po.full_fock = true;
+    const auto pt = CASPT2(hf, cas).Run(ctx, po);
+    EXPECT_NEAR(pt.e_total, -1.151124220059, 1e-7);
+
+    MRCIOptions co;
+    co.integral_backend = GtoBackend::kLibcint;
+    const auto ci = MRCI(hf, cas).Run(ctx, co);
+    EXPECT_NEAR(ci.e_variational, -1.153978036269, 1e-7);
+    EXPECT_GT(ci.ref_weight, 0.9);
+    EXPECT_LT(ci.e_plus_q, ci.e_variational);
+    EXPECT_LT(ci.renormalized_q_energies.Span()[0], ci.e_plus_q);
+
+    // SA2 H2: verify ICSubsetPreparedBundle + SolveFICOrMSFICFromPrepared
+    // matches standalone NEVPT2(hf, cas2).Run(ctx, opts, subset) to < 1e-12 Eh
+    // while keeping the unchanged 2-state SA Fock!
+    constexpr auto sa2 =
+        States(Root(0, 0, 0), Root(0, 1, 0)).Weights(std::array{1.0, 1.0});
+    const auto cas2 = mc.Run(ctx, sa2, MCSCFAlgorithm::kWMK, mc_opts);
+    ASSERT_TRUE(cas2.Converged());
+
+    constexpr std::array<std::size_t, 1> kRoot0{0};
+    NEVPT2Options sub_opts;
+    sub_opts.variant = NEVPT2Variant::kMSFIC_MSMR;
+    sub_opts.integral_backend = GtoBackend::kLibcint;
+    const auto direct_sub = NEVPT2(hf, cas2).Run(ctx, sub_opts, kRoot0);
+
+    const auto alloc = mol.GetAllocator();
+    const auto part = ICOrbitalPartition::FromMCSCF(cas2, alloc, 0);
+    const auto* trial = cas2.frame.has_value() ? &(*cas2.frame) : nullptr;
+    auto ints = ICMOIntegrals<double>::FromMolecularSpatialHF(
+        ctx, hf, cas2.reference, part, ICIntegralDemand::kNEVPT2, alloc, trial,
+        GtoBackend::kLibcint);
+    const auto ref2 = ICReference<double>::FromMCSCF(cas2, ints, alloc, &ctx);
+    const NDArray<const double, 2> sa2_rdm1(ref2.sa_rdm1.Span(),
+                                            {ref2.n_active, ref2.n_active});
+    Buffer<double> eps_i, eps_e;
+    NEVPT2PrepareFockAndOrbitals(ints, sa2_rdm1, true, alloc, eps_i, eps_e,
+                                 &ctx);
+    ICPrepareFlags flags;
+    flags.need_metric = true;
+    flags.need_dyall = true;
+    flags.need_rhs = true;
+    flags.max_rdm_rank = 4;
+    const auto bdl2 = ICPrepareBundle<double>(ints, ref2, flags, eps_i.Span(),
+                                              eps_e.Span(), alloc, &ctx);
+    const auto bdl_sub = ICSubsetPreparedBundle<double>(bdl2, kRoot0, alloc);
+    const auto from_prep = SolveFICOrMSFICFromPrepared<double>(
+        ints, bdl_sub, eps_i.Span(), eps_e.Span(), sub_opts, alloc, &ctx);
+    EXPECT_NEAR(from_prep.total_energies.Span()[0],
+                direct_sub.total_energies.Span()[0], 1e-12);
+  }
+
+  // --- B. H2O / cc-pVDZ CAS(6,5): C1 vs C2v point-group symmetry parity ---
+  {
+    const auto mol = Mole::Create()
+                         .Atom("O", 0.0, 0.0, 0.0)
+                         .Atom("H", 0.758, 0.0, 0.504)
+                         .Atom("H", -0.758, 0.0, 0.504)
+                         .Angstrom()
+                         .Basis("cc-pvdz")
+                         .MaxMemory(128)
+                         .Build();
+    RHF rhf(mol);
+    rhf.WithBackend(GtoBackend::kLibcint);
+    const auto hf_c1 =
+        Method<decltype(h_nr), RhfWaveFunction, NoSymmetry>::Bind(h_nr, rhf);
+    const auto scf_c1 = hf_c1.Run(ctx);
+    constexpr std::array<std::size_t, 2> inact{0, 1};
+    constexpr std::array<std::size_t, 5> act{2, 3, 4, 5, 6};
+    const MCSCF mc_c1(hf_c1, scf_c1, MCSCFOrbitals{act, inact}, MCSCFSTP<>{});
+    const auto cas_c1 =
+        mc_c1.Run(ctx, States(Root(0, 0, 0)), MCSCFAlgorithm::kWMK, mc_opts);
+    ASSERT_TRUE(cas_c1.Converged());
+
+    using C2vSym = SymmetrySpec<PointGroupTable<PointGroup::kC2v>>;
+    const auto hf_c2v =
+        Method<decltype(h_nr), RhfWaveFunction, C2vSym>::Bind(h_nr, rhf);
+    const auto scf_c2v = hf_c2v.Run(ctx);
+    const auto eps = scf_c2v.Energies();
+    std::vector<std::size_t> order(eps.size());
+    for (std::size_t i = 0; i < order.size(); ++i)
+      order[i] = i;
+    std::ranges::sort(
+        order, [&](std::size_t a, std::size_t b) { return eps[a] < eps[b]; });
+    const std::array<std::size_t, 2> inact_sym{order[0], order[1]};
+    const std::array<std::size_t, 5> act_sym{order[2], order[3], order[4],
+                                             order[5], order[6]};
+    const MCSCF mc_c2v(hf_c2v, scf_c2v, MCSCFOrbitals{act_sym, inact_sym},
+                       MCSCFSTP<PointGroupTable<PointGroup::kC2v>>{});
+    const auto cas_c2v =
+        mc_c2v.Run(ctx, States(Root(0, 0, 0)), MCSCFAlgorithm::kWMK, mc_opts);
+    ASSERT_TRUE(cas_c2v.Converged());
+    EXPECT_NEAR(cas_c1.roots[0].energy, cas_c2v.roots[0].energy, 1e-9);
+
+    NEVPT2Options no;
+    no.integral_backend = GtoBackend::kLibcint;
+    no.variant = NEVPT2Variant::kFIC;
+    const auto fic_c1 = NEVPT2(hf_c1, cas_c1).Run(ctx, no);
+    const auto fic_c2v = NEVPT2(hf_c2v, cas_c2v).Run(ctx, no);
+    EXPECT_NEAR(fic_c1.e_total, fic_c2v.e_total, 1e-8);
+    EXPECT_NEAR(fic_c1.e_total, -76.215687915166, 1e-6);
+
+    CASPT2Options po;
+    po.integral_backend = GtoBackend::kLibcint;
+    po.full_fock = true;
+    const auto pt_c1 = CASPT2(hf_c1, cas_c1).Run(ctx, po);
+    const auto pt_c2v = CASPT2(hf_c2v, cas_c2v).Run(ctx, po);
+    EXPECT_NEAR(pt_c1.e_total, pt_c2v.e_total, 1e-8);
+    EXPECT_NEAR(pt_c1.e_total, -76.222611255495, 1e-6);
+
+    MRCIOptions co;
+    co.integral_backend = GtoBackend::kLibcint;
+    const auto ci_c1 = MRCI(hf_c1, cas_c1).Run(ctx, co);
+    const auto ci_c2v = MRCI(hf_c2v, cas_c2v).Run(ctx, co);
+    EXPECT_NEAR(ci_c1.e_variational, ci_c2v.e_variational, 1e-8);
+    EXPECT_NEAR(ci_c1.e_variational, -76.229505604500, 1e-6);
+  }
+
+  // --- C. HF / cc-pVDZ-DK SFX2C1e CAS(2,2): scalar relativistic ICMR ---
+  {
+    const auto mol = Mole::Create()
+                         .Atom("H", 0.0, 0.0, 0.0)
+                         .Atom("F", 0.0, 0.0, 0.917)
+                         .Angstrom()
+                         .Basis("cc-pvdz-dk")
+                         .MaxMemory(128)
+                         .Build();
+    const auto h_rel = Hamiltonian{OneBody<ElectronSpecies, SFX2C1e<>>{},
+                                   SameSpeciesCoulomb<ElectronSpecies>{},
+                                   ClampedNucleiEnergy{}};
+    RHF rhf(mol);
+    rhf.WithBackend(GtoBackend::kLibcint);
+    const auto hf =
+        Method<decltype(h_rel), RhfWaveFunction, NoSymmetry>::Bind(h_rel, rhf);
+    const auto scf_res = hf.Run(ctx);
+    ASSERT_TRUE(scf_res.Report().converged);
+    constexpr std::array<std::size_t, 4> inact{0, 1, 2, 3};
+    constexpr std::array<std::size_t, 2> act{4, 5};
+    const MCSCF mc(hf, scf_res, MCSCFOrbitals{act, inact}, MCSCFSTP<>{});
+    const auto cas =
+        mc.Run(ctx, States(Root(0, 0, 0)), MCSCFAlgorithm::kWMK, mc_opts);
+    ASSERT_TRUE(cas.Converged());
+
+    NEVPT2Options no;
+    no.integral_backend = GtoBackend::kLibcint;
+    no.variant = NEVPT2Variant::kFIC;
+    const auto fic = NEVPT2(hf, cas).Run(ctx, no);
+    CASPT2Options po;
+    po.integral_backend = GtoBackend::kLibcint;
+    const auto pt = CASPT2(hf, cas).Run(ctx, po);
+    MRCIOptions co;
+    co.integral_backend = GtoBackend::kLibcint;
+    const auto ci = MRCI(hf, cas).Run(ctx, co);
+    EXPECT_LT(fic.e_total, cas.roots[0].energy);
+    EXPECT_LT(pt.e_total, cas.roots[0].energy);
+    EXPECT_LT(ci.e_variational, cas.roots[0].energy);
+    EXPECT_LT(ci.e_plus_q, ci.e_variational);
+  }
+
+  ctx.Close();
+  runtime.Shutdown();
+}
+#endif  // AUTOQC_USE_LIBCINT
 
 }  // namespace autoqc
 

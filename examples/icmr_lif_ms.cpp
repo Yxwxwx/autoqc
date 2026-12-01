@@ -1,6 +1,7 @@
-// Single-file AutoQC ICMR example: LiF / aug-cc-pVDZ SA2 CAS(2,2) avoided crossing.
-// Runs QD-SC-NEVPT2 (Van Vleck & Bloch), MS-FIC-NEVPT2 (SS-SR & MS-MR),
-// MS-CASPT2 (SS-SR), XMS-CASPT2 (SS-SR & MS-MR), and 2-root FIC-MRCISD (+Q).
+// Single-file AutoQC ICMR example: LiF / aug-cc-pVDZ SA2 CAS(2,2) avoided
+// crossing. Runs QD-SC-NEVPT2 (Van Vleck & Bloch), MS-FIC-NEVPT2 (SS-SR &
+// MS-MR), MS-CASPT2 (SS-SR), XMS-CASPT2 (SS-SR & MS-MR), and 2-root FIC-MRCISD
+// (+Q).
 
 #include <array>
 #include <cstddef>
@@ -24,12 +25,11 @@ int main(int argc, char** argv) {
   const int n_args = argc - static_cast<int>(mpi);
   const double bond_angstrom = (n_args > 1) ? std::atof(argv[1]) : 3.5;
 
-  Runtime runtime(
-      RuntimeOptions{.use_mpi = mpi,
-                     .topology = {.max_ranks_per_node = 2,
-                                  .node_threads = 4,
-                                  .node_memory_bytes = 2UZ << 30}},
-      &argc, &argv);
+  Runtime runtime(RuntimeOptions{.use_mpi = mpi,
+                                 .topology = {.max_ranks_per_node = 4,
+                                              .node_threads = 16,
+                                              .node_memory_bytes = 8UZ << 30}},
+                  &argc, &argv);
   ExecutionContext context(runtime);
   int status = 0;
   try {
@@ -44,10 +44,17 @@ int main(int argc, char** argv) {
                                SameSpeciesCoulomb<ElectronSpecies>{},
                                ClampedNucleiEnergy{}};
     RHF rhf(mol);
-    rhf.WithBackend(GtoBackend::kLibcint);
+    SCFOptions scf_opts{};
+    scf_opts.max_cycles = 200;
+    scf_opts.level_shift = 0.2;
+    rhf.WithBackend(GtoBackend::kLibcint).WithOptions(scf_opts);
     const auto hf =
         Method<decltype(h), RhfWaveFunction, NoSymmetry>::Bind(h, rhf);
     const auto ref_scf = hf.Run(context);
+    if (!ref_scf.Report().converged && !context.Rank()) {
+      msg::println<0>(stderr, "LiF RHF did not converge (iters={})",
+                      ref_scf.Report().iterations);
+    }
     context.Require(ref_scf.Report().converged, ArrayErrorCode::kNumeric);
 
     // SA2 CAS(2,2): inactive = {0..4}, active = HOMO (5) + LUMO (6)
@@ -55,12 +62,15 @@ int main(int argc, char** argv) {
     constexpr std::array<std::size_t, 2> active{5, 6};
     constexpr auto targets =
         States(Root(0, 0, 0), Root(0, 1, 0)).Weights(std::array{1.0, 1.0});
-    const MCSCFOptions mc_opts{.max_cycles = 60,
+    const MCSCFOptions mc_opts{.max_cycles = 120,
                                .energy_tolerance = 1e-11,
                                .gradient_tolerance = 1e-7,
                                .integrals = GtoBackend::kLibcint};
     const MCSCF mc(hf, ref_scf, MCSCFOrbitals{active, inactive}, MCSCFSTP<>{});
     const auto casscf = mc.Run(context, targets, MCSCFAlgorithm::kWMK, mc_opts);
+    if (!casscf.Converged() && !context.Rank()) {
+      msg::println<0>(stderr, "LiF CASSCF did not converge");
+    }
     context.Require(casscf.Converged(), ArrayErrorCode::kNumeric);
 
     constexpr std::size_t kFrozen = 2;  // F 1s + Li 1s
