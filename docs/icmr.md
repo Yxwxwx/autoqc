@@ -116,23 +116,68 @@ Every generated equation enforces `MRMaxRDMRank(eq) <= 4` (and `<= 3` for RHS an
 
 ### Metric Orthogonalization and Effective Hamiltonians
 
-- **Metric (`src/ic/metric.hpp`)**: `ICMetricSpace<T>::Build` performs Hermitian audit, hard negative-eigenvalue gate (`negative_tolerance`), explicit cutoff (`threshold`, default `1e-12`), optional extended-precision Gram refinement (`refine_gram = true`), and null-space RHS diagnostics (`CheckNullSpaceRhs`).
+- **Metric (`src/ic/metric.hpp`)**: `ICMetricSpace<T>::Build` performs Hermitian audit, hard negative-eigenvalue gate (`negative_tolerance`), explicit cutoff (`threshold`, default `1e-8` for NEVPT2/CASPT2/MRCI), Gram refinement (`refine_gram = true`; 80-bit `long double` congruence for small blocks `n <= 256` and threaded double-precision BLAS GEMM for large blocks `n > 256` with explicit level-2 warnings if the double-GEMM floor exceeds `gram_refinement_tolerance`), and OpenMP-parallelized null-space RHS diagnostics (`CheckNullSpaceRhs`).
 - **Effective Hamiltonians (`src/ic/effective.hpp`)**: `SolveEffectiveHamiltonianInto<T>` supports both Hermitian (`EighInto`) and genuine non-Hermitian Bloch (`GeevInto` with left/right biorthogonality normalization and imaginary-eigenvalue gate).
 - **CASPT2 Shifts & Hylleraas Energy**: For real shift $\eta$, $H_{\text{eff}} = H_{\text{ref}} + \frac12(B^\dagger T + T^\dagger B) - \eta T^\dagger S T$. For imaginary shift $\sigma$, full-Fock CASPT2 solves the strictly Hermitian positive definite system $(A_K^2 + \sigma^2 I) y_K = -A_K b_K$ via right-preconditioned GMRES and evaluates the exact Hermitian Hylleraas energy $y_K^\dagger A_K y_K + 2\operatorname{Re}(b_K^\dagger y_K)$.
 
 ---
 
-## 3. Memory Budgets, Allocators, and MPI+OpenMP
+## 3. Memory Budgets, Runtime Environment, and MPI+OpenMP
+
+> [!IMPORTANT]
+> AutoQC's `AcquireDefaultResources()` defaults to **`AUTOQC_MEMORY=256MiB`** and **`AUTOQC_THREADS=1`**. For large molecular or spinor ICMR runs (e.g., Fluorine `SA6 CAS(7e, 16 spinors)`), explicitly set:
+> ```bash
+> export AUTOQC_MEMORY=56GiB
+> export AUTOQC_THREADS=16
+> export OMP_NUM_THREADS=16 MKL_NUM_THREADS=16
+> ```
+> alongside matching `Mole::Create()...MaxMemory(MB)` and `RuntimeOptions::topology`.
 
 - Every dynamic allocation in `src/ic/`, `src/nevpt2/`, `src/caspt2/`, and `src/mrci/` flows through AutoQC's explicit `Allocator` / `PmrResource` / `AllocateSolverBuffer<T>` contract; no bare `new`/`delete` or global allocator state is used.
+- **Shared SA Preparation Reuse:** For multistate workflows evaluating multiple variants, shifts, or grouped subspaces on the same SA reference (e.g., joint 6-root + 4+2 grouped Fluorine with unchanged SA6 Fock), `ICPrepareBundle` + `ICSubsetPreparedBundle` + `SolveFICOrMSFICFromPrepared` computes the 1–4 RDM contractions once and reuses them across all solves.
 - **MPI+OpenMP**:
   - CI RDM/TRDM evaluation slices determinants across MPI ranks (`CIPackedRDMFromDeterminantsInto`, `CISpinFreeCanonicalRDMsFromDeterminantsInto`) and broadcasts compact results.
-  - NEVPT2 distributes external tuples across MPI ranks (`t = my_rank; t < n_tuples; t += n_ranks`) and reduces `H_eff` / class energies via `context->Sum`.
-  - Full-Fock CASPT2 and matrix-free FIC-MRCISD distribute `(bra_state, ket_state)` contraction pairs across MPI ranks and execute BLAS/Wick panel contractions with OpenMP threads inside each rank.
+  - NEVPT2 distributes external tuples across MPI ranks (`t = my_rank; t < n_tuples; t += n_ranks`) and reduces `H_eff` / class energies via `context->Sum`. Note: in degenerate-orbital molecules (`O2` $\pi_x/\pi_y$, Fluorine $^2P_{3/2}$), `SC-NEVPT2` / `QD-SC-NEVPT2` is intrinsically non-invariant to degenerate orbital/model-space rotations, whereas `FIC-NEVPT2`, `MS-FIC (MS-MR)`, `CASPT2`, `XMS-CASPT2 (MS-MR)`, and `FIC-MRCISD` are strictly invariant.
+  - Full-Fock CASPT2 and matrix-free FIC-MRCISD distribute `(bra_state, ket_state)` contraction pairs across MPI ranks and execute BLAS and OpenMP-parallelized `WickContractionPanels` inside each rank.
 
 ---
 
-## 4. Future DMRG Provider Contract (Not Implemented in This Release)
+## 4. Verified Benchmark Summary
+
+### 4.1 Scalar Cross-Code Validation (All-Electron unless noted)
+
+| System | Method | AutoQC (`Eh`) | Reference (`Eh`) | `|ΔE|` | Wall Time |
+|---|---|---:|---:|---:|---:|
+| `H2 / cc-pVDZ` `CAS(2,2)` 0.9 Å | `SC-NEVPT2` / `FIC-MRCISD` | `-1.1490825556` / `-1.1539780363` | PySCF/Block2 | `2.9 nEh` / `3.6 nEh` | `0.003 s` / `0.39 s` |
+| `H2O / cc-pVDZ` `CAS(6,5)` | `SS-CASPT2` (unshifted / real 0.2 / imag 0.2) | `-76.2226112555` / `-76.2223065680` / `-76.2226101919` | OpenMolcas v24.10 | `43 nEh` / `41 nEh` / `0.20 µEh` | `0.055 s` |
+| `H2O / cc-pVDZ` `CAS(6,5)` | `FIC-MRCISD` (C1 vs C2v `14 pEh`) | `-76.2295056045` | Block2 exact FCI | `47 nEh` | `0.99 s` |
+| `O2 / cc-pVDZ` triplet `CAS(8,6)` | `FIC-NEVPT2` / `SS-CASPT2` / `FIC-MRCISD` | `-149.9601376531` / `-149.9806346783` / `-149.9730113284` | Block2 / OpenMolcas v24.10 | `21 nEh` / `14 nEh` / `15 nEh` | `0.17 s` / `0.18 s` / `1.57 s` |
+| `N2 / cc-pVDZ` `CAS(6,6)` 1.1 Å | `SS-CASPT2` / `FIC-MRCISD` | `-109.2588652374` / `-109.2713003064` | OpenMolcas v24.10 (`SS-CASPT2`) | `1.6 nEh` | `0.24 s` / `1.85 s` |
+| `LiF / aug-cc-pVDZ` SA2 `CAS(2,2)` | Physical 2×2 rotation invariance (R=5.0 Å) | `MS-FIC(MSMR)` / `XMS-CASPT2(MSMR)` | Unrotated reference | `7.1e-14 Eh` / `0.0 Eh` | — |
+| `C2 / cc-pVTZ` `CAS(8,8)` 1.242 Å | `SC` / `FIC` / `SS-CASPT2` (OMP 1→8t; MPI 1→4r) | `-75.73067288` / `-75.73419955` / `-75.74728800` | 395 MB RSS; 2.5–2.9× OMP; 1.9–2.1× MPI | `<= 0.2 nEh` across MPI ranks | `0.91 s` / `1.10 s` / `1.24 s` (8t) |
+
+### 4.2 Relativistic Spinor Fluorine (`SA6 CAS(7e, 16 spinors)`)
+
+| Protocol / Method | Model Space | `2P1/2 - 2P3/2` Gap (`cm⁻¹`) | `q_spr` / `d_spr` (`cm⁻¹`) | `E0 (Eh)` | Reference Comparison |
+|---|---|---:|---:|---:|---|
+| **F-full** (`dyall-v3z` `X2CAMF(Breit)`) `SA6-CASSCF` | 6 | `403.5856` | `9.67e-8` / `0.00` | `-99.5734680992` | `socutils` DMRG M=1000: `403.5869 cm⁻¹` |
+| **F-full** `MS-FIC(MS-MR)` `η=0` | 6 | **`401.9900`** | **`9.67e-8` / `9.36e-9`** | `-99.7364476694` | `socutils`: `401.9901 cm⁻¹` (`Δ=0.0001 cm⁻¹`) |
+| **F-full** `MS-FIC(MS-MR)` `η=0` | 4+2 | **`402.5291`** | **`1.03e-7` / `1.87e-8`** | `-99.7364468802` | `socutils`: `402.5112 cm⁻¹` (`+0.54 cm⁻¹` shift) |
+| **F-full** `MS-FIC(MS-MR)` `η=0.2` | 6 / 4+2 | `402.0045` / `402.5418` | `<= 9.4e-8` / `<= 1.3e-8` | `-99.7363721574` | `socutils`: `402.0046` / `402.5241 cm⁻¹` |
+| **F-full** `MS-FIC(SS-SR)` `η=0` | 6 / 4+2 | `402.1642` / `402.1516` | `0.455` / `1.6e-8` | `-99.7364427789` | `socutils`: `402.1687` / `402.1555 cm⁻¹` |
+| **F-full** `QD-SC-NEVPT2` VV / Bloch | 6 | `382.8812` / `382.7532` | `48.61` / `44.53` (SC non-invariance) | `-99.7356373483` | Distinct VV vs non-Hermitian Bloch |
+| **F-small** (`cc-pVTZ-DK` `X2C1e`) `SA6-CASSCF` | 6 | `581.1576` | `1.09e-7` / `0.00` | `-99.5838954325` | `socutils` exact FCI: `581.1576 cm⁻¹` (`1e-10 Eh`) |
+| **F-small** `MS-FIC(MS-MR)` `η=0` | 6 / 4+2 | `577.1315` / `577.6347` | `1.59e-7` / `2.18e-8` | `-99.7020690941` | `+0.503 cm⁻¹` grouped shift |
+| **F-small** `XMS-CASPT2(MS-MR)` | 6 | `573.5317` | `1.81e-7` / `1.25e-8` | `-99.7131996743` | Exact 4+2 degeneracy preserved |
+| **F `cc-pVDZ-DK` `X2C1e` `CAS(5e,6s)`** `FIC-MRCISD(6)` | 6 | `547.6691` (`+Q 547.4685`) | `1.56e-8` / `6.24e-9` | `-99.6128470975` | `c0^2 = 0.972019 (×4), 0.972016 (×2)` |
+
+### 4.3 Known Practical Limits
+- Full-Fock `XMS-CASPT2(MS-MR)` and 6-root matrix-free `FIC-MRCISD` on large spinor active spaces (`CAS(7e, 16 spinors)`, 6 states → 36 state pairs) evaluate generated Wick kernels per `(bra, ket)` pair in each iterative Krylov/Davidson matvec; on `F-small` (`n_E=42`), 6-root `XMS-CASPT2` completes in ~40 min on 16 cores while 6-root `FIC-MRCISD` (`~1.1M` external dim) exceeds a 75-minute single-node budget (multi-node MPI state-pair distribution is implemented in `src/mrci/mrci.hpp`).
+- Paired `build/` (no-MPI) vs `build-mpi/` (1-rank local) exhibits `0.0–0.3%` local timing delta (`O2 / cc-pVDZ`).
+
+---
+
+## 5. Future DMRG Provider Contract (Not Implemented in This Release)
 
 > [!IMPORTANT]
 > DMRG / Block2 (`src/ci/dmrg.hpp`) is **explicitly excluded** from this release and has **not** been modified or validated for ICMR. All production runs in this release use AutoQC's exact `FCI`/`STP` reference states.
