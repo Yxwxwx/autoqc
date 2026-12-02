@@ -1398,14 +1398,71 @@ struct ICMOIntegrals {
                       .step = 1};
   }
 
+  WickAbelianGroup WickGroup() const noexcept {
+    WickAbelianGroup g{};
+    g.irrep_count = symmetry.irrep_count;
+    g.mult = symmetry.mult_table;
+    g.dual = symmetry.dual_table;
+    return g;
+  }
+
+  std::span<const std::uint8_t> DomainIrreps(MROrbitalDomain d) const {
+    switch (d) {
+      case MROrbitalDomain::kInactive:
+        return symmetry.InactiveIrreps(dims);
+      case MROrbitalDomain::kActive:
+        return symmetry.ActiveIrreps(dims);
+      case MROrbitalDomain::kExternal:
+        return symmetry.ExternalIrreps(dims);
+    }
+    return {};
+  }
+
   // Populate WickContractionInput<T, Rank> for any integral/delta binding
   // slot in [5..106] (RDM slots 0..4 and Amplitude slots 107..118 are bound
   // by the caller).
   template <std::size_t tensor_rank>
   WickContractionInput<T, tensor_rank> BindIntegralLeaf(
-      std::size_t slot) const {
+      std::size_t slot, bool with_symmetry = false) const {
     const std::array doms{MROrbitalDomain::kInactive, MROrbitalDomain::kActive,
                           MROrbitalDomain::kExternal};
+    const bool use_sym = with_symmetry && symmetry.IsNontrivial() &&
+                         symmetry.mo_irreps.Size() == dims.Total();
+    auto attach_sym2 = [&](auto bnd, MROrbitalDomain d0, MROrbitalDomain d1) {
+      if (!use_sym) {
+        return bnd;
+      }
+      WickTensorSymmetry<tensor_rank> sym{};
+      sym.group = WickGroup();
+      sym.arity = 2;
+      sym.sector = 0;
+      sym.active = true;
+      sym.axis_irreps[0] = DomainIrreps(d0);
+      sym.axis_irreps[1] = DomainIrreps(d1);
+      sym.axis_dual[0] = kSpinor;
+      sym.axis_dual[1] = false;
+      return bnd.WithSymmetry(sym);
+    };
+    auto attach_sym4 = [&](auto bnd, MROrbitalDomain d0, MROrbitalDomain d1,
+                           MROrbitalDomain d2, MROrbitalDomain d3) {
+      if (!use_sym) {
+        return bnd;
+      }
+      WickTensorSymmetry<tensor_rank> sym{};
+      sym.group = WickGroup();
+      sym.arity = 4;
+      sym.sector = 0;
+      sym.active = true;
+      sym.axis_irreps[0] = DomainIrreps(d0);
+      sym.axis_irreps[1] = DomainIrreps(d1);
+      sym.axis_irreps[2] = DomainIrreps(d2);
+      sym.axis_irreps[3] = DomainIrreps(d3);
+      sym.axis_dual[0] = kSpinor;
+      sym.axis_dual[1] = kSpinor;
+      sym.axis_dual[2] = false;
+      sym.axis_dual[3] = false;
+      return bnd.WithSymmetry(sym);
+    };
     auto to_dyn = [](const auto& v) {
       return NDArray<const T>(v.Storage(), v.shape(), v.strides(), v.Origin(),
                               v.IsConjugated());
@@ -1417,22 +1474,25 @@ struct ICMOIntegrals {
       const std::array sp{SpaceFor(d), SpaceFor(d)};
       const std::array<std::size_t, 2> sh{n, n};
       const std::array<std::ptrdiff_t, 2> st{as<std::ptrdiff_t>(n), 1};
-      return WickContractionInput<T, tensor_rank>::Dense(
-          NDArray<const T>(buf.Span(), sh, st), sp);
+      return attach_sym2(WickContractionInput<T, tensor_rank>::Dense(
+                             NDArray<const T>(buf.Span(), sh, st), sp),
+                         d, d);
     }
     if (slot >= 8 && slot < 17) {
       const auto k = slot - 8;
       const auto d0 = doms[k / 3], d1 = doms[k % 3];
       const std::array sp{SpaceFor(d0), SpaceFor(d1)};
       const auto blk = OneBodyBlock(d0, d1);
-      return WickContractionInput<T, tensor_rank>::Dense(to_dyn(blk), sp);
+      return attach_sym2(
+          WickContractionInput<T, tensor_rank>::Dense(to_dyn(blk), sp), d0, d1);
     }
     if (slot >= 17 && slot < 26) {
       const auto k = slot - 17;
       const auto d0 = doms[k / 3], d1 = doms[k % 3];
       const std::array sp{SpaceFor(d0), SpaceFor(d1)};
       const auto blk = FockBlock(d0, d1);
-      return WickContractionInput<T, tensor_rank>::Dense(to_dyn(blk), sp);
+      return attach_sym2(
+          WickContractionInput<T, tensor_rank>::Dense(to_dyn(blk), sp), d0, d1);
     }
     if (slot >= 26 && slot < 107) {
       const auto k = slot - 26;
@@ -1444,21 +1504,29 @@ struct ICMOIntegrals {
       if constexpr (kSpinor) {
         if (d0 == d1 && d2 == d3) {
           const std::array<std::size_t, 2> groups{2, 2};
-          return WickContractionInput<T, tensor_rank>::TrustedDense(
-              to_dyn(blk), sp, groups);
+          return attach_sym4(
+              WickContractionInput<T, tensor_rank>::TrustedDense(to_dyn(blk),
+                                                                 sp, groups),
+              d0, d1, d2, d3);
         }
         if (d0 == d1) {
           const std::array<std::size_t, 3> groups{2, 1, 1};
-          return WickContractionInput<T, tensor_rank>::TrustedDense(
-              to_dyn(blk), sp, groups);
+          return attach_sym4(
+              WickContractionInput<T, tensor_rank>::TrustedDense(to_dyn(blk),
+                                                                 sp, groups),
+              d0, d1, d2, d3);
         }
         if (d2 == d3) {
           const std::array<std::size_t, 3> groups{1, 1, 2};
-          return WickContractionInput<T, tensor_rank>::TrustedDense(
-              to_dyn(blk), sp, groups);
+          return attach_sym4(
+              WickContractionInput<T, tensor_rank>::TrustedDense(to_dyn(blk),
+                                                                 sp, groups),
+              d0, d1, d2, d3);
         }
       }
-      return WickContractionInput<T, tensor_rank>::Dense(to_dyn(blk), sp);
+      return attach_sym4(
+          WickContractionInput<T, tensor_rank>::Dense(to_dyn(blk), sp), d0, d1,
+          d2, d3);
     }
     ArrayRequire(false, ArrayErrorCode::kBounds);
     return WickContractionInput<T, tensor_rank>{};

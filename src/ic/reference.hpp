@@ -123,21 +123,45 @@ struct ICReferenceRDM {
   }
 
   // Bind RDM leaf slot in [0..4] to WickContractionInput<T, Rank> with
-  // optional zero-copy Hermitian adjoint view (for reverse TRDM (ket, bra)).
+  // optional zero-copy Hermitian adjoint view (for reverse TRDM (ket, bra))
+  // and optional Abelian symmetry annotation.
   template <std::size_t tensor_rank>
-  WickContractionInput<T, tensor_rank> BindRDMLeaf(std::size_t rank,
-                                                   IndexSpace active_space,
-                                                   bool adjoint = false) const {
+  WickContractionInput<T, tensor_rank> BindRDMLeaf(
+      std::size_t rank, IndexSpace active_space, bool adjoint = false,
+      const ICSymmetryInfo* sym = nullptr,
+      std::span<const std::uint8_t> active_irreps = {},
+      std::uint8_t sector = 0) const {
     ArrayRequire(rank <= max_rank && active_space.extent == n_active,
                  ArrayErrorCode::kShape);
     if (adjoint) {
       ArrayRequire(SupportsZeroCopyAdjoint(), ArrayErrorCode::kLayout);
     }
+    const bool use_sym = sym != nullptr && sym->IsNontrivial() &&
+                         active_irreps.size() == n_active;
+    auto attach_sym = [&](auto bnd) {
+      if (!use_sym) {
+        return bnd;
+      }
+      WickTensorSymmetry<tensor_rank> ws{};
+      ws.group.irrep_count = sym->irrep_count;
+      ws.group.mult = sym->mult_table;
+      ws.group.dual = sym->dual_table;
+      ws.arity = 2 * rank;
+      ws.sector = sector;
+      ws.active = true;
+      for (std::size_t k = 0; k < rank; ++k) {
+        ws.axis_irreps[k] = active_irreps;
+        ws.axis_dual[k] = false;
+        ws.axis_irreps[rank + k] = active_irreps;
+        ws.axis_dual[rank + k] = kSpinor;
+      }
+      return bnd.WithSymmetry(ws);
+    };
     if (rank == 0) {
-      return WickContractionInput<T, tensor_rank>::Dense(
+      return attach_sym(WickContractionInput<T, tensor_rank>::Dense(
           NDArray<const T>(rdm0_buf.Span(), std::span<const std::size_t>{},
                            std::span<const std::ptrdiff_t>{}, 0, adjoint),
-          std::span<const IndexSpace>{});
+          std::span<const IndexSpace>{}));
     }
     if (rank == 1) {
       const std::array sp{active_space, active_space};
@@ -146,8 +170,8 @@ struct ICReferenceRDM {
           adjoint
               ? std::array<std::ptrdiff_t, 2>{1, as<std::ptrdiff_t>(n_active)}
               : std::array<std::ptrdiff_t, 2>{as<std::ptrdiff_t>(n_active), 1};
-      return WickContractionInput<T, tensor_rank>::Dense(
-          NDArray<const T>(rdm1.Span(), sh, st, 0, adjoint), sp);
+      return attach_sym(WickContractionInput<T, tensor_rank>::Dense(
+          NDArray<const T>(rdm1.Span(), sh, st, 0, adjoint), sp));
     }
     const auto& buf = (rank == 2) ? rdm2 : (rank == 3) ? rdm3 : rdm4;
     std::array<IndexSpace, 8> sp{};
@@ -163,8 +187,8 @@ struct ICReferenceRDM {
         const std::array<std::ptrdiff_t, 2> st =
             adjoint ? std::array<std::ptrdiff_t, 2>{1, as<std::ptrdiff_t>(n_c)}
                     : std::array<std::ptrdiff_t, 2>{as<std::ptrdiff_t>(n_c), 1};
-        return WickContractionInput<T, tensor_rank>::Packed(
-            NDArray<const T>(buf.Span(), sh, st, 0, adjoint), doms, groups);
+        return attach_sym(WickContractionInput<T, tensor_rank>::Packed(
+            NDArray<const T>(buf.Span(), sh, st, 0, adjoint), doms, groups));
       }
       if (layout == ICRDMStorageLayout::kPartialPacked) {
         const auto n_c = WickCombinationCount(n_active, rank);
@@ -182,11 +206,11 @@ struct ICReferenceRDM {
           st[k] = stride;
           stride *= as<std::ptrdiff_t>(sh[k]);
         }
-        return WickContractionInput<T, tensor_rank>::Packed(
+        return attach_sym(WickContractionInput<T, tensor_rank>::Packed(
             NDArray<const T>(
                 buf.Span(), std::span<const std::size_t>(sh).first(1 + rank),
                 std::span<const std::ptrdiff_t>(st).first(1 + rank), 0, false),
-            doms, std::span<const std::size_t>(groups).first(1 + rank));
+            doms, std::span<const std::size_t>(groups).first(1 + rank)));
       }
       // Spinor kDense (small active spaces only; explicitly requested).
       std::array<std::size_t, 8> shape{};
@@ -202,27 +226,28 @@ struct ICReferenceRDM {
           std::swap(strides[k], strides[rank + k]);
         }
       }
-      return WickContractionInput<T, tensor_rank>::Dense(
+      return attach_sym(WickContractionInput<T, tensor_rank>::Dense(
           NDArray<const T>(
               buf.Span(), std::span<const std::size_t>(shape).first(2 * rank),
               std::span<const std::ptrdiff_t>(strides).first(2 * rank), 0,
               adjoint),
-          doms);
+          doms));
     } else {
       if (rank == 4 && layout == ICRDMStorageLayout::kFullPacked) {
         const auto h4 = CISpinFreeJointPackedCount(n_active, 4);
         const std::array<std::size_t, 1> sh{h4};
         const std::array<std::ptrdiff_t, 1> st{1};
-        return WickContractionInput<T, tensor_rank>::JointPairs(
-            NDArray<const T>(buf.Span(), sh, st, 0, adjoint), doms, 4, adjoint);
+        return attach_sym(WickContractionInput<T, tensor_rank>::JointPairs(
+            NDArray<const T>(buf.Span(), sh, st, 0, adjoint), doms, 4,
+            adjoint));
       }
       if (rank == 4 && layout == ICRDMStorageLayout::kPartialPacked) {
         const auto h2 = CISpinFreeJointPackedCount(n_active, 2);
         const std::array<std::size_t, 2> sh{h2, h2};
         const std::array<std::ptrdiff_t, 2> st{as<std::ptrdiff_t>(h2), 1};
-        return WickContractionInput<T, tensor_rank>::SplitPairs(
+        return attach_sym(WickContractionInput<T, tensor_rank>::SplitPairs(
             NDArray<const T>(buf.Span(), sh, st, 0, adjoint), doms, 2, 2,
-            adjoint);
+            adjoint));
       }
       std::array<std::size_t, 8> shape{};
       std::array<std::ptrdiff_t, 8> strides{};
@@ -237,12 +262,12 @@ struct ICReferenceRDM {
           std::swap(strides[k], strides[rank + k]);
         }
       }
-      return WickContractionInput<T, tensor_rank>::Dense(
+      return attach_sym(WickContractionInput<T, tensor_rank>::Dense(
           NDArray<const T>(
               buf.Span(), std::span<const std::size_t>(shape).first(2 * rank),
               std::span<const std::ptrdiff_t>(strides).first(2 * rank), 0,
               adjoint),
-          doms);
+          doms));
     }
   }
 
@@ -414,7 +439,9 @@ struct ICReference {
       std::size_t bra, std::size_t ket, std::size_t max_rank,
       Allocator allocator, ExecutionContext* context = nullptr,
       ICRDMStorageLayout layout = kSpinor ? ICRDMStorageLayout::kFullPacked
-                                          : ICRDMStorageLayout::kDense) const {
+                                          : ICRDMStorageLayout::kDense,
+      const ICSymmetryInfo* sym = nullptr,
+      std::span<const std::uint8_t> active_irreps = {}) const {
     ArrayRequire(bra < n_states && ket < n_states && max_rank <= 4,
                  ArrayErrorCode::kBounds);
     ICReferenceRDM<T> out;
@@ -441,14 +468,24 @@ struct ICReference {
       ArrayRequire(
           CIDeterminantSpace::Dimension(n_active, n_act_elec) == ci_dim,
           ArrayErrorCode::kShape);
+      const bool use_sym = !mpi && sym != nullptr && sym->IsNontrivial() &&
+                           active_irreps.size() == n_active;
       auto compute_k = [&]<std::size_t degree>(Buffer<T>& dst) {
         const auto c = WickCombinationCount(n_active, degree);
         Buffer<T> packed = AllocateSolverBuffer<T>(allocator, c * c);
         if (c > 0 && n_act_elec >= degree) {
-          CIPackedRDMFromDeterminantsInto<degree>(
-              n_active, n_act_elec, bra_arr, ket_arr,
-              NDArray<T, 2>(packed.Span(), {c, c}), allocator, context, 0,
-              true);
+          if (use_sym) {
+            CIPackedSymmetryRDMFromDeterminantsInto<degree>(
+                n_active, n_act_elec, bra_arr, ket_arr,
+                NDArray<T, 2>(packed.Span(), {c, c}), allocator,
+                sym->irrep_count, sym->mult_table, sym->dual_table,
+                active_irreps);
+          } else {
+            CIPackedRDMFromDeterminantsInto<degree>(
+                n_active, n_act_elec, bra_arr, ket_arr,
+                NDArray<T, 2>(packed.Span(), {c, c}), allocator, context, 0,
+                true);
+          }
         } else {
           std::fill(packed.Span().begin(), packed.Span().end(), T{});
         }

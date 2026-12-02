@@ -1383,4 +1383,333 @@ TEST(WickTest, W3CanonicalOutputsAndPackedIntermediates) {
   EXPECT_EQ(budget.Stats().live_bytes, 0);
 }
 
+struct TestW4MatmulData {
+  static constexpr std::size_t kLeaves = 2, kSlots = 4, kRank = 2, kAxes = 4;
+  static constexpr std::array<std::pair<std::size_t, std::size_t>, kSlots>
+      lifetimes{{{0, 1}, {0, 1}, {0, 1}, {0, 1}}};
+  static constexpr std::array<bool, kSlots> retained{true, true, true, true};
+  static constexpr std::array<WickContractionSlot<kRank>, kSlots> slots{{
+      WickContractionSlot<kRank>{2, {{{0, 0}, {0, 1}}}},
+      WickContractionSlot<kRank>{2, {{{1, 0}, {1, 1}}}},
+      WickContractionSlot<kRank>{0, {{}}},
+      WickContractionSlot<kRank>{2, {{{0, 0}, {1, 1}}}},
+  }};
+  static constexpr std::array<std::size_t, 1> outputs{3};
+  static constexpr std::array<std::size_t, 0> zero_outputs{};
+  static constexpr std::array<WickContractionStep<kAxes>, 1> steps{{
+      WickContractionStep<kAxes>{{0, 1}, {2, 2}, {false, false}, 3, 2,
+                                 {0, 2, 2, 1}, {0, 1}, 1.0, 0.0, true},
+  }};
+};
+
+TEST(WickTest, W4aSymmetryBlockLowering) {
+  BudgetAllocator budget(SystemAllocator(), 64UZ << 20);
+  const auto alloc = budget.GetAllocator();
+
+  // Construct exact C2h* Abelian double-group table (Z4 x Z2, 8 irreps):
+  //   0..3: bosonic (g/u x even/odd): 0=Ag, 1=Bg, 2=Au, 3=Bu
+  //   4..7: fermionic (g/u x +1/2/-1/2): 4=E1/2g+, 5=E1/2g-, 6=E1/2u+, 7=E1/2u-
+  // Encoding (z4 in {0,1,2,3}, parity p in {0,1}):
+  //   0:(0,0), 1:(2,0), 2:(0,1), 3:(2,1), 4:(1,0), 5:(3,0), 6:(1,1), 7:(3,1).
+  WickAbelianGroup c2h_star{};
+  c2h_star.irrep_count = 8;
+  constexpr std::array<std::pair<int, int>, 8> kEnc{
+      {{0, 0}, {2, 0}, {0, 1}, {2, 1}, {1, 0}, {3, 0}, {1, 1}, {3, 1}}};
+  auto find_code = [&](int z4, int p) -> std::uint8_t {
+    for (std::uint8_t i = 0; i < 8; ++i) {
+      if (kEnc[i].first == z4 && kEnc[i].second == p) {
+        return i;
+      }
+    }
+    return 0;
+  };
+  for (std::uint8_t a = 0; a < 8; ++a) {
+    c2h_star.dual[a] = find_code((4 - kEnc[a].first) % 4, kEnc[a].second);
+    for (std::uint8_t b = 0; b < 8; ++b) {
+      c2h_star.mult[a][b] =
+          find_code((kEnc[a].first + kEnc[b].first) % 4,
+                    (kEnc[a].second ^ kEnc[b].second));
+    }
+  }
+  c2h_star.Validate();
+  EXPECT_FALSE(c2h_star.IsSelfDual());
+  EXPECT_EQ(c2h_star.Dual(4), 5);
+  EXPECT_EQ(c2h_star.Dual(6), 7);
+
+  // 1. Non-self-dual C2h* packed RDM4 * TrustedDense v -> packed intermediate ->
+  //    canonical unary transpose -> canonical root {2, 2}, with zero-sized
+  //    bosonic buckets (only fermionic irreps {4,5,6,7} populated) and dynamic
+  //    cross-irrep RebindLeaves without re-planning.
+  {
+    using C = std::complex<double>;
+    constexpr std::size_t n = 8;
+    const std::array<std::uint8_t, n> orb_ir{4, 5, 4, 5, 6, 7, 6, 7};
+    const auto c4 = WickCombinationCount(n, 4);
+    const IndexSpace dom{.identity = 41, .extent = n};
+    const std::array doms8{dom, dom, dom, dom, dom, dom, dom, dom};
+    const std::array doms4{dom, dom, dom, dom};
+    const std::array<std::size_t, 2> psh{c4, c4};
+    const std::array<std::ptrdiff_t, 2> pst{as<std::ptrdiff_t>(c4), 1};
+    const std::array<std::size_t, 4> dsh4{n, n, n, n};
+    const std::array<std::ptrdiff_t, 4> dst4{
+        as<std::ptrdiff_t>(n * n * n), as<std::ptrdiff_t>(n * n),
+        as<std::ptrdiff_t>(n), 1};
+
+    // Build totally-symmetric (sector=0) antisymmetrized spinor v[p,q,r,s]:
+    // dual={true, true, false, false}.
+    auto b_buf = AllocateSolverBuffer<C>(alloc, n * n * n * n);
+    std::ranges::fill(b_buf.Span(), C{});
+    for (std::size_t p = 0; p < n; ++p) {
+      for (std::size_t q = 0; q < n; ++q) {
+        for (std::size_t r = 0; r < n; ++r) {
+          for (std::size_t s = 0; s < n; ++s) {
+            if (p == q || r == s) continue;
+            const auto ch = c2h_star.Multiply(
+                c2h_star.Multiply(c2h_star.Dual(orb_ir[p]),
+                                  c2h_star.Dual(orb_ir[q])),
+                c2h_star.Multiply(orb_ir[r], orb_ir[s]));
+            if (ch != 0) continue;
+            const auto p0 = std::min(p, q), p1 = std::max(p, q);
+            const auto r0 = std::min(r, s), r1 = std::max(r, s);
+            const double sg = ((p < q) == (r < s)) ? 1.0 : -1.0;
+            b_buf.Span()[((p * n + q) * n + r) * n + s] = {
+                sg * (0.09 * as<double>(p0 + 3 * p1 + r0 + 2 * r1 + 1)),
+                sg * (-0.05 * (as<double>(p1) - as<double>(r0) + 0.5))};
+          }
+        }
+      }
+    }
+
+    // Helper to build a symmetry-respecting packed 4-RDM for a given sector.
+    std::vector<std::array<std::size_t, 4>> comb4;
+    for (std::size_t d = 3; d < n; ++d)
+      for (std::size_t c = 2; c < d; ++c)
+        for (std::size_t b = 1; b < c; ++b)
+          for (std::size_t a = 0; a < b; ++a)
+            comb4.push_back({a, b, c, d});
+    ASSERT_EQ(comb4.size(), c4);
+
+    auto make_rdm4 = [&](std::uint8_t sec) {
+      auto buf = AllocateSolverBuffer<C>(alloc, c4 * c4);
+      std::ranges::fill(buf.Span(), C{});
+      for (std::size_t p = 0; p < c4; ++p) {
+        std::uint8_t cp = 0;
+        for (auto x : comb4[p]) cp = c2h_star.Multiply(cp, orb_ir[x]);
+        for (std::size_t q = 0; q < c4; ++q) {
+          std::uint8_t cq = 0;
+          for (auto x : comb4[q])
+            cq = c2h_star.Multiply(cq, c2h_star.Dual(orb_ir[x]));
+          if (c2h_star.Multiply(cp, cq) == sec) {
+            const auto h = p * 37 + q * 13 + sec * 7 + 1;
+            buf.Span()[p * c4 + q] = {
+                0.04 * as<double>(h % 23) - 0.3,
+                -0.03 * as<double>((h * 5) % 19) + 0.2};
+          }
+        }
+      }
+      return buf;
+    };
+
+    using WS = WickContractionWorkspace<C, TestW3PackedIntermData>;
+    const std::array<std::size_t, 2> g44{4, 4}, g22{2, 2};
+    const std::array<WS::CanonicalSpec, 1> cspecs{
+        WS::CanonicalSpec::FromGroups({2, 2})};
+
+    WickTensorSymmetry<TestW3PackedIntermData::kRank> sym_a{};
+    sym_a.group = c2h_star;
+    sym_a.arity = 8;
+    sym_a.active = true;
+    for (std::size_t k = 0; k < 4; ++k) {
+      sym_a.axis_irreps[k] = orb_ir;
+      sym_a.axis_dual[k] = false;
+      sym_a.axis_irreps[4 + k] = orb_ir;
+      sym_a.axis_dual[4 + k] = true;
+    }
+    WickTensorSymmetry<TestW3PackedIntermData::kRank> sym_b{};
+    sym_b.group = c2h_star;
+    sym_b.arity = 4;
+    sym_b.sector = 0;
+    sym_b.active = true;
+    for (std::size_t k = 0; k < 4; ++k) {
+      sym_b.axis_irreps[k] = orb_ir;
+      sym_b.axis_dual[k] = (k < 2);
+    }
+
+    auto rdm_sec0 = make_rdm4(0);
+    sym_a.sector = 0;
+    const std::array<WS::Binding, 2> sym_leaves0{
+        WS::Binding::Packed(NDArray<const C>(rdm_sec0.Span(), psh, pst), doms8,
+                            g44)
+            .WithSymmetry(sym_a),
+        WS::Binding::TrustedDense(NDArray<const C>(b_buf.Span(), dsh4, dst4),
+                                  doms4, g22)
+            .WithSymmetry(sym_b)};
+
+    const auto ve = WS::ValueElements(sym_leaves0, cspecs, 1);
+    auto vals_sym = AllocateSolverBuffer<C>(alloc, ve);
+    WS ws_sym(alloc, sym_leaves0, vals_sym.Span(), 4UZ << 20,
+              WickExecutionPolicy{.einsum = {4, EinsumThreading::kAuto},
+                                  .min_pack_intermediate_elems = 1},
+              cspecs);
+    auto scr_sym = AllocateSolverBuffer<C>(alloc, ws_sym.WorkspaceElements());
+
+    // Test sectors 0, 1, 2, 3 via RebindLeaves WITHOUT re-planning!
+    for (const std::uint8_t sec : {std::uint8_t{0}, std::uint8_t{1},
+                                   std::uint8_t{2}, std::uint8_t{3}}) {
+      auto rdm_s = make_rdm4(sec);
+      sym_a.sector = sec;
+      const std::array<WS::Binding, 2> sym_leaves{
+          WS::Binding::Packed(NDArray<const C>(rdm_s.Span(), psh, pst), doms8,
+                              g44)
+              .WithSymmetry(sym_a),
+          WS::Binding::TrustedDense(NDArray<const C>(b_buf.Span(), dsh4, dst4),
+                                    doms4, g22)
+              .WithSymmetry(sym_b)};
+      ws_sym.RebindLeaves(sym_leaves);
+      std::array<WickStepProfile, TestW3PackedIntermData::steps.size()> steps{};
+      WickExecutionProfile prof{.per_step = steps};
+      ws_sym.Execute(scr_sym.Span(), &prof);
+      EXPECT_GT(prof.executed_sym_blocks, 0ULL);
+      EXPECT_GT(prof.skipped_sym_blocks, 0ULL);
+      EXPECT_LT(prof.actual_gemm_muls * 4ULL, prof.nominal_gemm_muls);
+      const auto sym_out = ws_sym.CanonicalOutput(0);
+
+      // Compare against unblocked dense oracle.
+      const std::array<WS::Binding, 2> ref_leaves{
+          WS::Binding::Packed(NDArray<const C>(rdm_s.Span(), psh, pst), doms8,
+                              g44),
+          WS::Binding::TrustedDense(NDArray<const C>(b_buf.Span(), dsh4, dst4),
+                                    doms4, g22)};
+      const auto ref_ve = WS::ValueElements(ref_leaves, {}, 0);
+      auto vals_ref = AllocateSolverBuffer<C>(alloc, ref_ve);
+      WS ws_ref(alloc, ref_leaves, vals_ref.Span(), 4UZ << 20,
+                WickExecutionPolicy{.einsum = {4, EinsumThreading::kAuto},
+                                    .min_pack_intermediate_elems = 0});
+      auto scr_ref = AllocateSolverBuffer<C>(alloc, ws_ref.WorkspaceElements());
+      ws_ref.Execute(scr_ref.Span());
+      const auto ref_out = ws_ref.Output(0);
+
+      std::size_t idx = 0;
+      for (std::size_t i0 = 0; i0 < n; ++i0) {
+        for (std::size_t i1 = i0 + 1; i1 < n; ++i1) {
+          for (std::size_t i2 = 0; i2 < n; ++i2) {
+            for (std::size_t i3 = i2 + 1; i3 < n; ++i3, ++idx) {
+              const auto flat = ((i0 * n + i1) * n + i2) * n + i3;
+              const auto rv = ref_out.Read(ref_out.LinearOffset(flat));
+              EXPECT_NEAR(std::abs(sym_out[idx] - rv), 0.0, 1e-11);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Dense real D2h (self-dual XOR 8-irrep) contraction + trivial fallback.
+  {
+    WickAbelianGroup d2h{};
+    d2h.irrep_count = 8;
+    for (std::uint8_t a = 0; a < 8; ++a) {
+      d2h.dual[a] = a;
+      for (std::uint8_t b = 0; b < 8; ++b) {
+        d2h.mult[a][b] = as<std::uint8_t>(a ^ b);
+      }
+    }
+    d2h.Validate();
+    EXPECT_TRUE(d2h.IsSelfDual());
+
+    constexpr std::size_t n = 8;
+    const std::array<std::uint8_t, n> ir{0, 1, 2, 3, 4, 5, 6, 7};
+    const IndexSpace dom{.identity = 52, .extent = n};
+    const std::array doms2{dom, dom};
+    const std::array<std::size_t, 2> sh{n, n};
+    const std::array<std::ptrdiff_t, 2> st{as<std::ptrdiff_t>(n), 1};
+
+    auto make_mat = [&](std::uint8_t sec, int seed) {
+      auto buf = AllocateSolverBuffer<double>(alloc, n * n);
+      std::ranges::fill(buf.Span(), 0.0);
+      for (std::size_t p = 0; p < n; ++p) {
+        for (std::size_t q = 0; q < n; ++q) {
+          if ((ir[p] ^ ir[q]) == sec) {
+            buf.Span()[p * n + q] =
+                0.25 * as<double>(p + 1) - 0.13 * as<double>(q + seed);
+          }
+        }
+      }
+      return buf;
+    };
+
+    using WS = WickContractionWorkspace<double, TestW4MatmulData>;
+    WickTensorSymmetry<TestW4MatmulData::kRank> sym_a{}, sym_b{};
+    sym_a.group = d2h;
+    sym_a.arity = 2;
+    sym_a.sector = 0;
+    sym_a.active = true;
+    sym_a.axis_irreps[0] = ir;
+    sym_a.axis_irreps[1] = ir;
+    sym_b = sym_a;
+
+    auto a0 = make_mat(0, 1);
+    auto b0 = make_mat(0, 3);
+    const std::array<WS::Binding, 2> l0{
+        WS::Binding::Dense(NDArray<const double>(a0.Span(), sh, st), doms2)
+            .WithSymmetry(sym_a),
+        WS::Binding::Dense(NDArray<const double>(b0.Span(), sh, st), doms2)
+            .WithSymmetry(sym_b)};
+    const std::array<WS::CanonicalSpec, 1> cspec{
+        WS::CanonicalSpec::FromGroups({2})};
+    auto vals = AllocateSolverBuffer<double>(alloc, WS::ValueElements(l0, cspec));
+    WS ws(alloc, l0, vals.Span(), 1UZ << 20,
+          WickExecutionPolicy{.einsum = {2, EinsumThreading::kAuto}}, cspec);
+    auto scr = AllocateSolverBuffer<double>(alloc, ws.WorkspaceElements());
+
+    for (const std::uint8_t sec : {std::uint8_t{0}, std::uint8_t{3}}) {
+      auto asrc = make_mat(sec, 2);
+      sym_a.sector = sec;
+      const std::array<WS::Binding, 2> ls{
+          WS::Binding::Dense(NDArray<const double>(asrc.Span(), sh, st), doms2)
+              .WithSymmetry(sym_a),
+          WS::Binding::Dense(NDArray<const double>(b0.Span(), sh, st), doms2)
+              .WithSymmetry(sym_b)};
+      ws.RebindLeaves(ls);
+      WickExecutionProfile prof{};
+      ws.Execute(scr.Span(), &prof);
+      EXPECT_GT(prof.executed_sym_blocks, 0ULL);
+      EXPECT_GT(prof.skipped_sym_blocks, 0ULL);
+      const auto out = ws.CanonicalOutput(0);
+      std::size_t idx = 0;
+      for (std::size_t p = 0; p < n; ++p) {
+        for (std::size_t q = p + 1; q < n; ++q, ++idx) {
+          double ref = 0.0;
+          for (std::size_t k = 0; k < n; ++k) {
+            ref += asrc.Span()[p * n + k] * b0.Span()[k * n + q];
+          }
+          EXPECT_NEAR(out[idx], ref, 1e-12);
+        }
+      }
+    }
+
+    // Trivial group fallback must execute cleanly with 0 skipped blocks.
+    WickTensorSymmetry<TestW4MatmulData::kRank> triv{};
+    triv.group = WickAbelianGroup::Trivial();
+    triv.arity = 2;
+    triv.active = true;
+    const std::array<WS::Binding, 2> lt{
+        WS::Binding::Dense(NDArray<const double>(a0.Span(), sh, st), doms2)
+            .WithSymmetry(triv),
+        WS::Binding::Dense(NDArray<const double>(b0.Span(), sh, st), doms2)
+            .WithSymmetry(triv)};
+    EXPECT_FALSE(lt[0].HasSymmetry());
+    auto vals_t =
+        AllocateSolverBuffer<double>(alloc, WS::ValueElements(lt, cspec));
+    WS ws_t(alloc, lt, vals_t.Span(), 1UZ << 20,
+            WickExecutionPolicy{.einsum = {2, EinsumThreading::kAuto}}, cspec);
+    auto scr_t = AllocateSolverBuffer<double>(alloc, ws_t.WorkspaceElements());
+    WickExecutionProfile prof_t{};
+    ws_t.Execute(scr_t.Span(), &prof_t);
+    EXPECT_EQ(prof_t.skipped_sym_blocks, 0ULL);
+  }
+
+  EXPECT_EQ(budget.Stats().live_bytes, 0);
+}
+
 }  // namespace autoqc

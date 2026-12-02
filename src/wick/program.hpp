@@ -226,10 +226,28 @@ class WickContractionWorkspace {
     }
     packed_->has_explicit_epochs = !leaf_epochs.empty();
     for (std::size_t step = 0; step < Data::steps.size(); ++step) {
+      const auto& spec = Data::steps[step];
+      if (packed_->slot_sym_active[spec.output]) {
+        const auto& rule = packed_->sym_rules[step];
+        const auto& grp = packed_->bindings[spec.output].Symmetry().group;
+        const auto sa = packed_->bindings[spec.inputs[0]].Symmetry().sector;
+        const auto sb = (PortCount(step) == 2)
+                            ? packed_->bindings[spec.inputs[1]].Symmetry().sector
+                            : std::uint8_t{0};
+        const auto new_sec = rule.EvalSector(grp, sa, sb);
+        if (spec.first) {
+          packed_->bindings[spec.output].SetSymmetrySector(new_sec);
+        } else if (packed_->slot_is_read[spec.output]) {
+          ArrayRequire(
+              packed_->bindings[spec.output].Symmetry().sector == new_sec,
+              ArrayErrorCode::kLayout);
+        }
+      }
       if (packed_->panels[step]) {
-        const auto& spec = Data::steps[step];
-        packed_->panels[step]->Rebind(packed_->bindings[spec.inputs[0]],
-                                      packed_->bindings[spec.inputs[1]]);
+        packed_->panels[step]->Rebind(
+            EffectiveBinding(spec.inputs[0]),
+            PortCount(step) == 2 ? EffectiveBinding(spec.inputs[1])
+                                 : packed_->bindings[spec.inputs[1]]);
       }
     }
     state_ = WickContractionState::kUninitialized;
@@ -771,6 +789,54 @@ class WickContractionWorkspace {
       packed_->bindings[Data::kLeaves] =
           Binding::Dense(View(Data::kLeaves), {});
     }
+    std::array<WickTensorSymmetry<Data::kRank>, Data::kSlots> slot_sym{};
+    if constexpr (std::is_same_v<Leaf, Binding>) {
+      for (std::size_t leaf = 0; leaf < Data::kLeaves; ++leaf) {
+        slot_sym[leaf] = inputs[leaf].Symmetry();
+        packed_->slot_sym_active[leaf] = slot_sym[leaf].IsActive();
+      }
+      for (std::size_t step = 0; step < Data::steps.size(); ++step) {
+        const auto& spec = Data::steps[step];
+        packed_->slot_is_read[spec.inputs[0]] = true;
+        if (PortCount(step) == 2) {
+          packed_->slot_is_read[spec.inputs[1]] = true;
+        }
+      }
+      for (std::size_t step = 0; step < Data::steps.size(); ++step) {
+        const auto& spec = Data::steps[step];
+        const auto [derived, rule_raw] = WickDeriveStepSymmetry<Data::kRank>(
+            spec, PortCount(step), slot_sym[spec.inputs[0]],
+            slot_sym[spec.inputs[1]]);
+        if (spec.first) {
+          slot_sym[spec.output] = derived;
+          packed_->sym_rules[step] = rule_raw;
+          packed_->slot_sym_active[spec.output] = derived.IsActive();
+        } else if (packed_->slot_sym_active[spec.output]) {
+          auto rule = rule_raw;
+          bool matched = false;
+          if (derived.IsActive()) {
+            if (derived.SameStructure(slot_sym[spec.output]) &&
+                derived.sector == slot_sym[spec.output].sector) {
+              matched = true;
+            } else {
+              const auto gd = derived.GlobalDual();
+              if (gd.SameStructure(slot_sym[spec.output]) &&
+                  gd.sector == slot_sym[spec.output].sector) {
+                rule.flip_a = !rule.flip_a;
+                rule.flip_b = !rule.flip_b;
+                matched = true;
+              }
+            }
+          }
+          if (matched) {
+            packed_->sym_rules[step] = rule;
+          } else {
+            packed_->slot_sym_active[spec.output] = false;
+            slot_sym[spec.output] = {};
+          }
+        }
+      }
+    }
     for (std::size_t step = 0; step < Data::steps.size(); ++step) {
       const auto& spec = Data::steps[step];
       (void)Coefficient(step);
@@ -780,12 +846,16 @@ class WickContractionWorkspace {
                 spec.output > Data::kLeaves && spec.output < Data::kSlots &&
                 spec.output != spec.inputs[0] && spec.output != spec.inputs[1],
             ArrayErrorCode::kLayout);
-        const auto& a = packed_->bindings[spec.inputs[0]];
-        const auto& b = packed_->bindings[spec.inputs[1]];
+        const auto a = EffectiveBinding(spec.inputs[0]);
+        const auto b = PortCount(step) == 2 ? EffectiveBinding(spec.inputs[1])
+                                            : packed_->bindings[spec.inputs[1]];
         const auto bind = [&](std::span<const IndexSpace> domains) {
           if (spec.first) {
-            packed_->bindings[spec.output] =
-                Binding::Dense(View(spec.output), domains);
+            auto bnd = Binding::Dense(View(spec.output), domains);
+            if (packed_->slot_sym_active[spec.output]) {
+              bnd = bnd.WithSymmetry(slot_sym[spec.output]);
+            }
+            packed_->bindings[spec.output] = bnd;
           } else {
             ArrayRequire(std::ranges::equal(
                              packed_->bindings[spec.output].Domains(), domains),
@@ -801,23 +871,19 @@ class WickContractionWorkspace {
               packed_->expanded_leaf[spec.inputs[1]]);
         if (info.is_canon[spec.output]) {
           if (IsBijectiveUnaryStep(step)) {
-            const auto in_bnd =
-                (spec.inputs[0] < Data::kLeaves &&
-                 packed_->expanded_leaf[spec.inputs[0]])
-                    ? Binding::Dense(View(spec.inputs[0]), a.Domains())
-                    : a;
             std::pmr::polymorphic_allocator<
                 WickCanonicalUnaryKernel<T, Data::kRank>>
                 uowner(&packed_->resource);
             packed_->canon_unary[step] =
                 uowner.template new_object<
                     WickCanonicalUnaryKernel<T, Data::kRank>>(
-                    spec, in_bnd, info.canon_specs[spec.output], execution,
+                    spec, a, info.canon_specs[spec.output], execution,
                     &packed_->resource);
             continue;
           }
           WickContractionPanels<T, Data::kRank> panel(
-              spec, a, b, PortCount(step), workspace_limit, execution);
+              spec, a, b, PortCount(step), workspace_limit, execution,
+              &packed_->resource);
           panel.SetCanonicalOutput(info.canon_specs[spec.output]);
           std::pmr::polymorphic_allocator<WickContractionPanels<T, Data::kRank>>
               owner(&packed_->resource);
@@ -828,22 +894,30 @@ class WickContractionWorkspace {
               std::max(scratch_, packed_->panels[step]->WorkspaceElements());
           continue;
         }
+        const bool has_sym =
+            WickContractionPanels<T, Data::kRank>::IsBeneficialForSymmetry(
+                spec, a, b, PortCount(step));
         const bool use_panels =
             info.is_packed_interm[spec.output] || a_packed || b_packed ||
+            has_sym ||
             (PortCount(step) == 2 &&
              WickContractionPanels<T, Data::kRank>::HasSharedContractedReduction(
                  spec, a, b));
         if (use_panels) {
           WickContractionPanels<T, Data::kRank> panel(
-              spec, a, b, PortCount(step), workspace_limit, execution);
+              spec, a, b, PortCount(step), workspace_limit, execution,
+              &packed_->resource);
           if (info.is_packed_interm[spec.output]) {
             std::array<std::size_t, Data::kRank> pg{}, ps{};
             std::size_t pgc = 0;
             ArrayRequire(panel.TryEnablePackedOutput(pg, pgc, ps),
                          ArrayErrorCode::kLayout);
-            packed_->bindings[spec.output] = Binding::Packed(
-                View(spec.output), panel.OutputDomains(),
-                std::span(pg).first(pgc));
+            auto bnd = Binding::Packed(View(spec.output), panel.OutputDomains(),
+                                       std::span(pg).first(pgc));
+            if (packed_->slot_sym_active[spec.output]) {
+              bnd = bnd.WithSymmetry(slot_sym[spec.output]);
+            }
+            packed_->bindings[spec.output] = bnd;
           } else {
             bind(panel.OutputDomains());
           }
@@ -1115,15 +1189,28 @@ class WickContractionWorkspace {
     }
     return needed;
   }
+  Binding EffectiveBinding(std::size_t slot) const {
+    const auto& orig = packed_->bindings[slot];
+    if (slot < Data::kLeaves && packed_->expanded_leaf[slot]) {
+      auto dense = Binding::Dense(View(slot), orig.Domains());
+      if (orig.HasSymmetry()) {
+        dense = dense.WithSymmetry(orig.Symmetry());
+      }
+      return dense;
+    }
+    return orig;
+  }
   void ValidateStep(std::size_t step, std::span<T> scratch) const {
     if (packed_ && packed_->canon_unary[step]) {
       return;
     }
     if (packed_ && packed_->panels[step]) {
       const auto& spec = Data::steps[step];
-      packed_->panels[step]->Validate(packed_->bindings[spec.inputs[0]],
-                                      packed_->bindings[spec.inputs[1]],
-                                      Mutable(spec.output), scratch);
+      packed_->panels[step]->Validate(
+          EffectiveBinding(spec.inputs[0]),
+          PortCount(step) == 2 ? EffectiveBinding(spec.inputs[1])
+                               : packed_->bindings[spec.inputs[1]],
+          Mutable(spec.output), scratch);
       return;
     }
     const auto ports = Ports(step);
@@ -1143,22 +1230,19 @@ class WickContractionWorkspace {
     if (packed_ && packed_->canon_unary[step]) {
       const auto& spec = Data::steps[step];
       const double prev_total = sp ? sp->total_seconds : 0.0;
+      const auto prev_es = sp ? sp->executed_sym_blocks : 0ULL;
+      const auto prev_ss = sp ? sp->skipped_sym_blocks : 0ULL;
       const auto in_slot = spec.inputs[0];
       const auto dst =
           values_.subspan(offsets_[spec.output], canonical_sizes_[spec.output]);
-      if (in_slot < Data::kLeaves && packed_->expanded_leaf[in_slot]) {
-        const auto in_bnd =
-            Binding::Dense(View(in_slot), packed_->bindings[in_slot].Domains());
-        packed_->canon_unary[step]->Execute(
-            in_bnd, dst, Coefficient(step), spec.first ? T{} : T{1}, sp);
-      } else {
-        packed_->canon_unary[step]->Execute(packed_->bindings[in_slot], dst,
-                                            Coefficient(step),
-                                            spec.first ? T{} : T{1}, sp);
-      }
+      packed_->canon_unary[step]->Execute(EffectiveBinding(in_slot), dst,
+                                          Coefficient(step),
+                                          spec.first ? T{} : T{1}, sp);
       if (profile) {
         profile->einsum_steps += 1;
         profile->einsum_total_seconds += (sp->total_seconds - prev_total);
+        profile->executed_sym_blocks += (sp->executed_sym_blocks - prev_es);
+        profile->skipped_sym_blocks += (sp->skipped_sym_blocks - prev_ss);
       }
       return;
     }
@@ -1174,8 +1258,13 @@ class WickContractionWorkspace {
       const auto prev_pae = sp ? sp->pack_a_elements : 0ULL;
       const auto prev_pbe = sp ? sp->pack_b_elements : 0ULL;
       const auto prev_sce = sp ? sp->scatter_elements : 0ULL;
+      const auto prev_es = sp ? sp->executed_sym_blocks : 0ULL;
+      const auto prev_ss = sp ? sp->skipped_sym_blocks : 0ULL;
+      const auto prev_am = sp ? sp->actual_gemm_muls : 0ULL;
       packed_->panels[step]->Execute(
-          packed_->bindings[spec.inputs[0]], packed_->bindings[spec.inputs[1]],
+          EffectiveBinding(spec.inputs[0]),
+          PortCount(step) == 2 ? EffectiveBinding(spec.inputs[1])
+                               : packed_->bindings[spec.inputs[1]],
           Mutable(spec.output), scratch, Coefficient(step),
           spec.first ? T{} : T{1}, sp);
       if (profile) {
@@ -1196,12 +1285,12 @@ class WickContractionWorkspace {
         profile->pack_a_elements += (sp->pack_a_elements - prev_pae);
         profile->pack_b_elements += (sp->pack_b_elements - prev_pbe);
         profile->scatter_elements += (sp->scatter_elements - prev_sce);
+        profile->executed_sym_blocks += (sp->executed_sym_blocks - prev_es);
+        profile->skipped_sym_blocks += (sp->skipped_sym_blocks - prev_ss);
         profile->nominal_gemm_muls +=
             as<std::uint64_t>(sp->batch_size) * sp->m_full * sp->n_full *
             sp->k_full;
-        profile->actual_gemm_muls +=
-            as<std::uint64_t>(sp->batch_size) * sp->m_eff * sp->n_eff *
-            sp->k_eff;
+        profile->actual_gemm_muls += (sp->actual_gemm_muls - prev_am);
       }
       return;
     }
@@ -1549,6 +1638,9 @@ class WickContractionWorkspace {
     std::array<bool, Data::kLeaves> expanded_leaf{};
     mutable std::array<bool, Data::kLeaves> expanded_valid{};
     std::array<std::uint64_t, Data::kLeaves> external_epochs{};
+    std::array<WickSymPropRule, Data::steps.size()> sym_rules{};
+    std::array<bool, Data::kSlots> slot_sym_active{};
+    std::array<bool, Data::kSlots> slot_is_read{};
     std::size_t expanded_bytes = 0;
     bool has_explicit_epochs = false;
   };

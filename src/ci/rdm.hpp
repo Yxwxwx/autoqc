@@ -278,6 +278,279 @@ void CIPackedRDMFromDeterminantsInto(std::size_t modes, std::size_t electrons,
   }
 }
 
+// Symmetry-blocked packed colex RDM/TRDM for pure-irrep Abelian states
+// (ordinary point groups and double-group Abelian diagonal subgroups).
+// Skips all forbidden (P, Q) channel blocks directly during determinant
+// contractions; falls back to CIPackedRDMFromDeterminantsInto if either state
+// spans multiple irreps or symmetry is trivial.
+template <std::size_t degree, LapackScalar T>
+void CIPackedSymmetryRDMFromDeterminantsInto(
+    std::size_t modes, std::size_t electrons, NDArray<const T, 1> bra,
+    NDArray<const T, 1> ket, NDArray<T, 2> output, Allocator allocator,
+    std::uint8_t irrep_count,
+    const std::array<std::array<std::uint8_t, 8>, 8>& mult_table,
+    const std::array<std::uint8_t, 8>& dual_table,
+    std::span<const std::uint8_t> mode_irreps, std::size_t page_rows = 256) {
+  static_assert(degree >= 1 && degree <= 4);
+  if (irrep_count <= 1 || irrep_count > 8 || mode_irreps.size() != modes) {
+    CIPackedRDMFromDeterminantsInto<degree>(modes, electrons, bra, ket, output,
+                                            allocator, nullptr, 0, false,
+                                            page_rows);
+    return;
+  }
+  const auto channels =
+      degree <= modes ? CIDeterminantSpace::Dimension(modes, degree) : 0UZ;
+  ArrayRequire(
+      std::ranges::equal(output.shape(), std::array{channels, channels}),
+      ArrayErrorCode::kShape);
+  ArrayCheckOutput(output, bra, ket);
+  if (electrons < degree || channels == 0) {
+    FillInto(output, T{});
+    return;
+  }
+
+  using Word = CIDeterminantSpace::Word;
+  const CIDeterminantSpace space(modes, electrons, allocator, kMaxAllocation);
+  ArrayRequire(bra.Size() == space.Dimension() &&
+                   ket.Size() == space.Dimension(),
+               ArrayErrorCode::kShape);
+  const bool share = bra.data() == ket.data() &&
+                     bra.strides()[0] == ket.strides()[0] &&
+                     bra.IsConjugated() == ket.IsConjugated();
+  auto mul = [&](std::uint8_t a, std::uint8_t b) { return mult_table[a][b]; };
+  auto dual = [&](std::uint8_t a) { return dual_table[a]; };
+
+  const auto words = CIDeterminantSpace::Words(modes);
+  auto occ_buf = AllocateSolverBuffer<Word>(allocator, words);
+  auto occ = occ_buf.Span();
+  const auto dim = space.Dimension();
+
+  auto check_purity = [&](NDArray<const T, 1> vec, bool& any_nz,
+                          std::uint8_t& state_ir) -> bool {
+    any_nz = false;
+    state_ir = 0;
+    for (std::size_t row = 0; row < dim; ++row) {
+      if (vec.At({row}) == T{}) {
+        continue;
+      }
+      space.UnrankInto(row, occ);
+      std::uint8_t ir = 0;
+      for (auto p = CIDeterminantSpace::NextMode(occ, modes, 0, true);
+           p < modes;
+           p = CIDeterminantSpace::NextMode(occ, modes, p + 1, true)) {
+        ir = mul(ir, mode_irreps[p]);
+      }
+      if (!any_nz) {
+        any_nz = true;
+        state_ir = ir;
+      } else if (ir != state_ir) {
+        return false;
+      }
+    }
+    return true;
+  };
+  bool bra_nz = false, ket_nz = false;
+  std::uint8_t bra_ir = 0, ket_ir = 0;
+  if (!check_purity(bra, bra_nz, bra_ir) ||
+      (!share && !check_purity(ket, ket_nz, ket_ir))) {
+    CIPackedRDMFromDeterminantsInto<degree>(modes, electrons, bra, ket, output,
+                                            allocator, nullptr, 0, false,
+                                            page_rows);
+    return;
+  }
+  if (share) {
+    ket_nz = bra_nz;
+    ket_ir = bra_ir;
+  }
+  if (!bra_nz || !ket_nz) {
+    FillInto(output, T{});
+    return;
+  }
+
+  // Partition colex channels by irrep.
+  PmrResource resource(allocator);
+  std::array<std::pmr::vector<std::uint32_t>, 8> ch_buckets{
+      std::pmr::vector<std::uint32_t>(&resource),
+      std::pmr::vector<std::uint32_t>(&resource),
+      std::pmr::vector<std::uint32_t>(&resource),
+      std::pmr::vector<std::uint32_t>(&resource),
+      std::pmr::vector<std::uint32_t>(&resource),
+      std::pmr::vector<std::uint32_t>(&resource),
+      std::pmr::vector<std::uint32_t>(&resource),
+      std::pmr::vector<std::uint32_t>(&resource)};
+  auto ch_irrep = AllocateSolverBuffer<std::uint8_t>(allocator, channels);
+  auto ch_local = AllocateSolverBuffer<std::uint32_t>(allocator, channels);
+  auto enum_ch = [&](auto&& self, std::size_t k, std::size_t first,
+                     std::size_t code, std::uint8_t ir) -> void {
+    if (k == degree) {
+      ch_irrep.Data()[code] = ir;
+      ch_local.Data()[code] = as<std::uint32_t>(ch_buckets[ir].size());
+      ch_buckets[ir].push_back(as<std::uint32_t>(code));
+      return;
+    }
+    for (std::size_t p = first; p + (degree - 1 - k) < modes; ++p) {
+      self(self, k + 1, p + 1, code + CIParticleCombination(p, k + 1),
+           mul(ir, mode_irreps[p]));
+    }
+  };
+  enum_ch(enum_ch, 0, 0, 0, 0);
+
+  struct SymLink {
+    std::size_t spectator;
+    std::uint32_t local_ch;
+    T amplitude;
+  };
+  std::array<std::pmr::vector<SymLink>, 8> left_by_g{
+      std::pmr::vector<SymLink>(&resource),
+      std::pmr::vector<SymLink>(&resource),
+      std::pmr::vector<SymLink>(&resource),
+      std::pmr::vector<SymLink>(&resource),
+      std::pmr::vector<SymLink>(&resource),
+      std::pmr::vector<SymLink>(&resource),
+      std::pmr::vector<SymLink>(&resource),
+      std::pmr::vector<SymLink>(&resource)};
+  std::array<std::pmr::vector<SymLink>, 8> right_by_g{
+      std::pmr::vector<SymLink>(&resource),
+      std::pmr::vector<SymLink>(&resource),
+      std::pmr::vector<SymLink>(&resource),
+      std::pmr::vector<SymLink>(&resource),
+      std::pmr::vector<SymLink>(&resource),
+      std::pmr::vector<SymLink>(&resource),
+      std::pmr::vector<SymLink>(&resource),
+      std::pmr::vector<SymLink>(&resource)};
+
+  const CIDeterminantSpace spectators(modes, electrons - degree, allocator,
+                                      kMaxAllocation);
+  auto mid_buf = AllocateSolverBuffer<Word>(allocator, words);
+  auto middle = mid_buf.Span();
+  auto build_links = [&](NDArray<const T, 1> vec,
+                         std::array<std::pmr::vector<SymLink>, 8>& out_links) {
+    for (std::size_t row = 0; row < dim; ++row) {
+      const T amp = vec.At({row});
+      if (amp == T{}) {
+        continue;
+      }
+      space.UnrankInto(row, middle);
+      const auto remove = [&](auto&& self, std::size_t count, std::size_t first,
+                              std::size_t code, int sign) -> void {
+        if (count == degree) {
+          const auto g = ch_irrep.Data()[code];
+          out_links[g].push_back({spectators.RankOccupation(middle),
+                                  ch_local.Data()[code], T(sign) * amp});
+          return;
+        }
+        for (auto p = CIDeterminantSpace::NextMode(middle, modes, first, true);
+             p < modes;
+             p = CIDeterminantSpace::NextMode(middle, modes, p + 1, true)) {
+          const auto next_sign = sign * CIDeterminantSpace::Phase(middle, p);
+          CIDeterminantSpace::Toggle(middle, p);
+          self(self, count + 1, p + 1,
+               code + CIParticleCombination(p, count + 1), next_sign);
+          CIDeterminantSpace::Toggle(middle, p);
+        }
+      };
+      remove(remove, 0, 0, 0, 1);
+    }
+    for (std::uint8_t g = 0; g < irrep_count; ++g) {
+      std::ranges::sort(out_links[g], {}, &SymLink::spectator);
+    }
+  };
+  build_links(bra, left_by_g);
+  if (!share) {
+    build_links(ket, right_by_g);
+  }
+
+  FillInto(output, T{});
+  const bool direct_out = output.IsContiguous() && !output.IsConjugated() &&
+                          output.strides()[1] == 1 &&
+                          output.strides()[0] == as<std::ptrdiff_t>(channels);
+  auto* out_data = direct_out ? (output.Storage().data() + output.Origin())
+                              : nullptr;
+  const std::uint8_t shift = mul(ket_ir, dual(bra_ir));
+
+  for (std::uint8_t gp = 0; gp < irrep_count; ++gp) {
+    const std::uint8_t gq = mul(shift, gp);
+    const auto& llinks = left_by_g[gp];
+    const auto& rlinks = share ? left_by_g[gp] : right_by_g[gq];
+    const auto np = ch_buckets[gp].size();
+    const auto nq = ch_buckets[gq].size();
+    if (np == 0 || nq == 0 || llinks.empty() || rlinks.empty()) {
+      continue;
+    }
+    const auto pg = std::min<std::size_t>(page_rows, spectators.Dimension());
+    auto lpanel = AllocateSolverBuffer<T>(allocator, ArrayMultiply(pg, np));
+    auto rpanel = share
+                      ? Buffer<T>{}
+                      : AllocateSolverBuffer<T>(allocator, ArrayMultiply(pg, nq));
+    auto block = AllocateSolverBuffer<T>(allocator, ArrayMultiply(np, nq));
+    std::ranges::fill(block.Span(), T{});
+    NDArray<T, 2> block_arr(block.Span(), {np, nq});
+
+    std::size_t li = 0, ri = 0;
+    while (li < llinks.size() && ri < rlinks.size()) {
+      std::size_t rows = 0;
+      std::ranges::fill(lpanel.Span(), T{});
+      if (!share) {
+        std::ranges::fill(rpanel.Span(), T{});
+      }
+      while (rows < pg && li < llinks.size() && ri < rlinks.size()) {
+        const auto ls = llinks[li].spectator;
+        const auto rs = rlinks[ri].spectator;
+        if (ls < rs) {
+          while (li < llinks.size() && llinks[li].spectator == ls) ++li;
+          continue;
+        }
+        if (rs < ls) {
+          while (ri < rlinks.size() && rlinks[ri].spectator == rs) ++ri;
+          continue;
+        }
+        auto* lrow = lpanel.Data() + rows * np;
+        while (li < llinks.size() && llinks[li].spectator == ls) {
+          lrow[llinks[li].local_ch] += llinks[li].amplitude;
+          ++li;
+        }
+        if (!share) {
+          auto* rrow = rpanel.Data() + rows * nq;
+          while (ri < rlinks.size() && rlinks[ri].spectator == rs) {
+            rrow[rlinks[ri].local_ch] += rlinks[ri].amplitude;
+            ++ri;
+          }
+        } else {
+          ri = li;
+        }
+        ++rows;
+      }
+      if (rows > 0) {
+        const NDArray<const T, 2> bra_p(lpanel.Span().first(rows * np),
+                                        {rows, np});
+        const NDArray<const T, 2> ket_p(
+            share ? lpanel.Span().first(rows * np)
+                  : rpanel.Span().first(rows * nq),
+            {rows, nq});
+        MatmulInto(bra_p.Adjoint(), ket_p, block_arr, {}, T{1}, T{1});
+      }
+    }
+
+    const auto& pb = ch_buckets[gp];
+    const auto& qb = ch_buckets[gq];
+    if (direct_out) {
+      for (std::size_t i = 0; i < np; ++i) {
+        auto* dst_row = out_data + as<std::size_t>(pb[i]) * channels;
+        const auto* src_row = block.Data() + i * nq;
+        for (std::size_t j = 0; j < nq; ++j) {
+          dst_row[qb[j]] = src_row[j];
+        }
+      }
+    } else {
+      for (std::size_t i = 0; i < np; ++i) {
+        for (std::size_t j = 0; j < nq; ++j) {
+          output.At({pb[i], qb[j]}) = block.Data()[i * nq + j];
+        }
+      }
+    }
+  }
+}
+
 // Raw SGF order lists the creators and annihilators in their written order.
 // The Gram matrix instead uses increasing lists for both removal channels.
 template <std::size_t degree, LapackScalar T, class Emit, class Phase>

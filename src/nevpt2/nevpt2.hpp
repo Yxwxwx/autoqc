@@ -659,6 +659,7 @@ NEVPT2Result<T> RunSCOrQDSCNEVPT2(const ICMOIntegrals<T>& ints_in,
   prep_flags.need_rhs = false;
   prep_flags.max_rdm_rank = 4;
   prep_flags.rdm_layout = rdm_layout;
+  prep_flags.use_symmetry_blocking = options.use_symmetry;
   const auto bundle =
       ICPrepareBundle<T>(ints_in, ref, prep_flags, no_eps, no_eps, allocator,
                          context, options.workspace_limit);
@@ -2512,6 +2513,23 @@ NEVPT2Result<T> RunFICOrMSFICNEVPT2OutOfCore(
       const std::size_t ooc_ws_limit =
           std::min(options.workspace_limit, plan.effective_budget_bytes / 4);
 
+      const bool ooc_use_sym =
+          options.use_symmetry && ref.has_state_symmetry &&
+          ref.state_irreps.Size() == n_m && ints.symmetry.IsNontrivial() &&
+          ints.symmetry.mo_irreps.Size() == ints.dims.Total();
+      const ICSymmetryInfo* ooc_sym_ptr = ooc_use_sym ? &ints.symmetry : nullptr;
+      const auto ooc_active_ir =
+          ooc_use_sym ? ints.symmetry.ActiveIrreps(ints.dims)
+                      : std::span<const std::uint8_t>{};
+      std::array<Buffer<std::uint8_t>, kClasses> ooc_op_ir{};
+      if (ooc_use_sym) {
+        for (std::size_t c = 0; c < kClasses; ++c) {
+          ooc_op_ir[c] = AllocateSolverBuffer<std::uint8_t>(allocator, d_act[c]);
+          ICActiveOperatorIrrepsInto<T>(c, ooc_active_ir, ints.symmetry,
+                                        ooc_op_ir[c].Span());
+        }
+      }
+
       {
         ICMRProgramRunner<T, MetricData> metric_runner;
         ICMRProgramRunner<T, DyallData> dyall_runner;
@@ -2526,6 +2544,14 @@ NEVPT2Result<T> RunFICOrMSFICNEVPT2OutOfCore(
         auto run_pair = [&](std::size_t b, std::size_t k,
                             const ICReferenceRDM<T>& rdm, bool rdm_adj,
                             bool do_metric, bool do_dyall, bool do_rhs) {
+          const std::uint8_t bra_ir =
+              ooc_use_sym ? ref.state_irreps.Data()[b] : std::uint8_t{0};
+          const std::uint8_t ket_ir =
+              ooc_use_sym ? ref.state_irreps.Data()[k] : std::uint8_t{0};
+          const std::uint8_t rdm_sec =
+              ooc_use_sym
+                  ? ints.symmetry.Multiply(bra_ir, ints.symmetry.Dual(ket_ir))
+                  : std::uint8_t{0};
           if (do_metric) {
             const Timer<> t_prog;
             metric_runner.Run(
@@ -2539,13 +2565,18 @@ NEVPT2Result<T> RunFICOrMSFICNEVPT2OutOfCore(
                     }
                     auto tmp = AllocateSolverBuffer<T>(allocator, d * d);
                     NDArray<T, 2> mat(tmp.Span(), {d, d});
-                    ICAssembleActiveMatrixBlock<T, MetricMeta>(c, na, ws, mat);
+                    ICAssembleActiveMatrixBlock<T, MetricMeta>(
+                        c, na, ws, mat, ooc_sym_ptr,
+                        ooc_use_sym ? ooc_op_ir[c].Span()
+                                    : std::span<const std::uint8_t>{},
+                        bra_ir, ket_ir);
                     write_tile(c, false, b, k, mat.AsConst(), true);
                   }
                   res.profile.assemble_seconds += t_asm.Elapsed().wall;
                 },
                 rdm_adj, &res.profile.wick_plan_seconds,
-                &res.profile.wick_exec_seconds, ooc_wpol, 0, kMetricCanon);
+                &res.profile.wick_exec_seconds, ooc_wpol, 0, kMetricCanon,
+                ooc_use_sym, ooc_use_sym, rdm_sec);
             res.profile.wick_metric_seconds += t_prog.Elapsed().wall;
           }
           if (do_dyall) {
@@ -2561,13 +2592,18 @@ NEVPT2Result<T> RunFICOrMSFICNEVPT2OutOfCore(
                     }
                     auto tmp = AllocateSolverBuffer<T>(allocator, d * d);
                     NDArray<T, 2> mat(tmp.Span(), {d, d});
-                    ICAssembleActiveMatrixBlock<T, DyallMeta>(c, na, ws, mat);
+                    ICAssembleActiveMatrixBlock<T, DyallMeta>(
+                        c, na, ws, mat, ooc_sym_ptr,
+                        ooc_use_sym ? ooc_op_ir[c].Span()
+                                    : std::span<const std::uint8_t>{},
+                        bra_ir, ket_ir);
                     write_tile(c, true, b, k, mat.AsConst(), false);
                   }
                   res.profile.assemble_seconds += t_asm.Elapsed().wall;
                 },
                 rdm_adj, &res.profile.wick_plan_seconds,
-                &res.profile.wick_exec_seconds, ooc_wpol, 0, kDyallCanon);
+                &res.profile.wick_exec_seconds, ooc_wpol, 0, kDyallCanon,
+                ooc_use_sym, ooc_use_sym, rdm_sec);
             res.profile.wick_dyall_seconds += t_prog.Elapsed().wall;
           }
           if (do_rhs) {
@@ -2607,7 +2643,8 @@ NEVPT2Result<T> RunFICOrMSFICNEVPT2OutOfCore(
                   res.profile.assemble_seconds += t_asm.Elapsed().wall;
                 },
                 rdm_adj, &res.profile.wick_plan_seconds,
-                &res.profile.wick_exec_seconds);
+                &res.profile.wick_exec_seconds, ooc_wpol, 0, {}, ooc_use_sym,
+                ooc_use_sym, rdm_sec);
             res.profile.wick_rhs_seconds += t_prog.Elapsed().wall;
           }
         };
@@ -2616,7 +2653,8 @@ NEVPT2Result<T> RunFICOrMSFICNEVPT2OutOfCore(
           for (std::size_t k = b; k < n_m; ++k) {
             const Timer<> t_rdm;
             const auto rdm =
-                ref.ComputeRDM(b, k, 4, allocator, nullptr, plan.rdm_layout);
+                ref.ComputeRDM(b, k, 4, allocator, nullptr, plan.rdm_layout,
+                               ooc_sym_ptr, ooc_active_ir);
             res.profile.rdm_seconds += t_rdm.Elapsed().wall;
             ++res.profile.rdm_generation_count;
             res.profile.rdm_peak_bytes =
@@ -3680,6 +3718,7 @@ NEVPT2Result<T> RunFICOrMSFICNEVPT2(
   prep_flags.max_rdm_rank = plan.max_rdm_rank;
   prep_flags.rdm_layout = plan.rdm_layout;
   prep_flags.max_pair_workers = options.max_pair_workers;
+  prep_flags.use_symmetry_blocking = options.use_symmetry;
   if (plan.effective_budget_bytes < (1UZ << 40)) {
     const std::size_t usable = (plan.effective_budget_bytes * 85) / 100;
     const std::size_t avail = (usable > plan.resident_bundle_bytes)
@@ -3836,6 +3875,7 @@ class NEVPT2 {
     flags.need_active_fock = false;
     flags.need_rhs = true;
     flags.max_rdm_rank = 4;
+    flags.use_symmetry_blocking = options.use_symmetry;
     auto bundle =
         ICPrepareBundle<T>(ints, full_ref, flags, eps_i.Span(), eps_e.Span(),
                            allocator, &context, options.workspace_limit);
