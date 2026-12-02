@@ -73,6 +73,10 @@ struct WickExecutionPolicy {
   // Minimum step reuse count before a packed leaf is eligible for bounded
   // dense expansion.
   std::size_t min_expand_uses = 2;
+  // Minimum dense element count for packing a single-writer antisymmetric
+  // intermediate whose consumers all read via canonical/packed kernels
+  // (0 disables intermediate packing).
+  std::size_t min_pack_intermediate_elems = 65536;
 };
 
 struct WickExecutionProfile {
@@ -146,6 +150,80 @@ inline constexpr std::size_t WickMultisetCombinationCount(std::size_t n,
   }
   return WickCombinationCount(ArraySizeAdd(n, k - 1), k);
 }
+
+// Lexicographic rank of strictly increasing tuple 0 <= t[0] < ... < t[w-1] < n.
+inline constexpr std::size_t WickLexRank(std::span<const std::size_t> t,
+                                         std::size_t n) noexcept {
+  const auto w = t.size();
+  if (w == 1) {
+    return t[0];
+  }
+  if (w == 2) {
+    return t[0] * (2 * n - 1 - t[0]) / 2 + (t[1] - t[0] - 1);
+  }
+  std::size_t r = WickFastBinomial(n, w) - 1;
+  for (std::size_t k = 0; k < w; ++k) {
+    r -= WickFastBinomial(n - 1 - t[k], w - k);
+  }
+  return r;
+}
+
+// Generic descriptor of a requested canonical output coordinate subset.
+// Consecutive groups partition the output axes: width 1 spans [0, n); width
+// w > 1 spans strictly increasing tuples i_0 < ... < i_{w-1} in lexicographic
+// order (size C(n, w)). Describes ONLY the requested output coordinate subset
+// and never assumes symmetry of individual terms or intermediates.
+template <std::size_t rank>
+struct WickCanonicalOutputSpec {
+  std::array<std::size_t, rank> groups{};
+  std::size_t group_count = 0;
+
+  static constexpr WickCanonicalOutputSpec Dense() noexcept {
+    return {};
+  }
+  static constexpr WickCanonicalOutputSpec FromGroups(
+      std::initializer_list<std::size_t> g) {
+    WickCanonicalOutputSpec s{};
+    ArrayRequire(g.size() <= rank, ArrayErrorCode::kShape);
+    for (const auto w : g) {
+      ArrayRequire(w > 0, ArrayErrorCode::kShape);
+      s.groups[s.group_count++] = w;
+    }
+    return s;
+  }
+  constexpr bool IsCanonical() const noexcept {
+    for (std::size_t g = 0; g < group_count; ++g) {
+      if (groups[g] > 1) {
+        return true;
+      }
+    }
+    return false;
+  }
+  constexpr std::size_t TotalAxes() const noexcept {
+    std::size_t sum = 0;
+    for (std::size_t g = 0; g < group_count; ++g) {
+      sum += groups[g];
+    }
+    return sum;
+  }
+  std::size_t ElementCount(std::span<const std::size_t> shape) const {
+    if (!IsCanonical()) {
+      return ArrayProduct(shape);
+    }
+    ArrayRequire(TotalAxes() == shape.size(), ArrayErrorCode::kShape);
+    std::size_t total = 1, ax = 0;
+    for (std::size_t g = 0; g < group_count; ++g) {
+      const auto w = groups[g];
+      const auto ext = shape[ax];
+      for (std::size_t k = 1; k < w; ++k) {
+        ArrayRequire(shape[ax + k] == ext, ArrayErrorCode::kShape);
+      }
+      total = ArrayMultiply(total, w == 1 ? ext : WickCombinationCount(ext, w));
+      ax += w;
+    }
+    return total;
+  }
+};
 
 // Borrowed numerical storage with owned, small descriptor metadata. Packed
 // groups contain raw colex representatives, never factorial-weighted values.
@@ -548,6 +626,8 @@ class WickContractionInput {
  private:
   template <ModuleMemoryElement U, std::size_t r>
   friend class WickContractionPanels;
+  template <ModuleMemoryElement U, std::size_t r>
+  friend class WickCanonicalUnaryKernel;
   template <ModuleMemoryElement U, class Data>
   friend class WickContractionWorkspace;
   static std::size_t MultisetColexAddress(std::span<std::size_t> values) {
@@ -918,6 +998,133 @@ class WickContractionPanels {
   std::size_t WorkspaceElements() const {
     return scratch_;
   }
+  bool IsPackedOutput() const noexcept {
+    return packed_output_;
+  }
+  bool IsCanonicalOutput() const noexcept {
+    return canonical_out_.IsCanonical();
+  }
+  // Check whether this single-writer panel's proven antisymmetric free groups
+  // partition `output_axes_` into consecutive slices so its output can be
+  // stored directly in colex packed layout with zero Scatter.
+  bool TryEnablePackedOutput(std::array<std::size_t, rank>& out_groups,
+                             std::size_t& out_group_count,
+                             std::array<std::size_t, rank>& out_payload_shape) {
+    if (!has_free_groups_ || canonical_out_.IsCanonical()) {
+      return false;
+    }
+    // Map each label ID to its (group, component_index, position_in_component).
+    std::array<std::size_t, 2 * rank> id_comp{}, id_in_comp{}, id_comp_w{};
+    for (std::size_t g = 1; g <= 2; ++g) {
+      std::size_t pos = 0;
+      for (std::size_t c = 0; c < components_[g]; ++c) {
+        const auto w = widths_[g][c];
+        for (std::size_t k = 0; k < w; ++k) {
+          const auto id = groups_[g][pos + k];
+          id_comp[id] = c;
+          id_in_comp[id] = k;
+          id_comp_w[id] = w;
+        }
+        pos += w;
+      }
+    }
+    std::array<std::size_t, rank> g_widths{}, g_shape{};
+    std::array<std::uint8_t, rank> g_grp{};
+    std::array<std::size_t, rank> g_cidx{}, g_batch_id{};
+    std::size_t g_cnt = 0;
+    int sign = 1;
+    bool any_multi = false;
+    for (std::size_t ax = 0; ax < output_rank_;) {
+      const auto id = output_axes_[ax];
+      const auto lg = label_group_[id];
+      if (lg == 0) {
+        g_widths[g_cnt] = 1;
+        g_shape[g_cnt] = domains_[id].extent;
+        g_grp[g_cnt] = 0;
+        g_batch_id[g_cnt] = id;
+        ++g_cnt;
+        ++ax;
+        continue;
+      }
+      const auto w = id_comp_w[id];
+      const auto cidx = id_comp[id];
+      if (w == 1) {
+        g_widths[g_cnt] = 1;
+        g_shape[g_cnt] = domains_[id].extent;
+        g_grp[g_cnt] = lg;
+        g_cidx[g_cnt] = cidx;
+        ++g_cnt;
+        ++ax;
+        continue;
+      }
+      if (ax + w > output_rank_) {
+        return false;
+      }
+      std::array<std::size_t, rank> order{};
+      for (std::size_t k = 0; k < w; ++k) {
+        const auto kid = output_axes_[ax + k];
+        if (label_group_[kid] != lg || id_comp[kid] != cidx) {
+          return false;
+        }
+        order[k] = id_in_comp[kid];
+      }
+      // Compute parity of permutation mapping component order -> output order.
+      for (std::size_t a = 0; a < w; ++a) {
+        for (std::size_t b = a + 1; b < w; ++b) {
+          if (order[a] > order[b]) {
+            sign = -sign;
+          }
+        }
+      }
+      g_widths[g_cnt] = w;
+      g_shape[g_cnt] = component_sizes_[lg][cidx];
+      g_grp[g_cnt] = lg;
+      g_cidx[g_cnt] = cidx;
+      ++g_cnt;
+      any_multi = true;
+      ax += w;
+    }
+    if (!any_multi) {
+      return false;
+    }
+    packed_output_ = true;
+    packed_out_group_count_ = g_cnt;
+    packed_out_shape_ = g_shape;
+    packed_out_grp_ = g_grp;
+    packed_out_cidx_ = g_cidx;
+    packed_out_batch_id_ = g_batch_id;
+    packed_out_sign_ = sign;
+    out_groups = g_widths;
+    out_group_count = g_cnt;
+    out_payload_shape = g_shape;
+    return true;
+  }
+  void SetCanonicalOutput(const WickCanonicalOutputSpec<rank>& spec) {
+    ArrayRequire(!packed_output_, ArrayErrorCode::kLayout);
+    if (!spec.IsCanonical()) {
+      return;
+    }
+    std::array<std::size_t, rank> sh{};
+    for (std::size_t ax = 0; ax < output_rank_; ++ax) {
+      sh[ax] = output_domains_[ax].extent;
+    }
+    canonical_out_ = spec;
+    canonical_out_size_ = spec.ElementCount(std::span(sh).first(output_rank_));
+    std::size_t ax = 0;
+    for (std::size_t g = 0; g < spec.group_count; ++g) {
+      const auto w = spec.groups[g];
+      const auto ext = sh[ax];
+      canonical_group_ext_[g] = ext;
+      canonical_group_size_[g] =
+          (w == 1) ? ext : WickCombinationCount(ext, w);
+      ax += w;
+    }
+    std::size_t st = 1;
+    for (std::size_t g = spec.group_count; g-- > 0;) {
+      canonical_group_stride_[g] = st;
+      st = ArrayMultiply(st, canonical_group_size_[g]);
+    }
+  }
   void Rebind(const Input& a, const Input& b) {
     bindings_[0].RebindStorage(a);
     if (inputs_ == 2) {
@@ -929,11 +1136,25 @@ class WickContractionPanels {
     ArrayRequire(a.SameBinding(bindings_[0]) &&
                      (inputs_ == 1 || b.SameBinding(bindings_[1])),
                  ArrayErrorCode::kLayout);
-    ArrayRequire(output.Rank() == output_rank_ && scratch.size() >= scratch_,
-                 ArrayErrorCode::kWorkspace);
-    for (std::size_t axis = 0; axis < output_rank_; ++axis) {
-      ArrayRequire(output.shape()[axis] == output_domains_[axis].extent,
+    ArrayRequire(scratch.size() >= scratch_, ArrayErrorCode::kWorkspace);
+    if (packed_output_) {
+      ArrayRequire(output.Rank() == packed_out_group_count_,
                    ArrayErrorCode::kShape);
+      for (std::size_t g = 0; g < packed_out_group_count_; ++g) {
+        ArrayRequire(output.shape()[g] == packed_out_shape_[g],
+                     ArrayErrorCode::kShape);
+      }
+    } else if (canonical_out_.IsCanonical()) {
+      ArrayRequire(output.Rank() == 1 &&
+                       output.shape()[0] == canonical_out_size_ &&
+                       output.IsContiguous(),
+                   ArrayErrorCode::kShape);
+    } else {
+      ArrayRequire(output.Rank() == output_rank_, ArrayErrorCode::kWorkspace);
+      for (std::size_t axis = 0; axis < output_rank_; ++axis) {
+        ArrayRequire(output.shape()[axis] == output_domains_[axis].extent,
+                     ArrayErrorCode::kShape);
+      }
     }
     const auto pa = a.Payload();
     if (inputs_ == 2) {
@@ -1009,7 +1230,7 @@ class WickContractionPanels {
       pack_threads = execution_.max_threads;
     }
 #endif
-    if (has_free_groups_) {
+    if ((has_free_groups_ && !packed_output_) || canonical_out_.IsCanonical()) {
       const Timer<> t_zero;
       if (beta == T{1}) {
         // Output already contains the prior values scaled by 1; nothing to do.
@@ -1040,6 +1261,9 @@ class WickContractionPanels {
       }
     }
     alpha *= T(multiplicity_);
+    if (packed_output_ && packed_out_sign_ < 0) {
+      alpha = -alpha;
+    }
     const auto backend = BlasCapabilitiesFor<T>(execution_.blas);
     const auto threading = ThreadingPlan{1, threads_}.ForCurrentTeam(
         backend, execution_.max_threads);
@@ -1050,8 +1274,10 @@ class WickContractionPanels {
     auto* pc = pb + tile_[2] * tile_[1];
     std::array<std::size_t, 2 * rank> coordinate{};
     std::array<std::ptrdiff_t, 2 * rank> label_strides{};
-    for (std::size_t axis = 0; axis < output_rank_; ++axis) {
-      label_strides[output_axes_[axis]] = output.strides()[axis];
+    if (!packed_output_ && !canonical_out_.IsCanonical()) {
+      for (std::size_t axis = 0; axis < output_rank_; ++axis) {
+        label_strides[output_axes_[axis]] = output.strides()[axis];
+      }
     }
     TileCoords m_vals{}, n_vals{}, k_vals{};
     auto advance_colex = [](std::size_t* c, std::size_t w,
@@ -1227,11 +1453,21 @@ class WickContractionPanels {
     for (std::size_t batch = 0; batch < sizes_[0]; ++batch) {
       Decode(batch, 0, coordinate);
       std::ptrdiff_t out_batch_off = 0;
-      for (std::size_t axis = 0; axis < output_rank_; ++axis) {
-        const auto id = output_axes_[axis];
-        if (label_group_[id] == 0) {
-          out_batch_off +=
-              as<std::ptrdiff_t>(coordinate[id]) * output.strides()[axis];
+      if (packed_output_) {
+        for (std::size_t g = 0; g < packed_out_group_count_; ++g) {
+          if (packed_out_grp_[g] == 0) {
+            out_batch_off +=
+                as<std::ptrdiff_t>(coordinate[packed_out_batch_id_[g]]) *
+                output.strides()[g];
+          }
+        }
+      } else if (!canonical_out_.IsCanonical()) {
+        for (std::size_t axis = 0; axis < output_rank_; ++axis) {
+          const auto id = output_axes_[axis];
+          if (label_group_[id] == 0) {
+            out_batch_off +=
+                as<std::ptrdiff_t>(coordinate[id]) * output.strides()[axis];
+          }
         }
       }
       for (std::size_t m = 0; m < sizes_[1]; m += tile_[0]) {
@@ -1244,7 +1480,24 @@ class WickContractionPanels {
           decode_tile(m, rows, 1, m_vals);
         }
         std::array<std::ptrdiff_t, kMaxPanelTile> out_row_off{};
-        if (!has_free_groups_) {
+        if (packed_output_) {
+          for (std::size_t i = 0; i < rows; ++i) {
+            std::array<std::size_t, 2 * rank> ccodes{};
+            std::size_t idx = m + i;
+            for (auto c = components_[1]; c-- > 0;) {
+              ccodes[c] = idx % component_sizes_[1][c];
+              idx /= component_sizes_[1][c];
+            }
+            std::ptrdiff_t off = out_batch_off;
+            for (std::size_t g = 0; g < packed_out_group_count_; ++g) {
+              if (packed_out_grp_[g] == 1) {
+                off += as<std::ptrdiff_t>(ccodes[packed_out_cidx_[g]]) *
+                       output.strides()[g];
+              }
+            }
+            out_row_off[i] = off;
+          }
+        } else if (!has_free_groups_ && !canonical_out_.IsCanonical()) {
           for (std::size_t i = 0; i < rows; ++i) {
             std::ptrdiff_t off = out_batch_off;
             for (std::size_t axis = 0; axis < output_rank_; ++axis) {
@@ -1267,7 +1520,24 @@ class WickContractionPanels {
             decode_tile(n, cols, 2, n_vals);
           }
           std::array<std::ptrdiff_t, kMaxPanelTile> out_col_off{};
-          if (!has_free_groups_) {
+          if (packed_output_) {
+            for (std::size_t j = 0; j < cols; ++j) {
+              std::array<std::size_t, 2 * rank> ccodes{};
+              std::size_t idx = n + j;
+              for (auto c = components_[2]; c-- > 0;) {
+                ccodes[c] = idx % component_sizes_[2][c];
+                idx /= component_sizes_[2][c];
+              }
+              std::ptrdiff_t off = 0;
+              for (std::size_t g = 0; g < packed_out_group_count_; ++g) {
+                if (packed_out_grp_[g] == 2) {
+                  off += as<std::ptrdiff_t>(ccodes[packed_out_cidx_[g]]) *
+                         output.strides()[g];
+                }
+              }
+              out_col_off[j] = off;
+            }
+          } else if (!has_free_groups_ && !canonical_out_.IsCanonical()) {
             for (std::size_t j = 0; j < cols; ++j) {
               std::ptrdiff_t off = 0;
               for (std::size_t axis = 0; axis < output_rank_; ++axis) {
@@ -1343,7 +1613,85 @@ class WickContractionPanels {
             }
           }
           const Timer<> ts;
-          if (!has_free_groups_) {
+          if (canonical_out_.IsCanonical()) {
+            auto* out_data = output.data();
+            auto emit_canonical =
+                [&](const std::array<std::size_t, 2 * rank>& coord, T val) {
+                  std::size_t flat = 0, ax = 0;
+                  std::array<std::size_t, rank> grp_t{};
+                  for (std::size_t g = 0; g < canonical_out_.group_count; ++g) {
+                    const auto w = canonical_out_.groups[g];
+                    for (std::size_t k = 0; k < w; ++k) {
+                      grp_t[k] = coord[output_axes_[ax + k]];
+                      if (k > 0 && grp_t[k - 1] >= grp_t[k]) {
+                        return;
+                      }
+                    }
+                    const auto r = WickLexRank(
+                        std::span<const std::size_t>(grp_t).first(w),
+                        canonical_group_ext_[g]);
+                    flat += r * canonical_group_stride_[g];
+                    ax += w;
+                  }
+                  out_data[flat] += val;
+                };
+            auto scatter_canon =
+                [&](auto&& self, std::size_t g, std::size_t comp,
+                    std::size_t beg,
+                    std::array<std::size_t, 2 * rank>& coord, T val,
+                    int sign) -> void {
+              if (g == 3) {
+                emit_canonical(coord, sign < 0 ? -val : val);
+                return;
+              }
+              if (comp == components_[g]) {
+                self(self, g + 1, 0, 0, coord, val, sign);
+                return;
+              }
+              const auto w = widths_[g][comp];
+              if (w == 1) {
+                self(self, g, comp + 1, beg + 1, coord, val, sign);
+                return;
+              }
+              std::array<std::size_t, rank> perm{}, saved{};
+              for (std::size_t k = 0; k < w; ++k) {
+                perm[k] = saved[k] = coord[groups_[g][beg + k]];
+              }
+              auto sp = std::span(perm).first(w);
+              do {
+                int par = sign;
+                for (std::size_t a = 0; a < w; ++a) {
+                  coord[groups_[g][beg + a]] = sp[a];
+                  for (std::size_t pr = 0; pr < a; ++pr) {
+                    if (sp[pr] > sp[a]) {
+                      par = -par;
+                    }
+                  }
+                }
+                self(self, g, comp + 1, beg + w, coord, val, par);
+              } while (std::next_permutation(sp.begin(), sp.end()));
+              for (std::size_t k = 0; k < w; ++k) {
+                coord[groups_[g][beg + k]] = saved[k];
+              }
+            };
+            for (std::size_t i = 0; i < rows; ++i) {
+              auto coord = coordinate;
+              for (std::size_t p = 0; p < counts_[1]; ++p) {
+                coord[groups_[1][p]] = m_vals[i][p];
+              }
+              for (std::size_t j = 0; j < cols; ++j) {
+                for (std::size_t p = 0; p < counts_[2]; ++p) {
+                  coord[groups_[2][p]] = n_vals[j][p];
+                }
+                if (!has_free_groups_) {
+                  emit_canonical(coord, alpha * pc[i * cols + j]);
+                } else {
+                  scatter_canon(scatter_canon, 1, 0, 0, coord,
+                                alpha * pc[i * cols + j], 1);
+                }
+              }
+            }
+          } else if (packed_output_ || !has_free_groups_) {
             auto* out_data = output.data();
             const bool overwrite = (beta == T{});
             auto scatter_fast = [&](std::size_t i) {
@@ -2253,8 +2601,526 @@ class WickContractionPanels {
   std::array<bool, 2> conjugates_{};
   std::size_t inputs_ = 0, output_rank_ = 0, labels_count_ = 0, scratch_ = 0;
   std::size_t multiplicity_ = 1;
+  bool packed_output_ = false;
+  std::size_t packed_out_group_count_ = 0;
+  int packed_out_sign_ = 1;
+  std::array<std::size_t, rank> packed_out_shape_{}, packed_out_cidx_{},
+      packed_out_batch_id_{};
+  std::array<std::uint8_t, rank> packed_out_grp_{};
+  WickCanonicalOutputSpec<rank> canonical_out_{};
+  std::size_t canonical_out_size_ = 0;
+  std::array<std::size_t, rank> canonical_group_ext_{},
+      canonical_group_size_{}, canonical_group_stride_{};
   EinsumExecutionPolicy execution_;
   int threads_ = 1;
+};
+
+// Dedicated bijective unary copy/transpose kernel into a canonical output
+// buffer (`WickCanonicalOutputSpec`). Evaluates ONLY the requested canonical
+// coordinates without assuming symmetry of the input operand, supporting both
+// dense and AntisymmetricGroups packed inputs (including GroupMap factoring).
+template <ModuleMemoryElement T, std::size_t rank>
+class WickCanonicalUnaryKernel {
+ public:
+  using Input = WickContractionInput<T, rank>;
+
+  template <class Step>
+  WickCanonicalUnaryKernel(const Step& step, const Input& input,
+                           const WickCanonicalOutputSpec<rank>& spec,
+                           EinsumExecutionPolicy execution,
+                           std::pmr::memory_resource* resource)
+      : output_rank_(step.output_rank),
+        conjugate_(step.conjugates[0]),
+        spec_(spec),
+        execution_(execution),
+        bra_coords_(resource),
+        ket_coords_(resource),
+        bra_dense_off_(resource),
+        ket_dense_off_(resource) {
+    ArrayRequire(spec.IsCanonical() && input.Rank() == output_rank_ &&
+                     spec.TotalAxes() == output_rank_,
+                 ArrayErrorCode::kExpression);
+    for (std::size_t in_ax = 0; in_ax < output_rank_; ++in_ax) {
+      std::size_t found = output_rank_;
+      for (std::size_t out_ax = 0; out_ax < output_rank_; ++out_ax) {
+        if (step.labels[in_ax] == step.free_labels[out_ax]) {
+          ArrayRequire(found == output_rank_, ArrayErrorCode::kExpression);
+          found = out_ax;
+        }
+      }
+      ArrayRequire(found < output_rank_, ArrayErrorCode::kExpression);
+      in_to_out_[in_ax] = found;
+      out_to_in_[found] = in_ax;
+    }
+    for (std::size_t out_ax = 0; out_ax < output_rank_; ++out_ax) {
+      out_shape_[out_ax] = input.shape()[out_to_in_[out_ax]];
+      out_domains_[out_ax] = input.Domains()[out_to_in_[out_ax]];
+    }
+    canonical_size_ =
+        spec_.ElementCount(std::span(out_shape_).first(output_rank_));
+
+    // Choose split of canonical output groups into (bra, ket) halves minimizing
+    // (n_bra + n_ket) so both offset tables fit cleanly in L1/L2 cache.
+    std::array<std::size_t, rank> g_sizes{}, g_begin{};
+    std::size_t ax = 0;
+    for (std::size_t g = 0; g < spec_.group_count; ++g) {
+      const auto w = spec_.groups[g];
+      g_begin[g] = ax;
+      g_sizes[g] =
+          (w == 1) ? out_shape_[ax] : WickCombinationCount(out_shape_[ax], w);
+      ax += w;
+    }
+    split_group_ = spec_.group_count / 2;
+    std::size_t best_sum = std::numeric_limits<std::size_t>::max();
+    for (std::size_t sp = 0; sp <= spec_.group_count; ++sp) {
+      std::size_t nb = 1, nk = 1;
+      for (std::size_t g = 0; g < sp; ++g) nb *= g_sizes[g];
+      for (std::size_t g = sp; g < spec_.group_count; ++g) nk *= g_sizes[g];
+      if (nb + nk < best_sum) {
+        best_sum = nb + nk;
+        split_group_ = sp;
+        n_bra_ = nb;
+        n_ket_ = nk;
+      }
+    }
+    bra_axis_count_ = (split_group_ < spec_.group_count) ? g_begin[split_group_]
+                                                         : output_rank_;
+    ket_axis_count_ = output_rank_ - bra_axis_count_;
+
+    // Enumerate lex tuples for bra and ket halves once at plan time.
+    auto enum_half = [&](std::size_t g_start, std::size_t g_end,
+                         std::size_t ax_base, std::size_t n_ax,
+                         std::pmr::vector<std::uint16_t>& out_buf) {
+      std::array<std::uint16_t, rank> cur{};
+      auto rec = [&](auto&& self, std::size_t g, std::size_t k_in_g,
+                     std::size_t min_v) -> void {
+        if (g == g_end) {
+          for (std::size_t a = 0; a < n_ax; ++a) {
+            out_buf.push_back(cur[a]);
+          }
+          return;
+        }
+        const auto w = spec_.groups[g];
+        const auto ext = out_shape_[g_begin[g]];
+        const auto rel_ax = g_begin[g] - ax_base + k_in_g;
+        const auto rem = w - 1 - k_in_g;
+        for (std::size_t v = min_v; v + rem < ext; ++v) {
+          cur[rel_ax] = as<std::uint16_t>(v);
+          if (k_in_g + 1 == w) {
+            self(self, g + 1, 0, 0);
+          } else {
+            self(self, g, k_in_g + 1, v + 1);
+          }
+        }
+      };
+      rec(rec, g_start, 0, 0);
+    };
+    if (canonical_size_ > 0) {
+      bra_coords_.reserve(n_bra_ * bra_axis_count_);
+      ket_coords_.reserve(n_ket_ * ket_axis_count_);
+      enum_half(0, split_group_, 0, bra_axis_count_, bra_coords_);
+      enum_half(split_group_, spec_.group_count, bra_axis_count_,
+                ket_axis_count_, ket_coords_);
+    }
+
+    // Precompute affine dense offsets when the input is non-packed.
+    if (!input.IsPacked() && canonical_size_ > 0) {
+      bra_dense_off_.resize(n_bra_, 0);
+      ket_dense_off_.resize(n_ket_, 0);
+      for (std::size_t r = 0; r < n_bra_; ++r) {
+        std::ptrdiff_t off = 0;
+        const auto* bc = bra_coords_.data() + r * bra_axis_count_;
+        for (std::size_t a = 0; a < bra_axis_count_; ++a) {
+          off += as<std::ptrdiff_t>(bc[a]) * input.strides_[out_to_in_[a]];
+        }
+        bra_dense_off_[r] = off;
+      }
+      for (std::size_t c = 0; c < n_ket_; ++c) {
+        std::ptrdiff_t off = 0;
+        const auto* kc = ket_coords_.data() + c * ket_axis_count_;
+        for (std::size_t a = 0; a < ket_axis_count_; ++a) {
+          off += as<std::ptrdiff_t>(kc[a]) *
+                 input.strides_[out_to_in_[bra_axis_count_ + a]];
+        }
+        ket_dense_off_[c] = off;
+      }
+    }
+  }
+
+  auto OutputDomains() const {
+    return std::span(out_domains_).first(output_rank_);
+  }
+  std::size_t CanonicalSize() const noexcept {
+    return canonical_size_;
+  }
+
+  void Execute(const Input& input, std::span<T> dst, T alpha, T beta,
+               WickStepProfile* prof = nullptr) const {
+    const Timer<> total_timer;
+    ArrayRequire(dst.size() == canonical_size_, ArrayErrorCode::kShape);
+    if (prof) {
+      prof->inputs = 1;
+      prof->output_rank = output_rank_;
+      prof->used_panels = false;
+    }
+    if (canonical_size_ == 0) {
+      if (prof) prof->total_seconds += total_timer.Elapsed().wall;
+      return;
+    }
+    const bool overwrite = (beta == T{});
+    const bool accum = (beta == T{1});
+    if (alpha == T{}) {
+      if (overwrite) {
+        std::fill(dst.begin(), dst.end(), T{});
+      } else if (!accum) {
+        for (auto& v : dst) v *= beta;
+      }
+      if (prof) prof->total_seconds += total_timer.Elapsed().wall;
+      return;
+    }
+    int threads = 1;
+#ifdef _OPENMP
+    if (execution_.threading != EinsumThreading::kSerial &&
+        omp_get_level() == 0) {
+      threads = execution_.max_threads;
+    }
+#endif
+    const auto run_rows = [&](auto&& body) {
+      if (threads > 1 && canonical_size_ >= 8192 && n_bra_ >= 8) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(threads)
+#endif
+        for (std::size_t r = 0; r < n_bra_; ++r) {
+          body(r);
+        }
+      } else {
+        for (std::size_t r = 0; r < n_bra_; ++r) {
+          body(r);
+        }
+      }
+    };
+
+    const auto* src_base = input.storage_.data() + input.origin_;
+    const bool do_conj = input.conjugated_ != conjugate_;
+
+    // Fast path 1: Dense input with precomputed bra/ket affine offsets.
+    if (!input.IsPacked()) {
+      const auto* bo = bra_dense_off_.data();
+      const auto* ko = ket_dense_off_.data();
+      const auto nk = n_ket_;
+      run_rows([&](std::size_t r) {
+        const auto* srow = src_base + bo[r];
+        auto* drow = dst.data() + r * nk;
+        if (overwrite) {
+          if (do_conj) {
+            for (std::size_t c = 0; c < nk; ++c) {
+              drow[c] = alpha * ArrayConjugate(srow[ko[c]]);
+            }
+          } else {
+            for (std::size_t c = 0; c < nk; ++c) {
+              drow[c] = alpha * srow[ko[c]];
+            }
+          }
+        } else if (accum) {
+          if (do_conj) {
+            for (std::size_t c = 0; c < nk; ++c) {
+              drow[c] += alpha * ArrayConjugate(srow[ko[c]]);
+            }
+          } else {
+            for (std::size_t c = 0; c < nk; ++c) {
+              drow[c] += alpha * srow[ko[c]];
+            }
+          }
+        } else {
+          for (std::size_t c = 0; c < nk; ++c) {
+            auto v = srow[ko[c]];
+            if (do_conj) v = ArrayConjugate(v);
+            drow[c] = alpha * v + beta * drow[c];
+          }
+        }
+      });
+      if (prof) prof->total_seconds += total_timer.Elapsed().wall;
+      return;
+    }
+
+    // Fast path 2: AntisymmetricGroups packed input with GroupMap tables.
+    if (input.packing_kind_ == WickPackingKind::kAntisymmetricGroups) {
+      bool all_mapped = true;
+      for (std::size_t g = 0; g < input.payload_rank_; ++g) {
+        if (input.groups_[g] > 1 && input.maps_[g] == nullptr) {
+          all_mapped = false;
+          break;
+        }
+      }
+      if (all_mapped) {
+        // Use small stack/local vectors when n_bra_ & n_ket_ fit cleanly.
+        constexpr std::size_t kStackLim = 4096;
+        if (n_bra_ <= kStackLim && n_ket_ <= kStackLim) {
+          std::array<std::ptrdiff_t, kStackLim> r_off{};
+          std::array<std::ptrdiff_t, kStackLim> c_off{};
+          std::array<std::int8_t, kStackLim> r_sgn{};
+          std::array<std::int8_t, kStackLim> c_sgn{};
+          std::fill_n(r_sgn.begin(), n_bra_, std::int8_t{1});
+          std::fill_n(c_sgn.begin(), n_ket_, std::int8_t{1});
+
+          struct MixedGrp {
+            std::ptrdiff_t stride = 0;
+            const std::int32_t* map = nullptr;
+            std::array<std::uint32_t, kStackLim> r_tup{};
+            std::array<std::uint32_t, kStackLim> c_tup{};
+          };
+          std::array<MixedGrp, 2> mixed{};
+          std::size_t n_mixed = 0;
+          bool ok_mixed = true;
+
+          std::size_t begin = 0;
+          for (std::size_t g = 0; g < input.payload_rank_; ++g) {
+            const auto w = input.groups_[g];
+            const auto ext = input.shape_[begin];
+            const auto st = input.strides_[g];
+            bool has_r = false, has_c = false;
+            for (std::size_t k = 0; k < w; ++k) {
+              const auto out_ax = in_to_out_[begin + k];
+              if (out_ax < bra_axis_count_) {
+                has_r = true;
+              } else {
+                has_c = true;
+              }
+            }
+            if (!has_c) {
+              for (std::size_t r = 0; r < n_bra_; ++r) {
+                if (r_sgn[r] == 0) continue;
+                const auto* bc = bra_coords_.data() + r * bra_axis_count_;
+                std::size_t tup = 0;
+                for (std::size_t k = 0; k < w; ++k) {
+                  tup = tup * ext + bc[in_to_out_[begin + k]];
+                }
+                if (w == 1) {
+                  r_off[r] += as<std::ptrdiff_t>(tup) * st;
+                } else {
+                  const auto e = input.maps_[g][tup];
+                  if (e == 0) {
+                    r_sgn[r] = 0;
+                  } else {
+                    if (e < 0) r_sgn[r] = as<std::int8_t>(-r_sgn[r]);
+                    r_off[r] +=
+                        as<std::ptrdiff_t>(ArrayMagnitude(e) - 1) * st;
+                  }
+                }
+              }
+            } else if (!has_r) {
+              for (std::size_t c = 0; c < n_ket_; ++c) {
+                if (c_sgn[c] == 0) continue;
+                const auto* kc = ket_coords_.data() + c * ket_axis_count_;
+                std::size_t tup = 0;
+                for (std::size_t k = 0; k < w; ++k) {
+                  tup =
+                      tup * ext + kc[in_to_out_[begin + k] - bra_axis_count_];
+                }
+                if (w == 1) {
+                  c_off[c] += as<std::ptrdiff_t>(tup) * st;
+                } else {
+                  const auto e = input.maps_[g][tup];
+                  if (e == 0) {
+                    c_sgn[c] = 0;
+                  } else {
+                    if (e < 0) c_sgn[c] = as<std::int8_t>(-c_sgn[c]);
+                    c_off[c] +=
+                        as<std::ptrdiff_t>(ArrayMagnitude(e) - 1) * st;
+                  }
+                }
+              }
+            } else {
+              if (n_mixed >= 2) {
+                ok_mixed = false;
+                break;
+              }
+              auto& mg = mixed[n_mixed++];
+              mg.stride = st;
+              mg.map = input.maps_[g];
+              std::array<std::size_t, rank> wt{};
+              std::size_t cur_w = 1;
+              for (std::size_t k = w; k-- > 0;) {
+                wt[k] = cur_w;
+                cur_w *= ext;
+              }
+              for (std::size_t r = 0; r < n_bra_; ++r) {
+                const auto* bc = bra_coords_.data() + r * bra_axis_count_;
+                std::size_t t = 0;
+                for (std::size_t k = 0; k < w; ++k) {
+                  const auto oa = in_to_out_[begin + k];
+                  if (oa < bra_axis_count_) {
+                    t += as<std::size_t>(bc[oa]) * wt[k];
+                  }
+                }
+                mg.r_tup[r] = as<std::uint32_t>(t);
+              }
+              for (std::size_t c = 0; c < n_ket_; ++c) {
+                const auto* kc = ket_coords_.data() + c * ket_axis_count_;
+                std::size_t t = 0;
+                for (std::size_t k = 0; k < w; ++k) {
+                  const auto oa = in_to_out_[begin + k];
+                  if (oa >= bra_axis_count_) {
+                    t += as<std::size_t>(kc[oa - bra_axis_count_]) * wt[k];
+                  }
+                }
+                mg.c_tup[c] = as<std::uint32_t>(t);
+              }
+            }
+            begin += w;
+          }
+
+          if (ok_mixed) {
+            const auto nk = n_ket_;
+            auto write_val = [&](T& d, T v) {
+              if (overwrite) {
+                d = v;
+              } else if (accum) {
+                d += v;
+              } else {
+                d = v + beta * d;
+              }
+            };
+            run_rows([&](std::size_t r) {
+              auto* drow = dst.data() + r * nk;
+              const int rs = r_sgn[r];
+              if (rs == 0) {
+                if (overwrite) {
+                  std::fill_n(drow, nk, T{});
+                } else if (!accum) {
+                  for (std::size_t c = 0; c < nk; ++c) drow[c] *= beta;
+                }
+                return;
+              }
+              const auto roff = r_off[r];
+              if (n_mixed == 0) {
+                for (std::size_t c = 0; c < nk; ++c) {
+                  const int cs = c_sgn[c];
+                  if (cs == 0) {
+                    write_val(drow[c], T{});
+                  } else {
+                    auto v = src_base[roff + c_off[c]];
+                    if (do_conj) v = ArrayConjugate(v);
+                    write_val(drow[c], (rs * cs < 0) ? -(alpha * v) : alpha * v);
+                  }
+                }
+              } else if (n_mixed == 1) {
+                const auto& m0 = mixed[0];
+                const auto rt0 = m0.r_tup[r];
+                const auto* map0 = m0.map;
+                const auto st0 = m0.stride;
+                const auto* ct0 = m0.c_tup.data();
+                for (std::size_t c = 0; c < nk; ++c) {
+                  const int cs = c_sgn[c];
+                  if (cs == 0) {
+                    write_val(drow[c], T{});
+                    continue;
+                  }
+                  const auto e0 = map0[rt0 + ct0[c]];
+                  if (e0 == 0) {
+                    write_val(drow[c], T{});
+                    continue;
+                  }
+                  auto v = src_base[roff + c_off[c] +
+                                    as<std::ptrdiff_t>(ArrayMagnitude(e0) - 1) *
+                                        st0];
+                  if (do_conj) v = ArrayConjugate(v);
+                  const bool neg = (rs * cs < 0) != (e0 < 0);
+                  write_val(drow[c], neg ? -(alpha * v) : alpha * v);
+                }
+              } else {
+                std::size_t ch0 = 0, ch1 = 0;
+                const auto prb = std::min<std::size_t>(nk, 16);
+                for (std::size_t c = 1; c < prb; ++c) {
+                  ch0 += (mixed[0].c_tup[c] != mixed[0].c_tup[c - 1]);
+                  ch1 += (mixed[1].c_tup[c] != mixed[1].c_tup[c - 1]);
+                }
+                const auto& ms = (ch0 <= ch1) ? mixed[0] : mixed[1];
+                const auto& mf = (ch0 <= ch1) ? mixed[1] : mixed[0];
+                const auto rts = ms.r_tup[r], rtf = mf.r_tup[r];
+                const auto *maps = ms.map, *mapf = mf.map;
+                const auto sts = ms.stride, stf = mf.stride;
+                const auto *cts = ms.c_tup.data(), *ctf = mf.c_tup.data();
+                std::size_t prev_sc = ~std::size_t{0};
+                std::int32_t es = 0;
+                std::ptrdiff_t s_off = 0;
+                for (std::size_t c = 0; c < nk; ++c) {
+                  const auto sc = cts[c];
+                  if (sc != prev_sc) {
+                    prev_sc = sc;
+                    es = maps[rts + sc];
+                    if (es != 0) {
+                      s_off =
+                          roff + as<std::ptrdiff_t>(ArrayMagnitude(es) - 1) * sts;
+                    }
+                  }
+                  const int cs = c_sgn[c];
+                  if (es == 0 || cs == 0) {
+                    write_val(drow[c], T{});
+                    continue;
+                  }
+                  const auto ef = mapf[rtf + ctf[c]];
+                  if (ef == 0) {
+                    write_val(drow[c], T{});
+                    continue;
+                  }
+                  auto v = src_base[s_off + c_off[c] +
+                                    as<std::ptrdiff_t>(ArrayMagnitude(ef) - 1) *
+                                        stf];
+                  if (do_conj) v = ArrayConjugate(v);
+                  const bool neg = ((rs * cs < 0) != (es < 0)) != (ef < 0);
+                  write_val(drow[c], neg ? -(alpha * v) : alpha * v);
+                }
+              }
+            });
+            if (prof) prof->total_seconds += total_timer.Elapsed().wall;
+            return;
+          }
+        }
+      }
+    }
+
+    // Generic fallback for any layout / extent.
+    const auto nk = n_ket_;
+    run_rows([&](std::size_t r) {
+      std::array<std::size_t, rank> in_coords{};
+      const auto* bc = bra_coords_.data() + r * bra_axis_count_;
+      for (std::size_t a = 0; a < bra_axis_count_; ++a) {
+        in_coords[out_to_in_[a]] = bc[a];
+      }
+      auto* drow = dst.data() + r * nk;
+      for (std::size_t c = 0; c < nk; ++c) {
+        const auto* kc = ket_coords_.data() + c * ket_axis_count_;
+        for (std::size_t a = 0; a < ket_axis_count_; ++a) {
+          in_coords[out_to_in_[bra_axis_count_ + a]] = kc[a];
+        }
+        auto v = input.ReadCoordinates(
+            std::span<const std::size_t>(in_coords).first(output_rank_));
+        if (conjugate_) v = ArrayConjugate(v);
+        if (overwrite) {
+          drow[c] = alpha * v;
+        } else if (accum) {
+          drow[c] += alpha * v;
+        } else {
+          drow[c] = alpha * v + beta * drow[c];
+        }
+      }
+    });
+    if (prof) prof->total_seconds += total_timer.Elapsed().wall;
+  }
+
+ private:
+  std::size_t output_rank_ = 0;
+  bool conjugate_ = false;
+  WickCanonicalOutputSpec<rank> spec_{};
+  std::array<std::size_t, rank> in_to_out_{}, out_to_in_{}, out_shape_{};
+  std::array<IndexSpace, rank> out_domains_{};
+  std::size_t canonical_size_ = 0;
+  std::size_t split_group_ = 0, n_bra_ = 1, n_ket_ = 1;
+  std::size_t bra_axis_count_ = 0, ket_axis_count_ = 0;
+  EinsumExecutionPolicy execution_{};
+  std::pmr::vector<std::uint16_t> bra_coords_, ket_coords_;
+  std::pmr::vector<std::ptrdiff_t> bra_dense_off_, ket_dense_off_;
 };
 
 }  // namespace autoqc

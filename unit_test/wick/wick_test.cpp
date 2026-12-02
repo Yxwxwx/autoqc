@@ -1150,4 +1150,237 @@ TEST(WickTest, W2OperandCacheEpochsAndOuterParallelism) {
   EXPECT_EQ(budget.Stats().live_bytes, 0);
 }
 
+// C_{pq} = X_{pq} - X_{qp} (non-symmetric X -> antisymmetric full sum).
+struct TestW3AntisymDiffData {
+  static constexpr std::size_t kLeaves = 1, kSlots = 3, kRank = 2, kAxes = 2;
+  static constexpr std::array<std::pair<std::size_t, std::size_t>, kSlots>
+      lifetimes{{{0, 2}, {0, 2}, {0, 2}}};
+  static constexpr std::array<bool, kSlots> retained{true, true, true};
+  static constexpr std::array<WickContractionSlot<kRank>, kSlots> slots{{
+      WickContractionSlot<kRank>{2, {{{0, 0}, {0, 1}}}},
+      WickContractionSlot<kRank>{0, {{}}},
+      WickContractionSlot<kRank>{2, {{{0, 0}, {0, 1}}}},
+  }};
+  static constexpr std::array<std::size_t, 1> outputs{2};
+  static constexpr std::array<std::size_t, 0> zero_outputs{};
+  static constexpr std::array<WickContractionStep<kAxes>, 2> steps{{
+      WickContractionStep<kAxes>{{0, 1}, {2, 0}, {false, false}, 2, 2,
+                                 {0, 1}, {0, 1}, 1.0, 0.0, true},
+      WickContractionStep<kAxes>{{0, 1}, {2, 0}, {false, false}, 2, 2,
+                                 {0, 1}, {1, 0}, -1.0, 0.0, false},
+  }};
+};
+
+// Packed({4,4}) * TrustedDense({2,2}) -> single-writer intermediate (slot 3)
+// -> bijective unary transpose -> canonical root output (slot 4).
+struct TestW3PackedIntermData {
+  static constexpr std::size_t kLeaves = 2, kSlots = 5, kRank = 8, kAxes = 12;
+  static constexpr std::array<std::pair<std::size_t, std::size_t>, kSlots>
+      lifetimes{{{0, 2}, {0, 2}, {0, 2}, {0, 2}, {1, 2}}};
+  static constexpr std::array<bool, kSlots> retained{true, true, true, false,
+                                                     true};
+  static constexpr std::array<WickContractionSlot<kRank>, kSlots> slots{{
+      WickContractionSlot<kRank>{
+          8, {{{0, 0}, {0, 1}, {0, 2}, {0, 3}, {0, 4}, {0, 5}, {0, 6}, {0, 7}}}},
+      WickContractionSlot<kRank>{4, {{{1, 0}, {1, 1}, {1, 2}, {1, 3}}}},
+      WickContractionSlot<kRank>{0, {{}}},
+      WickContractionSlot<kRank>{4, {{{0, 0}, {0, 1}, {0, 4}, {0, 5}}}},
+      WickContractionSlot<kRank>{4, {{{0, 0}, {0, 1}, {0, 4}, {0, 5}}}},
+  }};
+  static constexpr std::array<std::size_t, 1> outputs{4};
+  static constexpr std::array<std::size_t, 0> zero_outputs{};
+  static constexpr std::array<WickContractionStep<kAxes>, 2> steps{{
+      WickContractionStep<kAxes>{{0, 1},
+                                 {8, 4},
+                                 {false, false},
+                                 3,
+                                 4,
+                                 {0, 1, 2, 3, 4, 5, 6, 7, 2, 3, 6, 7},
+                                 {1, 0, 4, 5, 0, 0, 0, 0, 0, 0, 0, 0},
+                                 1.0,
+                                 0.0,
+                                 true},
+      WickContractionStep<kAxes>{{3, 2},
+                                 {4, 0},
+                                 {false, false},
+                                 4,
+                                 4,
+                                 {0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0},
+                                 {2, 3, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+                                 -0.5,
+                                 0.25,
+                                 true},
+  }};
+};
+
+TEST(WickTest, W3CanonicalOutputsAndPackedIntermediates) {
+  BudgetAllocator budget(SystemAllocator(), 64UZ << 20);
+  const auto alloc = budget.GetAllocator();
+
+  // 1. Non-symmetric term subtraction C_{pq} = X_{pq} - X_{qp} at canonical p<q
+  {
+    constexpr std::size_t n = 6;
+    const IndexSpace dom{.identity = 31, .extent = n};
+    const std::array doms2{dom, dom};
+    const std::array<std::size_t, 2> sh2{n, n};
+    const std::array<std::ptrdiff_t, 2> st2{as<std::ptrdiff_t>(n), 1};
+    auto x_buf = AllocateSolverBuffer<double>(alloc, n * n);
+    for (std::size_t p = 0; p < n; ++p) {
+      for (std::size_t q = 0; q < n; ++q) {
+        // Deliberately non-symmetric X.
+        x_buf.Span()[p * n + q] =
+            0.3 * as<double>(p) + 1.1 * as<double>(q * q) - 0.17 * as<double>(p * q);
+      }
+    }
+    using WS = WickContractionWorkspace<double, TestW3AntisymDiffData>;
+    const std::array<WS::Binding, 1> leaves{
+        WS::Binding::Dense(NDArray<const double>(x_buf.Span(), sh2, st2), doms2)};
+    const std::array<WS::CanonicalSpec, 1> cspecs{
+        WS::CanonicalSpec::FromGroups({2})};
+    const auto vals_n = WS::ValueElements(leaves, cspecs);
+    EXPECT_LT(vals_n, WS::ValueElements(leaves));
+    auto vals = AllocateSolverBuffer<double>(alloc, vals_n);
+    WS ws(alloc, leaves, vals.Span(), 4UZ << 20,
+          WickExecutionPolicy{.einsum = {4, EinsumThreading::kAuto}}, cspecs);
+    EXPECT_TRUE(ws.IsCanonicalOutput(0));
+    auto scr = AllocateSolverBuffer<double>(alloc, std::max<std::size_t>(1, ws.WorkspaceElements()));
+    ws.Execute(scr.Span().first(ws.WorkspaceElements()));
+    const auto out = ws.CanonicalOutput(0);
+    ASSERT_EQ(out.size(), WickCombinationCount(n, 2));
+    std::size_t idx = 0;
+    for (std::size_t p = 0; p < n; ++p) {
+      for (std::size_t q = p + 1; q < n; ++q, ++idx) {
+        const double ref = x_buf.Span()[p * n + q] - x_buf.Span()[q * n + p];
+        EXPECT_NEAR(out[idx], ref, 1e-12);
+      }
+    }
+  }
+
+  // 2. Binary contraction into canonical {2} output splitting across A and B.
+  {
+    constexpr std::size_t n = 5;
+    const IndexSpace dom{.identity = 32, .extent = n};
+    const std::array doms2{dom, dom};
+    const std::array<std::size_t, 2> sh2{n, n};
+    const std::array<std::ptrdiff_t, 2> st2{as<std::ptrdiff_t>(n), 1};
+    auto a_buf = AllocateSolverBuffer<double>(alloc, n * n);
+    auto b_buf = AllocateSolverBuffer<double>(alloc, n * n);
+    for (std::size_t i = 0; i < n * n; ++i) {
+      a_buf.Span()[i] = 0.2 * as<double>((i * 7 + 1) % 13) - 0.5;
+      b_buf.Span()[i] = -0.15 * as<double>((i * 5 + 3) % 11) + 0.4;
+    }
+    using WS = WickContractionWorkspace<double, TestMatMulWickData>;
+    const std::array<WS::Binding, 2> leaves{
+        WS::Binding::Dense(NDArray<const double>(a_buf.Span(), sh2, st2), doms2),
+        WS::Binding::Dense(NDArray<const double>(b_buf.Span(), sh2, st2), doms2)};
+    const std::array<WS::CanonicalSpec, 1> cspecs{
+        WS::CanonicalSpec::FromGroups({2})};
+    auto vals = AllocateSolverBuffer<double>(alloc, WS::ValueElements(leaves, cspecs));
+    WS ws(alloc, leaves, vals.Span(), 4UZ << 20,
+          WickExecutionPolicy{.einsum = {4, EinsumThreading::kAuto}}, cspecs);
+    auto scr = AllocateSolverBuffer<double>(alloc, std::max<std::size_t>(1, ws.WorkspaceElements()));
+    ws.Execute(scr.Span().first(ws.WorkspaceElements()));
+    const auto out = ws.CanonicalOutput(0);
+    ASSERT_EQ(out.size(), WickCombinationCount(n, 2));
+    std::size_t idx = 0;
+    for (std::size_t p = 0; p < n; ++p) {
+      for (std::size_t q = p + 1; q < n; ++q, ++idx) {
+        double ref = 0.0;
+        for (std::size_t k = 0; k < n; ++k) {
+          ref += a_buf.Span()[p * n + k] * b_buf.Span()[k * n + q];
+        }
+        EXPECT_NEAR(out[idx], ref, 1e-12);
+      }
+    }
+  }
+
+  // 3. Single-writer packed intermediate (with reversed axis order {1,0,4,5}!)
+  //    + canonical unary transpose -> canonical root {2,2}, compared to dense.
+  {
+    using C = std::complex<double>;
+    constexpr std::size_t n = 6;
+    const auto c4 = WickCombinationCount(n, 4);
+    const auto c2 = WickCombinationCount(n, 2);
+    const IndexSpace dom{.identity = 33, .extent = n};
+    const std::array doms8{dom, dom, dom, dom, dom, dom, dom, dom};
+    const std::array doms4{dom, dom, dom, dom};
+    const std::array<std::size_t, 2> psh{c4, c4};
+    const std::array<std::ptrdiff_t, 2> pst{as<std::ptrdiff_t>(c4), 1};
+    const std::array<std::size_t, 4> dsh4{n, n, n, n};
+    const std::array<std::ptrdiff_t, 4> dst4{
+        as<std::ptrdiff_t>(n * n * n), as<std::ptrdiff_t>(n * n),
+        as<std::ptrdiff_t>(n), 1};
+    auto a_buf = AllocateSolverBuffer<C>(alloc, c4 * c4);
+    auto b_buf = AllocateSolverBuffer<C>(alloc, n * n * n * n);
+    for (std::size_t i = 0; i < c4 * c4; ++i) {
+      a_buf.Span()[i] = {0.06 * as<double>((i * 11 + 3) % 19) - 0.4,
+                         -0.05 * as<double>((i * 7 + 1) % 13) + 0.25};
+    }
+    for (std::size_t p = 0; p < n; ++p) {
+      for (std::size_t q = 0; q < n; ++q) {
+        for (std::size_t r = 0; r < n; ++r) {
+          for (std::size_t s = 0; s < n; ++s) {
+            C val{};
+            if (p != q && r != s) {
+              const auto p0 = std::min(p, q), p1 = std::max(p, q);
+              const auto r0 = std::min(r, s), r1 = std::max(r, s);
+              const double sg = ((p < q) == (r < s)) ? 1.0 : -1.0;
+              val = {sg * (0.11 * as<double>(p0 + 2 * p1 + r0 + 3 * r1)),
+                     sg * (-0.07 * (as<double>(p1) + as<double>(r0) - as<double>(r1)))};
+            }
+            b_buf.Span()[((p * n + q) * n + r) * n + s] = val;
+          }
+        }
+      }
+    }
+
+    using WS = WickContractionWorkspace<C, TestW3PackedIntermData>;
+    const std::array<std::size_t, 2> g44{4, 4}, g22{2, 2};
+    const std::array<WS::Binding, 2> leaves{
+        WS::Binding::Packed(NDArray<const C>(a_buf.Span(), psh, pst), doms8, g44),
+        WS::Binding::TrustedDense(NDArray<const C>(b_buf.Span(), dsh4, dst4),
+                                  doms4, g22)};
+    const std::array<WS::CanonicalSpec, 1> cspecs{
+        WS::CanonicalSpec::FromGroups({2, 2})};
+
+    // Dense reference workspace.
+    const auto dense_ve = WS::ValueElements(leaves, {}, 0);
+    auto vals_ref = AllocateSolverBuffer<C>(alloc, dense_ve);
+    WS ws_ref(alloc, leaves, vals_ref.Span(), 4UZ << 20,
+              WickExecutionPolicy{.einsum = {4, EinsumThreading::kAuto},
+                                  .min_pack_intermediate_elems = 0});
+    auto scr_ref = AllocateSolverBuffer<C>(alloc, ws_ref.WorkspaceElements());
+    ws_ref.Execute(scr_ref.Span());
+    const auto ref_out = ws_ref.Output(0);
+
+    // Canonical + packed intermediate workspace (min_pack_intermediate_elems = 1).
+    const auto canon_ve = WS::ValueElements(leaves, cspecs, 1);
+    EXPECT_LT(canon_ve, dense_ve / 3);  // both slot 3 & slot 4 shrink ~5.7x!
+    auto vals_c = AllocateSolverBuffer<C>(alloc, canon_ve);
+    WS ws_c(alloc, leaves, vals_c.Span(), 4UZ << 20,
+            WickExecutionPolicy{.einsum = {4, EinsumThreading::kAuto},
+                                .min_pack_intermediate_elems = 1},
+            cspecs);
+    auto scr_c = AllocateSolverBuffer<C>(alloc, ws_c.WorkspaceElements());
+    ws_c.Execute(scr_c.Span());
+    const auto c_out = ws_c.CanonicalOutput(0);
+    ASSERT_EQ(c_out.size(), c2 * c2);
+
+    std::size_t idx = 0;
+    for (std::size_t i0 = 0; i0 < n; ++i0) {
+      for (std::size_t i1 = i0 + 1; i1 < n; ++i1) {
+        for (std::size_t i2 = 0; i2 < n; ++i2) {
+          for (std::size_t i3 = i2 + 1; i3 < n; ++i3, ++idx) {
+            const auto flat = ((i0 * n + i1) * n + i2) * n + i3;
+            const auto rv = ref_out.Read(ref_out.LinearOffset(flat));
+            EXPECT_NEAR(std::abs(c_out[idx] - rv), 0.0, 1e-11);
+          }
+        }
+      }
+    }
+  }
+
+  EXPECT_EQ(budget.Stats().live_bytes, 0);
+}
+
 }  // namespace autoqc

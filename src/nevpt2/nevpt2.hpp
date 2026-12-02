@@ -2516,6 +2516,12 @@ NEVPT2Result<T> RunFICOrMSFICNEVPT2OutOfCore(
         ICMRProgramRunner<T, MetricData> metric_runner;
         ICMRProgramRunner<T, DyallData> dyall_runner;
         ICMRProgramRunner<T, RHSData> rhs_runner;
+        constexpr auto kMetricCanon =
+            ICActiveCanonicalOutputSpecs<T, MetricData, MetricMeta>();
+        constexpr auto kDyallCanon =
+            ICActiveCanonicalOutputSpecs<T, DyallData, DyallMeta>();
+        const WickExecutionPolicy ooc_wpol{
+            .einsum = {DefaultThreadLimit(), EinsumThreading::kAuto}};
 
         auto run_pair = [&](std::size_t b, std::size_t k,
                             const ICReferenceRDM<T>& rdm, bool rdm_adj,
@@ -2539,7 +2545,7 @@ NEVPT2Result<T> RunFICOrMSFICNEVPT2OutOfCore(
                   res.profile.assemble_seconds += t_asm.Elapsed().wall;
                 },
                 rdm_adj, &res.profile.wick_plan_seconds,
-                &res.profile.wick_exec_seconds);
+                &res.profile.wick_exec_seconds, ooc_wpol, 0, kMetricCanon);
             res.profile.wick_metric_seconds += t_prog.Elapsed().wall;
           }
           if (do_dyall) {
@@ -2561,7 +2567,7 @@ NEVPT2Result<T> RunFICOrMSFICNEVPT2OutOfCore(
                   res.profile.assemble_seconds += t_asm.Elapsed().wall;
                 },
                 rdm_adj, &res.profile.wick_plan_seconds,
-                &res.profile.wick_exec_seconds);
+                &res.profile.wick_exec_seconds, ooc_wpol, 0, kDyallCanon);
             res.profile.wick_dyall_seconds += t_prog.Elapsed().wall;
           }
           if (do_rhs) {

@@ -56,6 +56,7 @@ class WickContractionWorkspace {
  public:
   using Input = NDArray<const T>;
   using Binding = WickContractionInput<T, Data::kRank>;
+  using CanonicalSpec = WickCanonicalOutputSpec<Data::kRank>;
   static std::size_t ShadowElements(std::span<const Input> inputs) {
     CheckLeaves(inputs);
     std::size_t count = 0;
@@ -68,13 +69,22 @@ class WickContractionWorkspace {
   static auto ValueLayout(
       std::span<const Input> inputs,
       WickContractionMode mode = WickContractionMode::kValue) {
-    return LayoutFor(inputs, mode);
+    return LayoutFor(inputs, mode, {}, 0);
   }
-  static auto ValueLayout(std::span<const Binding> inputs) {
-    return LayoutFor(inputs, WickContractionMode::kValue);
+  static auto ValueLayout(
+      std::span<const Binding> inputs,
+      std::span<const CanonicalSpec> canonical_outputs = {},
+      std::size_t min_pack_intermediate_elems = 65536) {
+    return LayoutFor(inputs, WickContractionMode::kValue, canonical_outputs,
+                     min_pack_intermediate_elems);
   }
-  static std::size_t ValueElements(std::span<const Binding> inputs) {
-    return ValueLayout(inputs).Bytes() / sizeof(T);
+  static std::size_t ValueElements(
+      std::span<const Binding> inputs,
+      std::span<const CanonicalSpec> canonical_outputs = {},
+      std::size_t min_pack_intermediate_elems = 65536) {
+    return ValueLayout(inputs, canonical_outputs, min_pack_intermediate_elems)
+               .Bytes() /
+           sizeof(T);
   }
   static std::size_t ValueElements(
       std::span<const Input> inputs,
@@ -93,7 +103,7 @@ class WickContractionWorkspace {
         metadata_(allocator, 64UZ * 1024) {
     ArrayRequire(sample_layout <= WickSampleLayout::kJointExchange,
                  ArrayErrorCode::kLayout);
-    Initialize(inputs, workspace_limit, execution);
+    Initialize(inputs, workspace_limit, execution, {});
   }
   // Non-affine sources currently provide primal values only. Derivative APIs
   // retain their original affine input and storage-adjoint contracts.
@@ -101,10 +111,12 @@ class WickContractionWorkspace {
                            std::span<T> values, std::size_t workspace_limit,
                            EinsumExecutionPolicy execution = {})
       : WickContractionWorkspace(allocator, inputs, values, workspace_limit,
-                                 WickExecutionPolicy{.einsum = execution}) {}
-  WickContractionWorkspace(Allocator allocator, std::span<const Binding> inputs,
-                           std::span<T> values, std::size_t workspace_limit,
-                           WickExecutionPolicy policy)
+                                 WickExecutionPolicy{.einsum = execution}, {}) {
+  }
+  WickContractionWorkspace(
+      Allocator allocator, std::span<const Binding> inputs, std::span<T> values,
+      std::size_t workspace_limit, WickExecutionPolicy policy,
+      std::span<const CanonicalSpec> canonical_outputs = {})
       : values_(values),
         retained_(Retained(WickContractionMode::kValue)),
         mode_(WickContractionMode::kValue),
@@ -114,7 +126,8 @@ class WickContractionWorkspace {
     packed_.emplace(metadata_.GetAllocator(), allocator);
     packed_->bindings.resize(Data::kSlots);
     packed_->panels.resize(Data::steps.size());
-    Initialize(inputs, workspace_limit, policy.einsum);
+    packed_->canon_unary.resize(Data::steps.size());
+    Initialize(inputs, workspace_limit, policy.einsum, canonical_outputs);
   }
   WickContractionWorkspace(const WickContractionWorkspace&) = delete;
   WickContractionWorkspace& operator=(const WickContractionWorkspace&) = delete;
@@ -127,6 +140,18 @@ class WickContractionWorkspace {
   }
   bool IsLeafExpanded(std::size_t leaf) const noexcept {
     return packed_ && leaf < Data::kLeaves && packed_->expanded_leaf[leaf];
+  }
+  bool IsCanonicalOutput(std::size_t output) const noexcept {
+    return output < Data::outputs.size() &&
+           canonical_root_[Data::outputs[output]];
+  }
+  std::span<const T> CanonicalOutput(std::size_t output) const {
+    ArrayRequire(output < Data::outputs.size(), ArrayErrorCode::kBounds);
+    const auto slot = Data::outputs[output];
+    ArrayRequire(canonical_root_[slot] && retained_[slot] &&
+                     state_ == WickContractionState::kReady,
+                 ArrayErrorCode::kLayout);
+    return values_.subspan(offsets_[slot], canonical_sizes_[slot]);
   }
   void MarkLeafModified(std::size_t leaf) noexcept {
     if (packed_ && leaf < Data::kLeaves) {
@@ -141,6 +166,7 @@ class WickContractionWorkspace {
   Input Slot(std::size_t slot) const {
     constexpr auto needed = DerivativeValues();
     ArrayRequire(slot < Data::kSlots && retained_[slot] &&
+                     !canonical_root_[slot] && !packed_interm_[slot] &&
                      (state_ != WickContractionState::kSamplesReady ||
                       Root(slot) == Data::outputs.size()) &&
                      (state_ != WickContractionState::kDerivativeReady ||
@@ -450,11 +476,150 @@ class WickContractionWorkspace {
   }
 
  private:
+  struct SlotAnalysis {
+    std::array<std::size_t, Data::kSlots> counts{};
+    std::array<bool, Data::kSlots> is_canon{};
+    std::array<CanonicalSpec, Data::kSlots> canon_specs{};
+    std::array<bool, Data::kSlots> is_packed_interm{};
+    std::array<std::size_t, Data::kSlots> packed_gcnt{};
+    std::array<std::array<std::size_t, Data::kRank>, Data::kSlots>
+        packed_groups{}, packed_shape{};
+  };
+  static bool IsBijectiveUnaryStep(std::size_t step) noexcept {
+    const auto& spec = Data::steps[step];
+    if (PortCount(step) != 1 || spec.ranks[0] != spec.output_rank ||
+        spec.output_rank == 0) {
+      return false;
+    }
+    for (std::size_t axis = 0; axis < spec.output_rank; ++axis) {
+      std::size_t matches = 0;
+      for (std::size_t at = 0; at < spec.output_rank; ++at) {
+        matches += (spec.labels[axis] == spec.free_labels[at]);
+        if (at != axis && spec.labels[axis] == spec.labels[at]) {
+          return false;
+        }
+      }
+      if (matches != 1) {
+        return false;
+      }
+    }
+    return true;
+  }
   template <class Leaf>
-  static auto LayoutFor(std::span<const Leaf> inputs,
-                        WickContractionMode mode) {
+  static SlotAnalysis AnalyzeSlots(
+      std::span<const Leaf> inputs,
+      std::span<const CanonicalSpec> canonical_outputs,
+      std::size_t min_pack_intermediate_elems) {
+    SlotAnalysis info{};
+    std::array<std::array<std::size_t, Data::kRank>, Data::kSlots> full_sh{};
+    for (std::size_t slot = 0; slot < Data::kSlots; ++slot) {
+      std::size_t count = 1;
+      for (std::size_t axis = 0; axis < Data::slots[slot].arity; ++axis) {
+        const auto [leaf, at] = Data::slots[slot].witnesses[axis];
+        full_sh[slot][axis] = inputs[leaf].shape()[at];
+        count = ArrayMultiply(count, full_sh[slot][axis]);
+      }
+      info.counts[slot] = count;
+    }
+    if constexpr (std::is_same_v<Leaf, Binding>) {
+      ArrayRequire(canonical_outputs.empty() ||
+                       canonical_outputs.size() == Data::outputs.size(),
+                   ArrayErrorCode::kShape);
+      for (std::size_t r = 0; r < canonical_outputs.size(); ++r) {
+        if (!canonical_outputs[r].IsCanonical()) {
+          continue;
+        }
+        const auto slot = Data::outputs[r];
+        ArrayRequire(slot > Data::kLeaves && Root(slot) == r,
+                     ArrayErrorCode::kLayout);
+        // Ensure no step reads from a canonical root output slot.
+        bool read_by_step = false;
+        for (std::size_t step = 0; step < Data::steps.size(); ++step) {
+          const auto& sp = Data::steps[step];
+          if (sp.inputs[0] == slot ||
+              (PortCount(step) == 2 && sp.inputs[1] == slot)) {
+            read_by_step = true;
+            break;
+          }
+        }
+        ArrayRequire(!read_by_step, ArrayErrorCode::kLayout);
+        info.is_canon[slot] = true;
+        info.canon_specs[slot] = canonical_outputs[r];
+        info.counts[slot] = canonical_outputs[r].ElementCount(
+            std::span(full_sh[slot]).first(Data::slots[slot].arity));
+      }
+      if (min_pack_intermediate_elems > 0) {
+        std::array<std::size_t, Data::kSlots> writers{}, first_w{};
+        std::array<bool, Data::kSlots> all_cons_canon_unary{};
+        all_cons_canon_unary.fill(true);
+        std::array<bool, Data::kSlots> has_consumer{};
+        for (std::size_t step = 0; step < Data::steps.size(); ++step) {
+          const auto& sp = Data::steps[step];
+          if (writers[sp.output] == 0) {
+            first_w[sp.output] = step;
+          }
+          ++writers[sp.output];
+          const bool ok_u =
+              IsBijectiveUnaryStep(step) && info.is_canon[sp.output];
+          for (std::size_t p = 0; p < PortCount(step); ++p) {
+            const auto in_s = sp.inputs[p];
+            has_consumer[in_s] = true;
+            if (!ok_u) {
+              all_cons_canon_unary[in_s] = false;
+            }
+          }
+        }
+        for (std::size_t slot = Data::kLeaves + 1; slot < Data::kSlots;
+             ++slot) {
+          if (Root(slot) != Data::outputs.size() || writers[slot] != 1 ||
+              !has_consumer[slot] || !all_cons_canon_unary[slot] ||
+              info.counts[slot] < min_pack_intermediate_elems) {
+            continue;
+          }
+          const auto prod = first_w[slot];
+          const auto& sp = Data::steps[prod];
+          if (!sp.first || sp.inputs[0] >= Data::kLeaves ||
+              (PortCount(prod) == 2 && sp.inputs[1] >= Data::kLeaves)) {
+            continue;
+          }
+          const auto& a = inputs[sp.inputs[0]];
+          const auto& b =
+              (PortCount(prod) == 2) ? inputs[sp.inputs[1]] : Binding{};
+          const bool uses_panels =
+              a.IsPacked() || (PortCount(prod) == 2 && b.IsPacked()) ||
+              (PortCount(prod) == 2 &&
+               WickContractionPanels<T, Data::kRank>::
+                   HasSharedContractedReduction(sp, a, b));
+          if (!uses_panels) {
+            continue;
+          }
+          WickContractionPanels<T, Data::kRank> probe(
+              sp, a, b, PortCount(prod), 64UZ << 20, EinsumExecutionPolicy{});
+          std::array<std::size_t, Data::kRank> pg{}, ps{};
+          std::size_t pgc = 0;
+          if (probe.TryEnablePackedOutput(pg, pgc, ps)) {
+            const auto pcount = ArrayProduct(std::span(ps).first(pgc));
+            if (pcount < info.counts[slot]) {
+              info.is_packed_interm[slot] = true;
+              info.packed_gcnt[slot] = pgc;
+              info.packed_groups[slot] = pg;
+              info.packed_shape[slot] = ps;
+              info.counts[slot] = pcount;
+            }
+          }
+        }
+      }
+    }
+    return info;
+  }
+  template <class Leaf>
+  static auto LayoutFor(std::span<const Leaf> inputs, WickContractionMode mode,
+                        std::span<const CanonicalSpec> canonical_outputs = {},
+                        std::size_t min_pack_intermediate_elems = 0) {
     static_assert(ModuleMemoryElement<T>);
     CheckLeaves(inputs);
+    const auto info =
+        AnalyzeSlots(inputs, canonical_outputs, min_pack_intermediate_elems);
     const auto retained = Retained(mode);
     std::size_t end = 0;
     for (const auto& life : Data::lifetimes) {
@@ -462,25 +627,25 @@ class WickContractionWorkspace {
     }
     std::array<ModuleMemorySlot, Data::kSlots> requests{};
     for (std::size_t slot = 0; slot < Data::kSlots; ++slot) {
-      std::size_t count = 1;
-      for (std::size_t axis = 0; axis < Data::slots[slot].arity; ++axis) {
-        const auto [leaf, at] = Data::slots[slot].witnesses[axis];
-        count = ArrayMultiply(count, inputs[leaf].shape()[at]);
-      }
       auto [first, last] = Data::lifetimes[slot];
       if (retained[slot]) {
         last = end;
       }
-      requests[slot] =
-          ModuleMemorySlot::For<T>(slot < Data::kLeaves ? 0 : count, first,
-                                   last, MemoryPurpose::kPhase, alignof(T));
+      requests[slot] = ModuleMemorySlot::For<T>(
+          slot < Data::kLeaves ? 0 : info.counts[slot], first, last,
+          MemoryPurpose::kPhase, alignof(T));
     }
     return ModuleMemoryPlan<Data::kSlots>::Prepare(requests);
   }
   template <class Leaf>
   void Initialize(std::span<const Leaf> inputs, std::size_t workspace_limit,
-                  EinsumExecutionPolicy execution) {
-    const auto layout = LayoutFor(inputs, mode_);
+                  EinsumExecutionPolicy execution,
+                  std::span<const CanonicalSpec> canonical_outputs) {
+    const std::size_t min_pack = std::is_same_v<Leaf, Binding>
+                                     ? policy_.min_pack_intermediate_elems
+                                     : 0UZ;
+    const auto info = AnalyzeSlots(inputs, canonical_outputs, min_pack);
+    const auto layout = LayoutFor(inputs, mode_, canonical_outputs, min_pack);
     ArrayRequire(values_.size() == layout.Bytes() / sizeof(T),
                  ArrayErrorCode::kWorkspace);
     for (const auto input : inputs) {
@@ -489,8 +654,11 @@ class WickContractionWorkspace {
                                        input.Storage().size_bytes()),
                    ArrayErrorCode::kAliasing);
     }
+    canonical_root_ = info.is_canon;
+    packed_interm_ = info.is_packed_interm;
     for (std::size_t slot = 0; slot < Data::kSlots; ++slot) {
       const auto arity = Data::slots[slot].arity;
+      payload_ranks_[slot] = arity;
       std::size_t size = 1;
       for (std::size_t axis = arity; axis-- > 0;) {
         const auto [leaf, at] = Data::slots[slot].witnesses[axis];
@@ -521,8 +689,29 @@ class WickContractionWorkspace {
                              source.Origin(), source.IsConjugated());
       } else {
         offsets_[slot] = layout.Layout().offsets[slot] / sizeof(T);
-        bound_[slot].emplace(values_.subspan(offsets_[slot], size), Shape(slot),
-                             Strides(slot));
+        if (info.is_canon[slot]) {
+          canonical_sizes_[slot] = info.counts[slot];
+          payload_ranks_[slot] = 1;
+          shapes_[slot][0] = info.counts[slot];
+          strides_[slot][0] = 1;
+          bound_[slot].emplace(
+              values_.subspan(offsets_[slot], info.counts[slot]), Shape(slot),
+              Strides(slot));
+        } else if (info.is_packed_interm[slot]) {
+          const auto gcnt = info.packed_gcnt[slot];
+          payload_ranks_[slot] = gcnt;
+          std::size_t st = 1;
+          for (std::size_t g = gcnt; g-- > 0;) {
+            shapes_[slot][g] = info.packed_shape[slot][g];
+            strides_[slot][g] = as<std::ptrdiff_t>(st);
+            st = ArrayMultiply(st, shapes_[slot][g]);
+          }
+          bound_[slot].emplace(values_.subspan(offsets_[slot], st), Shape(slot),
+                               Strides(slot));
+        } else {
+          bound_[slot].emplace(values_.subspan(offsets_[slot], size),
+                               Shape(slot), Strides(slot));
+        }
       }
     }
     // Bounded cross-step dense expansion for repeatedly-read pair-packed
@@ -610,15 +799,54 @@ class WickContractionWorkspace {
             PortCount(step) == 2 && b.IsPacked() &&
             !(spec.inputs[1] < Data::kLeaves &&
               packed_->expanded_leaf[spec.inputs[1]]);
+        if (info.is_canon[spec.output]) {
+          if (IsBijectiveUnaryStep(step)) {
+            const auto in_bnd =
+                (spec.inputs[0] < Data::kLeaves &&
+                 packed_->expanded_leaf[spec.inputs[0]])
+                    ? Binding::Dense(View(spec.inputs[0]), a.Domains())
+                    : a;
+            std::pmr::polymorphic_allocator<
+                WickCanonicalUnaryKernel<T, Data::kRank>>
+                uowner(&packed_->resource);
+            packed_->canon_unary[step] =
+                uowner.template new_object<
+                    WickCanonicalUnaryKernel<T, Data::kRank>>(
+                    spec, in_bnd, info.canon_specs[spec.output], execution,
+                    &packed_->resource);
+            continue;
+          }
+          WickContractionPanels<T, Data::kRank> panel(
+              spec, a, b, PortCount(step), workspace_limit, execution);
+          panel.SetCanonicalOutput(info.canon_specs[spec.output]);
+          std::pmr::polymorphic_allocator<WickContractionPanels<T, Data::kRank>>
+              owner(&packed_->resource);
+          packed_->panels[step] =
+              owner.template new_object<WickContractionPanels<T, Data::kRank>>(
+                  std::move(panel));
+          scratch_ =
+              std::max(scratch_, packed_->panels[step]->WorkspaceElements());
+          continue;
+        }
         const bool use_panels =
-            a_packed || b_packed ||
+            info.is_packed_interm[spec.output] || a_packed || b_packed ||
             (PortCount(step) == 2 &&
              WickContractionPanels<T, Data::kRank>::HasSharedContractedReduction(
                  spec, a, b));
         if (use_panels) {
           WickContractionPanels<T, Data::kRank> panel(
               spec, a, b, PortCount(step), workspace_limit, execution);
-          bind(panel.OutputDomains());
+          if (info.is_packed_interm[spec.output]) {
+            std::array<std::size_t, Data::kRank> pg{}, ps{};
+            std::size_t pgc = 0;
+            ArrayRequire(panel.TryEnablePackedOutput(pg, pgc, ps),
+                         ArrayErrorCode::kLayout);
+            packed_->bindings[spec.output] = Binding::Packed(
+                View(spec.output), panel.OutputDomains(),
+                std::span(pg).first(pgc));
+          } else {
+            bind(panel.OutputDomains());
+          }
           std::pmr::polymorphic_allocator<WickContractionPanels<T, Data::kRank>>
               owner(&packed_->resource);
           packed_->panels[step] =
@@ -658,9 +886,11 @@ class WickContractionWorkspace {
     }
     if constexpr (std::is_same_v<Leaf, Binding>) {
       auto left = std::min(workspace_limit, 4UZ * 1024 * 1024);
-      for (std::size_t leaf = 0; leaf < Data::kLeaves; ++leaf) {
-        packed_->bindings[leaf].PrepareMaps(packed_->maps, &packed_->resource,
-                                            left);
+      for (std::size_t slot = 0; slot < Data::kSlots; ++slot) {
+        if (packed_->bindings[slot].IsPacked()) {
+          packed_->bindings[slot].PrepareMaps(packed_->maps, &packed_->resource,
+                                              left);
+        }
       }
     }
     sampleable_ = PrepareSamples();
@@ -678,6 +908,7 @@ class WickContractionWorkspace {
       const auto slot = Data::outputs[root];
       const auto arity = Data::slots[slot].arity;
       if (slot <= Data::kLeaves || Root(slot) != root || arity % 2 ||
+          canonical_root_[slot] ||
           (sample_layout_ == WickSampleLayout::kJointExchange && arity > 4)) {
         return false;
       }
@@ -885,6 +1116,9 @@ class WickContractionWorkspace {
     return needed;
   }
   void ValidateStep(std::size_t step, std::span<T> scratch) const {
+    if (packed_ && packed_->canon_unary[step]) {
+      return;
+    }
     if (packed_ && packed_->panels[step]) {
       const auto& spec = Data::steps[step];
       packed_->panels[step]->Validate(packed_->bindings[spec.inputs[0]],
@@ -905,6 +1139,28 @@ class WickContractionWorkspace {
       sp = (step < profile->per_step.size()) ? &profile->per_step[step]
                                              : &local_prof;
       sp->step_index = step;
+    }
+    if (packed_ && packed_->canon_unary[step]) {
+      const auto& spec = Data::steps[step];
+      const double prev_total = sp ? sp->total_seconds : 0.0;
+      const auto in_slot = spec.inputs[0];
+      const auto dst =
+          values_.subspan(offsets_[spec.output], canonical_sizes_[spec.output]);
+      if (in_slot < Data::kLeaves && packed_->expanded_leaf[in_slot]) {
+        const auto in_bnd =
+            Binding::Dense(View(in_slot), packed_->bindings[in_slot].Domains());
+        packed_->canon_unary[step]->Execute(
+            in_bnd, dst, Coefficient(step), spec.first ? T{} : T{1}, sp);
+      } else {
+        packed_->canon_unary[step]->Execute(packed_->bindings[in_slot], dst,
+                                            Coefficient(step),
+                                            spec.first ? T{} : T{1}, sp);
+      }
+      if (profile) {
+        profile->einsum_steps += 1;
+        profile->einsum_total_seconds += (sp->total_seconds - prev_total);
+      }
+      return;
     }
     if (packed_ && packed_->panels[step]) {
       const auto& spec = Data::steps[step];
@@ -1218,10 +1474,10 @@ class WickContractionWorkspace {
     }
   }
   std::span<const std::size_t> Shape(std::size_t slot) const {
-    return std::span(shapes_[slot]).first(Data::slots[slot].arity);
+    return std::span(shapes_[slot]).first(payload_ranks_[slot]);
   }
   std::span<const std::ptrdiff_t> Strides(std::size_t slot) const {
-    return std::span(strides_[slot]).first(Data::slots[slot].arity);
+    return std::span(strides_[slot]).first(payload_ranks_[slot]);
   }
   NDArray<T> Mutable(std::size_t slot) const {
     return NDArray<T>(values_.subspan(offsets_[slot], bound_[slot]->Size()),
@@ -1245,6 +1501,8 @@ class WickContractionWorkspace {
   std::array<std::size_t, Data::outputs.size()> sample_counts_{};
   bool sampleable_ = false;
   std::span<T> values_;
+  std::array<std::size_t, Data::kSlots> payload_ranks_{}, canonical_sizes_{};
+  std::array<bool, Data::kSlots> canonical_root_{}, packed_interm_{};
   std::array<std::array<std::size_t, Data::kRank>, Data::kSlots> shapes_{};
   std::array<std::array<std::ptrdiff_t, Data::kRank>, Data::kSlots> strides_{};
   std::array<std::size_t, Data::kSlots> offsets_{}, shadow_offsets_{};
@@ -1261,7 +1519,8 @@ class WickContractionWorkspace {
           leaf_allocator(leaf_alloc),
           bindings(&resource),
           maps(&resource),
-          panels(&resource) {}
+          panels(&resource),
+          canon_unary(&resource) {}
     PackedState(const PackedState&) = delete;
     PackedState& operator=(const PackedState&) = delete;
     ~PackedState() {
@@ -1272,12 +1531,20 @@ class WickContractionWorkspace {
           owner.delete_object(panel);
         }
       }
+      std::pmr::polymorphic_allocator<WickCanonicalUnaryKernel<T, Data::kRank>>
+          uowner(&resource);
+      for (auto* uk : canon_unary) {
+        if (uk) {
+          uowner.delete_object(uk);
+        }
+      }
     }
     PmrResource resource;
     Allocator leaf_allocator;
     std::pmr::vector<Binding> bindings;
     std::pmr::vector<typename Binding::GroupMap> maps;
     std::pmr::vector<WickContractionPanels<T, Data::kRank>*> panels;
+    std::pmr::vector<WickCanonicalUnaryKernel<T, Data::kRank>*> canon_unary;
     mutable std::array<Buffer<T>, Data::kLeaves> expanded_buffers{};
     std::array<bool, Data::kLeaves> expanded_leaf{};
     mutable std::array<bool, Data::kLeaves> expanded_valid{};

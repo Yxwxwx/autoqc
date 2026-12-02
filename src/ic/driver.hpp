@@ -36,15 +36,17 @@ template <LapackScalar T, class Data>
 class ICMRProgramRunner {
  public:
   template <class Consume>
-  void Run(const ICMOIntegrals<T>& ints, const ICReferenceRDM<T>& rdm,
-           std::span<const NDArray<const T>> amplitudes, Allocator allocator,
-           std::size_t workspace_limit, Consume&& consume,
-           bool rdm_adjoint = false, double* plan_seconds = nullptr,
-           double* exec_seconds = nullptr,
-           WickExecutionPolicy policy =
-               WickExecutionPolicy{
-                   .einsum = {DefaultThreadLimit(), EinsumThreading::kAuto}},
-           std::uint64_t rdm_epoch = 0) {
+  void Run(
+      const ICMOIntegrals<T>& ints, const ICReferenceRDM<T>& rdm,
+      std::span<const NDArray<const T>> amplitudes, Allocator allocator,
+      std::size_t workspace_limit, Consume&& consume, bool rdm_adjoint = false,
+      double* plan_seconds = nullptr, double* exec_seconds = nullptr,
+      WickExecutionPolicy policy =
+          WickExecutionPolicy{
+              .einsum = {DefaultThreadLimit(), EinsumThreading::kAuto}},
+      std::uint64_t rdm_epoch = 0,
+      std::span<const WickCanonicalOutputSpec<Data::kRank>> canonical_outputs =
+          {}) {
     const Timer<> plan_timer;
     std::array<WickContractionInput<T, Data::kRank>, Data::kLeaves> leaves{};
     const auto active_space = ints.SpaceFor(MROrbitalDomain::kActive);
@@ -72,8 +74,8 @@ class ICMRProgramRunner {
     const std::size_t slot_idx = rdm_adjoint ? 1UZ : 0UZ;
     auto& ws = ws_[slot_idx];
     if (!ws.has_value()) {
-      const auto val_elems =
-          WickContractionWorkspace<T, Data>::ValueElements(leaves);
+      const auto val_elems = WickContractionWorkspace<T, Data>::ValueElements(
+          leaves, canonical_outputs, policy.min_pack_intermediate_elems);
       if (shared_values_.Size() == 0) {
         shared_values_ = AllocateSolverBuffer<T>(
             allocator, std::max<std::size_t>(1, val_elems));
@@ -82,7 +84,7 @@ class ICMRProgramRunner {
                      ArrayErrorCode::kWorkspace);
       }
       ws.emplace(allocator, leaves, shared_values_.Span().first(val_elems),
-                 workspace_limit, policy);
+                 workspace_limit, policy, canonical_outputs);
       const auto need_scr = std::max<std::size_t>(1, ws->WorkspaceElements());
       if (shared_scratch_.Size() < need_scr) {
         shared_scratch_ = AllocateSolverBuffer<T>(allocator, need_scr);
@@ -734,6 +736,66 @@ void ICForEachActiveIndex(std::size_t cls, std::size_t n_a, Fn&& fn) {
   }
 }
 
+// Build canonical root-output specifications for active Metric/Dyall/Fock
+// programs matching the exact lexicographic active basis of
+// ICForEachActiveIndex (eliminates redundant dense rank-4/6 output storage and
+// transposes without ever assuming individual-term symmetry).
+template <LapackScalar T, class Data, class Meta>
+constexpr std::array<WickCanonicalOutputSpec<Data::kRank>, Data::outputs.size()>
+ICActiveCanonicalOutputSpecs() {
+  using Spec = WickCanonicalOutputSpec<Data::kRank>;
+  std::array<Spec, Data::outputs.size()> specs{};
+  constexpr bool kSpinor = !std::same_as<T, double>;
+  if constexpr (kSpinor) {
+    for (std::size_t blk = 0; blk < kICSpinorActiveBlockCount; ++blk) {
+      const auto slot = Meta::kOutputIndex[blk];
+      if (slot == Meta::kEmptyOutput) {
+        continue;
+      }
+      const auto& d = kICSpinorActiveBlocks[blk];
+      switch (d.sector) {
+        case ICSector::kAAVV:
+        case ICSector::kCCAA:
+          specs[slot] = Spec::FromGroups({2, 2});
+          break;
+        case ICSector::kAAAV:
+          if (d.bra_comp == 0 && d.ket_comp == 1) {
+            specs[slot] = Spec::FromGroups({1, 1, 2});
+          } else if (d.bra_comp == 1 && d.ket_comp == 0) {
+            specs[slot] = Spec::FromGroups({1, 2, 1});
+          } else if (d.bra_comp == 1 && d.ket_comp == 1) {
+            specs[slot] = Spec::FromGroups({1, 2, 1, 2});
+          }
+          break;
+        case ICSector::kCAAA:
+          if (d.bra_comp == 0 && d.ket_comp == 1) {
+            specs[slot] = Spec::FromGroups({1, 2, 1});
+          } else if (d.bra_comp == 1 && d.ket_comp == 0) {
+            specs[slot] = Spec::FromGroups({2, 1, 1});
+          } else if (d.bra_comp == 1 && d.ket_comp == 1) {
+            specs[slot] = Spec::FromGroups({2, 1, 2, 1});
+          }
+          break;
+        default:
+          break;
+      }
+    }
+  } else {
+    for (std::size_t blk = 0; blk < kICScalarActiveBlockCount; ++blk) {
+      const auto slot = Meta::kOutputIndex[blk];
+      if (slot == Meta::kEmptyOutput) {
+        continue;
+      }
+      const auto& d = kICScalarActiveBlocks[blk];
+      if (d.family == ICScalarFamily::kAAVVMinus ||
+          d.family == ICScalarFamily::kCCAAMinus) {
+        specs[slot] = Spec::FromGroups({2, 2});
+      }
+    }
+  }
+  return specs;
+}
+
 // Assemble one [d_act, d_act] active matrix block for class `cls` from the
 // outputs of an active WickContractionProgram (Metric, Dyall, or ActiveFock).
 template <LapackScalar T, class Meta, class Workspace>
@@ -757,6 +819,35 @@ void ICAssembleActiveMatrixBlock(std::size_t cls, std::size_t n_a,
     }
     return sz;
   };
+  auto comp_canon_size = [&](std::size_t comp) -> std::size_t {
+    if constexpr (kSpinor) {
+      switch (as<ICSector>(cls)) {
+        case ICSector::kCCVV:
+          return 1;
+        case ICSector::kCAVV:
+        case ICSector::kCCAV:
+          return n_a;
+        case ICSector::kAAVV:
+        case ICSector::kCCAA:
+          return WickCombinationCount(n_a, 2);
+        case ICSector::kCAAV:
+          return comp == 0 ? 1 : n_a * n_a;
+        case ICSector::kAAAV:
+        case ICSector::kCAAA:
+          return comp == 0 ? n_a : n_a * WickCombinationCount(n_a, 2);
+        default:
+          return 0;
+      }
+    } else {
+      switch (as<ICScalarFamily>(cls)) {
+        case ICScalarFamily::kAAVVMinus:
+        case ICScalarFamily::kCCAAMinus:
+          return WickCombinationCount(n_a, 2);
+        default:
+          return 0;
+      }
+    }
+  };
 
   // Hoist all <= 3x3 component-pair output views, strides, and contiguity
   // outside the O(d^2) assembly loop.
@@ -764,6 +855,7 @@ void ICAssembleActiveMatrixBlock(std::size_t cls, std::size_t n_a,
   struct BlockView {
     bool active = false;
     bool contig = false;
+    bool canonical = false;
     std::size_t ksz = 0;
     const T* data = nullptr;
     std::optional<NDArray<const T>> view;
@@ -783,11 +875,18 @@ void ICAssembleActiveMatrixBlock(std::size_t cls, std::size_t n_a,
       const auto kc = kICSpinorActiveBlocks[blk].ket_comp;
       auto& bv = bviews[bc][kc];
       bv.active = true;
-      bv.ksz = ket_full_size(blk);
-      bv.view = ws.Output(slot);
-      bv.contig = bv.view->IsContiguous() && !bv.view->IsConjugated();
-      bv.data =
-          bv.contig ? (bv.view->Storage().data() + bv.view->Origin()) : nullptr;
+      if (ws.IsCanonicalOutput(slot)) {
+        bv.canonical = true;
+        bv.contig = true;
+        bv.ksz = comp_canon_size(kc);
+        bv.data = ws.CanonicalOutput(slot).data();
+      } else {
+        bv.ksz = ket_full_size(blk);
+        bv.view = ws.Output(slot);
+        bv.contig = bv.view->IsContiguous() && !bv.view->IsConjugated();
+        bv.data = bv.contig ? (bv.view->Storage().data() + bv.view->Origin())
+                            : nullptr;
+      }
     }
   } else {
     const auto fam = as<ICScalarFamily>(cls);
@@ -803,11 +902,18 @@ void ICAssembleActiveMatrixBlock(std::size_t cls, std::size_t n_a,
       const auto kc = kICScalarActiveBlocks[blk].ket_comp;
       auto& bv = bviews[bc][kc];
       bv.active = true;
-      bv.ksz = ket_full_size(blk);
-      bv.view = ws.Output(slot);
-      bv.contig = bv.view->IsContiguous() && !bv.view->IsConjugated();
-      bv.data =
-          bv.contig ? (bv.view->Storage().data() + bv.view->Origin()) : nullptr;
+      if (ws.IsCanonicalOutput(slot)) {
+        bv.canonical = true;
+        bv.contig = true;
+        bv.ksz = comp_canon_size(kc);
+        bv.data = ws.CanonicalOutput(slot).data();
+      } else {
+        bv.ksz = ket_full_size(blk);
+        bv.view = ws.Output(slot);
+        bv.contig = bv.view->IsContiguous() && !bv.view->IsConjugated();
+        bv.data = bv.contig ? (bv.view->Storage().data() + bv.view->Origin())
+                            : nullptr;
+      }
     }
   }
 
@@ -815,10 +921,13 @@ void ICAssembleActiveMatrixBlock(std::size_t cls, std::size_t n_a,
   if (d <= kFastDim && dst.IsContiguous()) {
     std::array<std::uint8_t, kFastDim> comp_of{};
     std::array<std::size_t, kFastDim> lin_of{};
+    std::array<std::size_t, kFastDim> local_of{};
+    std::array<std::size_t, kMaxComp> comp_counts{};
     ICForEachActiveIndex<T>(
         cls, n_a, [&](std::size_t mu, std::size_t comp, std::size_t lin) {
           comp_of[mu] = as<std::uint8_t>(comp);
           lin_of[mu] = lin;
+          local_of[mu] = comp_counts[comp]++;
         });
     auto* dst_ptr = dst.Storage().data() + dst.Origin();
 #ifdef _OPENMP
@@ -827,32 +936,45 @@ void ICAssembleActiveMatrixBlock(std::size_t cls, std::size_t n_a,
     for (std::size_t mu = 0; mu < d; ++mu) {
       const auto bc = comp_of[mu];
       const auto blin = lin_of[mu];
+      const auto bloc = local_of[mu];
       auto* row = dst_ptr + mu * d;
       for (std::size_t nu = 0; nu < d; ++nu) {
         const auto& bv = bviews[bc][comp_of[nu]];
         if (!bv.active) {
           continue;
         }
-        const auto flat = blin * bv.ksz + lin_of[nu];
-        row[nu] = bv.contig ? bv.data[flat]
-                            : bv.view->Read(bv.view->LinearOffset(flat));
+        if (bv.canonical) {
+          row[nu] = bv.data[bloc * bv.ksz + local_of[nu]];
+        } else {
+          const auto flat = blin * bv.ksz + lin_of[nu];
+          row[nu] = bv.contig ? bv.data[flat]
+                              : bv.view->Read(bv.view->LinearOffset(flat));
+        }
       }
     }
     return;
   }
 
+  std::array<std::size_t, kMaxComp> bcnt{};
   ICForEachActiveIndex<T>(
       cls, n_a, [&](std::size_t mu, std::size_t bc, std::size_t blin) {
+        const auto bloc = bcnt[bc]++;
+        std::array<std::size_t, kMaxComp> kcnt{};
         ICForEachActiveIndex<T>(
             cls, n_a, [&](std::size_t nu, std::size_t kc, std::size_t klin) {
+              const auto kloc = kcnt[kc]++;
               const auto& bv = bviews[bc][kc];
               if (!bv.active) {
                 return;
               }
-              const auto flat = blin * bv.ksz + klin;
-              dst.At({mu, nu}) =
-                  bv.contig ? bv.data[flat]
-                            : bv.view->Read(bv.view->LinearOffset(flat));
+              if (bv.canonical) {
+                dst.At({mu, nu}) = bv.data[bloc * bv.ksz + kloc];
+              } else {
+                const auto flat = blin * bv.ksz + klin;
+                dst.At({mu, nu}) =
+                    bv.contig ? bv.data[flat]
+                              : bv.view->Read(bv.view->LinearOffset(flat));
+              }
             });
       });
 }
@@ -1437,6 +1559,8 @@ struct ICPrepareFlags {
   std::size_t pair_parallel_budget_bytes = 0;
   // Bounded cross-step packed-operand cache per runner (0 = disabled).
   std::size_t operand_cache_bytes = 0;
+  // Enable canonical output execution & single-writer packed intermediates.
+  bool use_canonical_outputs = true;
 };
 
 struct ICPrepareProfile {
@@ -1701,6 +1825,29 @@ ICPreparedBundle<T> ICPrepareBundle(
           ICMRProgramRunner<T, DyallData> dyall_runner;
           ICMRProgramRunner<T, FockData> fock_runner;
           ICMRProgramRunner<T, RHSData> rhs_runner;
+          constexpr auto kMetricCanon =
+              ICActiveCanonicalOutputSpecs<T, MetricData, MetricMeta>();
+          constexpr auto kDyallCanon =
+              ICActiveCanonicalOutputSpecs<T, DyallData, DyallMeta>();
+          constexpr auto kFockCanon =
+              ICActiveCanonicalOutputSpecs<T, FockData, FockMeta>();
+          const auto metric_canon =
+              flags.use_canonical_outputs
+                  ? std::span<const WickCanonicalOutputSpec<MetricData::kRank>>(
+                        kMetricCanon)
+                  : std::span<
+                        const WickCanonicalOutputSpec<MetricData::kRank>>{};
+          const auto dyall_canon =
+              flags.use_canonical_outputs
+                  ? std::span<const WickCanonicalOutputSpec<DyallData::kRank>>(
+                        kDyallCanon)
+                  : std::span<
+                        const WickCanonicalOutputSpec<DyallData::kRank>>{};
+          const auto fock_canon =
+              flags.use_canonical_outputs
+                  ? std::span<const WickCanonicalOutputSpec<FockData::kRank>>(
+                        kFockCanon)
+                  : std::span<const WickCanonicalOutputSpec<FockData::kRank>>{};
           auto& lprof = worker_profs[as<std::size_t>(tid)];
           std::uint64_t rdm_epoch = 1;
 
@@ -1730,7 +1877,7 @@ ICPreparedBundle<T> ICPrepareBundle(
                     lprof.assemble_seconds += t_asm.Elapsed().wall;
                   },
                   rdm_adjoint, &lprof.wick_plan_seconds,
-                  &lprof.wick_exec_seconds, wpol, epoch);
+                  &lprof.wick_exec_seconds, wpol, epoch, metric_canon);
               lprof.wick_metric_seconds += t_prog.Elapsed().wall;
             }
             if (do_dyall) {
@@ -1761,7 +1908,7 @@ ICPreparedBundle<T> ICPrepareBundle(
                     lprof.assemble_seconds += t_asm.Elapsed().wall;
                   },
                   rdm_adjoint, &lprof.wick_plan_seconds,
-                  &lprof.wick_exec_seconds, wpol, epoch);
+                  &lprof.wick_exec_seconds, wpol, epoch, dyall_canon);
               lprof.wick_dyall_seconds += t_prog.Elapsed().wall;
             }
             if (do_fock) {
@@ -1784,7 +1931,7 @@ ICPreparedBundle<T> ICPrepareBundle(
                     lprof.assemble_seconds += t_asm.Elapsed().wall;
                   },
                   rdm_adjoint, &lprof.wick_plan_seconds,
-                  &lprof.wick_exec_seconds, wpol, epoch);
+                  &lprof.wick_exec_seconds, wpol, epoch, fock_canon);
               lprof.wick_fock_seconds += t_prog.Elapsed().wall;
             }
             if (do_rhs) {
