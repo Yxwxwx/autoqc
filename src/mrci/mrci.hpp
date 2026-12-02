@@ -7,6 +7,8 @@
 #include <complex>
 #include <concepts>
 #include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <memory_resource>
 #include <optional>
@@ -14,11 +16,12 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "ic/driver.hpp"
-#include "ic/equations.hpp"
 #include "ic/integrals.hpp"
+#include "ic/iteration.hpp"
 #include "ic/metric.hpp"
 #include "ic/mrcisd_kernels.hpp"
 #include "ic/reference.hpp"
@@ -26,15 +29,20 @@
 #include "mcscf/mcscf.hpp"
 #include "mol/gto_types.hpp"
 #include "mol/mole.hpp"
+#include "mrci/external_integrals.hpp"
 #include "utils/allocator.hpp"
 #include "utils/cast.hpp"
 #include "utils/eigensolver.hpp"
+#include "utils/eigensolver_storage.hpp"
 #include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
+#include "utils/resources.hpp"
 #include "utils/solver.hpp"
+#include "utils/threading.hpp"
 #include "utils/timer.hpp"
 #include "wick/multireference.hpp"
+#include "wick/packed.hpp"
 
 namespace autoqc {
 
@@ -62,6 +70,8 @@ struct MRCIOptions {
   GtoBackend integral_backend = kGtoBackend;
   std::size_t workspace_limit = 512UZ * 1024 * 1024;
   std::size_t eeee_memory_budget = 2UZ * 1024 * 1024 * 1024;  // 2 GiB default
+
+  ICIterationOptions execution{};
 
   void Validate() const {
     ArrayRequire(std::isfinite(residual_tolerance) &&
@@ -94,6 +104,7 @@ struct MRCIResult {
 
   // Molecular entry points retain the allocator until all buffers are freed.
   std::shared_ptr<const MoleOwner> resource_owner;
+  std::shared_ptr<BudgetAllocator<true>> iteration_owner;
   std::size_t n_model = 0;
   std::size_t n_roots = 0;
   std::size_t total_dimension = 0;
@@ -118,7 +129,13 @@ struct MRCIResult {
   double e_plus_q = 0.0;
   double e_plus_qr = 0.0;
   double ref_weight = 1.0;
+  ICIterationProfile profile{};
   double wall_seconds = 0.0;
+
+  bool HasReferenceProjection(std::size_t root) const {
+    ArrayRequire(root < n_roots, ArrayErrorCode::kShape);
+    return ref_weights.Data()[root] > 1e-12;
+  }
 };
 // ============================================================================
 // Matrix-Free Multiroot FIC-MRCISD (+Q) Solver (Scalar & Complex Spinor)
@@ -133,153 +150,207 @@ struct MRCIResult {
 // are exact O(N_ext) diagonal operations!
 
 template <LapackScalar T>
-MRCIResult<T> RunMRCI(const ICMOIntegrals<T>& ints_in,
-                      const ICReference<T>& ref, const MRCIOptions& options,
-                      Allocator allocator,
-                      ExecutionContext* context = nullptr) {
+bool MRCIStreamExternal(std::size_t ne, const MRCIOptions& options,
+                        std::size_t limit) {
+  const auto n2 = ArrayMultiply(ne, ne);
+  const auto bytes = ArrayMultiply(ArrayMultiply(n2, n2), sizeof(T));
+  return options.execution.storage == ICStorage::kOutOfCore ||
+         bytes > options.eeee_memory_budget || bytes > limit / 3;
+}
+
+template <LapackScalar T, class ExternalSource>
+MRCIResult<T> RunMRCIWithSource(const ICMOIntegrals<T>& ints_in,
+                                const ICReference<T>& ref,
+                                const MRCIOptions& options, Allocator allocator,
+                                ExecutionContext* context,
+                                ExternalSource&& publish) {
   const Timer<> timer;
   constexpr bool kSpinor = !std::same_as<T, double>;
   constexpr std::size_t kClasses = ICClassCount<T>();
-  constexpr std::size_t kChannels = ICChannelCount<T>();
   options.Validate();
+  ref.Validate(ints_in);
+  const auto limit =
+      ICCommonCapacity(context, ICIterationLimit(options.execution, context));
+  constexpr auto ext = MROrbitalDomain::kExternal;
+  constexpr auto eeee_slot = ICMOIntegrals<T>::Block2Index(ext, ext, ext, ext);
+  const auto ne = ints_in.dims.n_external;
+  const bool need_eeee = ne >= (kSpinor ? 2UZ : 1UZ);
+  const bool tiled = need_eeee && (MRCIStreamExternal<T>(ne, options, limit) ||
+                                   !ints_in.has_eri[eeee_slot]);
+  MRCIResult<T> res;
+  CollectivePhase(context, [&] {
+    res.profile.memory = ICIterationPreflight<T>(
+        ints_in.dims, ref.n_states,
+        tiled ? ICIntegralDemand::kMRCISDNoEEEE : ICIntegralDemand::kMRCISDFull,
+        ICResolveRDMLayout<T>(options.execution.rdm_layout,
+                              ints_in.dims.n_active),
+        limit, options.execution.storage);
+    res.iteration_owner = std::allocate_shared<BudgetAllocator<true>>(
+        ResourceAllocator<BudgetAllocator<true>>(allocator), allocator, limit);
+  });
+  allocator = res.iteration_owner->GetAllocator();
 
   const auto n_m = ref.n_states;
   const auto na = ints_in.dims.n_active;
-  const auto ne = ints_in.dims.n_external;
   ArrayRequire(n_m > 0 && na == ref.n_active, ArrayErrorCode::kShape);
   const std::size_t n_roots = (options.nroots == 0) ? n_m : options.nroots;
 
-  // Verify EEEE block availability or budget
-  const auto eeee_slot = ICMOIntegrals<T>::Block2Index(
-      MROrbitalDomain::kExternal, MROrbitalDomain::kExternal,
-      MROrbitalDomain::kExternal, MROrbitalDomain::kExternal);
-  const bool need_eeee = (ne >= (kSpinor ? 2UZ : 1UZ));
-  if (need_eeee) {
-    ArrayRequire(ints_in.has_eri[eeee_slot], ArrayErrorCode::kLayout);
-    const std::size_t eeee_bytes =
-        ints_in.eri_blocks[eeee_slot].Size() * sizeof(T);
-    ArrayRequire(eeee_bytes <= options.eeee_memory_budget,
-                 ArrayErrorCode::kWorkspace);
+  if constexpr (std::same_as<std::remove_cvref_t<ExternalSource>,
+                             std::nullptr_t>) {
+    ArrayRequire(!need_eeee || ints_in.has_eri[eeee_slot],
+                 ArrayErrorCode::kLayout);
   }
-
   // Semicanonicalize I/E wrt SA Fock for a clean diagonal Dyall preconditioner
   // (note: the exact MRCI Hamiltonian spectrum is strictly invariant under
   //  arbitrary I/E unitary rotations!).
-  auto ints = ints_in.Clone(allocator);
+  const Timer<> orbital_timer;
+  auto ints = ints_in.Clone(allocator, !tiled);
   const NDArray<const T, 2> sa_rdm1(ref.sa_rdm1.Span(), {na, na});
   Buffer<double> eps_i, eps_e;
+  Buffer<T> external_rotation;
   ICPrepareFockAndOrbitals(ints, sa_rdm1, options.semicanonicalize, allocator,
-                           eps_i, eps_e, context);
-
+                           eps_i, eps_e, context,
+                           tiled ? &external_rotation : nullptr);
+  res.profile.orbital_seconds = orbital_timer.Elapsed().wall;
   // Prepare active S, Dyall H_act, and RHS source B across all model states.
-  ICPrepareFlags prep_flags;
+  auto prep_flags = options.execution.Preparation<T>(na);
+  prep_flags.stream_active_matrices = res.profile.memory.stream_active_matrices;
   prep_flags.need_metric = true;
   prep_flags.need_dyall = true;
   prep_flags.need_active_fock = false;
   prep_flags.need_rhs = true;
   prep_flags.max_rdm_rank = 4;
-  const auto bundle =
-      ICPrepareBundle<T>(ints, ref, prep_flags, eps_i.Span(), eps_e.Span(),
-                         allocator, context, options.workspace_limit);
+  ICTransitionStore<T> transitions(
+      ref, na, 4, *prep_flags.rdm_layout, options.execution,
+      ICRDMCacheBudget(res.profile.memory, options.execution.storage,
+                       res.iteration_owner->AvailableBytes()),
+      allocator, context);
+  auto bundle = ICPrepareBundle<T>(ints, ref, prep_flags, eps_i.Span(),
+                                   eps_e.Span(), allocator, context,
+                                   options.workspace_limit, &transitions);
 
   // Build orthonormalized, H_act-diagonalized active basis X_eff = X * Z per
   // class.
   PmrResource pmr(allocator);
   struct MRCIClassBasis {
-    std::size_t cls = 0;
     std::size_t d_raw = 0;  // n_m * d_act
     std::size_t r = 0;
     std::size_t n_tuples = 0;
     std::size_t offset = 0;  // offset inside external part [0 .. n_ext)
     std::pmr::vector<ICExternalTuple> tuples;
-    Buffer<T> x_eff;       // [d_raw, r]
-    Buffer<T> x_eff_conj;  // [d_raw, r] = conj(x_eff)
-    Buffer<double> spec;   // [r], eigenvalues of X^H H_act X
+    Buffer<T> x_eff;  // [d_raw, r]
+    NDArray<const T, 2> Transform() const {
+      return {x_eff.Span(), {d_raw, r}};
+    }
+    Buffer<double> spec;  // [r], eigenvalues of X^H H_act X
     explicit MRCIClassBasis(std::pmr::memory_resource* rsc) : tuples(rsc) {}
   };
 
+  const Timer<> basis_timer;
   std::pmr::vector<MRCIClassBasis> bases(&pmr);
   bases.reserve(kClasses);
   std::size_t n_ext = 0;
-  MRCIResult<T> res;
   res.n_model = n_m;
   res.n_roots = n_roots;
   res.class_report_count = kClasses;
 
   for (std::size_t c = 0; c < kClasses; ++c) {
     auto& b = bases.emplace_back(&pmr);
-    const auto& blk = bundle.classes[c];
-    auto& rep = res.class_reports[c];
-    rep.sector = ICClassSector<T>(c);
-    rep.name = ICClassName<T>(c);
-    rep.raw_active_dim = blk.TotalActDim();
-    rep.n_tuples = blk.n_tuples;
-    rep.metric_herm_defect = blk.metric_herm_defect;
-    rep.dyall_restoration_defect = blk.dyall_restoration_defect;
+    transitions.LoadClass(bundle, c, prep_flags);
+    CollectivePhase(context, [&] {
+      auto& blk = bundle.classes[c];
+      auto metric_buffer = std::move(blk.metric);
+      auto dyall_buffer = std::move(blk.dyall_active);
+      auto& rep = res.class_reports[c];
+      rep.sector = ICClassSector<T>(c);
+      rep.name = ICClassName<T>(c);
+      rep.raw_active_dim = blk.TotalActDim();
+      rep.n_tuples = blk.n_tuples;
+      rep.metric_herm_defect = blk.metric_herm_defect;
+      rep.dyall_restoration_defect = blk.dyall_restoration_defect;
 
-    b.cls = c;
-    b.d_raw = blk.TotalActDim();
-    b.n_tuples = blk.n_tuples;
-    b.offset = n_ext;
-    b.tuples = ICEnumerateExternalTuples<T>(c, ints.dims, eps_i.Span(),
-                                            eps_e.Span(), &pmr);
-    if (b.d_raw == 0 || b.n_tuples == 0) {
-      continue;
-    }
-
-    const auto metric = ICMetricSpace<T>::Build(
-        NDArray<const T, 2>(blk.metric.Span(), {b.d_raw, b.d_raw}), allocator,
-        allocator, options.metric);
-    b.r = metric.KeptDimension();
-    rep.kept_active_dim = b.r;
-    if (b.r == 0) {
-      continue;
-    }
-
-    // Diagonalize H_act_orth = X^H * dyall_active * X = Z diag(spec) Z^H
-    const auto x_v = metric.Transform();
-    auto hx = AllocateSolverBuffer<T>(allocator, b.d_raw * b.r);
-    auto h_orth = AllocateSolverBuffer<T>(allocator, b.r * b.r);
-    MatmulInto(NDArray<const T, 2>(blk.dyall_active.Span(), {b.d_raw, b.d_raw}),
-               x_v, NDArray<T, 2>(hx.Span(), {b.d_raw, b.r}));
-    MatmulInto(x_v.Adjoint(), NDArray<const T, 2>(hx.Span(), {b.d_raw, b.r}),
-               NDArray<T, 2>(h_orth.Span(), {b.r, b.r}));
-    for (std::size_t i = 0; i < b.r; ++i) {
-      for (std::size_t j = i; j < b.r; ++j) {
-        const T v = T{0.5} * (h_orth.Span()[i * b.r + j] +
-                              ArrayConjugate(h_orth.Span()[j * b.r + i]));
-        h_orth.Span()[i * b.r + j] = v;
-        h_orth.Span()[j * b.r + i] = ArrayConjugate(v);
+      b.d_raw = blk.TotalActDim();
+      b.n_tuples = blk.n_tuples;
+      b.offset = n_ext;
+      b.tuples = ICEnumerateExternalTuples<T>(c, ints.dims, eps_i.Span(),
+                                              eps_e.Span(), &pmr);
+      if (b.d_raw == 0 || b.n_tuples == 0) {
+        return;
       }
-    }
 
-    b.spec = AllocateSolverBuffer<double>(allocator, b.r);
-    auto z_buf = AllocateSolverBuffer<T>(allocator, b.r * b.r);
-    {
-      const auto ws = EighWorkspace<T>(b.r);
-      auto ws_s = AllocateSolverBuffer<T>(allocator, ws.scalar);
-      auto ws_r = AllocateSolverBuffer<double>(allocator, ws.real);
-      auto ws_i = AllocateSolverBuffer<int>(allocator, ws.integer);
-      const int info =
-          EighInto(NDArray<const T, 2>(h_orth.Span(), {b.r, b.r}),
-                   NDArray<double, 1>(b.spec.Span(), {b.r}),
-                   NDArray<T, 2>(z_buf.Span(), {b.r, b.r}),
-                   LapackWorkspace<T>{ws_s.Span(), ws_r.Span(), ws_i.Span()});
-      ArrayRequire(info == 0, ArrayErrorCode::kBackend);
-    }
+      const auto metric = ICMetricSpace<T>::Build(
+          NDArray<const T, 2>(metric_buffer.Span(), {b.d_raw, b.d_raw}),
+          allocator, allocator, options.metric);
+      b.r = metric.KeptDimension();
+      rep.kept_active_dim = b.r;
+      if (b.r == 0) {
+        return;
+      }
 
-    b.x_eff = AllocateSolverBuffer<T>(allocator, b.d_raw * b.r);
-    MatmulInto(x_v, NDArray<const T, 2>(z_buf.Span(), {b.r, b.r}),
-               NDArray<T, 2>(b.x_eff.Span(), {b.d_raw, b.r}));
-    b.x_eff_conj = AllocateSolverBuffer<T>(allocator, b.d_raw * b.r);
-    for (std::size_t k = 0; k < b.d_raw * b.r; ++k) {
-      b.x_eff_conj.Span()[k] = ArrayConjugate(b.x_eff.Span()[k]);
-    }
+      // Diagonalize H_act_orth = X^H * dyall_active * X = Z diag(spec) Z^H
+      const auto x_v = metric.Transform();
+      auto hx = AllocateSolverBuffer<T>(allocator, b.d_raw * b.r);
+      auto h_orth = AllocateSolverBuffer<T>(allocator, b.r * b.r);
+      MatmulInto(NDArray<const T, 2>(dyall_buffer.Span(), {b.d_raw, b.d_raw}),
+                 x_v, NDArray<T, 2>(hx.Span(), {b.d_raw, b.r}));
+      MatmulInto(x_v.Adjoint(), NDArray<const T, 2>(hx.Span(), {b.d_raw, b.r}),
+                 NDArray<T, 2>(h_orth.Span(), {b.r, b.r}));
+      for (std::size_t i = 0; i < b.r; ++i) {
+        for (std::size_t j = i; j < b.r; ++j) {
+          const T v = T{0.5} * (h_orth.Span()[i * b.r + j] +
+                                ArrayConjugate(h_orth.Span()[j * b.r + i]));
+          h_orth.Span()[i * b.r + j] = v;
+          h_orth.Span()[j * b.r + i] = ArrayConjugate(v);
+        }
+      }
 
-    n_ext += b.n_tuples * b.r;
+      b.spec = AllocateSolverBuffer<double>(allocator, b.r);
+      auto z_buf = AllocateSolverBuffer<T>(allocator, b.r * b.r);
+      {
+        const auto ws = EighWorkspace<T>(b.r);
+        auto ws_s = AllocateSolverBuffer<T>(allocator, ws.scalar);
+        auto ws_r = AllocateSolverBuffer<double>(allocator, ws.real);
+        auto ws_i = AllocateSolverBuffer<int>(allocator, ws.integer);
+        const int info =
+            EighInto(NDArray<const T, 2>(h_orth.Span(), {b.r, b.r}),
+                     NDArray<double, 1>(b.spec.Span(), {b.r}),
+                     NDArray<T, 2>(z_buf.Span(), {b.r, b.r}),
+                     LapackWorkspace<T>{ws_s.Span(), ws_r.Span(), ws_i.Span()});
+        ArrayRequire(info == 0, ArrayErrorCode::kBackend);
+      }
+
+      b.x_eff = AllocateSolverBuffer<T>(allocator, b.d_raw * b.r);
+      MatmulInto(x_v, NDArray<const T, 2>(z_buf.Span(), {b.r, b.r}),
+                 NDArray<T, 2>(b.x_eff.Span(), {b.d_raw, b.r}));
+      n_ext = ArraySizeAdd(n_ext, ArrayMultiply(b.n_tuples, b.r));
+    });
   }
 
-  const std::size_t n_total = n_m + n_ext;
+  CollectivePhase(context, [&] { transitions.FinishClasses(res.profile); });
+  res.profile.basis_seconds = basis_timer.Elapsed().wall;
+  std::optional<ICExternalLadder<T>> ladder;
+  if (tiled) {
+    CollectivePhase(context, [&] {
+      ladder.emplace(ne, allocator, context, options.execution,
+                     std::min(options.eeee_memory_budget,
+                              res.iteration_owner->AvailableBytes()),
+                     transitions.HasLocalPairs());
+    });
+    if (ints_in.has_eri[eeee_slot]) {
+      CollectivePhase(context, [&] {
+        if (transitions.HasLocalPairs()) {
+          ladder->FromDense(ints_in.ERIBlock(ext, ext, ext, ext),
+                            external_rotation.Span(), allocator);
+        }
+      });
+    } else if constexpr (!std::same_as<std::remove_cvref_t<ExternalSource>,
+                                       std::nullptr_t>) {
+      publish(*ladder, external_rotation.Span(), allocator);
+    }
+    external_rotation = {};
+  }
+  const std::size_t n_total = ArraySizeAdd(n_m, n_ext);
+  res.profile.preparation = bundle.profile;
   res.external_dimension = n_ext;
   res.total_dimension = n_total;
   ArrayRequire(n_roots <= n_total, ArrayErrorCode::kShape);
@@ -295,16 +366,16 @@ MRCIResult<T> RunMRCI(const ICMOIntegrals<T>& ints_in,
   auto b_orth = AllocateSolverBuffer<T>(allocator, n_ext * n_m);
   std::ranges::fill(b_orth.Span(), T{});
   for (std::size_t c = 0; c < kClasses; ++c) {
+    auto source = std::move(bundle.classes[c].source);
     const auto& b = bases[c];
     if (b.r == 0 || b.n_tuples == 0) {
       continue;
     }
-    const auto& blk = bundle.classes[c];
     const NDArray<const T, 2> xe_v(b.x_eff.Span(), {b.d_raw, b.r});
     auto xtb = AllocateSolverBuffer<T>(allocator, b.r * n_m);
     for (std::size_t t = 0; t < b.n_tuples; ++t) {
       const NDArray<const T, 2> v_src(
-          blk.source.Span().subspan(t * b.d_raw * n_m, b.d_raw * n_m),
+          source.Span().subspan(t * b.d_raw * n_m, b.d_raw * n_m),
           {b.d_raw, n_m});
       MatmulInto(xe_v.Adjoint(), v_src, NDArray<T, 2>(xtb.Span(), {b.r, n_m}));
       for (std::size_t p = 0; p < b.r; ++p) {
@@ -335,60 +406,81 @@ MRCIResult<T> RunMRCI(const ICMOIntegrals<T>& ints_in,
     }
   }
 
-  // Channel shape/stride metadata for generated MRCISD sigma kernels
-  std::array<std::size_t, kChannels> ch_sizes{};
-  std::array<std::array<std::size_t, 4>, kChannels> ch_shapes{};
-  std::array<std::array<std::ptrdiff_t, 4>, kChannels> ch_strides{};
-  for (std::size_t ch = 0; ch < kChannels; ++ch) {
-    const auto& desc = kSpinor ? kICSpinorChannels[ch] : kICScalarChannels[ch];
-    ch_shapes[ch] = {1, 1, 1, 1};
-    std::size_t sz = 1;
-    for (std::size_t k = 0; k < desc.arity; ++k) {
-      ch_shapes[ch][k] = ints.DomainExtent(desc.domains[k]);
-      sz *= ch_shapes[ch][k];
-    }
-    ch_sizes[ch] = sz;
-    std::ptrdiff_t st = 1;
-    for (std::size_t k = desc.arity; k-- > 0;) {
-      ch_strides[ch][k] = st;
-      st *= as<std::ptrdiff_t>(ch_shapes[ch][k]);
-    }
+  using CoreData = std::conditional_t<kSpinor, ICSpinorMRCISDSigmaData,
+                                      ICScalarMRCISDSigmaData>;
+  using CoreMeta = std::conditional_t<kSpinor, ICSpinorMRCISDSigmaMeta,
+                                      ICScalarMRCISDSigmaMeta>;
+  using EeeeData = std::conditional_t<kSpinor, ICSpinorMRCISDEEEEData,
+                                      ICScalarMRCISDEEEEData>;
+  using EeeeMeta = std::conditional_t<kSpinor, ICSpinorMRCISDEEEEMeta,
+                                      ICScalarMRCISDEEEEMeta>;
+  ICMRProgramRunner<T, CoreData> core_runner;
+  using TiledEEEE = ICTiledExternalProgram<EeeeData, kSpinor>;
+  std::variant<ICMRProgramRunner<T, EeeeData>, ICMRProgramRunner<T, TiledEEEE>>
+      eeee_runner;
+  if (tiled) {
+    eeee_runner.template emplace<1>();
   }
+  std::optional<ICIterationChannels<T>> channels;
 
-  // Precompute rank 1..4 RDMs for each unique pair (b <= k) if within budget,
-  // otherwise stream per matvec (keeping packed spinor 4-RDM compact!).
-  const std::size_t n_ranks =
-      (context && context->Size() > 1) ? as<std::size_t>(context->Size()) : 1UZ;
-  const std::size_t my_rank =
-      (context && context->Size() > 1) ? as<std::size_t>(context->Rank()) : 0UZ;
-  const std::size_t n_pairs = n_m * n_m;
-
-  // Estimate per-pair 1..4 RDM bytes
-  const std::size_t rdm4_side =
-      kSpinor ? WickCombinationCount(na, 4) : na * na * na * na;
-  const std::size_t est_pair_bytes =
-      (rdm4_side * rdm4_side + na * na) * sizeof(T);
-  const bool cache_rdms = (n_pairs * est_pair_bytes <= options.workspace_limit);
-  std::pmr::vector<ICReferenceRDM<T>> rdm_cache(&pmr);
-  if (cache_rdms) {
-    rdm_cache.resize(n_pairs);
-    for (std::size_t b = 0; b < n_m; ++b) {
-      for (std::size_t k = b; k < n_m; ++k) {
-        rdm_cache[b * n_m + k] = ref.ComputeRDM(b, k, 4, allocator, context);
-        if (b != k) {
-          rdm_cache[k * n_m + b] =
-              rdm_cache[b * n_m + k].MakeAdjoint(allocator);
+  const WickExecutionPolicy wick_policy{
+      .einsum = {DefaultThreadLimit(), EinsumThreading::kAuto},
+      .operand_cache_bytes = options.execution.operand_cache_bytes / 2};
+  auto run_terms = [&]<bool prepare_only>() {
+    transitions.template ForEach<prepare_only>([&](std::size_t b, std::size_t k,
+                                                   const auto& rdm,
+                                                   bool adjoint,
+                                                   std::uint64_t epoch) {
+      const auto amplitudes = channels->Amplitudes(k);
+      const auto sector = transitions.Sector(ints.symmetry, b, k);
+      core_runner.template Run<prepare_only>(
+          ints, rdm, amplitudes, allocator, options.workspace_limit,
+          [&](const auto& ws) { channels->template Gather<CoreMeta>(b, ws); },
+          adjoint, &res.profile.wick_binding_seconds,
+          &res.profile.wick_action_seconds, wick_policy, epoch, {},
+          options.execution.use_symmetry, transitions.HasStateSymmetry(),
+          sector);
+      if (need_eeee) {
+        const auto gather = [&](const auto& ws) {
+          channels->template Gather<EeeeMeta>(b, ws);
+        };
+        if (ladder) {
+          std::get<1>(eeee_runner)
+              .template Run<prepare_only>(
+                  ints, rdm, amplitudes, allocator, options.workspace_limit,
+                  gather, adjoint, &res.profile.wick_binding_seconds,
+                  &res.profile.wick_action_seconds, wick_policy, epoch, {},
+                  options.execution.use_symmetry,
+                  transitions.HasStateSymmetry(), sector,
+                  [&](auto in, auto out, T alpha, T beta) {
+                    ladder->Apply(in, out, alpha, beta);
+                  });
+        } else {
+          std::get<0>(eeee_runner)
+              .template Run<prepare_only>(
+                  ints, rdm, amplitudes, allocator, options.workspace_limit,
+                  gather, adjoint, &res.profile.wick_binding_seconds,
+                  &res.profile.wick_action_seconds, wick_policy, epoch, {},
+                  options.execution.use_symmetry,
+                  transitions.HasStateSymmetry(), sector);
         }
       }
+    });
+  };
+  CollectivePhase(context, [&] {
+    if (n_ext && transitions.HasLocalPairs()) {
+      channels.emplace(ints, bases, n_m, allocator);
+      run_terms.template operator()<true>();
     }
-  }
-
+  });
   // Matrix-free single-column sigma action: out = (H - E_closed I) * in
   auto apply_one = [&](std::span<const T> v_in, std::span<T> sig_out) {
+    const Timer<> action_timer;
     std::ranges::fill(sig_out, T{});
 
     // 1. Reference-Reference: sig_ref = active_h_ref * c_ref
-    for (std::size_t i = 0; i < n_m; ++i) {
+    const auto [ref_begin, ref_end] = ICOwnedRange(n_m, context);
+    for (std::size_t i = ref_begin; i < ref_end; ++i) {
       T acc{};
       for (std::size_t j = 0; j < n_m; ++j) {
         acc += bundle.active_h_ref.Span()[i * n_m + j] * v_in[j];
@@ -396,12 +488,9 @@ MRCIResult<T> RunMRCI(const ICMOIntegrals<T>& ints_in,
       sig_out[i] = acc;
     }
 
-    if (n_ext == 0) {
-      return;
-    }
-
     // 2. Reference <-> External coupling via pre-projected B_orth
-    for (std::size_t e = 0; e < n_ext; ++e) {
+    const auto [ext_begin, ext_end] = ICOwnedRange(n_ext, context);
+    for (std::size_t e = ext_begin; e < ext_end; ++e) {
       T ext_acc{};
       const T ye = v_in[n_m + e];
       const auto* brow = b_orth.Span().data() + e * n_m;
@@ -418,7 +507,8 @@ MRCIResult<T> RunMRCI(const ICMOIntegrals<T>& ints_in,
       if (b.r == 0 || b.n_tuples == 0) {
         continue;
       }
-      for (std::size_t t = 0; t < b.n_tuples; ++t) {
+      const auto [first, last] = ICOwnedRange(b.n_tuples, context);
+      for (std::size_t t = first; t < last; ++t) {
         const auto off = n_m + b.offset + t * b.r;
         for (std::size_t p = 0; p < b.r; ++p) {
           sig_out[off + p] += T(b.spec.Span()[p]) * v_in[off + p];
@@ -426,218 +516,23 @@ MRCIResult<T> RunMRCI(const ICMOIntegrals<T>& ints_in,
       }
     }
 
-    // 4. Lift external y_ext -> primitive channel amplitudes per ket state
-    std::pmr::vector<std::array<Buffer<T>, kChannels>> amp_per_state(&pmr);
-    amp_per_state.reserve(n_m);
-    for (std::size_t st = 0; st < n_m; ++st) {
-      auto& arr = amp_per_state.emplace_back();
-      for (std::size_t ch = 0; ch < kChannels; ++ch) {
-        arr[ch] = AllocateSolverBuffer<T>(allocator, ch_sizes[ch]);
-        std::ranges::fill(arr[ch].Span(), T{});
-      }
-    }
-
-    bool any_ext_nonzero = false;
-    for (std::size_t e = 0; e < n_ext; ++e) {
-      if (v_in[n_m + e] != T{}) {
-        any_ext_nonzero = true;
-        break;
-      }
-    }
-    if (!any_ext_nonzero) {
-      return;
-    }
-
-    for (std::size_t c = 0; c < kClasses; ++c) {
-      const auto& b = bases[c];
-      if (b.r == 0 || b.n_tuples == 0) {
-        continue;
-      }
-      const auto d_act = b.d_raw / n_m;
-      auto t_prim = AllocateSolverBuffer<T>(allocator, b.n_tuples * b.d_raw);
-      const NDArray<const T, 2> y_mat(
-          v_in.subspan(n_m + b.offset, b.n_tuples * b.r), {b.n_tuples, b.r});
-      const NDArray<const T, 2> xe_v(b.x_eff.Span(), {b.d_raw, b.r});
-      MatmulInto(y_mat, xe_v.TransposeView({1, 0}),
-                 NDArray<T, 2>(t_prim.Span(), {b.n_tuples, b.d_raw}));
-
-      auto t_st = AllocateSolverBuffer<T>(allocator, b.n_tuples * d_act);
-      for (std::size_t st = 0; st < n_m; ++st) {
-        for (std::size_t t = 0; t < b.n_tuples; ++t) {
-          std::copy_n(t_prim.Span().data() + t * b.d_raw + st * d_act, d_act,
-                      t_st.Span().data() + t * d_act);
+    const auto external = v_in.subspan(n_m);
+    if (std::ranges::any_of(external, [](T value) { return value != T{}; })) {
+      ++res.profile.operator_applications;
+      CollectivePhase(context, [&] {
+        if (!transitions.HasLocalPairs()) {
+          return;
         }
-        std::array<std::span<T>, kChannels> ch_spans{};
-        for (std::size_t ch = 0; ch < kChannels; ++ch) {
-          ch_spans[ch] = amp_per_state[st][ch].Span();
-        }
-        ICScatterClassToChannels<T>(
-            c, b.tuples, ints.dims,
-            NDArray<const T, 2>(t_st.Span(), {b.n_tuples, d_act}), ch_spans);
-      }
+        channels->Lift(external);
+        run_terms.template operator()<false>();
+        channels->ProjectAdd(sig_out.subspan(n_m));
+      });
     }
-
-    // 5. Execute CoreNoEEEE + EEEE generated kernels over (bra, ket) pairs
-    std::array<Buffer<T>, kClasses> sigma_prim;
-    for (std::size_t c = 0; c < kClasses; ++c) {
-      const auto& b = bases[c];
-      if (b.r == 0 || b.n_tuples == 0) {
-        continue;
-      }
-      sigma_prim[c] = AllocateSolverBuffer<T>(allocator, b.n_tuples * b.d_raw);
-      std::ranges::fill(sigma_prim[c].Span(), T{});
+    if (context && context->Size() > 1) {
+      context->Sum(sig_out);
     }
-
-    auto accumulate_ws = [&](std::size_t bra_st, const auto& out_views) {
-      for (std::size_t c = 0; c < kClasses; ++c) {
-        const auto& b = bases[c];
-        if (b.r == 0 || b.n_tuples == 0) {
-          continue;
-        }
-        const auto d_act = b.d_raw / n_m;
-        auto g_tmp = AllocateSolverBuffer<T>(allocator, b.n_tuples * d_act);
-        std::ranges::fill(g_tmp.Span(), T{});
-        ICGatherChannelsToClass<T>(
-            c, b.tuples, ints.dims, out_views,
-            NDArray<T, 2>(g_tmp.Span(), {b.n_tuples, d_act}));
-        for (std::size_t t = 0; t < b.n_tuples; ++t) {
-          auto* dst =
-              sigma_prim[c].Span().data() + t * b.d_raw + bra_st * d_act;
-          const auto* src = g_tmp.Span().data() + t * d_act;
-          for (std::size_t mu = 0; mu < d_act; ++mu) {
-            dst[mu] += src[mu];
-          }
-        }
-      }
-    };
-
-    using CoreData = std::conditional_t<kSpinor, ICSpinorMRCISDSigmaData,
-                                        ICScalarMRCISDSigmaData>;
-    using CoreMeta = std::conditional_t<kSpinor, ICSpinorMRCISDSigmaMeta,
-                                        ICScalarMRCISDSigmaMeta>;
-    using EeeeData = std::conditional_t<kSpinor, ICSpinorMRCISDEEEEData,
-                                        ICScalarMRCISDEEEEData>;
-    using EeeeMeta = std::conditional_t<kSpinor, ICSpinorMRCISDEEEEMeta,
-                                        ICScalarMRCISDEEEEMeta>;
-    ICMRProgramRunner<T, CoreData> core_runner;
-    ICMRProgramRunner<T, EeeeData> eeee_runner;
-    for (std::size_t pair_id = my_rank; pair_id < n_pairs; pair_id += n_ranks) {
-      const std::size_t bra_st = pair_id / n_m;
-      const std::size_t ket_st = pair_id % n_m;
-      std::optional<ICReferenceRDM<T>> streamed_rdm;
-      const ICReferenceRDM<T>* rdm_ptr = nullptr;
-      if (cache_rdms) {
-        rdm_ptr = &rdm_cache[pair_id];
-      } else {
-        streamed_rdm.emplace(ref.ComputeRDM(bra_st, ket_st, 4, allocator));
-        rdm_ptr = &(*streamed_rdm);
-      }
-
-      std::pmr::vector<NDArray<const T>> amp_views(&pmr);
-      amp_views.reserve(kChannels);
-      for (std::size_t ch = 0; ch < kChannels; ++ch) {
-        const auto& desc =
-            kSpinor ? kICSpinorChannels[ch] : kICScalarChannels[ch];
-        amp_views.emplace_back(
-            amp_per_state[ket_st][ch].Span(),
-            std::span<const std::size_t>(ch_shapes[ch]).first(desc.arity),
-            std::span<const std::ptrdiff_t>(ch_strides[ch]).first(desc.arity));
-      }
-
-      // CoreNoEEEE (all 11 spinor / 12 scalar channels)
-      core_runner.Run(
-          ints, *rdm_ptr, amp_views, allocator, options.workspace_limit,
-          [&](const auto& ws) {
-            std::array<std::optional<NDArray<const T>>, kChannels> out_v{};
-            for (std::size_t ch = 0; ch < kChannels; ++ch) {
-              const auto slot = CoreMeta::kOutputIndex[ch];
-              if (slot != CoreMeta::kEmptyOutput) {
-                out_v[ch] = ws.Output(slot);
-              }
-            }
-            accumulate_ws(bra_st, out_v);
-          });
-
-      // EEEE particle-particle ladder (channels 0, 1, 3)
-      if (need_eeee) {
-        eeee_runner.Run(
-            ints, *rdm_ptr, amp_views, allocator, options.workspace_limit,
-            [&](const auto& ws) {
-              std::array<std::optional<NDArray<const T>>, kChannels> out_v{};
-              for (std::size_t ch = 0; ch < 4; ++ch) {
-                const auto slot = EeeeMeta::kOutputIndex[ch];
-                if (slot != EeeeMeta::kEmptyOutput) {
-                  out_v[ch] = ws.Output(slot);
-                }
-              }
-              accumulate_ws(bra_st, out_v);
-            });
-      }
-    }
-
-    // Reduce across MPI ranks and project back into X_eff orthonormal basis
-    for (std::size_t c = 0; c < kClasses; ++c) {
-      const auto& b = bases[c];
-      if (b.r == 0 || b.n_tuples == 0) {
-        continue;
-      }
-      if (n_ranks > 1) {
-        context->Sum(sigma_prim[c].Span());
-      }
-      MatmulInto(
-          NDArray<const T, 2>(sigma_prim[c].Span(), {b.n_tuples, b.d_raw}),
-          NDArray<const T, 2>(b.x_eff_conj.Span(), {b.d_raw, b.r}),
-          NDArray<T, 2>(sig_out.subspan(n_m + b.offset, b.n_tuples * b.r),
-                        {b.n_tuples, b.r}),
-          {}, T{1}, T{1});
-    }
+    res.profile.operator_seconds += action_timer.Elapsed().wall;
   };
-
-  // Single-vector operator wrapper for AutoQC's DavidsonInto
-  auto vec_op = [&](NDArray<const T, 1> x_vec, NDArray<T, 1> y_vec) {
-    auto v_col = AllocateSolverBuffer<T>(allocator, n_total);
-    auto s_col = AllocateSolverBuffer<T>(allocator, n_total);
-    for (std::size_t i = 0; i < n_total; ++i) {
-      v_col.Span()[i] = x_vec.At({i});
-    }
-    apply_one(v_col.Span(), s_col.Span());
-    for (std::size_t i = 0; i < n_total; ++i) {
-      y_vec.At({i}) = s_col.Span()[i];
-    }
-  };
-
-  // Exact Dyall diagonal preconditioner for DavidsonInto
-  auto diag_precond = [&](NDArray<const T, 1> r_vec, NDArray<T, 1> t_vec,
-                          SolverStep step) {
-    for (std::size_t i = 0; i < n_total; ++i) {
-      double d = diag_h.Span()[i] - step.shift;
-      if (std::abs(d) < options.diagonal_floor) {
-        d = (d >= 0.0) ? options.diagonal_floor : -options.diagonal_floor;
-      }
-      t_vec.At({i}) = r_vec.At({i}) / T(d);
-    }
-  };
-
-  // Initial guess: exact reference model states (identity on [0..n_m-1], plus
-  // lowest diagonal external basis vectors if n_roots > n_m).
-  auto init_buf = AllocateSolverBuffer<T>(allocator, n_total * init_cols);
-  std::ranges::fill(init_buf.Span(), T{});
-  NDArray<T, 2> init_mat(init_buf.Span(), {n_total, init_cols},
-                         ArrayOrder::kColumnMajor);
-  for (std::size_t k = 0; k < std::min(init_cols, n_m); ++k) {
-    init_mat.At({k, k}) = T{1};
-  }
-  if (init_cols > n_m) {
-    std::pmr::vector<std::pair<double, std::size_t>> ext_order(&pmr);
-    ext_order.reserve(n_ext);
-    for (std::size_t e = 0; e < n_ext; ++e) {
-      ext_order.emplace_back(diag_h.Span()[n_m + e], n_m + e);
-    }
-    std::ranges::sort(ext_order);
-    for (std::size_t k = n_m; k < init_cols; ++k) {
-      init_mat.At({ext_order[k - n_m].second, k}) = T{1};
-    }
-  }
 
   // Configure and invoke AutoQC's native multiroot DavidsonInto!
   EigenSolverOptions d_opts;
@@ -664,24 +559,151 @@ MRCIResult<T> RunMRCI(const ICMOIntegrals<T>& ints_in,
   d_opts.hermitian_relative = options.hermitian_relative;
   d_opts.restart_cluster_gap = options.restart_cluster_gap;
 
-  const NDArraySpace<T> space(n_total);
-  const auto plan = EigenWorkspace(space, d_opts);
-  auto backing = plan.Allocate(allocator);
-  ArrayRequire(bool(backing), ArrayErrorCode::kWorkspace);
-  SolverWorkspace workspace(plan, space, backing.Value().Span());
-
   auto eig_vals = AllocateSolverBuffer<double>(allocator, n_roots);
-  auto eig_vecs_buf = AllocateSolverBuffer<T>(allocator, n_total * n_roots);
-  NDArray<T, 2> eig_vecs(eig_vecs_buf.Span(), {n_total, n_roots},
-                         ArrayOrder::kColumnMajor);
   auto root_reps = AllocateSolverBuffer<EigenRootReport>(allocator, n_roots);
+  res.ref_coefficients =
+      AllocateSolverBuffer<T>(allocator, ArrayMultiply(n_m, n_roots));
+  const Timer<> solver_timer;
+  ICWithSolverSpace<T>(
+      context, allocator, n_total,
+      [&](const auto& space, ICDistributedCoordinates<T>* coordinates) {
+        const auto local = space.StorageElements(1);
+        const auto offset = coordinates ? coordinates->Offset() : 0UZ;
+        res.profile.local_solver_elements = local;
+        res.profile.global_solver_elements = n_total;
+        // NDArraySpace binds each Davidson column contiguously.
+        auto vec_op = [&](NDArray<const T, 1> x, NDArray<T, 1> y) {
+          ArrayRequire(
+              x.IsContiguous() && !x.IsConjugated() && y.IsContiguous(),
+              ArrayErrorCode::kLayout);
+          const std::span<const T> in(x.data(), x.Size());
+          const std::span<T> out(y.data(), y.Size());
+          if (coordinates) {
+            coordinates->Apply(apply_one, in, out);
+          } else {
+            apply_one(in, out);
+          }
+        };
 
-  res.solver_report = DavidsonInto(
-      space, vec_op, diag_precond, space.ReadOnly(init_mat.AsConst()),
-      eig_vals.Span(), eig_vecs, root_reps.Span(), d_opts, workspace);
-  ArrayRequire(res.solver_report.converged_roots == n_roots,
-               ArrayErrorCode::kNumeric);
+        // Exact Dyall diagonal preconditioner for DavidsonInto
+        auto diag_precond = [&](NDArray<const T, 1> r_vec, NDArray<T, 1> t_vec,
+                                SolverStep step) {
+          for (std::size_t i = 0; i < local; ++i) {
+            double d = diag_h.Span()[offset + i] - step.shift;
+            if (std::abs(d) < options.diagonal_floor) {
+              d = (d >= 0.0) ? options.diagonal_floor : -options.diagonal_floor;
+            }
+            t_vec.At({i}) = r_vec.At({i}) / T(d);
+          }
+        };
 
+        // Initial guess: exact reference model states (identity on [0..n_m-1],
+        // plus lowest diagonal external basis vectors if n_roots > n_m).
+        auto init_buf =
+            AllocateSolverBuffer<T>(allocator, ArrayMultiply(local, init_cols));
+        std::ranges::fill(init_buf.Span(), T{});
+        auto init_mat = space.Bind(init_buf.Span(), init_cols);
+        const auto seed = [&](std::size_t global, std::size_t col) {
+          if (global >= offset && global - offset < local) {
+            init_mat.At({global - offset, col}) = T{1};
+          }
+        };
+        for (std::size_t k = 0; k < std::min(init_cols, n_m); ++k) {
+          seed(k, k);
+        }
+        if (init_cols > n_m) {
+          std::pmr::vector<std::pair<double, std::size_t>> ext_order(&pmr);
+          ext_order.reserve(n_ext);
+          for (std::size_t e = 0; e < n_ext; ++e) {
+            ext_order.emplace_back(diag_h.Span()[n_m + e], n_m + e);
+          }
+          std::ranges::sort(ext_order);
+          for (std::size_t k = n_m; k < init_cols; ++k) {
+            seed(ext_order[k - n_m].second, k);
+          }
+        }
+
+        const auto solver_limit =
+            ICCommonCapacity(context, res.iteration_owner->AvailableBytes());
+        const auto resident = EigenWorkspace(space, d_opts);
+        const bool disk =
+            options.execution.storage == ICStorage::kOutOfCore ||
+            (context && context->Size() > 1
+                 ? context->MaxCount(resident.Bytes() > solver_limit) != 0
+                 : resident.Bytes() > solver_limit);
+        ArrayRequire(!disk || options.execution.storage != ICStorage::kInCore,
+                     ArrayErrorCode::kWorkspace);
+        const auto staging = std::min(
+            max_subspace,
+            std::max({init_cols, d_opts.block_size, d_opts.restart_keep}));
+        const auto plan = disk ? EigenWorkspace(space, d_opts, solver_limit,
+                                                true, staging, staging)
+                               : resident;
+        res.profile.history_workspace_bytes = plan.Bytes();
+        auto eig_vecs_buf =
+            AllocateSolverBuffer<T>(allocator, ArrayMultiply(local, n_roots));
+        auto eig_vecs = space.Bind(eig_vecs_buf.Span(), n_roots);
+        Buffer<std::byte> backing;
+        CollectivePhase(context, [&] {
+          auto memory = plan.Allocate(allocator);
+          ArrayRequire(bool(memory), ArrayErrorCode::kWorkspace);
+          backing = std::move(memory.Value());
+        });
+        SolverWorkspace workspace(plan, space, backing.Span());
+        auto solve = [&](auto& action) {
+          return DavidsonInto(
+              space, action, diag_precond, space.ReadOnly(init_mat.AsConst()),
+              eig_vals.Span(), eig_vecs, root_reps.Span(), d_opts, workspace);
+        };
+        if (disk) {
+#if defined(AUTOQC_USE_HDF5)
+          std::optional<ICIterationRows<T>> history;
+          Buffer<T> slabs;
+          CollectivePhase(context, [&] {
+            const auto wire = sizeof(T) * (kStorageComplex<T> ? 2UZ : 1UZ);
+            const auto available = solver_limit - plan.Bytes();
+            ArrayRequire(available >= 2 * sizeof(T) + wire,
+                         ArrayErrorCode::kWorkspace);
+            const auto slab_count =
+                std::min({local, 4096UZ, (available - wire) / (2 * sizeof(T))});
+            slabs = AllocateSolverBuffer<T>(allocator, 2 * slab_count);
+            const auto io_bytes =
+                std::min(64UZ << 10, available - slabs.Span().size_bytes());
+            history.emplace(context, allocator, options.execution.scratch_dir,
+                            ArrayMultiply(2, max_subspace),
+                            std::max(1UZ, local), io_bytes);
+            res.profile.history_workspace_bytes =
+                ArraySizeAdd(plan.Bytes(),
+                             ArraySizeAdd(slabs.Span().size_bytes(), io_bytes));
+          });
+          StoredDavidsonAction stored(space, vec_op, *history, max_subspace,
+                                      slabs.Span());
+          res.solver_report = solve(stored);
+          res.profile.history_read_bytes = history->Stats().read_bytes;
+          res.profile.history_written_bytes = history->Stats().written_bytes;
+          CollectivePhase(context, [&] { history->Finish(); });
+#else
+          throw ArrayError(ArrayErrorCode::kBackend);
+#endif
+        } else {
+          res.solver_report = solve(vec_op);
+        }
+        ArrayRequire(res.solver_report.converged_roots == n_roots,
+                     ArrayErrorCode::kNumeric);
+
+        std::ranges::fill(res.ref_coefficients.Span(), T{});
+        for (std::size_t r = 0; r < n_roots; ++r) {
+          for (std::size_t i = 0; i < local && i + offset < n_m; ++i) {
+            res.ref_coefficients.Data()[r * n_m + i + offset] =
+                eig_vecs.At({i, r});
+          }
+        }
+        if (coordinates) {
+          context->Sum(res.ref_coefficients.Span());
+        }
+      });
+
+  res.profile.solver_seconds = solver_timer.Elapsed().wall;
   // Extract variational energies, reference weights, and separate +Q
   // corrections!
   res.ref_energies = AllocateSolverBuffer<double>(allocator, n_m);
@@ -697,7 +719,6 @@ MRCIResult<T> RunMRCI(const ICMOIntegrals<T>& ints_in,
   res.renormalized_q_energies =
       AllocateSolverBuffer<double>(allocator, n_roots);
   res.residuals = AllocateSolverBuffer<double>(allocator, n_roots);
-  res.ref_coefficients = AllocateSolverBuffer<T>(allocator, n_m * n_roots);
 
   for (std::size_t r = 0; r < n_roots; ++r) {
     const double e_var = eig_vals.Span()[r] + ints.e_closed;
@@ -707,21 +728,20 @@ MRCIResult<T> RunMRCI(const ICMOIntegrals<T>& ints_in,
     // Physical reference projector weight c0^2 = sum_{I=0}^{M-1} |c_ref[I]|^2
     double c0_sq = 0.0;
     for (std::size_t i = 0; i < n_m; ++i) {
-      const T ci = eig_vecs.At({i, r});
-      res.ref_coefficients.Span()[r * n_m + i] = ci;
+      const T ci = res.ref_coefficients.Data()[r * n_m + i];
       c0_sq += std::norm(ci);
     }
     res.ref_weights.Span()[r] = c0_sq;
 
     // Relaxed reference energy <c_ref | H_ref | c_ref> / c0^2
-    double e_ref_r = (r < n_m) ? ref.cas_energies.Span()[r]
-                               : ref.cas_energies.Span()[n_m - 1];
-    if (c0_sq > 1e-12) {
+    double e_ref_r = std::numeric_limits<double>::quiet_NaN();
+    if (res.HasReferenceProjection(r)) {
       T h_exp{};
       for (std::size_t i = 0; i < n_m; ++i) {
         for (std::size_t j = 0; j < n_m; ++j) {
-          h_exp += ArrayConjugate(eig_vecs.At({i, r})) *
-                   ref.h_ref.Span()[i * n_m + j] * eig_vecs.At({j, r});
+          h_exp += ArrayConjugate(res.ref_coefficients.Data()[r * n_m + i]) *
+                   ref.h_ref.Span()[i * n_m + j] *
+                   res.ref_coefficients.Data()[r * n_m + j];
         }
       }
       e_ref_r = std::real(h_exp) / c0_sq;
@@ -732,7 +752,9 @@ MRCIResult<T> RunMRCI(const ICMOIntegrals<T>& ints_in,
 
     if (options.davidson_correction) {
       const double dq = (1.0 - c0_sq) * d_e;
-      const double dqr = (c0_sq > 1e-12) ? ((1.0 - c0_sq) / c0_sq) * d_e : 0.0;
+      const double dqr = res.HasReferenceProjection(r)
+                             ? dq / c0_sq
+                             : std::numeric_limits<double>::quiet_NaN();
       res.davidson_q_corrections.Span()[r] = dq;
       res.davidson_q_energies.Span()[r] = e_var + dq;
       res.renormalized_q_corrections.Span()[r] = dqr;
@@ -751,8 +773,24 @@ MRCIResult<T> RunMRCI(const ICMOIntegrals<T>& ints_in,
   res.e_plus_q = res.davidson_q_energies.Span()[0];
   res.e_plus_qr = res.renormalized_q_energies.Span()[0];
   res.ref_weight = res.ref_weights.Span()[0];
+  CollectivePhase(context, [&] { transitions.Finish(res.profile); });
+  res.profile.wick_plan_builds =
+      core_runner.PlanBuilds() +
+      std::visit([](const auto& runner) { return runner.PlanBuilds(); },
+                 eeee_runner);
+  if (ladder) {
+    CollectivePhase(context, [&] { ladder->Finish(res.profile); });
+  }
+  res.profile.memory.peak_bytes = res.iteration_owner->Stats().peak_bytes;
   res.wall_seconds = timer.Elapsed().wall;
   return res;
+}
+
+template <LapackScalar T>
+MRCIResult<T> RunMRCI(const ICMOIntegrals<T>& ints, const ICReference<T>& ref,
+                      const MRCIOptions& options, Allocator allocator,
+                      ExecutionContext* context = nullptr) {
+  return RunMRCIWithSource(ints, ref, options, allocator, context, nullptr);
 }
 
 // High-level molecular FIC-MRCISD facade composable directly from HF +
@@ -775,29 +813,69 @@ class MRCI {
   MRCIResult<T> Run(ExecutionContext& context, const MRCIOptions& options = {},
                     std::span<const std::size_t> model_subset = {}) const {
     options.Validate();
-    const auto allocator = mcscf_.reference.Molecule().GetAllocator();
+    const auto& mol = mcscf_.reference.Molecule();
+    const auto owner = mol.ResourceOwner();
+    const auto available =
+        owner ? owner->AvailableBytes() : mol.MaxMemoryBytes();
+    const auto limit = ICCommonCapacity(
+        &context, ICIterationLimit(options.execution, &context, available));
+    BudgetAllocator<true> input_memory(mol.GetAllocator(), limit);
+    const auto allocator = input_memory.GetAllocator();
     const auto partition =
         ICOrbitalPartition::FromMCSCF(mcscf_, allocator, options.extra_frozen);
-    // Admit the EEEE block before starting AO2MO.
-    const auto pairs =
-        ArrayMultiply(partition.n_external, partition.n_external);
-    const auto eeee_bytes =
-        ArrayMultiply(ArrayMultiply(pairs, pairs), sizeof(T));
-    ArrayRequire(eeee_bytes <= options.eeee_memory_budget,
-                 ArrayErrorCode::kWorkspace);
-
-    const auto ints = ICMOIntegrals<T>::FromMCSCF(
-        context, hf_, mcscf_, partition, ICIntegralDemand::kMRCISDFull,
-        allocator, options.integral_backend);
+    const auto demand =
+        MRCIStreamExternal<T>(partition.n_external, options, limit)
+            ? ICIntegralDemand::kMRCISDNoEEEE
+            : ICIntegralDemand::kMRCISDFull;
+    std::size_t physical_states = 0;
+    for (const auto& root : mcscf_.roots) {
+      physical_states = ArraySizeAdd(
+          physical_states,
+          std::same_as<T, double>
+              ? 1UZ
+              : std::max(1UZ, as<std::size_t>(root.level.multiplicity)));
+    }
+    const auto selected =
+        (model_subset.empty() ? physical_states : model_subset.size());
+    (void)ICIterationPreflight<T>(
+        partition.Dims(), selected, demand,
+        ICResolveRDMLayout<T>(options.execution.rdm_layout, partition.n_active),
+        limit, options.execution.storage);
+    const Timer<> input_timer;
+    const auto ints =
+        ICMOIntegrals<T>::FromMCSCF(context, hf_, mcscf_, partition, demand,
+                                    allocator, options.integral_backend);
+    const double ao2mo = input_timer.Elapsed().wall;
     const auto full_ref =
         ICReference<T>::FromMCSCF(mcscf_, ints, allocator, &context);
-    auto result = model_subset.empty()
-                      ? RunMRCI<T>(ints, full_ref, options, allocator, &context)
-                      : RunMRCI<T>(ints,
-                                   full_ref.Subset(model_subset, ints,
-                                                   allocator, &context),
-                                   options, allocator, &context);
-    result.resource_owner = mcscf_.reference.Molecule().ResourceOwner();
+    std::optional<ICReference<T>> subset;
+    if (!model_subset.empty()) {
+      subset.emplace(full_ref.Subset(model_subset, ints, allocator, &context));
+    }
+    const double reference_time = input_timer.Elapsed().wall - ao2mo;
+    auto controls = options;
+    controls.execution.memory_budget_bytes =
+        ICCommonCapacity(&context, input_memory.AvailableBytes());
+    ArrayRequire(controls.execution.memory_budget_bytes > 0,
+                 ArrayErrorCode::kWorkspace);
+    const auto publish = [&](ICExternalLadder<T>& out,
+                             std::span<const T> rotation, Allocator resource) {
+      const auto& reference = mcscf_.reference;
+      const auto mo = mcscf_.frame ? mcscf_.frame->Coefficients(reference)
+                                   : reference.Coefficients();
+      MRCIPublishMolecularExternal<T>(out, reference, mo, partition.External(),
+                                      rotation, options.integral_backend,
+                                      resource, context,
+                                      controls.execution.memory_budget_bytes);
+    };
+    auto result =
+        RunMRCIWithSource<T>(ints, subset ? *subset : full_ref, controls,
+                             mol.GetAllocator(), &context, publish);
+    result.profile.ao2mo_seconds = ao2mo;
+    result.profile.reference_seconds = reference_time;
+    result.profile.memory.input_live_bytes = input_memory.Stats().live_bytes;
+    result.profile.memory.input_peak_bytes = input_memory.Stats().peak_bytes;
+    result.resource_owner = owner;
     return result;
   }
 

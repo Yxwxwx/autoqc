@@ -156,15 +156,24 @@ EigenSolverReport HermitianEigenInto(const Space& space, Operator&& op,
     { op.ImageStaging(block, 0UZ) } -> std::same_as<Block>;
     { op.StoreImages(0UZ, block, block, false) } -> std::same_as<bool>;
   };
+  constexpr bool streams_trial_projection =
+      requires(typename Space::Vector vec, std::span<Scalar> projection,
+               SolverWorkCounts* counts) {
+        {
+          op.OrthogonalizeTrialInto(0UZ, vec, projection, projection,
+                                    options.orthogonalization, counts)
+        } -> std::same_as<OrthogonalizationReport>;
+      };
   constexpr bool can_bound_trials =
       !lanczos && EigenInPlaceRestart<Space> &&
+      (streams_trial_projection ||
+       requires(Block block) { op.TrialOrthogonalization(block, 0UZ); }) &&
       requires(Block block, std::span<Scalar> storage,
                NDArray<const Scalar, 2> matrix) {
         { op.UsesBoundedTrials() } -> std::same_as<bool>;
         { op.TrialBankVectors(options, 0UZ) } -> std::same_as<std::size_t>;
         { op.TrialStaging(block, 0UZ) } -> std::same_as<Block>;
         { op.StoreTrials(0UZ, block, block, false) } -> std::same_as<bool>;
-        op.TrialOrthogonalization(block, 0UZ);
         op.CombineTrials(block, matrix, block);
         op.ProjectTrialBorderInto(block, block, 0UZ, 0UZ, storage);
       };
@@ -422,10 +431,16 @@ EigenSolverReport HermitianEigenInto(const Space& space, Operator&& op,
   const auto orthogonalize_trial = [&](auto direction) {
     if constexpr (can_bound_trials) {
       if (bounded_trials) {
-        const auto geometry = op.TrialOrthogonalization(v, active);
-        return OrthogonalizeVectorInto(geometry, active, direction,
-                                       coefficients, temporary,
-                                       options.orthogonalization, &report.work);
+        if constexpr (streams_trial_projection) {
+          return op.OrthogonalizeTrialInto(active, direction, coefficients,
+                                           temporary, options.orthogonalization,
+                                           &report.work);
+        } else {
+          const auto geometry = op.TrialOrthogonalization(v, active);
+          return OrthogonalizeVectorInto(
+              geometry, active, direction, coefficients, temporary,
+              options.orthogonalization, &report.work);
+        }
       }
     }
     return OrthogonalizeVectorInto(space, space.Slice(v, 0, active), direction,

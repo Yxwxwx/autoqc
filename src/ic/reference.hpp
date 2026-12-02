@@ -51,6 +51,73 @@ enum class ICRDMStorageLayout : std::uint8_t {
   kFullPacked
 };
 
+enum class RDMLayoutPolicy : std::uint8_t {
+  kAuto,
+  kDense,
+  kPartialPacked,
+  kPacked
+};
+
+template <LapackScalar T>
+constexpr ICRDMStorageLayout ICResolveRDMLayout(RDMLayoutPolicy policy,
+                                                std::size_t n_active) {
+  switch (policy) {
+    case RDMLayoutPolicy::kDense:
+      return ICRDMStorageLayout::kDense;
+    case RDMLayoutPolicy::kPartialPacked:
+      return ICRDMStorageLayout::kPartialPacked;
+    case RDMLayoutPolicy::kPacked:
+      return ICRDMStorageLayout::kFullPacked;
+    case RDMLayoutPolicy::kAuto:
+      // Scalar joint-pair packing pays off from six active orbitals.
+      return std::same_as<T, double> && n_active < 6
+                 ? ICRDMStorageLayout::kDense
+                 : ICRDMStorageLayout::kFullPacked;
+  }
+  throw ArrayError(ArrayErrorCode::kLayout);
+}
+
+template <LapackScalar T>
+constexpr std::array<std::size_t, 5> ICRDMElements(std::size_t active,
+                                                   std::size_t max_rank,
+                                                   ICRDMStorageLayout layout) {
+  ArrayRequire(max_rank <= 4 && layout <= ICRDMStorageLayout::kFullPacked);
+  std::array<std::size_t, 5> counts{1};
+  std::size_t power = 1;
+  for (std::size_t k = 1; k <= max_rank; ++k) {
+    if constexpr (!std::same_as<T, double>) {
+      const auto c = WickCombinationCount(active, k);
+      if (layout == ICRDMStorageLayout::kFullPacked) {
+        counts[k] = ArrayMultiply(c, c);
+        continue;
+      }
+      power = ArrayMultiply(power, active);
+      counts[k] = ArrayMultiply(
+          layout == ICRDMStorageLayout::kPartialPacked ? c : power, power);
+    } else if (k == 4 && layout != ICRDMStorageLayout::kDense) {
+      const auto pairs = ArrayMultiply(active, active);
+      const auto half = WickMultisetCombinationCount(pairs, 2);
+      counts[k] = layout == ICRDMStorageLayout::kFullPacked
+                      ? WickMultisetCombinationCount(pairs, 4)
+                      : ArrayMultiply(half, half);
+    } else {
+      power = ArrayMultiply(power, active);
+      counts[k] = ArrayMultiply(power, power);
+    }
+  }
+  return counts;
+}
+
+template <LapackScalar T>
+constexpr std::size_t ICRDMPairBytes(std::size_t active, std::size_t max_rank,
+                                     ICRDMStorageLayout layout) {
+  std::size_t elements = 0;
+  for (const auto count : ICRDMElements<T>(active, max_rank, layout)) {
+    elements = ArraySizeAdd(elements, count);
+  }
+  return ArrayMultiply(elements, sizeof(T));
+}
+
 enum class ICTimeReversalPolicy : std::uint8_t {
   kOff = 0,
   kAuto = 1,
@@ -106,52 +173,93 @@ struct ICReferenceRDM {
            sizeof(T);
   }
 
-  bool SupportsZeroCopyAdjoint() const noexcept {
-    if constexpr (kSpinor) {
-      return layout != ICRDMStorageLayout::kPartialPacked;
-    } else {
-      return true;
-    }
+  static constexpr bool SupportsZeroCopyAdjoint() noexcept {
+    return true;
   }
 
-  // Exact reverse-pair adjoint reuse: Gamma^{(k), AB} = (Gamma^{(k), BA})†.
-  // Avoids computing the lower triangle of (B, A) transition RDMs.
+  // Explicit owning copy for callers that need a separate reverse transition.
   ICReferenceRDM MakeAdjoint(Allocator allocator) const {
     ICReferenceRDM out;
     out.n_active = n_active;
     out.max_rank = max_rank;
+    out.layout = layout;
     out.rdm0 = ArrayConjugate(rdm0);
     out.rdm0_buf = AllocateSolverBuffer<T>(allocator, 1);
-    out.rdm0_buf.Span()[0] = out.rdm0;
-
-    auto conj_square = [&](const Buffer<T>& src, std::size_t side) {
-      auto dst = AllocateSolverBuffer<T>(allocator, src.Size());
-      for (std::size_t p = 0; p < side; ++p) {
-        for (std::size_t q = 0; q < side; ++q) {
-          dst.Span()[p * side + q] = ArrayConjugate(src.Span()[q * side + p]);
+    out.rdm0_buf.Data()[0] = out.rdm0;
+    const auto counts = ICRDMElements<T>(n_active, max_rank, layout);
+    auto copy = [&]<std::size_t degree>(const Buffer<T>& src, Buffer<T>& dst) {
+      if (degree > max_rank) {
+        return;
+      }
+      ArrayRequire(src.Size() == counts[degree], ArrayErrorCode::kShape);
+      dst = AllocateSolverBuffer<T>(allocator, src.Size());
+      if (src.Size() == 0) {
+        return;
+      }
+      const auto reverse =
+          BindRDMLeaf<8>(degree, {.identity = 1, .extent = n_active}, true);
+      if constexpr (!kSpinor && degree == 4) {
+        if (layout != ICRDMStorageLayout::kDense) {
+          const auto pairs = ArrayMultiply(n_active, n_active);
+          // A sorted multiset c[j] is colex-ranked as the strict tuple c[j]+j.
+          auto decode = [&]<std::size_t width>(std::size_t code,
+                                               std::size_t offset, auto& at) {
+            const WickExcitationLayout<width> tuples(
+                ArraySizeAdd(pairs, width - 1), width);
+            const auto coords = tuples.Coordinates(code);
+            for (std::size_t j = 0; j < width; ++j) {
+              const auto pair = coords[j] - j;
+              at[offset + j] = pair / n_active;
+              at[degree + offset + j] = pair % n_active;
+            }
+          };
+          const auto half = WickMultisetCombinationCount(pairs, 2);
+          for (std::size_t i = 0; i < src.Size(); ++i) {
+            std::array<std::size_t, 8> at{};
+            if (layout == ICRDMStorageLayout::kFullPacked) {
+              decode.template operator()<4>(i, 0, at);
+            } else {
+              decode.template operator()<2>(i / half, 0, at);
+              decode.template operator()<2>(i % half, 2, at);
+            }
+            dst.Data()[i] = reverse.Read(at);
+          }
+          return;
         }
       }
-      return dst;
+      if constexpr (kSpinor && degree > 1) {
+        if (layout == ICRDMStorageLayout::kPartialPacked) {
+          const WickExcitationLayout<degree> tuples(n_active, degree);
+          const auto width = src.Size() / tuples.Elements();
+          for (std::size_t p = 0; p < tuples.Elements(); ++p) {
+            auto at = tuples.Coordinates(p);
+            for (std::size_t q = 0; q < width; ++q) {
+              auto rem = q;
+              for (auto j = degree; j-- > 0;) {
+                at[degree + j] = rem % n_active;
+                rem /= n_active;
+              }
+              dst.Data()[p * width + q] = reverse.Read(at);
+            }
+          }
+          return;
+        }
+      }
+      std::size_t side = 1;
+      if (kSpinor && layout == ICRDMStorageLayout::kFullPacked) {
+        side = WickCombinationCount(n_active, degree);
+      } else {
+        for (std::size_t i = 0; i < degree; ++i) {
+          side = ArrayMultiply(side, n_active);
+        }
+      }
+      CopyInto(NDArray<const T, 2>(src.Span(), {side, side}).Adjoint(),
+               NDArray<T, 2>(dst.Span(), {side, side}));
     };
-
-    if (max_rank >= 1) {
-      out.rdm1 = conj_square(rdm1, n_active);
-    }
-    if (max_rank >= 2) {
-      const auto side =
-          kSpinor ? WickCombinationCount(n_active, 2) : n_active * n_active;
-      out.rdm2 = conj_square(rdm2, side);
-    }
-    if (max_rank >= 3) {
-      const auto side = kSpinor ? WickCombinationCount(n_active, 3)
-                                : n_active * n_active * n_active;
-      out.rdm3 = conj_square(rdm3, side);
-    }
-    if (max_rank >= 4) {
-      const auto side = kSpinor ? WickCombinationCount(n_active, 4)
-                                : n_active * n_active * n_active * n_active;
-      out.rdm4 = conj_square(rdm4, side);
-    }
+    copy.template operator()<1>(rdm1, out.rdm1);
+    copy.template operator()<2>(rdm2, out.rdm2);
+    copy.template operator()<3>(rdm3, out.rdm3);
+    copy.template operator()<4>(rdm4, out.rdm4);
     return out;
   }
 
@@ -166,9 +274,7 @@ struct ICReferenceRDM {
       std::uint8_t sector = 0) const {
     ArrayRequire(rank <= max_rank && active_space.extent == n_active,
                  ArrayErrorCode::kShape);
-    if (adjoint) {
-      ArrayRequire(SupportsZeroCopyAdjoint(), ArrayErrorCode::kLayout);
-    }
+    ArrayRequire(rank <= 4 && 2 * rank <= tensor_rank, ArrayErrorCode::kShape);
     const bool use_sym = sym != nullptr && sym->IsNontrivial() &&
                          active_irreps.size() == n_active;
     auto attach_sym = [&](auto bnd) {
@@ -239,32 +345,19 @@ struct ICReferenceRDM {
           st[k] = stride;
           stride *= as<std::ptrdiff_t>(sh[k]);
         }
+        if (adjoint) {
+          std::rotate(groups.begin(), groups.begin() + 1,
+                      groups.begin() + 1 + rank);
+          std::rotate(sh.begin(), sh.begin() + 1, sh.begin() + 1 + rank);
+          std::rotate(st.begin(), st.begin() + 1, st.begin() + 1 + rank);
+        }
         return attach_sym(WickContractionInput<T, tensor_rank>::Packed(
             NDArray<const T>(
                 buf.Span(), std::span<const std::size_t>(sh).first(1 + rank),
-                std::span<const std::ptrdiff_t>(st).first(1 + rank), 0, false),
+                std::span<const std::ptrdiff_t>(st).first(1 + rank), 0,
+                adjoint),
             doms, std::span<const std::size_t>(groups).first(1 + rank)));
       }
-      // Spinor kDense (small active spaces only; explicitly requested).
-      std::array<std::size_t, 8> shape{};
-      std::array<std::ptrdiff_t, 8> strides{};
-      std::ptrdiff_t stride = 1;
-      for (std::size_t k = 2 * rank; k-- > 0;) {
-        shape[k] = n_active;
-        strides[k] = stride;
-        stride *= as<std::ptrdiff_t>(n_active);
-      }
-      if (adjoint) {
-        for (std::size_t k = 0; k < rank; ++k) {
-          std::swap(strides[k], strides[rank + k]);
-        }
-      }
-      return attach_sym(WickContractionInput<T, tensor_rank>::Dense(
-          NDArray<const T>(
-              buf.Span(), std::span<const std::size_t>(shape).first(2 * rank),
-              std::span<const std::ptrdiff_t>(strides).first(2 * rank), 0,
-              adjoint),
-          doms));
     } else {
       if (rank == 4 && layout == ICRDMStorageLayout::kFullPacked) {
         const auto h4 = CISpinFreeJointPackedCount(n_active, 4);
@@ -282,26 +375,26 @@ struct ICReferenceRDM {
             NDArray<const T>(buf.Span(), sh, st, 0, adjoint), doms, 2, 2,
             adjoint));
       }
-      std::array<std::size_t, 8> shape{};
-      std::array<std::ptrdiff_t, 8> strides{};
-      std::ptrdiff_t stride = 1;
-      for (std::size_t k = 2 * rank; k-- > 0;) {
-        shape[k] = n_active;
-        strides[k] = stride;
-        stride *= as<std::ptrdiff_t>(n_active);
-      }
-      if (adjoint) {
-        for (std::size_t k = 0; k < rank; ++k) {
-          std::swap(strides[k], strides[rank + k]);
-        }
-      }
-      return attach_sym(WickContractionInput<T, tensor_rank>::Dense(
-          NDArray<const T>(
-              buf.Span(), std::span<const std::size_t>(shape).first(2 * rank),
-              std::span<const std::ptrdiff_t>(strides).first(2 * rank), 0,
-              adjoint),
-          doms));
     }
+    std::array<std::size_t, 8> shape{};
+    std::array<std::ptrdiff_t, 8> strides{};
+    std::ptrdiff_t stride = 1;
+    for (std::size_t k = 2 * rank; k-- > 0;) {
+      shape[k] = n_active;
+      strides[k] = stride;
+      stride *= as<std::ptrdiff_t>(n_active);
+    }
+    if (adjoint) {
+      for (std::size_t k = 0; k < rank; ++k) {
+        std::swap(strides[k], strides[rank + k]);
+      }
+    }
+    return attach_sym(WickContractionInput<T, tensor_rank>::Dense(
+        NDArray<const T>(
+            buf.Span(), std::span<const std::size_t>(shape).first(2 * rank),
+            std::span<const std::ptrdiff_t>(strides).first(2 * rank), 0,
+            adjoint),
+        doms));
   }
 
   // Verify exact partial-trace sum rules:
@@ -316,34 +409,18 @@ struct ICReferenceRDM {
       }
       max_err = std::max(max_err, std::abs(tr - as<double>(n_act_elec) * rdm0));
     }
-    if (max_rank >= 2 && n_active >= 2) {
-      if constexpr (!kSpinor) {
-        for (std::size_t p = 0; p < n_active; ++p) {
-          for (std::size_t q = 0; q < n_active; ++q) {
-            double acc = 0.0;
-            for (std::size_t r = 0; r < n_active; ++r) {
-              acc +=
-                  rdm2.Span()[((p * n_active + r) * n_active + q) * n_active +
-                              r];
-            }
-            const double expected =
-                as<double>(n_act_elec > 0 ? n_act_elec - 1 : 0) *
-                rdm1.Span()[p * n_active + q];
-            max_err = std::max(max_err, std::abs(acc - expected));
+    if (max_rank >= 2) {
+      const auto two = BindRDMLeaf<4>(2, {.identity = 1, .extent = n_active});
+      const auto other = as<double>(n_act_elec ? n_act_elec - 1 : 0);
+      for (std::size_t p = 0; p < n_active; ++p) {
+        for (std::size_t q = 0; q < n_active; ++q) {
+          T trace{};
+          for (std::size_t r = 0; r < n_active; ++r) {
+            trace += two.Read(std::array{p, r, q, r});
           }
+          max_err = std::max(
+              max_err, std::abs(trace - other * rdm1.Data()[p * n_active + q]));
         }
-      } else {
-        // Packed spinor 2-RDM trace: sum_{p<q} Gamma2[pq, pq] = C(N_A, 2) *
-        // Gamma0
-        const auto c2 = WickCombinationCount(n_active, 2);
-        T tr2{};
-        for (std::size_t pq = 0; pq < c2; ++pq) {
-          tr2 += rdm2.Span()[pq * c2 + pq];
-        }
-        const double expected =
-            as<double>(n_act_elec * (n_act_elec > 0 ? n_act_elec - 1 : 0)) /
-            2.0;
-        max_err = std::max(max_err, std::abs(tr2 - expected * rdm0));
       }
     }
     return max_err;
@@ -492,6 +569,7 @@ struct ICReference {
       std::span<const std::uint8_t> active_irreps = {}) const {
     ArrayRequire(bra < n_states && ket < n_states && max_rank <= 4,
                  ArrayErrorCode::kBounds);
+    const auto counts = ICRDMElements<T>(n_active, max_rank, layout);
     ICReferenceRDM<T> out;
     out.n_active = n_active;
     out.max_rank = max_rank;
@@ -520,7 +598,8 @@ struct ICReference {
                            active_irreps.size() == n_active;
       auto compute_k = [&]<std::size_t degree>(Buffer<T>& dst) {
         const auto c = WickCombinationCount(n_active, degree);
-        Buffer<T> packed = AllocateSolverBuffer<T>(allocator, c * c);
+        Buffer<T> packed =
+            AllocateSolverBuffer<T>(allocator, ArrayMultiply(c, c));
         if (c > 0 && n_act_elec >= degree) {
           if (use_sym) {
             CIPackedSymmetryRDMFromDeterminantsInto<degree>(
@@ -634,11 +713,11 @@ struct ICReference {
         NDArray<double, 2> r1{};
         NDArray<double, 4> r2{};
         NDArray<double, 6> r3{};
-        out.rdm1 = AllocateSolverBuffer<double>(allocator, n_active * n_active);
-        const auto n2 = n_active * n_active;
-        out.rdm2 = AllocateSolverBuffer<double>(allocator, n2 * n2);
-        const auto n3 = n2 * n_active;
-        out.rdm3 = AllocateSolverBuffer<double>(allocator, n3 * n3);
+        out.rdm1 = AllocateSolverBuffer<double>(allocator, counts[1]);
+
+        out.rdm2 = AllocateSolverBuffer<double>(allocator, counts[2]);
+
+        out.rdm3 = AllocateSolverBuffer<double>(allocator, counts[3]);
         const auto h4 = CISpinFreeJointPackedCount(n_active, 4);
         Buffer<double> r4_joint = AllocateSolverBuffer<double>(allocator, h4);
         if (owns) {
@@ -666,7 +745,7 @@ struct ICReference {
           // H(n^2,2)]
           const auto pairs = n_active * n_active;
           const auto h2 = (pairs * (pairs + 1)) / 2;
-          out.rdm4 = AllocateSolverBuffer<double>(allocator, h2 * h2);
+          out.rdm4 = AllocateSolverBuffer<double>(allocator, counts[4]);
           std::array<std::size_t, 4> cs{};
           for (std::size_t c2 = 0, row = 0; c2 < pairs; ++c2) {
             for (std::size_t c1 = 0; c1 <= c2; ++c1, ++row) {
@@ -688,23 +767,21 @@ struct ICReference {
       }
       CISpinFreeRDMOutputs<double> targets{};
       if (max_rank >= 1) {
-        out.rdm1 = AllocateSolverBuffer<double>(allocator, n_active * n_active);
+        out.rdm1 = AllocateSolverBuffer<double>(allocator, counts[1]);
         if (owns) {
           targets.rdm1 =
               NDArray<double, 2>(out.rdm1.Span(), {n_active, n_active});
         }
       }
       if (max_rank >= 2) {
-        const auto n2 = n_active * n_active;
-        out.rdm2 = AllocateSolverBuffer<double>(allocator, n2 * n2);
+        out.rdm2 = AllocateSolverBuffer<double>(allocator, counts[2]);
         if (owns) {
           targets.rdm2 = NDArray<double, 4>(
               out.rdm2.Span(), {n_active, n_active, n_active, n_active});
         }
       }
       if (max_rank >= 3) {
-        const auto n3 = n_active * n_active * n_active;
-        out.rdm3 = AllocateSolverBuffer<double>(allocator, n3 * n3);
+        out.rdm3 = AllocateSolverBuffer<double>(allocator, counts[3]);
         if (owns) {
           targets.rdm3 = NDArray<double, 6>(
               out.rdm3.Span(),
@@ -712,8 +789,7 @@ struct ICReference {
         }
       }
       if (max_rank >= 4) {
-        const auto n4 = n_active * n_active * n_active * n_active;
-        out.rdm4 = AllocateSolverBuffer<double>(allocator, n4 * n4);
+        out.rdm4 = AllocateSolverBuffer<double>(allocator, counts[4]);
         if (owns) {
           targets.rdm4 = NDArray<double, 8>(
               out.rdm4.Span(), {n_active, n_active, n_active, n_active,

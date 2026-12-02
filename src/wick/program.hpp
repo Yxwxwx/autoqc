@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -186,8 +187,18 @@ class WickContractionWorkspace {
     return Slot(Data::outputs[output]);
   }
   void Execute(std::span<T> scratch,
-               WickExecutionProfile* profile = nullptr) const {
+               WickExecutionProfile* profile = nullptr) const
+    requires(!requires { Data::ExternalStep(0UZ); })
+  {
     ExecuteValues<false>(scratch, profile);
+  }
+  // A lowered unary node may consume a caller-owned tiled linear map. The
+  // original program still determines its operands, coefficient and lifetime.
+  template <class Apply>
+  void ExecuteExternal(std::span<T> scratch, Apply&& apply) const
+    requires requires { Data::ExternalStep(0UZ); }
+  {
+    ExecuteValues<false>(scratch, nullptr, std::forward<Apply>(apply));
   }
   // Rebind leaf buffers with identical layout/domains/conjugation so compiled
   // einsum plans, panel descriptors, and lookup maps are reused across calls.
@@ -1317,9 +1328,10 @@ class WickContractionWorkspace {
                           Coefficient(step),
                           Data::steps[step].first ? T{} : T{1});
   }
-  template <bool derivatives_only>
+  template <bool derivatives_only, class Apply = std::nullptr_t>
   void ExecuteValues(std::span<T> scratch,
-                     WickExecutionProfile* profile = nullptr) const {
+                     WickExecutionProfile* profile = nullptr,
+                     Apply&& external = nullptr) const {
     const Timer<> val_timer;
     constexpr auto needed = DerivativeValues();
     ArrayRequire(scratch.size() >= scratch_, ArrayErrorCode::kWorkspace);
@@ -1378,6 +1390,14 @@ class WickContractionWorkspace {
     for (std::size_t step = 0; step < Data::steps.size(); ++step) {
       if constexpr (derivatives_only) {
         if (!needed[Data::steps[step].output]) {
+          continue;
+        }
+      }
+      if constexpr (!std::same_as<std::remove_cvref_t<Apply>, std::nullptr_t>) {
+        if (Data::ExternalStep(step)) {
+          const auto& spec = Data::steps[step];
+          external(View(spec.inputs[0]), Mutable(spec.output),
+                   Coefficient(step), spec.first ? T{} : T{1});
           continue;
         }
       }

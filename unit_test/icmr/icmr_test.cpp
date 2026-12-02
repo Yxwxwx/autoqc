@@ -2,13 +2,16 @@
 #include <array>
 #include <cmath>
 #include <complex>
+#include <concepts>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <span>
 #include <vector>
 
 #include <gtest/gtest.h>
 
+#include "ci/space.hpp"
 #include "ic/caspt2_kernels.hpp"
 #include "ic/effective.hpp"
 #include "ic/equations.hpp"
@@ -23,7 +26,9 @@
 #include "utils/cast.hpp"
 #include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
-#include "utils/parallel.hpp"
+#include "utils/solver.hpp"
+#include "utils/symmetry.hpp"
+#include "wick/multireference.hpp"
 #include "wick/packed.hpp"
 #include "wick/program.hpp"
 
@@ -74,6 +79,73 @@ static void ExecuteICMRProgram(const ICMOIntegrals<T>& ints,
 // ============================================================================
 // 1. Metric Orthogonalization & Effective Hamiltonian Unit Tests
 // ============================================================================
+
+TEST(ICMRKernels, TransitionAdjointsPreserveEveryExactLayout) {
+  const auto allocator = SystemAllocator();
+  auto check = [&]<class T>(std::size_t active, std::size_t dimension) {
+    ICReference<T> ref;
+    ref.n_active = active;
+    ref.n_states = 2;
+    ref.n_act_elec = 4;
+    ref.n_act_alpha = 2;
+    ref.n_act_beta = 2;
+    ref.ci_dim = dimension;
+    ref.ci_vectors = AllocateSolverBuffer<T>(allocator, 2 * dimension);
+    for (std::size_t i = 0; i < 2 * dimension; ++i) {
+      const auto angle = as<double>(i + 1);
+      if constexpr (std::same_as<T, double>) {
+        ref.ci_vectors.Data()[i] = std::sin(angle);
+      } else {
+        ref.ci_vectors.Data()[i] = {std::sin(angle), std::cos(2 * angle)};
+      }
+    }
+    const auto expected =
+        ref.ComputeRDM(1, 0, 4, allocator, nullptr, ICRDMStorageLayout::kDense);
+    for (const auto layout :
+         {ICRDMStorageLayout::kDense, ICRDMStorageLayout::kPartialPacked,
+          ICRDMStorageLayout::kFullPacked}) {
+      const auto rdm = ref.ComputeRDM(0, 1, 4, allocator, nullptr, layout);
+      EXPECT_EQ(rdm.PayloadBytes(), ICRDMPairBytes<T>(active, 4, layout));
+      EXPECT_LT(rdm.MaxPartialTraceError(4), 1e-10);
+      const auto reverse = rdm.MakeAdjoint(allocator);
+      EXPECT_EQ(reverse.layout, layout);
+      const auto direct = ref.ComputeRDM(1, 0, 4, allocator, nullptr, layout);
+      for (const auto member :
+           {&ICReferenceRDM<T>::rdm0_buf, &ICReferenceRDM<T>::rdm1,
+            &ICReferenceRDM<T>::rdm2, &ICReferenceRDM<T>::rdm3,
+            &ICReferenceRDM<T>::rdm4}) {
+        const auto x = (reverse.*member).Span(), y = (direct.*member).Span();
+        ASSERT_EQ(x.size(), y.size());
+        double error = 0;
+        for (std::size_t i = 0; i < x.size(); ++i) {
+          error = std::max(error, std::abs(x[i] - y[i]));
+        }
+        EXPECT_LT(error, 1e-10);
+      }
+      for (std::size_t k = 0; k <= 4; ++k) {
+        const IndexSpace space{.identity = 1, .extent = active};
+        const auto adj = rdm.template BindRDMLeaf<8>(k, space, true);
+        const auto want = expected.template BindRDMLeaf<8>(k, space);
+        std::array<std::size_t, 8> at{};
+        double error = 0;
+        // Sample repeated and distinct tuples in the logical space.
+        for (std::size_t q = 0; q < 257; ++q) {
+          for (std::size_t j = 0; j < 2 * k; ++j) {
+            at[j] = (q / (j + 1) + j) % active;
+          }
+          const auto point = std::span(at).first(2 * k);
+          error = std::max(error, std::abs(adj.Read(point) - want.Read(point)));
+        }
+        EXPECT_LT(error, 1e-10);
+      }
+    }
+  };
+  check.template operator()<double>(3, 9);
+  check.template operator()<std::complex<double>>(5, 5);
+  EXPECT_THROW((void)ICRDMPairBytes<double>(kMaxAllocation, 4,
+                                            ICRDMStorageLayout::kDense),
+               ArrayError);
+}
 
 TEST(ICMetric, RankRevealingExtendedRefinementAndNegativeEigenvalueGate) {
   BudgetAllocator budget(SystemAllocator(), 16UZ * 1024 * 1024);

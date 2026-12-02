@@ -44,7 +44,6 @@
 #include "utils/storage.hpp"
 #include "utils/threading.hpp"
 #include "utils/timer.hpp"
-#include "wick/contraction.hpp"
 #include "wick/packed.hpp"
 
 namespace autoqc {
@@ -71,13 +70,6 @@ enum class NEVPT2Storage : std::uint8_t {
   kInCore = 1,
   kOutOfCore = 2
 };
-enum class RDMLayoutPolicy : std::uint8_t {
-  kAuto = 0,
-  kDense = 1,
-  kPartialPacked = 2,
-  kPacked = 3
-};
-
 struct NEVPT2ResolvedMode {
   NEVPT2Variant variant = NEVPT2Variant::kFIC;
   NEVPT2Method method = NEVPT2Method::kSS;
@@ -348,26 +340,7 @@ inline std::size_t NEVPT2PeakRssBytes() noexcept {
 template <LapackScalar T>
 constexpr ICRDMStorageLayout NEVPT2ResolveRDMLayout(RDMLayoutPolicy policy,
                                                     std::size_t n_active) {
-  constexpr bool kSpinor = !std::same_as<T, double>;
-  switch (policy) {
-    case RDMLayoutPolicy::kDense:
-      return ICRDMStorageLayout::kDense;
-    case RDMLayoutPolicy::kPartialPacked:
-      return ICRDMStorageLayout::kPartialPacked;
-    case RDMLayoutPolicy::kPacked:
-      return ICRDMStorageLayout::kFullPacked;
-    case RDMLayoutPolicy::kAuto:
-      if constexpr (kSpinor) {
-        return ICRDMStorageLayout::kFullPacked;
-      } else {
-        // Measured N2 Pareto crossover: FullPacked (JointPairs) is both
-        // 13-16x smaller and 1.3-2.0x faster end-to-end than Dense for
-        // n_active >= 6 (O2 CAS(8,6), C2 CAS(8,8)).
-        return n_active >= 6 ? ICRDMStorageLayout::kFullPacked
-                             : ICRDMStorageLayout::kDense;
-      }
-  }
-  return kSpinor ? ICRDMStorageLayout::kFullPacked : ICRDMStorageLayout::kDense;
+  return ICResolveRDMLayout<T>(policy, n_active);
 }
 
 // Preflight memory plan for NEVPT2 admission (using build-time manifest
@@ -403,28 +376,8 @@ NEVPT2MemoryPlan NEVPT2EstimatePlan(const ICSpaceDimensions& dims,
   const auto na = dims.n_active;
   const std::size_t sym_div = std::max<std::size_t>(1, n_sym_blocks);
 
-  // Estimate single (b, k) RDM pair bytes for the selected layout.
-  if constexpr (kSpinor) {
-    const auto c2 = WickCombinationCount(na, 2);
-    const auto c3 = WickCombinationCount(na, 3);
-    const auto c4 = WickCombinationCount(na, 4);
-    const std::size_t n4 =
-        (plan.rdm_layout == ICRDMStorageLayout::kFullPacked) ? c4 * c4
-        : (plan.rdm_layout == ICRDMStorageLayout::kPartialPacked)
-            ? c4 * na * na * na * na
-            : na * na * na * na * na * na * na * na;
-    plan.rdm_pair_bytes = (na * na + c2 * c2 + c3 * c3 + n4) * sizeof(T);
-  } else {
-    const auto na2 = na * na;
-    const auto na4 = na2 * na2;
-    const auto h2 = (na2 * (na2 + 1)) / 2;
-    const auto h4 = WickMultisetCombinationCount(na2, 4);
-    const std::size_t n4 =
-        (plan.rdm_layout == ICRDMStorageLayout::kFullPacked)      ? h4
-        : (plan.rdm_layout == ICRDMStorageLayout::kPartialPacked) ? h2 * h2
-                                                                  : na4 * na4;
-    plan.rdm_pair_bytes = (na2 + na4 + na4 * na2 + n4) * sizeof(T);
-  }
+  plan.rdm_pair_bytes =
+      ICRDMPairBytes<T>(na, plan.max_rdm_rank, plan.rdm_layout);
 
   std::size_t max_md = 0;
   std::size_t max_d = 0;

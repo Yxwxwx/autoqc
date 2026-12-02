@@ -9,6 +9,7 @@
 #include <limits>
 #include <span>
 #include <type_traits>
+#include <utility>
 
 #include "utils/allocator.hpp"
 #include "utils/cast.hpp"
@@ -361,6 +362,9 @@ class ICMetricSpace {
     return {transform_.Span(), {raw_dim_, kept_dim_}};
   }
   NDArray<const T, 2> Transform() const&& = delete;
+  Buffer<T> TakeTransform() && {
+    return std::move(transform_);
+  }
 
   NDArray<const T, 2> Eigenvectors() const& {
     return {eigenvectors_.Span(), {raw_dim_, raw_dim_}};

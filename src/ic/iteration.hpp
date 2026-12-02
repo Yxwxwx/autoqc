@@ -1,0 +1,984 @@
+#ifndef AUTOQC_IC_ITERATION_HPP
+#define AUTOQC_IC_ITERATION_HPP
+
+#include <algorithm>
+#include <array>
+#include <complex>
+#include <concepts>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <optional>
+#include <span>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "ic/driver.hpp"
+#include "ic/equations.hpp"
+#include "ic/integrals.hpp"
+#include "ic/reference.hpp"
+#include "ic/spaces.hpp"
+#include "utils/allocator.hpp"
+#include "utils/cast.hpp"
+#include "utils/ga.hpp"
+#include "utils/ga_solver.hpp"
+#include "utils/lapack.hpp"
+#include "utils/memory_plan.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/parallel.hpp"
+#include "utils/resources.hpp"
+#include "utils/scratch.hpp"
+#include "utils/solver.hpp"
+#include "utils/storage.hpp"
+#include "utils/symmetry.hpp"
+#include "wick/multireference.hpp"
+
+namespace autoqc {
+
+enum class ICStorage : std::uint8_t { kAuto, kInCore, kOutOfCore };
+
+struct ICIterationOptions {
+  ICStorage storage = ICStorage::kAuto;
+  RDMLayoutPolicy rdm_layout = RDMLayoutPolicy::kAuto;
+  ICTimeReversalPolicy time_reversal = ICTimeReversalPolicy::kAuto;
+  bool use_symmetry = true;
+  bool use_canonical_outputs = true;
+  std::size_t operand_cache_bytes = 0;
+  std::size_t memory_budget_bytes = 0;
+  std::string_view scratch_dir;
+
+  template <LapackScalar T>
+  ICPrepareFlags Preparation(std::size_t active) const {
+    ArrayRequire(storage <= ICStorage::kOutOfCore &&
+                     time_reversal <= ICTimeReversalPolicy::kForce,
+                 ArrayErrorCode::kLayout);
+    return {.rdm_layout = ICResolveRDMLayout<T>(rdm_layout, active),
+            .operand_cache_bytes = operand_cache_bytes,
+            .use_canonical_outputs = use_canonical_outputs,
+            .use_symmetry_blocking = use_symmetry,
+            .time_reversal = time_reversal};
+  }
+};
+
+struct ICIterationMemory {
+  bool stream_active_matrices = false;
+  std::size_t integral_bytes = 0, class_bytes = 0, pair_bytes = 0,
+              eigh_bytes = 0;
+  std::size_t planned_bytes = 0, limit = 0, peak_bytes = 0;
+  // The outer molecular build may own transformed integrals and the CAS
+  // reference concurrently with the low-level solve.
+  std::size_t input_live_bytes = 0, input_peak_bytes = 0;
+};
+
+inline std::size_t ICIterationLimit(const ICIterationOptions& options,
+                                    const ExecutionContext* context,
+                                    std::size_t available = kMaxAllocation) {
+  if (context && context->MemoryLimit()) {
+    available = std::min(available, context->MemoryLimit());
+  }
+  return options.memory_budget_bytes
+             ? std::min(available, options.memory_budget_bytes)
+             : available;
+}
+
+inline std::size_t ICCommonCapacity(ExecutionContext* context,
+                                    std::size_t local) {
+  return context && context->Size() > 1
+             ? kMaxAllocation - context->MaxCount(kMaxAllocation - local)
+             : local;
+}
+
+inline std::pair<std::size_t, std::size_t> ICOwnedRange(
+    std::size_t n, const ExecutionContext* context) {
+  if (!context || context->Size() == 1) {
+    return {0, n};
+  }
+  const auto ranks = as<std::size_t>(context->Size()),
+             rank = as<std::size_t>(context->Rank());
+  const auto base = n / ranks, extra = n % ranks,
+             first = rank * base + std::min(rank, extra);
+  return {first, first + base + as<std::size_t>(rank < extra)};
+}
+
+template <LapackScalar T>
+constexpr ICIterationMemory ICIterationPreflight(
+    ICSpaceDimensions dims, std::size_t states, ICIntegralDemand demand,
+    ICRDMStorageLayout layout, std::size_t limit,
+    ICStorage storage = ICStorage::kAuto) {
+  ICIterationMemory result{.limit = limit};
+  const std::array lengths{dims.n_inactive, dims.n_active, dims.n_external};
+  constexpr std::array domains{MROrbitalDomain::kInactive,
+                               MROrbitalDomain::kActive,
+                               MROrbitalDomain::kExternal};
+  const auto n2 = ArrayMultiply(dims.Total(), dims.Total());
+  auto integrals =
+      ArrayMultiply(4, n2);  // Full and blocked core and state-averaged Fock.
+  for (const auto n : lengths) {
+    integrals = ArraySizeAdd(integrals, ArrayMultiply(n, n));
+  }
+  for (std::size_t a = 0; a < 3; ++a) {
+    for (std::size_t b = 0; b < 3; ++b) {
+      for (std::size_t c = 0; c < 3; ++c) {
+        for (std::size_t d = 0; d < 3; ++d) {
+          if (ICBlockRequired(demand, domains[a], domains[b], domains[c],
+                              domains[d])) {
+            integrals = ArraySizeAdd(
+                integrals,
+                ArrayMultiply(ArrayMultiply(lengths[a], lengths[b]),
+                              ArrayMultiply(lengths[c], lengths[d])));
+          }
+        }
+      }
+    }
+  }
+  std::size_t matrices = 0, sources = 0, largest = 0, tile = 0;
+  for (std::size_t c = 0; c < ICClassCount<T>(); ++c) {
+    const auto d = ICClassActiveDim<T>(c, dims.n_active),
+               md = ArrayMultiply(states, d);
+    const auto matrix = ArrayMultiply(md, md),
+               tuples = ICExternalTupleCount<T>(c, dims);
+    matrices = ArraySizeAdd(matrices, ArrayMultiply(2, matrix));
+    tile = std::max(tile, ArrayMultiply(d, d));
+    if (tuples) {
+      largest = std::max(largest, matrix);
+      sources = ArraySizeAdd(sources,
+                             ArrayMultiply(tuples, ArrayMultiply(md, states)));
+    }
+  }
+  result.pair_bytes = ICRDMPairBytes<T>(dims.n_active, 4, layout);
+  result.integral_bytes = ArrayMultiply(integrals, sizeof(T));
+  const auto eigensystem = ArrayMultiply(
+      2, largest);  // Hermitian working copy and raw eigenvectors.
+  result.eigh_bytes = ArrayMultiply(eigensystem, sizeof(T));
+  const auto workspace = [&](bool disk) {
+    return ModuleMemoryPlan<7>::Prepare(
+               {ModuleMemorySlot::For<T>(integrals, 0, 3,
+                                         MemoryPurpose::kPersistent),
+                ModuleMemorySlot::For<T>(sources, 1, 3, MemoryPurpose::kPhase),
+                ModuleMemorySlot::For<T>(disk ? 0 : matrices, 1, 3,
+                                         MemoryPurpose::kPhase),
+                ModuleMemorySlot::For<T>(disk ? ArrayMultiply(2, tile) : 0, 1,
+                                         3, MemoryPurpose::kWorker),
+                ModuleMemorySlot::For<std::byte>(result.pair_bytes, 1, 2,
+                                                 MemoryPurpose::kWorker),
+                ModuleMemorySlot::For<T>(disk ? ArrayMultiply(2, largest) : 0,
+                                         2, 3, MemoryPurpose::kPhase),
+                ModuleMemorySlot::For<T>(eigensystem, 2, 3,
+                                         MemoryPurpose::kPhase)})
+        .Bytes();
+  };
+  result.stream_active_matrices =
+      storage == ICStorage::kOutOfCore ||
+      (storage == ICStorage::kAuto && workspace(false) > limit);
+  result.class_bytes = ArrayMultiply(
+      ArraySizeAdd(sources, result.stream_active_matrices
+                                ? ArraySizeAdd(ArrayMultiply(2, largest),
+                                               ArrayMultiply(2, tile))
+                                : matrices),
+      sizeof(T));
+  result.planned_bytes = workspace(result.stream_active_matrices);
+  ArrayRequire(result.planned_bytes <= limit, ArrayErrorCode::kWorkspace);
+  return result;
+}
+
+inline std::size_t ICRDMCacheBudget(const ICIterationMemory& memory,
+                                    ICStorage storage, std::size_t available) {
+  if (storage != ICStorage::kAuto) {
+    return available;
+  }
+  const auto staging =
+      ArraySizeAdd(memory.pair_bytes, 2 * sizeof(std::complex<double>));
+  return std::min(available,
+                  std::max(staging, memory.limit - memory.planned_bytes));
+}
+
+struct ICIterationProfile {
+  ICPrepareProfile preparation;
+  ICIterationMemory memory;
+  std::size_t eri_packed_bytes = 0, eri_read_bytes = 0, eri_written_bytes = 0;
+  std::size_t local_rdm_pairs = 0, resident_rdm_bytes = 0;
+  std::size_t rdm_read_bytes = 0, rdm_written_bytes = 0;
+  std::size_t operator_applications = 0, wick_plan_builds = 0;
+  double ao2mo_seconds = 0, reference_seconds = 0, orbital_seconds = 0,
+         basis_seconds = 0, solver_seconds = 0;
+  double operator_seconds = 0, wick_binding_seconds = 0,
+         wick_action_seconds = 0;
+  std::size_t history_read_bytes = 0, history_written_bytes = 0;
+  std::size_t history_workspace_bytes = 0;
+  std::size_t class_read_bytes = 0, class_written_bytes = 0;
+  std::size_t root_read_bytes = 0, root_written_bytes = 0;
+  std::size_t local_solver_elements = 0, global_solver_elements = 0;
+};
+
+#if defined(AUTOQC_USE_HDF5)
+// Rank-local datasets use a local child context even when a peer is inside a
+// solver collective. The session outlives every open file and dataset.
+class ICIterationScratch {
+ public:
+  ICIterationScratch(ExecutionContext* parent, Allocator allocator,
+                     std::string_view directory)
+      : local_(parent ? parent->Local()
+                      : ExecutionContext(runtime_.emplace(
+                            RuntimeOptions{.use_mpi = false}))),
+        session_(local_, allocator, Root(directory), "ic", "iteration",
+                 {.scope = StorageScope::kRankLocal,
+                  .retention = ScratchRetention::kDelete,
+                  .max_files = 1}) {}
+  ICIterationScratch(const ICIterationScratch&) = delete;
+  ICIterationScratch& operator=(const ICIterationScratch&) = delete;
+  ~ICIterationScratch() {
+    if (!session_.Stats().finished) {
+      try {
+        session_.Finish(false);
+      } catch (...) {
+        return;  // Normal completion propagates close errors from Finish().
+      }
+    }
+  }
+  ScratchSession& Session() {
+    return session_;
+  }
+
+ private:
+  static std::string_view Root(std::string_view directory) {
+    if (!directory.empty()) {
+      return directory;
+    }
+    const char* tmp = std::getenv("TMPDIR");
+    return tmp && *tmp ? tmp : "/tmp";
+  }
+  std::optional<Runtime> runtime_;
+  ExecutionContext local_;
+  ScratchSession session_;
+};
+
+template <LapackScalar T>
+class ICIterationRows {
+ public:
+  ICIterationRows(ExecutionContext* context, Allocator allocator,
+                  std::string_view directory, std::size_t rows,
+                  std::size_t width, std::size_t io_bytes)
+      : scratch_(context, allocator, directory),
+        io_(allocator, io_bytes),
+        file_(scratch_.Session().Open(scratch_.Session().Register("rows"),
+                                      HdfFileMode::kCreateExclusive, 1,
+                                      {.chunk_bytes = 4096,
+                                       .metadata_bytes = 64UZ << 10,
+                                       .sieve_bytes = 4096})),
+        rows_(file_.template Create<T, 2>("values", {.shape = {rows, width}})) {
+  }
+
+  void Write(std::size_t row, std::size_t offset, std::span<const T> data) {
+    if (!data.empty()) {
+      rows_.WriteBlock({row, offset},
+                       NDArray<const T, 2>(data, {1, data.size()}), io_);
+    }
+  }
+  void Read(std::size_t row, std::size_t offset, std::span<T> data) {
+    if (!data.empty()) {
+      rows_.ReadBlockInto({row, offset}, NDArray<T, 2>(data, {1, data.size()}),
+                          io_);
+    }
+  }
+  const IOStats& Stats() const {
+    return io_.Stats();
+  }
+  void Finish() {
+    rows_.Close();
+    file_.Close();
+    scratch_.Session().Finish(true);
+  }
+
+ private:
+  ICIterationScratch scratch_;
+  IOPlan<T, 2> io_;
+  ScratchFile file_;
+  HdfDataset<T, 2> rows_;
+};
+#endif
+
+// Equal-width rows for retained root columns. Reads borrow the resident
+// payload or fill the supplied slab when the bank is on disk.
+template <LapackScalar T>
+class ICIterationBank {
+ public:
+  ICIterationBank(std::size_t rows, std::size_t width,
+                  const ICIterationOptions& options, ExecutionContext* context,
+                  Allocator allocator, std::size_t limit)
+      : width_(width) {
+    const auto elements = ArrayMultiply(rows, width);
+    const auto bytes = ArrayMultiply(elements, sizeof(T));
+    if (!elements ||
+        (options.storage != ICStorage::kOutOfCore && bytes <= limit)) {
+      values_ = AllocateSolverBuffer<T>(allocator, elements);
+      return;
+    }
+    ArrayRequire(options.storage != ICStorage::kInCore,
+                 ArrayErrorCode::kWorkspace);
+#if defined(AUTOQC_USE_HDF5)
+    disk_.emplace(
+        context, allocator, options.scratch_dir, rows, width,
+        std::min({limit, 64UZ << 10,
+                  ArrayMultiply(bytes, kStorageComplex<T> ? 2UZ : 1UZ)}));
+#else
+    (void)context;
+    throw ArrayError(ArrayErrorCode::kBackend);
+#endif
+  }
+  void Write(std::size_t row, std::size_t offset, std::span<const T> values) {
+#if defined(AUTOQC_USE_HDF5)
+    if (disk_) {
+      disk_->Write(row, offset, values);
+      return;
+    }
+#endif
+    std::ranges::copy(
+        values,
+        values_.Span().subspan(row * width_ + offset, values.size()).begin());
+  }
+  std::span<const T> Read(std::size_t row, std::size_t offset,
+                          std::span<T> scratch) {
+#if defined(AUTOQC_USE_HDF5)
+    if (disk_) {
+      disk_->Read(row, offset, scratch);
+      return scratch;
+    }
+#endif
+    return values_.Span().subspan(row * width_ + offset, scratch.size());
+  }
+  void Finish([[maybe_unused]] ICIterationProfile& profile) {
+#if defined(AUTOQC_USE_HDF5)
+    if (disk_) {
+      profile.root_read_bytes += disk_->Stats().read_bytes;
+      profile.root_written_bytes += disk_->Stats().written_bytes;
+      disk_->Finish();
+    }
+#endif
+  }
+
+ private:
+  std::size_t width_;
+  Buffer<T> values_;
+#if defined(AUTOQC_USE_HDF5)
+  std::optional<ICIterationRows<T>> disk_;
+#endif
+};
+
+// Solver banks occupy only the local GA tile. The physical Wick action
+// currently consumes a full trial and returns a reduced full sigma.
+template <LapackScalar T>
+class ICDistributedCoordinates {
+ public:
+  ICDistributedCoordinates(ExecutionContext& context, Allocator allocator,
+                           std::size_t n)
+      : layout_(GlobalArray<T, 1>::Layout(
+            context, allocator,
+            {.shape = {n},
+             .tile_shape = {std::max(
+                 1UZ, n / as<std::size_t>(context.Size()) +
+                          as<std::size_t>(n % as<std::size_t>(context.Size()) !=
+                                          0))},
+             .distribution = GlobalArrayDistribution::kBlock})) {
+    if (layout_.LocalTileCount()) {
+      const auto tile = layout_.LocalTileId(0);
+      offset_ = layout_.Descriptor().TileOrigin(tile)[0];
+      length_ = layout_.Descriptor().TileShape(tile)[0];
+    }
+    CollectivePhase(context, [&] {
+      trial_ = AllocateSolverBuffer<T>(allocator, n);
+      image_ = AllocateSolverBuffer<T>(allocator, n);
+    });
+  }
+  auto Space() const {
+    return GlobalArraySolverSpace<T>::Prepare(layout_.Descriptor().Context(),
+                                              layout_.Handle());
+  }
+  std::size_t Offset() const {
+    return offset_;
+  }
+  void Collect(std::span<const T> local, std::span<T> full) {
+    const auto& desc = layout_.Descriptor();
+    ArrayRequire(local.size() == length_ && full.size() == desc.Shape()[0],
+                 ArrayErrorCode::kShape);
+    if (!local.empty() && local.data() != full.data() + offset_) {
+      std::ranges::copy(local, full.subspan(offset_).begin());
+    }
+    for (std::size_t tile = 0; tile < layout_.TileCount(); ++tile) {
+      desc.Context().Broadcast(
+          full.subspan(desc.TileOrigin(tile)[0], desc.TileShape(tile)[0]),
+          layout_.Owner(tile));
+    }
+  }
+  template <class F>
+  void Apply(F&& f, std::span<const T> input, std::span<T> output) {
+    Collect(input, trial_.Span());
+    f(trial_.Span(), image_.Span());
+    std::ranges::copy(image_.Span().subspan(offset_, output.size()),
+                      output.begin());
+  }
+
+ private:
+  GlobalArray<T, 1> layout_;
+  Buffer<T> trial_, image_;
+  std::size_t offset_ = 0, length_ = 0;
+};
+
+template <LapackScalar T, class F>
+decltype(auto) ICWithSolverSpace([[maybe_unused]] ExecutionContext* context,
+                                 [[maybe_unused]] Allocator allocator,
+                                 std::size_t n, F&& solve) {
+#if defined(AUTOQC_USE_MPI)
+  if (context && context->Size() > 1) {
+    ICDistributedCoordinates<T> coords(*context, allocator, n);
+    return solve(coords.Space(), &coords);
+  }
+#endif
+  return solve(NDArraySpace<T>(n),
+               static_cast<ICDistributedCoordinates<T>*>(nullptr));
+}
+
+// Each locally owned unordered transition is produced by ICPrepareBundle.
+// A disk read supplies both directed Wick actions, with independent amplitudes.
+template <LapackScalar T>
+class ICTransitionStore {
+ public:
+  ICTransitionStore(const ICReference<T>& ref, std::size_t active,
+                    std::size_t degree, ICRDMStorageLayout layout,
+                    const ICIterationOptions& options, std::size_t cache_budget,
+                    Allocator allocator, ExecutionContext* context)
+      : allocator_(allocator),
+        worker_allocator_(allocator),
+        pmr_(allocator),
+        indices_(AllocateSolverBuffer<std::size_t>(
+            allocator, PairCount(ref.n_states, PairKind::kSymmetric))),
+        entries_(&pmr_),
+        states_(ref.n_states),
+        active_(active),
+        degree_(degree),
+        layout_(layout),
+        options_(options),
+        budget_(cache_budget),
+        context_(context),
+        counts_(ICRDMElements<T>(active, degree, layout)) {
+    if (options.use_symmetry && ref.has_state_symmetry &&
+        ref.state_irreps.Size() == ref.n_states) {
+      irreps_ = ref.state_irreps.Span();
+    }
+    std::ranges::fill(indices_.Span(), kMaxAllocation);
+  }
+
+  bool HasLocalPairs() const {
+    return !entries_.empty() || borrowed_.has_value();
+  }
+  bool HasStateSymmetry() const {
+    return !irreps_.empty();
+  }
+  std::uint8_t Sector(const ICSymmetryInfo& sym, std::size_t b,
+                      std::size_t k) const {
+    return irreps_.empty() || !sym.IsNontrivial()
+               ? 0
+               : sym.Multiply(irreps_[b], sym.Dual(irreps_[k]));
+  }
+  bool PrepareClasses(const ICPrepareFlags& flags) {
+    if (!flags.need_metric || flags.dyall_diagonal_only) {
+      return false;
+    }
+    std::size_t largest = 0;
+    for (std::size_t c = 0; c < ICClassCount<T>(); ++c) {
+      const auto d = ICClassActiveDim<T>(c, active_);
+      const auto tile = ArrayMultiply(d, d);
+      largest = std::max(largest, tile);
+      class_offsets_[c + 1] =
+          ArraySizeAdd(class_offsets_[c],
+                       ArrayMultiply(tile, ArrayMultiply(states_, states_)));
+    }
+    const auto length =
+        ArrayMultiply(flags.need_active_fock || flags.need_dyall ? 2UZ : 1UZ,
+                      class_offsets_.back());
+    if (!length || (!flags.stream_active_matrices &&
+                    options_.storage != ICStorage::kOutOfCore)) {
+      return false;
+    }
+    ArrayRequire(options_.storage != ICStorage::kInCore,
+                 ArrayErrorCode::kWorkspace);
+#if defined(AUTOQC_USE_HDF5)
+    classes_.emplace(context_, allocator_, options_.scratch_dir, 1, length,
+                     std::min(budget_, 64UZ << 10));
+    class_tile_ = AllocateSolverBuffer<T>(allocator_, largest);
+    class_reverse_ = AllocateSolverBuffer<T>(allocator_, largest);
+    return true;
+#else
+    throw ArrayError(ArrayErrorCode::kBackend);
+#endif
+  }
+  template <class Fill>
+  void StoreClassTile(std::size_t c, std::size_t b, std::size_t k, bool metric,
+                      bool mirror, Fill&& fill) {
+#if defined(AUTOQC_USE_HDF5)
+    const auto d = ICClassActiveDim<T>(c, active_), count = ArrayMultiply(d, d);
+    const NDArray<T, 2> tile(class_tile_.Span().first(count), {d, d});
+    FillInto(tile, T{});
+    fill(tile);
+    if (mirror && b > k) {
+      const NDArray<T, 2> reversed(class_reverse_.Span().first(count), {d, d});
+      CopyInto(tile.Adjoint(), reversed);
+      classes_->Write(0, ClassOffset(c, k, b, metric, count),
+                      std::span(reversed.data(), count));
+    } else {
+      classes_->Write(0, ClassOffset(c, b, k, metric, count),
+                      class_tile_.Span().first(count));
+    }
+#else
+    (void)c;
+    (void)b;
+    (void)k;
+    (void)metric;
+    (void)mirror;
+    (void)fill;
+    throw ArrayError(ArrayErrorCode::kBackend);
+#endif
+  }
+  void LoadClass(ICPreparedBundle<T>& bundle, std::size_t c,
+                 const ICPrepareFlags& flags) {
+#if defined(AUTOQC_USE_HDF5)
+    if (!classes_) {
+      return;
+    }
+    auto& block = bundle.classes[c];
+    const auto d = block.d_act, md = block.TotalActDim(),
+               count = ArrayMultiply(d, d);
+    if (!d || !block.n_tuples) {
+      return;
+    }
+    auto load = [&](Buffer<T>& matrix, bool metric, bool mirror) {
+      CollectivePhase(context_, [&] {
+        matrix = AllocateSolverBuffer<T>(allocator_, ArrayMultiply(md, md));
+        std::ranges::fill(matrix.Span(), T{});
+        for (std::size_t b = 0; b < states_; ++b) {
+          for (std::size_t k = mirror ? b : 0; k < states_; ++k) {
+            if (indices_.Data()[PairIndex(std::max(b, k), std::min(b, k),
+                                          PairKind::kSymmetric)] ==
+                kMaxAllocation) {
+              continue;
+            }
+            auto data = class_tile_.Span().first(count);
+            classes_->Read(0, ClassOffset(c, b, k, metric, count), data);
+            const NDArray<const T, 2> tile(data, {d, d});
+            const auto part = [&](std::size_t i, std::size_t j) {
+              return NDArray<T, 2>(matrix.Span(), {d, d},
+                                   {as<std::ptrdiff_t>(md), 1},
+                                   (i * d) * md + j * d);
+            };
+            CopyInto(tile, part(b, k));
+            if (mirror && b != k) {
+              CopyInto(tile.Adjoint(), part(k, b));
+            }
+          }
+        }
+      });
+      if (context_ && context_->Size() > 1) {
+        context_->Sum(matrix.Span());
+      }
+    };
+    load(block.metric, true, true);
+    if (flags.need_active_fock || flags.need_dyall) {
+      load(flags.need_active_fock ? block.active_fock : block.dyall_active,
+           false, flags.need_active_fock);
+    }
+    ICRestoreActiveClass(bundle, c, flags);
+#else
+    (void)bundle;
+    (void)c;
+    (void)flags;
+#endif
+  }
+  void Register(std::size_t b, std::size_t k) {
+    indices_.Data()[PairIndex(std::max(b, k), std::min(b, k),
+                              PairKind::kSymmetric)] = entries_.size();
+    entries_.emplace_back(b, k);
+  }
+  void Prepare() {
+    const auto bytes = ICRDMPairBytes<T>(active_, degree_, layout_);
+    const auto total = ArrayMultiply(entries_.size(), bytes);
+    const bool disk =
+        options_.storage == ICStorage::kOutOfCore || total > budget_;
+    if (!disk || entries_.empty()) {
+      return;
+    }
+    ArrayRequire(options_.storage != ICStorage::kInCore,
+                 ArrayErrorCode::kWorkspace);
+#if defined(AUTOQC_USE_HDF5)
+    // One transition is irreducible for the present Wick leaf binding.
+    const auto wire = sizeof(T) * (kStorageComplex<T> ? 2UZ : 1UZ);
+    ArrayRequire(bytes <= budget_ && budget_ - bytes >= wire,
+                 ArrayErrorCode::kWorkspace);
+    rows_.emplace(
+        context_, allocator_, options_.scratch_dir, entries_.size(),
+        bytes / sizeof(T),
+        std::min({budget_ - bytes, 64UZ << 10, std::max(wire, bytes)}));
+    staging_.n_active = active_;
+    staging_.max_rank = degree_;
+    staging_.layout = layout_;
+    auto payload = Payloads(staging_);
+    for (std::size_t k = 0; k <= degree_; ++k) {
+      *payload[k] = AllocateSolverBuffer<T>(allocator_, counts_[k]);
+    }
+#else
+    throw ArrayError(ArrayErrorCode::kBackend);
+#endif
+  }
+  std::size_t Degree() const noexcept {
+    return degree_;
+  }
+  Allocator WorkerAllocator() {
+    return worker_allocator_.GetAllocator();
+  }
+  bool OnDisk() const noexcept {
+#if defined(AUTOQC_USE_HDF5)
+    return rows_.has_value() || classes_.has_value();
+#else
+    return false;
+#endif
+  }
+  void Save(std::size_t b, std::size_t k, ICReferenceRDM<T>& value) {
+    const auto i = indices_.Data()[PairIndex(std::max(b, k), std::min(b, k),
+                                             PairKind::kSymmetric)];
+    auto& entry = entries_.at(i);
+    ArrayRequire(entry.bra == b && entry.ket == k &&
+                     value.max_rank >= degree_ && value.layout == layout_ &&
+                     value.n_active == active_,
+                 ArrayErrorCode::kLayout);
+    auto payload = Payloads(value);
+    for (std::size_t d = 0; d <= degree_; ++d) {
+      ArrayRequire(payload[d]->Size() == counts_[d], ArrayErrorCode::kShape);
+    }
+#if defined(AUTOQC_USE_HDF5)
+    if (rows_) {
+      std::size_t offset = 0;
+      for (std::size_t d = 0; d <= degree_; ++d) {
+        rows_->Write(i, offset, payload[d]->Span());
+        offset += counts_[d];
+      }
+      return;
+    }
+#endif
+    for (std::size_t d = degree_ + 1; d <= value.max_rank; ++d) {
+      *payload[d] = {};
+    }
+    value.max_rank = degree_;
+    entry.rdm = std::move(value);
+  }
+
+  template <bool layouts_only = false, class Apply>
+  void ForEach(Apply&& apply) {
+    if (borrowed_) {
+      apply(borrowed_->ket, borrowed_->bra, borrowed_->rdm, true, 2);
+      return;
+    }
+    std::size_t first = 0, last = entries_.size();
+    if constexpr (layouts_only) {
+      if (last) {
+        while (first < last && (first == shared_reverse_ ||
+                                entries_[first].bra == entries_[first].ket)) {
+          ++first;
+        }
+        if (first == last) {
+          first = 0;
+        }
+        last = first + 1;
+      }
+    }
+    for (std::size_t i = first; i < last; ++i) {
+      const auto& e = entries_[i];
+      const auto* rdm = &e.rdm;
+#if defined(AUTOQC_USE_HDF5)
+      if (rows_) {
+        auto payload = Payloads(staging_);
+        std::size_t offset = 0;
+        for (std::size_t d = 0; d <= degree_; ++d) {
+          rows_->Read(i, offset, payload[d]->Span());
+          offset += counts_[d];
+        }
+        staging_.rdm0 = staging_.rdm0_buf.Data()[0];
+        rdm = &staging_;
+      }
+#endif
+      apply(e.bra, e.ket, *rdm, false, i + 2);
+      if (e.bra != e.ket && i != shared_reverse_) {
+        apply(e.ket, e.bra, *rdm, true, i + 2);
+      }
+    }
+  }
+
+  // An idle rank can execute the reverse action with one read-only copy of
+  // its partner's packed transition. The physical amplitudes stay independent.
+  void ShareReverse(
+      std::span<const std::pair<std::size_t, std::size_t>> pairs) {
+    if (!context_ || !degree_ || pairs.empty() ||
+        std::ranges::none_of(
+            pairs,
+            [](const auto& pair) { return pair.first != pair.second; }) ||
+        context_->MaxCount(OnDisk() || ICRDMPairBytes<T>(active_, degree_,
+                                                         layout_) > budget_)) {
+      return;
+    }
+    const auto rank = as<std::size_t>(context_->Rank());
+    const auto group =
+        rank >= pairs.size() && rank - pairs.size() < pairs.size()
+            ? rank - pairs.size()
+            : rank;
+    auto peers = context_->Split(as<int>(group), context_->Rank());
+    try {
+      if (group < pairs.size() && peers.Size() == 2) {
+        const auto [b, k] = pairs[group];
+        if (b != k) {
+          const bool receive = peers.Rank() == 1;
+          if (receive) {
+            auto& rdm = borrowed_.emplace(b, k).rdm;
+            rdm.n_active = active_;
+            rdm.max_rank = degree_;
+            rdm.layout = layout_;
+            auto payload = Payloads(rdm);
+            for (std::size_t d = 0; d <= degree_; ++d) {
+              auto buf = Buffer<T>::CreateForOverwrite(allocator_, counts_[d]);
+              if (!buf) {
+                borrowed_.reset();
+                break;
+              }
+              *payload[d] = std::move(buf).Value();
+            }
+          }
+          if (!peers.MaxCount(receive && !borrowed_)) {
+            const auto index = indices_.Data()[PairIndex(
+                std::max(b, k), std::min(b, k), PairKind::kSymmetric)];
+            auto& rdm = receive ? borrowed_->rdm : entries_[index].rdm;
+            auto payload = Payloads(rdm);
+            for (std::size_t d = 0; d <= degree_; ++d) {
+              peers.Broadcast(payload[d]->Span(), 0);
+            }
+            rdm.rdm0 = rdm.rdm0_buf.Data()[0];
+            if (!receive) {
+              shared_reverse_ = index;
+            }
+          }
+        }
+      }
+    } catch (...) {
+      peers.Close();
+      throw;
+    }
+    peers.Close();
+  }
+
+  void FinishClasses([[maybe_unused]] ICIterationProfile& profile) {
+#if defined(AUTOQC_USE_HDF5)
+    if (classes_) {
+      profile.class_read_bytes += classes_->Stats().read_bytes;
+      profile.class_written_bytes += classes_->Stats().written_bytes;
+      classes_->Finish();
+      classes_.reset();
+      class_tile_ = {};
+      class_reverse_ = {};
+    }
+#endif
+  }
+  void Finish(ICIterationProfile& profile) {
+    profile.local_rdm_pairs += entries_.size();
+#if defined(AUTOQC_USE_HDF5)
+    if (rows_) {
+      profile.rdm_read_bytes += rows_->Stats().read_bytes;
+      profile.rdm_written_bytes += rows_->Stats().written_bytes;
+      rows_->Finish();
+      return;
+    }
+#endif
+    profile.resident_rdm_bytes = std::max(
+        profile.resident_rdm_bytes,
+        ArrayMultiply(entries_.size() + as<std::size_t>(borrowed_.has_value()),
+                      ICRDMPairBytes<T>(active_, degree_, layout_)));
+  }
+
+ private:
+  std::size_t ClassOffset(std::size_t c, std::size_t b, std::size_t k,
+                          bool metric, std::size_t count) const {
+    return (metric ? 0 : class_offsets_.back()) + class_offsets_[c] +
+           (b * states_ + k) * count;
+  }
+  std::array<std::size_t, ICClassCount<T>() + 1> class_offsets_{};
+  static auto Payloads(ICReferenceRDM<T>& v) {
+    return std::array{&v.rdm0_buf, &v.rdm1, &v.rdm2, &v.rdm3, &v.rdm4};
+  }
+  struct Entry {
+    std::size_t bra, ket;
+    ICReferenceRDM<T> rdm;
+    Entry(std::size_t b, std::size_t k) : bra(b), ket(k) {}
+  };
+  std::span<const std::uint8_t> irreps_;
+  Allocator allocator_;
+  BudgetAllocator<true> worker_allocator_;
+  PmrResource pmr_;
+  Buffer<std::size_t> indices_;
+  std::pmr::vector<Entry> entries_;
+  std::optional<Entry> borrowed_;
+  std::size_t shared_reverse_ = kMaxAllocation;
+  std::size_t states_, active_, degree_;
+  ICRDMStorageLayout layout_;
+  ICIterationOptions options_;
+  std::size_t budget_;
+  ExecutionContext* context_;
+  std::array<std::size_t, 5> counts_;
+#if defined(AUTOQC_USE_HDF5)
+  std::optional<ICIterationRows<T>> rows_, classes_;
+  Buffer<T> class_tile_, class_reverse_;
+  ICReferenceRDM<T> staging_;
+#endif
+};
+
+// Prepared maps between an orthonormal external vector and the primitive
+// amplitude channels consumed and produced by the generated Wick programs.
+template <LapackScalar T>
+class ICIterationChannels {
+  static constexpr auto kClasses = ICClassCount<T>();
+  static constexpr auto kChannels = ICChannelCount<T>();
+  struct Class {
+    std::span<const ICExternalTuple> tuples;
+    std::size_t offset = 0;
+    NDArray<const T, 2> x;
+    Buffer<T> conjugate;
+    Buffer<T> sigma;
+  };
+
+ public:
+  template <class Bases>
+  ICIterationChannels(const ICMOIntegrals<T>& ints, const Bases& bases,
+                      std::size_t states, Allocator allocator)
+      : dims_(ints.dims), states_(states), pmr_(allocator), views_(&pmr_) {
+    std::array<std::size_t, kChannels + 1> offsets{};
+    for (std::size_t ch = 0; ch < kChannels; ++ch) {
+      const auto& desc = std::same_as<T, double> ? kICScalarChannels[ch]
+                                                 : kICSpinorChannels[ch];
+      std::size_t size = 1;
+      for (std::size_t k = desc.arity; k-- > 0;) {
+        shapes_[ch][k] = ints.DomainExtent(desc.domains[k]);
+        strides_[ch][k] = as<std::ptrdiff_t>(size);
+        size = ArrayMultiply(size, shapes_[ch][k]);
+      }
+      offsets[ch + 1] = ArraySizeAdd(offsets[ch], size);
+    }
+    amplitudes_ = AllocateSolverBuffer<T>(
+        allocator, ArrayMultiply(states, offsets.back()));
+    std::ranges::fill(amplitudes_.Span(), T{});
+    views_.reserve(ArrayMultiply(states, kChannels));
+    for (std::size_t k = 0; k < states; ++k) {
+      for (std::size_t ch = 0; ch < kChannels; ++ch) {
+        const auto& desc = std::same_as<T, double> ? kICScalarChannels[ch]
+                                                   : kICSpinorChannels[ch];
+        views_.emplace_back(
+            amplitudes_.Span().subspan(k * offsets.back() + offsets[ch],
+                                       offsets[ch + 1] - offsets[ch]),
+            std::span(shapes_[ch]).first(desc.arity),
+            std::span(strides_[ch]).first(desc.arity));
+      }
+    }
+    for (std::size_t c = 0; c < kClasses; ++c) {
+      const auto& b = bases[c];
+      if (!b.r || !b.n_tuples) {
+        continue;
+      }
+      auto& target = classes_[c];
+      target.x = b.Transform();
+      target.tuples = b.tuples;
+      target.offset = b.offset;
+      target.sigma = AllocateSolverBuffer<T>(
+          allocator, ArrayMultiply(b.d_raw, b.n_tuples));
+      if constexpr (!std::same_as<T, double>) {
+        target.conjugate = AllocateSolverBuffer<T>(allocator, target.x.Size());
+        CopyInto(target.x.Conjugate(),
+                 NDArray<T, 2>(target.conjugate.Span(), {b.d_raw, b.r}));
+      }
+    }
+  }
+
+  std::span<const NDArray<const T>> Amplitudes(std::size_t ket) const {
+    return std::span(views_).subspan(ket * kChannels, kChannels);
+  }
+  void Lift(std::span<const T> input) {
+    std::ranges::fill(amplitudes_.Span(), T{});
+    for (std::size_t c = 0; c < kClasses; ++c) {
+      auto& b = classes_[c];
+      if (b.tuples.empty()) {
+        continue;
+      }
+      const auto m = b.tuples.size(), d = b.x.shape()[0], r = b.x.shape()[1];
+      // The lift finishes before any Wick application; reuse the sigma buffer.
+      MatmulInto(NDArray<const T, 2>(input.subspan(b.offset, m * r), {m, r}),
+                 b.x.TransposeView({1, 0}),
+                 NDArray<T, 2>(b.sigma.Span(), {m, d}));
+      for (std::size_t st = 0; st < states_; ++st) {
+        std::array<std::span<T>, kChannels> amplitudes;
+        std::size_t offset = st * (amplitudes_.Size() / states_);
+        for (std::size_t ch = 0; ch < kChannels; ++ch) {
+          const auto length = views_[st * kChannels + ch].Size();
+          amplitudes[ch] = amplitudes_.Span().subspan(offset, length);
+          offset += length;
+        }
+        ICScatterClassToChannels<T>(c, b.tuples, dims_,
+                                    StateRows(b, st).AsConst(), amplitudes);
+      }
+      std::ranges::fill(b.sigma.Span(), T{});
+    }
+  }
+  template <class Meta, class Workspace>
+  void Gather(std::size_t bra, const Workspace& ws) {
+    std::array<std::optional<NDArray<const T>>, kChannels> outputs;
+    for (std::size_t ch = 0; ch < Meta::kOutputIndex.size(); ++ch) {
+      const auto slot = Meta::kOutputIndex[ch];
+      if (slot != Meta::kEmptyOutput) {
+        outputs[ch] = ws.Output(slot);
+      }
+    }
+    for (std::size_t c = 0; c < kClasses; ++c) {
+      auto& b = classes_[c];
+      if (!b.tuples.empty()) {
+        ICGatherChannelsToClass<T>(c, b.tuples, dims_, outputs,
+                                   StateRows(b, bra));
+      }
+    }
+  }
+  void ProjectAdd(std::span<T> output) {
+    for (auto& b : classes_) {
+      if (b.tuples.empty()) {
+        continue;
+      }
+      const auto m = b.tuples.size(), d = b.x.shape()[0], r = b.x.shape()[1];
+      auto x = b.x;
+      if constexpr (!std::same_as<T, double>) {
+        x = {b.conjugate.Span(), {d, r}};
+      }
+      MatmulInto(NDArray<const T, 2>(b.sigma.Span(), {m, d}), x,
+                 NDArray<T, 2>(output.subspan(b.offset, m * r), {m, r}), {},
+                 T{1}, T{1});
+    }
+  }
+
+ private:
+  NDArray<T, 2> StateRows(Class& b, std::size_t st) const {
+    const auto d = b.x.shape()[0], active = d / states_;
+    return {b.sigma.Span(),
+            {b.tuples.size(), active},
+            {as<std::ptrdiff_t>(d), 1},
+            st * active};
+  }
+  ICSpaceDimensions dims_;
+  std::size_t states_;
+  PmrResource pmr_;
+  std::pmr::vector<NDArray<const T>> views_;
+  std::array<std::array<std::size_t, 4>, kChannels> shapes_{};
+  std::array<std::array<std::ptrdiff_t, 4>, kChannels> strides_{};
+  Buffer<T> amplitudes_;
+  std::array<Class, kClasses> classes_{};
+};
+
+}  // namespace autoqc
+#endif  // AUTOQC_IC_ITERATION_HPP

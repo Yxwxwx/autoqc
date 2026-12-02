@@ -6,7 +6,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
-#include <complex>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -14,8 +14,17 @@
 #include <span>
 #include <utility>
 
+#include "utils/allocator.hpp"
+#include "utils/blas.hpp"
 #include "utils/ga_solver.hpp"
+#include "utils/lapack.hpp"
+#include "utils/linear_solver.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/orthogonalization.hpp"
+#include "utils/parallel.hpp"
 #include "utils/scratch.hpp"
+#include "utils/solver.hpp"
+#include "utils/storage.hpp"
 
 namespace autoqc {
 
@@ -25,6 +34,87 @@ inline constexpr HdfCacheLimits kGmresFileCache{8UZ << 10, 16UZ << 10,
 inline constexpr auto kGmresFileCacheBytes = kGmresFileCache.chunk_bytes +
                                              kGmresFileCache.metadata_bytes +
                                              kGmresFileCache.sieve_bytes;
+
+// A right-preconditioned Arnoldi basis stores V and Z=P(V) separately.
+// Banks expose rank-local scalar rows; the space owns all global reductions.
+template <class Space, class Operator, class Preconditioner, class Bank>
+SolverReport GmresHistoryInto(const Space& space, Operator&& op,
+                              Preconditioner&& pre,
+                              typename Space::ConstVector rhs,
+                              typename Space::Vector x,
+                              const LinearSolverOptions& controls,
+                              SolverWorkspace<Space>& work, Bank& rows) {
+  using T = typename Space::StorageScalar;
+  using C = typename Space::Scalar;
+  const auto needed =
+      GmresWorkspaceWithVectors(space, controls, 4, kMaxAllocation);
+  auto report = PrepareLinearSolve(space, rhs, x, controls, work, needed);
+  const BlasThreadScope threads(SolverThreads(controls.execution));
+  ValidateSolverPreconditioner(pre, space, x, work);
+  if (!space.Dimension()) {
+    return report;
+  }
+  const auto vectors = work.Vectors();
+  const auto r = space.Column(vectors, 0), base = space.Column(vectors, 1),
+             q = space.Column(vectors, 2), z = space.Column(vectors, 3);
+  const auto z0 = ArraySizeAdd(controls.restart, 1);
+  const auto get = [&](std::size_t i, auto v) {
+    SolverLocalPhase(
+        space, [&] { rows.Read(i, 0, std::span<T>(v.data(), v.Size())); });
+  };
+  const auto put = [&](std::size_t i, auto v) {
+    SolverLocalPhase(space, [&] {
+      rows.Write(i, 0, std::span<const T>(v.data(), v.Size()));
+    });
+  };
+  return GmresIterationsInto<true>(
+      space, x, controls, work, report, r, x, base, SolverContinue{},
+      [&](SolverReport& status) {
+        return VerifyLinearResidual(space, op, rhs, x, r, z, controls, status);
+      },
+      [&](auto solution, auto start, auto residual, double norm) {
+        space.Copy(solution, start);
+        space.Copy(residual, q);
+        SolverNormalize(space, q, norm);
+        put(0, q);
+      },
+      [&](std::size_t j, auto h, auto tmp,
+          SolverReport& status) -> std::optional<OrthogonalizationReport> {
+        get(j, q);
+        if (!SolverPrecondition(space, pre, q, z, {status.iterations},
+                                status)) {
+          return std::nullopt;
+        }
+        put(z0 + j, z);
+        if (!SolverApply(space, op, z, r, status, controls.max_matvecs)) {
+          return std::nullopt;
+        }
+        const SolverTimingScope timing(
+            status.profile ? &status.timings.orthogonalization : nullptr);
+        const auto orth = OrthogonalizeProjectionsInto(
+            space, r, h, tmp, j + 1, controls.orthogonalization, &status.work,
+            [](std::span<C>) { return false; },
+            [&](std::size_t k) {
+              get(k, q);
+              return space.Dotc(q, r);
+            },
+            [&](std::size_t k, C value) {
+              get(k, q);
+              space.Axpy(-value, q, r);
+            });
+        if (orth.rank) {
+          put(j + 1, r);
+        }
+        return orth;
+      },
+      [&](auto start, std::span<C> y, auto solution) {
+        space.Copy(start, solution);
+        for (std::size_t j = 0; j < y.size(); ++j) {
+          get(z0 + j, z);
+          space.Axpy(y[j], z, solution);
+        }
+      });
+}
 
 // Row numbers are borrowed vector handles. Only the two block buffers have
 // numerical storage in this space.
@@ -137,7 +227,7 @@ static SolverReport DiskBlockGmresInto(ExecutionContext& context,
                                        DiskBlockSolution* retained = nullptr) {
   using Space = DiskKrylovRows<T>;
   using SmallSpace = NDArraySpace<T, double>;
-  enum class Row : std::size_t {
+  enum class Row : std::uint8_t {
     kRhs,
     kX,
     kBase,
@@ -146,13 +236,13 @@ static SolverReport DiskBlockGmresInto(ExecutionContext& context,
     kOperatorScratch,
     kBasis
   };
-  constexpr auto rhs = std::to_underlying(Row::kRhs);
-  constexpr auto x = std::to_underlying(Row::kX);
-  constexpr auto base = std::to_underlying(Row::kBase);
-  constexpr auto residual = std::to_underlying(Row::kResidual);
-  constexpr auto image = std::to_underlying(Row::kImage);
-  constexpr auto extra = std::to_underlying(Row::kOperatorScratch);
-  constexpr auto basis = std::to_underlying(Row::kBasis);
+  constexpr std::size_t rhs = std::to_underlying(Row::kRhs);
+  constexpr std::size_t x = std::to_underlying(Row::kX);
+  constexpr std::size_t base = std::to_underlying(Row::kBase);
+  constexpr std::size_t residual = std::to_underlying(Row::kResidual);
+  constexpr std::size_t image = std::to_underlying(Row::kImage);
+  constexpr std::size_t extra = std::to_underlying(Row::kOperatorScratch);
+  constexpr std::size_t basis = std::to_underlying(Row::kBasis);
   constexpr auto io_bytes = 4096UZ;
   const auto block = std::min(local_count, 256UZ);
   Buffer<T> tiles;
@@ -252,6 +342,7 @@ static SolverReport DiskBlockGmresInto(ExecutionContext& context,
       try {
         success = SolverInvoke(op, space, source, dest);
       } catch (...) {
+        success = false;
       }
       return context.MaxCount(!success) == 0;
     };

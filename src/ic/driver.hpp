@@ -42,7 +42,12 @@ namespace autoqc {
 template <LapackScalar T, class Data>
 class ICMRProgramRunner {
  public:
-  template <class Consume>
+  std::size_t PlanBuilds() const noexcept {
+    return as<std::size_t>(ws_[0].has_value()) +
+           as<std::size_t>(ws_[1].has_value());
+  }
+  template <bool prepare_only = false, class Consume,
+            class External = std::nullptr_t>
   void Run(const ICMOIntegrals<T>& ints, const ICReferenceRDM<T>& rdm,
            std::span<const NDArray<const T>> amplitudes, Allocator allocator,
            std::size_t workspace_limit, Consume&& consume,
@@ -55,7 +60,7 @@ class ICMRProgramRunner {
            std::span<const WickCanonicalOutputSpec<Data::kRank>>
                canonical_outputs = {},
            bool use_symmetry = false, bool has_rdm_symmetry = false,
-           std::uint8_t rdm_sector = 0) {
+           std::uint8_t rdm_sector = 0, External&& external = nullptr) {
     const Timer<> plan_timer;
     std::array<WickContractionInput<T, Data::kRank>, Data::kLeaves> leaves{};
     const auto active_space = ints.SpaceFor(MROrbitalDomain::kActive);
@@ -120,8 +125,16 @@ class ICMRProgramRunner {
     if (plan_seconds) {
       *plan_seconds += plan_timer.Elapsed().wall;
     }
+    if constexpr (prepare_only) {
+      return;
+    }
     const Timer<> exec_timer;
-    ws->Execute(shared_scratch_.Span().first(ws->WorkspaceElements()));
+    auto scratch = shared_scratch_.Span().first(ws->WorkspaceElements());
+    if constexpr (std::same_as<std::remove_cvref_t<External>, std::nullptr_t>) {
+      ws->Execute(scratch);
+    } else {
+      ws->ExecuteExternal(scratch, std::forward<External>(external));
+    }
     if (exec_seconds) {
       *exec_seconds += exec_timer.Elapsed().wall;
     }
@@ -191,6 +204,31 @@ constexpr std::size_t ICClassActiveDim(std::size_t cls, std::size_t n_a) {
   }
 }
 
+// Inactive holes and external particles label independent canonical tuples.
+template <LapackScalar T>
+constexpr std::size_t ICExternalTupleCount(std::size_t cls,
+                                           ICSpaceDimensions dims) {
+  const auto delta = ICSectorDeltaParticles(ICClassSector<T>(cls));
+  const auto with_diagonal = [&] {
+    if constexpr (!std::same_as<T, double>) {
+      return false;
+    }
+    const auto f = as<ICScalarFamily>(cls);
+    return f == ICScalarFamily::kCCVVPlus || f == ICScalarFamily::kCAVVPlus ||
+           f == ICScalarFamily::kCCAVPlus || f == ICScalarFamily::kAAVVPlus ||
+           f == ICScalarFamily::kCCAAPlus;
+  }();
+  const auto count = [&](std::size_t n, int k) {
+    if (k < 2) {
+      return k ? n : 1UZ;
+    }
+    return with_diagonal ? WickMultisetCombinationCount(n, 2)
+                         : WickCombinationCount(n, 2);
+  };
+  return ArrayMultiply(count(dims.n_inactive, -delta[0]),
+                       count(dims.n_external, delta[2]));
+}
+
 // One unique external (inactive/virtual) index tuple in canonical order.
 struct ICExternalTuple {
   std::array<std::size_t, 4> idx{};  // packed non-active indices
@@ -206,6 +244,7 @@ std::pmr::vector<ICExternalTuple> ICEnumerateExternalTuples(
     std::span<const double> eps_i, std::span<const double> eps_e,
     std::pmr::memory_resource* resource) {
   std::pmr::vector<ICExternalTuple> out(resource);
+  out.reserve(ICExternalTupleCount<T>(cls, dims));
   const auto ni = dims.n_inactive, ne = dims.n_external;
   const auto ei = [&](std::size_t i) {
     return i < eps_i.size() ? eps_i[i] : 0.0;
@@ -1749,6 +1788,7 @@ struct ICPrepareFlags {
   std::size_t max_rdm_rank = 4;
   std::optional<ICRDMStorageLayout> rdm_layout = std::nullopt;
   bool zero_copy_adjoint = true;
+  bool stream_active_matrices = false;
   // Maximum concurrent outer pair workers (0 = auto budget-admitted, 1 = serial
   // outer loop with full inner threading).
   std::size_t max_pair_workers = 0;
@@ -1820,17 +1860,88 @@ struct ICPreparedBundle {
   ICPrepareProfile profile{};
 };
 
-// Prepare active metric / Dyall / active Fock / packed RHS across all model
-// states in `ref`. Streams ONE (bra, ket) RDM pair at a time (exploiting
-// reverse-pair adjoint reuse for I < J) so peak spinor 4-RDM memory is O(1)
-// packed pairs (~50-100 MiB for F CAS(7,16)), never storing all N^2 pairs!
 template <LapackScalar T>
+void ICRestoreActiveClass(ICPreparedBundle<T>& bundle, std::size_t c,
+                          const ICPrepareFlags& flags) {
+  const auto n_m = bundle.n_model;
+  auto& blk = bundle.classes[c];
+  const auto md = blk.TotalActDim();
+  if (md == 0) {
+    return;
+  }
+  auto herm_defect = [&](const Buffer<T>& m) {
+    double err = 0.0;
+    const auto* data = m.Span().data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(max : err) if (md >= 128)
+#endif
+    for (std::size_t i = 0; i < md; ++i) {
+      for (std::size_t j = i; j < md; ++j) {
+        err = std::max(
+            err, std::abs(data[i * md + j] - ArrayConjugate(data[j * md + i])));
+      }
+    }
+    return err;
+  };
+  if (flags.need_metric) {
+    blk.metric_herm_defect = herm_defect(blk.metric);
+  }
+  if (flags.need_active_fock) {
+    blk.active_fock_herm_defect = herm_defect(blk.active_fock);
+  }
+  if (flags.need_dyall && !flags.dyall_diagonal_only && flags.need_metric) {
+    // Restore F_D in-place blockwise by (bi <= kj) with contiguous nu loops
+    // and OpenMP parallelism over mu.
+    const auto d = blk.d_act;
+    const auto* s_ptr = blk.metric.Span().data();
+    auto* f_ptr = blk.dyall_active.Span().data();
+    const auto* h_ptr = bundle.active_h_ref.Span().data();
+    double rest_err = 0.0;
+    for (std::size_t bi = 0; bi < n_m; ++bi) {
+      for (std::size_t kj = bi; kj < n_m; ++kj) {
+        const bool diag_tile = (bi == kj);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(max : rest_err) if (d >= 64)
+#endif
+        for (std::size_t mu = 0; mu < d; ++mu) {
+          const std::size_t row = bi * d + mu;
+          const std::size_t nu_start = diag_tile ? mu : 0UZ;
+          for (std::size_t nu = nu_start; nu < d; ++nu) {
+            const std::size_t col = kj * d + nu;
+            const T r_val = f_ptr[row * md + col];
+            const T l_val = ArrayConjugate(f_ptr[col * md + row]);
+            T se{}, es{};
+            for (std::size_t l = 0; l < n_m; ++l) {
+              se += s_ptr[row * md + (l * d + nu)] * h_ptr[l * n_m + kj];
+              es += h_ptr[bi * n_m + l] * s_ptr[(l * d + mu) * md + col];
+            }
+            const T f_r = r_val + se;
+            const T f_l = l_val + es;
+            rest_err = std::max(rest_err, std::abs(f_r - f_l));
+            const T fd = T{0.5} * (f_r + f_l);
+            f_ptr[row * md + col] = fd;
+            if (row != col) {
+              f_ptr[col * md + row] = ArrayConjugate(fd);
+            }
+          }
+        }
+      }
+    }
+    blk.dyall_restoration_defect = rest_err;
+    blk.dyall_adjoint_defect = herm_defect(blk.dyall_active);
+  }
+}
+
+// Prepare active metric / Dyall / active Fock / packed RHS across all model
+// states in `ref`. Each worker generates one transition representative at
+// a time. An optional store retains the requested ranks for iterative actions.
+template <LapackScalar T, class Store = std::nullptr_t>
 ICPreparedBundle<T> ICPrepareBundle(
     const ICMOIntegrals<T>& ints, const ICReference<T>& ref,
     const ICPrepareFlags& flags, std::span<const double> eps_i,
     std::span<const double> eps_e, Allocator allocator,
     ExecutionContext* context = nullptr,
-    std::size_t workspace_limit = 512UZ * 1024 * 1024) {
+    std::size_t workspace_limit = 512UZ * 1024 * 1024, Store* store = nullptr) {
   constexpr bool kSpinor = !std::same_as<T, double>;
   constexpr std::size_t kClasses = ICClassCount<T>();
   constexpr std::size_t kChannels = ICChannelCount<T>();
@@ -1878,33 +1989,43 @@ ICPreparedBundle<T> ICPrepareBundle(
                                                        eps_i, eps_e, &pmr)...};
       }(std::make_index_sequence<kClasses>{});
 
+  bool stream_active = false;
+  if constexpr (!std::same_as<Store, std::nullptr_t>) {
+    if (store) {
+      CollectivePhase(context,
+                      [&] { stream_active = store->PrepareClasses(flags); });
+    }
+  }
   for (std::size_t c = 0; c < kClasses; ++c) {
     auto& blk = bundle.classes[c];
     blk.cls = c;
     blk.n_model = n_m;
     blk.d_act = ICClassActiveDim<T>(c, na);
     blk.n_tuples = all_tuples[c].size();
-    const auto md = n_m * blk.d_act;
-    if (flags.need_metric) {
-      blk.metric = AllocateSolverBuffer<T>(allocator, md * md);
+    const auto md = ArrayMultiply(n_m, blk.d_act);
+    if (!stream_active && flags.need_metric) {
+      blk.metric = AllocateSolverBuffer<T>(allocator, ArrayMultiply(md, md));
       std::ranges::fill(blk.metric.Span(), T{});
     }
-    if (flags.need_dyall) {
+    if (!stream_active && flags.need_dyall) {
       if (flags.dyall_diagonal_only) {
         blk.dyall_diag =
             AllocateSolverBuffer<T>(allocator, n_m * blk.d_act * blk.d_act);
         std::ranges::fill(blk.dyall_diag.Span(), T{});
       } else {
-        blk.dyall_active = AllocateSolverBuffer<T>(allocator, md * md);
+        blk.dyall_active =
+            AllocateSolverBuffer<T>(allocator, ArrayMultiply(md, md));
         std::ranges::fill(blk.dyall_active.Span(), T{});
       }
     }
-    if (flags.need_active_fock) {
-      blk.active_fock = AllocateSolverBuffer<T>(allocator, md * md);
+    if (!stream_active && flags.need_active_fock) {
+      blk.active_fock =
+          AllocateSolverBuffer<T>(allocator, ArrayMultiply(md, md));
       std::ranges::fill(blk.active_fock.Span(), T{});
     }
     if (flags.need_rhs) {
-      blk.source = AllocateSolverBuffer<T>(allocator, blk.n_tuples * md * n_m);
+      blk.source = AllocateSolverBuffer<T>(
+          allocator, ArrayMultiply(blk.n_tuples, ArrayMultiply(md, n_m)));
       std::ranges::fill(blk.source.Span(), T{});
     }
   }
@@ -2012,6 +2133,11 @@ ICPreparedBundle<T> ICPrepareBundle(
           }
         }
       }
+    }
+    // Streamed tiles use the audited partner RDM in its own orientation.
+    // This preserves Kramers pairing without seeking into another tile.
+    if (stream_active) {
+      use_tr_ops = false;
     }
     bundle.profile.tr_rdm_dedup_used = use_tr_rdm;
     bundle.profile.tr_operator_reuse_used = use_tr_ops;
@@ -2152,29 +2278,68 @@ ICPreparedBundle<T> ICPrepareBundle(
     }
     std::pmr::vector<std::pair<std::size_t, std::size_t>> local_pairs(&pmr);
     local_pairs.reserve((pairs.size() + n_ranks - 1) / n_ranks);
-    for (std::size_t p_idx = my_rank; p_idx < pairs.size(); p_idx += n_ranks) {
-      local_pairs.push_back(pairs[p_idx]);
+    if (store && n_ranks > 1 && pairs.size() > n_ranks) {
+      // An off-diagonal transition supplies two different Krylov actions.
+      std::pmr::vector<std::size_t> work(n_ranks, 0, &pmr);
+      for (const auto& pair : pairs) {
+        const auto [b, k] = pair;
+        const auto owner = std::ranges::min_element(work);
+        if (as<std::size_t>(owner - work.begin()) == my_rank) {
+          local_pairs.push_back(pair);
+        }
+        std::size_t weight = b == k ? 1 : 2;
+        if (use_tr_rdm) {
+          const auto pb = tr_audit.state_partner.Data()[b];
+          const auto pk = tr_audit.state_partner.Data()[k];
+          if (!((pb == b && pk == k) || (pb == k && pk == b))) {
+            weight *= 2;
+          }
+        }
+        *owner += weight;
+      }
+    } else {
+      for (std::size_t i = my_rank; i < pairs.size(); i += n_ranks) {
+        local_pairs.push_back(pairs[i]);
+      }
     }
 
+    if constexpr (!std::same_as<Store, std::nullptr_t>) {
+      if (store) {
+        CollectivePhase(context, [&] {
+          for (const auto& [b, k] : local_pairs) {
+            store->Register(b, k);
+            if (use_tr_rdm) {
+              const auto pb = tr_audit.state_partner.Data()[b];
+              const auto pk = tr_audit.state_partner.Data()[k];
+              if (!(pb == b && pk == k) && !(pb == k && pk == b)) {
+                store->Register(pb, pk);
+              }
+            }
+          }
+          store->Prepare();
+        });
+      }
+    }
     // Estimate per-worker Wick + RDM footprint for budget-admitted outer
     // parallelism across independent (b, k) pairs.
-    const auto na2 = na * na;
-    const auto na6 = na2 * na2 * na2;
-    std::size_t per_worker_bytes = 32UZ * 1024 * 1024;
+    const auto rdm_bytes =
+        ICRDMPairBytes<T>(na, flags.max_rdm_rank, rdm_layout);
+    std::size_t per_worker_bytes = ArraySizeAdd(32UZ << 20, rdm_bytes);
     if constexpr (kSpinor) {
-      const auto c4 = WickCombinationCount(na, 4);
-      const std::size_t rdm_bytes = c4 * c4 * sizeof(T) * 2;
-      const std::size_t ws_slots = (flags.need_metric ? 5UZ : 0UZ) +
-                                   (flags.need_dyall ? 10UZ : 0UZ) +
-                                   (flags.need_active_fock ? 5UZ : 0UZ);
-      per_worker_bytes += rdm_bytes + ws_slots * na6 * sizeof(T);
+      const auto na2 = ArrayMultiply(na, na);
+      const auto na6 = ArrayMultiply(ArrayMultiply(na2, na2), na2);
+      const auto ws_slots = (flags.need_metric ? 5UZ : 0UZ) +
+                            (flags.need_dyall ? 10UZ : 0UZ) +
+                            (flags.need_active_fock ? 5UZ : 0UZ);
+      per_worker_bytes = ArraySizeAdd(
+          per_worker_bytes,
+          ArraySizeAdd(rdm_bytes,
+                       ArrayMultiply(ArrayMultiply(ws_slots, na6), sizeof(T))));
     } else {
-      const auto na4 = na2 * na2;
-      per_worker_bytes +=
-          (rdm_layout == ICRDMStorageLayout::kDense ? na4 * na4 * sizeof(T)
-                                                    : 40UZ * 1024 * 1024) +
-          32UZ * 1024 * 1024 + flags.operand_cache_bytes;
+      per_worker_bytes = ArraySizeAdd(per_worker_bytes, 32UZ << 20);
     }
+    per_worker_bytes =
+        ArraySizeAdd(per_worker_bytes, flags.operand_cache_bytes);
 
     WickTaskTeamPlan team_plan{1, DefaultThreadLimit()};
     if (flags.max_pair_workers != 1 && local_pairs.size() > 1) {
@@ -2193,365 +2358,405 @@ ICPreparedBundle<T> ICPrepareBundle(
             flags.pair_parallel_budget_bytes);
       }
     }
+    if constexpr (!std::same_as<Store, std::nullptr_t>) {
+      if (store && store->OnDisk()) {
+        team_plan = {1, DefaultThreadLimit()};
+      }
+    }
     bundle.profile.pair_workers_used = as<std::size_t>(team_plan.outer_workers);
-
     BudgetAllocator<true> safe_alloc_owner(allocator);
-    const Allocator worker_alloc = (team_plan.outer_workers > 1)
-                                       ? safe_alloc_owner.GetAllocator()
-                                       : allocator;
-
+    Allocator worker_alloc = allocator;
+    if (team_plan.outer_workers > 1) {
+      worker_alloc = safe_alloc_owner.GetAllocator();
+      if constexpr (!std::same_as<Store, std::nullptr_t>) {
+        if (store) {
+          worker_alloc = store->WorkerAllocator();
+        }
+      }
+    }
+    const auto retain = [&](std::size_t b, std::size_t k,
+                            ICReferenceRDM<T>& rdm) {
+      if constexpr (!std::same_as<Store, std::nullptr_t>) {
+        if (store) {
+          store->Save(b, k, rdm);
+        }
+      }
+    };
+    std::size_t retain_rank = 0;
+    if constexpr (!std::same_as<Store, std::nullptr_t>) {
+      if (store) {
+        retain_rank = store->Degree();
+      }
+    }
     std::pmr::vector<ICPrepareProfile> worker_profs(
         as<std::size_t>(team_plan.outer_workers), &pmr);
-    WickParallelForTasks(
-        local_pairs.size(), team_plan,
-        [&](int tid, int nteams, EinsumExecutionPolicy inner_policy,
-            auto&& next_task) {
-          const WickExecutionPolicy wpol{
-              .einsum = inner_policy,
-              .operand_cache_bytes =
-                  flags.operand_cache_bytes / as<std::size_t>(nteams)};
-          ICMRProgramRunner<T, MetricData> metric_runner;
-          ICMRProgramRunner<T, DyallData> dyall_runner;
-          ICMRProgramRunner<T, FockData> fock_runner;
-          ICMRProgramRunner<T, RHSData> rhs_runner;
-          constexpr auto kMetricCanon =
-              ICActiveCanonicalOutputSpecs<T, MetricData, MetricMeta>();
-          constexpr auto kDyallCanon =
-              ICActiveCanonicalOutputSpecs<T, DyallData, DyallMeta>();
-          constexpr auto kFockCanon =
-              ICActiveCanonicalOutputSpecs<T, FockData, FockMeta>();
-          const auto metric_canon =
-              flags.use_canonical_outputs
-                  ? std::span<const WickCanonicalOutputSpec<MetricData::kRank>>(
-                        kMetricCanon)
-                  : std::span<
-                        const WickCanonicalOutputSpec<MetricData::kRank>>{};
-          const auto dyall_canon =
-              flags.use_canonical_outputs
-                  ? std::span<const WickCanonicalOutputSpec<DyallData::kRank>>(
-                        kDyallCanon)
-                  : std::span<
-                        const WickCanonicalOutputSpec<DyallData::kRank>>{};
-          const auto fock_canon =
-              flags.use_canonical_outputs
-                  ? std::span<const WickCanonicalOutputSpec<FockData::kRank>>(
-                        kFockCanon)
-                  : std::span<const WickCanonicalOutputSpec<FockData::kRank>>{};
-          auto& lprof = worker_profs[as<std::size_t>(tid)];
-          std::uint64_t rdm_epoch = 1;
+    const auto run_local_pairs = [&] {
+      WickParallelForTasks(
+          local_pairs.size(), team_plan,
+          [&](int tid, int nteams, EinsumExecutionPolicy inner_policy,
+              auto&& next_task) {
+            const WickExecutionPolicy wpol{
+                .einsum = inner_policy,
+                .operand_cache_bytes =
+                    flags.operand_cache_bytes / as<std::size_t>(nteams)};
+            ICMRProgramRunner<T, MetricData> metric_runner;
+            ICMRProgramRunner<T, DyallData> dyall_runner;
+            ICMRProgramRunner<T, FockData> fock_runner;
+            ICMRProgramRunner<T, RHSData> rhs_runner;
+            constexpr auto kMetricCanon =
+                ICActiveCanonicalOutputSpecs<T, MetricData, MetricMeta>();
+            constexpr auto kDyallCanon =
+                ICActiveCanonicalOutputSpecs<T, DyallData, DyallMeta>();
+            constexpr auto kFockCanon =
+                ICActiveCanonicalOutputSpecs<T, FockData, FockMeta>();
+            const auto metric_canon =
+                flags.use_canonical_outputs
+                    ? std::span<
+                          const WickCanonicalOutputSpec<MetricData::kRank>>(
+                          kMetricCanon)
+                    : std::span<
+                          const WickCanonicalOutputSpec<MetricData::kRank>>{};
+            const auto dyall_canon =
+                flags.use_canonical_outputs
+                    ? std::span<
+                          const WickCanonicalOutputSpec<DyallData::kRank>>(
+                          kDyallCanon)
+                    : std::span<
+                          const WickCanonicalOutputSpec<DyallData::kRank>>{};
+            const auto fock_canon =
+                flags.use_canonical_outputs
+                    ? std::span<const WickCanonicalOutputSpec<FockData::kRank>>(
+                          kFockCanon)
+                    : std::span<
+                          const WickCanonicalOutputSpec<FockData::kRank>>{};
+            auto& lprof = worker_profs[as<std::size_t>(tid)];
+            std::uint64_t rdm_epoch = 1;
 
-          auto run_pair_active = [&](std::size_t b, std::size_t k,
-                                     const ICReferenceRDM<T>& rdm,
-                                     bool rdm_adjoint, bool do_metric,
-                                     bool do_dyall, bool do_fock, bool do_rhs,
-                                     std::uint64_t epoch) {
-            const std::uint8_t bra_ir =
-                use_sym ? bundle.state_irreps.Data()[b] : std::uint8_t{0};
-            const std::uint8_t ket_ir =
-                use_sym ? bundle.state_irreps.Data()[k] : std::uint8_t{0};
-            const std::uint8_t rdm_sec =
-                use_sym ? bundle.symmetry.Multiply(bra_ir,
-                                                   bundle.symmetry.Dual(ket_ir))
-                        : std::uint8_t{0};
-            if (do_metric) {
-              const Timer<> t_prog;
-              metric_runner.Run(
-                  ints, rdm, {}, worker_alloc, workspace_limit,
-                  [&](const auto& ws) {
-                    const Timer<> t_asm;
-                    for (std::size_t c = 0; c < kClasses; ++c) {
-                      const auto d = bundle.classes[c].d_act;
-                      if (d == 0) {
-                        continue;
-                      }
-                      const auto md = n_m * d;
-                      const std::size_t orig = (b * d) * md + (k * d);
-                      NDArray<T, 2> tile(bundle.classes[c].metric.Span(),
-                                         {d, d}, {as<std::ptrdiff_t>(md), 1},
-                                         orig);
-                      ICAssembleActiveMatrixBlock<T, MetricMeta>(
+            auto run_pair_active = [&](std::size_t b, std::size_t k,
+                                       const ICReferenceRDM<T>& rdm,
+                                       bool rdm_adjoint, bool do_metric,
+                                       bool do_dyall, bool do_fock, bool do_rhs,
+                                       std::uint64_t epoch) {
+              const std::uint8_t bra_ir =
+                  use_sym ? bundle.state_irreps.Data()[b] : std::uint8_t{0};
+              const std::uint8_t ket_ir =
+                  use_sym ? bundle.state_irreps.Data()[k] : std::uint8_t{0};
+              const std::uint8_t rdm_sec =
+                  use_sym ? bundle.symmetry.Multiply(
+                                bra_ir, bundle.symmetry.Dual(ket_ir))
+                          : std::uint8_t{0};
+              const auto assemble =
+                  [&]<class Meta>(const auto& ws, std::size_t c,
+                                  Buffer<T>& buffer, bool metric, bool mirror) {
+                    const auto d = bundle.classes[c].d_act,
+                               md = ArrayMultiply(n_m, d);
+                    const auto fill = [&](NDArray<T, 2> tile) {
+                      ICAssembleActiveMatrixBlock<T, Meta>(
                           c, na, ws, tile, sym_ptr,
                           use_sym ? class_op_irreps[c].Span()
                                   : std::span<const std::uint8_t>{},
                           bra_ir, ket_ir, true);
-                      mirror_tile_adjoint(bundle.classes[c].metric, c, d, b, k);
+                    };
+                    if constexpr (!std::same_as<Store, std::nullptr_t>) {
+                      if (stream_active) {
+                        store->StoreClassTile(c, b, k, metric, mirror, fill);
+                        return;
+                      }
                     }
-                    lprof.assemble_seconds += t_asm.Elapsed().wall;
-                  },
-                  rdm_adjoint, &lprof.wick_plan_seconds,
-                  &lprof.wick_exec_seconds, wpol, epoch, metric_canon, use_sym,
-                  use_sym, rdm_sec);
-              lprof.wick_metric_seconds += t_prog.Elapsed().wall;
-            }
-            if (do_dyall) {
-              const Timer<> t_prog;
-              dyall_runner.Run(
-                  ints, rdm, {}, worker_alloc, workspace_limit,
-                  [&](const auto& ws) {
+                    fill(NDArray<T, 2>(buffer.Span(), {d, d},
+                                       {as<std::ptrdiff_t>(md), 1},
+                                       (b * d) * md + k * d));
+                    if (mirror) {
+                      mirror_tile_adjoint(buffer, c, d, b, k);
+                    }
+                  };
+              if (do_metric) {
+                const Timer<> t_prog;
+                metric_runner.Run(
+                    ints, rdm, {}, worker_alloc, workspace_limit,
+                    [&](const auto& ws) {
+                      const Timer<> t_asm;
+                      for (std::size_t c = 0; c < kClasses; ++c) {
+                        const auto d = bundle.classes[c].d_act;
+                        if (d == 0) {
+                          continue;
+                        }
+                        assemble.template operator()<MetricMeta>(
+                            ws, c, bundle.classes[c].metric, true, true);
+                      }
+                      lprof.assemble_seconds += t_asm.Elapsed().wall;
+                    },
+                    rdm_adjoint, &lprof.wick_plan_seconds,
+                    &lprof.wick_exec_seconds, wpol, epoch, metric_canon,
+                    use_sym, use_sym, rdm_sec);
+                lprof.wick_metric_seconds += t_prog.Elapsed().wall;
+              }
+              if (do_dyall) {
+                const Timer<> t_prog;
+                dyall_runner.Run(
+                    ints, rdm, {}, worker_alloc, workspace_limit,
+                    [&](const auto& ws) {
+                      const Timer<> t_asm;
+                      for (std::size_t c = 0; c < kClasses; ++c) {
+                        const auto d = bundle.classes[c].d_act;
+                        if (d == 0) {
+                          continue;
+                        }
+                        if (flags.dyall_diagonal_only) {
+                          NDArray<T, 2> tile(
+                              bundle.classes[c].dyall_diag.Span(), {d, d},
+                              {as<std::ptrdiff_t>(d), 1}, b * d * d);
+                          ICAssembleActiveMatrixBlock<T, DyallMeta>(
+                              c, na, ws, tile, sym_ptr,
+                              use_sym ? class_op_irreps[c].Span()
+                                      : std::span<const std::uint8_t>{},
+                              bra_ir, ket_ir, true);
+                        } else {
+                          assemble.template operator()<DyallMeta>(
+                              ws, c, bundle.classes[c].dyall_active, false,
+                              false);
+                        }
+                      }
+                      lprof.assemble_seconds += t_asm.Elapsed().wall;
+                    },
+                    rdm_adjoint, &lprof.wick_plan_seconds,
+                    &lprof.wick_exec_seconds, wpol, epoch, dyall_canon, use_sym,
+                    use_sym, rdm_sec);
+                lprof.wick_dyall_seconds += t_prog.Elapsed().wall;
+              }
+              if (do_fock) {
+                const Timer<> t_prog;
+                fock_runner.Run(
+                    ints, rdm, {}, worker_alloc, workspace_limit,
+                    [&](const auto& ws) {
+                      const Timer<> t_asm;
+                      for (std::size_t c = 0; c < kClasses; ++c) {
+                        const auto d = bundle.classes[c].d_act;
+                        if (d == 0) {
+                          continue;
+                        }
+                        assemble.template operator()<FockMeta>(
+                            ws, c, bundle.classes[c].active_fock, false, true);
+                      }
+                      lprof.assemble_seconds += t_asm.Elapsed().wall;
+                    },
+                    rdm_adjoint, &lprof.wick_plan_seconds,
+                    &lprof.wick_exec_seconds, wpol, epoch, fock_canon, use_sym,
+                    use_sym, rdm_sec);
+                lprof.wick_fock_seconds += t_prog.Elapsed().wall;
+              }
+              if (do_rhs) {
+                const Timer<> t_prog;
+                rhs_runner.Run(
+                    ints, rdm, {}, worker_alloc, workspace_limit,
+                    [&](const auto& ws) {
+                      const Timer<> t_asm;
+                      std::array<std::optional<NDArray<const T>>, kChannels>
+                          ch_views{};
+                      for (std::size_t ch = 0; ch < kChannels; ++ch) {
+                        const auto slot = RHSMeta::kOutputIndex[ch];
+                        if (slot != RHSMeta::kEmptyOutput) {
+                          ch_views[ch] = ws.Output(slot);
+                        }
+                      }
+                      for (std::size_t c = 0; c < kClasses; ++c) {
+                        auto& blk = bundle.classes[c];
+                        if (blk.n_tuples == 0 || blk.d_act == 0) {
+                          continue;
+                        }
+                        auto tmp = AllocateSolverBuffer<T>(
+                            worker_alloc, blk.n_tuples * blk.d_act);
+                        std::ranges::fill(tmp.Span(), T{});
+                        NDArray<T, 2> gathered(tmp.Span(),
+                                               {blk.n_tuples, blk.d_act});
+                        ICGatherChannelsToClass<T>(c, all_tuples[c], ints.dims,
+                                                   ch_views, gathered);
+                        const auto md = ArrayMultiply(n_m, blk.d_act);
+                        for (std::size_t t = 0; t < blk.n_tuples; ++t) {
+                          for (std::size_t mu = 0; mu < blk.d_act; ++mu) {
+                            blk.source
+                                .Span()[(t * md + (b * blk.d_act + mu)) * n_m +
+                                        k] = gathered.At({t, mu});
+                          }
+                        }
+                      }
+                      lprof.assemble_seconds += t_asm.Elapsed().wall;
+                    },
+                    rdm_adjoint, &lprof.wick_plan_seconds,
+                    &lprof.wick_exec_seconds, wpol, epoch, {}, use_sym, use_sym,
+                    rdm_sec);
+                lprof.wick_rhs_seconds += t_prog.Elapsed().wall;
+              }
+            };
+
+            while (const auto idx = next_task()) {
+              const auto [b, k] = local_pairs[*idx];
+              const bool pair_dyall =
+                  flags.need_dyall && (!flags.dyall_diagonal_only || b == k);
+              const auto pair_rank =
+                  (pair_dyall || flags.need_active_fock)
+                      ? flags.max_rdm_rank
+                      : std::min<std::size_t>(flags.max_rdm_rank, 3);
+              const Timer<> t_rdm;
+              auto rdm = ref.ComputeRDM(b, k, pair_rank, worker_alloc, nullptr,
+                                        rdm_layout, sym_ptr, active_irreps);
+              lprof.rdm_seconds += t_rdm.Elapsed().wall;
+              ++lprof.rdm_calls;
+              lprof.rdm_peak_bytes =
+                  std::max(lprof.rdm_peak_bytes, rdm.PayloadBytes());
+              const auto ep = ++rdm_epoch;
+              run_pair_active(b, k, rdm, false, flags.need_metric, pair_dyall,
+                              flags.need_active_fock, flags.need_rhs, ep);
+
+              if (!use_tr_rdm) {
+                if (b != k &&
+                    ((flags.need_dyall && !flags.dyall_diagonal_only) ||
+                     flags.need_rhs)) {
+                  if (flags.zero_copy_adjoint &&
+                      rdm.SupportsZeroCopyAdjoint()) {
+                    run_pair_active(
+                        k, b, rdm, true, false,
+                        flags.need_dyall && !flags.dyall_diagonal_only, false,
+                        flags.need_rhs, ep);
+                  } else {
+                    const Timer<> t_adj;
+                    const auto rdm_adj = rdm.MakeAdjoint(worker_alloc);
+                    lprof.rdm_adjoint_seconds += t_adj.Elapsed().wall;
+                    const auto ep_adj = ++rdm_epoch;
+                    run_pair_active(
+                        k, b, rdm_adj, false, false,
+                        flags.need_dyall && !flags.dyall_diagonal_only, false,
+                        flags.need_rhs, ep_adj);
+                  }
+                }
+                retain(b, k, rdm);
+                continue;
+              }
+
+              if constexpr (kSpinor) {
+                const auto pb = tr_audit.state_partner.Data()[b];
+                const auto pk = tr_audit.state_partner.Data()[k];
+                const bool same_as_fwd = (pb == b && pk == k);
+                const bool same_as_rev = (b != k && pb == k && pk == b);
+
+                if (use_tr_ops) {
+                  const bool do_full_dyall =
+                      flags.need_dyall && !flags.dyall_diagonal_only;
+                  if (!same_as_fwd) {
                     const Timer<> t_asm;
                     for (std::size_t c = 0; c < kClasses; ++c) {
                       const auto d = bundle.classes[c].d_act;
-                      if (d == 0) {
-                        continue;
+                      if (flags.need_metric && !same_as_rev) {
+                        transform_tile_tr(bundle.classes[c].metric, c, d, b, k,
+                                          pb, pk, false, true);
                       }
-                      if (flags.dyall_diagonal_only) {
-                        NDArray<T, 2> tile(bundle.classes[c].dyall_diag.Span(),
-                                           {d, d}, {as<std::ptrdiff_t>(d), 1},
-                                           b * d * d);
-                        ICAssembleActiveMatrixBlock<T, DyallMeta>(
-                            c, na, ws, tile, sym_ptr,
-                            use_sym ? class_op_irreps[c].Span()
-                                    : std::span<const std::uint8_t>{},
-                            bra_ir, ket_ir, true);
-                      } else {
-                        const auto md = n_m * d;
-                        const std::size_t orig = (b * d) * md + (k * d);
-                        NDArray<T, 2> tile(
-                            bundle.classes[c].dyall_active.Span(), {d, d},
-                            {as<std::ptrdiff_t>(md), 1}, orig);
-                        ICAssembleActiveMatrixBlock<T, DyallMeta>(
-                            c, na, ws, tile, sym_ptr,
-                            use_sym ? class_op_irreps[c].Span()
-                                    : std::span<const std::uint8_t>{},
-                            bra_ir, ket_ir, true);
+                      if (flags.need_active_fock && !same_as_rev) {
+                        transform_tile_tr(bundle.classes[c].active_fock, c, d,
+                                          b, k, pb, pk, false, true);
                       }
-                    }
-                    lprof.assemble_seconds += t_asm.Elapsed().wall;
-                  },
-                  rdm_adjoint, &lprof.wick_plan_seconds,
-                  &lprof.wick_exec_seconds, wpol, epoch, dyall_canon, use_sym,
-                  use_sym, rdm_sec);
-              lprof.wick_dyall_seconds += t_prog.Elapsed().wall;
-            }
-            if (do_fock) {
-              const Timer<> t_prog;
-              fock_runner.Run(
-                  ints, rdm, {}, worker_alloc, workspace_limit,
-                  [&](const auto& ws) {
-                    const Timer<> t_asm;
-                    for (std::size_t c = 0; c < kClasses; ++c) {
-                      const auto d = bundle.classes[c].d_act;
-                      if (d == 0) {
-                        continue;
-                      }
-                      const auto md = n_m * d;
-                      const std::size_t orig = (b * d) * md + (k * d);
-                      NDArray<T, 2> tile(bundle.classes[c].active_fock.Span(),
-                                         {d, d}, {as<std::ptrdiff_t>(md), 1},
-                                         orig);
-                      ICAssembleActiveMatrixBlock<T, FockMeta>(
-                          c, na, ws, tile, sym_ptr,
-                          use_sym ? class_op_irreps[c].Span()
-                                  : std::span<const std::uint8_t>{},
-                          bra_ir, ket_ir, true);
-                      mirror_tile_adjoint(bundle.classes[c].active_fock, c, d,
-                                          b, k);
-                    }
-                    lprof.assemble_seconds += t_asm.Elapsed().wall;
-                  },
-                  rdm_adjoint, &lprof.wick_plan_seconds,
-                  &lprof.wick_exec_seconds, wpol, epoch, fock_canon, use_sym,
-                  use_sym, rdm_sec);
-              lprof.wick_fock_seconds += t_prog.Elapsed().wall;
-            }
-            if (do_rhs) {
-              const Timer<> t_prog;
-              rhs_runner.Run(
-                  ints, rdm, {}, worker_alloc, workspace_limit,
-                  [&](const auto& ws) {
-                    const Timer<> t_asm;
-                    std::array<std::optional<NDArray<const T>>, kChannels>
-                        ch_views{};
-                    for (std::size_t ch = 0; ch < kChannels; ++ch) {
-                      const auto slot = RHSMeta::kOutputIndex[ch];
-                      if (slot != RHSMeta::kEmptyOutput) {
-                        ch_views[ch] = ws.Output(slot);
-                      }
-                    }
-                    for (std::size_t c = 0; c < kClasses; ++c) {
-                      auto& blk = bundle.classes[c];
-                      if (blk.n_tuples == 0 || blk.d_act == 0) {
-                        continue;
-                      }
-                      auto tmp = AllocateSolverBuffer<T>(
-                          worker_alloc, blk.n_tuples * blk.d_act);
-                      std::ranges::fill(tmp.Span(), T{});
-                      NDArray<T, 2> gathered(tmp.Span(),
-                                             {blk.n_tuples, blk.d_act});
-                      ICGatherChannelsToClass<T>(c, all_tuples[c], ints.dims,
-                                                 ch_views, gathered);
-                      const auto md = n_m * blk.d_act;
-                      for (std::size_t t = 0; t < blk.n_tuples; ++t) {
-                        for (std::size_t mu = 0; mu < blk.d_act; ++mu) {
-                          blk.source
-                              .Span()[(t * md + (b * blk.d_act + mu)) * n_m +
-                                      k] = gathered.At({t, mu});
+                      if (pair_dyall) {
+                        if (flags.dyall_diagonal_only) {
+                          transform_tile_tr(bundle.classes[c].dyall_diag, c, d,
+                                            b, k, pb, pk, true, false);
+                        } else {
+                          transform_tile_tr(bundle.classes[c].dyall_active, c,
+                                            d, b, k, pb, pk, false, false);
                         }
                       }
                     }
                     lprof.assemble_seconds += t_asm.Elapsed().wall;
-                  },
-                  rdm_adjoint, &lprof.wick_plan_seconds,
-                  &lprof.wick_exec_seconds, wpol, epoch, {}, use_sym, use_sym,
-                  rdm_sec);
-              lprof.wick_rhs_seconds += t_prog.Elapsed().wall;
-            }
-          };
-
-          while (const auto idx = next_task()) {
-            const auto [b, k] = local_pairs[*idx];
-            const bool pair_dyall =
-                flags.need_dyall && (!flags.dyall_diagonal_only || b == k);
-            const auto pair_rank =
-                (pair_dyall || flags.need_active_fock)
-                    ? flags.max_rdm_rank
-                    : std::min<std::size_t>(flags.max_rdm_rank, 3);
-            const Timer<> t_rdm;
-            const auto rdm =
-                ref.ComputeRDM(b, k, pair_rank, worker_alloc, nullptr,
-                               rdm_layout, sym_ptr, active_irreps);
-            lprof.rdm_seconds += t_rdm.Elapsed().wall;
-            ++lprof.rdm_calls;
-            lprof.rdm_peak_bytes =
-                std::max(lprof.rdm_peak_bytes, rdm.PayloadBytes());
-            const auto ep = ++rdm_epoch;
-            run_pair_active(b, k, rdm, false, flags.need_metric, pair_dyall,
-                            flags.need_active_fock, flags.need_rhs, ep);
-
-            if (!use_tr_rdm) {
-              if (b != k && ((flags.need_dyall && !flags.dyall_diagonal_only) ||
-                             flags.need_rhs)) {
-                if (flags.zero_copy_adjoint && rdm.SupportsZeroCopyAdjoint()) {
-                  run_pair_active(
-                      k, b, rdm, true, false,
-                      flags.need_dyall && !flags.dyall_diagonal_only, false,
-                      flags.need_rhs, ep);
-                } else {
-                  const Timer<> t_adj;
-                  const auto rdm_adj = rdm.MakeAdjoint(worker_alloc);
-                  lprof.rdm_adjoint_seconds += t_adj.Elapsed().wall;
-                  const auto ep_adj = ++rdm_epoch;
-                  run_pair_active(
-                      k, b, rdm_adj, false, false,
-                      flags.need_dyall && !flags.dyall_diagonal_only, false,
-                      flags.need_rhs, ep_adj);
-                }
-              }
-              continue;
-            }
-
-            if constexpr (kSpinor) {
-              const auto pb = tr_audit.state_partner.Data()[b];
-              const auto pk = tr_audit.state_partner.Data()[k];
-              const bool same_as_fwd = (pb == b && pk == k);
-              const bool same_as_rev = (b != k && pb == k && pk == b);
-
-              if (use_tr_ops) {
-                const bool do_full_dyall =
-                    flags.need_dyall && !flags.dyall_diagonal_only;
-                if (!same_as_fwd) {
-                  const Timer<> t_asm;
-                  for (std::size_t c = 0; c < kClasses; ++c) {
-                    const auto d = bundle.classes[c].d_act;
-                    if (flags.need_metric && !same_as_rev) {
-                      transform_tile_tr(bundle.classes[c].metric, c, d, b, k,
-                                        pb, pk, false, true);
+                  }
+                  if (same_as_rev) {
+                    // Reverse (k, b) == (pb, pk) already received Dyall via TR
+                    // above; only RHS needs zero-copy adjoint of rdm(b, k).
+                    if (flags.need_rhs) {
+                      run_pair_active(k, b, rdm, true, false, false, false,
+                                      true, ep);
                     }
-                    if (flags.need_active_fock && !same_as_rev) {
-                      transform_tile_tr(bundle.classes[c].active_fock, c, d, b,
-                                        k, pb, pk, false, true);
-                    }
-                    if (pair_dyall) {
-                      if (flags.dyall_diagonal_only) {
-                        transform_tile_tr(bundle.classes[c].dyall_diag, c, d, b,
-                                          k, pb, pk, true, false);
-                      } else {
-                        transform_tile_tr(bundle.classes[c].dyall_active, c, d,
-                                          b, k, pb, pk, false, false);
+                  } else {
+                    if (b != k && (do_full_dyall || flags.need_rhs)) {
+                      run_pair_active(k, b, rdm, true, false, do_full_dyall,
+                                      false, flags.need_rhs, ep);
+                      if (do_full_dyall && !same_as_fwd) {
+                        const Timer<> t_asm;
+                        for (std::size_t c = 0; c < kClasses; ++c) {
+                          transform_tile_tr(bundle.classes[c].dyall_active, c,
+                                            bundle.classes[c].d_act, k, b, pk,
+                                            pb, false, false);
+                        }
+                        lprof.assemble_seconds += t_asm.Elapsed().wall;
                       }
                     }
-                  }
-                  lprof.assemble_seconds += t_asm.Elapsed().wall;
-                }
-                if (same_as_rev) {
-                  // Reverse (k, b) == (pb, pk) already received Dyall via TR
-                  // above; only RHS needs zero-copy adjoint of rdm(b, k).
-                  if (flags.need_rhs) {
-                    run_pair_active(k, b, rdm, true, false, false, false, true,
-                                    ep);
+                    if (!same_as_fwd && flags.need_rhs) {
+                      const Timer<> t_tr;
+                      auto rdm_tr = ICTransformRDMTimeReversal<T>(
+                          rdm, ref.active_kramers_partners.Span(),
+                          ref.active_kramers_phases.Span(),
+                          tr_audit.state_phase.Data()[b],
+                          tr_audit.state_phase.Data()[k],
+                          std::max(retain_rank,
+                                   std::min<std::size_t>(pair_rank, 3)),
+                          worker_alloc, inner_policy.max_threads);
+                      lprof.rdm_adjoint_seconds += t_tr.Elapsed().wall;
+                      const auto ep_tr = ++rdm_epoch;
+                      run_pair_active(pb, pk, rdm_tr, false, false, false,
+                                      false, true, ep_tr);
+                      if (pb != pk) {
+                        run_pair_active(pk, pb, rdm_tr, true, false, false,
+                                        false, true, ep_tr);
+                      }
+                      retain(pb, pk, rdm_tr);
+                    }
                   }
                 } else {
-                  if (b != k && (do_full_dyall || flags.need_rhs)) {
-                    run_pair_active(k, b, rdm, true, false, do_full_dyall,
-                                    false, flags.need_rhs, ep);
-                    if (do_full_dyall && !same_as_fwd) {
-                      const Timer<> t_asm;
-                      for (std::size_t c = 0; c < kClasses; ++c) {
-                        transform_tile_tr(bundle.classes[c].dyall_active, c,
-                                          bundle.classes[c].d_act, k, b, pk, pb,
-                                          false, false);
-                      }
-                      lprof.assemble_seconds += t_asm.Elapsed().wall;
-                    }
-                  }
-                  if (!same_as_fwd && flags.need_rhs) {
-                    const Timer<> t_tr;
-                    const auto rdm_tr = ICTransformRDMTimeReversal<T>(
-                        rdm, ref.active_kramers_partners.Span(),
-                        ref.active_kramers_phases.Span(),
-                        tr_audit.state_phase.Data()[b],
-                        tr_audit.state_phase.Data()[k],
-                        std::min<std::size_t>(pair_rank, 3), worker_alloc,
-                        inner_policy.max_threads);
-                    lprof.rdm_adjoint_seconds += t_tr.Elapsed().wall;
-                    const auto ep_tr = ++rdm_epoch;
-                    run_pair_active(pb, pk, rdm_tr, false, false, false, false,
-                                    true, ep_tr);
-                    if (pb != pk) {
-                      run_pair_active(pk, pb, rdm_tr, true, false, false, false,
-                                      true, ep_tr);
-                    }
-                  }
-                }
-              } else {
-                // kRdmOnly: run normal Wick on (k, b) and on TR-transformed
-                // packed 0..pair_rank RDM for (pb, pk) / (pk, pb).
-                if (b != k &&
-                    ((flags.need_dyall && !flags.dyall_diagonal_only) ||
-                     flags.need_rhs)) {
-                  run_pair_active(
-                      k, b, rdm, true, false,
-                      flags.need_dyall && !flags.dyall_diagonal_only, false,
-                      flags.need_rhs, ep);
-                }
-                if (!same_as_fwd && !same_as_rev) {
-                  const Timer<> t_tr;
-                  const auto rdm_tr = ICTransformRDMTimeReversal<T>(
-                      rdm, ref.active_kramers_partners.Span(),
-                      ref.active_kramers_phases.Span(),
-                      tr_audit.state_phase.Data()[b],
-                      tr_audit.state_phase.Data()[k], pair_rank, worker_alloc,
-                      inner_policy.max_threads);
-                  lprof.rdm_adjoint_seconds += t_tr.Elapsed().wall;
-                  const auto ep_tr = ++rdm_epoch;
-                  const bool p_dyall = flags.need_dyall &&
-                                       (!flags.dyall_diagonal_only || pb == pk);
-                  run_pair_active(pb, pk, rdm_tr, false, flags.need_metric,
-                                  p_dyall, flags.need_active_fock,
-                                  flags.need_rhs, ep_tr);
-                  if (pb != pk &&
+                  // kRdmOnly: run normal Wick on (k, b) and on TR-transformed
+                  // packed 0..pair_rank RDM for (pb, pk) / (pk, pb).
+                  if (b != k &&
                       ((flags.need_dyall && !flags.dyall_diagonal_only) ||
                        flags.need_rhs)) {
                     run_pair_active(
-                        pk, pb, rdm_tr, true, false,
+                        k, b, rdm, true, false,
                         flags.need_dyall && !flags.dyall_diagonal_only, false,
-                        flags.need_rhs, ep_tr);
+                        flags.need_rhs, ep);
+                  }
+                  if (!same_as_fwd && !same_as_rev) {
+                    const Timer<> t_tr;
+                    auto rdm_tr = ICTransformRDMTimeReversal<T>(
+                        rdm, ref.active_kramers_partners.Span(),
+                        ref.active_kramers_phases.Span(),
+                        tr_audit.state_phase.Data()[b],
+                        tr_audit.state_phase.Data()[k], pair_rank, worker_alloc,
+                        inner_policy.max_threads);
+                    lprof.rdm_adjoint_seconds += t_tr.Elapsed().wall;
+                    const auto ep_tr = ++rdm_epoch;
+                    const bool p_dyall =
+                        flags.need_dyall &&
+                        (!flags.dyall_diagonal_only || pb == pk);
+                    run_pair_active(pb, pk, rdm_tr, false, flags.need_metric,
+                                    p_dyall, flags.need_active_fock,
+                                    flags.need_rhs, ep_tr);
+                    if (pb != pk &&
+                        ((flags.need_dyall && !flags.dyall_diagonal_only) ||
+                         flags.need_rhs)) {
+                      run_pair_active(
+                          pk, pb, rdm_tr, true, false,
+                          flags.need_dyall && !flags.dyall_diagonal_only, false,
+                          flags.need_rhs, ep_tr);
+                    }
+                    retain(pb, pk, rdm_tr);
                   }
                 }
               }
+              retain(b, k, rdm);
             }
-          }
-        });
+          });
+    };
+    CollectivePhase(context, run_local_pairs);
+    if constexpr (!std::same_as<Store, std::nullptr_t>) {
+      if (store && pairs.size() < n_ranks) {
+        CollectivePhase(context, [&] { store->ShareReverse(pairs); });
+      }
+    }
     const double inv_workers =
         1.0 / as<double>(std::max<int>(1, team_plan.outer_workers));
     for (const auto& lp : worker_profs) {
@@ -2599,77 +2804,10 @@ ICPreparedBundle<T> ICPrepareBundle(
         context->MaxCount(bundle.profile.rdm_peak_bytes);
   }
 
-  // Finalize Hermiticity diagnostics & full active Dyall matrix restoration
-  // IN-PLACE (zero duplicate matrix allocation!):
-  //   F_D = 1/2 (R + R† + S * H_act_ref + H_act_ref * S)
-  // and verify restoration defect ||(R + S*H_act_ref) - (R† + H_act_ref*S)||.
   const Timer<> t_restore;
-  for (std::size_t c = 0; c < kClasses; ++c) {
-    auto& blk = bundle.classes[c];
-    const auto md = blk.TotalActDim();
-    if (md == 0) {
-      continue;
-    }
-    auto herm_defect = [&](const Buffer<T>& m) {
-      double err = 0.0;
-      const auto* data = m.Span().data();
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(max : err) if (md >= 128)
-#endif
-      for (std::size_t i = 0; i < md; ++i) {
-        for (std::size_t j = i; j < md; ++j) {
-          err = std::max(err, std::abs(data[i * md + j] -
-                                       ArrayConjugate(data[j * md + i])));
-        }
-      }
-      return err;
-    };
-    if (flags.need_metric) {
-      blk.metric_herm_defect = herm_defect(blk.metric);
-    }
-    if (flags.need_active_fock) {
-      blk.active_fock_herm_defect = herm_defect(blk.active_fock);
-    }
-    if (flags.need_dyall && !flags.dyall_diagonal_only && flags.need_metric) {
-      // Restore F_D in-place blockwise by (bi <= kj) with contiguous nu loops
-      // and OpenMP parallelism over mu.
-      const auto d = blk.d_act;
-      const auto* s_ptr = blk.metric.Span().data();
-      auto* f_ptr = blk.dyall_active.Span().data();
-      const auto* h_ptr = bundle.active_h_ref.Span().data();
-      double rest_err = 0.0;
-      for (std::size_t bi = 0; bi < n_m; ++bi) {
-        for (std::size_t kj = bi; kj < n_m; ++kj) {
-          const bool diag_tile = (bi == kj);
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(max : rest_err) if (d >= 64)
-#endif
-          for (std::size_t mu = 0; mu < d; ++mu) {
-            const std::size_t row = bi * d + mu;
-            const std::size_t nu_start = diag_tile ? mu : 0UZ;
-            for (std::size_t nu = nu_start; nu < d; ++nu) {
-              const std::size_t col = kj * d + nu;
-              const T r_val = f_ptr[row * md + col];
-              const T l_val = ArrayConjugate(f_ptr[col * md + row]);
-              T se{}, es{};
-              for (std::size_t l = 0; l < n_m; ++l) {
-                se += s_ptr[row * md + (l * d + nu)] * h_ptr[l * n_m + kj];
-                es += h_ptr[bi * n_m + l] * s_ptr[(l * d + mu) * md + col];
-              }
-              const T f_r = r_val + se;
-              const T f_l = l_val + es;
-              rest_err = std::max(rest_err, std::abs(f_r - f_l));
-              const T fd = T{0.5} * (f_r + f_l);
-              f_ptr[row * md + col] = fd;
-              if (row != col) {
-                f_ptr[col * md + row] = ArrayConjugate(fd);
-              }
-            }
-          }
-        }
-      }
-      blk.dyall_restoration_defect = rest_err;
-      blk.dyall_adjoint_defect = herm_defect(blk.dyall_active);
+  if (!stream_active) {
+    for (std::size_t c = 0; c < kClasses; ++c) {
+      ICRestoreActiveClass(bundle, c, flags);
     }
   }
   bundle.profile.restore_seconds += t_restore.Elapsed().wall;

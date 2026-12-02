@@ -12,9 +12,16 @@
 #include <type_traits>
 #include <utility>
 
+#include "utils/allocator.hpp"
+#include "utils/blas.hpp"
 #include "utils/cast.hpp"
 #include "utils/ga.hpp"
+#include "utils/lapack.hpp"
 #include "utils/linear_solver.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/orthogonalization.hpp"
+#include "utils/parallel.hpp"
+#include "utils/solver.hpp"
 
 namespace autoqc {
 
@@ -26,7 +33,7 @@ inline double ReduceLocalSolverNorm(const ExecutionContext& context,
   const auto scale = context.Max(
       std::isnan(local) ? std::numeric_limits<double>::infinity() : local);
   if (std::isinf(scale)) {
-    return context.Max(double(std::isnan(local))) > 0
+    return context.Max(as<double>(std::isnan(local))) > 0
                ? std::numeric_limits<double>::quiet_NaN()
                : scale;
   }
@@ -68,7 +75,14 @@ class GlobalArraySolverSpace : public NDArraySpace<T, C> {
                 layout.State() == GlobalArrayState::kComplete &&
                 layout.Distribution() != GlobalArrayDistribution::kReplicated,
             ArrayErrorCode::kLayout);
-        local = ArraySizeAdd(local, layout.LocalStorage().size());
+        if (layout.HasPayload()) {
+          local = ArraySizeAdd(local, layout.LocalStorage().size());
+        } else {
+          for (std::size_t i = 0; i < layout.LocalTileCount(); ++i) {
+            local = ArraySizeAdd(
+                local, ArrayProduct(layout.TileShape(layout.LocalTileId(i))));
+          }
+        }
         global = ArraySizeAdd(global, ArrayProduct(layout.Shape()));
       };
       (include(models), ...);
@@ -128,6 +142,21 @@ class GlobalArraySolverSpace : public NDArraySpace<T, C> {
       Local::GramInto(q, w, h);
     });
     context_.Sum(std::span(h.data(), h.Size()));
+  }
+
+  template <class Q, class W>
+  void GramBorderInto(Q q, W w, std::size_t previous, std::span<C> data) const {
+    LocalPhase([&] { Local::GramBorderInto(q, w, previous, data); });
+    if (context_.Size() > 1) {
+      context_.Sum(data);
+    }
+  }
+  template <class F>
+  void LocalPhase(F&& work) const {
+    CollectivePhase(context_, std::forward<F>(work));
+  }
+  bool SolverAllTrue(bool ok) const {
+    return context_.Size() == 1 ? ok : context_.MaxCount(!ok) == 0;
   }
 
  private:

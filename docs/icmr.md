@@ -90,7 +90,7 @@ Orbitals are partitioned as `[frozen | inactive (I) | active (A) | external (E)]
 Demand-driven AO2MO (`ICIntegralDemand`) only materializes required ERI blocks:
 - `kNEVPT2` / `kCASPT2`: at most 2 external indices (`n_ext <= 2`, no `AEEE`/`IEEE`/`EEEE`)
 - `kMRCISDNoEEEE`: at most 3 external indices
-- `kMRCISDFull`: includes `EEEE` subject to an explicit `eeee_memory_budget` preflight check
+- `kMRCISDFull` includes dense `EEEE`. The molecular MRCISD driver can select `kMRCISDNoEEEE` and publish exact external pair rows directly from AO integrals.
 
 ### Active-Space 0–4 RDMs and Exact Packed Spinor Layout
 
@@ -108,7 +108,7 @@ with exact reverse-pair adjoint identity $\Gamma^{(k), JI} = (\Gamma^{(k), IJ})^
 | F CAS(7e, 16 spinors), 1 pair (`complex128`) | 64.00 GiB | 50.54 MiB | 1296.6× |
 | F SA6, 21 unique upper-triangle pairs | 1.31 TiB (2.25 TiB full 36) | 1.04 GiB (streamed 1 pair at a time: 50.54 MiB peak) | 1296.6× |
 
-`ICPrepareBundle` streams one `(I, J)` pair at a time into the active metric, Dyall, active Fock, and packed RHS buffers so peak spinor 4-RDM memory is $O(1)$ pairs.
+CASPT2 keeps transition densities through rank three for repeated full-Fock applications. FIC-MRCISD keeps them through rank four. Each MPI owner prepares its assigned pairs once. A read of one stored transition supplies both directed actions with the appropriate adjoint. The preparation budget accounts for concurrent pair workers and the selected storage layout.
 
 ### Build-Time Wick Code Generation
 
@@ -137,6 +137,34 @@ All three ICMR solvers (`NEVPT2`, `CASPT2`, and `FIC-MRCISD`) execute their gene
 ---
 
 ## 3. Memory Budgets, Runtime Environment, and MPI+OpenMP
+
+Both solvers accept the same optional execution settings. A molecular run takes its default byte limit and allocator from its molecule and execution context. Integral-level routines accept a caller-owned allocator. The result keeps its child resource alive.
+
+```cpp
+autoqc::CASPT2Options pt;
+pt.execution.storage = autoqc::ICStorage::kOutOfCore;
+pt.execution.scratch_dir = scratch_directory;
+const auto correction = autoqc::CASPT2(hf, casscf).Run(context, pt);
+
+autoqc::MRCIOptions ci;
+ci.nroots = 2;
+ci.execution = pt.execution;
+const auto roots = autoqc::MRCI(hf, casscf).Run(context, ci);
+```
+
+| Resource | Resident and HDF5 execution |
+|---|---|
+| Static class matrices | HDF5 retains directed state-pair tiles. The solver restores and diagonalizes one complete active class at a time. The largest raw class, eigensolver, retained transforms and primitive channels still require RAM. |
+| External integrals | Scalar pair rows follow real chemists’ symmetry. Spinor rows use two strict antisymmetric pairs and Hermitian pair exchange. The molecular producer rotates the required MO columns before the bounded transformation and distributes row production across ranks. Only ranks assigned a transition action retain the packed payload. The AO pair matrix, other demand blocks and input reference have separate lifetimes. |
+| CASPT2 | Right-preconditioned GMRES retains Arnoldi vectors and their actual preconditioned images. MS-MR retains root columns for the unshifted Hylleraas effective Hamiltonian. Convergence uses the verified residual of the selected equation, including the squared operator for the imaginary shift. |
+| FIC-MRCISD | Davidson retains trial and sigma vectors in memory or typed HDF5 rows, including thick restarts. A physical reference weight at or below `1e-12` gives an undefined relaxed reference and derived corrections (NaN). `HasReferenceProjection(root)` exposes this convention. Variational energies and Ritz residuals are available independently. |
+| MPI ownership | Solver histories use disjoint contiguous coordinates. Dot products, norms, and projected Hamiltonians are global. The schedule counts both directions of off-diagonal transitions. An idle rank with sufficient resident capacity can borrow a packed transition once and apply its reverse direction. Each direction consumes its own physical amplitudes. The input trial, physical Wick channels, transformed integrals and projected result are staged on each participating rank. |
+
+`kAuto` uses the prepared capacities, `kInCore` requires resident storage, and `kOutOfCore` selects HDF5. The shape-based preflight rejects a budget below the required static phases. The child allocator enforces the remaining budget as retained metric ranks, Wick scratch and Krylov sizes become known. Rank-local scratch is disposable. Keep the scratch directory accessible to every participating process. HDF5 caches, LAPACK internals and process RSS are outside the allocator counters.
+
+`result.profile` reports rank-local RDM, active-class, external-integral, root-column and solver-bank traffic in bytes, operator applications, binding and execution time, and the measured child allocator peak. The molecular input construction has separate live and peak counters. Summing peaks from different phases overestimates the simultaneous payload.
+
+For a two-state FIC-MRCISD action on F/cc-pVTZ-DK with SA6 CAS(7e,16 spinors), the retained active-space metric has a condition number of about `1.6e9`. On arbitrary complex trials, the measured normalized linearity defect was `8.5e-10` and the Hermitian bilinear defect was `2.6e-13`. The largest contribution came from CAAA, where projecting a primitive sigma discrepancy of `6.4e-12` into the retained basis gave a norm of `9.5e-9`. The original resident implementation also exceeded `1e-10` on this linearity check. Interpret large-case residuals together with the reported metric conditioning.
 
 > [!IMPORTANT]
 > AutoQC's `AcquireDefaultResources()` defaults to **`AUTOQC_MEMORY=256MiB`** and **`AUTOQC_THREADS=1`**. For large molecular or spinor ICMR runs (e.g., Fluorine `SA6 CAS(7e, 16 spinors)`), explicitly set:
@@ -185,7 +213,7 @@ All three ICMR solvers (`NEVPT2`, `CASPT2`, and `FIC-MRCISD`) execute their gene
 | **F-small** `XMS-CASPT2(MS-MR)` | 6 | `573.5317` | `1.81e-7` / `1.25e-8` | `-99.7131996743` | Exact 4+2 degeneracy preserved |
 | **F `cc-pVDZ-DK` `X2C1e` `CAS(5e,6s)`** `FIC-MRCISD(6)` | 6 | `547.6691` (`+Q 547.4685`) | `1.56e-8` / `6.24e-9` | `-99.6128470975` | `c0^2 = 0.972019 (×4), 0.972016 (×2)` |
 
-### 4.3 Known Practical Limits
+### 4.3 Historical Large-Reference Timings
 - Full-Fock `XMS-CASPT2(MS-MR)` and 6-root matrix-free `FIC-MRCISD` on large spinor active spaces (`CAS(7e, 16 spinors)`, 6 states → 36 state pairs) evaluate generated Wick kernels per `(bra, ket)` pair in each iterative Krylov/Davidson matvec; on `F-small` (`n_E=42`), 6-root `XMS-CASPT2` completes in ~40 min on 16 cores while 6-root `FIC-MRCISD` (`~1.1M` external dim) exceeds a 75-minute single-node budget (multi-node MPI state-pair distribution is implemented in `src/mrci/mrci.hpp`).
 - Paired `build/` (no-MPI) vs `build-mpi/` (1-rank local) exhibits `0.0–0.3%` local timing delta (`O2 / cc-pVDZ`).
 

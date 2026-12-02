@@ -695,7 +695,8 @@ struct ICMOIntegrals {
     return tr;
   }
 
-  ICMOIntegrals Clone(Allocator allocator) const {
+  ICMOIntegrals Clone(Allocator allocator,
+                      bool include_four_external = true) const {
     ICMOIntegrals result;
     result.dims = dims;
     result.demand = demand;
@@ -713,8 +714,15 @@ struct ICMOIntegrals {
       result.fock_blocks[i] = copy(fock_blocks[i]);
     }
     result.has_eri = has_eri;
+    if (!include_four_external) {
+      constexpr auto e = MROrbitalDomain::kExternal;
+      result.has_eri[Block2Index(e, e, e, e)] = false;
+      if (result.demand == ICIntegralDemand::kMRCISDFull) {
+        result.demand = ICIntegralDemand::kMRCISDNoEEEE;
+      }
+    }
     for (std::size_t i = 0; i < eri_blocks.size(); ++i) {
-      if (has_eri[i]) {
+      if (result.has_eri[i]) {
         result.eri_blocks[i] = copy(eri_blocks[i]);
       }
     }
@@ -1543,14 +1551,21 @@ template <LapackScalar T>
 void ICPrepareFockAndOrbitals(ICMOIntegrals<T>& ints, NDArray<const T, 2> rdm1,
                               bool semicanonicalize, Allocator allocator,
                               Buffer<double>& eps_i, Buffer<double>& eps_e,
-                              ExecutionContext* context = nullptr) {
+                              ExecutionContext* context = nullptr,
+                              Buffer<T>* external_rotation = nullptr) {
   ints.UpdateFock(rdm1, allocator);
   if (semicanonicalize) {
     auto transform = ints.Semicanonicalize(allocator);
+    if (external_rotation) {
+      *external_rotation = std::move(transform.u_e);
+    }
     eps_i = std::move(transform.eps_i);
     eps_e = std::move(transform.eps_e);
     if (context && context->Size() > 1) {
       ints.BroadcastFromRoot(*context, allocator);
+      if (external_rotation) {
+        context->Broadcast(external_rotation->Span(), 0);
+      }
       if (eps_i.Size() > 0) {
         context->Broadcast(eps_i.Span(), 0);
       }

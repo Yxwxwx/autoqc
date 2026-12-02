@@ -229,7 +229,7 @@ constexpr std::size_t ICSpinorActiveRawDimension(ICSector sector,
 // Raw active dimension per external tuple (for 1 model state) in scalar IC.
 constexpr std::size_t ICScalarActiveRawDimension(ICScalarFamily family,
                                                  std::size_t na) {
-  const auto sa2 = na * (na + 1) / 2;
+  const auto sa2 = WickCombinationCount(ArraySizeAdd(na, 1), 2);
   const auto aa2 = WickCombinationCount(na, 2);
   const auto na2 = ArrayMultiply(na, na);
   const auto na3 = ArrayMultiply(na2, na);
