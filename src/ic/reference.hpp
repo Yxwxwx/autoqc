@@ -3,25 +3,32 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <complex>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <span>
-#include <type_traits>
 #include <utility>
 
 #include "ci/rdm.hpp"
 #include "ci/relativistic.hpp"
 #include "ci/space.hpp"
 #include "ic/integrals.hpp"
+#include "ic/spaces.hpp"
 #include "mcscf/mcscf.hpp"
 #include "utils/allocator.hpp"
 #include "utils/cast.hpp"
+#include "utils/group_action.hpp"
 #include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
+#include "utils/resources.hpp"
+#include "utils/solver.hpp"
+#include "utils/symmetry.hpp"
+#include "wick/contraction.hpp"
+#include "wick/multireference.hpp"
 #include "wick/packed.hpp"
 
 namespace autoqc {

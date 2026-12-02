@@ -8,13 +8,15 @@
 #include <memory_resource>
 #include <optional>
 #include <span>
-#include <type_traits>
 #include <vector>
 
+#include "ci/abelian_space.hpp"
 #include "ci/csf_space.hpp"
 #include "ci/space.hpp"
 #include "utils/allocator.hpp"
+#include "utils/blas.hpp"
 #include "utils/cast.hpp"
+#include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
 #include "utils/solver.hpp"
@@ -298,6 +300,18 @@ void CIPackedSymmetryRDMFromDeterminantsInto(
                                             page_rows);
     return;
   }
+  ArrayRequire(
+      std::ranges::all_of(mode_irreps,
+                          [irrep_count](auto ir) { return ir < irrep_count; }),
+      ArrayErrorCode::kLayout);
+  for (std::uint8_t ir = 0; ir < irrep_count; ++ir) {
+    ArrayRequire(
+        dual_table[ir] < irrep_count &&
+            std::ranges::all_of(
+                std::span(mult_table[ir]).first(irrep_count),
+                [irrep_count](auto product) { return product < irrep_count; }),
+        ArrayErrorCode::kLayout);
+  }
   const auto channels =
       degree <= modes ? CIDeterminantSpace::Dimension(modes, degree) : 0UZ;
   ArrayRequire(
@@ -497,13 +511,15 @@ void CIPackedSymmetryRDMFromDeterminantsInto(
         const auto ls = llinks[li].spectator;
         const auto rs = rlinks[ri].spectator;
         if (ls < rs) {
-          while (li < llinks.size() && llinks[li].spectator == ls)
+          while (li < llinks.size() && llinks[li].spectator == ls) {
             ++li;
+          }
           continue;
         }
         if (rs < ls) {
-          while (ri < rlinks.size() && rlinks[ri].spectator == rs)
+          while (ri < rlinks.size() && rlinks[ri].spectator == rs) {
             ++ri;
+          }
           continue;
         }
         auto* lrow = lpanel.Data() + rows * np;

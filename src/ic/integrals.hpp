@@ -9,24 +9,35 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
-#include <type_traits>
 #include <utility>
 
 #include "ao2mo/gto.hpp"
+#include "ao2mo/kernels.hpp"
 #include "ao2mo/plan.hpp"
 #include "ao2mo/relativistic.hpp"
-#include "ic/equations.hpp"
+#include "ci/double_group_space.hpp"
+#include "ci/orbital_frame.hpp"
+#include "ci/space.hpp"
 #include "ic/spaces.hpp"
 #include "mcscf/integrals.hpp"
 #include "mcscf/mcscf.hpp"
+#include "mol/basis.hpp"
 #include "mol/gto.hpp"
+#include "mol/mole.hpp"
+#include "scf/iteration.hpp"
+#include "scf/symmetry_state.hpp"
 #include "utils/allocator.hpp"
-#include "utils/blas.hpp"
 #include "utils/cast.hpp"
+#include "utils/double_group.hpp"
 #include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
+#include "utils/point_group.hpp"
+#include "utils/solver.hpp"
 #include "utils/symmetry.hpp"
+#include "utils/threading.hpp"
+#include "wavefunction.hpp"
+#include "wick/multireference.hpp"
 #include "wick/packed.hpp"
 
 namespace autoqc {
@@ -1407,15 +1418,14 @@ struct ICMOIntegrals {
   }
 
   std::span<const std::uint8_t> DomainIrreps(MROrbitalDomain d) const {
-    switch (d) {
-      case MROrbitalDomain::kInactive:
-        return symmetry.InactiveIrreps(dims);
-      case MROrbitalDomain::kActive:
-        return symmetry.ActiveIrreps(dims);
-      case MROrbitalDomain::kExternal:
-        return symmetry.ExternalIrreps(dims);
+    if (d < MROrbitalDomain::kInactive || d > MROrbitalDomain::kExternal) {
+      return {};
     }
-    return {};
+    const std::array extents{dims.n_inactive, dims.n_active, dims.n_external};
+    const std::array offsets{0UZ, dims.n_inactive,
+                             dims.n_inactive + dims.n_active};
+    const auto slot = MROrbitalDomainSlot(d);
+    return symmetry.mo_irreps.Span().subspan(offsets[slot], extents[slot]);
   }
 
   // Populate WickContractionInput<T, Rank> for any integral/delta binding

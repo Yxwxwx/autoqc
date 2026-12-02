@@ -5,9 +5,8 @@
 #include <array>
 #include <cmath>
 #include <complex>
+#include <concepts>
 #include <cstddef>
-#include <cstdint>
-#include <limits>
 #include <memory>
 #include <memory_resource>
 #include <optional>
@@ -18,22 +17,24 @@
 #include <vector>
 
 #include "ic/driver.hpp"
-#include "ic/effective.hpp"
+#include "ic/equations.hpp"
 #include "ic/integrals.hpp"
 #include "ic/metric.hpp"
 #include "ic/mrcisd_kernels.hpp"
 #include "ic/reference.hpp"
 #include "ic/spaces.hpp"
 #include "mcscf/mcscf.hpp"
+#include "mol/gto_types.hpp"
 #include "mol/mole.hpp"
 #include "utils/allocator.hpp"
 #include "utils/cast.hpp"
 #include "utils/eigensolver.hpp"
 #include "utils/lapack.hpp"
-#include "utils/msg.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
+#include "utils/solver.hpp"
 #include "utils/timer.hpp"
+#include "wick/multireference.hpp"
 
 namespace autoqc {
 

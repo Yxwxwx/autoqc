@@ -2,12 +2,13 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <memory_resource>
+#include <exception>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -15,24 +16,39 @@
 
 #include <gtest/gtest.h>
 
+#include "ci/rdm.hpp"
+#include "ci/space.hpp"
+#include "hamiltonian.hpp"
 #include "ic/driver.hpp"
+#include "ic/effective.hpp"
 #include "ic/integrals.hpp"
-#include "ic/metric.hpp"
+#include "ic/nevpt2_kernels.hpp"
 #include "ic/reference.hpp"
 #include "ic/spaces.hpp"
 #include "icmr/l0_method_oracle.hpp"
 #include "icmr/l0_oracle.hpp"
 #include "mcscf/mcscf.hpp"
+#include "mcscf/orbital.hpp"
+#include "mcscf/states.hpp"
+#include "method.hpp"
+#include "mol/gto_types.hpp"
 #include "mol/mole_builder.hpp"
+#include "scf/guess.hpp"
 #include "scf/rhf.hpp"
-#include "scf/symmetry.hpp"
+#include "scf/symmetry.hpp"  // IWYU pragma: keep (method binding traits)
+#include "scf/x2c.hpp"
 #include "scf/x2chf.hpp"
 #include "utils/allocator.hpp"
 #include "utils/cast.hpp"
+#include "utils/double_group.hpp"
 #include "utils/lapack.hpp"
 #include "utils/msg.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
+#include "utils/point_group.hpp"
+#include "utils/solver.hpp"
+#include "wavefunction.hpp"
+#include "wick/multireference.hpp"
 
 namespace autoqc {
 
@@ -483,6 +499,19 @@ L0FullMatrixOracleResult<T> L0SolveMSFICFullMatrixOracle(
 // ============================================================================
 
 TEST(NEVPT2N0, OptionsValidationAndEdgeCaseRejections) {
+  {
+    const std::array<std::array<std::uint8_t, 8>, 8> products{};
+    const std::array<std::uint8_t, 8> duals{};
+    const std::array<std::uint8_t, 1> irreps{255};
+    const std::array psi{1.0};
+    std::array rdm{7.0};
+    const NDArray<const double, 1> state(psi, {1});
+    EXPECT_THROW(CIPackedSymmetryRDMFromDeterminantsInto<1>(
+                     1, 1, state, state, NDArray<double, 2>(rdm, {1, 1}),
+                     SystemAllocator(), 2, products, duals, irreps),
+                 ArrayError);
+    EXPECT_EQ(rdm[0], 7.0);
+  }
   // Default options resolve cleanly to SS-FIC.
   {
     const NEVPT2Options o{};
@@ -2104,8 +2133,9 @@ TEST(NEVPT2, W4bKramersTimeReversalCovarianceAndAudit) {
         for (std::size_t r = 0; r < n; ++r) {
           for (std::size_t s = r + 1; s < n; ++s) {
             const auto pq = p * n + q, rs = r * n + s;
-            if (pq > rs)
+            if (pq > rs) {
               continue;
+            }
             const auto seed = pq * 53 + rs * 19 + 7;
             C val(0.04 * std::cos(as<double>(seed) * 0.7),
                   pq == rs ? 0.0 : 0.03 * std::sin(as<double>(seed) * 1.1));
@@ -2185,14 +2215,16 @@ TEST(NEVPT2, W4bKramersTimeReversalCovarianceAndAudit) {
       sp.UnrankInto(j, b_ket.Span());
       // 1-body: h[p, q] a†_p a_q
       for (std::size_t q = 0; q < na; ++q) {
-        if (!is_occ(b_ket.Span(), q))
+        if (!is_occ(b_ket.Span(), q)) {
           continue;
+        }
         std::ranges::copy(b_ket.Span(), b_tmp.Span().begin());
         const int sq = CIDeterminantSpace::Phase(b_tmp.Span(), q);
         CIDeterminantSpace::Toggle(b_tmp.Span(), q);
         for (std::size_t p = 0; p < na; ++p) {
-          if (is_occ(b_tmp.Span(), p))
+          if (is_occ(b_tmp.Span(), p)) {
             continue;
+          }
           const int sp_p = CIDeterminantSpace::Phase(b_tmp.Span(), p);
           CIDeterminantSpace::Toggle(b_tmp.Span(), p);
           const auto i = sp.RankOccupation(b_tmp.Span());
@@ -2203,22 +2235,26 @@ TEST(NEVPT2, W4bKramersTimeReversalCovarianceAndAudit) {
       // 2-body: 1/4 v[p,q,r,s] a†_p a†_q a_s a_r = sum_{p<q, r<s} v[p,q,r,s]
       // a†_p a†_q a_s a_r
       for (std::size_t r = 0; r < na; ++r) {
-        if (!is_occ(b_ket.Span(), r))
+        if (!is_occ(b_ket.Span(), r)) {
           continue;
+        }
         for (std::size_t s = r + 1; s < na; ++s) {
-          if (!is_occ(b_ket.Span(), s))
+          if (!is_occ(b_ket.Span(), s)) {
             continue;
+          }
           std::ranges::copy(b_ket.Span(), b_tmp.Span().begin());
           int sgn = CIDeterminantSpace::Phase(b_tmp.Span(), r);
           CIDeterminantSpace::Toggle(b_tmp.Span(), r);
           sgn *= CIDeterminantSpace::Phase(b_tmp.Span(), s);
           CIDeterminantSpace::Toggle(b_tmp.Span(), s);
           for (std::size_t p = 0; p < na; ++p) {
-            if (is_occ(b_tmp.Span(), p))
+            if (is_occ(b_tmp.Span(), p)) {
               continue;
+            }
             for (std::size_t q = p + 1; q < na; ++q) {
-              if (is_occ(b_tmp.Span(), q))
+              if (is_occ(b_tmp.Span(), q)) {
                 continue;
+              }
               const int sq_c = CIDeterminantSpace::Phase(b_tmp.Span(), q);
               CIDeterminantSpace::Toggle(b_tmp.Span(), q);
               const int sp_c = CIDeterminantSpace::Phase(b_tmp.Span(), p);
@@ -2258,8 +2294,9 @@ TEST(NEVPT2, W4bKramersTimeReversalCovarianceAndAudit) {
     auto ba = AllocateSolverBuffer<CIDeterminantSpace::Word>(alloc, words);
     auto bb = AllocateSolverBuffer<CIDeterminantSpace::Word>(alloc, words);
     for (std::size_t d = 0; d < dim; ++d) {
-      if (psi[d] == C{})
+      if (psi[d] == C{}) {
         continue;
+      }
       sp.UnrankInto(d, ba.Span());
       std::ranges::fill(bb.Span(), CIDeterminantSpace::Word{0});
       int order = 1;
@@ -2312,8 +2349,9 @@ TEST(NEVPT2, W4bKramersTimeReversalCovarianceAndAudit) {
       ref.n_states = 4;
       ref.ci_dim = dim;
       ref.sa_weights = AllocateSolverBuffer<double>(alloc, 4);
-      for (std::size_t i = 0; i < 4; ++i)
+      for (std::size_t i = 0; i < 4; ++i) {
         ref.sa_weights.Data()[i] = weights[i];
+      }
       ref.ci_vectors = AllocateSolverBuffer<C>(alloc, 4 * dim);
       auto copy_col = [&](std::size_t col, std::size_t dst_st) {
         for (std::size_t d = 0; d < dim; ++d) {
@@ -2368,18 +2406,22 @@ TEST(NEVPT2, W4bKramersTimeReversalCovarianceAndAudit) {
           r_bk, act_p, act_k, audit.state_phase.Data()[b],
           audit.state_phase.Data()[k], 4, alloc, 2);
       EXPECT_NEAR(std::abs(r_tr.rdm0 - r_ref.rdm0), 0.0, 1e-12);
-      for (std::size_t i = 0; i < r_ref.rdm1.Size(); ++i)
+      for (std::size_t i = 0; i < r_ref.rdm1.Size(); ++i) {
         EXPECT_NEAR(std::abs(r_tr.rdm1.Data()[i] - r_ref.rdm1.Data()[i]), 0.0,
                     1e-11);
-      for (std::size_t i = 0; i < r_ref.rdm2.Size(); ++i)
+      }
+      for (std::size_t i = 0; i < r_ref.rdm2.Size(); ++i) {
         EXPECT_NEAR(std::abs(r_tr.rdm2.Data()[i] - r_ref.rdm2.Data()[i]), 0.0,
                     1e-11);
-      for (std::size_t i = 0; i < r_ref.rdm3.Size(); ++i)
+      }
+      for (std::size_t i = 0; i < r_ref.rdm3.Size(); ++i) {
         EXPECT_NEAR(std::abs(r_tr.rdm3.Data()[i] - r_ref.rdm3.Data()[i]), 0.0,
                     1e-11);
-      for (std::size_t i = 0; i < r_ref.rdm4.Size(); ++i)
+      }
+      for (std::size_t i = 0; i < r_ref.rdm4.Size(); ++i) {
         EXPECT_NEAR(std::abs(r_tr.rdm4.Data()[i] - r_ref.rdm4.Data()[i]), 0.0,
                     1e-11);
+      }
     }
 
     // Compare MS-MR NEVPT2: kOff (10 RDM calls) vs kRdmOnly (6 calls) vs

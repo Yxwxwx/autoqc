@@ -70,11 +70,11 @@ const auto res_d = prep.Run(context, NEVPT2Options{
 | `use_symmetry` | `bool` | `true` (default: propagates Abelian point-group / double-group diagonal Abelian irreps through RDM, Wick panels, active assembly, and `Eigh` blocks); `false` forces full unblocked solve |
 | `time_reversal` | `ICTimeReversalPolicy` | `kAuto` (default: audits Kramers covariance via `ICAuditTimeReversal` and reuses partner orbits when exact, falling back to `kOff` otherwise), `kOff`, `kRdmOnly`, `kForce` |
 | `semicanonicalize` | `bool` | `true` (default: per-irrep diagonalization of inactive/external generalized Fock); `false` retains raw MO basis with explicit off-diagonal audit |
-| `level_shift` | `double` | Real denominator shift $\eta$ (default `0.0`, full-matrix norm correction when $\eta \ne 0$) |
-| `metric_threshold` | `double` | Metric linear-dependency cutoff (default `1e-8`, matching `socutils`/Block2) |
+| `shift` | `double` | Real denominator shift $\eta$ (default `0.0`, full-matrix norm correction when $\eta \ne 0$) |
+| `metric.threshold` | `double` | Metric linear-dependency cutoff (default `1e-8`, matching `socutils`/Block2) |
 | `memory_budget_bytes` | `std::size_t` | Optional explicit byte ceiling (in addition to `MoleSpec::MaxMemory(MB)` and `AUTOQC_MEMORY`) |
 | `scratch_dir` | `std::string_view` | Optional directory override for HDF5 out-of-core `ScratchSession` |
-| `variant` | `std::optional<NEVPT2Variant>` | Backwards-compatible legacy selector (`kSC`, `kFIC`, `kQDSC`, `kQDSCBloch`, `kMSFICSSSR`, `kMSFICMSMR`); conflicting orthogonal + legacy fields are rejected explicitly |
+| `variant` | `std::optional<NEVPT2Variant>` | Backwards-compatible legacy selector (`kSC`, `kFIC`, `kQDSCVanVleck`, `kQDSCBloch`, `kMSFICSSSR`, `kMSFICMSMR`); conflicting orthogonal + legacy fields are rejected explicitly |
 
 Every run returns `NEVPT2Result<T>` containing `e_ref`, `e_corr`, `e_total`, `total_energies`, `h_eff`, `class_reports`, `wall_seconds`, and `profile` (`NEVPT2ProfileReport` with per-phase wall timings, `rdm_generation_count`, `rdm_peak_bytes`, `rdm_layout_used`, `storage_used`, `spill_bytes_written`, `spill_bytes_read`, `io_seconds`, and `peak_rss_bytes`).
 

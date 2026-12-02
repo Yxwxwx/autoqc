@@ -1,10 +1,17 @@
 #include "wick/wick.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
+#include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory_resource>
+#include <optional>
 #include <span>
+#include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -14,6 +21,8 @@
 #include "utils/ndarray.hpp"
 #include "utils/solver.hpp"
 #include "utils/symmetry.hpp"
+#include "utils/threading.hpp"
+#include "wick/contraction.hpp"
 #include "wick/multireference.hpp"
 #include "wick/packed.hpp"
 #include "wick/program.hpp"
@@ -22,6 +31,7 @@
 namespace autoqc {
 
 TEST(WickPacked, ThreadBudgetSupportsSerialPacking) {
+  EXPECT_THROW((void)WickFastBinomial(kMaxAllocation, 2), ArrayError);
   const std::array<double, 3> packed{1.0, 2.0, 3.0};
   const IndexSpace domain{.identity = 1, .extent = 3};
   const std::array domains{domain, domain};
@@ -206,6 +216,8 @@ TEST(MultireferenceWick, SpinorAndSpinFreeEquationRankLimitsAndPairInvariance) {
   EXPECT_EQ(budget.Stats().live_bytes, 0);
 }
 
+// These members follow the generated Wick recipe interface.
+// NOLINTBEGIN(readability-identifier-naming)
 struct TestMatMulWickData {
   static constexpr std::size_t kLeaves = 2, kSlots = 4, kRank = 2, kAxes = 4;
   static constexpr std::array<std::size_t, kLeaves> bindings{{0, 1}};
@@ -233,6 +245,7 @@ struct TestMatMulWickData {
                                  true},
   }};
 };
+// NOLINTEND(readability-identifier-naming)
 
 TEST(WickPacked, PackedPanelFastPathsAndWorkspaceRebind) {
   BudgetAllocator budget(SystemAllocator(), 32UZ * 1024 * 1024);
@@ -506,6 +519,8 @@ TEST(WickPacked, PackedPanelFastPathsAndWorkspaceRebind) {
   EXPECT_EQ(budget.Stats().live_bytes, 0);
 }
 
+// These members follow the generated Wick recipe interface.
+// NOLINTBEGIN(readability-identifier-naming)
 struct TestW1PackedMapData {
   static constexpr std::size_t kLeaves = 2, kSlots = 4, kRank = 8, kAxes = 12;
   static constexpr std::array<std::pair<std::size_t, std::size_t>, kSlots>
@@ -534,6 +549,7 @@ struct TestW1PackedMapData {
                                  true},
   }};
 };
+// NOLINTEND(readability-identifier-naming)
 
 TEST(WickTest, W1PackedReductionAndMicrokernels) {
   BudgetAllocator budget(SystemAllocator(), 64UZ << 20);
@@ -905,6 +921,8 @@ TEST(WickTest, W1PackedReductionAndMicrokernels) {
   EXPECT_EQ(budget.Stats().live_bytes, 0);
 }
 
+// These members follow the generated Wick recipe interface.
+// NOLINTBEGIN(readability-identifier-naming)
 struct TestW2MultiUseJointData {
   static constexpr std::size_t kLeaves = 2, kSlots = 5, kRank = 8, kAxes = 12;
   static constexpr std::array<std::pair<std::size_t, std::size_t>, kSlots>
@@ -945,6 +963,7 @@ struct TestW2MultiUseJointData {
                                  true},
   }};
 };
+// NOLINTEND(readability-identifier-naming)
 
 TEST(WickTest, W2OperandCacheEpochsAndOuterParallelism) {
   BudgetAllocator<true> budget(SystemAllocator(), 64UZ << 20);
@@ -1157,6 +1176,8 @@ TEST(WickTest, W2OperandCacheEpochsAndOuterParallelism) {
 }
 
 // C_{pq} = X_{pq} - X_{qp} (non-symmetric X -> antisymmetric full sum).
+// These members follow the generated Wick recipe interface.
+// NOLINTBEGIN(readability-identifier-naming)
 struct TestW3AntisymDiffData {
   static constexpr std::size_t kLeaves = 1, kSlots = 3, kRank = 2, kAxes = 2;
   static constexpr std::array<std::pair<std::size_t, std::size_t>, kSlots>
@@ -1184,9 +1205,12 @@ struct TestW3AntisymDiffData {
                                  false},
   }};
 };
+// NOLINTEND(readability-identifier-naming)
 
 // Packed({4,4}) * TrustedDense({2,2}) -> single-writer intermediate (slot 3)
 // -> bijective unary transpose -> canonical root output (slot 4).
+// These members follow the generated Wick recipe interface.
+// NOLINTBEGIN(readability-identifier-naming)
 struct TestW3PackedIntermData {
   static constexpr std::size_t kLeaves = 2, kSlots = 5, kRank = 8, kAxes = 12;
   static constexpr std::array<std::pair<std::size_t, std::size_t>, kSlots>
@@ -1227,6 +1251,7 @@ struct TestW3PackedIntermData {
                                  true},
   }};
 };
+// NOLINTEND(readability-identifier-naming)
 
 TEST(WickTest, W3CanonicalOutputsAndPackedIntermediates) {
   BudgetAllocator budget(SystemAllocator(), 64UZ << 20);
@@ -1407,6 +1432,8 @@ TEST(WickTest, W3CanonicalOutputsAndPackedIntermediates) {
   EXPECT_EQ(budget.Stats().live_bytes, 0);
 }
 
+// These members follow the generated Wick recipe interface.
+// NOLINTBEGIN(readability-identifier-naming)
 struct TestW4MatmulData {
   static constexpr std::size_t kLeaves = 2, kSlots = 4, kRank = 2, kAxes = 4;
   static constexpr std::array<std::pair<std::size_t, std::size_t>, kSlots>
@@ -1433,8 +1460,15 @@ struct TestW4MatmulData {
                                  true},
   }};
 };
+// NOLINTEND(readability-identifier-naming)
 
 TEST(WickTest, W4aSymmetryBlockLowering) {
+  WickAbelianGroup invalid_group{
+      .irrep_count = 3,
+      .mult = {{{0, 1, 2}, {1, 2, 255}, {2, 255, 1}}},
+      .dual = {0, 2, 1}};
+  EXPECT_THROW(invalid_group.Validate(), ArrayError);
+
   BudgetAllocator budget(SystemAllocator(), 64UZ << 20);
   const auto alloc = budget.GetAllocator();
 
@@ -1495,14 +1529,16 @@ TEST(WickTest, W4aSymmetryBlockLowering) {
       for (std::size_t q = 0; q < n; ++q) {
         for (std::size_t r = 0; r < n; ++r) {
           for (std::size_t s = 0; s < n; ++s) {
-            if (p == q || r == s)
+            if (p == q || r == s) {
               continue;
+            }
             const auto ch =
                 c2h_star.Multiply(c2h_star.Multiply(c2h_star.Dual(orb_ir[p]),
                                                     c2h_star.Dual(orb_ir[q])),
                                   c2h_star.Multiply(orb_ir[r], orb_ir[s]));
-            if (ch != 0)
+            if (ch != 0) {
               continue;
+            }
             const auto p0 = std::min(p, q), p1 = std::max(p, q);
             const auto r0 = std::min(r, s), r1 = std::max(r, s);
             const double sg = ((p < q) == (r < s)) ? 1.0 : -1.0;
@@ -1516,11 +1552,15 @@ TEST(WickTest, W4aSymmetryBlockLowering) {
 
     // Helper to build a symmetry-respecting packed 4-RDM for a given sector.
     std::vector<std::array<std::size_t, 4>> comb4;
-    for (std::size_t d = 3; d < n; ++d)
-      for (std::size_t c = 2; c < d; ++c)
-        for (std::size_t b = 1; b < c; ++b)
-          for (std::size_t a = 0; a < b; ++a)
+    for (std::size_t d = 3; d < n; ++d) {
+      for (std::size_t c = 2; c < d; ++c) {
+        for (std::size_t b = 1; b < c; ++b) {
+          for (std::size_t a = 0; a < b; ++a) {
             comb4.push_back({a, b, c, d});
+          }
+        }
+      }
+    }
     ASSERT_EQ(comb4.size(), c4);
 
     auto make_rdm4 = [&](std::uint8_t sec) {
@@ -1528,14 +1568,16 @@ TEST(WickTest, W4aSymmetryBlockLowering) {
       std::ranges::fill(buf.Span(), C{});
       for (std::size_t p = 0; p < c4; ++p) {
         std::uint8_t cp = 0;
-        for (auto x : comb4[p])
+        for (auto x : comb4[p]) {
           cp = c2h_star.Multiply(cp, orb_ir[x]);
+        }
         for (std::size_t q = 0; q < c4; ++q) {
           std::uint8_t cq = 0;
-          for (auto x : comb4[q])
+          for (auto x : comb4[q]) {
             cq = c2h_star.Multiply(cq, c2h_star.Dual(orb_ir[x]));
+          }
           if (c2h_star.Multiply(cp, cq) == sec) {
-            const auto h = p * 37 + q * 13 + sec * 7 + 1;
+            const auto h = p * 37 + q * 13 + as<std::size_t>(sec) * 7 + 1;
             buf.Span()[p * c4 + q] = {0.04 * as<double>(h % 23) - 0.3,
                                       -0.03 * as<double>((h * 5) % 19) + 0.2};
           }
@@ -1638,7 +1680,8 @@ TEST(WickTest, W4aSymmetryBlockLowering) {
     }
   }
 
-  // 2. Dense real D2h (self-dual XOR 8-irrep) contraction + trivial fallback.
+  // 2. Dense real D2h (self-dual XOR 8-irrep) contraction + trivial
+  // fallback.
   {
     WickAbelianGroup d2h{};
     d2h.irrep_count = 8;
@@ -1839,7 +1882,8 @@ TEST(WickTest, W4bGenericSemilinearTransform) {
                  ArrayError);
   }
 
-  // 2. Packed antisymmetric [C(n, 2), C(n, 2)] and [C(n, 4), C(n, 4)] vs dense.
+  // 2. Packed antisymmetric [C(n, 2), C(n, 2)] and [C(n, 4), C(n, 4)] vs
+  // dense.
   auto test_packed = [&]<std::size_t deg>() {
     const auto c = WickCombinationCount(n, deg);
     auto src_p = AllocateSolverBuffer<C>(alloc, c * c);
@@ -1865,8 +1909,9 @@ TEST(WickTest, W4bGenericSemilinearTransform) {
         NDArray<C, 2>(dst_p.Span(), {c, c}), &pmr, 2);
 
     std::array<IndexSpace, 8> doms{};
-    for (std::size_t m = 0; m < 2 * deg; ++m)
+    for (std::size_t m = 0; m < 2 * deg; ++m) {
       doms[m] = sp_a;
+    }
     const std::array<std::size_t, 2> grps{deg, deg}, sh{c, c};
     const std::array<std::ptrdiff_t, 2> st{as<std::ptrdiff_t>(c), 1};
     const auto src_in = WickContractionInput<C, 8>::Packed(
@@ -1876,7 +1921,8 @@ TEST(WickTest, W4bGenericSemilinearTransform) {
         NDArray<const C>(dst_p.Span(), sh, st),
         std::span<const IndexSpace>(doms).first(2 * deg), grps);
 
-    // Check random/exhaustive coordinates against tr.Eval(src_in, coords).
+    // Check random/exhaustive coordinates against tr.Eval(src_in,
+    // coords).
     std::array<std::size_t, 2 * deg> coords{};
     for (std::size_t trial = 0; trial < 200; ++trial) {
       for (std::size_t a = 0; a < 2 * deg; ++a) {

@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <complex>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -17,11 +16,17 @@
 #include <utility>
 #include <vector>
 
+#include "utils/allocator.hpp"
+#include "utils/autodiff.hpp"
 #include "utils/cast.hpp"
 #include "utils/einsum.hpp"
 #include "utils/einsum_response.hpp"
 #include "utils/lapack.hpp"
 #include "utils/memory_plan.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/symmetry.hpp"
+#include "utils/threading.hpp"
+#include "utils/timer.hpp"
 #include "wick/contraction.hpp"
 #include "wick/packed.hpp"
 namespace autoqc {

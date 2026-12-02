@@ -5,6 +5,7 @@
 #include <array>
 #include <cmath>
 #include <complex>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -21,11 +22,14 @@
 #include "ic/caspt2_kernels.hpp"
 #include "ic/driver.hpp"
 #include "ic/effective.hpp"
+#include "ic/equations.hpp"
 #include "ic/integrals.hpp"
 #include "ic/metric.hpp"
+#include "ic/nevpt2_kernels.hpp"
 #include "ic/reference.hpp"
 #include "ic/spaces.hpp"
 #include "mcscf/mcscf.hpp"
+#include "mol/gto_types.hpp"
 #include "mol/mole.hpp"
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
@@ -39,6 +43,7 @@
 #include "utils/solver.hpp"
 #include "utils/threading.hpp"
 #include "utils/timer.hpp"
+#include "wick/multireference.hpp"
 
 namespace autoqc {
 
@@ -477,6 +482,46 @@ ICReference<T> CASPT2RotateReference(
 }
 
 template <LapackScalar T>
+std::optional<ICReference<T>> CASPT2PrepareModelFock(
+    const ICMOIntegrals<T>& ints, const ICReference<T>& base_ref, bool rotate,
+    std::span<double> e0_vals, std::span<T> f_model_rot, Allocator allocator,
+    ExecutionContext* context) {
+  const auto n_m = base_ref.n_states;
+  const auto na = ints.dims.n_active;
+  // Compute model-space Fock matrix F_model[I, J] = sum_{u,v in A} F_AA[u,v]
+  // RDM1^{IJ}[u,v].
+  auto f_model_raw = AllocateSolverBuffer<T>(allocator, n_m * n_m);
+  const auto f_aa =
+      ints.FockBlock(MROrbitalDomain::kActive, MROrbitalDomain::kActive);
+  for (std::size_t b = 0; b < n_m; ++b) {
+    for (std::size_t k = b; k < n_m; ++k) {
+      const auto r1 = base_ref.ComputeRDM(b, k, 1, allocator, context);
+      T acc{};
+      for (std::size_t u = 0; u < na; ++u) {
+        for (std::size_t v = 0; v < na; ++v) {
+          acc += f_aa.At({u, v}) * r1.rdm1.Span()[u * na + v];
+        }
+      }
+      f_model_raw.Span()[b * n_m + k] = acc;
+      if (b != k) {
+        f_model_raw.Span()[k * n_m + b] = ArrayConjugate(acc);
+      }
+    }
+  }
+
+  // Optional XMS rotation: diagonalize F_model = U diag(e0) U^H.
+  if (rotate) {
+    return CASPT2RotateReference<T>(base_ref, ints, f_model_raw.Span(), e0_vals,
+                                    f_model_rot, allocator, context);
+  }
+  std::ranges::copy(f_model_raw.Span(), f_model_rot.begin());
+  for (std::size_t i = 0; i < n_m; ++i) {
+    e0_vals[i] = std::real(f_model_raw.Span()[i * n_m + i]);
+  }
+  return std::nullopt;
+}
+
+template <LapackScalar T>
 CASPT2Result<T> RunCASPT2(
     const ICMOIntegrals<T>& ints_in, const ICReference<T>& ref_in,
     const CASPT2Options& options, Allocator allocator,
@@ -526,41 +571,11 @@ CASPT2Result<T> RunCASPT2(
   ICPrepareFockAndOrbitals(ints, fock_rdm1, options.semicanonicalize, allocator,
                            eps_i, eps_e, context);
 
-  // Compute model-space Fock matrix F_model[I, J] = sum_{u,v in A} F_AA[u,v]
-  // RDM1^{IJ}[u,v].
-  auto f_model_raw = AllocateSolverBuffer<T>(allocator, n_m * n_m);
-  const auto f_aa =
-      ints.FockBlock(MROrbitalDomain::kActive, MROrbitalDomain::kActive);
-  for (std::size_t b = 0; b < n_m; ++b) {
-    for (std::size_t k = b; k < n_m; ++k) {
-      const auto r1 = base_ref.ComputeRDM(b, k, 1, allocator, context);
-      T acc{};
-      for (std::size_t u = 0; u < na; ++u) {
-        for (std::size_t v = 0; v < na; ++v) {
-          acc += f_aa.At({u, v}) * r1.rdm1.Span()[u * na + v];
-        }
-      }
-      f_model_raw.Span()[b * n_m + k] = acc;
-      if (b != k) {
-        f_model_raw.Span()[k * n_m + b] = ArrayConjugate(acc);
-      }
-    }
-  }
-
-  // Optional XMS rotation: diagonalize F_model = U diag(e0) U^H.
-  std::optional<ICReference<T>> rot_ref_opt;
   auto e0_vals = AllocateSolverBuffer<double>(allocator, n_m);
   auto f_model_rot = AllocateSolverBuffer<T>(allocator, n_m * n_m);
-  std::ranges::copy(f_model_raw.Span(), f_model_rot.Span().begin());
-  if (do_xms_rotate) {
-    rot_ref_opt.emplace(CASPT2RotateReference<T>(
-        base_ref, ints, f_model_raw.Span(), e0_vals.Span(), f_model_rot.Span(),
-        allocator, context));
-  } else {
-    for (std::size_t i = 0; i < n_m; ++i) {
-      e0_vals.Span()[i] = std::real(f_model_raw.Span()[i * n_m + i]);
-    }
-  }
+  const auto rot_ref_opt =
+      CASPT2PrepareModelFock<T>(ints, base_ref, do_xms_rotate, e0_vals.Span(),
+                                f_model_rot.Span(), allocator, context);
   const ICReference<T>& ref = rot_ref_opt ? *rot_ref_opt : base_ref;
 
   // Prepare active S, ActiveFock, and RHS across all states in `ref`.
@@ -1455,6 +1470,8 @@ CASPT2Result<T> RunCASPT2(
         // ints_k!
         using RHSData =
             std::conditional_t<kSpinor, ICSpinorRHSData, ICScalarRHSData>;
+        using RHSMeta =
+            std::conditional_t<kSpinor, ICSpinorRHSMeta, ICScalarRHSMeta>;
         ICMRProgramRunner<T, RHSData> ss_rhs_runner;
         for (std::size_t i = 0; i < n_m; ++i) {
           if (i == k) {
@@ -1462,40 +1479,32 @@ CASPT2Result<T> RunCASPT2(
             continue;
           }
           const auto rdm_ki = ref.ComputeRDM(k, i, 3, allocator, context);
-          auto eval_rhs = [&]<class Data, class Meta>() {
-            ss_rhs_runner.Run(
-                ints_k, rdm_ki, {}, allocator, options.workspace_limit,
-                [&](const auto& ws) {
-                  std::array<std::optional<NDArray<const T>>, kChannels>
-                      ch_views{};
-                  for (std::size_t ch = 0; ch < kChannels; ++ch) {
-                    const auto slot = Meta::kOutputIndex[ch];
-                    if (slot != Meta::kEmptyOutput) {
-                      ch_views[ch] = ws.Output(slot);
-                    }
+          ss_rhs_runner.Run(
+              ints_k, rdm_ki, {}, allocator, options.workspace_limit,
+              [&](const auto& ws) {
+                std::array<std::optional<NDArray<const T>>, kChannels>
+                    ch_views{};
+                for (std::size_t ch = 0; ch < kChannels; ++ch) {
+                  const auto slot = RHSMeta::kOutputIndex[ch];
+                  if (slot != RHSMeta::kEmptyOutput) {
+                    ch_views[ch] = ws.Output(slot);
                   }
-                  for (std::size_t c = 0; c < kClasses; ++c) {
-                    const auto& oc = oclasses_k[c];
-                    if (oc.r == 0 || oc.n_tuples == 0) {
-                      continue;
-                    }
-                    auto b_ki_buf = AllocateSolverBuffer<T>(
-                        allocator, oc.n_tuples * oc.d_raw);
-                    std::ranges::fill(b_ki_buf.Span(), T{});
-                    ICGatherChannelsToClass<T>(
-                        c, oc.tuples, ints_k.dims, ch_views,
-                        NDArray<T, 2>(b_ki_buf.Span(),
-                                      {oc.n_tuples, oc.d_raw}));
-                    y_mat.Span()[i * n_m + k] +=
-                        CASPT2Dot<T>(b_ki_buf.Span(), t_prim_all[k][c].Span());
+                }
+                for (std::size_t c = 0; c < kClasses; ++c) {
+                  const auto& oc = oclasses_k[c];
+                  if (oc.r == 0 || oc.n_tuples == 0) {
+                    continue;
                   }
-                });
-          };
-          using Data =
-              std::conditional_t<kSpinor, ICSpinorRHSData, ICScalarRHSData>;
-          using Meta =
-              std::conditional_t<kSpinor, ICSpinorRHSMeta, ICScalarRHSMeta>;
-          eval_rhs.template operator()<Data, Meta>();
+                  auto b_ki_buf = AllocateSolverBuffer<T>(
+                      allocator, oc.n_tuples * oc.d_raw);
+                  std::ranges::fill(b_ki_buf.Span(), T{});
+                  ICGatherChannelsToClass<T>(
+                      c, oc.tuples, ints_k.dims, ch_views,
+                      NDArray<T, 2>(b_ki_buf.Span(), {oc.n_tuples, oc.d_raw}));
+                  y_mat.Span()[i * n_m + k] +=
+                      CASPT2Dot<T>(b_ki_buf.Span(), t_prim_all[k][c].Span());
+                }
+              });
         }
       }
     }

@@ -25,6 +25,7 @@
 #include "utils/resources.hpp"
 #include "wick/codegen.hpp"
 #include "wick/graph.hpp"
+#include "wick/multireference.hpp"
 #include "wick/optimize.hpp"
 #include "wick/orbital_equations.hpp"
 #include "wick/scalar.hpp"

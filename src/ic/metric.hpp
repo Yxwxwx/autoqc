@@ -2,10 +2,10 @@
 #define AUTOQC_IC_METRIC_HPP
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <complex>
 #include <cstddef>
-#include <cstdint>
 #include <limits>
 #include <span>
 #include <type_traits>
@@ -15,7 +15,6 @@
 #include "utils/lapack.hpp"
 #include "utils/msg.hpp"
 #include "utils/ndarray.hpp"
-#include "utils/orthogonalization.hpp"
 #include "utils/solver.hpp"
 
 namespace autoqc {

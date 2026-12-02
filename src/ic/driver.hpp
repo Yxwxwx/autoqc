@@ -4,10 +4,11 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <complex>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <memory_resource>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <type_traits>
@@ -24,7 +25,13 @@
 #include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
+#include "utils/resources.hpp"
+#include "utils/solver.hpp"
+#include "utils/symmetry.hpp"
+#include "utils/threading.hpp"
 #include "utils/timer.hpp"
+#include "wick/contraction.hpp"
+#include "wick/multireference.hpp"
 #include "wick/packed.hpp"
 #include "wick/program.hpp"
 
@@ -139,48 +146,10 @@ void ICMRExecuteProgram(const ICMOIntegrals<T>& ints,
                         Consume&& consume, bool rdm_adjoint = false,
                         double* plan_seconds = nullptr,
                         double* exec_seconds = nullptr) {
-  const Timer<> plan_timer;
-  std::array<WickContractionInput<T, Data::kRank>, Data::kLeaves> leaves{};
-  const auto active_space = ints.SpaceFor(MROrbitalDomain::kActive);
-  constexpr bool kSpinor = !std::same_as<T, double>;
-  for (std::size_t leaf = 0; leaf < Data::kLeaves; ++leaf) {
-    const auto slot = Data::bindings[leaf];
-    if (slot < 5) {
-      leaves[leaf] = rdm.template BindRDMLeaf<Data::kRank>(slot, active_space,
-                                                           rdm_adjoint);
-    } else if (slot < 107) {
-      leaves[leaf] = ints.template BindIntegralLeaf<Data::kRank>(slot);
-    } else {
-      const auto ch = slot - 107;
-      ArrayRequire(ch < amplitudes.size(), ArrayErrorCode::kBounds);
-      const auto& desc =
-          kSpinor ? kICSpinorChannels[ch] : kICScalarChannels[ch];
-      std::array<IndexSpace, 4> sp{};
-      for (std::size_t k = 0; k < desc.arity; ++k) {
-        sp[k] = ints.SpaceFor(desc.domains[k]);
-      }
-      leaves[leaf] = WickContractionInput<T, Data::kRank>::Dense(
-          amplitudes[ch], std::span<const IndexSpace>(sp).first(desc.arity));
-    }
-  }
-  const auto val_elems =
-      WickContractionWorkspace<T, Data>::ValueElements(leaves);
-  auto values =
-      AllocateSolverBuffer<T>(allocator, std::max<std::size_t>(1, val_elems));
-  WickContractionWorkspace<T, Data> ws(
-      allocator, leaves, values.Span().first(val_elems), workspace_limit,
-      EinsumExecutionPolicy{DefaultThreadLimit(), EinsumThreading::kAuto});
-  auto scratch = AllocateSolverBuffer<T>(
-      allocator, std::max<std::size_t>(1, ws.WorkspaceElements()));
-  if (plan_seconds) {
-    *plan_seconds += plan_timer.Elapsed().wall;
-  }
-  const Timer<> exec_timer;
-  ws.Execute(scratch.Span().first(ws.WorkspaceElements()));
-  if (exec_seconds) {
-    *exec_seconds += exec_timer.Elapsed().wall;
-  }
-  consume(ws);
+  ICMRProgramRunner<T, Data> runner;
+  runner.Run(ints, rdm, amplitudes, allocator, workspace_limit,
+             std::forward<Consume>(consume), rdm_adjoint, plan_seconds,
+             exec_seconds);
 }
 
 template <LapackScalar T>
@@ -1778,7 +1747,7 @@ struct ICPrepareFlags {
   bool need_active_fock = false;
   bool need_rhs = true;
   std::size_t max_rdm_rank = 4;
-  std::optional<ICRDMStorageLayout> rdm_layout{};
+  std::optional<ICRDMStorageLayout> rdm_layout = std::nullopt;
   bool zero_copy_adjoint = true;
   // Maximum concurrent outer pair workers (0 = auto budget-admitted, 1 = serial
   // outer loop with full inner threading).
@@ -1896,7 +1865,7 @@ ICPreparedBundle<T> ICPrepareBundle(
     for (std::size_t j = 0; j < n_m; ++j) {
       T v = ref.h_ref.Span()[i * n_m + j];
       if (i == j) {
-        v -= T(ints.e_closed);
+        v -= ints.e_closed;
       }
       bundle.active_h_ref.Span()[i * n_m + j] = v;
     }
@@ -2233,7 +2202,6 @@ ICPreparedBundle<T> ICPrepareBundle(
 
     std::pmr::vector<ICPrepareProfile> worker_profs(
         as<std::size_t>(team_plan.outer_workers), &pmr);
-    const Timer<> t_pairs_wall;
     WickParallelForTasks(
         local_pairs.size(), team_plan,
         [&](int tid, int nteams, EinsumExecutionPolicy inner_policy,
@@ -2602,7 +2570,6 @@ ICPreparedBundle<T> ICPrepareBundle(
       bundle.profile.rdm_peak_bytes =
           std::max(bundle.profile.rdm_peak_bytes, lp.rdm_peak_bytes);
     }
-    (void)t_pairs_wall;
   }
 
   // Synchronize owner-local (b, k) active matrices across MPI ranks after

@@ -1,16 +1,17 @@
 #ifndef AUTOQC_IC_SPACES_HPP
 #define AUTOQC_IC_SPACES_HPP
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <span>
 #include <string_view>
+#include <utility>
 
 #include "utils/allocator.hpp"
 #include "utils/cast.hpp"
-#include "utils/ndarray.hpp"
 #include "utils/point_group.hpp"
 #include "wick/contraction.hpp"
 
