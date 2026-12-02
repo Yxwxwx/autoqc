@@ -2,11 +2,13 @@
 
 AutoQC provides native C++23, build-time-generated internally contracted multireference (ICMR) correlation methods supporting both **real scalar spin-free** and **complex relativistic spinor** Hamiltonians from a shared accepted `MCSCFResult` (or explicit MO integrals + CI reference):
 
-- **NEVPT2** (`src/nevpt2/nevpt2.hpp`):
-  - `SC-NEVPT2` (strongly contracted)
+- **NEVPT2** (`src/nevpt2/nevpt2.hpp`; see detailed guide in [`docs/nevpt2.md`](nevpt2.md)):
+  - Orthogonal public API (`NEVPT2Method`, `NEVPT2Contraction`, `MSContraction`, `QDType`, `SCContractionBasis`, `NEVPT2Storage`, `RDMLayoutPolicy`, `NEVPT2::Prepare()`), with backwards-compatible `NEVPT2Variant` aliases and explicit conflict rejection
+  - `SC-NEVPT2` (strongly contracted; scalar spin-free and spinor native or spatial-grouped)
   - `FIC/PC-NEVPT2` (fully/partially internally contracted)
   - `QD-SC-NEVPT2` (quasi-degenerate strongly contracted: Hermitian Van Vleck default and distinct non-Hermitian Bloch effective Hamiltonian)
   - `MS-FIC-NEVPT2` (multistate FIC-NEVPT2: `SS-SR` and `MS-MR` contractions)
+  - Exact normal-ordered 0–4 RDM layouts (`kDense`, `kPartialPacked`, `kFullPacked`, calibrated `kAuto`) with zero-copy reverse adjoint views, Abelian point-group (`C1`–`D2h`) and double-group diagonal Abelian subgroup (`C1*`–`D2h*`) symmetry blocking, `NEVPT2EstimatePlan` preflight admission, automatic HDF5 out-of-core streaming (`ScratchSession` + `IOPlan`), and owner-local MPI `(bra, ket)` / symmetry-block distribution
 - **CASPT2** (`src/caspt2/caspt2.hpp`):
   - `SS-CASPT2`, `MS-CASPT2`, `XMS-CASPT2`
   - Contraction modes: `SS-SR` and `MS-MR`
