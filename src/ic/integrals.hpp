@@ -1441,6 +1441,23 @@ struct ICMOIntegrals {
       const std::array sp{SpaceFor(d0), SpaceFor(d1), SpaceFor(d2),
                           SpaceFor(d3)};
       const auto blk = ERIBlock(d0, d1, d2, d3);
+      if constexpr (kSpinor) {
+        if (d0 == d1 && d2 == d3) {
+          const std::array<std::size_t, 2> groups{2, 2};
+          return WickContractionInput<T, tensor_rank>::TrustedDense(
+              to_dyn(blk), sp, groups);
+        }
+        if (d0 == d1) {
+          const std::array<std::size_t, 3> groups{2, 1, 1};
+          return WickContractionInput<T, tensor_rank>::TrustedDense(
+              to_dyn(blk), sp, groups);
+        }
+        if (d2 == d3) {
+          const std::array<std::size_t, 3> groups{1, 1, 2};
+          return WickContractionInput<T, tensor_rank>::TrustedDense(
+              to_dyn(blk), sp, groups);
+        }
+      }
       return WickContractionInput<T, tensor_rank>::Dense(to_dyn(blk), sp);
     }
     ArrayRequire(false, ArrayErrorCode::kBounds);

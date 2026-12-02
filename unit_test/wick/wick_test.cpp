@@ -506,4 +506,400 @@ TEST(WickPacked, PackedPanelFastPathsAndWorkspaceRebind) {
   EXPECT_EQ(budget.Stats().live_bytes, 0);
 }
 
+struct TestW1PackedMapData {
+  static constexpr std::size_t kLeaves = 2, kSlots = 4, kRank = 8, kAxes = 12;
+  static constexpr std::array<std::pair<std::size_t, std::size_t>, kSlots>
+      lifetimes{{{0, 1}, {0, 1}, {0, 1}, {0, 1}}};
+  static constexpr std::array<bool, kSlots> retained{true, true, true, true};
+  static constexpr std::array<WickContractionSlot<kRank>, kSlots> slots{{
+      WickContractionSlot<kRank>{
+          8, {{{0, 0}, {0, 1}, {0, 2}, {0, 3}, {0, 4}, {0, 5}, {0, 6}, {0, 7}}}},
+      WickContractionSlot<kRank>{4, {{{1, 0}, {1, 1}, {1, 2}, {1, 3}}}},
+      WickContractionSlot<kRank>{0, {{}}},
+      WickContractionSlot<kRank>{4, {{{0, 0}, {0, 1}, {0, 4}, {0, 5}}}},
+  }};
+  static constexpr std::array<std::size_t, 1> outputs{3};
+  static constexpr std::array<std::size_t, 0> zero_outputs{};
+  static constexpr std::array<WickContractionStep<kAxes>, 1> steps{{
+      WickContractionStep<kAxes>{{0, 1},
+                                 {8, 4},
+                                 {false, false},
+                                 3,
+                                 4,
+                                 {0, 1, 2, 3, 4, 5, 6, 7, 2, 3, 6, 7},
+                                 {0, 1, 4, 5, 0, 0, 0, 0, 0, 0, 0, 0},
+                                 1.25,
+                                 -0.5,
+                                 true},
+  }};
+};
+
+TEST(WickTest, W1PackedReductionAndMicrokernels) {
+  BudgetAllocator budget(SystemAllocator(), 64UZ << 20);
+  const auto alloc = budget.GetAllocator();
+  const EinsumExecutionPolicy policy{4, EinsumThreading::kAuto};
+
+  // 1. Complex Packed({4,4}) * TrustedDense({2,2}) exercising n_mixed == 2
+  //    slow/fast cache path, 2!*2! = 4 contracted-domain reduction, free-group
+  //    fast scatter (m_perms = 4), conjugation, and beta=0 / beta=1.
+  {
+    constexpr std::size_t n = 6;
+    const auto c4 = WickCombinationCount(n, 4);
+    const IndexSpace dom{.identity = 11, .extent = n};
+    const std::array doms8{dom, dom, dom, dom, dom, dom, dom, dom};
+    const std::array doms4{dom, dom, dom, dom};
+    const std::array<std::size_t, 2> psh{c4, c4};
+    const std::array<std::ptrdiff_t, 2> pst{as<std::ptrdiff_t>(c4), 1};
+    const std::array<std::ptrdiff_t, 2> pst_tr{1, as<std::ptrdiff_t>(c4)};
+    const std::array<std::size_t, 4> dsh4{n, n, n, n};
+    const std::array<std::ptrdiff_t, 4> dst4{
+        as<std::ptrdiff_t>(n * n * n), as<std::ptrdiff_t>(n * n),
+        as<std::ptrdiff_t>(n), 1};
+
+    auto a_buf = AllocateSolverBuffer<std::complex<double>>(alloc, c4 * c4);
+    auto b_buf =
+        AllocateSolverBuffer<std::complex<double>>(alloc, n * n * n * n);
+    for (std::size_t i = 0; i < c4 * c4; ++i) {
+      a_buf.Span()[i] = {0.07 * as<double>((i * 11 + 3) % 19) - 0.5,
+                         -0.05 * as<double>((i * 7 + 5) % 13) + 0.3};
+    }
+    // Construct genuinely antisymmetric B(p,q,r,s) = -B(q,p,r,s) = -B(p,q,s,r).
+    for (std::size_t p = 0; p < n; ++p) {
+      for (std::size_t q = 0; q < n; ++q) {
+        for (std::size_t r = 0; r < n; ++r) {
+          for (std::size_t s = 0; s < n; ++s) {
+            std::complex<double> val{};
+            if (p != q && r != s) {
+              const auto p0 = std::min(p, q), p1 = std::max(p, q);
+              const auto r0 = std::min(r, s), r1 = std::max(r, s);
+              const double sg = ((p < q) == (r < s)) ? 1.0 : -1.0;
+              val = {sg * (0.13 * as<double>(p0 + 2 * p1 + 3 * r0 + 5 * r1)),
+                     sg * (-0.09 * (as<double>(p1) + 2.0 * as<double>(r0) -
+                                    as<double>(r1)))};
+            }
+            b_buf.Span()[((p * n + q) * n + r) * n + s] = val;
+          }
+        }
+      }
+    }
+
+    const std::array<std::size_t, 2> g44{4, 4};
+    const std::array<std::size_t, 2> g22{2, 2};
+    const auto b_trusted = WickContractionInput<std::complex<double>, 8>::
+        TrustedDense(NDArray<const std::complex<double>>(b_buf.Span(), dsh4,
+                                                         dst4),
+                     doms4, g22);
+
+    // C(a,b,e,f) = sum_{c,d,g,h} A(a,b,c,d; e,f,g,h) * B(c,d,g,h)
+    WickContractionStep<12> step{};
+    step.ranks = {8, 4};
+    step.output_rank = 4;
+    step.labels = {0, 1, 2, 3, 4, 5, 6, 7, 2, 3, 6, 7};
+    step.free_labels = {0, 1, 4, 5, 0, 0, 0, 0, 0, 0, 0, 0};
+
+    for (bool adj_a : {false, true}) {
+      for (bool conj_b : {false, true}) {
+        step.conjugates = {false, conj_b};
+        const auto a_in = WickContractionInput<std::complex<double>, 8>::Packed(
+            NDArray<const std::complex<double>>(
+                a_buf.Span(), psh, adj_a ? pst_tr : pst, 0, adj_a),
+            doms8, g44);
+        EXPECT_TRUE(a_in.HasAntisymmetricGroups());
+        EXPECT_TRUE(b_trusted.HasAntisymmetricGroups());
+
+        const WickContractionPanels<std::complex<double>, 8> panel(
+            step, a_in, b_trusted, 2, 4UZ << 20, policy);
+        auto scr = AllocateSolverBuffer<std::complex<double>>(
+            alloc, panel.WorkspaceElements());
+        auto out =
+            AllocateSolverBuffer<std::complex<double>>(alloc, n * n * n * n);
+        WickStepProfile prof{};
+        const std::complex<double> alpha{1.25, -0.5};
+        panel.Execute(a_in, b_trusted,
+                      NDArray<std::complex<double>>(out.Span(), dsh4, dst4),
+                      scr.Span(), alpha, std::complex<double>{0.0, 0.0}, &prof);
+        EXPECT_EQ(prof.multiplicity, 4UZ);
+        EXPECT_EQ(prof.k_full, n * n * n * n);
+        EXPECT_EQ(prof.k_eff,
+                  WickCombinationCount(n, 2) * WickCombinationCount(n, 2));
+        // Standalone panel has no GroupMap cache -> kFallback; workspace test
+        // below verifies kAntisymMap with n_mixed_a == 2.
+        EXPECT_EQ(prof.pack_a_path, WickPackPath::kFallback);
+
+        // Also verify beta == 1 accumulation path doubles the result.
+        auto out2 =
+            AllocateSolverBuffer<std::complex<double>>(alloc, n * n * n * n);
+        std::ranges::copy(out.Span(), out2.Span().begin());
+        panel.Execute(a_in, b_trusted,
+                      NDArray<std::complex<double>>(out2.Span(), dsh4, dst4),
+                      scr.Span(), alpha, std::complex<double>{1.0, 0.0});
+
+        // Independent explicit nested-sum oracle.
+        for (std::size_t i0 = 0; i0 < n; ++i0) {
+          for (std::size_t i1 = 0; i1 < n; ++i1) {
+            for (std::size_t i4 = 0; i4 < n; ++i4) {
+              for (std::size_t i5 = 0; i5 < n; ++i5) {
+                std::complex<double> ref{};
+                for (std::size_t c = 0; c < n; ++c) {
+                  for (std::size_t d = 0; d < n; ++d) {
+                    for (std::size_t g = 0; g < n; ++g) {
+                      for (std::size_t h = 0; h < n; ++h) {
+                        auto bv = b_buf.Span()[((c * n + d) * n + g) * n + h];
+                        if (conj_b) {
+                          bv = std::conj(bv);
+                        }
+                        ref += a_in.Read(std::array{i0, i1, c, d, i4, i5, g,
+                                                    h}) *
+                               bv;
+                      }
+                    }
+                  }
+                }
+                ref *= alpha;
+                const auto idx = ((i0 * n + i1) * n + i4) * n + i5;
+                EXPECT_NEAR(std::abs(out.Span()[idx] - ref), 0.0, 1e-11);
+                EXPECT_NEAR(std::abs(out2.Span()[idx] - 2.0 * ref), 0.0, 1e-11);
+              }
+            }
+          }
+        }
+        // Also verify via WickContractionWorkspace (which builds GroupMaps and
+        // exercises PackPanel Fast path 2 with n_mixed_a == 2).
+        if (!conj_b) {
+          using WS =
+              WickContractionWorkspace<std::complex<double>, TestW1PackedMapData>;
+          const std::array<WS::Binding, 2> leaves{a_in, b_trusted};
+          auto vals = AllocateSolverBuffer<std::complex<double>>(
+              alloc, WS::ValueElements(leaves));
+          WS ws(alloc, leaves, vals.Span(), 4UZ << 20, policy);
+          auto wscr = AllocateSolverBuffer<std::complex<double>>(
+              alloc, ws.WorkspaceElements());
+          std::array<WickStepProfile, 1> sp_arr{};
+          WickExecutionProfile eprof{};
+          eprof.per_step = sp_arr;
+          ws.Execute(wscr.Span(), &eprof);
+          EXPECT_EQ(sp_arr[0].pack_a_path, WickPackPath::kAntisymMap);
+          EXPECT_EQ(sp_arr[0].n_mixed_a, 2UZ);
+          EXPECT_EQ(sp_arr[0].multiplicity, 4UZ);
+          const auto wout = ws.Output(0);
+          for (std::size_t idx = 0; idx < n * n * n * n; ++idx) {
+            EXPECT_NEAR(
+                std::abs(wout.Read(wout.LinearOffset(idx)) - out.Span()[idx]),
+                0.0, 1e-11);
+          }
+        }
+      }
+    }
+  }
+
+  // 2. 3! contracted-domain reduction + TrustedDense * TrustedDense routing.
+  {
+    constexpr std::size_t n = 5;
+    const IndexSpace dom{.identity = 12, .extent = n};
+    const std::array doms4{dom, dom, dom, dom};
+    const std::array<std::size_t, 4> sh4{n, n, n, n};
+    const std::array<std::ptrdiff_t, 4> st4{
+        as<std::ptrdiff_t>(n * n * n), as<std::ptrdiff_t>(n * n),
+        as<std::ptrdiff_t>(n), 1};
+    const std::array<std::size_t, 2> sh2{n, n};
+    const std::array<std::ptrdiff_t, 2> st2{as<std::ptrdiff_t>(n), 1};
+
+    auto a_buf =
+        AllocateSolverBuffer<std::complex<double>>(alloc, n * n * n * n);
+    auto b_buf =
+        AllocateSolverBuffer<std::complex<double>>(alloc, n * n * n * n);
+    auto fill_asym31 = [&](std::span<std::complex<double>> dst, double seed) {
+      for (std::size_t p = 0; p < n; ++p) {
+        for (std::size_t q = 0; q < n; ++q) {
+          for (std::size_t r = 0; r < n; ++r) {
+            for (std::size_t s = 0; s < n; ++s) {
+              std::array<std::size_t, 3> t{p, q, r};
+              int parity = 1;
+              for (std::size_t a = 1; a < 3; ++a) {
+                for (std::size_t at = a; at > 0 && t[at] < t[at - 1]; --at) {
+                  std::swap(t[at], t[at - 1]);
+                  parity = -parity;
+                }
+              }
+              if (t[0] == t[1] || t[1] == t[2]) {
+                parity = 0;
+              }
+              const std::size_t code =
+                  parity ? (t[0] + WickCombinationCount(t[1], 2) +
+                            WickCombinationCount(t[2], 3))
+                         : 0UZ;
+              dst[((p * n + q) * n + r) * n + s] =
+                  parity
+                      ? std::complex<double>{
+                            as<double>(parity) *
+                                (seed + 0.1 * as<double>(code + 3 * s)),
+                            as<double>(parity) *
+                                (-0.07 * as<double>(code + 1) +
+                                 0.03 * as<double>(s))}
+                      : std::complex<double>{};
+            }
+          }
+        }
+      }
+    };
+    fill_asym31(a_buf.Span(), 0.25);
+    fill_asym31(b_buf.Span(), -0.4);
+
+    const std::array<std::size_t, 2> g31{3, 1};
+    const auto a_in =
+        WickContractionInput<std::complex<double>, 8>::TrustedDense(
+            NDArray<const std::complex<double>>(a_buf.Span(), sh4, st4), doms4,
+            g31);
+    const auto b_in =
+        WickContractionInput<std::complex<double>, 8>::TrustedDense(
+            NDArray<const std::complex<double>>(b_buf.Span(), sh4, st4), doms4,
+            g31);
+
+    WickContractionStep<8> step{};
+    step.ranks = {4, 4};
+    step.output_rank = 2;
+    step.labels = {0, 1, 2, 3, 0, 1, 2, 4};
+    step.free_labels = {3, 4, 0, 0, 0, 0, 0, 0};
+
+    EXPECT_TRUE((WickContractionPanels<std::complex<double>, 8>::
+                     HasSharedContractedReduction(step, a_in, b_in)));
+    const WickContractionPanels<std::complex<double>, 8> panel(
+        step, a_in, b_in, 2, 4UZ << 20, policy);
+    auto scr = AllocateSolverBuffer<std::complex<double>>(
+        alloc, panel.WorkspaceElements());
+    auto out = AllocateSolverBuffer<std::complex<double>>(alloc, n * n);
+    WickStepProfile prof{};
+    panel.Execute(a_in, b_in,
+                  NDArray<std::complex<double>>(out.Span(), sh2, st2),
+                  scr.Span(), {1.0, 0.0}, {0.0, 0.0}, &prof);
+    EXPECT_EQ(prof.multiplicity, 6UZ);
+    EXPECT_EQ(prof.k_full, n * n * n);
+    EXPECT_EQ(prof.k_eff, WickCombinationCount(n, 3));
+
+    for (std::size_t s0 = 0; s0 < n; ++s0) {
+      for (std::size_t s1 = 0; s1 < n; ++s1) {
+        std::complex<double> ref{};
+        for (std::size_t p = 0; p < n; ++p) {
+          for (std::size_t q = 0; q < n; ++q) {
+            for (std::size_t r = 0; r < n; ++r) {
+              ref += a_buf.Span()[((p * n + q) * n + r) * n + s0] *
+                     b_buf.Span()[((p * n + q) * n + r) * n + s1];
+            }
+          }
+        }
+        EXPECT_NEAR(std::abs(out.Span()[s0 * n + s1] - ref), 0.0, 1e-11);
+      }
+    }
+  }
+
+  // 3. Negative counterexample: single-sided antisymmetry must NOT apply 2!.
+  {
+    constexpr std::size_t n = 5;
+    const auto c2 = WickCombinationCount(n, 2);
+    const IndexSpace dom{.identity = 13, .extent = n};
+    const std::array doms4{dom, dom, dom, dom};
+    const std::array<std::size_t, 2> psh{c2, c2};
+    const std::array<std::ptrdiff_t, 2> pst{as<std::ptrdiff_t>(c2), 1};
+    const std::array<std::size_t, 2> sh2{n, n};
+    const std::array<std::ptrdiff_t, 2> st2{as<std::ptrdiff_t>(n), 1};
+    const std::array<std::size_t, 2> g22{2, 2};
+
+    auto a_buf = AllocateSolverBuffer<double>(alloc, c2 * c2);
+    auto b_buf = AllocateSolverBuffer<double>(alloc, n * n);
+    for (std::size_t i = 0; i < c2 * c2; ++i) {
+      a_buf.Span()[i] = 0.2 * as<double>(i + 1);
+    }
+    // Asymmetric B (neither symmetric nor antisymmetric).
+    for (std::size_t p = 0; p < n; ++p) {
+      for (std::size_t q = 0; q < n; ++q) {
+        b_buf.Span()[p * n + q] = 0.3 * as<double>(p) + 0.7 * as<double>(q * q);
+      }
+    }
+    const auto a_in = WickContractionInput<double, 4>::Packed(
+        NDArray<const double>(a_buf.Span(), psh, pst), doms4, g22);
+    const auto b_in = WickContractionInput<double, 4>::Dense(
+        NDArray<const double>(b_buf.Span(), sh2, st2),
+        std::array{dom, dom});
+    EXPECT_FALSE(b_in.HasAntisymmetricGroups());
+
+    WickContractionStep<6> step{};
+    step.ranks = {4, 2};
+    step.output_rank = 2;
+    step.labels = {0, 1, 2, 3, 2, 3};
+    step.free_labels = {0, 1, 0, 0, 0, 0};
+
+    const WickContractionPanels<double, 4> panel(step, a_in, b_in, 2, 4UZ << 20,
+                                                 policy);
+    auto scr = AllocateSolverBuffer<double>(alloc, panel.WorkspaceElements());
+    auto out = AllocateSolverBuffer<double>(alloc, n * n);
+    WickStepProfile prof{};
+    panel.Execute(a_in, b_in, NDArray<double>(out.Span(), sh2, st2), scr.Span(),
+                  1.0, 0.0, &prof);
+    EXPECT_EQ(prof.multiplicity, 1UZ);
+    EXPECT_EQ(prof.k_eff, n * n);
+
+    for (std::size_t i = 0; i < n; ++i) {
+      for (std::size_t j = 0; j < n; ++j) {
+        double ref = 0.0;
+        for (std::size_t k = 0; k < n; ++k) {
+          for (std::size_t l = 0; l < n; ++l) {
+            ref += a_in.Read(std::array{i, j, k, l}) * b_buf.Span()[k * n + l];
+          }
+        }
+        EXPECT_NEAR(out.Span()[i * n + j], ref, 1e-12);
+      }
+    }
+  }
+
+  // 4. Direct unary fast path (inputs=1, N=1, K=1) with width-3 and width-4
+  //    free antisymmetric groups exercising expand_group_perms (w=3 and w>=4).
+  {
+    constexpr std::size_t n = 5;
+    const auto c4 = WickCombinationCount(n, 4);
+    const IndexSpace dom{.identity = 14, .extent = n};
+    const std::array doms4{dom, dom, dom, dom};
+    const std::array<std::size_t, 1> psh{c4};
+    const std::array<std::ptrdiff_t, 1> pst{1};
+    const std::array<std::size_t, 1> g4{4};
+    const std::array<std::size_t, 4> dsh4{n, n, n, n};
+    const std::array<std::ptrdiff_t, 4> dst4{
+        as<std::ptrdiff_t>(n * n * n), as<std::ptrdiff_t>(n * n),
+        as<std::ptrdiff_t>(n), 1};
+
+    auto a_buf = AllocateSolverBuffer<double>(alloc, c4);
+    for (std::size_t i = 0; i < c4; ++i) {
+      a_buf.Span()[i] = 0.5 * as<double>(i + 1) - 1.2;
+    }
+    const auto a_in = WickContractionInput<double, 4>::Packed(
+        NDArray<const double>(a_buf.Span(), psh, pst), doms4, g4);
+    WickContractionStep<4> step{};
+    step.ranks = {4, 0};
+    step.output_rank = 4;
+    step.labels = {0, 1, 2, 3};
+    step.free_labels = {3, 1, 0, 2};  // non-trivial permutation
+
+    const WickContractionPanels<double, 4> panel(
+        step, a_in, WickContractionInput<double, 4>{}, 1, 4UZ << 20, policy);
+    auto scr = AllocateSolverBuffer<double>(alloc, panel.WorkspaceElements());
+    auto out = AllocateSolverBuffer<double>(alloc, n * n * n * n);
+    WickStepProfile prof{};
+    panel.Execute(a_in, WickContractionInput<double, 4>{},
+                  NDArray<double>(out.Span(), dsh4, dst4), scr.Span(), 1.5, 0.0,
+                  &prof);
+    EXPECT_EQ(prof.gemm_calls, 0U);
+    for (std::size_t a = 0; a < n; ++a) {
+      for (std::size_t b = 0; b < n; ++b) {
+        for (std::size_t c = 0; c < n; ++c) {
+          for (std::size_t d = 0; d < n; ++d) {
+            const double ref = 1.5 * a_in.Read(std::array{c, b, d, a});
+            EXPECT_NEAR(out.Span()[((a * n + b) * n + c) * n + d], ref, 1e-12);
+          }
+        }
+      }
+    }
+  }
+
+  EXPECT_EQ(budget.Stats().live_bytes, 0);
+}
+
 }  // namespace autoqc

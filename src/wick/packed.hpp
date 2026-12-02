@@ -17,6 +17,7 @@
 
 #include "utils/cast.hpp"
 #include "utils/symmetry.hpp"
+#include "utils/timer.hpp"
 #include "wick/contraction.hpp"
 
 namespace autoqc {
@@ -30,8 +31,74 @@ enum class WickPackingKind : std::uint8_t {
   kSplitPairs
 };
 
+enum class WickPackPath : std::uint8_t {
+  kNone = 0,
+  kFallback = 1,
+  kDenseFast = 2,
+  kAntisymMap = 3,
+  kJointOrSplitPairs = 4,
+};
+
+struct WickStepProfile {
+  std::size_t step_index = 0;
+  std::size_t inputs = 0;
+  std::size_t output_rank = 0;
+  bool used_panels = false;
+  bool has_free_groups = false;
+  std::size_t multiplicity = 1;
+  std::size_t m_full = 0, n_full = 0, k_full = 0;
+  std::size_t m_eff = 0, n_eff = 0, k_eff = 0;
+  std::size_t batch_size = 1;
+  std::size_t tile_m = 0, tile_n = 0, tile_k = 0;
+  WickPackPath pack_a_path = WickPackPath::kNone;
+  WickPackPath pack_b_path = WickPackPath::kNone;
+  std::size_t n_mixed_a = 0, n_mixed_b = 0;
+  std::uint64_t gemm_calls = 0;
+  std::uint64_t pack_a_elements = 0;
+  std::uint64_t pack_b_elements = 0;
+  std::uint64_t scatter_elements = 0;
+  double decode_seconds = 0.0;
+  double pack_a_seconds = 0.0;
+  double pack_b_seconds = 0.0;
+  double gemm_seconds = 0.0;
+  double scatter_seconds = 0.0;
+  double total_seconds = 0.0;
+};
+
+struct WickExecutionProfile {
+  std::span<WickStepProfile> per_step{};
+  double validate_seconds = 0.0;
+  double panel_total_seconds = 0.0;
+  double einsum_total_seconds = 0.0;
+  double decode_seconds = 0.0;
+  double pack_a_seconds = 0.0;
+  double pack_b_seconds = 0.0;
+  double gemm_seconds = 0.0;
+  double scatter_seconds = 0.0;
+  std::uint64_t gemm_calls = 0;
+  std::uint64_t panel_steps = 0;
+  std::uint64_t einsum_steps = 0;
+  std::uint64_t k_reduced_steps = 0;
+  std::uint64_t free_reduced_steps = 0;
+  std::uint64_t pack_a_elements = 0;
+  std::uint64_t pack_b_elements = 0;
+  std::uint64_t scatter_elements = 0;
+  std::uint64_t nominal_gemm_muls = 0;
+  std::uint64_t actual_gemm_muls = 0;
+};
+
 inline constexpr std::size_t WickFastBinomial(std::size_t n,
                                               std::size_t k) noexcept {
+  static constexpr auto kLut = [] {
+    constexpr std::size_t kMaxN = 260;
+    std::array<std::array<std::size_t, 3>, kMaxN> t{};
+    for (std::size_t m = 0; m < kMaxN; ++m) {
+      t[m][0] = m >= 2 ? (m * (m - 1)) / 2 : 0;
+      t[m][1] = m >= 3 ? (m * (m - 1) * (m - 2)) / 6 : 0;
+      t[m][2] = m >= 4 ? (m * (m - 1) * (m - 2) * (m - 3)) / 24 : 0;
+    }
+    return t;
+  }();
   if (k == 0) {
     return 1;
   }
@@ -40,6 +107,9 @@ inline constexpr std::size_t WickFastBinomial(std::size_t n,
   }
   if (k == 1) {
     return n;
+  }
+  if (k >= 2 && k <= 4 && n < kLut.size()) {
+    return kLut[n][k - 2];
   }
   if (k == 2) {
     return (n * (n - 1)) / 2;
@@ -224,6 +294,18 @@ class WickContractionInput {
   }
   bool IsPacked() const {
     return packed_;
+  }
+  bool HasAntisymmetricGroups() const noexcept {
+    if (packing_kind_ == WickPackingKind::kJointPairs ||
+        packing_kind_ == WickPackingKind::kSplitPairs) {
+      return false;
+    }
+    for (std::size_t g = 0; g < group_count_; ++g) {
+      if (groups_[g] > 1) {
+        return true;
+      }
+    }
+    return false;
   }
   auto shape() const {
     return std::span(shape_).first(arity_);
@@ -435,7 +517,7 @@ class WickContractionInput {
     ~GroupMap() = default;
     GroupMap(GroupMap&&) noexcept = default;
     std::size_t extent, width;
-    std::pmr::vector<std::ptrdiff_t> addresses;
+    std::pmr::vector<std::int32_t> addresses;
   };
   // Tables encode only integer coordinates/signs, not numeric values or
   // permission to exchange different scientific spaces. Total bytes are capped.
@@ -451,6 +533,9 @@ class WickContractionInput {
       if (width == 1 || extent == 0) {
         continue;
       }
+      if (WickCombinationCount(extent, width) >= (1UZ << 30)) {
+        continue;
+      }
       const auto existing =
           std::find_if(cache.begin(), cache.end(), [&](const auto& map) {
             return map.width == width && map.extent == extent;
@@ -461,7 +546,7 @@ class WickContractionInput {
       }
       std::size_t count = 1;
       for (std::size_t axis = 0; axis < width; ++axis) {
-        if (count > left / sizeof(std::ptrdiff_t) / extent) {
+        if (count > left / sizeof(std::int32_t) / extent) {
           count = 0;
           break;
         }
@@ -484,12 +569,12 @@ class WickContractionInput {
           }
           const auto [code, sign] =
               GroupAddress(std::span(coordinates).first(width));
-          table[tuple] = sign ? (sign < 0 ? -as<std::ptrdiff_t>(code + 1)
-                                          : as<std::ptrdiff_t>(code + 1))
+          table[tuple] = sign ? (sign < 0 ? -as<std::int32_t>(code + 1)
+                                          : as<std::int32_t>(code + 1))
                               : 0;
         }
         maps_[group] = table.data();
-        left -= count * sizeof(std::ptrdiff_t);
+        left -= count * sizeof(std::int32_t);
       } catch (const std::bad_alloc&) {
         if (cache.size() > prior) {
           cache.pop_back();
@@ -535,7 +620,7 @@ class WickContractionInput {
       }
     }
   }
-  std::array<const std::ptrdiff_t*, rank> maps_{};
+  std::array<const std::int32_t*, rank> maps_{};
   std::span<const T> storage_;
   std::array<std::size_t, rank> shape_{}, payload_shape_{}, groups_{};
   std::array<std::ptrdiff_t, rank> strides_{};
@@ -571,6 +656,7 @@ class WickContractionPanels {
             ArrayMultiply(sizes_[group], domains_[groups_[group][axis]].extent);
       }
     }
+    full_sizes_ = sizes_;
     PrepareReduction();
     for (std::size_t g = 0; g < groups_.size(); ++g) {
       for (std::size_t p = 0; p < counts_[g]; ++p) {
@@ -579,10 +665,17 @@ class WickContractionPanels {
         label_pos_[id] = as<std::uint8_t>(p);
       }
     }
-    // Three independent panel extents shrink to the caller's explicit cap.
-    tile_ = {std::min(sizes_[1], kMaxPanelTile),
-             std::min(sizes_[2], kMaxPanelTile),
-             std::min(sizes_[3], kMaxPanelTile)};
+    // Adaptive panel extents: larger M/K panels amortize PackPanel(B), GEMM
+    // dispatch, and OpenMP barriers when N is skinny, while shrinking cleanly
+    // to the caller's explicit workspace cap.
+    const std::size_t m_cap =
+        (sizes_[2] <= 32 || (inputs_ == 1 && sizes_[2] == 1 && sizes_[3] == 1))
+            ? kMaxPanelTile
+            : kDefaultPanelTile;
+    const std::size_t k_cap =
+        (sizes_[2] <= 32) ? kMaxPanelTile : kDefaultPanelTile;
+    tile_ = {std::min(sizes_[1], m_cap), std::min(sizes_[2], kDefaultPanelTile),
+             std::min(sizes_[3], k_cap)};
     if (sizes_[0] && sizes_[1] && sizes_[2] && sizes_[3] && sizes_[4] &&
         sizes_[5]) {
       while (PanelElements() > limit / sizeof(T)) {
@@ -604,6 +697,30 @@ class WickContractionPanels {
                    ? execution_.max_threads
                    : std::max(backend.fixed_threads, 1);
     ThreadingPlan{1, threads_}.Validate(backend, execution_.max_threads);
+  }
+  template <class Step>
+  static bool HasSharedContractedReduction(const Step& step, const Input& a,
+                                           const Input& b) {
+    if (!a.HasAntisymmetricGroups() || !b.HasAntisymmetricGroups()) {
+      return false;
+    }
+    WickContractionPanels probe;
+    probe.InitializeDomains(step, a, b, 2);
+    for (std::size_t id = 0; id < probe.labels_count_; ++id) {
+      const auto group =
+          probe.free_[id] ? (probe.present_[id] == 3 ? 0 : probe.present_[id])
+                          : (probe.present_[id] == 3 ? 3 : probe.present_[id] + 3);
+      probe.groups_[group][probe.counts_[group]++] = id;
+    }
+    for (std::size_t group = 0; group < probe.sizes_.size(); ++group) {
+      probe.sizes_[group] = 1;
+      for (std::size_t axis = 0; axis < probe.counts_[group]; ++axis) {
+        probe.sizes_[group] = ArrayMultiply(
+            probe.sizes_[group], probe.domains_[probe.groups_[group][axis]].extent);
+      }
+    }
+    probe.PrepareReduction();
+    return probe.multiplicity_ > 1;
   }
   template <class Step>
   static auto DomainsFor(const Step& step, const Input& a, const Input& b,
@@ -666,22 +783,40 @@ class WickContractionPanels {
 #endif
   }
   void Execute(const Input& a, const Input& b, NDArray<T> output,
-               std::span<T> scratch, T alpha, T beta) const {
+               std::span<T> scratch, T alpha, T beta,
+               WickStepProfile* prof = nullptr) const {
+    const Timer<> total_timer;
     Validate(a, b, output, scratch);
+    if (prof) {
+      prof->inputs = inputs_;
+      prof->output_rank = output_rank_;
+      prof->used_panels = true;
+      prof->has_free_groups = has_free_groups_;
+      prof->multiplicity = multiplicity_;
+      prof->batch_size = sizes_[0];
+      prof->m_full = full_sizes_[1];
+      prof->n_full = full_sizes_[2];
+      prof->k_full = full_sizes_[3];
+      prof->m_eff = sizes_[1];
+      prof->n_eff = sizes_[2];
+      prof->k_eff = sizes_[3];
+      prof->tile_m = tile_[0];
+      prof->tile_n = tile_[1];
+      prof->tile_k = tile_[2];
+    }
     if (output.Size() == 0) {
+      if (prof) {
+        prof->total_seconds += total_timer.Elapsed().wall;
+      }
       return;
     }
     if (alpha == T{} || scratch_ == 0) {
       CopyInto(output, output, T{}, beta);
+      if (prof) {
+        prof->total_seconds += total_timer.Elapsed().wall;
+      }
       return;
     }
-    if (has_free_groups_) {
-      CopyInto(output, output, T{}, beta);
-    }
-    alpha *= T(multiplicity_);
-    const auto backend = BlasCapabilitiesFor<T>(execution_.blas);
-    const auto threading = ThreadingPlan{1, threads_}.ForCurrentTeam(
-        backend, execution_.max_threads);
     int pack_threads = 1;
 #ifdef _OPENMP
     // Packing and GEMM run in separate phases. Packing workers do not call
@@ -691,6 +826,40 @@ class WickContractionPanels {
       pack_threads = execution_.max_threads;
     }
 #endif
+    if (has_free_groups_) {
+      const Timer<> t_zero;
+      if (beta == T{1}) {
+        // Output already contains the prior values scaled by 1; nothing to do.
+      } else if (output.IsContiguous() && !output.IsConjugated() &&
+                 pack_threads > 1 && output.Size() >= 65536) {
+        auto* out_ptr = output.data();
+        const auto n_out = output.Size();
+        if (beta == T{}) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(pack_threads)
+#endif
+          for (std::size_t idx = 0; idx < n_out; ++idx) {
+            out_ptr[idx] = T{};
+          }
+        } else {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(pack_threads)
+#endif
+          for (std::size_t idx = 0; idx < n_out; ++idx) {
+            out_ptr[idx] *= beta;
+          }
+        }
+      } else {
+        CopyInto(output, output, T{}, beta);
+      }
+      if (prof) {
+        prof->scatter_seconds += t_zero.Elapsed().wall;
+      }
+    }
+    alpha *= T(multiplicity_);
+    const auto backend = BlasCapabilitiesFor<T>(execution_.blas);
+    const auto threading = ThreadingPlan{1, threads_}.ForCurrentTeam(
+        backend, execution_.max_threads);
     BlasThreadScope scope(backend.local_thread_override ? threading.blas_threads
                                                         : 0);
     auto* pa = scratch.data();
@@ -702,19 +871,175 @@ class WickContractionPanels {
       label_strides[output_axes_[axis]] = output.strides()[axis];
     }
     TileCoords m_vals{}, n_vals{}, k_vals{};
+    auto advance_colex = [](std::size_t* c, std::size_t w,
+                            std::size_t ext) -> bool {
+      if (w == 1) {
+        if (c[0] + 1 < ext) {
+          ++c[0];
+          return true;
+        }
+        c[0] = 0;
+        return false;
+      }
+      for (std::size_t k = 0; k < w; ++k) {
+        const std::size_t lim = (k + 1 == w) ? ext : c[k + 1];
+        if (c[k] + 1 < lim) {
+          ++c[k];
+          for (std::size_t l = 0; l < k; ++l) {
+            c[l] = l;
+          }
+          return true;
+        }
+      }
+      for (std::size_t l = 0; l < w; ++l) {
+        c[l] = l;
+      }
+      return false;
+    };
     auto decode_tile = [&](std::size_t start, std::size_t count,
                            std::size_t group, TileCoords& out_vals) {
       const auto n_ax = counts_[group];
-      if (n_ax == 0) {
+      if (n_ax == 0 || count == 0) {
         return;
       }
-      for (std::size_t i = 0; i < count; ++i) {
-        std::array<std::size_t, 2 * rank> tmp{};
-        Decode(start + i, group, tmp);
-        for (std::size_t p = 0; p < n_ax; ++p) {
-          out_vals[i][p] = tmp[groups_[group][p]];
+      std::array<std::size_t, 2 * rank> tmp{};
+      Decode(start, group, tmp);
+      for (std::size_t p = 0; p < n_ax; ++p) {
+        out_vals[0][p] = tmp[groups_[group][p]];
+      }
+      const auto n_comp = components_[group];
+      std::array<std::size_t, 2 * rank> comp_begin{};
+      std::array<std::size_t, 2 * rank> comp_ext{};
+      {
+        std::size_t pos = 0;
+        for (std::size_t c = 0; c < n_comp; ++c) {
+          comp_begin[c] = pos;
+          comp_ext[c] = domains_[groups_[group][pos]].extent;
+          pos += widths_[group][c];
         }
       }
+      for (std::size_t i = 1; i < count; ++i) {
+        for (std::size_t p = 0; p < n_ax; ++p) {
+          out_vals[i][p] = out_vals[i - 1][p];
+        }
+        for (auto c = n_comp; c-- > 0;) {
+          if (advance_colex(out_vals[i].data() + comp_begin[c],
+                            widths_[group][c], comp_ext[c])) {
+            break;
+          }
+        }
+      }
+    };
+    // Precompute permutation counts for fast pre-factored Scatter.
+    constexpr std::size_t kMaxFastPerms = 48;
+    auto group_perm_count = [&](std::size_t g) -> std::size_t {
+      std::size_t prod = 1;
+      for (std::size_t c = 0; c < components_[g]; ++c) {
+        const auto w = widths_[g][c];
+        for (std::size_t f = 2; f <= w; ++f) {
+          if (prod > kMaxFastPerms / f) {
+            return kMaxFastPerms + 1;
+          }
+          prod *= f;
+        }
+      }
+      return prod;
+    };
+    const std::size_t m_perms = has_free_groups_ ? group_perm_count(1) : 1;
+    const std::size_t n_perms = has_free_groups_ ? group_perm_count(2) : 1;
+    const bool fast_scatter =
+        has_free_groups_ && m_perms <= kMaxFastPerms && n_perms <= kMaxFastPerms;
+
+    // Expand one row/col tuple of group `g` into its `P` signed output offsets.
+    auto expand_group_perms = [&](std::size_t g, const std::size_t* vals,
+                                  std::ptrdiff_t base_off,
+                                  std::ptrdiff_t* offs, std::int8_t* sgns) {
+      std::size_t count = 1;
+      offs[0] = base_off;
+      sgns[0] = 1;
+      std::size_t pos = 0;
+      for (std::size_t c = 0; c < components_[g]; ++c) {
+        const auto w = widths_[g][c];
+        if (w == 1) {
+          const auto st = label_strides[groups_[g][pos]];
+          const auto d = as<std::ptrdiff_t>(vals[pos]) * st;
+          for (std::size_t p = 0; p < count; ++p) {
+            offs[p] += d;
+          }
+        } else if (w == 2) {
+          const auto s0 = label_strides[groups_[g][pos]];
+          const auto s1 = label_strides[groups_[g][pos + 1]];
+          const auto v0 = as<std::ptrdiff_t>(vals[pos]);
+          const auto v1 = as<std::ptrdiff_t>(vals[pos + 1]);
+          const auto d0 = v0 * s0 + v1 * s1;
+          const auto d1 = v1 * s0 + v0 * s1;
+          for (std::size_t p = 0; p < count; ++p) {
+            offs[count + p] = offs[p] + d1;
+            sgns[count + p] = as<std::int8_t>(-sgns[p]);
+            offs[p] += d0;
+          }
+          count *= 2;
+        } else if (w == 3) {
+          const auto s0 = label_strides[groups_[g][pos]];
+          const auto s1 = label_strides[groups_[g][pos + 1]];
+          const auto s2 = label_strides[groups_[g][pos + 2]];
+          const auto v0 = as<std::ptrdiff_t>(vals[pos]);
+          const auto v1 = as<std::ptrdiff_t>(vals[pos + 1]);
+          const auto v2 = as<std::ptrdiff_t>(vals[pos + 2]);
+          const std::array<std::ptrdiff_t, 6> ds{
+              v0 * s0 + v1 * s1 + v2 * s2, v0 * s0 + v2 * s1 + v1 * s2,
+              v1 * s0 + v0 * s1 + v2 * s2, v1 * s0 + v2 * s1 + v0 * s2,
+              v2 * s0 + v0 * s1 + v1 * s2, v2 * s0 + v1 * s1 + v0 * s2};
+          constexpr std::array<std::int8_t, 6> ps{1, -1, -1, 1, 1, -1};
+          for (std::size_t k = 5; k > 0; --k) {
+            for (std::size_t p = 0; p < count; ++p) {
+              offs[k * count + p] = offs[p] + ds[k];
+              sgns[k * count + p] = as<std::int8_t>(sgns[p] * ps[k]);
+            }
+          }
+          for (std::size_t p = 0; p < count; ++p) {
+            offs[p] += ds[0];
+          }
+          count *= 6;
+        } else {
+          std::array<std::size_t, rank> perm{};
+          for (std::size_t a = 0; a < w; ++a) {
+            perm[a] = vals[pos + a];
+          }
+          auto span_p = std::span(perm).first(w);
+          const auto old_count = count;
+          std::ptrdiff_t d_first = 0;
+          std::size_t k = 0;
+          do {
+            std::ptrdiff_t d = 0;
+            std::int8_t par = 1;
+            for (std::size_t a = 0; a < w; ++a) {
+              d += as<std::ptrdiff_t>(span_p[a]) *
+                   label_strides[groups_[g][pos + a]];
+              for (std::size_t pr = 0; pr < a; ++pr) {
+                if (span_p[pr] > span_p[a]) {
+                  par = as<std::int8_t>(-par);
+                }
+              }
+            }
+            if (k > 0) {
+              for (std::size_t p = 0; p < old_count; ++p) {
+                offs[k * old_count + p] = offs[p] + d;
+                sgns[k * old_count + p] = as<std::int8_t>(sgns[p] * par);
+              }
+            } else {
+              d_first = d;
+            }
+            ++k;
+          } while (std::next_permutation(span_p.begin(), span_p.end()));
+          for (std::size_t p = 0; p < old_count; ++p) {
+            offs[p] += d_first;
+          }
+          count = old_count * k;
+        }
+        pos += w;
+      }
+      return count;
     };
     for (std::size_t batch = 0; batch < sizes_[0]; ++batch) {
       Decode(batch, 0, coordinate);
@@ -728,7 +1053,13 @@ class WickContractionPanels {
       }
       for (std::size_t m = 0; m < sizes_[1]; m += tile_[0]) {
         const auto rows = std::min(tile_[0], sizes_[1] - m);
-        decode_tile(m, rows, 1, m_vals);
+        if (prof) {
+          const Timer<> td;
+          decode_tile(m, rows, 1, m_vals);
+          prof->decode_seconds += td.Elapsed().wall;
+        } else {
+          decode_tile(m, rows, 1, m_vals);
+        }
         std::array<std::ptrdiff_t, kMaxPanelTile> out_row_off{};
         if (!has_free_groups_) {
           for (std::size_t i = 0; i < rows; ++i) {
@@ -745,7 +1076,13 @@ class WickContractionPanels {
         }
         for (std::size_t n = 0; n < sizes_[2]; n += tile_[1]) {
           const auto cols = std::min(tile_[1], sizes_[2] - n);
-          decode_tile(n, cols, 2, n_vals);
+          if (prof) {
+            const Timer<> td;
+            decode_tile(n, cols, 2, n_vals);
+            prof->decode_seconds += td.Elapsed().wall;
+          } else {
+            decode_tile(n, cols, 2, n_vals);
+          }
           std::array<std::ptrdiff_t, kMaxPanelTile> out_col_off{};
           if (!has_free_groups_) {
             for (std::size_t j = 0; j < cols; ++j) {
@@ -760,22 +1097,69 @@ class WickContractionPanels {
               out_col_off[j] = off;
             }
           }
-          for (std::size_t k = 0; k < sizes_[3]; k += tile_[2]) {
-            const auto depth = std::min(tile_[2], sizes_[3] - k);
-            decode_tile(k, depth, 3, k_vals);
-            PackPanel(0, a, 1, rows, m_vals, 3, depth, k_vals, coordinate, pa,
-                      pack_threads);
-            if (inputs_ == 2) {
-              PackPanel(1, b, 3, depth, k_vals, 2, cols, n_vals, coordinate, pb,
-                        pack_threads);
+          const bool direct_unary =
+              (inputs_ == 1 && sizes_[2] == 1 && sizes_[3] == 1);
+          if (direct_unary) {
+            if (prof) {
+              const Timer<> tpa;
+              PackPanel(0, a, 1, rows, m_vals, 3, 1, k_vals, coordinate, pc,
+                        pack_threads, &prof->pack_a_path, &prof->n_mixed_a);
+              prof->pack_a_seconds += tpa.Elapsed().wall;
+              prof->pack_a_elements += as<std::uint64_t>(rows);
             } else {
-              std::fill_n(pb, depth * cols, T{1});
+              PackPanel(0, a, 1, rows, m_vals, 3, 1, k_vals, coordinate, pc,
+                        pack_threads);
             }
-            ArrayRequire(BlasGemm(BlasOperation::kNone, BlasOperation::kNone,
-                                  rows, cols, depth, T{1}, pa, depth, pb, cols,
-                                  k ? T{1} : T{}, pc, cols),
-                         ArrayErrorCode::kBackend);
+          } else {
+            for (std::size_t k = 0; k < sizes_[3]; k += tile_[2]) {
+              const auto depth = std::min(tile_[2], sizes_[3] - k);
+              if (prof) {
+                const Timer<> td;
+                decode_tile(k, depth, 3, k_vals);
+                prof->decode_seconds += td.Elapsed().wall;
+                const Timer<> tpa;
+                PackPanel(0, a, 1, rows, m_vals, 3, depth, k_vals, coordinate,
+                          pa, pack_threads, &prof->pack_a_path,
+                          &prof->n_mixed_a);
+                prof->pack_a_seconds += tpa.Elapsed().wall;
+                prof->pack_a_elements += as<std::uint64_t>(rows) * depth;
+                const Timer<> tpb;
+                if (inputs_ == 2) {
+                  PackPanel(1, b, 3, depth, k_vals, 2, cols, n_vals, coordinate,
+                            pb, pack_threads, &prof->pack_b_path,
+                            &prof->n_mixed_b);
+                } else {
+                  std::fill_n(pb, depth * cols, T{1});
+                }
+                prof->pack_b_seconds += tpb.Elapsed().wall;
+                prof->pack_b_elements += as<std::uint64_t>(depth) * cols;
+                const Timer<> tg;
+                ArrayRequire(BlasGemm(BlasOperation::kNone,
+                                      BlasOperation::kNone, rows, cols, depth,
+                                      T{1}, pa, depth, pb, cols,
+                                      k ? T{1} : T{}, pc, cols),
+                             ArrayErrorCode::kBackend);
+                prof->gemm_seconds += tg.Elapsed().wall;
+                ++prof->gemm_calls;
+              } else {
+                decode_tile(k, depth, 3, k_vals);
+                PackPanel(0, a, 1, rows, m_vals, 3, depth, k_vals, coordinate,
+                          pa, pack_threads);
+                if (inputs_ == 2) {
+                  PackPanel(1, b, 3, depth, k_vals, 2, cols, n_vals, coordinate,
+                            pb, pack_threads);
+                } else {
+                  std::fill_n(pb, depth * cols, T{1});
+                }
+                ArrayRequire(BlasGemm(BlasOperation::kNone,
+                                      BlasOperation::kNone, rows, cols, depth,
+                                      T{1}, pa, depth, pb, cols,
+                                      k ? T{1} : T{}, pc, cols),
+                             ArrayErrorCode::kBackend);
+              }
+            }
           }
+          const Timer<> ts;
           if (!has_free_groups_) {
             auto* out_data = output.data();
             const bool overwrite = (beta == T{});
@@ -803,6 +1187,119 @@ class WickContractionPanels {
             } else {
               for (std::size_t i = 0; i < rows; ++i) {
                 scatter_fast(i);
+              }
+            }
+          } else if (fast_scatter) {
+            auto* out_data = output.data();
+            const bool overwrite = (beta == T{});
+            if (n_perms == 1) {
+              std::array<std::ptrdiff_t, kMaxPanelTile> col_o{};
+              for (std::size_t j = 0; j < cols; ++j) {
+                std::ptrdiff_t off = 0;
+                for (std::size_t p = 0; p < counts_[2]; ++p) {
+                  off += as<std::ptrdiff_t>(n_vals[j][p]) *
+                         label_strides[groups_[2][p]];
+                }
+                col_o[j] = off;
+              }
+              auto scatter_row_fast = [&](std::size_t i) {
+                std::array<std::ptrdiff_t, kMaxFastPerms> roffs{};
+                std::array<std::int8_t, kMaxFastPerms> rsgns{};
+                const auto np = expand_group_perms(
+                    1, m_vals[i].data(), out_batch_off, roffs.data(),
+                    rsgns.data());
+                const auto* prow = pc + i * cols;
+                if (cols == 1) {
+                  const T v = alpha * prow[0];
+                  if (overwrite) {
+                    for (std::size_t pm = 0; pm < np; ++pm) {
+                      out_data[roffs[pm] + col_o[0]] = rsgns[pm] < 0 ? -v : v;
+                    }
+                  } else {
+                    for (std::size_t pm = 0; pm < np; ++pm) {
+                      out_data[roffs[pm] + col_o[0]] += rsgns[pm] < 0 ? -v : v;
+                    }
+                  }
+                } else if (overwrite) {
+                  for (std::size_t pm = 0; pm < np; ++pm) {
+                    auto* base = out_data + roffs[pm];
+                    const T sc = rsgns[pm] < 0 ? -alpha : alpha;
+                    for (std::size_t j = 0; j < cols; ++j) {
+                      base[col_o[j]] = sc * prow[j];
+                    }
+                  }
+                } else {
+                  for (std::size_t pm = 0; pm < np; ++pm) {
+                    auto* base = out_data + roffs[pm];
+                    const T sc = rsgns[pm] < 0 ? -alpha : alpha;
+                    for (std::size_t j = 0; j < cols; ++j) {
+                      base[col_o[j]] += sc * prow[j];
+                    }
+                  }
+                }
+              };
+              const std::size_t work = rows * cols * m_perms;
+              if (pack_threads > 1 && work >= 4096 && rows >= 8) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(pack_threads)
+#endif
+                for (std::size_t i = 0; i < rows; ++i) {
+                  scatter_row_fast(i);
+                }
+              } else {
+                for (std::size_t i = 0; i < rows; ++i) {
+                  scatter_row_fast(i);
+                }
+              }
+            } else {
+              std::array<std::array<std::ptrdiff_t, kMaxFastPerms>,
+                         kMaxPanelTile>
+                  col_o{};
+              std::array<std::array<std::int8_t, kMaxFastPerms>, kMaxPanelTile>
+                  col_s{};
+              std::size_t nc_perms = n_perms;
+              for (std::size_t j = 0; j < cols; ++j) {
+                nc_perms = expand_group_perms(2, n_vals[j].data(), 0,
+                                              col_o[j].data(), col_s[j].data());
+              }
+              auto scatter_row_fast2 = [&](std::size_t i) {
+                std::array<std::ptrdiff_t, kMaxFastPerms> roffs{};
+                std::array<std::int8_t, kMaxFastPerms> rsgns{};
+                const auto np = expand_group_perms(
+                    1, m_vals[i].data(), out_batch_off, roffs.data(),
+                    rsgns.data());
+                const auto* prow = pc + i * cols;
+                for (std::size_t pm = 0; pm < np; ++pm) {
+                  auto* base = out_data + roffs[pm];
+                  const T sc_r = rsgns[pm] < 0 ? -alpha : alpha;
+                  for (std::size_t j = 0; j < cols; ++j) {
+                    const T v = sc_r * prow[j];
+                    const auto* co = col_o[j].data();
+                    const auto* cs = col_s[j].data();
+                    if (overwrite) {
+                      for (std::size_t pn = 0; pn < nc_perms; ++pn) {
+                        base[co[pn]] = cs[pn] < 0 ? -v : v;
+                      }
+                    } else {
+                      for (std::size_t pn = 0; pn < nc_perms; ++pn) {
+                        base[co[pn]] += cs[pn] < 0 ? -v : v;
+                      }
+                    }
+                  }
+                }
+              };
+              const std::size_t work = rows * cols * m_perms * n_perms;
+              if (pack_threads > 1 && work >= 4096 && rows >= 8) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(pack_threads)
+#endif
+                for (std::size_t i = 0; i < rows; ++i) {
+                  scatter_row_fast2(i);
+                }
+              } else {
+                for (std::size_t i = 0; i < rows; ++i) {
+                  scatter_row_fast2(i);
+                }
               }
             }
           } else {
@@ -837,13 +1334,21 @@ class WickContractionPanels {
               }
             }
           }
+          if (prof) {
+            prof->scatter_seconds += ts.Elapsed().wall;
+            prof->scatter_elements += as<std::uint64_t>(rows) * cols;
+          }
         }
       }
+    }
+    if (prof) {
+      prof->total_seconds += total_timer.Elapsed().wall;
     }
   }
 
  private:
-  static constexpr std::size_t kMaxPanelTile = 256;
+  static constexpr std::size_t kDefaultPanelTile = 256;
+  static constexpr std::size_t kMaxPanelTile = 512;
   using TileCoords = std::array<std::array<std::size_t, rank>, kMaxPanelTile>;
 
   void PackPanel(std::size_t port, const Input& input, std::size_t row_group,
@@ -851,7 +1356,8 @@ class WickContractionPanels {
                  std::size_t col_group, std::size_t cols,
                  const TileCoords& col_vals,
                  const std::array<std::size_t, 2 * rank>& base_coord, T* dst,
-                 int pack_threads) const {
+                 int pack_threads, WickPackPath* pack_path = nullptr,
+                 std::size_t* out_mixed = nullptr) const {
     const auto* src_base = input.storage_.data() + input.origin_;
     const bool do_conj = input.conjugated_ != conjugates_[port];
     const auto run_rows = [&](auto&& body) {
@@ -871,6 +1377,9 @@ class WickContractionPanels {
 
     // Fast path 1: Dense input without internal trace summation.
     if (!input.packed_ && sizes_[4 + port] == 1) {
+      if (pack_path) {
+        *pack_path = WickPackPath::kDenseFast;
+      }
       std::ptrdiff_t base_off = 0;
       std::array<std::ptrdiff_t, kMaxPanelTile> row_off{};
       std::array<std::ptrdiff_t, kMaxPanelTile> col_off{};
@@ -932,7 +1441,7 @@ class WickContractionPanels {
           std::size_t group = 0;
           std::size_t width = 0;
           std::ptrdiff_t stride = 0;
-          const std::ptrdiff_t* map = nullptr;
+          const std::int32_t* map = nullptr;
           std::array<std::size_t, kMaxPanelTile> row_tup{};
           std::array<std::size_t, kMaxPanelTile> col_tup{};
         };
@@ -1026,6 +1535,12 @@ class WickContractionPanels {
             }
           }
         }
+        if (pack_path) {
+          *pack_path = WickPackPath::kAntisymMap;
+        }
+        if (out_mixed) {
+          *out_mixed = n_mixed;
+        }
 
         run_rows([&](std::size_t i) {
           auto* drow = dst + i * cols;
@@ -1073,6 +1588,57 @@ class WickContractionPanels {
               const bool neg = (rs * cs < 0) != (e0 < 0);
               drow[j] = neg ? -val : val;
             }
+          } else if (n_mixed == 2) {
+            // Identify the slower-varying mixed group along cols so its map
+            // lookup and zero-skip are cached across inner column runs.
+            std::size_t changes0 = 0, changes1 = 0;
+            const std::size_t probe = std::min<std::size_t>(cols, 16);
+            for (std::size_t j = 1; j < probe; ++j) {
+              changes0 += (mixed[0].col_tup[j] != mixed[0].col_tup[j - 1]);
+              changes1 += (mixed[1].col_tup[j] != mixed[1].col_tup[j - 1]);
+            }
+            const auto& ms = (changes0 <= changes1) ? mixed[0] : mixed[1];
+            const auto& mf = (changes0 <= changes1) ? mixed[1] : mixed[0];
+            const auto rts = ms.row_tup[i];
+            const auto rtf = mf.row_tup[i];
+            const auto* maps = ms.map;
+            const auto* mapf = mf.map;
+            const auto sts = ms.stride;
+            const auto stf = mf.stride;
+            const auto* col_s = ms.col_tup.data();
+            const auto* col_f = mf.col_tup.data();
+            std::size_t prev_cs = ~std::size_t{0};
+            std::int32_t es = 0;
+            std::ptrdiff_t s_off = 0;
+            for (std::size_t j = 0; j < cols; ++j) {
+              const auto sc = col_s[j];
+              if (sc != prev_cs) {
+                prev_cs = sc;
+                es = maps[rts + sc];
+                if (es != 0) {
+                  s_off =
+                      roff + as<std::ptrdiff_t>(ArrayMagnitude(es) - 1) * sts;
+                }
+              }
+              const int cs = col_sign[j];
+              if (es == 0 || cs == 0) {
+                drow[j] = T{};
+                continue;
+              }
+              const auto ef = mapf[rtf + col_f[j]];
+              if (ef == 0) {
+                drow[j] = T{};
+                continue;
+              }
+              const auto off = s_off + col_base_off[j] +
+                               as<std::ptrdiff_t>(ArrayMagnitude(ef) - 1) * stf;
+              auto val = src_base[off];
+              if (do_conj) {
+                val = ArrayConjugate(val);
+              }
+              const bool neg = ((rs * cs < 0) != (es < 0)) != (ef < 0);
+              drow[j] = neg ? -val : val;
+            }
           } else {
             for (std::size_t j = 0; j < cols; ++j) {
               int s = rs * col_sign[j];
@@ -1113,6 +1679,9 @@ class WickContractionPanels {
     if ((input.packing_kind_ == WickPackingKind::kJointPairs ||
          input.packing_kind_ == WickPackingKind::kSplitPairs) &&
         sizes_[4 + port] == 1) {
+      if (pack_path) {
+        *pack_path = WickPackPath::kJointOrSplitPairs;
+      }
       const auto kl = input.pair_left_;
       const auto kr = input.pair_right_;
       const auto k_tot = kl + kr;
@@ -1237,6 +1806,9 @@ class WickContractionPanels {
     }
 
     // General fallback (uses pre-decoded row/col coordinates).
+    if (pack_path) {
+      *pack_path = WickPackPath::kFallback;
+    }
     run_rows([&](std::size_t i) {
       auto coord = base_coord;
       for (std::size_t p = 0; p < counts_[row_group]; ++p) {
@@ -1485,7 +2057,7 @@ class WickContractionPanels {
   std::array<std::array<std::size_t, rank>, 2> axes_{};
   std::array<std::size_t, rank> output_axes_{};
   std::array<std::array<std::size_t, 2 * rank>, 6> groups_{};
-  std::array<std::size_t, 6> counts_{}, sizes_{};
+  std::array<std::size_t, 6> counts_{}, sizes_{}, full_sizes_{};
   std::array<std::size_t, 3> tile_{};
   std::array<std::array<std::size_t, 2 * rank>, 4> widths_{},
       component_sizes_{};

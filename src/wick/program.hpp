@@ -130,8 +130,9 @@ class WickContractionWorkspace {
     ArrayRequire(output < Data::outputs.size(), ArrayErrorCode::kBounds);
     return Slot(Data::outputs[output]);
   }
-  void Execute(std::span<T> scratch) const {
-    ExecuteValues<false>(scratch);
+  void Execute(std::span<T> scratch,
+               WickExecutionProfile* profile = nullptr) const {
+    ExecuteValues<false>(scratch, profile);
   }
   // Rebind leaf buffers with identical layout/domains/conjugation so compiled
   // einsum plans, panel descriptors, and lookup maps are reused across calls.
@@ -499,7 +500,12 @@ class WickContractionWorkspace {
                          ArrayErrorCode::kShape);
           }
         };
-        if (a.IsPacked() || (PortCount(step) == 2 && b.IsPacked())) {
+        const bool use_panels =
+            a.IsPacked() || (PortCount(step) == 2 && b.IsPacked()) ||
+            (PortCount(step) == 2 &&
+             WickContractionPanels<T, Data::kRank>::HasSharedContractedReduction(
+                 spec, a, b));
+        if (use_panels) {
           WickContractionPanels<T, Data::kRank> panel(
               spec, a, b, PortCount(step), workspace_limit, execution);
           bind(panel.OutputDomains());
@@ -781,23 +787,83 @@ class WickContractionWorkspace {
         std::span<const Input>(ports).first(PortCount(step)),
         Mutable(Data::steps[step].output), scratch, Coefficient(step));
   }
-  void ExecuteStep(std::size_t step, std::span<T> scratch) const {
+  void ExecuteStep(std::size_t step, std::span<T> scratch,
+                   WickExecutionProfile* profile = nullptr) const {
+    WickStepProfile local_prof{};
+    WickStepProfile* sp = nullptr;
+    if (profile) {
+      sp = (step < profile->per_step.size()) ? &profile->per_step[step]
+                                             : &local_prof;
+      sp->step_index = step;
+    }
     if (packed_ && packed_->panels[step]) {
       const auto& spec = Data::steps[step];
+      const double prev_total = sp ? sp->total_seconds : 0.0;
+      const double prev_dec = sp ? sp->decode_seconds : 0.0;
+      const double prev_pa = sp ? sp->pack_a_seconds : 0.0;
+      const double prev_pb = sp ? sp->pack_b_seconds : 0.0;
+      const double prev_g = sp ? sp->gemm_seconds : 0.0;
+      const double prev_sc = sp ? sp->scatter_seconds : 0.0;
+      const auto prev_gc = sp ? sp->gemm_calls : 0ULL;
+      const auto prev_pae = sp ? sp->pack_a_elements : 0ULL;
+      const auto prev_pbe = sp ? sp->pack_b_elements : 0ULL;
+      const auto prev_sce = sp ? sp->scatter_elements : 0ULL;
       packed_->panels[step]->Execute(
           packed_->bindings[spec.inputs[0]], packed_->bindings[spec.inputs[1]],
           Mutable(spec.output), scratch, Coefficient(step),
-          spec.first ? T{} : T{1});
+          spec.first ? T{} : T{1}, sp);
+      if (profile) {
+        profile->panel_steps += 1;
+        if (sp->multiplicity > 1) {
+          profile->k_reduced_steps += 1;
+        }
+        if (sp->has_free_groups) {
+          profile->free_reduced_steps += 1;
+        }
+        profile->panel_total_seconds += (sp->total_seconds - prev_total);
+        profile->decode_seconds += (sp->decode_seconds - prev_dec);
+        profile->pack_a_seconds += (sp->pack_a_seconds - prev_pa);
+        profile->pack_b_seconds += (sp->pack_b_seconds - prev_pb);
+        profile->gemm_seconds += (sp->gemm_seconds - prev_g);
+        profile->scatter_seconds += (sp->scatter_seconds - prev_sc);
+        profile->gemm_calls += (sp->gemm_calls - prev_gc);
+        profile->pack_a_elements += (sp->pack_a_elements - prev_pae);
+        profile->pack_b_elements += (sp->pack_b_elements - prev_pbe);
+        profile->scatter_elements += (sp->scatter_elements - prev_sce);
+        profile->nominal_gemm_muls +=
+            as<std::uint64_t>(sp->batch_size) * sp->m_full * sp->n_full *
+            sp->k_full;
+        profile->actual_gemm_muls +=
+            as<std::uint64_t>(sp->batch_size) * sp->m_eff * sp->n_eff *
+            sp->k_eff;
+      }
       return;
     }
     const auto ports = Ports(step);
+    if (profile) {
+      const Timer<> te;
+      plans_[step]->Execute(std::span<const Input>(ports).first(PortCount(step)),
+                            Mutable(Data::steps[step].output), scratch,
+                            Coefficient(step),
+                            Data::steps[step].first ? T{} : T{1});
+      const double dt = te.Elapsed().wall;
+      sp->inputs = PortCount(step);
+      sp->output_rank = Data::steps[step].output_rank;
+      sp->used_panels = false;
+      sp->total_seconds += dt;
+      profile->einsum_steps += 1;
+      profile->einsum_total_seconds += dt;
+      return;
+    }
     plans_[step]->Execute(std::span<const Input>(ports).first(PortCount(step)),
                           Mutable(Data::steps[step].output), scratch,
                           Coefficient(step),
                           Data::steps[step].first ? T{} : T{1});
   }
   template <bool derivatives_only>
-  void ExecuteValues(std::span<T> scratch) const {
+  void ExecuteValues(std::span<T> scratch,
+                     WickExecutionProfile* profile = nullptr) const {
+    const Timer<> val_timer;
     constexpr auto needed = DerivativeValues();
     ArrayRequire(scratch.size() >= scratch_, ArrayErrorCode::kWorkspace);
     CheckExternalBacking(std::as_bytes(scratch));
@@ -811,6 +877,9 @@ class WickContractionWorkspace {
     }
     for (std::size_t step = 0; step < Data::steps.size(); ++step) {
       ValidateStep(step, scratch);
+    }
+    if (profile) {
+      profile->validate_seconds += val_timer.Elapsed().wall;
     }
     // The private scalar has a real backing allocation and is not a leaf.
     state_ = WickContractionState::kUninitialized;
@@ -830,7 +899,7 @@ class WickContractionWorkspace {
           continue;
         }
       }
-      ExecuteStep(step, scratch);
+      ExecuteStep(step, scratch, profile);
     }
     state_ = derivatives_only ? WickContractionState::kDerivativeReady
                               : WickContractionState::kReady;
