@@ -121,6 +121,11 @@ struct NEVPT2Options {
   std::size_t workspace_limit = 512UZ * 1024 * 1024;
   // Explicit memory budget override in bytes (0 = inherit from context / Mole).
   std::size_t memory_budget_bytes = 0;
+  // Maximum concurrent outer (bra, ket) pair workers (0 = auto budget-admitted,
+  // 1 = single outer worker with full inner threading).
+  std::size_t max_pair_workers = 0;
+  // Bounded cross-step packed-operand cache per runner in bytes (0 = auto).
+  std::size_t operand_cache_bytes = 0;
   // Optional scratch root directory for HDF5 out-of-core spilling (empty =
   // TMPDIR or /tmp).
   std::string_view scratch_dir{};
@@ -3668,6 +3673,20 @@ NEVPT2Result<T> RunFICOrMSFICNEVPT2(
   prep_flags.need_rhs = true;
   prep_flags.max_rdm_rank = plan.max_rdm_rank;
   prep_flags.rdm_layout = plan.rdm_layout;
+  prep_flags.max_pair_workers = options.max_pair_workers;
+  if (plan.effective_budget_bytes < (1UZ << 40)) {
+    const std::size_t usable = (plan.effective_budget_bytes * 85) / 100;
+    const std::size_t avail = (usable > plan.resident_bundle_bytes)
+                                  ? (usable - plan.resident_bundle_bytes)
+                                  : 0UZ;
+    prep_flags.pair_parallel_budget_bytes = avail;
+    prep_flags.operand_cache_bytes =
+        options.operand_cache_bytes > 0
+            ? options.operand_cache_bytes
+            : std::min<std::size_t>(256UZ * 1024 * 1024, avail / 4);
+  } else {
+    prep_flags.operand_cache_bytes = options.operand_cache_bytes;
+  }
   const auto bundle =
       ICPrepareBundle<T>(ints, ref, prep_flags, eps_i.Span(), eps_e.Span(),
                          allocator, context, options.workspace_limit);
@@ -3850,12 +3869,20 @@ class NEVPT2 {
     const auto full_ref =
         ICReference<T>::FromMCSCF(mcscf_, ints, allocator, &context);
     const auto resolved = options.Resolve();
+    NEVPT2Options eff_opts = options;
+    const std::size_t mol_mem = mcscf_.reference.Molecule().MaxMemoryBytes();
+    if (mol_mem > 0) {
+      eff_opts.memory_budget_bytes =
+          (eff_opts.memory_budget_bytes == 0)
+              ? mol_mem
+              : std::min(eff_opts.memory_budget_bytes, mol_mem);
+    }
     auto result = [&] {
       if (model_subset.empty()) {
-        return RunNEVPT2<T>(ints, full_ref, options, allocator, &context);
+        return RunNEVPT2<T>(ints, full_ref, eff_opts, allocator, &context);
       }
       if (resolved.method == NEVPT2Method::kSS) {
-        ArrayRequire(model_subset.size() == 1 && options.state_index == 0,
+        ArrayRequire(model_subset.size() == 1 && eff_opts.state_index == 0,
                      ArrayErrorCode::kLayout);
       }
       const auto sub_ref =
@@ -3863,10 +3890,10 @@ class NEVPT2 {
       if (resolved.method == NEVPT2Method::kMS) {
         const NDArray<const T, 2> sa_rdm1(
             full_ref.sa_rdm1.Span(), {full_ref.n_active, full_ref.n_active});
-        return RunNEVPT2<T>(ints, sub_ref, options, allocator, &context,
+        return RunNEVPT2<T>(ints, sub_ref, eff_opts, allocator, &context,
                             sa_rdm1);
       }
-      return RunNEVPT2<T>(ints, sub_ref, options, allocator, &context);
+      return RunNEVPT2<T>(ints, sub_ref, eff_opts, allocator, &context);
     }();
     result.profile.ao2mo_seconds = ao2mo_sec;
     result.resource_owner = mcscf_.reference.Molecule().ResourceOwner();

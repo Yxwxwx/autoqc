@@ -718,6 +718,9 @@ CASPT2Result<T> RunCASPT2(
 
   // Precompute 1..3-TRDMs for full-Fock off-diagonal matvec (max rank 3!).
   // Only built when full_fock == true.
+  using OffDiagData = std::conditional_t<kSpinor, ICSpinorCASPT2OffDiagData,
+                                         ICScalarCASPT2OffDiagData>;
+  ICMRProgramRunner<T, OffDiagData> offdiag_runner;
   auto apply_full_fock_orth = [&](const ICMOIntegrals<T>& ints_loc,
                                   const ICReference<T>& ref_loc,
                                   std::span<const ICReferenceRDM<T>> rdm3_pairs,
@@ -836,7 +839,7 @@ CASPT2Result<T> RunCASPT2(
       }
 
       auto run_off = [&]<class Data, class Meta>() {
-        ICMRExecuteProgram<T, Data>(
+        offdiag_runner.Run(
             ints_loc, rdm3_pairs[pair_id], amp_views, allocator,
             options.workspace_limit, [&](const auto& ws) {
               std::array<std::optional<NDArray<const T>>, kChannels>
@@ -1450,6 +1453,9 @@ CASPT2Result<T> RunCASPT2(
       } else {
         // State-specific Fock frame ints_k: evaluate RHS for pairs (k, i) in
         // ints_k!
+        using RHSData =
+            std::conditional_t<kSpinor, ICSpinorRHSData, ICScalarRHSData>;
+        ICMRProgramRunner<T, RHSData> ss_rhs_runner;
         for (std::size_t i = 0; i < n_m; ++i) {
           if (i == k) {
             y_mat.Span()[k * n_m + k] = T(e_proj_k);
@@ -1457,7 +1463,7 @@ CASPT2Result<T> RunCASPT2(
           }
           const auto rdm_ki = ref.ComputeRDM(k, i, 3, allocator, context);
           auto eval_rhs = [&]<class Data, class Meta>() {
-            ICMRExecuteProgram<T, Data>(
+            ss_rhs_runner.Run(
                 ints_k, rdm_ki, {}, allocator, options.workspace_limit,
                 [&](const auto& ws) {
                   std::array<std::optional<NDArray<const T>>, kChannels>

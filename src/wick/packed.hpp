@@ -65,9 +65,20 @@ struct WickStepProfile {
   double total_seconds = 0.0;
 };
 
+struct WickExecutionPolicy {
+  EinsumExecutionPolicy einsum{};
+  // Maximum byte budget for bounded cross-step packed-operand dense expansion
+  // inside WickContractionWorkspace (0 disables expansion).
+  std::size_t operand_cache_bytes = 0;
+  // Minimum step reuse count before a packed leaf is eligible for bounded
+  // dense expansion.
+  std::size_t min_expand_uses = 2;
+};
+
 struct WickExecutionProfile {
   std::span<WickStepProfile> per_step{};
   double validate_seconds = 0.0;
+  double expand_seconds = 0.0;
   double panel_total_seconds = 0.0;
   double einsum_total_seconds = 0.0;
   double decode_seconds = 0.0;
@@ -80,6 +91,8 @@ struct WickExecutionProfile {
   std::uint64_t einsum_steps = 0;
   std::uint64_t k_reduced_steps = 0;
   std::uint64_t free_reduced_steps = 0;
+  std::uint64_t operand_cache_hits = 0;
+  std::uint64_t operand_cache_misses = 0;
   std::uint64_t pack_a_elements = 0;
   std::uint64_t pack_b_elements = 0;
   std::uint64_t scatter_elements = 0;
@@ -360,6 +373,176 @@ class WickContractionInput {
     ArrayRequire(SameLayout(other), ArrayErrorCode::kLayout);
     storage_ = other.storage_;
     origin_ = other.origin_;
+  }
+  // Materialize the exact logical row-major dense tensor into caller-owned
+  // `dst` (size == product(shape())). Bounded by the caller's explicit budget.
+  void ExpandToDenseInto(std::span<T> dst, int threads = 1) const {
+    const auto total = ArrayProduct(shape());
+    ArrayRequire(dst.size() == total, ArrayErrorCode::kShape);
+    if (total == 0) {
+      return;
+    }
+    const auto* src_base = storage_.data() + origin_;
+    const bool do_conj = conjugated_;
+    const int use_threads = [&] {
+#ifdef _OPENMP
+      if (threads > 1 && omp_get_level() == 0) {
+        return threads;
+      }
+#else
+      (void)threads;
+#endif
+      return 1;
+    }();
+    if (packing_kind_ == WickPackingKind::kJointPairs && pair_left_ == 4 &&
+        arity_ == 8) {
+      const auto n = shape_[0];
+      const auto n2 = n * n;
+      const auto n3 = n2 * n;
+      const auto n4 = n3 * n;
+      const auto s0 = strides_[0];
+      const bool tr = transpose_pairs_;
+      auto do_row = [&](std::size_t row_idx) {
+        const auto p0 = row_idx / n3;
+        const auto rem0 = row_idx % n3;
+        const auto p1 = rem0 / n2;
+        const auto rem1 = rem0 % n2;
+        const auto p2 = rem1 / n;
+        const auto p3 = rem1 % n;
+        auto* out = dst.data() + row_idx * n4;
+        for (std::size_t q0 = 0; q0 < n; ++q0) {
+          const auto c0_raw = tr ? (q0 * n + p0) : (p0 * n + q0);
+          for (std::size_t q1 = 0; q1 < n; ++q1) {
+            auto a0 = c0_raw;
+            auto b0 = tr ? (q1 * n + p1) : (p1 * n + q1);
+            if (a0 > b0) {
+              std::swap(a0, b0);
+            }
+            auto* out01 = out + (q0 * n + q1) * n2;
+            for (std::size_t q2 = 0; q2 < n; ++q2) {
+              const auto c2_raw = tr ? (q2 * n + p2) : (p2 * n + q2);
+              auto* out012 = out01 + q2 * n;
+              for (std::size_t q3 = 0; q3 < n; ++q3) {
+                auto a = a0, b = b0;
+                auto c = c2_raw;
+                auto d = tr ? (q3 * n + p3) : (p3 * n + q3);
+                if (c > d) {
+                  std::swap(c, d);
+                }
+                if (a > c) {
+                  std::swap(a, c);
+                }
+                if (b > d) {
+                  std::swap(b, d);
+                }
+                if (b > c) {
+                  std::swap(b, c);
+                }
+                const auto code = a + WickFastBinomial(b + 1, 2) +
+                                  WickFastBinomial(c + 2, 3) +
+                                  WickFastBinomial(d + 3, 4);
+                auto val = src_base[as<std::ptrdiff_t>(code) * s0];
+                out012[q3] = do_conj ? ArrayConjugate(val) : val;
+              }
+            }
+          }
+        }
+      };
+      if (use_threads > 1 && n4 >= 64) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(use_threads)
+#endif
+        for (std::size_t r = 0; r < n4; ++r) {
+          do_row(r);
+        }
+      } else {
+        for (std::size_t r = 0; r < n4; ++r) {
+          do_row(r);
+        }
+      }
+      return;
+    }
+    if (packing_kind_ == WickPackingKind::kSplitPairs && pair_left_ == 2 &&
+        pair_right_ == 2 && arity_ == 8) {
+      const auto n = shape_[0];
+      const auto n2 = n * n;
+      const auto n3 = n2 * n;
+      const auto n4 = n3 * n;
+      const auto s0 = strides_[0];
+      const auto s1 = strides_[1];
+      const bool tr = transpose_pairs_;
+      auto do_row = [&](std::size_t row_idx) {
+        const auto p0 = row_idx / n3;
+        const auto rem0 = row_idx % n3;
+        const auto p1 = rem0 / n2;
+        const auto rem1 = rem0 % n2;
+        const auto p2 = rem1 / n;
+        const auto p3 = rem1 % n;
+        auto* out = dst.data() + row_idx * n4;
+        for (std::size_t q0 = 0; q0 < n; ++q0) {
+          const auto c0_raw = tr ? (q0 * n + p0) : (p0 * n + q0);
+          for (std::size_t q1 = 0; q1 < n; ++q1) {
+            auto a = c0_raw;
+            auto b = tr ? (q1 * n + p1) : (p1 * n + q1);
+            if (a > b) {
+              std::swap(a, b);
+            }
+            const auto cl = a + WickFastBinomial(b + 1, 2);
+            const auto* src_row = src_base + as<std::ptrdiff_t>(cl) * s0;
+            auto* out01 = out + (q0 * n + q1) * n2;
+            for (std::size_t q2 = 0; q2 < n; ++q2) {
+              const auto c2_raw = tr ? (q2 * n + p2) : (p2 * n + q2);
+              auto* out012 = out01 + q2 * n;
+              for (std::size_t q3 = 0; q3 < n; ++q3) {
+                auto c = c2_raw;
+                auto d = tr ? (q3 * n + p3) : (p3 * n + q3);
+                if (c > d) {
+                  std::swap(c, d);
+                }
+                const auto cr = c + WickFastBinomial(d + 1, 2);
+                auto val = src_row[as<std::ptrdiff_t>(cr) * s1];
+                out012[q3] = do_conj ? ArrayConjugate(val) : val;
+              }
+            }
+          }
+        }
+      };
+      if (use_threads > 1 && n4 >= 64) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(use_threads)
+#endif
+        for (std::size_t r = 0; r < n4; ++r) {
+          do_row(r);
+        }
+      } else {
+        for (std::size_t r = 0; r < n4; ++r) {
+          do_row(r);
+        }
+      }
+      return;
+    }
+    // Generic fallback for any layout/arity.
+    auto do_elem = [&](std::size_t flat) {
+      std::array<std::size_t, rank> coords{};
+      auto rem = flat;
+      for (std::size_t ax = arity_; ax-- > 0;) {
+        coords[ax] = rem % shape_[ax];
+        rem /= shape_[ax];
+      }
+      dst[flat] = ReadCoordinates(std::span(coords).first(arity_));
+    };
+    if (use_threads > 1 && total >= 4096) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(use_threads)
+#endif
+      for (std::size_t flat = 0; flat < total; ++flat) {
+        do_elem(flat);
+      }
+    } else {
+      for (std::size_t flat = 0; flat < total; ++flat) {
+        do_elem(flat);
+      }
+    }
   }
 
  private:

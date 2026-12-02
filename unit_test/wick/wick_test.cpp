@@ -902,4 +902,252 @@ TEST(WickTest, W1PackedReductionAndMicrokernels) {
   EXPECT_EQ(budget.Stats().live_bytes, 0);
 }
 
+struct TestW2MultiUseJointData {
+  static constexpr std::size_t kLeaves = 2, kSlots = 5, kRank = 8, kAxes = 12;
+  static constexpr std::array<std::pair<std::size_t, std::size_t>, kSlots>
+      lifetimes{{{0, 2}, {0, 2}, {0, 2}, {0, 2}, {1, 2}}};
+  static constexpr std::array<bool, kSlots> retained{true, true, true, true,
+                                                     true};
+  static constexpr std::array<WickContractionSlot<kRank>, kSlots> slots{{
+      WickContractionSlot<kRank>{
+          8, {{{0, 0}, {0, 1}, {0, 2}, {0, 3}, {0, 4}, {0, 5}, {0, 6}, {0, 7}}}},
+      WickContractionSlot<kRank>{4, {{{1, 0}, {1, 1}, {1, 2}, {1, 3}}}},
+      WickContractionSlot<kRank>{0, {{}}},
+      WickContractionSlot<kRank>{4, {{{0, 0}, {0, 1}, {0, 2}, {0, 3}}}},
+      WickContractionSlot<kRank>{4, {{{0, 0}, {0, 1}, {0, 4}, {0, 5}}}},
+  }};
+  static constexpr std::array<std::size_t, 2> outputs{3, 4};
+  static constexpr std::array<std::size_t, 0> zero_outputs{};
+  static constexpr std::array<WickContractionStep<kAxes>, 2> steps{{
+      WickContractionStep<kAxes>{{0, 1},
+                                 {8, 4},
+                                 {false, false},
+                                 3,
+                                 4,
+                                 {0, 1, 2, 3, 4, 5, 6, 7, 4, 5, 6, 7},
+                                 {0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0},
+                                 1.0,
+                                 0.0,
+                                 true},
+      WickContractionStep<kAxes>{{0, 1},
+                                 {8, 4},
+                                 {false, false},
+                                 4,
+                                 4,
+                                 {0, 1, 2, 3, 4, 5, 6, 7, 2, 3, 6, 7},
+                                 {0, 1, 4, 5, 0, 0, 0, 0, 0, 0, 0, 0},
+                                 0.5,
+                                 0.0,
+                                 true},
+  }};
+};
+
+TEST(WickTest, W2OperandCacheEpochsAndOuterParallelism) {
+  BudgetAllocator<true> budget(SystemAllocator(), 64UZ << 20);
+  const auto alloc = budget.GetAllocator();
+
+  // 1. Bounded JointPairs/SplitPairs dense expansion + same-address mutation
+  //    invalidation + explicit epoch cache hit/miss.
+  {
+    constexpr std::size_t n = 3;
+    constexpr std::size_t p_space = n * n;
+    constexpr std::size_t h4 = WickMultisetCombinationCount(p_space, 4);
+    const IndexSpace dom{.identity = 21, .extent = n};
+    const std::array doms8{dom, dom, dom, dom, dom, dom, dom, dom};
+    const std::array doms4{dom, dom, dom, dom};
+    const std::array<std::size_t, 1> jsh{h4};
+    const std::array<std::ptrdiff_t, 1> jst{1};
+    const std::array<std::size_t, 4> dsh4{n, n, n, n};
+    const std::array<std::ptrdiff_t, 4> dst4{
+        as<std::ptrdiff_t>(n * n * n), as<std::ptrdiff_t>(n * n),
+        as<std::ptrdiff_t>(n), 1};
+
+    auto jp_buf = AllocateSolverBuffer<double>(alloc, h4);
+    auto b_buf = AllocateSolverBuffer<double>(alloc, n * n * n * n);
+    for (std::size_t i = 0; i < h4; ++i) {
+      jp_buf.Span()[i] = 0.05 * as<double>((i * 11 + 3) % 23) - 0.6;
+    }
+    for (std::size_t i = 0; i < n * n * n * n; ++i) {
+      b_buf.Span()[i] = 0.09 * as<double>((i * 5 + 1) % 17) - 0.4;
+    }
+
+    using WS = WickContractionWorkspace<double, TestW2MultiUseJointData>;
+    const std::array<WS::Binding, 2> leaves{
+        WS::Binding::JointPairs(NDArray<const double>(jp_buf.Span(), jsh, jst),
+                                doms8, 4, false),
+        WS::Binding::Dense(NDArray<const double>(b_buf.Span(), dsh4, dst4),
+                           doms4)};
+
+    // Tight operand_cache_bytes (1024 B < 3^8*8 = 52488 B) must NOT expand.
+    {
+      auto vals = AllocateSolverBuffer<double>(alloc, WS::ValueElements(leaves));
+      WS ws_noexp(alloc, leaves, vals.Span(), 4UZ << 20,
+                  WickExecutionPolicy{.einsum = {4, EinsumThreading::kAuto},
+                                      .operand_cache_bytes = 1024UZ});
+      EXPECT_FALSE(ws_noexp.IsLeafExpanded(0));
+      EXPECT_EQ(ws_noexp.OperandCacheBytes(), 0UZ);
+    }
+
+    // Sufficient operand_cache_bytes expands leaf 0 once and reuses across both
+    // steps.
+    auto vals_ref =
+        AllocateSolverBuffer<double>(alloc, WS::ValueElements(leaves));
+    WS ws_ref(alloc, leaves, vals_ref.Span(), 4UZ << 20,
+              EinsumExecutionPolicy{4, EinsumThreading::kAuto});
+    auto scr_ref =
+        AllocateSolverBuffer<double>(alloc, ws_ref.WorkspaceElements());
+
+    auto vals_exp =
+        AllocateSolverBuffer<double>(alloc, WS::ValueElements(leaves));
+    WS ws_exp(alloc, leaves, vals_exp.Span(), 4UZ << 20,
+              WickExecutionPolicy{.einsum = {4, EinsumThreading::kAuto},
+                                  .operand_cache_bytes = 1UZ << 20});
+    EXPECT_TRUE(ws_exp.IsLeafExpanded(0));
+    EXPECT_EQ(ws_exp.OperandCacheBytes(),
+              n * n * n * n * n * n * n * n * sizeof(double));
+    auto scr_exp =
+        AllocateSolverBuffer<double>(alloc, ws_exp.WorkspaceElements());
+
+    WickExecutionProfile p1{};
+    ws_ref.Execute(scr_ref.Span());
+    ws_exp.Execute(scr_exp.Span(), &p1);
+    EXPECT_EQ(p1.operand_cache_misses, 1ULL);
+    EXPECT_EQ(p1.operand_cache_hits, 0ULL);
+    for (std::size_t r = 0; r < 2; ++r) {
+      const auto a = ws_ref.Output(r), b = ws_exp.Output(r);
+      for (std::size_t idx = 0; idx < n * n * n * n; ++idx) {
+        EXPECT_NEAR(a.Read(a.LinearOffset(idx)), b.Read(b.LinearOffset(idx)),
+                    1e-12);
+      }
+    }
+
+    // Mutate jp_buf IN-PLACE at the same memory address WITHOUT RebindLeaves:
+    // default mode (no explicit epochs) MUST recompute and match the new data!
+    for (std::size_t i = 0; i < h4; ++i) {
+      jp_buf.Span()[i] = -0.07 * as<double>((i * 13 + 5) % 19) + 0.3;
+    }
+    WickExecutionProfile p2{};
+    ws_ref.Execute(scr_ref.Span());
+    ws_exp.Execute(scr_exp.Span(), &p2);
+    EXPECT_EQ(p2.operand_cache_misses, 1ULL);
+    for (std::size_t r = 0; r < 2; ++r) {
+      const auto a = ws_ref.Output(r), b = ws_exp.Output(r);
+      for (std::size_t idx = 0; idx < n * n * n * n; ++idx) {
+        EXPECT_NEAR(a.Read(a.LinearOffset(idx)), b.Read(b.LinearOffset(idx)),
+                    1e-12);
+      }
+    }
+
+    // Explicit epoch mode: first bind with {10, 1} -> miss; rebind with same
+    // {10, 1} -> cache hit; mutate in-place & bump epoch to {11, 1} -> miss!
+    const std::array<std::uint64_t, 2> ep1{10ULL, 1ULL};
+    ws_exp.RebindLeaves(leaves, ep1);
+    WickExecutionProfile p3{};
+    ws_exp.Execute(scr_exp.Span(), &p3);
+    EXPECT_EQ(p3.operand_cache_misses, 1ULL);
+    EXPECT_EQ(p3.operand_cache_hits, 0ULL);
+
+    ws_exp.RebindLeaves(leaves, ep1);
+    WickExecutionProfile p4{};
+    ws_exp.Execute(scr_exp.Span(), &p4);
+    EXPECT_EQ(p4.operand_cache_misses, 0ULL);
+    EXPECT_EQ(p4.operand_cache_hits, 1ULL);
+
+    for (std::size_t i = 0; i < h4; ++i) {
+      jp_buf.Span()[i] *= -1.5;
+    }
+    const std::array<std::uint64_t, 2> ep2{11ULL, 1ULL};
+    ws_exp.RebindLeaves(leaves, ep2);
+    WickExecutionProfile p5{};
+    ws_ref.Execute(scr_ref.Span());
+    ws_exp.Execute(scr_exp.Span(), &p5);
+    EXPECT_EQ(p5.operand_cache_misses, 1ULL);
+    for (std::size_t r = 0; r < 2; ++r) {
+      const auto a = ws_ref.Output(r), b = ws_exp.Output(r);
+      for (std::size_t idx = 0; idx < n * n * n * n; ++idx) {
+        EXPECT_NEAR(a.Read(a.LinearOffset(idx)), b.Read(b.LinearOffset(idx)),
+                    1e-12);
+      }
+    }
+  }
+
+  // 2. WickComputeOuterWorkers budget admission & concurrent private
+  //    workspaces via WickParallelForTasks.
+  {
+    const auto tight = WickComputeOuterWorkers(
+        12, 8, 0, 2UZ << 30, 5UZ << 30);  // only 2 fit < 4 -> 1x8
+    EXPECT_EQ(tight.outer_workers, 1);
+    EXPECT_EQ(tight.inner_threads, 8);
+
+    const auto wide = WickComputeOuterWorkers(12, 4, 0, 1UZ << 20, 16UZ << 20);
+    EXPECT_LE(wide.outer_workers * wide.inner_threads, 4);
+    EXPECT_GE(wide.outer_workers, 1);
+
+    constexpr std::size_t n = 4;
+    constexpr std::size_t n_tasks = 12;
+    const IndexSpace dom{.identity = 22, .extent = n};
+    const std::array doms2{dom, dom};
+    const std::array<std::size_t, 2> sh2{n, n};
+    const std::array<std::ptrdiff_t, 2> st2{as<std::ptrdiff_t>(n), 1};
+    auto b_buf = AllocateSolverBuffer<double>(alloc, n * n);
+    for (std::size_t i = 0; i < n * n; ++i) {
+      b_buf.Span()[i] = 0.1 * as<double>(i + 1);
+    }
+    auto a_all = AllocateSolverBuffer<double>(alloc, n_tasks * n * n);
+    for (std::size_t t = 0; t < n_tasks; ++t) {
+      for (std::size_t i = 0; i < n * n; ++i) {
+        a_all.Span()[t * n * n + i] =
+            0.05 * as<double>((t + 1) * (i + 3) % 19) - 0.3;
+      }
+    }
+    auto out_all = AllocateSolverBuffer<double>(alloc, n_tasks * n * n);
+
+    using WS = WickContractionWorkspace<double, TestMatMulWickData>;
+    WickParallelForTasks(
+        n_tasks, wide,
+        [&](int, int, EinsumExecutionPolicy inner_pol, auto&& next_task) {
+          std::optional<WS> ws;
+          Buffer<double> vals, scr;
+          while (const auto tidx = next_task()) {
+            const auto t = *tidx;
+            const std::array<WS::Binding, 2> leaves{
+                WS::Binding::Dense(
+                    NDArray<const double>(
+                        a_all.Span().subspan(t * n * n, n * n), sh2, st2),
+                    doms2),
+                WS::Binding::Dense(
+                    NDArray<const double>(b_buf.Span(), sh2, st2), doms2)};
+            if (!ws) {
+              vals = AllocateSolverBuffer<double>(alloc,
+                                                  WS::ValueElements(leaves));
+              ws.emplace(alloc, leaves, vals.Span(), 4UZ << 20, inner_pol);
+              scr = AllocateSolverBuffer<double>(alloc,
+                                                 ws->WorkspaceElements());
+            } else {
+              ws->RebindLeaves(leaves);
+            }
+            ws->Execute(scr.Span());
+            const auto out = ws->Output(0);
+            for (std::size_t idx = 0; idx < n * n; ++idx) {
+              out_all.Span()[t * n * n + idx] = out.Read(out.LinearOffset(idx));
+            }
+          }
+        });
+
+    for (std::size_t t = 0; t < n_tasks; ++t) {
+      for (std::size_t i = 0; i < n; ++i) {
+        for (std::size_t j = 0; j < n; ++j) {
+          double ref = 0.0;
+          for (std::size_t k = 0; k < n; ++k) {
+            ref += a_all.Span()[t * n * n + i * n + k] * b_buf.Span()[k * n + j];
+          }
+          EXPECT_NEAR(out_all.Span()[t * n * n + i * n + j], ref, 1e-12);
+        }
+      }
+    }
+  }
+
+  EXPECT_EQ(budget.Stats().live_bytes, 0);
+}
+
 }  // namespace autoqc

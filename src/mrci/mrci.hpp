@@ -510,6 +510,16 @@ MRCIResult<T> RunMRCI(const ICMOIntegrals<T>& ints_in,
       }
     };
 
+    using CoreData = std::conditional_t<kSpinor, ICSpinorMRCISDSigmaData,
+                                        ICScalarMRCISDSigmaData>;
+    using CoreMeta = std::conditional_t<kSpinor, ICSpinorMRCISDSigmaMeta,
+                                        ICScalarMRCISDSigmaMeta>;
+    using EeeeData = std::conditional_t<kSpinor, ICSpinorMRCISDEEEEData,
+                                        ICScalarMRCISDEEEEData>;
+    using EeeeMeta = std::conditional_t<kSpinor, ICSpinorMRCISDEEEEMeta,
+                                        ICScalarMRCISDEEEEMeta>;
+    ICMRProgramRunner<T, CoreData> core_runner;
+    ICMRProgramRunner<T, EeeeData> eeee_runner;
     for (std::size_t pair_id = my_rank; pair_id < n_pairs; pair_id += n_ranks) {
       const std::size_t bra_st = pair_id / n_m;
       const std::size_t ket_st = pair_id % n_m;
@@ -534,47 +544,33 @@ MRCIResult<T> RunMRCI(const ICMOIntegrals<T>& ints_in,
       }
 
       // CoreNoEEEE (all 11 spinor / 12 scalar channels)
-      auto run_core = [&]<class Data, class Meta>() {
-        ICMRExecuteProgram<T, Data>(
+      core_runner.Run(
+          ints, *rdm_ptr, amp_views, allocator, options.workspace_limit,
+          [&](const auto& ws) {
+            std::array<std::optional<NDArray<const T>>, kChannels> out_v{};
+            for (std::size_t ch = 0; ch < kChannels; ++ch) {
+              const auto slot = CoreMeta::kOutputIndex[ch];
+              if (slot != CoreMeta::kEmptyOutput) {
+                out_v[ch] = ws.Output(slot);
+              }
+            }
+            accumulate_ws(bra_st, out_v);
+          });
+
+      // EEEE particle-particle ladder (channels 0, 1, 3)
+      if (need_eeee) {
+        eeee_runner.Run(
             ints, *rdm_ptr, amp_views, allocator, options.workspace_limit,
             [&](const auto& ws) {
               std::array<std::optional<NDArray<const T>>, kChannels> out_v{};
-              for (std::size_t ch = 0; ch < kChannels; ++ch) {
-                const auto slot = Meta::kOutputIndex[ch];
-                if (slot != Meta::kEmptyOutput) {
+              for (std::size_t ch = 0; ch < 4; ++ch) {
+                const auto slot = EeeeMeta::kOutputIndex[ch];
+                if (slot != EeeeMeta::kEmptyOutput) {
                   out_v[ch] = ws.Output(slot);
                 }
               }
               accumulate_ws(bra_st, out_v);
             });
-      };
-      using Data = std::conditional_t<kSpinor, ICSpinorMRCISDSigmaData,
-                                      ICScalarMRCISDSigmaData>;
-      using Meta = std::conditional_t<kSpinor, ICSpinorMRCISDSigmaMeta,
-                                      ICScalarMRCISDSigmaMeta>;
-      run_core.template operator()<Data, Meta>();
-
-      // EEEE particle-particle ladder (channels 0, 1, 3)
-      if (need_eeee) {
-        auto run_eeee = [&]<class Data, class Meta>() {
-          ICMRExecuteProgram<T, Data>(
-              ints, *rdm_ptr, amp_views, allocator, options.workspace_limit,
-              [&](const auto& ws) {
-                std::array<std::optional<NDArray<const T>>, kChannels> out_v{};
-                for (std::size_t ch = 0; ch < 4; ++ch) {
-                  const auto slot = Meta::kOutputIndex[ch];
-                  if (slot != Meta::kEmptyOutput) {
-                    out_v[ch] = ws.Output(slot);
-                  }
-                }
-                accumulate_ws(bra_st, out_v);
-              });
-        };
-        using Data = std::conditional_t<kSpinor, ICSpinorMRCISDEEEEData,
-                                        ICScalarMRCISDEEEEData>;
-        using Meta = std::conditional_t<kSpinor, ICSpinorMRCISDEEEEMeta,
-                                        ICScalarMRCISDEEEEMeta>;
-        run_eeee.template operator()<Data, Meta>();
       }
     }
 

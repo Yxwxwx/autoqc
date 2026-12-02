@@ -2,12 +2,15 @@
 #define AUTOQC_WICK_PROGRAM_HPP
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <initializer_list>
 #include <limits>
 #include <memory_resource>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <type_traits>
@@ -97,21 +100,43 @@ class WickContractionWorkspace {
   WickContractionWorkspace(Allocator allocator, std::span<const Binding> inputs,
                            std::span<T> values, std::size_t workspace_limit,
                            EinsumExecutionPolicy execution = {})
+      : WickContractionWorkspace(allocator, inputs, values, workspace_limit,
+                                 WickExecutionPolicy{.einsum = execution}) {}
+  WickContractionWorkspace(Allocator allocator, std::span<const Binding> inputs,
+                           std::span<T> values, std::size_t workspace_limit,
+                           WickExecutionPolicy policy)
       : values_(values),
         retained_(Retained(WickContractionMode::kValue)),
         mode_(WickContractionMode::kValue),
-        metadata_(allocator, 64UZ * 1024) {
+        metadata_(allocator, 64UZ * 1024),
+        policy_(policy) {
     ArrayRequire(Data::kSlots > Data::kLeaves, ArrayErrorCode::kLayout);
-    packed_.emplace(metadata_.GetAllocator());
+    packed_.emplace(metadata_.GetAllocator(), allocator);
     packed_->bindings.resize(Data::kSlots);
     packed_->panels.resize(Data::steps.size());
-    Initialize(inputs, workspace_limit, execution);
+    Initialize(inputs, workspace_limit, policy.einsum);
   }
   WickContractionWorkspace(const WickContractionWorkspace&) = delete;
   WickContractionWorkspace& operator=(const WickContractionWorkspace&) = delete;
   ~WickContractionWorkspace() = default;
   std::size_t WorkspaceElements() const {
     return scratch_;
+  }
+  std::size_t OperandCacheBytes() const noexcept {
+    return packed_ ? packed_->expanded_bytes : 0UZ;
+  }
+  bool IsLeafExpanded(std::size_t leaf) const noexcept {
+    return packed_ && leaf < Data::kLeaves && packed_->expanded_leaf[leaf];
+  }
+  void MarkLeafModified(std::size_t leaf) noexcept {
+    if (packed_ && leaf < Data::kLeaves) {
+      packed_->expanded_valid[leaf] = false;
+    }
+  }
+  void MarkAllLeavesModified() noexcept {
+    if (packed_) {
+      packed_->expanded_valid.fill(false);
+    }
   }
   Input Slot(std::size_t slot) const {
     constexpr auto needed = DerivativeValues();
@@ -136,9 +161,16 @@ class WickContractionWorkspace {
   }
   // Rebind leaf buffers with identical layout/domains/conjugation so compiled
   // einsum plans, panel descriptors, and lookup maps are reused across calls.
-  void RebindLeaves(std::span<const Binding> inputs) {
+  // When `leaf_epochs` is empty, cached expanded leaves are unconditionally
+  // invalidated so same-address in-place mutations are never stale. When
+  // `leaf_epochs` is provided, a cached leaf is retained only if both its
+  // storage pointer/size and caller epoch match.
+  void RebindLeaves(std::span<const Binding> inputs,
+                    std::span<const std::uint64_t> leaf_epochs = {}) {
     ArrayRequire(packed_.has_value() && inputs.size() == Data::kLeaves,
                  ArrayErrorCode::kLayout);
+    ArrayRequire(leaf_epochs.empty() || leaf_epochs.size() == Data::kLeaves,
+                 ArrayErrorCode::kShape);
     for (std::size_t leaf = 0; leaf < Data::kLeaves; ++leaf) {
       ArrayRequire(inputs[leaf].SameLayout(packed_->bindings[leaf]),
                    ArrayErrorCode::kLayout);
@@ -147,11 +179,26 @@ class WickContractionWorkspace {
                                        source.data(), source.size_bytes()),
                    ArrayErrorCode::kAliasing);
       CheckExternalBacking(std::as_bytes(source));
+      const bool same_backing =
+          source.data() == packed_->bindings[leaf].Storage().data() &&
+          source.size() == packed_->bindings[leaf].Storage().size() &&
+          inputs[leaf].origin_ == packed_->bindings[leaf].origin_;
       packed_->bindings[leaf].RebindStorage(inputs[leaf]);
-      if (!packed_->bindings[leaf].IsPacked()) {
+      if (packed_->expanded_leaf[leaf]) {
+        const bool keep = !leaf_epochs.empty() && same_backing &&
+                          packed_->has_explicit_epochs &&
+                          leaf_epochs[leaf] == packed_->external_epochs[leaf];
+        if (!keep) {
+          packed_->expanded_valid[leaf] = false;
+        }
+        if (!leaf_epochs.empty()) {
+          packed_->external_epochs[leaf] = leaf_epochs[leaf];
+        }
+      } else if (!packed_->bindings[leaf].IsPacked()) {
         bound_[leaf] = packed_->bindings[leaf].DenseView();
       }
     }
+    packed_->has_explicit_epochs = !leaf_epochs.empty();
     for (std::size_t step = 0; step < Data::steps.size(); ++step) {
       if (packed_->panels[step]) {
         const auto& spec = Data::steps[step];
@@ -390,6 +437,16 @@ class WickContractionWorkspace {
                                 values_.size_bytes()) &&
             !metadata_.Overlaps(bytes),
         ArrayErrorCode::kAliasing);
+    if (packed_) {
+      for (std::size_t leaf = 0; leaf < Data::kLeaves; ++leaf) {
+        if (packed_->expanded_leaf[leaf]) {
+          const auto exp = packed_->expanded_buffers[leaf].Span();
+          ArrayRequire(!ArrayRangesOverlap(bytes.data(), bytes.size(),
+                                           exp.data(), exp.size_bytes()),
+                       ArrayErrorCode::kAliasing);
+        }
+      }
+    }
   }
 
  private:
@@ -468,6 +525,52 @@ class WickContractionWorkspace {
                              Strides(slot));
       }
     }
+    // Bounded cross-step dense expansion for repeatedly-read pair-packed
+    // leaves (never exceeds policy_.operand_cache_bytes; gracefully falls back
+    // to panels if the allocator budget rejects allocation).
+    if constexpr (std::is_same_v<Leaf, Binding>) {
+      if (policy_.operand_cache_bytes > 0) {
+        std::array<std::size_t, Data::kLeaves> leaf_uses{};
+        for (std::size_t step = 0; step < Data::steps.size(); ++step) {
+          const auto& spec = Data::steps[step];
+          if (spec.inputs[0] < Data::kLeaves) {
+            ++leaf_uses[spec.inputs[0]];
+          }
+          if (PortCount(step) == 2 && spec.inputs[1] < Data::kLeaves) {
+            ++leaf_uses[spec.inputs[1]];
+          }
+        }
+        std::size_t remaining = policy_.operand_cache_bytes;
+        for (std::size_t leaf = 0; leaf < Data::kLeaves; ++leaf) {
+          const auto& bnd = packed_->bindings[leaf];
+          if (!bnd.IsPacked() || leaf_uses[leaf] < policy_.min_expand_uses) {
+            continue;
+          }
+          const auto kind = bnd.PackingKind();
+          if (kind != WickPackingKind::kJointPairs &&
+              kind != WickPackingKind::kSplitPairs) {
+            continue;
+          }
+          const std::size_t dense_elems = ArrayProduct(bnd.shape());
+          if (dense_elems == 0 || dense_elems > remaining / sizeof(T)) {
+            continue;
+          }
+          const std::size_t dense_bytes = dense_elems * sizeof(T);
+          auto buf_res = Buffer<T>::CreateForOverwrite(packed_->leaf_allocator,
+                                                       dense_elems);
+          if (!buf_res) {
+            continue;
+          }
+          packed_->expanded_buffers[leaf] = std::move(buf_res.Value());
+          packed_->expanded_leaf[leaf] = true;
+          packed_->expanded_valid[leaf] = false;
+          packed_->expanded_bytes += dense_bytes;
+          remaining -= dense_bytes;
+          bound_[leaf].emplace(packed_->expanded_buffers[leaf].Span(),
+                               Shape(leaf), Strides(leaf));
+        }
+      }
+    }
     if (HasDerivatives()) {
       for (std::size_t slot = 0; slot < Data::kSlots; ++slot) {
         shadow_offsets_[slot] = shadow_count_;
@@ -500,8 +603,15 @@ class WickContractionWorkspace {
                          ArrayErrorCode::kShape);
           }
         };
+        const bool a_packed =
+            a.IsPacked() && !(spec.inputs[0] < Data::kLeaves &&
+                              packed_->expanded_leaf[spec.inputs[0]]);
+        const bool b_packed =
+            PortCount(step) == 2 && b.IsPacked() &&
+            !(spec.inputs[1] < Data::kLeaves &&
+              packed_->expanded_leaf[spec.inputs[1]]);
         const bool use_panels =
-            a.IsPacked() || (PortCount(step) == 2 && b.IsPacked()) ||
+            a_packed || b_packed ||
             (PortCount(step) == 2 &&
              WickContractionPanels<T, Data::kRank>::HasSharedContractedReduction(
                  spec, a, b));
@@ -881,6 +991,31 @@ class WickContractionWorkspace {
     if (profile) {
       profile->validate_seconds += val_timer.Elapsed().wall;
     }
+    if (packed_) {
+      const int expand_threads =
+          (policy_.einsum.threading == EinsumThreading::kSerial)
+              ? 1
+              : policy_.einsum.max_threads;
+      for (std::size_t leaf = 0; leaf < Data::kLeaves; ++leaf) {
+        if (!packed_->expanded_leaf[leaf]) {
+          continue;
+        }
+        if (packed_->expanded_valid[leaf]) {
+          if (profile) {
+            ++profile->operand_cache_hits;
+          }
+        } else {
+          const Timer<> t_exp;
+          packed_->bindings[leaf].ExpandToDenseInto(
+              packed_->expanded_buffers[leaf].Span(), expand_threads);
+          packed_->expanded_valid[leaf] = true;
+          if (profile) {
+            profile->expand_seconds += t_exp.Elapsed().wall;
+            ++profile->operand_cache_misses;
+          }
+        }
+      }
+    }
     // The private scalar has a real backing allocation and is not a leaf.
     state_ = WickContractionState::kUninitialized;
     values_[0] = T{1};
@@ -900,6 +1035,9 @@ class WickContractionWorkspace {
         }
       }
       ExecuteStep(step, scratch, profile);
+    }
+    if (packed_ && !packed_->has_explicit_epochs) {
+      packed_->expanded_valid.fill(false);
     }
     state_ = derivatives_only ? WickContractionState::kDerivativeReady
                               : WickContractionState::kReady;
@@ -1116,9 +1254,11 @@ class WickContractionWorkspace {
   const WickSampleLayout sample_layout_ = WickSampleLayout::kExcitation;
   mutable WickContractionState state_ = WickContractionState::kUninitialized;
   ArenaAllocator metadata_;
+  WickExecutionPolicy policy_{};
   struct PackedState {
-    explicit PackedState(Allocator allocator)
-        : resource(allocator),
+    PackedState(Allocator meta_allocator, Allocator leaf_alloc)
+        : resource(meta_allocator),
+          leaf_allocator(leaf_alloc),
           bindings(&resource),
           maps(&resource),
           panels(&resource) {}
@@ -1134,9 +1274,16 @@ class WickContractionWorkspace {
       }
     }
     PmrResource resource;
+    Allocator leaf_allocator;
     std::pmr::vector<Binding> bindings;
     std::pmr::vector<typename Binding::GroupMap> maps;
     std::pmr::vector<WickContractionPanels<T, Data::kRank>*> panels;
+    mutable std::array<Buffer<T>, Data::kLeaves> expanded_buffers{};
+    std::array<bool, Data::kLeaves> expanded_leaf{};
+    mutable std::array<bool, Data::kLeaves> expanded_valid{};
+    std::array<std::uint64_t, Data::kLeaves> external_epochs{};
+    std::size_t expanded_bytes = 0;
+    bool has_explicit_epochs = false;
   };
   std::optional<PackedState> packed_;
   std::array<std::optional<EinsumPlan<T>>, Data::steps.size()> plans_{};
@@ -1658,5 +1805,99 @@ class WickEquationPlan {
   std::pmr::vector<std::optional<EinsumPlan<T>>> plans_;
   std::size_t workspace_ = 0;
 };
+
+// Method-neutral outer/inner thread partitioning for independent contraction
+// tasks with explicit memory-budget admission and zero CPU oversubscription.
+struct WickTaskTeamPlan {
+  int outer_workers = 1;
+  int inner_threads = 1;
+};
+
+inline WickTaskTeamPlan WickComputeOuterWorkers(
+    std::size_t task_count, int max_threads, std::size_t max_concurrent_workers,
+    std::size_t per_worker_bytes, std::size_t available_budget_bytes) noexcept {
+  const int threads = std::max(1, max_threads);
+  if (task_count <= 1 || threads <= 1 || max_concurrent_workers == 1) {
+    return {1, threads};
+  }
+#ifdef _OPENMP
+  if (omp_get_level() > 0) {
+    return {1, 1};
+  }
+#else
+  return {1, threads};
+#endif
+  std::size_t cap = std::min<std::size_t>(task_count, as<std::size_t>(threads));
+  if (max_concurrent_workers > 0) {
+    cap = std::min(cap, max_concurrent_workers);
+  }
+  if (per_worker_bytes > 0) {
+    const std::size_t by_mem = available_budget_bytes / per_worker_bytes;
+    cap = std::min(cap, std::max<std::size_t>(1, by_mem));
+  }
+  // Avoid starving cores when tight memory caps outer concurrency below half
+  // the thread budget; prefer 1 outer worker with full inner parallelism.
+  if (cap < 2 ||
+      (threads >= 4 && cap < as<std::size_t>((threads + 1) / 2))) {
+    return {1, threads};
+  }
+  const int outer = as<int>(cap);
+  const int inner = std::max(1, threads / outer);
+  return {outer, inner};
+}
+
+// Execute `task_count` independent tasks across `plan.outer_workers` OpenMP
+// workers. `worker_body(int worker_id, int outer_workers, EinsumExecutionPolicy
+// inner_policy, auto&& next_task)` lets each worker construct private reusable
+// workspaces once and dynamically claim task indices via `next_task()`.
+template <class WorkerBody>
+void WickParallelForTasks(std::size_t task_count, WickTaskTeamPlan plan,
+                          WorkerBody&& worker_body) {
+  if (task_count == 0) {
+    return;
+  }
+  const int outer = std::max(1, plan.outer_workers);
+  const int inner = std::max(1, plan.inner_threads);
+  const EinsumExecutionPolicy inner_policy{
+      inner, inner > 1 ? EinsumThreading::kAuto : EinsumThreading::kSerial};
+  std::atomic<std::size_t> cursor{0};
+  auto next_task = [&]() -> std::optional<std::size_t> {
+    const auto idx = cursor.fetch_add(1, std::memory_order_relaxed);
+    if (idx >= task_count) {
+      return std::nullopt;
+    }
+    return idx;
+  };
+  if (outer <= 1) {
+    worker_body(0, 1, inner_policy, next_task);
+    return;
+  }
+  std::mutex err_mu;
+  std::exception_ptr first_err;
+#ifdef _OPENMP
+#pragma omp parallel num_threads(outer)
+#endif
+  {
+#ifdef _OPENMP
+    const int tid = omp_get_thread_num();
+    const int nteams = omp_get_num_threads();
+#else
+    const int tid = 0;
+    const int nteams = 1;
+#endif
+    try {
+      worker_body(tid, nteams, inner_policy, next_task);
+    } catch (...) {
+      const std::lock_guard guard(err_mu);
+      if (!first_err) {
+        first_err = std::current_exception();
+      }
+    }
+  }
+  if (first_err) {
+    std::rethrow_exception(first_err);
+  }
+}
+
 }  // namespace autoqc
 #endif
