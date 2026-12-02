@@ -133,6 +133,33 @@ class WickContractionWorkspace {
   void Execute(std::span<T> scratch) const {
     ExecuteValues<false>(scratch);
   }
+  // Rebind leaf buffers with identical layout/domains/conjugation so compiled
+  // einsum plans, panel descriptors, and lookup maps are reused across calls.
+  void RebindLeaves(std::span<const Binding> inputs) {
+    ArrayRequire(packed_.has_value() && inputs.size() == Data::kLeaves,
+                 ArrayErrorCode::kLayout);
+    for (std::size_t leaf = 0; leaf < Data::kLeaves; ++leaf) {
+      ArrayRequire(inputs[leaf].SameLayout(packed_->bindings[leaf]),
+                   ArrayErrorCode::kLayout);
+      const auto source = inputs[leaf].Storage();
+      ArrayRequire(!ArrayRangesOverlap(values_.data(), values_.size_bytes(),
+                                       source.data(), source.size_bytes()),
+                   ArrayErrorCode::kAliasing);
+      CheckExternalBacking(std::as_bytes(source));
+      packed_->bindings[leaf].RebindStorage(inputs[leaf]);
+      if (!packed_->bindings[leaf].IsPacked()) {
+        bound_[leaf] = packed_->bindings[leaf].DenseView();
+      }
+    }
+    for (std::size_t step = 0; step < Data::steps.size(); ++step) {
+      if (packed_->panels[step]) {
+        const auto& spec = Data::steps[step];
+        packed_->panels[step]->Rebind(packed_->bindings[spec.inputs[0]],
+                                      packed_->bindings[spec.inputs[1]]);
+      }
+    }
+    state_ = WickContractionState::kUninitialized;
+  }
   // Refresh binary operands only; uncomputed primal outputs become unavailable.
   void ExecuteDerivativeValues(std::span<T> scratch) const {
     ArrayRequire(HasDerivatives(), ArrayErrorCode::kLayout);
