@@ -116,6 +116,7 @@ struct NEVPT2Options {
   std::size_t state_index = 0;  // Target state for single-state SC/FIC
   bool semicanonicalize = true;
   bool use_symmetry = true;
+  ICTimeReversalPolicy time_reversal = ICTimeReversalPolicy::kAuto;
   std::size_t extra_frozen = 0;
   GtoBackend integral_backend = kGtoBackend;
   std::size_t workspace_limit = 512UZ * 1024 * 1024;
@@ -137,7 +138,8 @@ struct NEVPT2Options {
                      qd_type <= QDType::kBloch &&
                      sc_basis <= SCContractionBasis::kSpatialGrouped &&
                      rdm_layout <= RDMLayoutPolicy::kPacked &&
-                     storage <= NEVPT2Storage::kOutOfCore,
+                     storage <= NEVPT2Storage::kOutOfCore &&
+                     time_reversal <= ICTimeReversalPolicy::kForce,
                  ArrayErrorCode::kLayout);
     NEVPT2ResolvedMode res{};
     if (variant.has_value()) {
@@ -660,6 +662,7 @@ NEVPT2Result<T> RunSCOrQDSCNEVPT2(const ICMOIntegrals<T>& ints_in,
   prep_flags.max_rdm_rank = 4;
   prep_flags.rdm_layout = rdm_layout;
   prep_flags.use_symmetry_blocking = options.use_symmetry;
+  prep_flags.time_reversal = options.time_reversal;
   const auto bundle =
       ICPrepareBundle<T>(ints_in, ref, prep_flags, no_eps, no_eps, allocator,
                          context, options.workspace_limit);
@@ -2530,6 +2533,48 @@ NEVPT2Result<T> RunFICOrMSFICNEVPT2OutOfCore(
         }
       }
 
+      bool ooc_tr_rdm = false;
+      bool ooc_tr_ops = false;
+      ICTimeReversalAudit<T> ooc_tr_audit;
+      if constexpr (kSpinor) {
+        if (options.time_reversal != ICTimeReversalPolicy::kOff) {
+          ooc_tr_audit = ICAuditTimeReversal<T>(ints, ref, allocator);
+          const bool layout_ok =
+              (plan.rdm_layout == ICRDMStorageLayout::kFullPacked);
+          const bool ops_ok = ooc_tr_audit.derived_operator_valid && layout_ok;
+          const bool rdm_ok = ooc_tr_audit.rdm_pairing_valid && layout_ok;
+          if (options.time_reversal == ICTimeReversalPolicy::kForce) {
+            ArrayRequire(ops_ok, ArrayErrorCode::kLayout);
+            ooc_tr_rdm = true;
+            ooc_tr_ops = true;
+          } else if (options.time_reversal == ICTimeReversalPolicy::kRdmOnly) {
+            ooc_tr_rdm = rdm_ok;
+            ooc_tr_ops = false;
+          } else if (ops_ok) {
+            ooc_tr_rdm = true;
+            ooc_tr_ops = true;
+          } else if (rdm_ok && ooc_tr_audit.hamiltonian_tr_valid) {
+            ooc_tr_rdm = true;
+            ooc_tr_ops = false;
+          }
+        }
+      }
+      std::array<Buffer<std::size_t>, kClasses> ooc_op_partner{};
+      std::array<Buffer<T>, kClasses> ooc_op_phase{};
+      if constexpr (kSpinor) {
+        if (ooc_tr_ops) {
+          for (std::size_t c = 0; c < kClasses; ++c) {
+            ooc_op_partner[c] =
+                AllocateSolverBuffer<std::size_t>(allocator, d_act[c]);
+            ooc_op_phase[c] = AllocateSolverBuffer<T>(allocator, d_act[c]);
+            ICActiveOperatorKramersMapInto<T>(
+                c, na, ref.active_kramers_partners.Span(),
+                ref.active_kramers_phases.Span(), ooc_op_partner[c].Span(),
+                ooc_op_phase[c].Span());
+          }
+        }
+      }
+
       {
         ICMRProgramRunner<T, MetricData> metric_runner;
         ICMRProgramRunner<T, DyallData> dyall_runner;
@@ -2541,9 +2586,41 @@ NEVPT2Result<T> RunFICOrMSFICNEVPT2OutOfCore(
         const WickExecutionPolicy ooc_wpol{
             .einsum = {DefaultThreadLimit(), EinsumThreading::kAuto}};
 
+        auto write_tr_tile = [&](std::size_t c, bool is_dyall, std::size_t sb,
+                                 std::size_t sk, std::size_t db, std::size_t dk,
+                                 NDArray<const T, 2> src_tile, bool write_adj) {
+          const auto d = d_act[c];
+          if (d == 0) {
+            return;
+          }
+          auto tr_buf = AllocateSolverBuffer<T>(allocator, d * d);
+          std::ranges::fill(tr_buf.Span(), T{});
+          const T eta_bk = ooc_tr_audit.state_phase.Data()[sb] *
+                           ArrayConjugate(ooc_tr_audit.state_phase.Data()[sk]);
+          const auto* op_p = ooc_op_partner[c].Data();
+          const auto* op_ph = ooc_op_phase[c].Data();
+          const auto* sdata = src_tile.Storage().data() + src_tile.Origin();
+          auto* ddata = tr_buf.Data();
+          for (std::size_t mu = 0; mu < d; ++mu) {
+            const auto bmu = op_p[mu];
+            const T w_mu = eta_bk * op_ph[mu];
+            const auto* srow = sdata + mu * d;
+            auto* drow = ddata + bmu * d;
+            for (std::size_t nu = 0; nu < d; ++nu) {
+              drow[op_p[nu]] =
+                  w_mu * ArrayConjugate(op_ph[nu]) * ArrayConjugate(srow[nu]);
+            }
+          }
+          write_tile(c, is_dyall, db, dk,
+                     NDArray<const T, 2>(tr_buf.Span(), {d, d}), write_adj);
+        };
+
         auto run_pair = [&](std::size_t b, std::size_t k,
                             const ICReferenceRDM<T>& rdm, bool rdm_adj,
-                            bool do_metric, bool do_dyall, bool do_rhs) {
+                            bool do_metric, bool do_dyall, bool do_rhs,
+                            bool emit_tr_metric = false,
+                            bool emit_tr_dyall = false, std::size_t pb = 0,
+                            std::size_t pk = 0) {
           const std::uint8_t bra_ir =
               ooc_use_sym ? ref.state_irreps.Data()[b] : std::uint8_t{0};
           const std::uint8_t ket_ir =
@@ -2571,6 +2648,10 @@ NEVPT2Result<T> RunFICOrMSFICNEVPT2OutOfCore(
                                     : std::span<const std::uint8_t>{},
                         bra_ir, ket_ir);
                     write_tile(c, false, b, k, mat.AsConst(), true);
+                    if (emit_tr_metric) {
+                      write_tr_tile(c, false, b, k, pb, pk, mat.AsConst(),
+                                    true);
+                    }
                   }
                   res.profile.assemble_seconds += t_asm.Elapsed().wall;
                 },
@@ -2598,6 +2679,10 @@ NEVPT2Result<T> RunFICOrMSFICNEVPT2OutOfCore(
                                     : std::span<const std::uint8_t>{},
                         bra_ir, ket_ir);
                     write_tile(c, true, b, k, mat.AsConst(), false);
+                    if (emit_tr_dyall) {
+                      write_tr_tile(c, true, b, k, pb, pk, mat.AsConst(),
+                                    false);
+                    }
                   }
                   res.profile.assemble_seconds += t_asm.Elapsed().wall;
                 },
@@ -2649,16 +2734,28 @@ NEVPT2Result<T> RunFICOrMSFICNEVPT2OutOfCore(
           }
         };
 
-        for (std::size_t b = 0; b < n_m; ++b) {
-          for (std::size_t k = b; k < n_m; ++k) {
-            const Timer<> t_rdm;
-            const auto rdm =
-                ref.ComputeRDM(b, k, 4, allocator, nullptr, plan.rdm_layout,
-                               ooc_sym_ptr, ooc_active_ir);
-            res.profile.rdm_seconds += t_rdm.Elapsed().wall;
-            ++res.profile.rdm_generation_count;
-            res.profile.rdm_peak_bytes =
-                std::max(res.profile.rdm_peak_bytes, rdm.PayloadBytes());
+        std::pmr::vector<std::pair<std::size_t, std::size_t>> ooc_pairs(&pmr);
+        if (ooc_tr_rdm) {
+          ooc_pairs = ICEnumerateKramersPairOrbits(
+              n_m, ooc_tr_audit.state_partner.Span(), &pmr);
+        } else {
+          for (std::size_t b = 0; b < n_m; ++b) {
+            for (std::size_t k = b; k < n_m; ++k) {
+              ooc_pairs.emplace_back(b, k);
+            }
+          }
+        }
+
+        for (const auto& [b, k] : ooc_pairs) {
+          const Timer<> t_rdm;
+          const auto rdm =
+              ref.ComputeRDM(b, k, 4, allocator, nullptr, plan.rdm_layout,
+                             ooc_sym_ptr, ooc_active_ir);
+          res.profile.rdm_seconds += t_rdm.Elapsed().wall;
+          ++res.profile.rdm_generation_count;
+          res.profile.rdm_peak_bytes =
+              std::max(res.profile.rdm_peak_bytes, rdm.PayloadBytes());
+          if (!ooc_tr_rdm) {
             run_pair(b, k, rdm, false, true, true, true);
             if (b != k) {
               if (rdm.SupportsZeroCopyAdjoint()) {
@@ -2668,6 +2765,56 @@ NEVPT2Result<T> RunFICOrMSFICNEVPT2OutOfCore(
                 const auto rdm_adj = rdm.MakeAdjoint(allocator);
                 res.profile.rdm_adjoint_seconds += t_adj.Elapsed().wall;
                 run_pair(k, b, rdm_adj, false, false, true, true);
+              }
+            }
+            continue;
+          }
+          if constexpr (kSpinor) {
+            const auto pb = ooc_tr_audit.state_partner.Data()[b];
+            const auto pk = ooc_tr_audit.state_partner.Data()[k];
+            const bool same_as_fwd = (pb == b && pk == k);
+            const bool same_as_rev = (b != k && pb == k && pk == b);
+            if (ooc_tr_ops) {
+              run_pair(b, k, rdm, false, true, true, true,
+                       !same_as_fwd && !same_as_rev, !same_as_fwd, pb, pk);
+              if (same_as_rev) {
+                run_pair(k, b, rdm, true, false, false, true);
+              } else {
+                if (b != k) {
+                  run_pair(k, b, rdm, true, false, true, true, false,
+                           !same_as_fwd, pk, pb);
+                }
+                if (!same_as_fwd) {
+                  const Timer<> t_tr;
+                  const auto rdm_tr = ICTransformRDMTimeReversal<T>(
+                      rdm, ref.active_kramers_partners.Span(),
+                      ref.active_kramers_phases.Span(),
+                      ooc_tr_audit.state_phase.Data()[b],
+                      ooc_tr_audit.state_phase.Data()[k], 3, allocator);
+                  res.profile.rdm_adjoint_seconds += t_tr.Elapsed().wall;
+                  run_pair(pb, pk, rdm_tr, false, false, false, true);
+                  if (pb != pk) {
+                    run_pair(pk, pb, rdm_tr, true, false, false, true);
+                  }
+                }
+              }
+            } else {
+              run_pair(b, k, rdm, false, true, true, true);
+              if (b != k) {
+                run_pair(k, b, rdm, true, false, true, true);
+              }
+              if (!same_as_fwd && !same_as_rev) {
+                const Timer<> t_tr;
+                const auto rdm_tr = ICTransformRDMTimeReversal<T>(
+                    rdm, ref.active_kramers_partners.Span(),
+                    ref.active_kramers_phases.Span(),
+                    ooc_tr_audit.state_phase.Data()[b],
+                    ooc_tr_audit.state_phase.Data()[k], 4, allocator);
+                res.profile.rdm_adjoint_seconds += t_tr.Elapsed().wall;
+                run_pair(pb, pk, rdm_tr, false, true, true, true);
+                if (pb != pk) {
+                  run_pair(pk, pb, rdm_tr, true, false, true, true);
+                }
               }
             }
           }
@@ -3719,6 +3866,7 @@ NEVPT2Result<T> RunFICOrMSFICNEVPT2(
   prep_flags.rdm_layout = plan.rdm_layout;
   prep_flags.max_pair_workers = options.max_pair_workers;
   prep_flags.use_symmetry_blocking = options.use_symmetry;
+  prep_flags.time_reversal = options.time_reversal;
   if (plan.effective_budget_bytes < (1UZ << 40)) {
     const std::size_t usable = (plan.effective_budget_bytes * 85) / 100;
     const std::size_t avail = (usable > plan.resident_bundle_bytes)
@@ -3876,6 +4024,7 @@ class NEVPT2 {
     flags.need_rhs = true;
     flags.max_rdm_rank = 4;
     flags.use_symmetry_blocking = options.use_symmetry;
+    flags.time_reversal = options.time_reversal;
     auto bundle =
         ICPrepareBundle<T>(ints, full_ref, flags, eps_i.Span(), eps_e.Span(),
                            allocator, &context, options.workspace_limit);

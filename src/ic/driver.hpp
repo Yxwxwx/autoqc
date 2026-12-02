@@ -583,6 +583,166 @@ void ICActiveOperatorIrrepsInto(std::size_t cls,
   }
 }
 
+// Compute the exact Kramers time-reversal map on the active basis operators of
+// spinor class `cls`:
+//   Theta * O_mu * Theta^{-1} = phase_out[mu] * O_{partner_out[mu]},
+// matching ICForEachActiveIndex<T> ordering.
+template <LapackScalar T>
+void ICActiveOperatorKramersMapInto(std::size_t cls, std::size_t na,
+                                    std::span<const std::size_t> orb_partner,
+                                    std::span<const T> kappa,
+                                    std::span<std::size_t> partner_out,
+                                    std::span<T> phase_out) {
+  constexpr bool kSpinor = !std::same_as<T, double>;
+  const auto d = ICClassActiveDim<T>(cls, na);
+  ArrayRequire(kSpinor && orb_partner.size() == na && kappa.size() == na &&
+                   partner_out.size() == d && phase_out.size() == d,
+               ArrayErrorCode::kShape);
+  if constexpr (kSpinor) {
+    auto lex2 = [na](std::size_t x, std::size_t y) -> std::size_t {
+      return x * (2 * na - 1 - x) / 2 + (y - x - 1);
+    };
+    const auto c2 = WickCombinationCount(na, 2);
+    std::size_t mu = 0;
+    switch (as<ICSector>(cls)) {
+      case ICSector::kCCVV:
+        partner_out[0] = 0;
+        phase_out[0] = T{1};
+        mu = 1;
+        break;
+      case ICSector::kCAVV:
+        for (std::size_t a = 0; a < na; ++a, ++mu) {
+          partner_out[mu] = orb_partner[a];
+          phase_out[mu] = ArrayConjugate(kappa[a]);
+        }
+        break;
+      case ICSector::kCCAV:
+        for (std::size_t a = 0; a < na; ++a, ++mu) {
+          partner_out[mu] = orb_partner[a];
+          phase_out[mu] = kappa[a];
+        }
+        break;
+      case ICSector::kAAVV:
+        for (std::size_t a = 0; a < na; ++a) {
+          for (std::size_t b = a + 1; b < na; ++b, ++mu) {
+            const auto ba = orb_partner[a], bb = orb_partner[b];
+            const T ph = ArrayConjugate(kappa[a]) * ArrayConjugate(kappa[b]);
+            if (ba < bb) {
+              partner_out[mu] = lex2(ba, bb);
+              phase_out[mu] = ph;
+            } else {
+              partner_out[mu] = lex2(bb, ba);
+              phase_out[mu] = -ph;
+            }
+          }
+        }
+        break;
+      case ICSector::kCCAA:
+        for (std::size_t a = 0; a < na; ++a) {
+          for (std::size_t b = a + 1; b < na; ++b, ++mu) {
+            const auto ba = orb_partner[a], bb = orb_partner[b];
+            const T ph = kappa[a] * kappa[b];
+            if (ba < bb) {
+              partner_out[mu] = lex2(ba, bb);
+              phase_out[mu] = ph;
+            } else {
+              partner_out[mu] = lex2(bb, ba);
+              phase_out[mu] = -ph;
+            }
+          }
+        }
+        break;
+      case ICSector::kCAAV:
+        partner_out[mu] = 0;
+        phase_out[mu] = T{1};
+        ++mu;
+        for (std::size_t a = 0; a < na; ++a) {
+          for (std::size_t b = 0; b < na; ++b, ++mu) {
+            partner_out[mu] = 1 + orb_partner[a] * na + orb_partner[b];
+            phase_out[mu] = kappa[a] * ArrayConjugate(kappa[b]);
+          }
+        }
+        break;
+      case ICSector::kAAAV:
+        for (std::size_t a = 0; a < na; ++a, ++mu) {
+          partner_out[mu] = orb_partner[a];
+          phase_out[mu] = ArrayConjugate(kappa[a]);
+        }
+        for (std::size_t a = 0; a < na; ++a) {
+          const auto ba = orb_partner[a];
+          for (std::size_t b = 0; b < na; ++b) {
+            const auto bb = orb_partner[b];
+            for (std::size_t c = b + 1; c < na; ++c, ++mu) {
+              const auto bc = orb_partner[c];
+              const T ph =
+                  kappa[a] * ArrayConjugate(kappa[b]) * ArrayConjugate(kappa[c]);
+              if (bb < bc) {
+                partner_out[mu] = na + ba * c2 + lex2(bb, bc);
+                phase_out[mu] = ph;
+              } else {
+                partner_out[mu] = na + ba * c2 + lex2(bc, bb);
+                phase_out[mu] = -ph;
+              }
+            }
+          }
+        }
+        break;
+      case ICSector::kCAAA:
+        for (std::size_t a = 0; a < na; ++a, ++mu) {
+          partner_out[mu] = orb_partner[a];
+          phase_out[mu] = kappa[a];
+        }
+        for (std::size_t a = 0; a < na; ++a) {
+          const auto ba = orb_partner[a];
+          for (std::size_t b = a + 1; b < na; ++b) {
+            const auto bb = orb_partner[b];
+            const bool swap_ab = ba > bb;
+            const auto lo = swap_ab ? bb : ba;
+            const auto hi = swap_ab ? ba : bb;
+            const auto ab_idx = lex2(lo, hi);
+            const T ph_ab = swap_ab ? -(kappa[a] * kappa[b]) : (kappa[a] * kappa[b]);
+            for (std::size_t c = 0; c < na; ++c, ++mu) {
+              partner_out[mu] = na + ab_idx * na + orb_partner[c];
+              phase_out[mu] = ph_ab * ArrayConjugate(kappa[c]);
+            }
+          }
+        }
+        break;
+      default:
+        break;
+    }
+    ArrayRequire(mu == d, ArrayErrorCode::kShape);
+  }
+}
+
+// Enumerate unique upper-triangular (b <= k) orbit representatives under
+// (adjoint, time-reversal), ordered with off-diagonal orbits first for load
+// balancing.
+inline std::pmr::vector<std::pair<std::size_t, std::size_t>>
+ICEnumerateKramersPairOrbits(std::size_t n_model,
+                             std::span<const std::size_t> state_partner,
+                             std::pmr::memory_resource* resource) {
+  ArrayRequire(state_partner.size() == n_model, ArrayErrorCode::kShape);
+  std::pmr::vector<std::pair<std::size_t, std::size_t>> offdiag(resource),
+      diag(resource);
+  for (std::size_t b = 0; b < n_model; ++b) {
+    for (std::size_t k = b; k < n_model; ++k) {
+      const auto pb = state_partner[b], pk = state_partner[k];
+      const auto lo = std::min(pb, pk);
+      const auto hi = std::max(pb, pk);
+      if (b < lo || (b == lo && k <= hi)) {
+        if (b == k) {
+          diag.emplace_back(b, k);
+        } else {
+          offdiag.emplace_back(b, k);
+        }
+      }
+    }
+  }
+  offdiag.insert(offdiag.end(), diag.begin(), diag.end());
+  return offdiag;
+}
+
 // Compute the exact Abelian character irrep of the non-active (inactive +
 // external) excitation operator O_ext(tup) for class `cls`.
 template <LapackScalar T>
@@ -1629,6 +1789,8 @@ struct ICPrepareFlags {
   // Enable Abelian point-group / double-group symmetry block lowering in RDM,
   // Wick execution, and active-block assembly.
   bool use_symmetry_blocking = true;
+  // Audited relativistic Kramers / time-reversal covariance policy.
+  ICTimeReversalPolicy time_reversal = ICTimeReversalPolicy::kAuto;
 };
 
 struct ICPrepareProfile {
@@ -1645,6 +1807,8 @@ struct ICPrepareProfile {
   std::size_t rdm_calls = 0;
   std::size_t rdm_peak_bytes = 0;
   std::size_t pair_workers_used = 1;
+  bool tr_rdm_dedup_used = false;
+  bool tr_operator_reuse_used = false;
 };
 
 template <LapackScalar T>
@@ -1848,9 +2012,153 @@ ICPreparedBundle<T> ICPrepareBundle(
     const auto rdm_layout = flags.rdm_layout.value_or(
         kSpinor ? ICRDMStorageLayout::kFullPacked : ICRDMStorageLayout::kDense);
 
-    // Build load-balanced (b <= k) pair list (off-diagonal ~2x work first, then
-    // diagonal ~1x work) and distribute owner-locally across MPI ranks so each
-    // unique (b, k) 4-RDM and Wick contraction is executed by exactly one rank!
+    bool use_tr_rdm = false;
+    bool use_tr_ops = false;
+    ICTimeReversalAudit<T> tr_audit;
+    if constexpr (kSpinor) {
+      if (flags.time_reversal != ICTimeReversalPolicy::kOff) {
+        tr_audit = ICAuditTimeReversal<T>(ints, ref, allocator);
+        const bool rdm_layout_ok =
+            (rdm_layout == ICRDMStorageLayout::kFullPacked);
+        const bool ops_ok =
+            tr_audit.derived_operator_valid &&
+            (!flags.need_rhs || rdm_layout_ok);
+        const bool rdm_only_ok = tr_audit.rdm_pairing_valid && rdm_layout_ok;
+        if (flags.time_reversal == ICTimeReversalPolicy::kForce) {
+          ArrayRequire(ops_ok, ArrayErrorCode::kLayout);
+          use_tr_rdm = true;
+          use_tr_ops = true;
+        } else if (flags.time_reversal == ICTimeReversalPolicy::kRdmOnly) {
+          use_tr_rdm = rdm_only_ok;
+          use_tr_ops = false;
+        } else {
+          if (ops_ok) {
+            use_tr_rdm = true;
+            use_tr_ops = true;
+          } else if (rdm_only_ok && tr_audit.hamiltonian_tr_valid) {
+            use_tr_rdm = true;
+            use_tr_ops = false;
+          }
+        }
+      }
+    }
+    bundle.profile.tr_rdm_dedup_used = use_tr_rdm;
+    bundle.profile.tr_operator_reuse_used = use_tr_ops;
+
+    std::array<Buffer<std::size_t>, kClasses> class_op_partner{};
+    std::array<Buffer<T>, kClasses> class_op_phase{};
+    if constexpr (kSpinor) {
+      if (use_tr_ops) {
+        for (std::size_t c = 0; c < kClasses; ++c) {
+          const auto d = bundle.classes[c].d_act;
+          class_op_partner[c] =
+              AllocateSolverBuffer<std::size_t>(allocator, d);
+          class_op_phase[c] = AllocateSolverBuffer<T>(allocator, d);
+          ICActiveOperatorKramersMapInto<T>(
+              c, na, ref.active_kramers_partners.Span(),
+              ref.active_kramers_phases.Span(), class_op_partner[c].Span(),
+              class_op_phase[c].Span());
+        }
+      }
+    }
+
+    auto transform_tile_tr = [&](Buffer<T>& big, std::size_t c, std::size_t d,
+                                 std::size_t sb, std::size_t sk, std::size_t db,
+                                 std::size_t dk, bool diag_store,
+                                 bool mirror_adj) {
+      if (d == 0) {
+        return;
+      }
+      const T eta_bk = tr_audit.state_phase.Data()[sb] *
+                       ArrayConjugate(tr_audit.state_phase.Data()[sk]);
+      const auto* op_p = class_op_partner[c].Data();
+      const auto* op_ph = class_op_phase[c].Data();
+      auto* data = big.Span().data();
+      if (diag_store) {
+        const auto* src_p = data + sb * d * d;
+        auto* dst_p = data + db * d * d;
+        if (use_sym) {
+          const auto op_ir = class_op_irreps[c].Span();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (d >= 128)
+#endif
+          for (std::size_t mu = 0; mu < d; ++mu) {
+            const auto need = op_ir[mu];
+            const auto bmu = op_p[mu];
+            const T w_mu = eta_bk * op_ph[mu];
+            const auto* srow = src_p + mu * d;
+            auto* drow = dst_p + bmu * d;
+            for (std::size_t nu = 0; nu < d; ++nu) {
+              if (op_ir[nu] == need) {
+                drow[op_p[nu]] = w_mu * ArrayConjugate(op_ph[nu]) *
+                                 ArrayConjugate(srow[nu]);
+              }
+            }
+          }
+        } else {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (d >= 128)
+#endif
+          for (std::size_t mu = 0; mu < d; ++mu) {
+            const auto bmu = op_p[mu];
+            const T w_mu = eta_bk * op_ph[mu];
+            const auto* srow = src_p + mu * d;
+            auto* drow = dst_p + bmu * d;
+            for (std::size_t nu = 0; nu < d; ++nu) {
+              drow[op_p[nu]] = w_mu * ArrayConjugate(op_ph[nu]) *
+                               ArrayConjugate(srow[nu]);
+            }
+          }
+        }
+        return;
+      }
+      const auto md = n_m * d;
+      const auto sb_off = sb * d, sk_off = sk * d;
+      const auto db_off = db * d, dk_off = dk * d;
+      if (use_sym) {
+        const auto op_ir = class_op_irreps[c].Span();
+        const auto shift = bundle.symmetry.Multiply(
+            bundle.state_irreps.Data()[sb],
+            bundle.symmetry.Dual(bundle.state_irreps.Data()[sk]));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (d >= 128)
+#endif
+        for (std::size_t mu = 0; mu < d; ++mu) {
+          const auto need = bundle.symmetry.Multiply(op_ir[mu], shift);
+          const auto bmu = op_p[mu];
+          const T w_mu = eta_bk * op_ph[mu];
+          const auto* srow = data + (sb_off + mu) * md + sk_off;
+          auto* drow = data + (db_off + bmu) * md + dk_off;
+          for (std::size_t nu = 0; nu < d; ++nu) {
+            if (op_ir[nu] == need) {
+              drow[op_p[nu]] =
+                  w_mu * ArrayConjugate(op_ph[nu]) * ArrayConjugate(srow[nu]);
+            }
+          }
+        }
+      } else {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (d >= 128)
+#endif
+        for (std::size_t mu = 0; mu < d; ++mu) {
+          const auto bmu = op_p[mu];
+          const T w_mu = eta_bk * op_ph[mu];
+          const auto* srow = data + (sb_off + mu) * md + sk_off;
+          auto* drow = data + (db_off + bmu) * md + dk_off;
+          for (std::size_t nu = 0; nu < d; ++nu) {
+            drow[op_p[nu]] =
+                w_mu * ArrayConjugate(op_ph[nu]) * ArrayConjugate(srow[nu]);
+          }
+        }
+      }
+      if (mirror_adj && db != dk) {
+        mirror_tile_adjoint(big, c, d, db, dk);
+      }
+    };
+
+    // Build load-balanced (b <= k) pair/orbit list (off-diagonal first, then
+    // diagonal) and distribute owner-locally across MPI ranks so each unique
+    // orbit is executed by exactly one rank!
     const std::size_t n_ranks = (context && context->Size() > 1)
                                     ? as<std::size_t>(context->Size())
                                     : 1UZ;
@@ -1858,14 +2166,19 @@ ICPreparedBundle<T> ICPrepareBundle(
                                     ? as<std::size_t>(context->Rank())
                                     : 0UZ;
     std::pmr::vector<std::pair<std::size_t, std::size_t>> pairs(&pmr);
-    pairs.reserve(n_m * (n_m + 1) / 2);
-    for (std::size_t b = 0; b < n_m; ++b) {
-      for (std::size_t k = b + 1; k < n_m; ++k) {
-        pairs.emplace_back(b, k);
+    if (use_tr_rdm) {
+      pairs = ICEnumerateKramersPairOrbits(n_m, tr_audit.state_partner.Span(),
+                                           &pmr);
+    } else {
+      pairs.reserve(n_m * (n_m + 1) / 2);
+      for (std::size_t b = 0; b < n_m; ++b) {
+        for (std::size_t k = b + 1; k < n_m; ++k) {
+          pairs.emplace_back(b, k);
+        }
       }
-    }
-    for (std::size_t b = 0; b < n_m; ++b) {
-      pairs.emplace_back(b, b);
+      for (std::size_t b = 0; b < n_m; ++b) {
+        pairs.emplace_back(b, b);
+      }
     }
     std::pmr::vector<std::pair<std::size_t, std::size_t>> local_pairs(&pmr);
     local_pairs.reserve((pairs.size() + n_ranks - 1) / n_ranks);
@@ -2136,20 +2449,136 @@ ICPreparedBundle<T> ICPrepareBundle(
             const auto ep = ++rdm_epoch;
             run_pair_active(b, k, rdm, false, flags.need_metric, pair_dyall,
                             flags.need_active_fock, flags.need_rhs, ep);
-            if (b != k && ((flags.need_dyall && !flags.dyall_diagonal_only) ||
-                           flags.need_rhs)) {
-              if (flags.zero_copy_adjoint && rdm.SupportsZeroCopyAdjoint()) {
-                run_pair_active(k, b, rdm, true, false,
-                                flags.need_dyall && !flags.dyall_diagonal_only,
-                                false, flags.need_rhs, ep);
+
+            if (!use_tr_rdm) {
+              if (b != k &&
+                  ((flags.need_dyall && !flags.dyall_diagonal_only) ||
+                   flags.need_rhs)) {
+                if (flags.zero_copy_adjoint && rdm.SupportsZeroCopyAdjoint()) {
+                  run_pair_active(k, b, rdm, true, false,
+                                  flags.need_dyall && !flags.dyall_diagonal_only,
+                                  false, flags.need_rhs, ep);
+                } else {
+                  const Timer<> t_adj;
+                  const auto rdm_adj = rdm.MakeAdjoint(worker_alloc);
+                  lprof.rdm_adjoint_seconds += t_adj.Elapsed().wall;
+                  const auto ep_adj = ++rdm_epoch;
+                  run_pair_active(k, b, rdm_adj, false, false,
+                                  flags.need_dyall && !flags.dyall_diagonal_only,
+                                  false, flags.need_rhs, ep_adj);
+                }
+              }
+              continue;
+            }
+
+            if constexpr (kSpinor) {
+              const auto pb = tr_audit.state_partner.Data()[b];
+              const auto pk = tr_audit.state_partner.Data()[k];
+              const bool same_as_fwd = (pb == b && pk == k);
+              const bool same_as_rev = (b != k && pb == k && pk == b);
+
+              if (use_tr_ops) {
+                const bool do_full_dyall =
+                    flags.need_dyall && !flags.dyall_diagonal_only;
+                if (!same_as_fwd) {
+                  const Timer<> t_asm;
+                  for (std::size_t c = 0; c < kClasses; ++c) {
+                    const auto d = bundle.classes[c].d_act;
+                    if (flags.need_metric && !same_as_rev) {
+                      transform_tile_tr(bundle.classes[c].metric, c, d, b, k,
+                                        pb, pk, false, true);
+                    }
+                    if (flags.need_active_fock && !same_as_rev) {
+                      transform_tile_tr(bundle.classes[c].active_fock, c, d, b,
+                                        k, pb, pk, false, true);
+                    }
+                    if (pair_dyall) {
+                      if (flags.dyall_diagonal_only) {
+                        transform_tile_tr(bundle.classes[c].dyall_diag, c, d, b,
+                                          k, pb, pk, true, false);
+                      } else {
+                        transform_tile_tr(bundle.classes[c].dyall_active, c, d,
+                                          b, k, pb, pk, false, false);
+                      }
+                    }
+                  }
+                  lprof.assemble_seconds += t_asm.Elapsed().wall;
+                }
+                if (same_as_rev) {
+                  // Reverse (k, b) == (pb, pk) already received Dyall via TR
+                  // above; only RHS needs zero-copy adjoint of rdm(b, k).
+                  if (flags.need_rhs) {
+                    run_pair_active(k, b, rdm, true, false, false, false, true,
+                                    ep);
+                  }
+                } else {
+                  if (b != k && (do_full_dyall || flags.need_rhs)) {
+                    run_pair_active(k, b, rdm, true, false, do_full_dyall,
+                                    false, flags.need_rhs, ep);
+                    if (do_full_dyall && !same_as_fwd) {
+                      const Timer<> t_asm;
+                      for (std::size_t c = 0; c < kClasses; ++c) {
+                        transform_tile_tr(bundle.classes[c].dyall_active, c,
+                                          bundle.classes[c].d_act, k, b, pk, pb,
+                                          false, false);
+                      }
+                      lprof.assemble_seconds += t_asm.Elapsed().wall;
+                    }
+                  }
+                  if (!same_as_fwd && flags.need_rhs) {
+                    const Timer<> t_tr;
+                    const auto rdm_tr = ICTransformRDMTimeReversal<T>(
+                        rdm, ref.active_kramers_partners.Span(),
+                        ref.active_kramers_phases.Span(),
+                        tr_audit.state_phase.Data()[b],
+                        tr_audit.state_phase.Data()[k],
+                        std::min<std::size_t>(pair_rank, 3), worker_alloc,
+                        inner_policy.max_threads);
+                    lprof.rdm_adjoint_seconds += t_tr.Elapsed().wall;
+                    const auto ep_tr = ++rdm_epoch;
+                    run_pair_active(pb, pk, rdm_tr, false, false, false, false,
+                                    true, ep_tr);
+                    if (pb != pk) {
+                      run_pair_active(pk, pb, rdm_tr, true, false, false, false,
+                                      true, ep_tr);
+                    }
+                  }
+                }
               } else {
-                const Timer<> t_adj;
-                const auto rdm_adj = rdm.MakeAdjoint(worker_alloc);
-                lprof.rdm_adjoint_seconds += t_adj.Elapsed().wall;
-                const auto ep_adj = ++rdm_epoch;
-                run_pair_active(k, b, rdm_adj, false, false,
-                                flags.need_dyall && !flags.dyall_diagonal_only,
-                                false, flags.need_rhs, ep_adj);
+                // kRdmOnly: run normal Wick on (k, b) and on TR-transformed
+                // packed 0..pair_rank RDM for (pb, pk) / (pk, pb).
+                if (b != k &&
+                    ((flags.need_dyall && !flags.dyall_diagonal_only) ||
+                     flags.need_rhs)) {
+                  run_pair_active(k, b, rdm, true, false,
+                                  flags.need_dyall && !flags.dyall_diagonal_only,
+                                  false, flags.need_rhs, ep);
+                }
+                if (!same_as_fwd && !same_as_rev) {
+                  const Timer<> t_tr;
+                  const auto rdm_tr = ICTransformRDMTimeReversal<T>(
+                      rdm, ref.active_kramers_partners.Span(),
+                      ref.active_kramers_phases.Span(),
+                      tr_audit.state_phase.Data()[b],
+                      tr_audit.state_phase.Data()[k], pair_rank, worker_alloc,
+                      inner_policy.max_threads);
+                  lprof.rdm_adjoint_seconds += t_tr.Elapsed().wall;
+                  const auto ep_tr = ++rdm_epoch;
+                  const bool p_dyall =
+                      flags.need_dyall &&
+                      (!flags.dyall_diagonal_only || pb == pk);
+                  run_pair_active(pb, pk, rdm_tr, false, flags.need_metric,
+                                  p_dyall, flags.need_active_fock,
+                                  flags.need_rhs, ep_tr);
+                  if (pb != pk &&
+                      ((flags.need_dyall && !flags.dyall_diagonal_only) ||
+                       flags.need_rhs)) {
+                    run_pair_active(
+                        pk, pb, rdm_tr, true, false,
+                        flags.need_dyall && !flags.dyall_diagonal_only, false,
+                        flags.need_rhs, ep_tr);
+                  }
+                }
               }
             }
           }

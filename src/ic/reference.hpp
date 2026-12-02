@@ -44,6 +44,31 @@ enum class ICRDMStorageLayout : std::uint8_t {
   kFullPacked
 };
 
+enum class ICTimeReversalPolicy : std::uint8_t {
+  kOff = 0,
+  kAuto = 1,
+  kRdmOnly = 2,
+  kForce = 3,
+};
+
+template <LapackScalar T>
+struct ICTimeReversalAudit {
+  bool orbital_pairing_valid = false;
+  bool hamiltonian_tr_valid = false;
+  bool fock_tr_valid = false;
+  bool state_sewing_valid = false;
+  bool weights_tr_valid = false;
+  bool rdm_pairing_valid = false;
+  bool derived_operator_valid = false;
+  double max_h_tr_defect = 0.0;
+  double max_v_tr_defect = 0.0;
+  double max_fock_tr_defect = 0.0;
+  double max_state_sewing_defect = 0.0;
+  double max_weight_defect = 0.0;
+  Buffer<std::size_t> state_partner;  // [n_states]
+  Buffer<T> state_phase;  // [n_states] eta_I: Theta|Psi_I> = eta_I |Psi_{bar I}>
+};
+
 template <LapackScalar T>
 struct ICReferenceRDM {
   static constexpr bool kSpinor = !std::same_as<T, double>;
@@ -342,12 +367,27 @@ struct ICReference {
   Buffer<T> sa_rdm1;            // [n_active, n_active] immutable SA 1-RDM
   Buffer<std::size_t> model_root_ids;  // original SA root indices [n_states]
   Buffer<std::uint8_t> state_irreps;   // exact Abelian state irreps [n_states]
+  Buffer<std::size_t> active_kramers_partners;  // [n_active]
+  Buffer<T> active_kramers_phases;              // [n_active] unit-modulus kappa
   std::size_t ensemble_size = 0;       // physical states in parent SA ensemble
   bool has_immutable_sa_rdm1 = false;
   bool has_state_symmetry = false;
+  bool has_active_kramers = false;
   bool converged = true;
   double max_overlap_defect = 0.0;
   double max_href_herm_defect = 0.0;
+
+  void SetActiveKramersAction(std::span<const std::size_t> partners,
+                              std::span<const T> phases, Allocator allocator) {
+    ArrayRequire(partners.size() == n_active && phases.size() == n_active,
+                 ArrayErrorCode::kShape);
+    active_kramers_partners =
+        AllocateSolverBuffer<std::size_t>(allocator, n_active);
+    active_kramers_phases = AllocateSolverBuffer<T>(allocator, n_active);
+    std::ranges::copy(partners, active_kramers_partners.Span().begin());
+    std::ranges::copy(phases, active_kramers_phases.Span().begin());
+    has_active_kramers = true;
+  }
 
   std::span<const T> StateVector(std::size_t state) const {
     ArrayRequire(state < n_states, ArrayErrorCode::kBounds);
@@ -990,6 +1030,11 @@ struct ICReference {
         }
       }
     }
+    if (has_active_kramers && active_kramers_partners.Size() == n_active &&
+        active_kramers_phases.Size() == n_active) {
+      out.SetActiveKramersAction(active_kramers_partners.Span(),
+                                 active_kramers_phases.Span(), allocator);
+    }
     out.PopulateReferenceHamiltonian(ints, allocator, context);
     return out;
   }
@@ -1033,6 +1078,11 @@ struct ICReference {
     }
     for (auto& w : out.sa_weights.Span()) {
       w = (wsum > 0.0) ? (w / wsum) : (1.0 / as<double>(out.n_states));
+    }
+    if (has_active_kramers && active_kramers_partners.Size() == n_active &&
+        active_kramers_phases.Size() == n_active) {
+      out.SetActiveKramersAction(active_kramers_partners.Span(),
+                                 active_kramers_phases.Span(), allocator);
     }
     out.PopulateReferenceHamiltonian(ints, allocator, context);
     return out;
@@ -1119,6 +1169,14 @@ struct ICReference {
         (void)CIKramersActionInto(pg, active_cols, partners.Span(),
                                   phases.Span());
         has_kramers = true;
+        auto complex_phases =
+            AllocateSolverBuffer<T>(allocator, ref.n_active);
+        for (std::size_t p = 0; p < ref.n_active; ++p) {
+          complex_phases.Span()[p] =
+              MonomialQuarterTurn(phases.Span()[p], std::complex<double>{1.0, 0.0});
+        }
+        ref.SetActiveKramersAction(partners.Span(), complex_phases.Span(),
+                                   allocator);
       }
 
       const auto words = CIDeterminantSpace::Words(ref.n_active);
@@ -1168,6 +1226,354 @@ struct ICReference {
     return ref;
   }
 };
+
+// Transform a spinor kFullPacked 0..transform_rank RDM/TRDM from (I, J) to its
+// Kramers partner pair (bar_I, bar_J) via the generic WickSemilinearTransform
+// packed primitive (zero dense rank-8 materialization):
+//   Gamma^{bar_I bar_J}_{P; Q} =
+//     eta_I * conj(eta_J) * conj(kappa_P) * kappa_Q * conj(Gamma^{I J}_{bar_P;
+//     bar_Q}).
+template <LapackScalar T>
+ICReferenceRDM<T> ICTransformRDMTimeReversal(
+    const ICReferenceRDM<T>& src, std::span<const std::size_t> partners,
+    std::span<const T> kappa, T eta_bra, T eta_ket, std::size_t transform_rank,
+    Allocator allocator, int threads = DefaultThreadLimit()) {
+  constexpr bool kSpinor = !std::same_as<T, double>;
+  ArrayRequire(kSpinor && src.layout == ICRDMStorageLayout::kFullPacked &&
+                   transform_rank <= src.max_rank &&
+                   partners.size() == src.n_active &&
+                   kappa.size() == src.n_active,
+               ArrayErrorCode::kLayout);
+  const auto na = src.n_active;
+  const T omega = eta_bra * ArrayConjugate(eta_ket);
+
+  ICReferenceRDM<T> out;
+  out.n_active = na;
+  out.max_rank = transform_rank;
+  out.layout = ICRDMStorageLayout::kFullPacked;
+  out.rdm0 = omega * ArrayConjugate(src.rdm0);
+  out.rdm0_buf = AllocateSolverBuffer<T>(allocator, 1);
+  out.rdm0_buf.Span()[0] = out.rdm0;
+
+  auto conj_kappa = AllocateSolverBuffer<T>(allocator, na);
+  for (std::size_t p = 0; p < na; ++p) {
+    conj_kappa.Span()[p] = ArrayConjugate(kappa[p]);
+  }
+  const IndexSpace act_sp{.identity = 2, .extent = na};
+  PmrResource pmr(allocator);
+
+  auto apply_k = [&]<std::size_t deg>(const Buffer<T>& sbuf, Buffer<T>& dbuf) {
+    const auto c = WickCombinationCount(na, deg);
+    dbuf = AllocateSolverBuffer<T>(allocator, c * c);
+    if (c == 0) {
+      return;
+    }
+    WickSemilinearTransform<T, 8> tr{};
+    tr.arity = 2 * deg;
+    tr.omega = omega;
+    tr.conjugate = true;
+    for (std::size_t m = 0; m < deg; ++m) {
+      tr.domains[m] = act_sp;
+      tr.partner[m] = partners;
+      tr.phase[m] = conj_kappa.Span();
+      tr.domains[deg + m] = act_sp;
+      tr.partner[deg + m] = partners;
+      tr.phase[deg + m] = kappa;
+    }
+    WickSemilinearApplyAntisymPackedInto<deg>(
+        tr, NDArray<const T, 2>(sbuf.Span(), {c, c}),
+        NDArray<T, 2>(dbuf.Span(), {c, c}), &pmr, threads);
+  };
+  if (transform_rank >= 1) {
+    apply_k.template operator()<1>(src.rdm1, out.rdm1);
+  }
+  if (transform_rank >= 2) {
+    apply_k.template operator()<2>(src.rdm2, out.rdm2);
+  }
+  if (transform_rank >= 3) {
+    apply_k.template operator()<3>(src.rdm3, out.rdm3);
+  }
+  if (transform_rank >= 4) {
+    apply_k.template operator()<4>(src.rdm4, out.rdm4);
+  }
+  return out;
+}
+
+// Rigorously audit relativistic Kramers / time-reversal eligibility for an
+// active-space reference and Hamiltonian. Never trusts labels blindly: checks
+// (a) orbital Kramers pairing and Theta^2 = -1,
+// (b) active 1e/2e Hamiltonian and active Fock Theta-invariance,
+// (c) exact determinant-space CI state monomial sewing Theta|Psi_I> =
+//     eta_I |Psi_{bar I}> and Theta^2 = (-1)^{N_act},
+// (d) model-space closure under I -> bar_I,
+// (e) SA weights and SA 1-RDM / weight-matrix Theta-invariance.
+template <LapackScalar T>
+ICTimeReversalAudit<T> ICAuditTimeReversal(const ICMOIntegrals<T>& ints,
+                                           const ICReference<T>& ref,
+                                           Allocator allocator,
+                                           double tol = 1e-8) {
+  ICTimeReversalAudit<T> audit;
+  constexpr bool kSpinor = !std::same_as<T, double>;
+  const auto na = ref.n_active;
+  const auto n_m = ref.n_states;
+  if constexpr (!kSpinor) {
+    return audit;
+  } else {
+    if (!ref.has_active_kramers || na == 0 || (na % 2) != 0 || n_m == 0 ||
+        ref.active_kramers_partners.Size() != na ||
+        ref.active_kramers_phases.Size() != na ||
+        ints.dims.n_active != na) {
+      return audit;
+    }
+    const auto partners = ref.active_kramers_partners.Span();
+    const auto kappa = ref.active_kramers_phases.Span();
+
+    // (a) Verify orbital pairing & Theta^2 = -1 (conj(kappa_p) * kappa_{bp} =
+    // -1).
+    bool orb_ok = true;
+    for (std::size_t p = 0; p < na; ++p) {
+      const auto bp = partners[p];
+      if (bp >= na || bp == p || partners[bp] != p) {
+        orb_ok = false;
+        break;
+      }
+      if (!SolverFinite(kappa[p]) ||
+          std::abs(std::abs(kappa[p]) - 1.0) > tol ||
+          std::abs(ArrayConjugate(kappa[p]) * kappa[bp] + T{1}) > tol) {
+        orb_ok = false;
+        break;
+      }
+    }
+    audit.orbital_pairing_valid = orb_ok;
+    if (!orb_ok) {
+      return audit;
+    }
+
+    // (b) Audit active 1e core Fock, active 2e ERI, and active generalized Fock
+    // invariance: H == Theta H Theta^{-1}.
+    {
+      const auto h_aa =
+          ints.OneBodyBlock(MROrbitalDomain::kActive, MROrbitalDomain::kActive);
+      const auto f_aa =
+          ints.FockBlock(MROrbitalDomain::kActive, MROrbitalDomain::kActive);
+      double max_h = 0.0, err_h = 0.0;
+      double max_f = 0.0, err_f = 0.0;
+      for (std::size_t p = 0; p < na; ++p) {
+        const auto bp = partners[p];
+        for (std::size_t q = 0; q < na; ++q) {
+          const auto bq = partners[q];
+          const T ph = kappa[p] * ArrayConjugate(kappa[q]);
+          const T hv = h_aa.At({p, q});
+          const T htr = ph * ArrayConjugate(h_aa.At({bp, bq}));
+          max_h = std::max(max_h, std::abs(hv));
+          err_h = std::max(err_h, std::abs(hv - htr));
+
+          const T fv = f_aa.At({p, q});
+          const T ftr = ph * ArrayConjugate(f_aa.At({bp, bq}));
+          max_f = std::max(max_f, std::abs(fv));
+          err_f = std::max(err_f, std::abs(fv - ftr));
+        }
+      }
+      audit.max_h_tr_defect = err_h;
+      audit.max_fock_tr_defect = err_f;
+
+      double max_v = 0.0, err_v = 0.0;
+      bool has_v = ints.has_eri[ICMOIntegrals<T>::Block2Index(
+          MROrbitalDomain::kActive, MROrbitalDomain::kActive,
+          MROrbitalDomain::kActive, MROrbitalDomain::kActive)];
+      if (has_v) {
+        const auto v_aa = ints.ERIBlock(
+            MROrbitalDomain::kActive, MROrbitalDomain::kActive,
+            MROrbitalDomain::kActive, MROrbitalDomain::kActive);
+        for (std::size_t p = 0; p < na; ++p) {
+          const auto bp = partners[p];
+          for (std::size_t q = 0; q < na; ++q) {
+            const auto bq = partners[q];
+            const T ph_pq = kappa[p] * kappa[q];
+            for (std::size_t r = 0; r < na; ++r) {
+              const auto br = partners[r];
+              for (std::size_t s = 0; s < na; ++s) {
+                const auto bs = partners[s];
+                const T ph =
+                    ph_pq * ArrayConjugate(kappa[r]) * ArrayConjugate(kappa[s]);
+                const T vv = v_aa.At({p, q, r, s});
+                const T vtr = ph * ArrayConjugate(v_aa.At({bp, bq, br, bs}));
+                max_v = std::max(max_v, std::abs(vv));
+                err_v = std::max(err_v, std::abs(vv - vtr));
+              }
+            }
+          }
+        }
+      }
+      audit.max_v_tr_defect = err_v;
+      audit.hamiltonian_tr_valid =
+          has_v && (err_h <= tol * std::max(1.0, max_h)) &&
+          (err_v <= tol * std::max(1.0, max_v));
+      audit.fock_tr_valid = (err_f <= tol * std::max(1.0, max_f));
+    }
+
+    // (c) & (d) Audit exact determinant-space CI state monomial sewing and
+    // model-space closure: Theta |Psi_I> == eta_I |Psi_{bar_I}>.
+    const CIDeterminantSpace sp(na, ref.n_act_elec, allocator, kMaxAllocation);
+    if (sp.Dimension() != ref.ci_dim) {
+      return audit;
+    }
+    const auto ci_dim = ref.ci_dim;
+    const auto words = CIDeterminantSpace::Words(na);
+    auto det_dst = AllocateSolverBuffer<std::size_t>(allocator, ci_dim);
+    auto det_ph = AllocateSolverBuffer<T>(allocator, ci_dim);
+    auto bits_a =
+        AllocateSolverBuffer<CIDeterminantSpace::Word>(allocator, words);
+    auto bits_b =
+        AllocateSolverBuffer<CIDeterminantSpace::Word>(allocator, words);
+    for (std::size_t d = 0; d < ci_dim; ++d) {
+      sp.UnrankInto(d, bits_a.Span());
+      std::ranges::fill(bits_b.Span(), CIDeterminantSpace::Word{0});
+      int order = 1;
+      T ph{1};
+      for (std::size_t w = 0; w < words; ++w) {
+        for (auto bits = bits_a.Span()[w]; bits; bits &= bits - 1) {
+          const auto p =
+              w * CIDeterminantSpace::kWordBits + std::countr_zero(bits);
+          const auto q = partners[p];
+          ph *= kappa[p];
+          if (order * CIDeterminantSpace::Phase(bits_b.Span(), q) < 0) {
+            ph = -ph;
+          }
+          order = -order;
+          CIDeterminantSpace::Toggle(bits_b.Span(), q);
+        }
+      }
+      det_dst.Data()[d] = sp.RankOccupation(bits_b.Span());
+      det_ph.Data()[d] = ph;
+    }
+
+    audit.state_partner = AllocateSolverBuffer<std::size_t>(allocator, n_m);
+    audit.state_phase = AllocateSolverBuffer<T>(allocator, n_m);
+    auto phi = AllocateSolverBuffer<T>(allocator, ci_dim);
+    bool sew_ok = true;
+    double max_sew_err = 0.0;
+    for (std::size_t i = 0; i < n_m; ++i) {
+      const auto psi_i = ref.StateVector(i);
+      std::ranges::fill(phi.Span(), T{});
+      for (std::size_t d = 0; d < ci_dim; ++d) {
+        const T c = psi_i[d];
+        if (c != T{}) {
+          phi.Data()[det_dst.Data()[d]] += det_ph.Data()[d] * ArrayConjugate(c);
+        }
+      }
+      std::size_t best_j = n_m;
+      double best_abs = -1.0;
+      T best_ov{};
+      for (std::size_t j = 0; j < n_m; ++j) {
+        const auto psi_j = ref.StateVector(j);
+        T ov{};
+        for (std::size_t d = 0; d < ci_dim; ++d) {
+          ov += ArrayConjugate(psi_j[d]) * phi.Data()[d];
+        }
+        const double mag = std::abs(ov);
+        if (mag > best_abs) {
+          best_abs = mag;
+          best_ov = ov;
+          best_j = j;
+        }
+      }
+      if (best_j >= n_m || best_abs < 1.0 - tol) {
+        max_sew_err = std::max(max_sew_err, 1.0 - std::max(0.0, best_abs));
+        sew_ok = false;
+        break;
+      }
+      const T eta = best_ov / T(best_abs);
+      const auto psi_j = ref.StateVector(best_j);
+      double res2 = 0.0;
+      for (std::size_t d = 0; d < ci_dim; ++d) {
+        const T diff = phi.Data()[d] - eta * psi_j[d];
+        res2 += std::norm(diff);
+      }
+      const double res = std::sqrt(res2);
+      max_sew_err = std::max(max_sew_err, res);
+      if (res > tol) {
+        sew_ok = false;
+        break;
+      }
+      audit.state_partner.Data()[i] = best_j;
+      audit.state_phase.Data()[i] = eta;
+    }
+    if (sew_ok) {
+      const double expected_sq = (ref.n_act_elec % 2 == 1) ? -1.0 : 1.0;
+      for (std::size_t i = 0; i < n_m; ++i) {
+        const auto pi = audit.state_partner.Data()[i];
+        if (audit.state_partner.Data()[pi] != i) {
+          sew_ok = false;
+          break;
+        }
+        const T sq = ArrayConjugate(audit.state_phase.Data()[i]) *
+                     audit.state_phase.Data()[pi];
+        const double sq_err = std::abs(sq - T(expected_sq));
+        max_sew_err = std::max(max_sew_err, sq_err);
+        if (sq_err > tol) {
+          sew_ok = false;
+          break;
+        }
+      }
+    }
+    audit.max_state_sewing_defect = max_sew_err;
+    audit.state_sewing_valid = sew_ok;
+    if (!sew_ok) {
+      return audit;
+    }
+
+    // (e) Audit SA weights & SA 1-RDM / covariant weight-matrix TR invariance.
+    double max_w_err = 0.0;
+    if (ref.sa_weights.Size() == n_m && !ref.has_immutable_sa_rdm1) {
+      for (std::size_t i = 0; i < n_m; ++i) {
+        const auto pi = audit.state_partner.Data()[i];
+        max_w_err = std::max(
+            max_w_err, std::abs(ref.sa_weights.Data()[i] -
+                                ref.sa_weights.Data()[pi]));
+      }
+    }
+    if (ref.sa_weight_matrix.Size() == n_m * n_m) {
+      for (std::size_t i = 0; i < n_m; ++i) {
+        const auto pi = audit.state_partner.Data()[i];
+        for (std::size_t j = 0; j < n_m; ++j) {
+          const auto pj = audit.state_partner.Data()[j];
+          const T wij = ref.sa_weight_matrix.Data()[i * n_m + j];
+          const T wtr = audit.state_phase.Data()[i] *
+                        ArrayConjugate(audit.state_phase.Data()[j]) *
+                        ArrayConjugate(
+                            ref.sa_weight_matrix.Data()[pi * n_m + pj]);
+          max_w_err = std::max(max_w_err, std::abs(wij - wtr));
+        }
+      }
+    }
+    if (ref.sa_rdm1.Size() == na * na) {
+      double max_d1 = 0.0, err_d1 = 0.0;
+      for (std::size_t p = 0; p < na; ++p) {
+        const auto bp = partners[p];
+        for (std::size_t q = 0; q < na; ++q) {
+          const auto bq = partners[q];
+          const T v = ref.sa_rdm1.Data()[p * na + q];
+          const T vtr = ArrayConjugate(kappa[p]) * kappa[q] *
+                        ArrayConjugate(ref.sa_rdm1.Data()[bp * na + bq]);
+          max_d1 = std::max(max_d1, std::abs(v));
+          err_d1 = std::max(err_d1, std::abs(v - vtr));
+        }
+      }
+      max_w_err = std::max(max_w_err, err_d1 / std::max(1.0, max_d1));
+    }
+    audit.max_weight_defect = max_w_err;
+    audit.weights_tr_valid = (max_w_err <= tol);
+
+    audit.rdm_pairing_valid =
+        audit.orbital_pairing_valid && audit.state_sewing_valid;
+    audit.derived_operator_valid = audit.rdm_pairing_valid &&
+                                   audit.hamiltonian_tr_valid &&
+                                   audit.fock_tr_valid &&
+                                   audit.weights_tr_valid;
+    return audit;
+  }
+}
 
 }  // namespace autoqc
 #endif  // AUTOQC_IC_REFERENCE_HPP

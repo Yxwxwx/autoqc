@@ -2023,7 +2023,7 @@ TEST(NEVPT2, PointGroupAndDoubleGroupSymmetryEquivalence) {
         EXPECT_EQ(r_ooc.profile.storage_used, NEVPT2Storage::kOutOfCore);
         EXPECT_GT(r_ooc.profile.spill_bytes_written, 0UZ);
         EXPECT_GT(r_ooc.profile.spill_bytes_read, 0UZ);
-        EXPECT_EQ(r_ooc.profile.rdm_generation_count, 21UZ);
+        EXPECT_EQ(r_ooc.profile.rdm_generation_count, 12UZ);
         double max_ooc_diff = 0.0;
         for (std::size_t i = 0; i < 36; ++i) {
           max_ooc_diff =
@@ -2048,6 +2048,514 @@ TEST(NEVPT2, PointGroupAndDoubleGroupSymmetryEquivalence) {
   runtime.Shutdown();
 }
 #endif
+
+// W4b: Relativistic Kramers / Time-Reversal Covariance & Pair-Orbit Audit.
+// Uses genuinely COMPLEX time-reversal-invariant Hamiltonians (independently
+// symmetrized via H -> (H + Theta H Theta^{-1})/2) with arbitrary complex
+// unit-modulus orbital gauge kappa_{2m} = exp(i theta_m), kappa_{2m+1} =
+// -exp(i theta_m). Tests ALL positive and negative audit gates.
+TEST(NEVPT2, W4bKramersTimeReversalCovarianceAndAudit) {
+  using C = std::complex<double>;
+  BudgetAllocator budget(SystemAllocator(), 512UZ << 20);
+  const auto alloc = budget.GetAllocator();
+
+  constexpr std::size_t ni = 2, na = 6, ne = 2;
+  constexpr std::size_t n = ni + na + ne;
+  const ICSpaceDimensions dims{ni, na, ne};
+
+  // Arbitrary non-real complex orbital gauge satisfying Theta^2 = -1:
+  // partner[2m] = 2m+1, partner[2m+1] = 2m, conj(kappa[p]) * kappa[bp] = -1.
+  std::array<std::size_t, n> orb_p{};
+  std::array<C, n> orb_k{};
+  for (std::size_t m = 0; m < n / 2; ++m) {
+    orb_p[2 * m] = 2 * m + 1;
+    orb_p[2 * m + 1] = 2 * m;
+    const double th = 0.37 * as<double>(m) + 0.23;
+    orb_k[2 * m] = {std::cos(th), std::sin(th)};
+    orb_k[2 * m + 1] = -orb_k[2 * m];
+  }
+  std::array<std::size_t, na> act_p{};
+  std::array<C, na> act_k{};
+  for (std::size_t p = 0; p < na; ++p) {
+    act_p[p] = orb_p[ni + p] - ni;
+    act_k[p] = orb_k[ni + p];
+  }
+
+  // Build a deterministic genuinely complex Hermitian 1e + 2e Hamiltonian and
+  // independently symmetrize under Theta: H_tr = (H + Theta H Theta^{-1}) / 2.
+  auto make_complex_tr_ham = [&](double tr_break) {
+    auto h1_raw = AllocateSolverBuffer<C>(alloc, n * n);
+    auto v_raw = AllocateSolverBuffer<C>(alloc, n * n * n * n);
+    std::ranges::fill(h1_raw.Span(), C{});
+    std::ranges::fill(v_raw.Span(), C{});
+    for (std::size_t p = 0; p < n; ++p) {
+      const double diag = -2.2 + 0.55 * as<double>(p / 2);
+      h1_raw.Data()[p * n + p] = C(diag, 0.0);
+      for (std::size_t q = p + 1; q < n; ++q) {
+        const auto s = p * 17 + q * 31 + 5;
+        const C val(0.06 * std::sin(as<double>(s)),
+                    0.05 * std::cos(as<double>(s) * 1.3));
+        h1_raw.Data()[p * n + q] = val;
+        h1_raw.Data()[q * n + p] = std::conj(val);
+      }
+    }
+    for (std::size_t p = 0; p < n; ++p) {
+      for (std::size_t q = p + 1; q < n; ++q) {
+        for (std::size_t r = 0; r < n; ++r) {
+          for (std::size_t s = r + 1; s < n; ++s) {
+            const auto pq = p * n + q, rs = r * n + s;
+            if (pq > rs) continue;
+            const auto seed = pq * 53 + rs * 19 + 7;
+            C val(0.04 * std::cos(as<double>(seed) * 0.7),
+                  pq == rs ? 0.0 : 0.03 * std::sin(as<double>(seed) * 1.1));
+            auto set4 = [&](std::size_t a, std::size_t b, std::size_t c,
+                            std::size_t d, C x) {
+              v_raw.Data()[((a * n + b) * n + c) * n + d] = x;
+              v_raw.Data()[((b * n + a) * n + c) * n + d] = -x;
+              v_raw.Data()[((a * n + b) * n + d) * n + c] = -x;
+              v_raw.Data()[((b * n + a) * n + d) * n + c] = x;
+            };
+            set4(p, q, r, s, val);
+            if (pq != rs) {
+              set4(r, s, p, q, std::conj(val));
+            }
+          }
+        }
+      }
+    }
+    auto h1 = AllocateSolverBuffer<C>(alloc, n * n);
+    auto v = AllocateSolverBuffer<C>(alloc, n * n * n * n);
+    for (std::size_t p = 0; p < n; ++p) {
+      for (std::size_t q = 0; q < n; ++q) {
+        const C a = h1_raw.Data()[p * n + q];
+        const C b = orb_k[p] * std::conj(orb_k[q]) *
+                    std::conj(h1_raw.Data()[orb_p[p] * n + orb_p[q]]);
+        h1.Data()[p * n + q] = 0.5 * (a + b);
+      }
+    }
+    if (tr_break != 0.0) {
+      // Zeeman-like TR-breaking splitting on active Kramers pair (0, 1).
+      h1.Data()[ni * n + ni] += C(tr_break, 0.0);
+      h1.Data()[(ni + 1) * n + (ni + 1)] -= C(tr_break, 0.0);
+    }
+    for (std::size_t p = 0; p < n; ++p) {
+      for (std::size_t q = 0; q < n; ++q) {
+        for (std::size_t r = 0; r < n; ++r) {
+          for (std::size_t s = 0; s < n; ++s) {
+            const C a = v_raw.Data()[((p * n + q) * n + r) * n + s];
+            const C b =
+                orb_k[p] * orb_k[q] * std::conj(orb_k[r]) *
+                std::conj(orb_k[s]) *
+                std::conj(
+                    v_raw.Data()[((orb_p[p] * n + orb_p[q]) * n + orb_p[r]) *
+                                     n +
+                                 orb_p[s]]);
+            v.Data()[((p * n + q) * n + r) * n + s] = 0.5 * (a + b);
+          }
+        }
+      }
+    }
+    return ICMOIntegrals<C>::FromExplicitMO(
+        dims, 0.4, NDArray<const C, 2>(h1.Span(), {n, n}),
+        NDArray<const C, 4>(v.Span(), {n, n, n, n}), ICIntegralDemand::kNEVPT2,
+        alloc);
+  };
+
+  // Helper to solve active-space FCI directly in CIDeterminantSpace(na, nelec).
+  auto solve_active_fci = [&](const ICMOIntegrals<C>& ints,
+                              std::size_t n_act_e) {
+    const CIDeterminantSpace sp(na, n_act_e, alloc, kMaxAllocation);
+    const auto dim = sp.Dimension();
+    auto hmat = AllocateSolverBuffer<C>(alloc, dim * dim);
+    std::ranges::fill(hmat.Span(), C{});
+    const auto h_aa =
+        ints.OneBodyBlock(MROrbitalDomain::kActive, MROrbitalDomain::kActive);
+    const auto v_aa = ints.ERIBlock(
+        MROrbitalDomain::kActive, MROrbitalDomain::kActive,
+        MROrbitalDomain::kActive, MROrbitalDomain::kActive);
+    const auto words = CIDeterminantSpace::Words(na);
+    auto b_ket = AllocateSolverBuffer<CIDeterminantSpace::Word>(alloc, words);
+    auto b_tmp = AllocateSolverBuffer<CIDeterminantSpace::Word>(alloc, words);
+    auto is_occ = [](std::span<const CIDeterminantSpace::Word> bs,
+                     std::size_t mode) {
+      return ((bs[0] >> mode) & CIDeterminantSpace::Word{1}) != 0;
+    };
+    for (std::size_t j = 0; j < dim; ++j) {
+      sp.UnrankInto(j, b_ket.Span());
+      // 1-body: h[p, q] a†_p a_q
+      for (std::size_t q = 0; q < na; ++q) {
+        if (!is_occ(b_ket.Span(), q)) continue;
+        std::ranges::copy(b_ket.Span(), b_tmp.Span().begin());
+        const int sq = CIDeterminantSpace::Phase(b_tmp.Span(), q);
+        CIDeterminantSpace::Toggle(b_tmp.Span(), q);
+        for (std::size_t p = 0; p < na; ++p) {
+          if (is_occ(b_tmp.Span(), p)) continue;
+          const int sp_p = CIDeterminantSpace::Phase(b_tmp.Span(), p);
+          CIDeterminantSpace::Toggle(b_tmp.Span(), p);
+          const auto i = sp.RankOccupation(b_tmp.Span());
+          hmat.Data()[i * dim + j] += C(sq * sp_p) * h_aa.At({p, q});
+          CIDeterminantSpace::Toggle(b_tmp.Span(), p);
+        }
+      }
+      // 2-body: 1/4 v[p,q,r,s] a†_p a†_q a_s a_r = sum_{p<q, r<s} v[p,q,r,s]
+      // a†_p a†_q a_s a_r
+      for (std::size_t r = 0; r < na; ++r) {
+        if (!is_occ(b_ket.Span(), r)) continue;
+        for (std::size_t s = r + 1; s < na; ++s) {
+          if (!is_occ(b_ket.Span(), s)) continue;
+          std::ranges::copy(b_ket.Span(), b_tmp.Span().begin());
+          int sgn = CIDeterminantSpace::Phase(b_tmp.Span(), r);
+          CIDeterminantSpace::Toggle(b_tmp.Span(), r);
+          sgn *= CIDeterminantSpace::Phase(b_tmp.Span(), s);
+          CIDeterminantSpace::Toggle(b_tmp.Span(), s);
+          for (std::size_t p = 0; p < na; ++p) {
+            if (is_occ(b_tmp.Span(), p)) continue;
+            for (std::size_t q = p + 1; q < na; ++q) {
+              if (is_occ(b_tmp.Span(), q)) continue;
+              const int sq_c = CIDeterminantSpace::Phase(b_tmp.Span(), q);
+              CIDeterminantSpace::Toggle(b_tmp.Span(), q);
+              const int sp_c = CIDeterminantSpace::Phase(b_tmp.Span(), p);
+              CIDeterminantSpace::Toggle(b_tmp.Span(), p);
+              const auto i = sp.RankOccupation(b_tmp.Span());
+              hmat.Data()[i * dim + j] +=
+                  C(sgn * sq_c * sp_c) * v_aa.At({p, q, r, s});
+              CIDeterminantSpace::Toggle(b_tmp.Span(), p);
+              CIDeterminantSpace::Toggle(b_tmp.Span(), q);
+            }
+          }
+        }
+      }
+    }
+    auto evals = AllocateSolverBuffer<double>(alloc, dim);
+    auto evecs = AllocateSolverBuffer<C>(alloc, dim * dim);
+    const auto ws = EighWorkspace<C>(dim);
+    auto work = AllocateSolverBuffer<C>(alloc, ws.scalar);
+    auto rwork = AllocateSolverBuffer<double>(alloc, ws.real);
+    auto iwork = AllocateSolverBuffer<int>(alloc, ws.integer);
+    ArrayRequire(
+        EighInto(NDArray<const C, 2>(hmat.Span(), {dim, dim}),
+                 NDArray<double, 1>(evals.Span(), {dim}),
+                 NDArray<C, 2>(evecs.Span(), {dim, dim}),
+                 LapackWorkspace<C>{work.Span(), rwork.Span(), iwork.Span()}) ==
+            0,
+        ArrayErrorCode::kNumeric);
+    return std::pair{std::move(evals), std::move(evecs)};
+  };
+
+  // Apply complex active Theta to a determinant vector.
+  auto apply_theta = [&](std::span<const C> psi, std::size_t n_act_e) {
+    const CIDeterminantSpace sp(na, n_act_e, alloc, kMaxAllocation);
+    const auto dim = sp.Dimension();
+    auto out = AllocateSolverBuffer<C>(alloc, dim);
+    std::ranges::fill(out.Span(), C{});
+    const auto words = CIDeterminantSpace::Words(na);
+    auto ba = AllocateSolverBuffer<CIDeterminantSpace::Word>(alloc, words);
+    auto bb = AllocateSolverBuffer<CIDeterminantSpace::Word>(alloc, words);
+    for (std::size_t d = 0; d < dim; ++d) {
+      if (psi[d] == C{}) continue;
+      sp.UnrankInto(d, ba.Span());
+      std::ranges::fill(bb.Span(), CIDeterminantSpace::Word{0});
+      int order = 1;
+      C ph{1};
+      for (std::size_t w = 0; w < words; ++w) {
+        for (auto bits = ba.Span()[w]; bits; bits &= bits - 1) {
+          const auto p =
+              w * CIDeterminantSpace::kWordBits + std::countr_zero(bits);
+          const auto q = act_p[p];
+          ph *= act_k[p];
+          if (order * CIDeterminantSpace::Phase(bb.Span(), q) < 0) {
+            ph = -ph;
+          }
+          order = -order;
+          CIDeterminantSpace::Toggle(bb.Span(), q);
+        }
+      }
+      out.Data()[sp.RankOccupation(bb.Span())] += ph * std::conj(psi[d]);
+    }
+    return out;
+  };
+
+  // 1. Odd-electron CAS(5e, 6s), 4 states (2 Kramers doublets) with genuinely
+  //    complex TR-invariant H and arbitrary complex orbital gauge!
+  {
+    auto ints = make_complex_tr_ham(0.0);
+    // Verify Hamiltonian actually has non-trivial imaginary parts!
+    double max_imag_v = 0.0;
+    const auto v_aa = ints.ERIBlock(
+        MROrbitalDomain::kActive, MROrbitalDomain::kActive,
+        MROrbitalDomain::kActive, MROrbitalDomain::kActive);
+    for (const auto& x : v_aa.Storage()) {
+      max_imag_v = std::max(max_imag_v, std::abs(x.imag()));
+    }
+    EXPECT_GT(max_imag_v, 1e-3);
+
+    const auto [evals, evecs] = solve_active_fci(ints, 5);
+    const auto dim = evals.Size();
+    ASSERT_EQ(dim, 6UZ);
+    // Kramers degeneracy: E0 == E1, E2 == E3, E4 == E5.
+    EXPECT_NEAR(evals.Data()[0], evals.Data()[1], 1e-11);
+    EXPECT_NEAR(evals.Data()[2], evals.Data()[3], 1e-11);
+
+    // Construct 4-state reference (2 doublets: |0>, e^{i*0.4} Theta|0>, |2>,
+    // e^{-i*0.7} Theta|2>) with arbitrary complex state sewing phases eta_I!
+    auto build_ref4 = [&](std::array<double, 4> weights) {
+      ICReference<C> ref;
+      ref.n_active = na;
+      ref.n_act_elec = 5;
+      ref.n_states = 4;
+      ref.ci_dim = dim;
+      ref.sa_weights = AllocateSolverBuffer<double>(alloc, 4);
+      for (std::size_t i = 0; i < 4; ++i) ref.sa_weights.Data()[i] = weights[i];
+      ref.ci_vectors = AllocateSolverBuffer<C>(alloc, 4 * dim);
+      auto copy_col = [&](std::size_t col, std::size_t dst_st) {
+        for (std::size_t d = 0; d < dim; ++d) {
+          ref.ci_vectors.Data()[dst_st * dim + d] = evecs.Data()[d * dim + col];
+        }
+      };
+      copy_col(0, 0);
+      auto p1 = apply_theta(ref.StateVector(0), 5);
+      const C g0(std::cos(0.4), std::sin(0.4));
+      for (std::size_t d = 0; d < dim; ++d) {
+        ref.ci_vectors.Data()[1 * dim + d] = g0 * p1.Data()[d];
+      }
+      copy_col(2, 2);
+      auto p3 = apply_theta(ref.StateVector(2), 5);
+      const C g2(std::cos(-0.7), std::sin(-0.7));
+      for (std::size_t d = 0; d < dim; ++d) {
+        ref.ci_vectors.Data()[3 * dim + d] = g2 * p3.Data()[d];
+      }
+      ref.SetActiveKramersAction(act_p, act_k, alloc);
+      ref.PopulateReferenceHamiltonian(ints, alloc);
+      return ref;
+    };
+
+    const auto ref4 = build_ref4({0.25, 0.25, 0.25, 0.25});
+    ints.UpdateFock(NDArray<const C, 2>(ref4.sa_rdm1.Span(), {na, na}), alloc);
+
+    const auto audit = ICAuditTimeReversal<C>(ints, ref4, alloc);
+    EXPECT_TRUE(audit.orbital_pairing_valid);
+    EXPECT_TRUE(audit.hamiltonian_tr_valid);
+    EXPECT_TRUE(audit.fock_tr_valid);
+    EXPECT_TRUE(audit.state_sewing_valid);
+    EXPECT_TRUE(audit.weights_tr_valid);
+    EXPECT_TRUE(audit.rdm_pairing_valid);
+    EXPECT_TRUE(audit.derived_operator_valid);
+    EXPECT_EQ(audit.state_partner.Data()[0], 1UZ);
+    EXPECT_EQ(audit.state_partner.Data()[1], 0UZ);
+    EXPECT_EQ(audit.state_partner.Data()[2], 3UZ);
+    EXPECT_EQ(audit.state_partner.Data()[3], 2UZ);
+
+    // Check ALL 0..4 RDM/TRDM ranks for EVERY pair (including fixed partner
+    // pair (0,1) and cross-doublet (0,2))!
+    for (const auto& [b, k] :
+         std::array<std::pair<std::size_t, std::size_t>, 4>{
+             {{0, 0}, {0, 1}, {0, 2}, {0, 3}}}) {
+      const auto pb = audit.state_partner.Data()[b];
+      const auto pk = audit.state_partner.Data()[k];
+      const auto r_bk =
+          ref4.ComputeRDM(b, k, 4, alloc, nullptr, ICRDMStorageLayout::kFullPacked);
+      const auto r_ref = ref4.ComputeRDM(pb, pk, 4, alloc, nullptr,
+                                         ICRDMStorageLayout::kFullPacked);
+      const auto r_tr = ICTransformRDMTimeReversal<C>(
+          r_bk, act_p, act_k, audit.state_phase.Data()[b],
+          audit.state_phase.Data()[k], 4, alloc, 2);
+      EXPECT_NEAR(std::abs(r_tr.rdm0 - r_ref.rdm0), 0.0, 1e-12);
+      for (std::size_t i = 0; i < r_ref.rdm1.Size(); ++i)
+        EXPECT_NEAR(std::abs(r_tr.rdm1.Data()[i] - r_ref.rdm1.Data()[i]), 0.0,
+                    1e-11);
+      for (std::size_t i = 0; i < r_ref.rdm2.Size(); ++i)
+        EXPECT_NEAR(std::abs(r_tr.rdm2.Data()[i] - r_ref.rdm2.Data()[i]), 0.0,
+                    1e-11);
+      for (std::size_t i = 0; i < r_ref.rdm3.Size(); ++i)
+        EXPECT_NEAR(std::abs(r_tr.rdm3.Data()[i] - r_ref.rdm3.Data()[i]), 0.0,
+                    1e-11);
+      for (std::size_t i = 0; i < r_ref.rdm4.Size(); ++i)
+        EXPECT_NEAR(std::abs(r_tr.rdm4.Data()[i] - r_ref.rdm4.Data()[i]), 0.0,
+                    1e-11);
+    }
+
+    // Compare MS-MR NEVPT2: kOff (10 RDM calls) vs kRdmOnly (6 calls) vs
+    // kForce/kAuto (6 calls + operator reuse)!
+    const auto r_off =
+        RunNEVPT2<C>(ints, ref4,
+                     NEVPT2Options{.method = NEVPT2Method::kMS,
+                                   .ms_contraction = MSContraction::kMSMR,
+                                   .time_reversal = ICTimeReversalPolicy::kOff},
+                     alloc);
+    const auto r_rdm = RunNEVPT2<C>(
+        ints, ref4,
+        NEVPT2Options{.method = NEVPT2Method::kMS,
+                      .ms_contraction = MSContraction::kMSMR,
+                      .time_reversal = ICTimeReversalPolicy::kRdmOnly},
+        alloc);
+    const auto r_full = RunNEVPT2<C>(
+        ints, ref4,
+        NEVPT2Options{.method = NEVPT2Method::kMS,
+                      .ms_contraction = MSContraction::kMSMR,
+                      .time_reversal = ICTimeReversalPolicy::kForce},
+        alloc);
+    EXPECT_EQ(r_off.profile.rdm_generation_count, 10UZ);
+    EXPECT_EQ(r_rdm.profile.rdm_generation_count, 6UZ);
+    EXPECT_EQ(r_full.profile.rdm_generation_count, 6UZ);
+    for (std::size_t i = 0; i < 4; ++i) {
+      EXPECT_NEAR(r_rdm.total_energies.Data()[i],
+                  r_off.total_energies.Data()[i], 1e-10);
+      EXPECT_NEAR(r_full.total_energies.Data()[i],
+                  r_off.total_energies.Data()[i], 1e-10);
+    }
+    for (std::size_t i = 0; i < 16; ++i) {
+      EXPECT_NEAR(std::abs(r_rdm.h_eff.Data()[i] - r_off.h_eff.Data()[i]), 0.0,
+                  1e-10);
+      EXPECT_NEAR(std::abs(r_full.h_eff.Data()[i] - r_off.h_eff.Data()[i]), 0.0,
+                  1e-10);
+    }
+
+    // Negative test 2: Unequal SA weights across Kramers partners ->
+    // derived_operator_valid MUST be false and kForce MUST throw!
+    const auto ref_unw = build_ref4({0.4, 0.1, 0.25, 0.25});
+    auto ints_unw = ints.Clone(alloc);
+    ints_unw.UpdateFock(
+        NDArray<const C, 2>(ref_unw.sa_rdm1.Span(), {na, na}), alloc);
+    const auto audit_unw = ICAuditTimeReversal<C>(ints_unw, ref_unw, alloc);
+    EXPECT_FALSE(audit_unw.weights_tr_valid);
+    EXPECT_FALSE(audit_unw.derived_operator_valid);
+    EXPECT_THROW(
+        (void)RunNEVPT2<C>(
+            ints_unw, ref_unw,
+            NEVPT2Options{.method = NEVPT2Method::kMS,
+                          .ms_contraction = MSContraction::kMSMR,
+                          .time_reversal = ICTimeReversalPolicy::kForce},
+            alloc),
+        ArrayError);
+
+    // Negative test 3: Non-closed model subset {0, 2} missing partners {1, 3}.
+    const std::array<std::size_t, 2> open_sub{0, 2};
+    const auto ref_sub = ref4.Subset(open_sub, ints, alloc);
+    const auto audit_sub = ICAuditTimeReversal<C>(ints, ref_sub, alloc);
+    EXPECT_FALSE(audit_sub.state_sewing_valid);
+    EXPECT_FALSE(audit_sub.rdm_pairing_valid);
+    EXPECT_THROW(
+        (void)RunNEVPT2<C>(
+            ints, ref_sub,
+            NEVPT2Options{.method = NEVPT2Method::kMS,
+                          .ms_contraction = MSContraction::kMSMR,
+                          .time_reversal = ICTimeReversalPolicy::kForce},
+            alloc),
+        ArrayError);
+
+    // Negative test 4: Nonmonomial sewing (rotate (0,2) while leaving partners
+    // (1,3) unrotated, so model space is still Theta-closed but Theta|0'> is a
+    // nontrivial superposition of |1'> and |3'>).
+    const double c45 = std::cos(0.42), s45 = std::sin(0.42);
+    const std::array<C, 16> u_nm{
+        C(c45),  C(0), C(s45), C(0), C(0), C(1), C(0), C(0),
+        -C(s45), C(0), C(c45), C(0), C(0), C(0), C(0), C(1)};
+    const auto ref_nm =
+        ref4.RotateStates(NDArray<const C, 2>(u_nm, {4, 4}), ints, alloc);
+    const auto audit_nm = ICAuditTimeReversal<C>(ints, ref_nm, alloc);
+    EXPECT_FALSE(audit_nm.state_sewing_valid);
+    EXPECT_THROW(
+        (void)RunNEVPT2<C>(
+            ints, ref_nm,
+            NEVPT2Options{.method = NEVPT2Method::kMS,
+                          .ms_contraction = MSContraction::kMSMR,
+                          .time_reversal = ICTimeReversalPolicy::kForce},
+            alloc),
+        ArrayError);
+  }
+
+  // 2. Negative test 1: TR-breaking complex Hamiltonian -> audit MUST disable
+  //    TR, kAuto MUST fall back safely, and kForce MUST throw!
+  {
+    auto ints_brk = make_complex_tr_ham(0.15);
+    const auto [evals, evecs] = solve_active_fci(ints_brk, 5);
+    const auto dim = evals.Size();
+    ICReference<C> ref_brk;
+    ref_brk.n_active = na;
+    ref_brk.n_act_elec = 5;
+    ref_brk.n_states = 2;
+    ref_brk.ci_dim = dim;
+    ref_brk.sa_weights = AllocateSolverBuffer<double>(alloc, 2);
+    ref_brk.sa_weights.Data()[0] = 0.5;
+    ref_brk.sa_weights.Data()[1] = 0.5;
+    ref_brk.ci_vectors = AllocateSolverBuffer<C>(alloc, 2 * dim);
+    for (std::size_t s = 0; s < 2; ++s) {
+      for (std::size_t d = 0; d < dim; ++d) {
+        ref_brk.ci_vectors.Data()[s * dim + d] = evecs.Data()[d * dim + s];
+      }
+    }
+    ref_brk.SetActiveKramersAction(act_p, act_k, alloc);
+    ref_brk.PopulateReferenceHamiltonian(ints_brk, alloc);
+    ints_brk.UpdateFock(
+        NDArray<const C, 2>(ref_brk.sa_rdm1.Span(), {na, na}), alloc);
+
+    const auto audit_brk = ICAuditTimeReversal<C>(ints_brk, ref_brk, alloc);
+    EXPECT_FALSE(audit_brk.hamiltonian_tr_valid);
+    EXPECT_FALSE(audit_brk.derived_operator_valid);
+    EXPECT_THROW(
+        (void)RunNEVPT2<C>(
+            ints_brk, ref_brk,
+            NEVPT2Options{.method = NEVPT2Method::kMS,
+                          .ms_contraction = MSContraction::kMSMR,
+                          .time_reversal = ICTimeReversalPolicy::kForce},
+            alloc),
+        ArrayError);
+    const auto r_off = RunNEVPT2<C>(
+        ints_brk, ref_brk,
+        NEVPT2Options{.method = NEVPT2Method::kMS,
+                      .ms_contraction = MSContraction::kMSMR,
+                      .time_reversal = ICTimeReversalPolicy::kOff},
+        alloc);
+    const auto r_auto = RunNEVPT2<C>(
+        ints_brk, ref_brk,
+        NEVPT2Options{.method = NEVPT2Method::kMS,
+                      .ms_contraction = MSContraction::kMSMR,
+                      .time_reversal = ICTimeReversalPolicy::kAuto},
+        alloc);
+    EXPECT_EQ(r_auto.profile.rdm_generation_count, 3UZ);
+    for (std::size_t i = 0; i < 2; ++i) {
+      EXPECT_NEAR(r_auto.total_energies.Data()[i],
+                  r_off.total_energies.Data()[i], 1e-11);
+    }
+  }
+
+  // 3. Even-electron CAS(4e, 6s) non-degenerate self-partner state (Theta^2 =
+  // +1).
+  {
+    auto ints = make_complex_tr_ham(0.0);
+    const auto [evals, evecs] = solve_active_fci(ints, 4);
+    const auto dim = evals.Size();
+    ICReference<C> ref1;
+    ref1.n_active = na;
+    ref1.n_act_elec = 4;
+    ref1.n_states = 1;
+    ref1.ci_dim = dim;
+    ref1.sa_weights = AllocateSolverBuffer<double>(alloc, 1);
+    ref1.sa_weights.Data()[0] = 1.0;
+    ref1.ci_vectors = AllocateSolverBuffer<C>(alloc, dim);
+    for (std::size_t d = 0; d < dim; ++d) {
+      ref1.ci_vectors.Data()[d] = evecs.Data()[d * dim + 0];
+    }
+    ref1.SetActiveKramersAction(act_p, act_k, alloc);
+    ref1.PopulateReferenceHamiltonian(ints, alloc);
+    ints.UpdateFock(NDArray<const C, 2>(ref1.sa_rdm1.Span(), {na, na}), alloc);
+    const auto audit = ICAuditTimeReversal<C>(ints, ref1, alloc);
+    EXPECT_TRUE(audit.derived_operator_valid);
+    EXPECT_EQ(audit.state_partner.Data()[0], 0UZ);
+    const auto r_off = RunNEVPT2<C>(
+        ints, ref1,
+        NEVPT2Options{.method = NEVPT2Method::kSS,
+                      .time_reversal = ICTimeReversalPolicy::kOff},
+        alloc);
+    const auto r_auto = RunNEVPT2<C>(
+        ints, ref1,
+        NEVPT2Options{.method = NEVPT2Method::kSS,
+                      .time_reversal = ICTimeReversalPolicy::kForce},
+        alloc);
+    EXPECT_NEAR(r_auto.total_energies.Data()[0], r_off.total_energies.Data()[0],
+                1e-11);
+  }
+}
 
 }  // namespace autoqc
 

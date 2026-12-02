@@ -4131,5 +4131,304 @@ class WickCanonicalUnaryKernel {
   std::optional<UnarySymState> sym_state_;
 };
 
+// Generic per-axis monomial semilinear transformation on a tensor of arity r:
+//   (Phi(T))[i_0, ..., i_{r-1}] =
+//     omega * (prod_a phase[a][i_a]) * op(T[partner[0][i_0], ...,
+//     partner[r-1][i_{r-1}]]),
+// where op(x) = conj(x) if conjugate else x, each partner[a] is a bijection on
+// [0, domains[a].extent), and |phase[a][i]| == |omega| == 1.
+// Method-neutral infrastructure: encodes no physics or symmetry assumptions.
+template <ModuleMemoryElement T, std::size_t rank>
+struct WickSemilinearTransform {
+  std::size_t arity = 0;
+  std::array<IndexSpace, rank> domains{};
+  std::array<std::span<const std::size_t>, rank> partner{};
+  std::array<std::span<const T>, rank> phase{};
+  T omega{1};
+  bool conjugate = false;
+
+  void Validate() const {
+    ArrayRequire(arity <= rank, ArrayErrorCode::kShape);
+    ArrayRequire(std::abs(std::abs(omega) - 1.0) <= 1e-10,
+                 ArrayErrorCode::kNumeric);
+    for (std::size_t a = 0; a < arity; ++a) {
+      const auto n = domains[a].extent;
+      ArrayRequire(domains[a].identity != 0 && partner[a].size() == n &&
+                       phase[a].size() == n,
+                   ArrayErrorCode::kLayout);
+      for (std::size_t i = 0; i < n; ++i) {
+        ArrayRequire(partner[a][i] < n, ArrayErrorCode::kBounds);
+        ArrayRequire(std::abs(std::abs(phase[a][i]) - 1.0) <= 1e-10,
+                     ArrayErrorCode::kNumeric);
+        for (std::size_t j = i + 1; j < n; ++j) {
+          ArrayRequire(partner[a][i] != partner[a][j],
+                       ArrayErrorCode::kLayout);
+        }
+      }
+    }
+  }
+
+  T Eval(const WickContractionInput<T, rank>& src,
+         std::span<const std::size_t> coords) const {
+    ArrayRequire(src.Rank() == arity && coords.size() == arity,
+                 ArrayErrorCode::kShape);
+    std::array<std::size_t, rank> mapped{};
+    T coeff = omega;
+    for (std::size_t a = 0; a < arity; ++a) {
+      ArrayRequire(src.Domains()[a] == domains[a] &&
+                       coords[a] < domains[a].extent,
+                   ArrayErrorCode::kLayout);
+      mapped[a] = partner[a][coords[a]];
+      coeff *= phase[a][coords[a]];
+    }
+    const T raw = src.Read(std::span<const std::size_t>(mapped).first(arity));
+    return coeff * (conjugate ? ArrayConjugate(raw) : raw);
+  }
+};
+
+// Compose out = second o first into caller-owned partner/phase buffers.
+template <ModuleMemoryElement T, std::size_t rank>
+WickSemilinearTransform<T, rank> WickSemilinearComposeInto(
+    const WickSemilinearTransform<T, rank>& second,
+    const WickSemilinearTransform<T, rank>& first,
+    std::array<std::span<std::size_t>, rank> out_partner,
+    std::array<std::span<T>, rank> out_phase) {
+  second.Validate();
+  first.Validate();
+  ArrayRequire(second.arity == first.arity, ArrayErrorCode::kShape);
+  WickSemilinearTransform<T, rank> out{};
+  out.arity = second.arity;
+  out.conjugate = (second.conjugate != first.conjugate);
+  out.omega = second.omega *
+              (second.conjugate ? ArrayConjugate(first.omega) : first.omega);
+  for (std::size_t a = 0; a < out.arity; ++a) {
+    ArrayRequire(second.domains[a] == first.domains[a],
+                 ArrayErrorCode::kLayout);
+    const auto n = second.domains[a].extent;
+    ArrayRequire(out_partner[a].size() == n && out_phase[a].size() == n,
+                 ArrayErrorCode::kShape);
+    out.domains[a] = second.domains[a];
+    for (std::size_t i = 0; i < n; ++i) {
+      const auto mid = second.partner[a][i];
+      out_partner[a][i] = first.partner[a][mid];
+      const T p1 = second.conjugate ? ArrayConjugate(first.phase[a][mid])
+                                    : first.phase[a][mid];
+      out_phase[a][i] = second.phase[a][i] * p1;
+    }
+    out.partner[a] = out_partner[a];
+    out.phase[a] = out_phase[a];
+  }
+  return out;
+}
+
+// Compute inverse transform inv such that (inv o tr)(T) == T.
+template <ModuleMemoryElement T, std::size_t rank>
+WickSemilinearTransform<T, rank> WickSemilinearInverseInto(
+    const WickSemilinearTransform<T, rank>& tr,
+    std::array<std::span<std::size_t>, rank> out_partner,
+    std::array<std::span<T>, rank> out_phase) {
+  tr.Validate();
+  WickSemilinearTransform<T, rank> inv{};
+  inv.arity = tr.arity;
+  inv.conjugate = tr.conjugate;
+  inv.omega = tr.conjugate ? tr.omega : ArrayConjugate(tr.omega);
+  for (std::size_t a = 0; a < inv.arity; ++a) {
+    const auto n = tr.domains[a].extent;
+    ArrayRequire(out_partner[a].size() == n && out_phase[a].size() == n,
+                 ArrayErrorCode::kShape);
+    inv.domains[a] = tr.domains[a];
+    for (std::size_t i = 0; i < n; ++i) {
+      const auto j = tr.partner[a][i];
+      out_partner[a][j] = i;
+      out_phase[a][j] =
+          tr.conjugate ? tr.phase[a][i] : ArrayConjugate(tr.phase[a][i]);
+    }
+    inv.partner[a] = out_partner[a];
+    inv.phase[a] = out_phase[a];
+  }
+  return inv;
+}
+
+// Apply a generic WickSemilinearTransform out-of-place to a dense tensor.
+template <ModuleMemoryElement T, std::size_t rank>
+void WickSemilinearApplyDenseInto(const WickSemilinearTransform<T, rank>& tr,
+                                  const WickContractionInput<T, rank>& src,
+                                  NDArray<T> dst) {
+  tr.Validate();
+  ArrayRequire(src.Rank() == tr.arity && dst.Rank() == tr.arity,
+               ArrayErrorCode::kShape);
+  ArrayCheckOutput(dst, src.Payload());
+  for (std::size_t a = 0; a < tr.arity; ++a) {
+    ArrayRequire(src.Domains()[a] == tr.domains[a] &&
+                     dst.shape()[a] == tr.domains[a].extent,
+                 ArrayErrorCode::kLayout);
+  }
+  const auto total = dst.Size();
+  if (total == 0) {
+    return;
+  }
+  if (tr.arity == 0) {
+    const T raw = src.Read({});
+    dst.Storage()[dst.Origin()] =
+        tr.omega * (tr.conjugate ? ArrayConjugate(raw) : raw);
+    return;
+  }
+  const bool dst_contig = dst.IsContiguous() && !dst.IsConjugated();
+  auto* dst_ptr = dst_contig ? (dst.Storage().data() + dst.Origin()) : nullptr;
+  for (std::size_t flat = 0; flat < total; ++flat) {
+    std::array<std::size_t, rank> coords{}, mapped{};
+    auto rem = flat;
+    for (std::size_t a = tr.arity; a-- > 0;) {
+      coords[a] = rem % tr.domains[a].extent;
+      rem /= tr.domains[a].extent;
+    }
+    T coeff = tr.omega;
+    for (std::size_t a = 0; a < tr.arity; ++a) {
+      mapped[a] = tr.partner[a][coords[a]];
+      coeff *= tr.phase[a][coords[a]];
+    }
+    const T raw =
+        src.Read(std::span<const std::size_t>(mapped).first(tr.arity));
+    const T val = coeff * (tr.conjugate ? ArrayConjugate(raw) : raw);
+    if (dst_contig) {
+      dst_ptr[flat] = val;
+    } else {
+      dst.Storage()[as<std::size_t>(as<std::ptrdiff_t>(dst.Origin()) +
+                                    dst.LinearOffset(flat))] = val;
+    }
+  }
+}
+
+// Apply a generic WickSemilinearTransform directly on a 2-group antisymmetric
+// colex packed tensor [C(n, k), C(n, k)] -> [C(n, k), C(n, k)] without ever
+// materializing dense n^(2k) storage.
+template <std::size_t k, ModuleMemoryElement T, std::size_t rank>
+void WickSemilinearApplyAntisymPackedInto(
+    const WickSemilinearTransform<T, rank>& tr, NDArray<const T, 2> src,
+    NDArray<T, 2> dst, std::pmr::memory_resource* resource, int threads = 1) {
+  static_assert(k >= 1 && k <= 4 && 2 * k <= rank);
+  tr.Validate();
+  ArrayRequire(tr.arity == 2 * k && resource != nullptr,
+               ArrayErrorCode::kShape);
+  const auto n = tr.domains[0].extent;
+  for (std::size_t a = 1; a < k; ++a) {
+    ArrayRequire(tr.domains[a] == tr.domains[0] &&
+                     std::ranges::equal(tr.partner[a], tr.partner[0]) &&
+                     std::ranges::equal(tr.phase[a], tr.phase[0]),
+                 ArrayErrorCode::kLayout);
+  }
+  for (std::size_t a = k + 1; a < 2 * k; ++a) {
+    ArrayRequire(tr.domains[a] == tr.domains[k] &&
+                     std::ranges::equal(tr.partner[a], tr.partner[k]) &&
+                     std::ranges::equal(tr.phase[a], tr.phase[k]),
+                 ArrayErrorCode::kLayout);
+  }
+  const auto c_left = WickCombinationCount(n, k);
+  const auto c_right = WickCombinationCount(tr.domains[k].extent, k);
+  ArrayRequire(src.shape()[0] == c_left && src.shape()[1] == c_right &&
+                   dst.shape()[0] == c_left && dst.shape()[1] == c_right,
+               ArrayErrorCode::kShape);
+  ArrayCheckOutput(dst, src);
+  if (c_left == 0 || c_right == 0) {
+    return;
+  }
+
+  auto build_half = [&](std::size_t ext, std::span<const std::size_t> part,
+                        std::span<const T> ph,
+                        std::pmr::vector<std::uint32_t>& src_idx,
+                        std::pmr::vector<T>& out_ph) {
+    const auto c = WickCombinationCount(ext, k);
+    src_idx.resize(c);
+    out_ph.resize(c);
+    std::array<std::size_t, k> cur{};
+    auto rec = [&](auto&& self, std::size_t depth, std::size_t min_v,
+                   std::size_t code) -> void {
+      if (depth == k) {
+        std::array<std::size_t, k> mapped{};
+        T prod{1};
+        for (std::size_t m = 0; m < k; ++m) {
+          mapped[m] = part[cur[m]];
+          prod *= ph[cur[m]];
+        }
+        int sgn = 1;
+        for (std::size_t i = 1; i < k; ++i) {
+          for (auto j = i; j && mapped[j] < mapped[j - 1]; --j) {
+            std::swap(mapped[j], mapped[j - 1]);
+            sgn = -sgn;
+          }
+        }
+        std::size_t sc = 0;
+        for (std::size_t m = 0; m < k; ++m) {
+          sc += WickFastBinomial(mapped[m], m + 1);
+        }
+        src_idx[code] = as<std::uint32_t>(sc);
+        out_ph[code] = (sgn < 0) ? -prod : prod;
+        return;
+      }
+      for (std::size_t v = min_v; v + (k - 1 - depth) < ext; ++v) {
+        cur[depth] = v;
+        self(self, depth + 1, v + 1,
+             code + WickFastBinomial(v, depth + 1));
+      }
+    };
+    rec(rec, 0, 0, 0);
+  };
+
+  std::pmr::vector<std::uint32_t> l_idx(resource), r_idx(resource);
+  std::pmr::vector<T> l_ph(resource), r_ph(resource);
+  build_half(n, tr.partner[0], tr.phase[0], l_idx, l_ph);
+  build_half(tr.domains[k].extent, tr.partner[k], tr.phase[k], r_idx, r_ph);
+
+  const bool fast = src.IsContiguous() && !src.IsConjugated() &&
+                    dst.IsContiguous() && !dst.IsConjugated();
+  const auto* sbase = fast ? (src.Storage().data() + src.Origin()) : nullptr;
+  auto* dbase = fast ? (dst.Storage().data() + dst.Origin()) : nullptr;
+  const bool do_conj = tr.conjugate;
+  const T omega = tr.omega;
+  int use_t = 1;
+#ifdef _OPENMP
+  if (threads > 1 && omp_get_level() == 0 && c_left * c_right >= 4096 &&
+      c_left >= 8) {
+    use_t = threads;
+  }
+#else
+  (void)threads;
+#endif
+  auto do_row = [&](std::size_t p) {
+    const auto sp = as<std::size_t>(l_idx[p]);
+    const T wp = omega * l_ph[p];
+    if (fast) {
+      const auto* srow = sbase + sp * c_right;
+      auto* drow = dbase + p * c_right;
+      if (do_conj) {
+        for (std::size_t q = 0; q < c_right; ++q) {
+          drow[q] = wp * r_ph[q] * ArrayConjugate(srow[r_idx[q]]);
+        }
+      } else {
+        for (std::size_t q = 0; q < c_right; ++q) {
+          drow[q] = wp * r_ph[q] * srow[r_idx[q]];
+        }
+      }
+    } else {
+      for (std::size_t q = 0; q < c_right; ++q) {
+        const T raw = src.At({sp, as<std::size_t>(r_idx[q])});
+        dst.At({p, q}) = wp * r_ph[q] * (do_conj ? ArrayConjugate(raw) : raw);
+      }
+    }
+  };
+  if (use_t > 1) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(use_t)
+#endif
+    for (std::size_t p = 0; p < c_left; ++p) {
+      do_row(p);
+    }
+  } else {
+    for (std::size_t p = 0; p < c_left; ++p) {
+      do_row(p);
+    }
+  }
+}
+
 }  // namespace autoqc
 #endif  // AUTOQC_WICK_PACKED_HPP

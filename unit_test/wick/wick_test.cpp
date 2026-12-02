@@ -1712,4 +1712,150 @@ TEST(WickTest, W4aSymmetryBlockLowering) {
   EXPECT_EQ(budget.Stats().live_bytes, 0);
 }
 
+TEST(WickTest, W4bGenericSemilinearTransform) {
+  BudgetAllocator budget(SystemAllocator(), 32UZ << 20);
+  const auto alloc = budget.GetAllocator();
+  PmrResource pmr(alloc);
+  using C = std::complex<double>;
+
+  constexpr std::size_t n = 6;
+  const IndexSpace sp_a{.identity = 71, .extent = n};
+  const IndexSpace sp_b{.identity = 72, .extent = n};
+  const std::array<std::size_t, n> perm1{3, 0, 5, 1, 4, 2};
+  const std::array<std::size_t, n> perm2{1, 0, 3, 2, 5, 4};
+  std::array<C, n> ph1{}, ph2{}, ph1_conj{};
+  for (std::size_t i = 0; i < n; ++i) {
+    const double a1 = 0.41 * as<double>(i) + 0.17;
+    const double a2 = -0.63 * as<double>(i) + 0.29;
+    ph1[i] = {std::cos(a1), std::sin(a1)};
+    ph1_conj[i] = std::conj(ph1[i]);
+    ph2[i] = {std::cos(a2), std::sin(a2)};
+  }
+  const C omega1{std::cos(0.73), std::sin(0.73)};
+  const C omega2{std::cos(-0.52), std::sin(-0.52)};
+
+  // 1. Dense rank-2 transform: composition, inverse, IndexSpace mismatch.
+  {
+    auto src_buf = AllocateSolverBuffer<C>(alloc, n * n);
+    for (std::size_t i = 0; i < n * n; ++i) {
+      src_buf.Span()[i] = {0.11 * as<double>(i % 13) - 0.5,
+                           -0.07 * as<double>((i * 5) % 11) + 0.3};
+    }
+    const std::array doms{sp_a, sp_b};
+    const std::array<std::size_t, 2> sh{n, n};
+    const std::array<std::ptrdiff_t, 2> st{as<std::ptrdiff_t>(n), 1};
+    const auto src = WickContractionInput<C, 4>::Dense(
+        NDArray<const C>(src_buf.Span(), sh, st), doms);
+
+    WickSemilinearTransform<C, 4> t1{};
+    t1.arity = 2;
+    t1.domains = {sp_a, sp_b};
+    t1.partner = {perm1, perm2};
+    t1.phase = {ph1, ph2};
+    t1.omega = omega1;
+    t1.conjugate = true;
+
+    WickSemilinearTransform<C, 4> t2{};
+    t2.arity = 2;
+    t2.domains = {sp_a, sp_b};
+    t2.partner = {perm2, perm1};
+    t2.phase = {ph2, ph1};
+    t2.omega = omega2;
+    t2.conjugate = true;
+
+    // Apply t1 then t2 sequentially vs composed (t2 o t1).
+    auto mid_buf = AllocateSolverBuffer<C>(alloc, n * n);
+    auto seq_buf = AllocateSolverBuffer<C>(alloc, n * n);
+    auto cmp_buf = AllocateSolverBuffer<C>(alloc, n * n);
+    WickSemilinearApplyDenseInto(t1, src, NDArray<C>(mid_buf.Span(), sh, st));
+    const auto mid = WickContractionInput<C, 4>::Dense(
+        NDArray<const C>(mid_buf.Span(), sh, st), doms);
+    WickSemilinearApplyDenseInto(t2, mid, NDArray<C>(seq_buf.Span(), sh, st));
+
+    std::array<std::array<std::size_t, n>, 4> cp_arr{};
+    std::array<std::array<C, n>, 4> cph_arr{};
+    const auto composed = WickSemilinearComposeInto(
+        t2, t1, {cp_arr[0], cp_arr[1], {}, {}},
+        {cph_arr[0], cph_arr[1], {}, {}});
+    EXPECT_FALSE(composed.conjugate);  // antilinear o antilinear == linear
+    WickSemilinearApplyDenseInto(composed, src,
+                                 NDArray<C>(cmp_buf.Span(), sh, st));
+    for (std::size_t i = 0; i < n * n; ++i) {
+      EXPECT_NEAR(std::abs(seq_buf.Span()[i] - cmp_buf.Span()[i]), 0.0, 1e-12);
+    }
+
+    // Inverse check: (t1^{-1} o t1)(src) == src.
+    std::array<std::array<std::size_t, n>, 4> ip_arr{};
+    std::array<std::array<C, n>, 4> iph_arr{};
+    const auto inv1 = WickSemilinearInverseInto(
+        t1, {ip_arr[0], ip_arr[1], {}, {}}, {iph_arr[0], iph_arr[1], {}, {}});
+    auto back_buf = AllocateSolverBuffer<C>(alloc, n * n);
+    WickSemilinearApplyDenseInto(inv1, mid,
+                                 NDArray<C>(back_buf.Span(), sh, st));
+    for (std::size_t i = 0; i < n * n; ++i) {
+      EXPECT_NEAR(std::abs(back_buf.Span()[i] - src_buf.Span()[i]), 0.0, 1e-12);
+    }
+
+    // IndexSpace mismatch must throw ArrayError.
+    auto bad_t1 = t1;
+    bad_t1.domains[1] = sp_a;  // wrong identity!
+    EXPECT_THROW(
+        WickSemilinearApplyDenseInto(bad_t1, src,
+                                     NDArray<C>(back_buf.Span(), sh, st)),
+        ArrayError);
+  }
+
+  // 2. Packed antisymmetric [C(n, 2), C(n, 2)] and [C(n, 4), C(n, 4)] vs dense.
+  auto test_packed = [&]<std::size_t deg>() {
+    const auto c = WickCombinationCount(n, deg);
+    auto src_p = AllocateSolverBuffer<C>(alloc, c * c);
+    auto dst_p = AllocateSolverBuffer<C>(alloc, c * c);
+    for (std::size_t i = 0; i < c * c; ++i) {
+      src_p.Span()[i] = {0.07 * as<double>((i * 13 + 2) % 29) - 0.8,
+                         0.05 * as<double>((i * 7 + 5) % 23) - 0.5};
+    }
+    WickSemilinearTransform<C, 8> tr{};
+    tr.arity = 2 * deg;
+    tr.omega = omega1;
+    tr.conjugate = true;
+    for (std::size_t m = 0; m < deg; ++m) {
+      tr.domains[m] = sp_a;
+      tr.partner[m] = perm1;
+      tr.phase[m] = ph1_conj;
+      tr.domains[deg + m] = sp_a;
+      tr.partner[deg + m] = perm1;
+      tr.phase[deg + m] = ph1;
+    }
+    WickSemilinearApplyAntisymPackedInto<deg>(
+        tr, NDArray<const C, 2>(src_p.Span(), {c, c}),
+        NDArray<C, 2>(dst_p.Span(), {c, c}), &pmr, 2);
+
+    std::array<IndexSpace, 8> doms{};
+    for (std::size_t m = 0; m < 2 * deg; ++m) doms[m] = sp_a;
+    const std::array<std::size_t, 2> grps{deg, deg}, sh{c, c};
+    const std::array<std::ptrdiff_t, 2> st{as<std::ptrdiff_t>(c), 1};
+    const auto src_in = WickContractionInput<C, 8>::Packed(
+        NDArray<const C>(src_p.Span(), sh, st),
+        std::span<const IndexSpace>(doms).first(2 * deg), grps);
+    const auto dst_in = WickContractionInput<C, 8>::Packed(
+        NDArray<const C>(dst_p.Span(), sh, st),
+        std::span<const IndexSpace>(doms).first(2 * deg), grps);
+
+    // Check random/exhaustive coordinates against tr.Eval(src_in, coords).
+    std::array<std::size_t, 2 * deg> coords{};
+    for (std::size_t trial = 0; trial < 200; ++trial) {
+      for (std::size_t a = 0; a < 2 * deg; ++a) {
+        coords[a] = (trial * 7 + a * 3 + (trial / (a + 1))) % n;
+      }
+      const C got = dst_in.Read(coords);
+      const C expected = tr.Eval(src_in, coords);
+      EXPECT_NEAR(std::abs(got - expected), 0.0, 1e-12);
+    }
+  };
+  test_packed.template operator()<2>();
+  test_packed.template operator()<4>();
+
+  EXPECT_EQ(budget.Stats().live_bytes, 0);
+}
+
 }  // namespace autoqc
