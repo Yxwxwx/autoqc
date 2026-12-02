@@ -311,9 +311,9 @@ void CIPackedSymmetryRDMFromDeterminantsInto(
 
   using Word = CIDeterminantSpace::Word;
   const CIDeterminantSpace space(modes, electrons, allocator, kMaxAllocation);
-  ArrayRequire(bra.Size() == space.Dimension() &&
-                   ket.Size() == space.Dimension(),
-               ArrayErrorCode::kShape);
+  ArrayRequire(
+      bra.Size() == space.Dimension() && ket.Size() == space.Dimension(),
+      ArrayErrorCode::kShape);
   const bool share = bra.data() == ket.data() &&
                      bra.strides()[0] == ket.strides()[0] &&
                      bra.IsConjugated() == ket.IsConjugated();
@@ -464,8 +464,8 @@ void CIPackedSymmetryRDMFromDeterminantsInto(
   const bool direct_out = output.IsContiguous() && !output.IsConjugated() &&
                           output.strides()[1] == 1 &&
                           output.strides()[0] == as<std::ptrdiff_t>(channels);
-  auto* out_data = direct_out ? (output.Storage().data() + output.Origin())
-                              : nullptr;
+  auto* out_data =
+      direct_out ? (output.Storage().data() + output.Origin()) : nullptr;
   const std::uint8_t shift = mul(ket_ir, dual(bra_ir));
 
   for (std::uint8_t gp = 0; gp < irrep_count; ++gp) {
@@ -479,9 +479,9 @@ void CIPackedSymmetryRDMFromDeterminantsInto(
     }
     const auto pg = std::min<std::size_t>(page_rows, spectators.Dimension());
     auto lpanel = AllocateSolverBuffer<T>(allocator, ArrayMultiply(pg, np));
-    auto rpanel = share
-                      ? Buffer<T>{}
-                      : AllocateSolverBuffer<T>(allocator, ArrayMultiply(pg, nq));
+    auto rpanel =
+        share ? Buffer<T>{}
+              : AllocateSolverBuffer<T>(allocator, ArrayMultiply(pg, nq));
     auto block = AllocateSolverBuffer<T>(allocator, ArrayMultiply(np, nq));
     std::ranges::fill(block.Span(), T{});
     NDArray<T, 2> block_arr(block.Span(), {np, nq});
@@ -497,11 +497,13 @@ void CIPackedSymmetryRDMFromDeterminantsInto(
         const auto ls = llinks[li].spectator;
         const auto rs = rlinks[ri].spectator;
         if (ls < rs) {
-          while (li < llinks.size() && llinks[li].spectator == ls) ++li;
+          while (li < llinks.size() && llinks[li].spectator == ls)
+            ++li;
           continue;
         }
         if (rs < ls) {
-          while (ri < rlinks.size() && rlinks[ri].spectator == rs) ++ri;
+          while (ri < rlinks.size() && rlinks[ri].spectator == rs)
+            ++ri;
           continue;
         }
         auto* lrow = lpanel.Data() + rows * np;
@@ -523,10 +525,9 @@ void CIPackedSymmetryRDMFromDeterminantsInto(
       if (rows > 0) {
         const NDArray<const T, 2> bra_p(lpanel.Span().first(rows * np),
                                         {rows, np});
-        const NDArray<const T, 2> ket_p(
-            share ? lpanel.Span().first(rows * np)
-                  : rpanel.Span().first(rows * nq),
-            {rows, nq});
+        const NDArray<const T, 2> ket_p(share ? lpanel.Span().first(rows * np)
+                                              : rpanel.Span().first(rows * nq),
+                                        {rows, nq});
         MatmulInto(bra_p.Adjoint(), ket_p, block_arr, {}, T{1}, T{1});
       }
     }

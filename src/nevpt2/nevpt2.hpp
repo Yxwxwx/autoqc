@@ -2520,14 +2520,16 @@ NEVPT2Result<T> RunFICOrMSFICNEVPT2OutOfCore(
           options.use_symmetry && ref.has_state_symmetry &&
           ref.state_irreps.Size() == n_m && ints.symmetry.IsNontrivial() &&
           ints.symmetry.mo_irreps.Size() == ints.dims.Total();
-      const ICSymmetryInfo* ooc_sym_ptr = ooc_use_sym ? &ints.symmetry : nullptr;
-      const auto ooc_active_ir =
-          ooc_use_sym ? ints.symmetry.ActiveIrreps(ints.dims)
-                      : std::span<const std::uint8_t>{};
+      const ICSymmetryInfo* ooc_sym_ptr =
+          ooc_use_sym ? &ints.symmetry : nullptr;
+      const auto ooc_active_ir = ooc_use_sym
+                                     ? ints.symmetry.ActiveIrreps(ints.dims)
+                                     : std::span<const std::uint8_t>{};
       std::array<Buffer<std::uint8_t>, kClasses> ooc_op_ir{};
       if (ooc_use_sym) {
         for (std::size_t c = 0; c < kClasses; ++c) {
-          ooc_op_ir[c] = AllocateSolverBuffer<std::uint8_t>(allocator, d_act[c]);
+          ooc_op_ir[c] =
+              AllocateSolverBuffer<std::uint8_t>(allocator, d_act[c]);
           ICActiveOperatorIrrepsInto<T>(c, ooc_active_ir, ints.symmetry,
                                         ooc_op_ir[c].Span());
         }

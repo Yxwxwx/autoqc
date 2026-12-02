@@ -71,10 +71,9 @@ class WickContractionWorkspace {
       WickContractionMode mode = WickContractionMode::kValue) {
     return LayoutFor(inputs, mode, {}, 0);
   }
-  static auto ValueLayout(
-      std::span<const Binding> inputs,
-      std::span<const CanonicalSpec> canonical_outputs = {},
-      std::size_t min_pack_intermediate_elems = 65536) {
+  static auto ValueLayout(std::span<const Binding> inputs,
+                          std::span<const CanonicalSpec> canonical_outputs = {},
+                          std::size_t min_pack_intermediate_elems = 65536) {
     return LayoutFor(inputs, WickContractionMode::kValue, canonical_outputs,
                      min_pack_intermediate_elems);
   }
@@ -231,9 +230,10 @@ class WickContractionWorkspace {
         const auto& rule = packed_->sym_rules[step];
         const auto& grp = packed_->bindings[spec.output].Symmetry().group;
         const auto sa = packed_->bindings[spec.inputs[0]].Symmetry().sector;
-        const auto sb = (PortCount(step) == 2)
-                            ? packed_->bindings[spec.inputs[1]].Symmetry().sector
-                            : std::uint8_t{0};
+        const auto sb =
+            (PortCount(step) == 2)
+                ? packed_->bindings[spec.inputs[1]].Symmetry().sector
+                : std::uint8_t{0};
         const auto new_sec = rule.EvalSector(grp, sa, sb);
         if (spec.first) {
           packed_->bindings[spec.output].SetSymmetrySector(new_sec);
@@ -244,10 +244,10 @@ class WickContractionWorkspace {
         }
       }
       if (packed_->panels[step]) {
-        packed_->panels[step]->Rebind(
-            EffectiveBinding(spec.inputs[0]),
-            PortCount(step) == 2 ? EffectiveBinding(spec.inputs[1])
-                                 : packed_->bindings[spec.inputs[1]]);
+        packed_->panels[step]->Rebind(EffectiveBinding(spec.inputs[0]),
+                                      PortCount(step) == 2
+                                          ? EffectiveBinding(spec.inputs[1])
+                                          : packed_->bindings[spec.inputs[1]]);
       }
     }
     state_ = WickContractionState::kUninitialized;
@@ -606,8 +606,8 @@ class WickContractionWorkspace {
           const bool uses_panels =
               a.IsPacked() || (PortCount(prod) == 2 && b.IsPacked()) ||
               (PortCount(prod) == 2 &&
-               WickContractionPanels<T, Data::kRank>::
-                   HasSharedContractedReduction(sp, a, b));
+               WickContractionPanels<
+                   T, Data::kRank>::HasSharedContractedReduction(sp, a, b));
           if (!uses_panels) {
             continue;
           }
@@ -865,20 +865,18 @@ class WickContractionWorkspace {
         const bool a_packed =
             a.IsPacked() && !(spec.inputs[0] < Data::kLeaves &&
                               packed_->expanded_leaf[spec.inputs[0]]);
-        const bool b_packed =
-            PortCount(step) == 2 && b.IsPacked() &&
-            !(spec.inputs[1] < Data::kLeaves &&
-              packed_->expanded_leaf[spec.inputs[1]]);
+        const bool b_packed = PortCount(step) == 2 && b.IsPacked() &&
+                              !(spec.inputs[1] < Data::kLeaves &&
+                                packed_->expanded_leaf[spec.inputs[1]]);
         if (info.is_canon[spec.output]) {
           if (IsBijectiveUnaryStep(step)) {
             std::pmr::polymorphic_allocator<
                 WickCanonicalUnaryKernel<T, Data::kRank>>
                 uowner(&packed_->resource);
-            packed_->canon_unary[step] =
-                uowner.template new_object<
-                    WickCanonicalUnaryKernel<T, Data::kRank>>(
-                    spec, a, info.canon_specs[spec.output], execution,
-                    &packed_->resource);
+            packed_->canon_unary[step] = uowner.template new_object<
+                WickCanonicalUnaryKernel<T, Data::kRank>>(
+                spec, a, info.canon_specs[spec.output], execution,
+                &packed_->resource);
             continue;
           }
           WickContractionPanels<T, Data::kRank> panel(
@@ -901,8 +899,8 @@ class WickContractionWorkspace {
             info.is_packed_interm[spec.output] || a_packed || b_packed ||
             has_sym ||
             (PortCount(step) == 2 &&
-             WickContractionPanels<T, Data::kRank>::HasSharedContractedReduction(
-                 spec, a, b));
+             WickContractionPanels<
+                 T, Data::kRank>::HasSharedContractedReduction(spec, a, b));
         if (use_panels) {
           WickContractionPanels<T, Data::kRank> panel(
               spec, a, b, PortCount(step), workspace_limit, execution,
@@ -1206,11 +1204,11 @@ class WickContractionWorkspace {
     }
     if (packed_ && packed_->panels[step]) {
       const auto& spec = Data::steps[step];
-      packed_->panels[step]->Validate(
-          EffectiveBinding(spec.inputs[0]),
-          PortCount(step) == 2 ? EffectiveBinding(spec.inputs[1])
-                               : packed_->bindings[spec.inputs[1]],
-          Mutable(spec.output), scratch);
+      packed_->panels[step]->Validate(EffectiveBinding(spec.inputs[0]),
+                                      PortCount(step) == 2
+                                          ? EffectiveBinding(spec.inputs[1])
+                                          : packed_->bindings[spec.inputs[1]],
+                                      Mutable(spec.output), scratch);
       return;
     }
     const auto ports = Ports(step);
@@ -1287,9 +1285,8 @@ class WickContractionWorkspace {
         profile->scatter_elements += (sp->scatter_elements - prev_sce);
         profile->executed_sym_blocks += (sp->executed_sym_blocks - prev_es);
         profile->skipped_sym_blocks += (sp->skipped_sym_blocks - prev_ss);
-        profile->nominal_gemm_muls +=
-            as<std::uint64_t>(sp->batch_size) * sp->m_full * sp->n_full *
-            sp->k_full;
+        profile->nominal_gemm_muls += as<std::uint64_t>(sp->batch_size) *
+                                      sp->m_full * sp->n_full * sp->k_full;
         profile->actual_gemm_muls += (sp->actual_gemm_muls - prev_am);
       }
       return;
@@ -1297,10 +1294,10 @@ class WickContractionWorkspace {
     const auto ports = Ports(step);
     if (profile) {
       const Timer<> te;
-      plans_[step]->Execute(std::span<const Input>(ports).first(PortCount(step)),
-                            Mutable(Data::steps[step].output), scratch,
-                            Coefficient(step),
-                            Data::steps[step].first ? T{} : T{1});
+      plans_[step]->Execute(
+          std::span<const Input>(ports).first(PortCount(step)),
+          Mutable(Data::steps[step].output), scratch, Coefficient(step),
+          Data::steps[step].first ? T{} : T{1});
       const double dt = te.Elapsed().wall;
       sp->inputs = PortCount(step);
       sp->output_rank = Data::steps[step].output_rank;
@@ -2196,8 +2193,7 @@ inline WickTaskTeamPlan WickComputeOuterWorkers(
   }
   // Avoid starving cores when tight memory caps outer concurrency below half
   // the thread budget; prefer 1 outer worker with full inner parallelism.
-  if (cap < 2 ||
-      (threads >= 4 && cap < as<std::size_t>((threads + 1) / 2))) {
+  if (cap < 2 || (threads >= 4 && cap < as<std::size_t>((threads + 1) / 2))) {
     return {1, threads};
   }
   const int outer = as<int>(cap);

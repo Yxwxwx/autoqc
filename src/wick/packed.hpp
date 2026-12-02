@@ -703,8 +703,7 @@ class WickContractionInput {
     }
     return ReadCoordinates(coordinates);
   }
-  WickContractionInput WithSymmetry(
-      const WickTensorSymmetry<rank>& sym) const {
+  WickContractionInput WithSymmetry(const WickTensorSymmetry<rank>& sym) const {
     auto copy = *this;
     if (sym.IsActive()) {
       sym.Validate(copy.shape());
@@ -1287,15 +1286,17 @@ class WickContractionPanels {
     probe.InitializeDomains(step, a, b, 2);
     for (std::size_t id = 0; id < probe.labels_count_; ++id) {
       const auto group =
-          probe.free_[id] ? (probe.present_[id] == 3 ? 0 : probe.present_[id])
-                          : (probe.present_[id] == 3 ? 3 : probe.present_[id] + 3);
+          probe.free_[id]
+              ? (probe.present_[id] == 3 ? 0 : probe.present_[id])
+              : (probe.present_[id] == 3 ? 3 : probe.present_[id] + 3);
       probe.groups_[group][probe.counts_[group]++] = id;
     }
     for (std::size_t group = 0; group < probe.sizes_.size(); ++group) {
       probe.sizes_[group] = 1;
       for (std::size_t axis = 0; axis < probe.counts_[group]; ++axis) {
-        probe.sizes_[group] = ArrayMultiply(
-            probe.sizes_[group], probe.domains_[probe.groups_[group][axis]].extent);
+        probe.sizes_[group] =
+            ArrayMultiply(probe.sizes_[group],
+                          probe.domains_[probe.groups_[group][axis]].extent);
       }
     }
     probe.PrepareReduction();
@@ -1311,8 +1312,9 @@ class WickContractionPanels {
     probe.InitializeDomains(step, a, b, 2);
     for (std::size_t id = 0; id < probe.labels_count_; ++id) {
       const auto group =
-          probe.free_[id] ? (probe.present_[id] == 3 ? 0 : probe.present_[id])
-                          : (probe.present_[id] == 3 ? 3 : probe.present_[id] + 3);
+          probe.free_[id]
+              ? (probe.present_[id] == 3 ? 0 : probe.present_[id])
+              : (probe.present_[id] == 3 ? 3 : probe.present_[id] + 3);
       probe.groups_[group][probe.counts_[group]++] = id;
     }
     if (probe.counts_[4] != 0 || probe.counts_[5] != 0) {
@@ -1321,7 +1323,8 @@ class WickContractionPanels {
     std::array<std::size_t, 4> sz{1, 1, 1, 1};
     for (std::size_t g = 0; g < 4; ++g) {
       for (std::size_t ax = 0; ax < probe.counts_[g]; ++ax) {
-        sz[g] = ArrayMultiply(sz[g], probe.domains_[probe.groups_[g][ax]].extent);
+        sz[g] =
+            ArrayMultiply(sz[g], probe.domains_[probe.groups_[g][ax]].extent);
       }
     }
     if (sz[3] <= 1 || sz[0] == 0 || sz[1] == 0 || sz[2] == 0) {
@@ -1459,8 +1462,7 @@ class WickContractionPanels {
       const auto w = spec.groups[g];
       const auto ext = sh[ax];
       canonical_group_ext_[g] = ext;
-      canonical_group_size_[g] =
-          (w == 1) ? ext : WickCombinationCount(ext, w);
+      canonical_group_size_[g] = (w == 1) ? ext : WickCombinationCount(ext, w);
       ax += w;
     }
     std::size_t st = 1;
@@ -1703,13 +1705,13 @@ class WickContractionPanels {
     };
     const std::size_t m_perms = has_free_groups_ ? group_perm_count(1) : 1;
     const std::size_t n_perms = has_free_groups_ ? group_perm_count(2) : 1;
-    const bool fast_scatter =
-        has_free_groups_ && m_perms <= kMaxFastPerms && n_perms <= kMaxFastPerms;
+    const bool fast_scatter = has_free_groups_ && m_perms <= kMaxFastPerms &&
+                              n_perms <= kMaxFastPerms;
 
     // Expand one row/col tuple of group `g` into its `P` signed output offsets.
     auto expand_group_perms = [&](std::size_t g, const std::size_t* vals,
-                                  std::ptrdiff_t base_off,
-                                  std::ptrdiff_t* offs, std::int8_t* sgns) {
+                                  std::ptrdiff_t base_off, std::ptrdiff_t* offs,
+                                  std::int8_t* sgns) {
       std::size_t count = 1;
       offs[0] = base_off;
       sgns[0] = 1;
@@ -1907,11 +1909,10 @@ class WickContractionPanels {
                   }
                   out_data[flat] += val;
                 };
-            auto scatter_canon =
-                [&](auto&& self, std::size_t g, std::size_t comp,
-                    std::size_t beg,
-                    std::array<std::size_t, 2 * rank>& coord, T val,
-                    int sign) -> void {
+            auto scatter_canon = [&](auto&& self, std::size_t g,
+                                     std::size_t comp, std::size_t beg,
+                                     std::array<std::size_t, 2 * rank>& coord,
+                                     T val, int sign) -> void {
               if (g == 3) {
                 emit_canonical(coord, sign < 0 ? -val : val);
                 return;
@@ -2013,9 +2014,9 @@ class WickContractionPanels {
               auto scatter_row_fast = [&](std::size_t i) {
                 std::array<std::ptrdiff_t, kMaxFastPerms> roffs{};
                 std::array<std::int8_t, kMaxFastPerms> rsgns{};
-                const auto np = expand_group_perms(
-                    1, m_vals[i].data(), out_batch_off, roffs.data(),
-                    rsgns.data());
+                const auto np =
+                    expand_group_perms(1, m_vals[i].data(), out_batch_off,
+                                       roffs.data(), rsgns.data());
                 const auto* prow = pc + i * cols;
                 if (cols == 1) {
                   const T v = alpha * prow[0];
@@ -2073,9 +2074,9 @@ class WickContractionPanels {
               auto scatter_row_fast2 = [&](std::size_t i) {
                 std::array<std::ptrdiff_t, kMaxFastPerms> roffs{};
                 std::array<std::int8_t, kMaxFastPerms> rsgns{};
-                const auto np = expand_group_perms(
-                    1, m_vals[i].data(), out_batch_off, roffs.data(),
-                    rsgns.data());
+                const auto np =
+                    expand_group_perms(1, m_vals[i].data(), out_batch_off,
+                                       roffs.data(), rsgns.data());
                 const auto* prow = pc + i * cols;
                 for (std::size_t pm = 0; pm < np; ++pm) {
                   auto* base = out_data + roffs[pm];
@@ -2180,7 +2181,8 @@ class WickContractionPanels {
           for (std::size_t ax = 0; ax < ranks_[0]; ++ax) {
             const auto id = axes_[0][ax];
             if (label_group_[id] == 0) {
-              beta_a = g.Multiply(beta_a, a.Symmetry().AxisChar(ax, coordinate[id]));
+              beta_a =
+                  g.Multiply(beta_a, a.Symmetry().AxisChar(ax, coordinate[id]));
             }
           }
         }
@@ -2188,7 +2190,8 @@ class WickContractionPanels {
           for (std::size_t ax = 0; ax < ranks_[1]; ++ax) {
             const auto id = axes_[1][ax];
             if (label_group_[id] == 0) {
-              beta_b = g.Multiply(beta_b, b.Symmetry().AxisChar(ax, coordinate[id]));
+              beta_b =
+                  g.Multiply(beta_b, b.Symmetry().AxisChar(ax, coordinate[id]));
             }
           }
         }
@@ -2304,10 +2307,9 @@ class WickContractionPanels {
         }
         if (prof) {
           prof->executed_sym_blocks += exec_blocks;
-          prof->skipped_sym_blocks +=
-              (sym.nonempty_mn_pairs >= exec_blocks
-                   ? sym.nonempty_mn_pairs - exec_blocks
-                   : 0);
+          prof->skipped_sym_blocks += (sym.nonempty_mn_pairs >= exec_blocks
+                                           ? sym.nonempty_mn_pairs - exec_blocks
+                                           : 0);
         }
         continue;
       }
@@ -2375,11 +2377,11 @@ class WickContractionPanels {
                 prof->pack_b_seconds += tpb.Elapsed().wall;
                 prof->pack_b_elements += as<std::uint64_t>(depth) * cols;
                 const Timer<> tg;
-                ArrayRequire(BlasGemm(BlasOperation::kNone,
-                                      BlasOperation::kNone, rows, cols, depth,
-                                      T{1}, pa, depth, pb, cols,
-                                      k ? T{1} : T{}, pc, cols),
-                             ArrayErrorCode::kBackend);
+                ArrayRequire(
+                    BlasGemm(BlasOperation::kNone, BlasOperation::kNone, rows,
+                             cols, depth, T{1}, pa, depth, pb, cols,
+                             k ? T{1} : T{}, pc, cols),
+                    ArrayErrorCode::kBackend);
                 prof->gemm_seconds += tg.Elapsed().wall;
                 ++prof->gemm_calls;
               } else {
@@ -2392,11 +2394,11 @@ class WickContractionPanels {
                 } else {
                   std::fill_n(pb, depth * cols, T{1});
                 }
-                ArrayRequire(BlasGemm(BlasOperation::kNone,
-                                      BlasOperation::kNone, rows, cols, depth,
-                                      T{1}, pa, depth, pb, cols,
-                                      k ? T{1} : T{}, pc, cols),
-                             ArrayErrorCode::kBackend);
+                ArrayRequire(
+                    BlasGemm(BlasOperation::kNone, BlasOperation::kNone, rows,
+                             cols, depth, T{1}, pa, depth, pb, cols,
+                             k ? T{1} : T{}, pc, cols),
+                    ArrayErrorCode::kBackend);
               }
             }
           }
@@ -3265,7 +3267,8 @@ class WickContractionPanels {
             }
           } else {
             for (std::size_t k = 0; k < w; ++k) {
-              const auto lim = (k + 1 == w) ? ext : coord[groups_[grp][cb + k + 1]];
+              const auto lim =
+                  (k + 1 == w) ? ext : coord[groups_[grp][cb + k + 1]];
               if (coord[groups_[grp][cb + k]] + 1 < lim) {
                 ++coord[groups_[grp][cb + k]];
                 for (std::size_t l = 0; l < k; ++l) {
@@ -3365,8 +3368,8 @@ class WickContractionPanels {
   std::array<std::uint8_t, rank> packed_out_grp_{};
   WickCanonicalOutputSpec<rank> canonical_out_{};
   std::size_t canonical_out_size_ = 0;
-  std::array<std::size_t, rank> canonical_group_ext_{},
-      canonical_group_size_{}, canonical_group_stride_{};
+  std::array<std::size_t, rank> canonical_group_ext_{}, canonical_group_size_{},
+      canonical_group_stride_{};
   EinsumExecutionPolicy execution_;
   int threads_ = 1;
 };
@@ -3430,8 +3433,10 @@ class WickCanonicalUnaryKernel {
     std::size_t best_sum = std::numeric_limits<std::size_t>::max();
     for (std::size_t sp = 0; sp <= spec_.group_count; ++sp) {
       std::size_t nb = 1, nk = 1;
-      for (std::size_t g = 0; g < sp; ++g) nb *= g_sizes[g];
-      for (std::size_t g = sp; g < spec_.group_count; ++g) nk *= g_sizes[g];
+      for (std::size_t g = 0; g < sp; ++g)
+        nb *= g_sizes[g];
+      for (std::size_t g = sp; g < spec_.group_count; ++g)
+        nk *= g_sizes[g];
       if (nb + nk < best_sum) {
         best_sum = nb + nk;
         split_group_ = sp;
@@ -3501,8 +3506,8 @@ class WickCanonicalUnaryKernel {
         ket_dense_off_[c] = off;
       }
     }
-    if (input.HasSymmetry() && canonical_size_ > 0 &&
-        n_bra_ <= 0xFFFFFFFFUZ && n_ket_ <= 0xFFFFFFFFUZ) {
+    if (input.HasSymmetry() && canonical_size_ > 0 && n_bra_ <= 0xFFFFFFFFUZ &&
+        n_ket_ <= 0xFFFFFFFFUZ) {
       const auto& sym = input.Symmetry();
       const auto& grp = sym.group;
       sym_state_.emplace(grp, resource);
@@ -3550,7 +3555,8 @@ class WickCanonicalUnaryKernel {
       prof->used_panels = false;
     }
     if (canonical_size_ == 0) {
-      if (prof) prof->total_seconds += total_timer.Elapsed().wall;
+      if (prof)
+        prof->total_seconds += total_timer.Elapsed().wall;
       return;
     }
     const bool overwrite = (beta == T{});
@@ -3559,9 +3565,11 @@ class WickCanonicalUnaryKernel {
       if (overwrite) {
         std::fill(dst.begin(), dst.end(), T{});
       } else if (!accum) {
-        for (auto& v : dst) v *= beta;
+        for (auto& v : dst)
+          v *= beta;
       }
-      if (prof) prof->total_seconds += total_timer.Elapsed().wall;
+      if (prof)
+        prof->total_seconds += total_timer.Elapsed().wall;
       return;
     }
     int threads = 1;
@@ -3610,7 +3618,8 @@ class WickCanonicalUnaryKernel {
             dst[i] *= beta;
           }
         } else {
-          for (auto& v : dst) v *= beta;
+          for (auto& v : dst)
+            v *= beta;
         }
       }
     }
@@ -3646,10 +3655,9 @@ class WickCanonicalUnaryKernel {
       }
       if (prof) {
         prof->executed_sym_blocks += exec_blocks;
-        prof->skipped_sym_blocks +=
-            (st.nonempty_bk_pairs >= exec_blocks
-                 ? st.nonempty_bk_pairs - exec_blocks
-                 : 0);
+        prof->skipped_sym_blocks += (st.nonempty_bk_pairs >= exec_blocks
+                                         ? st.nonempty_bk_pairs - exec_blocks
+                                         : 0);
       }
     };
 
@@ -3659,33 +3667,34 @@ class WickCanonicalUnaryKernel {
       const auto* ko = ket_dense_off_.data();
       const auto nk = n_ket_;
       if (sym_blocked) {
-        run_sym_blocks([&](std::size_t r,
-                           std::span<const std::uint32_t> c_list) {
-          const auto* srow = src_base + bo[r];
-          auto* drow = dst.data() + r * nk;
-          if (overwrite) {
-            if (do_conj) {
-              for (const auto c : c_list) {
-                drow[c] = alpha * ArrayConjugate(srow[ko[c]]);
+        run_sym_blocks(
+            [&](std::size_t r, std::span<const std::uint32_t> c_list) {
+              const auto* srow = src_base + bo[r];
+              auto* drow = dst.data() + r * nk;
+              if (overwrite) {
+                if (do_conj) {
+                  for (const auto c : c_list) {
+                    drow[c] = alpha * ArrayConjugate(srow[ko[c]]);
+                  }
+                } else {
+                  for (const auto c : c_list) {
+                    drow[c] = alpha * srow[ko[c]];
+                  }
+                }
+              } else {
+                if (do_conj) {
+                  for (const auto c : c_list) {
+                    drow[c] += alpha * ArrayConjugate(srow[ko[c]]);
+                  }
+                } else {
+                  for (const auto c : c_list) {
+                    drow[c] += alpha * srow[ko[c]];
+                  }
+                }
               }
-            } else {
-              for (const auto c : c_list) {
-                drow[c] = alpha * srow[ko[c]];
-              }
-            }
-          } else {
-            if (do_conj) {
-              for (const auto c : c_list) {
-                drow[c] += alpha * ArrayConjugate(srow[ko[c]]);
-              }
-            } else {
-              for (const auto c : c_list) {
-                drow[c] += alpha * srow[ko[c]];
-              }
-            }
-          }
-        });
-        if (prof) prof->total_seconds += total_timer.Elapsed().wall;
+            });
+        if (prof)
+          prof->total_seconds += total_timer.Elapsed().wall;
         return;
       }
       run_rows([&](std::size_t r) {
@@ -3714,12 +3723,14 @@ class WickCanonicalUnaryKernel {
         } else {
           for (std::size_t c = 0; c < nk; ++c) {
             auto v = srow[ko[c]];
-            if (do_conj) v = ArrayConjugate(v);
+            if (do_conj)
+              v = ArrayConjugate(v);
             drow[c] = alpha * v + beta * drow[c];
           }
         }
       });
-      if (prof) prof->total_seconds += total_timer.Elapsed().wall;
+      if (prof)
+        prof->total_seconds += total_timer.Elapsed().wall;
       return;
     }
 
@@ -3769,7 +3780,8 @@ class WickCanonicalUnaryKernel {
             }
             if (!has_c) {
               for (std::size_t r = 0; r < n_bra_; ++r) {
-                if (r_sgn[r] == 0) continue;
+                if (r_sgn[r] == 0)
+                  continue;
                 const auto* bc = bra_coords_.data() + r * bra_axis_count_;
                 std::size_t tup = 0;
                 for (std::size_t k = 0; k < w; ++k) {
@@ -3782,20 +3794,20 @@ class WickCanonicalUnaryKernel {
                   if (e == 0) {
                     r_sgn[r] = 0;
                   } else {
-                    if (e < 0) r_sgn[r] = as<std::int8_t>(-r_sgn[r]);
-                    r_off[r] +=
-                        as<std::ptrdiff_t>(ArrayMagnitude(e) - 1) * st;
+                    if (e < 0)
+                      r_sgn[r] = as<std::int8_t>(-r_sgn[r]);
+                    r_off[r] += as<std::ptrdiff_t>(ArrayMagnitude(e) - 1) * st;
                   }
                 }
               }
             } else if (!has_r) {
               for (std::size_t c = 0; c < n_ket_; ++c) {
-                if (c_sgn[c] == 0) continue;
+                if (c_sgn[c] == 0)
+                  continue;
                 const auto* kc = ket_coords_.data() + c * ket_axis_count_;
                 std::size_t tup = 0;
                 for (std::size_t k = 0; k < w; ++k) {
-                  tup =
-                      tup * ext + kc[in_to_out_[begin + k] - bra_axis_count_];
+                  tup = tup * ext + kc[in_to_out_[begin + k] - bra_axis_count_];
                 }
                 if (w == 1) {
                   c_off[c] += as<std::ptrdiff_t>(tup) * st;
@@ -3804,9 +3816,9 @@ class WickCanonicalUnaryKernel {
                   if (e == 0) {
                     c_sgn[c] = 0;
                   } else {
-                    if (e < 0) c_sgn[c] = as<std::int8_t>(-c_sgn[c]);
-                    c_off[c] +=
-                        as<std::ptrdiff_t>(ArrayMagnitude(e) - 1) * st;
+                    if (e < 0)
+                      c_sgn[c] = as<std::int8_t>(-c_sgn[c]);
+                    c_off[c] += as<std::ptrdiff_t>(ArrayMagnitude(e) - 1) * st;
                   }
                 }
               }
@@ -3871,10 +3883,13 @@ class WickCanonicalUnaryKernel {
                 if (n_mixed == 0) {
                   for (const auto c : c_list) {
                     const int cs = c_sgn[c];
-                    if (cs == 0) continue;
+                    if (cs == 0)
+                      continue;
                     auto v = src_base[roff + c_off[c]];
-                    if (do_conj) v = ArrayConjugate(v);
-                    write_sym(drow[c], (rs * cs < 0) ? -(alpha * v) : alpha * v);
+                    if (do_conj)
+                      v = ArrayConjugate(v);
+                    write_sym(drow[c],
+                              (rs * cs < 0) ? -(alpha * v) : alpha * v);
                   }
                 } else if (n_mixed == 1) {
                   const auto& m0 = mixed[0];
@@ -3884,13 +3899,17 @@ class WickCanonicalUnaryKernel {
                   const auto* ct0 = m0.c_tup.data();
                   for (const auto c : c_list) {
                     const int cs = c_sgn[c];
-                    if (cs == 0) continue;
+                    if (cs == 0)
+                      continue;
                     const auto e0 = map0[rt0 + ct0[c]];
-                    if (e0 == 0) continue;
-                    auto v = src_base[roff + c_off[c] +
-                                      as<std::ptrdiff_t>(ArrayMagnitude(e0) - 1) *
-                                          st0];
-                    if (do_conj) v = ArrayConjugate(v);
+                    if (e0 == 0)
+                      continue;
+                    auto v =
+                        src_base[roff + c_off[c] +
+                                 as<std::ptrdiff_t>(ArrayMagnitude(e0) - 1) *
+                                     st0];
+                    if (do_conj)
+                      v = ArrayConjugate(v);
                     const bool neg = (rs * cs < 0) != (e0 < 0);
                     write_sym(drow[c], neg ? -(alpha * v) : alpha * v);
                   }
@@ -3918,24 +3937,30 @@ class WickCanonicalUnaryKernel {
                       prev_sc = sc;
                       es = maps[rts + sc];
                       if (es != 0) {
-                        s_off = roff +
-                                as<std::ptrdiff_t>(ArrayMagnitude(es) - 1) * sts;
+                        s_off =
+                            roff +
+                            as<std::ptrdiff_t>(ArrayMagnitude(es) - 1) * sts;
                       }
                     }
                     const int cs = c_sgn[c];
-                    if (es == 0 || cs == 0) continue;
+                    if (es == 0 || cs == 0)
+                      continue;
                     const auto ef = mapf[rtf + ctf[c]];
-                    if (ef == 0) continue;
-                    auto v = src_base[s_off + c_off[c] +
-                                      as<std::ptrdiff_t>(ArrayMagnitude(ef) - 1) *
-                                          stf];
-                    if (do_conj) v = ArrayConjugate(v);
+                    if (ef == 0)
+                      continue;
+                    auto v =
+                        src_base[s_off + c_off[c] +
+                                 as<std::ptrdiff_t>(ArrayMagnitude(ef) - 1) *
+                                     stf];
+                    if (do_conj)
+                      v = ArrayConjugate(v);
                     const bool neg = ((rs * cs < 0) != (es < 0)) != (ef < 0);
                     write_sym(drow[c], neg ? -(alpha * v) : alpha * v);
                   }
                 }
               });
-              if (prof) prof->total_seconds += total_timer.Elapsed().wall;
+              if (prof)
+                prof->total_seconds += total_timer.Elapsed().wall;
               return;
             }
             auto write_val = [&](T& d, T v) {
@@ -3954,7 +3979,8 @@ class WickCanonicalUnaryKernel {
                 if (overwrite) {
                   std::fill_n(drow, nk, T{});
                 } else if (!accum) {
-                  for (std::size_t c = 0; c < nk; ++c) drow[c] *= beta;
+                  for (std::size_t c = 0; c < nk; ++c)
+                    drow[c] *= beta;
                 }
                 return;
               }
@@ -3966,8 +3992,10 @@ class WickCanonicalUnaryKernel {
                     write_val(drow[c], T{});
                   } else {
                     auto v = src_base[roff + c_off[c]];
-                    if (do_conj) v = ArrayConjugate(v);
-                    write_val(drow[c], (rs * cs < 0) ? -(alpha * v) : alpha * v);
+                    if (do_conj)
+                      v = ArrayConjugate(v);
+                    write_val(drow[c],
+                              (rs * cs < 0) ? -(alpha * v) : alpha * v);
                   }
                 }
               } else if (n_mixed == 1) {
@@ -3990,7 +4018,8 @@ class WickCanonicalUnaryKernel {
                   auto v = src_base[roff + c_off[c] +
                                     as<std::ptrdiff_t>(ArrayMagnitude(e0) - 1) *
                                         st0];
-                  if (do_conj) v = ArrayConjugate(v);
+                  if (do_conj)
+                    v = ArrayConjugate(v);
                   const bool neg = (rs * cs < 0) != (e0 < 0);
                   write_val(drow[c], neg ? -(alpha * v) : alpha * v);
                 }
@@ -4016,8 +4045,8 @@ class WickCanonicalUnaryKernel {
                     prev_sc = sc;
                     es = maps[rts + sc];
                     if (es != 0) {
-                      s_off =
-                          roff + as<std::ptrdiff_t>(ArrayMagnitude(es) - 1) * sts;
+                      s_off = roff +
+                              as<std::ptrdiff_t>(ArrayMagnitude(es) - 1) * sts;
                     }
                   }
                   const int cs = c_sgn[c];
@@ -4033,13 +4062,15 @@ class WickCanonicalUnaryKernel {
                   auto v = src_base[s_off + c_off[c] +
                                     as<std::ptrdiff_t>(ArrayMagnitude(ef) - 1) *
                                         stf];
-                  if (do_conj) v = ArrayConjugate(v);
+                  if (do_conj)
+                    v = ArrayConjugate(v);
                   const bool neg = ((rs * cs < 0) != (es < 0)) != (ef < 0);
                   write_val(drow[c], neg ? -(alpha * v) : alpha * v);
                 }
               }
             });
-            if (prof) prof->total_seconds += total_timer.Elapsed().wall;
+            if (prof)
+              prof->total_seconds += total_timer.Elapsed().wall;
             return;
           }
         }
@@ -4063,7 +4094,8 @@ class WickCanonicalUnaryKernel {
           }
           auto v = input.ReadCoordinates(
               std::span<const std::size_t>(in_coords).first(output_rank_));
-          if (conjugate_) v = ArrayConjugate(v);
+          if (conjugate_)
+            v = ArrayConjugate(v);
           if (overwrite) {
             drow[c] = alpha * v;
           } else {
@@ -4071,7 +4103,8 @@ class WickCanonicalUnaryKernel {
           }
         }
       });
-      if (prof) prof->total_seconds += total_timer.Elapsed().wall;
+      if (prof)
+        prof->total_seconds += total_timer.Elapsed().wall;
       return;
     }
     run_rows([&](std::size_t r) {
@@ -4088,7 +4121,8 @@ class WickCanonicalUnaryKernel {
         }
         auto v = input.ReadCoordinates(
             std::span<const std::size_t>(in_coords).first(output_rank_));
-        if (conjugate_) v = ArrayConjugate(v);
+        if (conjugate_)
+          v = ArrayConjugate(v);
         if (overwrite) {
           drow[c] = alpha * v;
         } else if (accum) {
@@ -4098,7 +4132,8 @@ class WickCanonicalUnaryKernel {
         }
       }
     });
-    if (prof) prof->total_seconds += total_timer.Elapsed().wall;
+    if (prof)
+      prof->total_seconds += total_timer.Elapsed().wall;
   }
 
  private:
@@ -4161,8 +4196,7 @@ struct WickSemilinearTransform {
         ArrayRequire(std::abs(std::abs(phase[a][i]) - 1.0) <= 1e-10,
                      ArrayErrorCode::kNumeric);
         for (std::size_t j = i + 1; j < n; ++j) {
-          ArrayRequire(partner[a][i] != partner[a][j],
-                       ArrayErrorCode::kLayout);
+          ArrayRequire(partner[a][i] != partner[a][j], ArrayErrorCode::kLayout);
         }
       }
     }
@@ -4175,9 +4209,9 @@ struct WickSemilinearTransform {
     std::array<std::size_t, rank> mapped{};
     T coeff = omega;
     for (std::size_t a = 0; a < arity; ++a) {
-      ArrayRequire(src.Domains()[a] == domains[a] &&
-                       coords[a] < domains[a].extent,
-                   ArrayErrorCode::kLayout);
+      ArrayRequire(
+          src.Domains()[a] == domains[a] && coords[a] < domains[a].extent,
+          ArrayErrorCode::kLayout);
       mapped[a] = partner[a][coords[a]];
       coeff *= phase[a][coords[a]];
     }
@@ -4367,8 +4401,7 @@ void WickSemilinearApplyAntisymPackedInto(
       }
       for (std::size_t v = min_v; v + (k - 1 - depth) < ext; ++v) {
         cur[depth] = v;
-        self(self, depth + 1, v + 1,
-             code + WickFastBinomial(v, depth + 1));
+        self(self, depth + 1, v + 1, code + WickFastBinomial(v, depth + 1));
       }
     };
     rec(rec, 0, 0, 0);

@@ -67,7 +67,8 @@ const auto res_d = prep.Run(context, NEVPT2Options{
 | `sc_basis` | `SCContractionBasis` | `kNative` (default: 8 spinor / 8 scalar Dyall sectors), `kSpatialGrouped` (spinor SC grouped into spin-free spatial partner blocks for exact scalar–spinor limit verification) |
 | `rdm_layout` | `RDMLayoutPolicy` | `kAuto` (default calibrated policy), `kDense`, `kPartialPacked`, `kPacked` (`ICRDMStorageLayout::kFullPacked`) |
 | `storage` | `NEVPT2Storage` | `kAuto` (default budgeted selection), `kInCore` (strict in-core, preflight-checked), `kOutOfCore` (HDF5 tile-streamed via `ScratchSession` + `IOPlan`) |
-| `use_symmetry` | `bool` | `true` (default: uses point-group / double-group diagonal Abelian blocks when present); `false` forces full unblocked solve |
+| `use_symmetry` | `bool` | `true` (default: propagates Abelian point-group / double-group diagonal Abelian irreps through RDM, Wick panels, active assembly, and `Eigh` blocks); `false` forces full unblocked solve |
+| `time_reversal` | `ICTimeReversalPolicy` | `kAuto` (default: audits Kramers covariance via `ICAuditTimeReversal` and reuses partner orbits when exact, falling back to `kOff` otherwise), `kOff`, `kRdmOnly`, `kForce` |
 | `semicanonicalize` | `bool` | `true` (default: per-irrep diagonalization of inactive/external generalized Fock); `false` retains raw MO basis with explicit off-diagonal audit |
 | `level_shift` | `double` | Real denominator shift $\eta$ (default `0.0`, full-matrix norm correction when $\eta \ne 0$) |
 | `metric_threshold` | `double` | Metric linear-dependency cutoff (default `1e-8`, matching `socutils`/Block2) |
@@ -109,7 +110,12 @@ After N2 generic panel optimization (`WickFastBinomial`, pre-decoded tile coordi
 - **Safeguards**:
   - `ICMOIntegrals::Semicanonicalize` diagonalizes inactive/external generalized Fock per irrep so orbital symmetry labels remain exact.
   - `ICReference::InferStateSymmetry` determines and self-verifies model-state irreps from the determinant CI space.
+  - Symmetry irreps propagate end-to-end into `CIPackedSymmetryRDMFromDeterminantsInto`, `WickAbelianGroup` / `WickTensorSymmetry` block-lowered Wick panels, direct symmetry-filtered `ICAssembleActiveMatrixBlock`, and `EighInto`.
   - `SolveFICOrMSFICFromPrepared` audits off-block leakage (`off_block_leak`) and disables blocking automatically if any symmetry violation is detected, or when `options.use_symmetry = false`.
+
+### Audited Kramers Time-Reversal Covariance (`ICTimeReversalPolicy`)
+
+For relativistic multistate calculations with Kramers-paired orbitals and states (`options.time_reversal = ICTimeReversalPolicy::kAuto`, default), `ICAuditTimeReversal<T>` numerically verifies orbital $\Theta^2=-1$, active 1e/2e Hamiltonian and Fock $\Theta$-invariance, exact determinant-space monomial state sewing and model-space closure, and SA-weight/density covariance before enabling pair-orbit reuse. On `F` `SA6` (`6` states, `21` unique upper-triangle pairs), audited pair-orbit reuse evaluates **`12`** representative pairs instead of **`21`** (`36 → 18` Dyall calls) and synthesizes partner RDMs and active Metric/Dyall/Fock blocks via the method-neutral `WickSemilinearTransform` primitive (`max_h_diff = 2.99e-16`), both in-core and in HDF5 out-of-core mode. Any failed audit falls back automatically to full evaluation (`kOff`) under `kAuto` or throws under `kForce`.
 
 ---
 
@@ -188,46 +194,50 @@ All measurements below were recorded on Slurm compute nodes (`dual Intel Xeon Go
 
 | System & Mode | Model | `²P₁/₂ − ²P₃/₂` Gap (`cm⁻¹`) | `q_spr` / `d_spr` (`cm⁻¹`) | `E₀` (`Eh`) | Reference Comparison | Wall Time (8 cores) | Speedup vs Baseline |
 |---|---|---:|---:|---:|---|---:|---:|
-| **R1** `F cc-pVTZ-DK X2C1e` `MS-FIC(MS-MR)` | 6 (full end-to-end) | `577.1315` | `6.24e-8` / `6.24e-9` | `-99.7020690942` | Exact match vs N1 baseline (`0.0 Eh`) | **`129.06 s`** (`12.2 GiB` RSS) | **`6.17×`** vs N1 `795.76 s` (`19.0 GiB` RSS) |
-| **R1** `F cc-pVTZ-DK X2C1e` `MS-FIC(MS-MR)` | 6 / 4+2 (from `Prepare`) | `577.1315` / `577.6347` | `<= 7.8e-8` / `6.2e-9` | `-99.7020690942` | `+0.5032 cm⁻¹` grouped shift; `0` RDM calls | `40.53 s` / `27.29 s` | Shared prep reused across 4 modes |
-| **R1** `F cc-pVTZ-DK X2C1e` `MS-FIC(SS-SR)` | 6 / 4+2 (from `Prepare`) | `577.3023` / `577.2927` | `0.373` / `6.2e-9` | `-99.7020643632` | `0` RDM calls | `24.95 s` / `14.94 s` | Shared prep reused |
-| **R1** `F cc-pVTZ-DK X2C1e` `QD-SC` VV / Bloch | 6 | `558.1169` / `557.9568` | `36.85` / `36.80` (SC non-inv.) | `-99.7013327264` | Distinct VV vs Bloch | **`37.34–41.95 s`** | **`3.23×`** vs N1 `120.66 s` |
-| **R2** `F dyall-v3z X2CAMF(Breit)` `MS-FIC(MS-MR)` | 6 (full end-to-end) | **`401.990035`** | **`8.42e-8` / `9.36e-9`** | `-99.7364476694` | `socutils`: `401.990072 cm⁻¹` (**`Δ = 0.000037 cm⁻¹`**) | **`131.97 s`** (`37.96 s` solve) | **`5.21×` wall / `10.4×` core-hrs** vs 16-core `688 s` (`7.54×` wall solve) |
-| **R2** `F dyall-v3z X2CAMF(Breit)` `MS-FIC(MS-MR)` | 4+2 (from `Prepare`) | **`402.529093`** | **`9.98e-8` / `0.0`** | `-99.7364468802` | `socutils`: `402.511240 cm⁻¹` (`+0.54 cm⁻¹` shift, `+0.018 cm⁻¹` vs DMRG M=1000) | **`25.63 s`** solve | **`5.06×` wall / `10.1×` core-hrs** vs 16-core `129.6 s` |
-| **R2** `F dyall-v3z X2CAMF(Breit)` `MS-FIC(SS-SR)` | 6 / 4+2 (from `Prepare`) | `402.1582` / `402.1462` | `0.813` / `3.1e-9` | `-99.7364435708` | `socutils`: `402.1687` / `402.1555 cm⁻¹` | `25.78 s` / `15.32 s` | **`8.14×` / `5.80×` wall** vs 16-core |
-| **R2** `F dyall-v3z X2CAMF(Breit)` `QD-SC` VV / Bloch | 6 | `389.1661` / `388.3720` | `25.09` / `19.09` | `-99.7356163515` | Distinct VV vs non-Hermitian Bloch | **`43.54 s` / `44.07 s`** | **`3.85×` wall / `7.7×` core-hrs** vs 16-core `167.7 s` |
+| **R1** `F cc-pVTZ-DK X2C1e` `MS-FIC(MS-MR)` | 6 (full end-to-end) | `577.1315` | `2.75e-7` / `3.12e-9` | `-99.7020690909` | Exact match vs W0 (`max_h_diff = 2.99e-16`) | **`46.93 s`** (`OMP=8`) / **`42.57 s`** (`MPI 2×4`), `9.63 GiB` RSS | **`16.96×–18.7×`** vs N1 `795.76 s` (`2.75×–3.03×` vs N4 `129.06 s`) |
+| **R1** `F cc-pVTZ-DK X2C1e` `MS-FIC(MS-MR)` | 6 / 4+2 (from `Prepare`) | `577.1315` / `577.6347` | `<= 2.8e-7` / `6.2e-9` | `-99.7020690909` | `+0.5032 cm⁻¹` grouped shift; `0` RDM calls | `36.00 s` / `23.18 s` | Shared prep reused across 4 modes |
+| **R1** `F cc-pVTZ-DK X2C1e` `MS-FIC(SS-SR)` | 6 / 4+2 (from `Prepare`) | `577.3005` / `577.2912` | `0.489` / `6.2e-9` | `-99.7020646151` | `0` RDM calls | `24.52 s` / `13.54 s` | Shared prep reused |
+| **R1** `F cc-pVTZ-DK X2C1e` `QD-SC` VV / Bloch | 6 | `559.7806` / `559.6869` | `39.74` / `34.87` (SC non-inv.) | `-99.7013461848` | Distinct VV vs Bloch; `12` RDM calls | **`9.66 s` / `9.62 s`** (`wick = 1.11 s`) | **`12.5×`** vs N1 `120.66 s` (`3.87×–4.36×` vs N4) |
+| **R2** `F dyall-v3z X2CAMF(Breit)` `MS-FIC(MS-MR)` | 6 (full end-to-end, 64 GiB) | **`401.990037`** | **`1.22e-7` / `6.24e-9`** | `-99.7364476607` | `socutils`: `401.990072 cm⁻¹` (**`Δ = 0.000035 cm⁻¹`**) | **`54.50 s`** (`wick = 5.63 s`, `10.51 GiB` RSS) | **`12.6×` wall / `25.2×` core-hrs** vs 16c `688 s` (`2.42×` vs N4 `131.97 s`) |
+| **R2** `F dyall-v3z X2CAMF(Breit)` `MS-FIC(MS-MR)` | 4+2 (from `Prepare`, N4) | **`402.529093`** | **`9.98e-8` / `0.0`** | `-99.7364468802` | `socutils`: `402.511240 cm⁻¹` (`+0.54 cm⁻¹` shift) | `25.63 s` solve | **`5.06×` wall / `10.1×` core-hrs** vs 16c `129.6 s` |
+| **R2** `F dyall-v3z X2CAMF(Breit)` `MS-FIC(SS-SR)` | 6 / 4+2 (from `Prepare`, N4) | `402.1582` / `402.1462` | `0.813` / `3.1e-9` | `-99.7364435708` | `socutils`: `402.1687` / `402.1555 cm⁻¹` | `25.78 s` / `15.32 s` | **`8.14×` / `5.80×` wall** vs 16c |
+| **R2** `F dyall-v3z X2CAMF(Breit)` `QD-SC` VV / Bloch | 6 | `389.1485` / `388.2350` | `24.70` / `18.23` | `-99.7356157385` | Distinct VV vs non-Hermitian Bloch | **`13.19 s` / `13.04 s`** (`wick = 1.16 s`) | **`12.8×` wall / `25.6×` core-hrs** vs 16c `167.7 s` (`3.30×–3.38×` vs N4) |
 
-### 6.3 N1 → N4 Optimization Progression (`F cc-pVTZ-DK X2C1e SA6 MS-MR`, OMP=8)
+### 6.3 N1 → W5 Optimization Progression (`F cc-pVTZ-DK X2C1e SA6 MS-MR`, OMP=8)
 
-| Milestone | Wall (s) | Speedup | Plan (s) | Wick Exec (s) | Asm (s) | Restore (s) | Metric Eigh (s) | Dyall Eigh (s) | Solve (s) | Peak RSS (MiB) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **N1 Baseline** (no sym, pre-N2 panels) | `795.76` | `1.00×` | `35.71` | `312.11` | `12.03` | `16.19` | `262.23` | `85.27` | `30.22` | `18,983` |
-| **N2** (fast Wick panels + `C2h*` 4-block sym) | `137.80` | `5.77×` | `1.95` | `78.62` | `11.79` | `1.95` | `24.15` | `6.02` | `2.62` | `14,533` |
-| **N3+N4** (+ hoisted OpenMP asm, BLAS semi/null, shared runner) | **`129.06`** | **`6.17×`** | **`1.15`** | `79.35` | **`5.28`** | **`1.96`** | **`23.97`** | **`6.01`** | **`0.73`** | **`12,189`** |
+| Milestone | Wall (s) | Speedup | Plan (s) | Wick Exec (s) | Asm (s) | Restore (s) | Metric Eigh (s) | Dyall Eigh (s) | Solve (s) | `rdm_calls` | Peak RSS (MiB) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **N1 Baseline** (no sym, pre-N2 panels) | `795.76` | `1.00×` | `35.71` | `312.11` | `12.03` | `16.19` | `262.23` | `85.27` | `30.22` | `21` | `18,983` |
+| **N2** (fast Wick panels + `C2h*` 4-block sym) | `137.80` | `5.77×` | `1.95` | `78.62` | `11.79` | `1.95` | `24.15` | `6.02` | `2.62` | `21` | `14,533` |
+| **N3+N4** (W0 baseline: hoisted OpenMP asm, BLAS semi/null) | `129.06` | `6.17×` | `1.15` | `79.35` | `5.28` | `1.96` | `23.97` | `6.01` | `0.73` | `21` | `12,189` |
+| **W1** (panel microkernels + `TrustedDense` K-reduction) | `83.32` | `9.55×` | `1.14` | `34.80` | `5.13` | `2.01` | `24.12` | `6.02` | `0.73` | `21` | `12,359` |
+| **W3** (canonical outputs + single-writer packed intermediates) | `61.37` | `12.97×` | `0.85` | `15.01` | `5.13` | `2.01` | `24.10` | `6.02` | `0.73` | `21` | `10,093` |
+| **W4a** (`WickAbelianGroup` `C2h*` lowering + sym RDM/asm) | `56.76` | `14.02×` | `0.41` | `10.72` | `0.47` | `2.01` | `24.17` | `6.04` | `0.72` | `21` | `10,053` |
+| **W4b / W5** (+ audited Kramers pair-orbit reuse, `cu11` 8c) | **`46.93`** | **`16.96×`** | **`0.46`** | **`4.30`** (`72.6×`) | **`0.40`** | **`2.04`** | **`22.84`** | **`5.54`** | **`0.72`** | **`12`** | **`9,863`** |
 
-### 6.4 Exact RDM Layout Sweep (`C2 / cc-pVTZ CAS(8,8)`, `D2h` 8 blocks, OMP=8)
+### 6.4 Exact RDM Layout Sweep (`C2 / cc-pVTZ CAS(8,8)`, `D2h` 8 blocks, OMP=8, W5)
 
 | Layout / Mode | `E_tot` (`Eh`) | Wall (s) | RDM Gen (s) | Wick Exec (s) | Eigh (s) | RDM MiB | Spill Wr / Rd (MiB) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `FIC Dense` (`D2h`) | `-75.7812883752` | `0.8630` | `0.6968` | `0.0382` | `0.0224` | `130.03` | `0 / 0` |
-| `FIC PartialPacked` (`D2h`) | `-75.7812883752` | `0.4161` | `0.2903` | `0.0618` | `0.0230` | `35.04` | `0 / 0` |
-| **`FIC FullPacked` (`D2h`, `kAuto`)** | **`-75.7812883752`** | **`0.3419`** | **`0.1853`** | `0.0900` | `0.0230` | **`7.88`** | `0 / 0` |
-| `FIC FullPacked` (`NoSym`, 1 block) | `-75.7812883752` | `0.4272` | `0.1821` | `0.0892` | `0.1073` | `7.88` | `0 / 0` |
-| `FIC FullPacked` (`D2h`, HDF5 OOC) | `-75.7812883752` | `0.3697` | `0.1819` | `0.0913` | `0.0239` | `7.88` | `12.86 / 81.17` |
-| `SC FullPacked` (`D2h`) | `-75.7794036462` | `0.2929` | `0.1814` | `0.0888` | `0.0000` | `7.88` | `0 / 0` |
+| `FIC Dense` (`D2h`) | `-75.7812883752` | `0.8807` | `0.7621` | `0.0335` | `0.0254` | `130.03` | `0 / 0` |
+| `FIC PartialPacked` (`D2h`) | `-75.7812883752` | `0.4219` | `0.3057` | `0.0426` | `0.0253` | `35.04` | `0 / 0` |
+| **`FIC FullPacked` (`D2h`, `kAuto`)** | **`-75.7812883752`** | **`0.2959`** | **`0.1844`** | **`0.0376`** | `0.0253` | **`7.88`** | `0 / 0` |
+| `FIC FullPacked` (`NoSym`, 1 block) | `-75.7812883752` | `0.4238` | `0.1844` | `0.0787` | `0.1138` | `7.88` | `0 / 0` |
+| `FIC FullPacked` (`D2h`, HDF5 OOC) | `-75.7812883752` | `0.3294` | `0.1837` | `0.0376` | `0.0264` | `7.88` | `12.86 / 81.17` |
+| `SC FullPacked` (`D2h`) | `-75.7794036462` | `0.2488` | `0.1850` | `0.0365` | `0.0000` | `7.88` | `0 / 0` |
 
-### 6.5 Memory Budget Sweep (`R2 F-full dyall-v3z X2CAMF(Breit) SA6 MS-MR`, OMP=8)
+### 6.5 Memory Budget Sweep (`R2 F-full dyall-v3z X2CAMF(Breit) SA6 MS-MR`, OMP=8, W5)
 
-| Budget | Mode Selected (`kAuto`) | Planned InCore / OOC | Wall (s) | I/O (s) | Spill Wr / Rd (MiB) | Peak Process RSS (MiB) | `E₀` (`Eh`) & Gap (`cm⁻¹`) |
-|---|---|---|---:|---:|---:|---:|---|
-| `1 GiB` (`kInCore`) | **Preflight Rejected** | `8.62 / 0.98 GiB` | — | — | — | — | Clean `kWorkspace` error before allocation |
-| **`4 GiB`** | **HDF5 Out-of-Core** | `8.62 / 0.98 GiB` | `177.55` | `40.05` | `12,353 / 65,885` | **`4,978.5`** | `-99.7364476694`, `401.990035 cm⁻¹` (`Δ = 0.0`) |
-| **`8 GiB`** | **HDF5 Out-of-Core** | `8.62 / 0.98 GiB` | `176.70` | `39.42` | `12,353 / 65,885` | **`5,022.1`** | `-99.7364476694`, `401.990035 cm⁻¹` (`Δ = 0.0`) |
-| **`16 GiB`** | **In-Core** | `8.62 / 0.98 GiB` | `132.07` | `0.00` | `0.0 / 0.0` | `13,087.2` | `-99.7364476694`, `401.990035 cm⁻¹` (`Δ = 0.0`) |
-| **`32 GiB`** | **In-Core** | `8.62 / 0.98 GiB` | `131.91` | `0.00` | `0.0 / 0.0` | `13,087.2` | `-99.7364476694`, `401.990035 cm⁻¹` (`Δ = 0.0`) |
-| **`64 GiB`** | **In-Core** | `8.62 / 0.98 GiB` | `131.97` | `0.00` | `0.0 / 0.0` | `13,087.2` | `-99.7364476694`, `401.990035 cm⁻¹` (`Δ = 0.0`) |
+| Budget | Mode Selected (`kAuto`) | Planned InCore / OOC | Wall (s) | Wick Exec (s) | I/O (s) | Spill Wr / Rd (MiB) | Peak Process RSS (MiB) | `E₀` (`Eh`) & Gap (`cm⁻¹`) |
+|---|---|---|---:|---:|---:|---:|---:|---|
+| `1 GiB` (`kInCore`) | **Preflight Rejected** | `8.62 / 0.98 GiB` | — | — | — | — | — | Clean `kWorkspace` error before allocation |
+| **`4 GiB`** | **HDF5 Out-of-Core** | `8.62 / 0.98 GiB` | **`109.11`** | `5.76` | `42.56` | `12,353 / 65,885` | **`2,769.3`** (`2.70 GiB`) | `-99.7364476607`, `401.990037 cm⁻¹` (`Δ = 0.0`) |
+| **`8 GiB`** | **HDF5 Out-of-Core** | `8.62 / 0.98 GiB` | **`109.12`** | `5.59` | `42.51` | `12,353 / 65,885` | **`2,814.1`** (`2.75 GiB`) | `-99.7364476607`, `401.990037 cm⁻¹` (`Δ = 0.0`) |
+| **`16 GiB`** | **In-Core** | `8.62 / 0.98 GiB` | **`54.91`** | `5.63` | `0.00` | `0.0 / 0.0` | `10,763.7` | `-99.7364476607`, `401.990037 cm⁻¹` (`Δ = 0.0`) |
+| **`32 GiB`** | **In-Core** | `8.62 / 0.98 GiB` | **`55.16`** | `5.64` | `0.00` | `0.0 / 0.0` | `10,763.7` | `-99.7364476607`, `401.990037 cm⁻¹` (`Δ = 0.0`) |
+| **`64 GiB`** | **In-Core** | `8.62 / 0.98 GiB` | **`54.50`** | `5.63` | `0.00` | `0.0 / 0.0` | `10,763.7` | `-99.7364476607`, `401.990037 cm⁻¹` (`Δ = 0.0`) |
 
-*Note:* Peak process RSS at `4 GiB` (`4,978.5 MiB`) includes the resident upstream `X2CAMF` + `SA6-CASSCF` + `AO2MO` data and MKL/HDF5 runtime pages outside NEVPT2's `0.98 GiB` controlled OOC working set, achieving a **2.63×** process RSS reduction at only **1.34×** wall time with exact 10-digit energy agreement.
+*Note:* Peak process RSS at `4 GiB` (`2,769.3 MiB`, down from `4,978.5 MiB` pre-W3) includes the resident upstream `X2CAMF` + `SA6-CASSCF` + `AO2MO` data and MKL/HDF5 runtime pages outside NEVPT2's `0.98 GiB` controlled OOC working set, achieving a **3.89×** process RSS reduction vs In-Core with exact 10-digit energy agreement.
 
 ### 6.6 OpenMP & Fixed-Core MPI Scaling
 
@@ -242,16 +252,16 @@ All measurements below were recorded on Slurm compute nodes (`dual Intel Xeon Go
 | `MPI 2×4` | `build-mpi/` | `0.4235` | `0.1566` | `0.0157` (`1.49×`) | `0.0079` (`1.47×`) | `-75.7812883752` |
 | `MPI 4×2` | `build-mpi/` | `0.6118` | `0.3090` | `0.0099` (`2.36×`) | `0.0036` (`3.22×`) | `-75.7812883752` |
 
-#### `F / cc-pVTZ-DK X2C1e SA6` (`C2h*` 4 blocks, `FullPacked`, 6 states / 21 pairs)
+#### `F / cc-pVTZ-DK X2C1e SA6` (`C2h*` 4 blocks, `FullPacked`, 6 states / 12 TR orbits, W5)
 
 | Config | Build | Wall (s) | Wick Exec (s) | Metric+Dyall Eigh (s) | Solve (s) | `E₀` (`Eh`) & Gap (`cm⁻¹`) |
 |---|---|---:|---:|---:|---:|---|
-| `OMP=1` | `build/` | `634.65` | `430.07` | `149.88` | `3.55` | `-99.7020690941`, `577.1315` |
-| `OMP=4` | `build/` | `226.50` (`2.80×`) | `149.21` (`2.88×`) | `47.45` (`3.16×`) | `1.23` (`2.89×`) | `-99.7020690942`, `577.1315` |
-| `OMP=8` | `build/` | `129.06` (`4.92×`) | `79.35` (`5.42×`) | `29.98` (`5.00×`) | `0.73` (`4.86×`) | `-99.7020690942`, `577.1315` |
-| `MPI 1×8` | `build-mpi/` | `129.07` (`+0.01%`) | `79.25` | `29.73` | `0.73` | `-99.7020690942`, `577.1315` |
-| `MPI 2×4` | `build-mpi/` | `126.28` (`5.03×` vs 1c) | `77.71` | `25.53` | `0.61` | `-99.7020690942`, `577.1315` |
-| **`MPI 4×2`** | `build-mpi/` | **`113.01`** (**`5.62×`** vs 1c, **`7.04×`** vs N1) | **`62.12`** (`6.92×`) | **`23.49`** (`6.38×`) | **`0.40`** (`8.79×`) | `-99.7020690924`, `577.1315` |
+| `OMP=1` | `build/` | `223.75` | `31.98` | `149.75` | `3.46` | `-99.7020690924`, `577.1315` |
+| `OMP=4` | `build/` | `71.72` (`3.12×`) | `9.12` (`3.51×`) | `43.74` (`3.42×`) | `1.08` (`3.19×`) | `-99.7020690942`, `577.1315` |
+| `OMP=8` | `build/` | `46.93` (`4.77×`) | `4.30` (`7.44×`) | `28.37` (`5.28×`) | `0.72` (`4.77×`) | `-99.7020690909`, `577.1315` |
+| `MPI 1×8` | `build-mpi/` | `47.01` (`+0.18%`) | `4.30` | `28.45` | `0.72` | `-99.7020690909`, `577.1315` |
+| **`MPI 2×4`** | `build-mpi/` | **`42.57`** (**`5.26×`** vs 1c, **`18.7×`** vs N1) | `4.29` (`7.45×`) | **`21.86`** (`6.85×`) | `0.55` (`6.32×`) | `-99.7020690942`, `577.1315` |
+| `MPI 4×2` | `build-mpi/` | `51.02` (`4.39×` vs 1c) | **`3.65`** (`8.76×`) | `24.16` | **`0.43`** (`8.06×`) | `-99.7020690924`, `577.1315` |
 
 ---
 

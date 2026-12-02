@@ -827,3 +827,31 @@ BLAS 线程；已有 OpenMP team 内复用现有线程契约，不建立嵌套 t
 此分组格式不表示 Coulomb 对称 pair/s8 或 RCC spatial 的联合交换；这些布局仍使用
 `utils/symmetry.hpp` 中各自的契约，不能当作两个反对称组传入。本入口也未接通分布式
 压缩数据或压缩中间量的自动选择，不代表高层 MP/CC 已全面避免振幅展开。
+
+## 通用 Wick 数值执行基础架构（`packed.hpp` 与 `program.hpp`）
+
+`src/wick/packed.hpp` 与 `src/wick/program.hpp` 为所有基于 `WickContractionWorkspace` 的上层方法（NEVPT2、CASPT2、FIC-MRCISD 及用户自定义高阶收缩）提供 **100% 方法无关** 的高性能数值执行能力（不包含任何具体量子化学方法、特定积分约定或物理对称性假设）：
+
+1. **打包面板微核与组合加速（`WickFastBinomial` / `WickContractionPanels`）**：
+   - `WickFastBinomial(n, k)` 以编译期查表与无除法递推替代循环组合数计算，`GroupMap` 使用紧凑 `int32_t` 索引与预解码坐标。
+   - 连续单轴/双轴与 `TrustedDense` 声明自动触发 **K 域反对称约化**（例如两体反对称积分与打包高阶密度缩并时，K 轴缩减为严格递增组合并乘精确阶乘重数，避免重复计算）。
+   - `WickExecutionPolicy` 与 `WickExecutionProfile` / `WickStepProfile` 提供显式、无全局状态的执行策略与逐 step 剖析（decode / packA / packB / GEMM / scatter / 对称跳块数 / 实际 GEMM 乘加数）。
+
+2. **有界跨 step 缓存、叶版本与外层并发计划（`operand_cache_bytes` / `leaf_epochs` / `WickTaskTeamPlan`）**：
+   - `WickExecutionPolicy::operand_cache_bytes` 在严格受控字节预算内允许对被多条指令重复消费的打包叶（`kJointPairs` / `kSplitPairs`）做一次性展开缓存，并通过显式 `leaf_epochs` 与 `RebindLeaves(...)` 保证数据刷新时精确失效，无指针地址猜缓存。
+   - `WickTaskTeamPlan` / `WickComputeOuterWorkers` / `WickParallelForTasks` 提供与方法无关的并发任务数与嵌套 OpenMP/BLAS 线程分配，仅在每 worker 内存受控且不引起 DRAM 带宽/MKL 串行退化时启用外层并发；大内存 GEMM/面板工作负载保持单外层 + 全核内层并行。
+   - `ICMRProgramRunner` 在 `RebindLeaves` 路径复用已规划 workspace（`NEVPT2`、`CASPT2` 与 `FIC-MRCISD` 均共享该执行路径）。
+
+3. **通用规范输出与单写者打包中间量（`WickCanonicalOutputSpec` / `WickCanonicalUnaryKernel`）**：
+   - 调用方可通过 `WickCanonicalOutputSpec` 显式请求仅计算每个反对称/规范等价类的代表坐标（不展开冗余全张量），配合 `WickCanonicalUnaryKernel` 直接在规范布局执行重排与累加。
+   - 当某中间槽仅由单条反对称指令写入、且全部消费者支持打包读取且逻辑元素数不低于 `min_pack_intermediate_elems`（默认 `65536`）时，准备期自动以紧凑规范格式存储该中间量，同步降低显式工作区峰值与内存带宽占用。
+
+4. **通用 Abelian 群分块执行（`WickAbelianGroup` / `WickTensorSymmetry` / `WickSymPropRule`）**：
+   - `WickAbelianGroup` 描述任意阶数 $\le 16$ 的有限 Abelian 群（标量点群 `C1`–`D2h`、相对论双点群对角 Abelian 子群 `C1*`–`D2h*` 或用户自定义群），`WickTensorSymmetry<rank>` 记录张量各轴的群元素表及总对称扇区（支持动态随 `RebindLeaves` 更新扇区而无需重新规划）。
+   - `WickDeriveStepSymmetry` 沿收缩图自动推导每个中间量与输出的有效对称约束；`WickContractionPanels` 与 `WickCanonicalUnaryKernel` 仅对守恒扇区执行打包与 GEMM，零贡献扇区整块跳过。
+   - 对于稠密步长（非打包叶）的对称分块，通过通用代价门 `IsBeneficialForSymmetry`（仅 `inputs == 2 && k > 1 && batch * m * n * k >= 65536`）过滤微小或外积步骤，避免元数据和解码开销。
+
+5. **通用半线性张量变换（`WickSemilinearTransform`）**：
+   - `WickSemilinearTransform<T, rank>` 以纯代数方式表示每轴带单格置换与单位模复相位的线性/反线性（可选共轭）张量变换：
+     $$(L\cdot A)_{i_1\dots i_r} = \text{global\_phase}\cdot\Big(\prod_a \eta_a(i_a)\Big)\,\operatorname{conj}^c\!\big(A_{\pi_1(i_1)\dots\pi_r(i_r)}\big)$$
+   - 提供 `WickSemilinearComposeInto`、`WickSemilinearInverseInto`、`WickSemilinearApplyDenseInto` 及打包反对称专用核 `WickSemilinearApplyAntisymPackedInto<k>`（直接操作 colex 打包张量，无需展开稠密 $n^{2k}$ 缓冲）。上层物理方法可在完成严格数值审计后复用该代数原语进行对称轨道复现。

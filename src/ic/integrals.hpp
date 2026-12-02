@@ -1504,24 +1504,21 @@ struct ICMOIntegrals {
       if constexpr (kSpinor) {
         if (d0 == d1 && d2 == d3) {
           const std::array<std::size_t, 2> groups{2, 2};
-          return attach_sym4(
-              WickContractionInput<T, tensor_rank>::TrustedDense(to_dyn(blk),
-                                                                 sp, groups),
-              d0, d1, d2, d3);
+          return attach_sym4(WickContractionInput<T, tensor_rank>::TrustedDense(
+                                 to_dyn(blk), sp, groups),
+                             d0, d1, d2, d3);
         }
         if (d0 == d1) {
           const std::array<std::size_t, 3> groups{2, 1, 1};
-          return attach_sym4(
-              WickContractionInput<T, tensor_rank>::TrustedDense(to_dyn(blk),
-                                                                 sp, groups),
-              d0, d1, d2, d3);
+          return attach_sym4(WickContractionInput<T, tensor_rank>::TrustedDense(
+                                 to_dyn(blk), sp, groups),
+                             d0, d1, d2, d3);
         }
         if (d2 == d3) {
           const std::array<std::size_t, 3> groups{1, 1, 2};
-          return attach_sym4(
-              WickContractionInput<T, tensor_rank>::TrustedDense(to_dyn(blk),
-                                                                 sp, groups),
-              d0, d1, d2, d3);
+          return attach_sym4(WickContractionInput<T, tensor_rank>::TrustedDense(
+                                 to_dyn(blk), sp, groups),
+                             d0, d1, d2, d3);
         }
       }
       return attach_sym4(

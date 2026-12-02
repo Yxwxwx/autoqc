@@ -66,7 +66,8 @@ struct ICTimeReversalAudit {
   double max_state_sewing_defect = 0.0;
   double max_weight_defect = 0.0;
   Buffer<std::size_t> state_partner;  // [n_states]
-  Buffer<T> state_phase;  // [n_states] eta_I: Theta|Psi_I> = eta_I |Psi_{bar I}>
+  Buffer<T>
+      state_phase;  // [n_states] eta_I: Theta|Psi_I> = eta_I |Psi_{bar I}>
 };
 
 template <LapackScalar T>
@@ -369,7 +370,7 @@ struct ICReference {
   Buffer<std::uint8_t> state_irreps;   // exact Abelian state irreps [n_states]
   Buffer<std::size_t> active_kramers_partners;  // [n_active]
   Buffer<T> active_kramers_phases;              // [n_active] unit-modulus kappa
-  std::size_t ensemble_size = 0;       // physical states in parent SA ensemble
+  std::size_t ensemble_size = 0;  // physical states in parent SA ensemble
   bool has_immutable_sa_rdm1 = false;
   bool has_state_symmetry = false;
   bool has_active_kramers = false;
@@ -1169,11 +1170,10 @@ struct ICReference {
         (void)CIKramersActionInto(pg, active_cols, partners.Span(),
                                   phases.Span());
         has_kramers = true;
-        auto complex_phases =
-            AllocateSolverBuffer<T>(allocator, ref.n_active);
+        auto complex_phases = AllocateSolverBuffer<T>(allocator, ref.n_active);
         for (std::size_t p = 0; p < ref.n_active; ++p) {
-          complex_phases.Span()[p] =
-              MonomialQuarterTurn(phases.Span()[p], std::complex<double>{1.0, 0.0});
+          complex_phases.Span()[p] = MonomialQuarterTurn(
+              phases.Span()[p], std::complex<double>{1.0, 0.0});
         }
         ref.SetActiveKramersAction(partners.Span(), complex_phases.Span(),
                                    allocator);
@@ -1321,8 +1321,7 @@ ICTimeReversalAudit<T> ICAuditTimeReversal(const ICMOIntegrals<T>& ints,
   } else {
     if (!ref.has_active_kramers || na == 0 || (na % 2) != 0 || n_m == 0 ||
         ref.active_kramers_partners.Size() != na ||
-        ref.active_kramers_phases.Size() != na ||
-        ints.dims.n_active != na) {
+        ref.active_kramers_phases.Size() != na || ints.dims.n_active != na) {
       return audit;
     }
     const auto partners = ref.active_kramers_partners.Span();
@@ -1337,8 +1336,7 @@ ICTimeReversalAudit<T> ICAuditTimeReversal(const ICMOIntegrals<T>& ints,
         orb_ok = false;
         break;
       }
-      if (!SolverFinite(kappa[p]) ||
-          std::abs(std::abs(kappa[p]) - 1.0) > tol ||
+      if (!SolverFinite(kappa[p]) || std::abs(std::abs(kappa[p]) - 1.0) > tol ||
           std::abs(ArrayConjugate(kappa[p]) * kappa[bp] + T{1}) > tol) {
         orb_ok = false;
         break;
@@ -1382,9 +1380,9 @@ ICTimeReversalAudit<T> ICAuditTimeReversal(const ICMOIntegrals<T>& ints,
           MROrbitalDomain::kActive, MROrbitalDomain::kActive,
           MROrbitalDomain::kActive, MROrbitalDomain::kActive)];
       if (has_v) {
-        const auto v_aa = ints.ERIBlock(
-            MROrbitalDomain::kActive, MROrbitalDomain::kActive,
-            MROrbitalDomain::kActive, MROrbitalDomain::kActive);
+        const auto v_aa =
+            ints.ERIBlock(MROrbitalDomain::kActive, MROrbitalDomain::kActive,
+                          MROrbitalDomain::kActive, MROrbitalDomain::kActive);
         for (std::size_t p = 0; p < na; ++p) {
           const auto bp = partners[p];
           for (std::size_t q = 0; q < na; ++q) {
@@ -1406,9 +1404,9 @@ ICTimeReversalAudit<T> ICAuditTimeReversal(const ICMOIntegrals<T>& ints,
         }
       }
       audit.max_v_tr_defect = err_v;
-      audit.hamiltonian_tr_valid =
-          has_v && (err_h <= tol * std::max(1.0, max_h)) &&
-          (err_v <= tol * std::max(1.0, max_v));
+      audit.hamiltonian_tr_valid = has_v &&
+                                   (err_h <= tol * std::max(1.0, max_h)) &&
+                                   (err_v <= tol * std::max(1.0, max_v));
       audit.fock_tr_valid = (err_f <= tol * std::max(1.0, max_f));
     }
 
@@ -1528,9 +1526,8 @@ ICTimeReversalAudit<T> ICAuditTimeReversal(const ICMOIntegrals<T>& ints,
     if (ref.sa_weights.Size() == n_m && !ref.has_immutable_sa_rdm1) {
       for (std::size_t i = 0; i < n_m; ++i) {
         const auto pi = audit.state_partner.Data()[i];
-        max_w_err = std::max(
-            max_w_err, std::abs(ref.sa_weights.Data()[i] -
-                                ref.sa_weights.Data()[pi]));
+        max_w_err = std::max(max_w_err, std::abs(ref.sa_weights.Data()[i] -
+                                                 ref.sa_weights.Data()[pi]));
       }
     }
     if (ref.sa_weight_matrix.Size() == n_m * n_m) {
@@ -1539,10 +1536,10 @@ ICTimeReversalAudit<T> ICAuditTimeReversal(const ICMOIntegrals<T>& ints,
         for (std::size_t j = 0; j < n_m; ++j) {
           const auto pj = audit.state_partner.Data()[j];
           const T wij = ref.sa_weight_matrix.Data()[i * n_m + j];
-          const T wtr = audit.state_phase.Data()[i] *
-                        ArrayConjugate(audit.state_phase.Data()[j]) *
-                        ArrayConjugate(
-                            ref.sa_weight_matrix.Data()[pi * n_m + pj]);
+          const T wtr =
+              audit.state_phase.Data()[i] *
+              ArrayConjugate(audit.state_phase.Data()[j]) *
+              ArrayConjugate(ref.sa_weight_matrix.Data()[pi * n_m + pj]);
           max_w_err = std::max(max_w_err, std::abs(wij - wtr));
         }
       }
@@ -1567,10 +1564,9 @@ ICTimeReversalAudit<T> ICAuditTimeReversal(const ICMOIntegrals<T>& ints,
 
     audit.rdm_pairing_valid =
         audit.orbital_pairing_valid && audit.state_sewing_valid;
-    audit.derived_operator_valid = audit.rdm_pairing_valid &&
-                                   audit.hamiltonian_tr_valid &&
-                                   audit.fock_tr_valid &&
-                                   audit.weights_tr_valid;
+    audit.derived_operator_valid =
+        audit.rdm_pairing_valid && audit.hamiltonian_tr_valid &&
+        audit.fock_tr_valid && audit.weights_tr_valid;
     return audit;
   }
 }

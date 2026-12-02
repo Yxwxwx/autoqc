@@ -36,28 +36,27 @@ template <LapackScalar T, class Data>
 class ICMRProgramRunner {
  public:
   template <class Consume>
-  void Run(
-      const ICMOIntegrals<T>& ints, const ICReferenceRDM<T>& rdm,
-      std::span<const NDArray<const T>> amplitudes, Allocator allocator,
-      std::size_t workspace_limit, Consume&& consume, bool rdm_adjoint = false,
-      double* plan_seconds = nullptr, double* exec_seconds = nullptr,
-      WickExecutionPolicy policy =
-          WickExecutionPolicy{
-              .einsum = {DefaultThreadLimit(), EinsumThreading::kAuto}},
-      std::uint64_t rdm_epoch = 0,
-      std::span<const WickCanonicalOutputSpec<Data::kRank>> canonical_outputs =
-          {},
-      bool use_symmetry = false, bool has_rdm_symmetry = false,
-      std::uint8_t rdm_sector = 0) {
+  void Run(const ICMOIntegrals<T>& ints, const ICReferenceRDM<T>& rdm,
+           std::span<const NDArray<const T>> amplitudes, Allocator allocator,
+           std::size_t workspace_limit, Consume&& consume,
+           bool rdm_adjoint = false, double* plan_seconds = nullptr,
+           double* exec_seconds = nullptr,
+           WickExecutionPolicy policy =
+               WickExecutionPolicy{
+                   .einsum = {DefaultThreadLimit(), EinsumThreading::kAuto}},
+           std::uint64_t rdm_epoch = 0,
+           std::span<const WickCanonicalOutputSpec<Data::kRank>>
+               canonical_outputs = {},
+           bool use_symmetry = false, bool has_rdm_symmetry = false,
+           std::uint8_t rdm_sector = 0) {
     const Timer<> plan_timer;
     std::array<WickContractionInput<T, Data::kRank>, Data::kLeaves> leaves{};
     const auto active_space = ints.SpaceFor(MROrbitalDomain::kActive);
     constexpr bool kSpinor = !std::same_as<T, double>;
     const bool sym_ok = use_symmetry && ints.symmetry.IsNontrivial() &&
                         ints.symmetry.mo_irreps.Size() == ints.dims.Total();
-    const auto active_irreps =
-        sym_ok ? ints.symmetry.ActiveIrreps(ints.dims)
-               : std::span<const std::uint8_t>{};
+    const auto active_irreps = sym_ok ? ints.symmetry.ActiveIrreps(ints.dims)
+                                      : std::span<const std::uint8_t>{};
     for (std::size_t leaf = 0; leaf < Data::kLeaves; ++leaf) {
       const auto slot = Data::bindings[leaf];
       if (slot < 5) {
@@ -104,7 +103,8 @@ class ICMRProgramRunner {
       std::array<std::uint64_t, Data::kLeaves> epochs{};
       for (std::size_t leaf = 0; leaf < Data::kLeaves; ++leaf) {
         const auto slot = Data::bindings[leaf];
-        epochs[leaf] = (slot < 5) ? rdm_epoch : (slot < 107 ? 1ULL : amp_epoch_);
+        epochs[leaf] =
+            (slot < 5) ? rdm_epoch : (slot < 107 ? 1ULL : amp_epoch_);
       }
       ws->RebindLeaves(leaves, epochs);
     } else {
@@ -674,8 +674,8 @@ void ICActiveOperatorKramersMapInto(std::size_t cls, std::size_t na,
             const auto bb = orb_partner[b];
             for (std::size_t c = b + 1; c < na; ++c, ++mu) {
               const auto bc = orb_partner[c];
-              const T ph =
-                  kappa[a] * ArrayConjugate(kappa[b]) * ArrayConjugate(kappa[c]);
+              const T ph = kappa[a] * ArrayConjugate(kappa[b]) *
+                           ArrayConjugate(kappa[c]);
               if (bb < bc) {
                 partner_out[mu] = na + ba * c2 + lex2(bb, bc);
                 phase_out[mu] = ph;
@@ -700,7 +700,8 @@ void ICActiveOperatorKramersMapInto(std::size_t cls, std::size_t na,
             const auto lo = swap_ab ? bb : ba;
             const auto hi = swap_ab ? ba : bb;
             const auto ab_idx = lex2(lo, hi);
-            const T ph_ab = swap_ab ? -(kappa[a] * kappa[b]) : (kappa[a] * kappa[b]);
+            const T ph_ab =
+                swap_ab ? -(kappa[a] * kappa[b]) : (kappa[a] * kappa[b]);
             for (std::size_t c = 0; c < na; ++c, ++mu) {
               partner_out[mu] = na + ab_idx * na + orb_partner[c];
               phase_out[mu] = ph_ab * ArrayConjugate(kappa[c]);
@@ -971,11 +972,13 @@ ICActiveCanonicalOutputSpecs() {
 // When `sym` and `op_irreps` are provided, skips all symmetry-forbidden (mu,nu)
 // pairs directly.
 template <LapackScalar T, class Meta, class Workspace>
-void ICAssembleActiveMatrixBlock(
-    std::size_t cls, std::size_t n_a, const Workspace& ws, NDArray<T, 2> dst,
-    const ICSymmetryInfo* sym = nullptr,
-    std::span<const std::uint8_t> op_irreps = {}, std::uint8_t bra_ir = 0,
-    std::uint8_t ket_ir = 0, bool assume_zeroed = false) {
+void ICAssembleActiveMatrixBlock(std::size_t cls, std::size_t n_a,
+                                 const Workspace& ws, NDArray<T, 2> dst,
+                                 const ICSymmetryInfo* sym = nullptr,
+                                 std::span<const std::uint8_t> op_irreps = {},
+                                 std::uint8_t bra_ir = 0,
+                                 std::uint8_t ket_ir = 0,
+                                 bool assume_zeroed = false) {
   const auto d = ICClassActiveDim<T>(cls, n_a);
   ArrayRequire(dst.shape()[0] == d && dst.shape()[1] == d,
                ArrayErrorCode::kShape);
@@ -1939,9 +1942,8 @@ ICPreparedBundle<T> ICPrepareBundle(
 
   const bool use_sym = flags.use_symmetry_blocking && bundle.has_state_symmetry;
   const ICSymmetryInfo* sym_ptr = use_sym ? &bundle.symmetry : nullptr;
-  const auto active_irreps =
-      use_sym ? bundle.symmetry.ActiveIrreps(ints.dims)
-              : std::span<const std::uint8_t>{};
+  const auto active_irreps = use_sym ? bundle.symmetry.ActiveIrreps(ints.dims)
+                                     : std::span<const std::uint8_t>{};
   std::array<Buffer<std::uint8_t>, kClasses> class_op_irreps{};
   if (use_sym) {
     for (std::size_t c = 0; c < kClasses; ++c) {
@@ -1976,7 +1978,8 @@ ICPreparedBundle<T> ICPrepareBundle(
         const auto* src_row = data + (b_off + mu) * md + k_off;
         for (std::size_t nu = 0; nu < d; ++nu) {
           if (op_ir[nu] == need) {
-            data[(k_off + nu) * md + (b_off + mu)] = ArrayConjugate(src_row[nu]);
+            data[(k_off + nu) * md + (b_off + mu)] =
+                ArrayConjugate(src_row[nu]);
           }
         }
       }
@@ -2020,9 +2023,8 @@ ICPreparedBundle<T> ICPrepareBundle(
         tr_audit = ICAuditTimeReversal<T>(ints, ref, allocator);
         const bool rdm_layout_ok =
             (rdm_layout == ICRDMStorageLayout::kFullPacked);
-        const bool ops_ok =
-            tr_audit.derived_operator_valid &&
-            (!flags.need_rhs || rdm_layout_ok);
+        const bool ops_ok = tr_audit.derived_operator_valid &&
+                            (!flags.need_rhs || rdm_layout_ok);
         const bool rdm_only_ok = tr_audit.rdm_pairing_valid && rdm_layout_ok;
         if (flags.time_reversal == ICTimeReversalPolicy::kForce) {
           ArrayRequire(ops_ok, ArrayErrorCode::kLayout);
@@ -2051,8 +2053,7 @@ ICPreparedBundle<T> ICPrepareBundle(
       if (use_tr_ops) {
         for (std::size_t c = 0; c < kClasses; ++c) {
           const auto d = bundle.classes[c].d_act;
-          class_op_partner[c] =
-              AllocateSolverBuffer<std::size_t>(allocator, d);
+          class_op_partner[c] = AllocateSolverBuffer<std::size_t>(allocator, d);
           class_op_phase[c] = AllocateSolverBuffer<T>(allocator, d);
           ICActiveOperatorKramersMapInto<T>(
               c, na, ref.active_kramers_partners.Span(),
@@ -2090,8 +2091,8 @@ ICPreparedBundle<T> ICPrepareBundle(
             auto* drow = dst_p + bmu * d;
             for (std::size_t nu = 0; nu < d; ++nu) {
               if (op_ir[nu] == need) {
-                drow[op_p[nu]] = w_mu * ArrayConjugate(op_ph[nu]) *
-                                 ArrayConjugate(srow[nu]);
+                drow[op_p[nu]] =
+                    w_mu * ArrayConjugate(op_ph[nu]) * ArrayConjugate(srow[nu]);
               }
             }
           }
@@ -2105,8 +2106,8 @@ ICPreparedBundle<T> ICPrepareBundle(
             const auto* srow = src_p + mu * d;
             auto* drow = dst_p + bmu * d;
             for (std::size_t nu = 0; nu < d; ++nu) {
-              drow[op_p[nu]] = w_mu * ArrayConjugate(op_ph[nu]) *
-                               ArrayConjugate(srow[nu]);
+              drow[op_p[nu]] =
+                  w_mu * ArrayConjugate(op_ph[nu]) * ArrayConjugate(srow[nu]);
             }
           }
         }
@@ -2194,9 +2195,9 @@ ICPreparedBundle<T> ICPrepareBundle(
     if constexpr (kSpinor) {
       const auto c4 = WickCombinationCount(na, 4);
       const std::size_t rdm_bytes = c4 * c4 * sizeof(T) * 2;
-      const std::size_t ws_slots =
-          (flags.need_metric ? 5UZ : 0UZ) + (flags.need_dyall ? 10UZ : 0UZ) +
-          (flags.need_active_fock ? 5UZ : 0UZ);
+      const std::size_t ws_slots = (flags.need_metric ? 5UZ : 0UZ) +
+                                   (flags.need_dyall ? 10UZ : 0UZ) +
+                                   (flags.need_active_fock ? 5UZ : 0UZ);
       per_worker_bytes += rdm_bytes + ws_slots * na6 * sizeof(T);
     } else {
       const auto na4 = na2 * na2;
@@ -2226,9 +2227,9 @@ ICPreparedBundle<T> ICPrepareBundle(
     bundle.profile.pair_workers_used = as<std::size_t>(team_plan.outer_workers);
 
     BudgetAllocator<true> safe_alloc_owner(allocator);
-    const Allocator worker_alloc =
-        (team_plan.outer_workers > 1) ? safe_alloc_owner.GetAllocator()
-                                      : allocator;
+    const Allocator worker_alloc = (team_plan.outer_workers > 1)
+                                       ? safe_alloc_owner.GetAllocator()
+                                       : allocator;
 
     std::pmr::vector<ICPrepareProfile> worker_profs(
         as<std::size_t>(team_plan.outer_workers), &pmr);
@@ -2281,10 +2282,9 @@ ICPreparedBundle<T> ICPrepareBundle(
             const std::uint8_t ket_ir =
                 use_sym ? bundle.state_irreps.Data()[k] : std::uint8_t{0};
             const std::uint8_t rdm_sec =
-                use_sym
-                    ? bundle.symmetry.Multiply(bra_ir,
-                                               bundle.symmetry.Dual(ket_ir))
-                    : std::uint8_t{0};
+                use_sym ? bundle.symmetry.Multiply(bra_ir,
+                                                   bundle.symmetry.Dual(ket_ir))
+                        : std::uint8_t{0};
             if (do_metric) {
               const Timer<> t_prog;
               metric_runner.Run(
@@ -2298,9 +2298,9 @@ ICPreparedBundle<T> ICPrepareBundle(
                       }
                       const auto md = n_m * d;
                       const std::size_t orig = (b * d) * md + (k * d);
-                      NDArray<T, 2> tile(
-                          bundle.classes[c].metric.Span(), {d, d},
-                          {as<std::ptrdiff_t>(md), 1}, orig);
+                      NDArray<T, 2> tile(bundle.classes[c].metric.Span(),
+                                         {d, d}, {as<std::ptrdiff_t>(md), 1},
+                                         orig);
                       ICAssembleActiveMatrixBlock<T, MetricMeta>(
                           c, na, ws, tile, sym_ptr,
                           use_sym ? class_op_irreps[c].Span()
@@ -2327,9 +2327,9 @@ ICPreparedBundle<T> ICPrepareBundle(
                         continue;
                       }
                       if (flags.dyall_diagonal_only) {
-                        NDArray<T, 2> tile(
-                            bundle.classes[c].dyall_diag.Span(), {d, d},
-                            {as<std::ptrdiff_t>(d), 1}, b * d * d);
+                        NDArray<T, 2> tile(bundle.classes[c].dyall_diag.Span(),
+                                           {d, d}, {as<std::ptrdiff_t>(d), 1},
+                                           b * d * d);
                         ICAssembleActiveMatrixBlock<T, DyallMeta>(
                             c, na, ws, tile, sym_ptr,
                             use_sym ? class_op_irreps[c].Span()
@@ -2368,9 +2368,9 @@ ICPreparedBundle<T> ICPrepareBundle(
                       }
                       const auto md = n_m * d;
                       const std::size_t orig = (b * d) * md + (k * d);
-                      NDArray<T, 2> tile(
-                          bundle.classes[c].active_fock.Span(), {d, d},
-                          {as<std::ptrdiff_t>(md), 1}, orig);
+                      NDArray<T, 2> tile(bundle.classes[c].active_fock.Span(),
+                                         {d, d}, {as<std::ptrdiff_t>(md), 1},
+                                         orig);
                       ICAssembleActiveMatrixBlock<T, FockMeta>(
                           c, na, ws, tile, sym_ptr,
                           use_sym ? class_op_irreps[c].Span()
@@ -2415,9 +2415,9 @@ ICPreparedBundle<T> ICPrepareBundle(
                       const auto md = n_m * blk.d_act;
                       for (std::size_t t = 0; t < blk.n_tuples; ++t) {
                         for (std::size_t mu = 0; mu < blk.d_act; ++mu) {
-                          blk.source.Span()[(t * md + (b * blk.d_act + mu)) *
-                                                n_m +
-                                            k] = gathered.At({t, mu});
+                          blk.source
+                              .Span()[(t * md + (b * blk.d_act + mu)) * n_m +
+                                      k] = gathered.At({t, mu});
                         }
                       }
                     }
@@ -2451,21 +2451,22 @@ ICPreparedBundle<T> ICPrepareBundle(
                             flags.need_active_fock, flags.need_rhs, ep);
 
             if (!use_tr_rdm) {
-              if (b != k &&
-                  ((flags.need_dyall && !flags.dyall_diagonal_only) ||
-                   flags.need_rhs)) {
+              if (b != k && ((flags.need_dyall && !flags.dyall_diagonal_only) ||
+                             flags.need_rhs)) {
                 if (flags.zero_copy_adjoint && rdm.SupportsZeroCopyAdjoint()) {
-                  run_pair_active(k, b, rdm, true, false,
-                                  flags.need_dyall && !flags.dyall_diagonal_only,
-                                  false, flags.need_rhs, ep);
+                  run_pair_active(
+                      k, b, rdm, true, false,
+                      flags.need_dyall && !flags.dyall_diagonal_only, false,
+                      flags.need_rhs, ep);
                 } else {
                   const Timer<> t_adj;
                   const auto rdm_adj = rdm.MakeAdjoint(worker_alloc);
                   lprof.rdm_adjoint_seconds += t_adj.Elapsed().wall;
                   const auto ep_adj = ++rdm_epoch;
-                  run_pair_active(k, b, rdm_adj, false, false,
-                                  flags.need_dyall && !flags.dyall_diagonal_only,
-                                  false, flags.need_rhs, ep_adj);
+                  run_pair_active(
+                      k, b, rdm_adj, false, false,
+                      flags.need_dyall && !flags.dyall_diagonal_only, false,
+                      flags.need_rhs, ep_adj);
                 }
               }
               continue;
@@ -2550,9 +2551,10 @@ ICPreparedBundle<T> ICPrepareBundle(
                 if (b != k &&
                     ((flags.need_dyall && !flags.dyall_diagonal_only) ||
                      flags.need_rhs)) {
-                  run_pair_active(k, b, rdm, true, false,
-                                  flags.need_dyall && !flags.dyall_diagonal_only,
-                                  false, flags.need_rhs, ep);
+                  run_pair_active(
+                      k, b, rdm, true, false,
+                      flags.need_dyall && !flags.dyall_diagonal_only, false,
+                      flags.need_rhs, ep);
                 }
                 if (!same_as_fwd && !same_as_rev) {
                   const Timer<> t_tr;
@@ -2564,9 +2566,8 @@ ICPreparedBundle<T> ICPrepareBundle(
                       inner_policy.max_threads);
                   lprof.rdm_adjoint_seconds += t_tr.Elapsed().wall;
                   const auto ep_tr = ++rdm_epoch;
-                  const bool p_dyall =
-                      flags.need_dyall &&
-                      (!flags.dyall_diagonal_only || pb == pk);
+                  const bool p_dyall = flags.need_dyall &&
+                                       (!flags.dyall_diagonal_only || pb == pk);
                   run_pair_active(pb, pk, rdm_tr, false, flags.need_metric,
                                   p_dyall, flags.need_active_fock,
                                   flags.need_rhs, ep_tr);

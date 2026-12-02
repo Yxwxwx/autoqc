@@ -2104,7 +2104,8 @@ TEST(NEVPT2, W4bKramersTimeReversalCovarianceAndAudit) {
         for (std::size_t r = 0; r < n; ++r) {
           for (std::size_t s = r + 1; s < n; ++s) {
             const auto pq = p * n + q, rs = r * n + s;
-            if (pq > rs) continue;
+            if (pq > rs)
+              continue;
             const auto seed = pq * 53 + rs * 19 + 7;
             C val(0.04 * std::cos(as<double>(seed) * 0.7),
                   pq == rs ? 0.0 : 0.03 * std::sin(as<double>(seed) * 1.1));
@@ -2147,9 +2148,9 @@ TEST(NEVPT2, W4bKramersTimeReversalCovarianceAndAudit) {
                 orb_k[p] * orb_k[q] * std::conj(orb_k[r]) *
                 std::conj(orb_k[s]) *
                 std::conj(
-                    v_raw.Data()[((orb_p[p] * n + orb_p[q]) * n + orb_p[r]) *
-                                     n +
-                                 orb_p[s]]);
+                    v_raw
+                        .Data()[((orb_p[p] * n + orb_p[q]) * n + orb_p[r]) * n +
+                                orb_p[s]]);
             v.Data()[((p * n + q) * n + r) * n + s] = 0.5 * (a + b);
           }
         }
@@ -2170,9 +2171,9 @@ TEST(NEVPT2, W4bKramersTimeReversalCovarianceAndAudit) {
     std::ranges::fill(hmat.Span(), C{});
     const auto h_aa =
         ints.OneBodyBlock(MROrbitalDomain::kActive, MROrbitalDomain::kActive);
-    const auto v_aa = ints.ERIBlock(
-        MROrbitalDomain::kActive, MROrbitalDomain::kActive,
-        MROrbitalDomain::kActive, MROrbitalDomain::kActive);
+    const auto v_aa =
+        ints.ERIBlock(MROrbitalDomain::kActive, MROrbitalDomain::kActive,
+                      MROrbitalDomain::kActive, MROrbitalDomain::kActive);
     const auto words = CIDeterminantSpace::Words(na);
     auto b_ket = AllocateSolverBuffer<CIDeterminantSpace::Word>(alloc, words);
     auto b_tmp = AllocateSolverBuffer<CIDeterminantSpace::Word>(alloc, words);
@@ -2184,12 +2185,14 @@ TEST(NEVPT2, W4bKramersTimeReversalCovarianceAndAudit) {
       sp.UnrankInto(j, b_ket.Span());
       // 1-body: h[p, q] a†_p a_q
       for (std::size_t q = 0; q < na; ++q) {
-        if (!is_occ(b_ket.Span(), q)) continue;
+        if (!is_occ(b_ket.Span(), q))
+          continue;
         std::ranges::copy(b_ket.Span(), b_tmp.Span().begin());
         const int sq = CIDeterminantSpace::Phase(b_tmp.Span(), q);
         CIDeterminantSpace::Toggle(b_tmp.Span(), q);
         for (std::size_t p = 0; p < na; ++p) {
-          if (is_occ(b_tmp.Span(), p)) continue;
+          if (is_occ(b_tmp.Span(), p))
+            continue;
           const int sp_p = CIDeterminantSpace::Phase(b_tmp.Span(), p);
           CIDeterminantSpace::Toggle(b_tmp.Span(), p);
           const auto i = sp.RankOccupation(b_tmp.Span());
@@ -2200,18 +2203,22 @@ TEST(NEVPT2, W4bKramersTimeReversalCovarianceAndAudit) {
       // 2-body: 1/4 v[p,q,r,s] a†_p a†_q a_s a_r = sum_{p<q, r<s} v[p,q,r,s]
       // a†_p a†_q a_s a_r
       for (std::size_t r = 0; r < na; ++r) {
-        if (!is_occ(b_ket.Span(), r)) continue;
+        if (!is_occ(b_ket.Span(), r))
+          continue;
         for (std::size_t s = r + 1; s < na; ++s) {
-          if (!is_occ(b_ket.Span(), s)) continue;
+          if (!is_occ(b_ket.Span(), s))
+            continue;
           std::ranges::copy(b_ket.Span(), b_tmp.Span().begin());
           int sgn = CIDeterminantSpace::Phase(b_tmp.Span(), r);
           CIDeterminantSpace::Toggle(b_tmp.Span(), r);
           sgn *= CIDeterminantSpace::Phase(b_tmp.Span(), s);
           CIDeterminantSpace::Toggle(b_tmp.Span(), s);
           for (std::size_t p = 0; p < na; ++p) {
-            if (is_occ(b_tmp.Span(), p)) continue;
+            if (is_occ(b_tmp.Span(), p))
+              continue;
             for (std::size_t q = p + 1; q < na; ++q) {
-              if (is_occ(b_tmp.Span(), q)) continue;
+              if (is_occ(b_tmp.Span(), q))
+                continue;
               const int sq_c = CIDeterminantSpace::Phase(b_tmp.Span(), q);
               CIDeterminantSpace::Toggle(b_tmp.Span(), q);
               const int sp_c = CIDeterminantSpace::Phase(b_tmp.Span(), p);
@@ -2232,13 +2239,12 @@ TEST(NEVPT2, W4bKramersTimeReversalCovarianceAndAudit) {
     auto work = AllocateSolverBuffer<C>(alloc, ws.scalar);
     auto rwork = AllocateSolverBuffer<double>(alloc, ws.real);
     auto iwork = AllocateSolverBuffer<int>(alloc, ws.integer);
-    ArrayRequire(
-        EighInto(NDArray<const C, 2>(hmat.Span(), {dim, dim}),
-                 NDArray<double, 1>(evals.Span(), {dim}),
-                 NDArray<C, 2>(evecs.Span(), {dim, dim}),
-                 LapackWorkspace<C>{work.Span(), rwork.Span(), iwork.Span()}) ==
-            0,
-        ArrayErrorCode::kNumeric);
+    ArrayRequire(EighInto(NDArray<const C, 2>(hmat.Span(), {dim, dim}),
+                          NDArray<double, 1>(evals.Span(), {dim}),
+                          NDArray<C, 2>(evecs.Span(), {dim, dim}),
+                          LapackWorkspace<C>{work.Span(), rwork.Span(),
+                                             iwork.Span()}) == 0,
+                 ArrayErrorCode::kNumeric);
     return std::pair{std::move(evals), std::move(evecs)};
   };
 
@@ -2252,7 +2258,8 @@ TEST(NEVPT2, W4bKramersTimeReversalCovarianceAndAudit) {
     auto ba = AllocateSolverBuffer<CIDeterminantSpace::Word>(alloc, words);
     auto bb = AllocateSolverBuffer<CIDeterminantSpace::Word>(alloc, words);
     for (std::size_t d = 0; d < dim; ++d) {
-      if (psi[d] == C{}) continue;
+      if (psi[d] == C{})
+        continue;
       sp.UnrankInto(d, ba.Span());
       std::ranges::fill(bb.Span(), CIDeterminantSpace::Word{0});
       int order = 1;
@@ -2281,9 +2288,9 @@ TEST(NEVPT2, W4bKramersTimeReversalCovarianceAndAudit) {
     auto ints = make_complex_tr_ham(0.0);
     // Verify Hamiltonian actually has non-trivial imaginary parts!
     double max_imag_v = 0.0;
-    const auto v_aa = ints.ERIBlock(
-        MROrbitalDomain::kActive, MROrbitalDomain::kActive,
-        MROrbitalDomain::kActive, MROrbitalDomain::kActive);
+    const auto v_aa =
+        ints.ERIBlock(MROrbitalDomain::kActive, MROrbitalDomain::kActive,
+                      MROrbitalDomain::kActive, MROrbitalDomain::kActive);
     for (const auto& x : v_aa.Storage()) {
       max_imag_v = std::max(max_imag_v, std::abs(x.imag()));
     }
@@ -2305,7 +2312,8 @@ TEST(NEVPT2, W4bKramersTimeReversalCovarianceAndAudit) {
       ref.n_states = 4;
       ref.ci_dim = dim;
       ref.sa_weights = AllocateSolverBuffer<double>(alloc, 4);
-      for (std::size_t i = 0; i < 4; ++i) ref.sa_weights.Data()[i] = weights[i];
+      for (std::size_t i = 0; i < 4; ++i)
+        ref.sa_weights.Data()[i] = weights[i];
       ref.ci_vectors = AllocateSolverBuffer<C>(alloc, 4 * dim);
       auto copy_col = [&](std::size_t col, std::size_t dst_st) {
         for (std::size_t d = 0; d < dim; ++d) {
@@ -2352,8 +2360,8 @@ TEST(NEVPT2, W4bKramersTimeReversalCovarianceAndAudit) {
              {{0, 0}, {0, 1}, {0, 2}, {0, 3}}}) {
       const auto pb = audit.state_partner.Data()[b];
       const auto pk = audit.state_partner.Data()[k];
-      const auto r_bk =
-          ref4.ComputeRDM(b, k, 4, alloc, nullptr, ICRDMStorageLayout::kFullPacked);
+      const auto r_bk = ref4.ComputeRDM(b, k, 4, alloc, nullptr,
+                                        ICRDMStorageLayout::kFullPacked);
       const auto r_ref = ref4.ComputeRDM(pb, pk, 4, alloc, nullptr,
                                          ICRDMStorageLayout::kFullPacked);
       const auto r_tr = ICTransformRDMTimeReversal<C>(
@@ -2414,8 +2422,8 @@ TEST(NEVPT2, W4bKramersTimeReversalCovarianceAndAudit) {
     // derived_operator_valid MUST be false and kForce MUST throw!
     const auto ref_unw = build_ref4({0.4, 0.1, 0.25, 0.25});
     auto ints_unw = ints.Clone(alloc);
-    ints_unw.UpdateFock(
-        NDArray<const C, 2>(ref_unw.sa_rdm1.Span(), {na, na}), alloc);
+    ints_unw.UpdateFock(NDArray<const C, 2>(ref_unw.sa_rdm1.Span(), {na, na}),
+                        alloc);
     const auto audit_unw = ICAuditTimeReversal<C>(ints_unw, ref_unw, alloc);
     EXPECT_FALSE(audit_unw.weights_tr_valid);
     EXPECT_FALSE(audit_unw.derived_operator_valid);
@@ -2447,9 +2455,9 @@ TEST(NEVPT2, W4bKramersTimeReversalCovarianceAndAudit) {
     // (1,3) unrotated, so model space is still Theta-closed but Theta|0'> is a
     // nontrivial superposition of |1'> and |3'>).
     const double c45 = std::cos(0.42), s45 = std::sin(0.42);
-    const std::array<C, 16> u_nm{
-        C(c45),  C(0), C(s45), C(0), C(0), C(1), C(0), C(0),
-        -C(s45), C(0), C(c45), C(0), C(0), C(0), C(0), C(1)};
+    const std::array<C, 16> u_nm{C(c45), C(0), C(s45),  C(0), C(0),   C(1),
+                                 C(0),   C(0), -C(s45), C(0), C(c45), C(0),
+                                 C(0),   C(0), C(0),    C(1)};
     const auto ref_nm =
         ref4.RotateStates(NDArray<const C, 2>(u_nm, {4, 4}), ints, alloc);
     const auto audit_nm = ICAuditTimeReversal<C>(ints, ref_nm, alloc);
@@ -2486,8 +2494,8 @@ TEST(NEVPT2, W4bKramersTimeReversalCovarianceAndAudit) {
     }
     ref_brk.SetActiveKramersAction(act_p, act_k, alloc);
     ref_brk.PopulateReferenceHamiltonian(ints_brk, alloc);
-    ints_brk.UpdateFock(
-        NDArray<const C, 2>(ref_brk.sa_rdm1.Span(), {na, na}), alloc);
+    ints_brk.UpdateFock(NDArray<const C, 2>(ref_brk.sa_rdm1.Span(), {na, na}),
+                        alloc);
 
     const auto audit_brk = ICAuditTimeReversal<C>(ints_brk, ref_brk, alloc);
     EXPECT_FALSE(audit_brk.hamiltonian_tr_valid);
@@ -2500,12 +2508,12 @@ TEST(NEVPT2, W4bKramersTimeReversalCovarianceAndAudit) {
                           .time_reversal = ICTimeReversalPolicy::kForce},
             alloc),
         ArrayError);
-    const auto r_off = RunNEVPT2<C>(
-        ints_brk, ref_brk,
-        NEVPT2Options{.method = NEVPT2Method::kMS,
-                      .ms_contraction = MSContraction::kMSMR,
-                      .time_reversal = ICTimeReversalPolicy::kOff},
-        alloc);
+    const auto r_off =
+        RunNEVPT2<C>(ints_brk, ref_brk,
+                     NEVPT2Options{.method = NEVPT2Method::kMS,
+                                   .ms_contraction = MSContraction::kMSMR,
+                                   .time_reversal = ICTimeReversalPolicy::kOff},
+                     alloc);
     const auto r_auto = RunNEVPT2<C>(
         ints_brk, ref_brk,
         NEVPT2Options{.method = NEVPT2Method::kMS,
@@ -2542,11 +2550,11 @@ TEST(NEVPT2, W4bKramersTimeReversalCovarianceAndAudit) {
     const auto audit = ICAuditTimeReversal<C>(ints, ref1, alloc);
     EXPECT_TRUE(audit.derived_operator_valid);
     EXPECT_EQ(audit.state_partner.Data()[0], 0UZ);
-    const auto r_off = RunNEVPT2<C>(
-        ints, ref1,
-        NEVPT2Options{.method = NEVPT2Method::kSS,
-                      .time_reversal = ICTimeReversalPolicy::kOff},
-        alloc);
+    const auto r_off =
+        RunNEVPT2<C>(ints, ref1,
+                     NEVPT2Options{.method = NEVPT2Method::kSS,
+                                   .time_reversal = ICTimeReversalPolicy::kOff},
+                     alloc);
     const auto r_auto = RunNEVPT2<C>(
         ints, ref1,
         NEVPT2Options{.method = NEVPT2Method::kSS,
