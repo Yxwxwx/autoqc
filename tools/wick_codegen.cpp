@@ -912,11 +912,13 @@ static void EmitICMRProgram(std::FILE* header, std::FILE* manifest,
                                            as<std::size_t>(-1), resource);
   non_empty.reserve(equations.size());
 
+  std::size_t max_rdm_rank = 0;
   msg::print<0>(manifest, "[program {}]\n", symbol);
   for (std::size_t i = 0; i < equations.size(); ++i) {
     const auto& eq = equations[i];
     const auto rdm_rank = MRMaxRDMRank(eq);
     ArrayRequire(rdm_rank <= 4, ArrayErrorCode::kExpression);
+    max_rdm_rank = std::max(max_rdm_rank, rdm_rank);
     std::pmr::vector<std::size_t> used_slots(resource);
     for (const auto& term : eq.Terms()) {
       for (const auto& use : term.Inputs()) {
@@ -945,21 +947,24 @@ static void EmitICMRProgram(std::FILE* header, std::FILE* manifest,
 
   std::pmr::string data_symbol(symbol, resource);
   data_symbol += "Data";
+  std::size_t binary_steps = 0, original_steps = 0, shared_hits = 0;
   if (!non_empty.empty()) {
     const auto program =
         WickContractionProgram::BuildFactored(non_empty, resource);
     EmitContractionProgram(header, program, data_symbol, bindings.uses,
                            resource);
-    msg::print<0>(
-        manifest,
-        "  dag: outputs={}/{} binary_steps={} original_steps={} "
-        "shared_hits={}\n",
-        non_empty.size(), equations.size(), program.Stats().binary_steps,
-        program.Stats().original_binary_steps, program.Stats().shared_hits);
+    binary_steps = program.Stats().binary_steps;
+    original_steps = program.Stats().original_binary_steps;
+    shared_hits = program.Stats().shared_hits;
+    msg::print<0>(manifest,
+                  "  dag: outputs={}/{} max_rdm_rank={} binary_steps={} "
+                  "original_steps={} shared_hits={}\n",
+                  non_empty.size(), equations.size(), max_rdm_rank,
+                  binary_steps, original_steps, shared_hits);
     msg::println(
-        "ICMR AOT {}: outputs={}/{} binary={} original={} hits={}", symbol,
-        non_empty.size(), equations.size(), program.Stats().binary_steps,
-        program.Stats().original_binary_steps, program.Stats().shared_hits);
+        "ICMR AOT {}: outputs={}/{} max_rdm={} binary={} original={} hits={}",
+        symbol, non_empty.size(), equations.size(), max_rdm_rank, binary_steps,
+        original_steps, shared_hits);
   } else {
     msg::print<0>(manifest, "  dag: empty\n");
   }
@@ -968,10 +973,15 @@ static void EmitICMRProgram(std::FILE* header, std::FILE* manifest,
                 "struct {}Meta {{\n"
                 "static constexpr std::size_t kLogicalOutputs = {};\n"
                 "static constexpr std::size_t kNonEmptyOutputs = {};\n"
+                "static constexpr std::size_t kMaxRDMRank = {};\n"
+                "static constexpr std::size_t kBinarySteps = {};\n"
+                "static constexpr std::size_t kOriginalSteps = {};\n"
+                "static constexpr std::size_t kSharedHits = {};\n"
                 "static constexpr std::size_t kEmptyOutput = "
                 "as<std::size_t>(-1);\n"
                 "static constexpr std::array<std::size_t, {}> kOutputIndex{{{{",
-                symbol, equations.size(), non_empty.size(), equations.size());
+                symbol, equations.size(), non_empty.size(), max_rdm_rank,
+                binary_steps, original_steps, shared_hits, equations.size());
   for (std::size_t i = 0; i < output_map.size(); ++i) {
     if (output_map[i] == as<std::size_t>(-1)) {
       msg::print<0>(header, "{}kEmptyOutput", i ? "," : "");

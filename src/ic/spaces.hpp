@@ -11,6 +11,7 @@
 #include "utils/allocator.hpp"
 #include "utils/cast.hpp"
 #include "utils/ndarray.hpp"
+#include "utils/point_group.hpp"
 #include "wick/contraction.hpp"
 
 namespace autoqc {
@@ -254,6 +255,73 @@ constexpr std::size_t ICScalarActiveRawDimension(ICScalarFamily family,
   }
   return 0;
 }
+
+// Exact 1D Abelian character-group metadata for correlated orbitals [I | A |
+// E]. Supports ordinary Abelian point groups (C1..D2h, up to 8 1D irreps) and
+// double point groups via their maximal Abelian diagonal subgroup (C1*..C2h*,
+// including C2h* with 8 1D irreps for D2h* spinors).
+struct ICSymmetryInfo {
+  PointGroup group = PointGroup::kC1;
+  bool is_double_group = false;
+  std::uint8_t irrep_count = 1;
+  std::array<std::array<std::uint8_t, 8>, 8> mult_table{};
+  std::array<std::uint8_t, 8> dual_table{};
+  Buffer<std::uint8_t> mo_irreps;  // [n_I + n_A + n_E] in [I | A | E] order
+
+  bool IsNontrivial() const noexcept {
+    return irrep_count > 1 && mo_irreps.Size() > 0;
+  }
+
+  std::uint8_t Multiply(std::uint8_t a, std::uint8_t b) const noexcept {
+    return mult_table[a][b];
+  }
+
+  std::uint8_t Dual(std::uint8_t a) const noexcept {
+    return dual_table[a];
+  }
+
+  std::span<const std::uint8_t> InactiveIrreps(
+      const ICSpaceDimensions& dims) const {
+    return mo_irreps.Span().subspan(0, dims.n_inactive);
+  }
+  std::span<const std::uint8_t> ActiveIrreps(
+      const ICSpaceDimensions& dims) const {
+    return mo_irreps.Span().subspan(dims.n_inactive, dims.n_active);
+  }
+  std::span<const std::uint8_t> ExternalIrreps(
+      const ICSpaceDimensions& dims) const {
+    return mo_irreps.Span().subspan(dims.n_inactive + dims.n_active,
+                                    dims.n_external);
+  }
+
+  static ICSymmetryInfo Trivial(std::size_t n_corr, Allocator allocator) {
+    ICSymmetryInfo info;
+    info.group = PointGroup::kC1;
+    info.is_double_group = false;
+    info.irrep_count = 1;
+    auto buf = Buffer<std::uint8_t>::Create(allocator, n_corr);
+    ArrayRequire(as<bool>(buf), ArrayErrorCode::kWorkspace);
+    info.mo_irreps = std::move(buf.Value());
+    std::ranges::fill(info.mo_irreps.Span(), std::uint8_t{0});
+    return info;
+  }
+
+  ICSymmetryInfo Clone(Allocator allocator) const {
+    ICSymmetryInfo out;
+    out.group = group;
+    out.is_double_group = is_double_group;
+    out.irrep_count = irrep_count;
+    out.mult_table = mult_table;
+    out.dual_table = dual_table;
+    if (mo_irreps.Size() > 0) {
+      auto buf = Buffer<std::uint8_t>::Create(allocator, mo_irreps.Size());
+      ArrayRequire(as<bool>(buf), ArrayErrorCode::kWorkspace);
+      out.mo_irreps = std::move(buf.Value());
+      std::ranges::copy(mo_irreps.Span(), out.mo_irreps.Span().begin());
+    }
+    return out;
+  }
+};
 
 }  // namespace autoqc
 #endif  // AUTOQC_IC_SPACES_HPP

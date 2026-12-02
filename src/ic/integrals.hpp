@@ -162,6 +162,84 @@ struct ICCanonicalTransform {
   Buffer<double> eps_a;  // [n_A] diagonal of F_AA (or eigenvalues if rotated)
 };
 
+// Extract exact Abelian character-group metadata for correlated MO columns
+// from an SCF/MCSCF point-group or double-group state. For quaternion double
+// groups (C2v*, D2*, D2h*), projects onto the maximal Abelian diagonal
+// subgroup (C2* or C2h*, giving 4 or 8 exact 1D irreps).
+inline ICSymmetryInfo ICSymmetryFromPointGroupState(
+    SCFPointGroupStateView pg, std::span<const std::size_t> corr_cols,
+    Allocator allocator) {
+  auto info = ICSymmetryInfo::Trivial(corr_cols.size(), allocator);
+  if (pg.Empty()) {
+    return info;
+  }
+  info.group = pg.Group();
+  info.is_double_group = pg.IsDoubleGroup();
+  if (!pg.IsDoubleGroup()) {
+    SCFVisitPointGroup(pg.Group(), [&]<PointGroup g>() {
+      using G = PointGroupTable<g>;
+      static_assert(G::kIrrepCount <= 8);
+      info.irrep_count = as<std::uint8_t>(G::kIrrepCount);
+      for (std::uint16_t a = 0; a < G::kIrrepCount; ++a) {
+        info.dual_table[a] = as<std::uint8_t>(a);
+        for (std::uint16_t b = 0; b < G::kIrrepCount; ++b) {
+          info.mult_table[a][b] = as<std::uint8_t>(G::Multiply(a, b));
+        }
+      }
+    });
+    const auto irreps = pg.Irreps(0);
+    for (std::size_t p = 0; p < corr_cols.size(); ++p) {
+      ArrayRequire(corr_cols[p] < irreps.size(), ArrayErrorCode::kBounds);
+      const auto ir = irreps[corr_cols[p]];
+      ArrayRequire(ir < info.irrep_count, ArrayErrorCode::kLayout);
+      info.mo_irreps.Span()[p] = as<std::uint8_t>(ir);
+    }
+    return info;
+  }
+
+  // Double point group -> exact Abelian diagonal subgroup (Sub = Group if
+  // Abelian, or CIDoubleGroupDiagonal<Group> if quaternion).
+  SCFVisitPointGroup(pg.Group(), [&]<PointGroup g>() {
+    using Group = DoublePointGroupTable<g>;
+    auto fill_abelian = [&]<class Sub>() {
+      static_assert(Sub::kIrrepCount <= 8);
+      static_assert(Sub::kIdentity == 0);
+      info.irrep_count = as<std::uint8_t>(Sub::kIrrepCount);
+      for (std::uint16_t a = 0; a < Sub::kIrrepCount; ++a) {
+        ArrayRequire(Sub::Dimension(a) == 1, ArrayErrorCode::kLayout);
+        info.dual_table[a] = as<std::uint8_t>(Sub::Dual(a));
+        for (std::uint16_t b = 0; b < Sub::kIrrepCount; ++b) {
+          const auto ch = Sub::Fuse(a, b);
+          ArrayRequire(ch.size() == 1, ArrayErrorCode::kLayout);
+          info.mult_table[a][b] = as<std::uint8_t>(ch[0].irrep);
+        }
+        ArrayRequire(info.mult_table[a][info.dual_table[a]] == 0,
+                     ArrayErrorCode::kLayout);
+      }
+    };
+    if constexpr (CIQuaternionGroup<Group>) {
+      using Sub = CIDoubleGroupDiagonal<Group>;
+      fill_abelian.template operator()<Sub>();
+      for (std::size_t p = 0; p < corr_cols.size(); ++p) {
+        const auto lbl = pg.Label(corr_cols[p]);
+        const auto ir = CIDoubleGroupDeterminantSpace<Group>::DiagonalLabel(
+            lbl.irrep, lbl.row);
+        ArrayRequire(ir < info.irrep_count, ArrayErrorCode::kLayout);
+        info.mo_irreps.Span()[p] = as<std::uint8_t>(ir);
+      }
+    } else {
+      fill_abelian.template operator()<Group>();
+      for (std::size_t p = 0; p < corr_cols.size(); ++p) {
+        const auto lbl = pg.Label(corr_cols[p]);
+        ArrayRequire(lbl.row == 0 && lbl.irrep < info.irrep_count,
+                     ArrayErrorCode::kLayout);
+        info.mo_irreps.Span()[p] = as<std::uint8_t>(lbl.irrep);
+      }
+    }
+  });
+  return info;
+}
+
 // Correlation-space MO integrals and generalized Fock in [I, A, E] order.
 // Conventions:
 //   - Scalar (T = double): real 8-fold chemists' (pq|rs), core-folded f_core,
@@ -176,6 +254,7 @@ struct ICMOIntegrals {
 
   ICSpaceDimensions dims{};
   ICIntegralDemand demand = ICIntegralDemand::kNEVPT2;
+  ICSymmetryInfo symmetry;
   double e_closed = 0.0;
   Buffer<T> f_core;  // [n_corr, n_corr]
   Buffer<T> fock;    // [n_corr, n_corr]
@@ -363,14 +442,95 @@ struct ICMOIntegrals {
     tr.eps_e = AllocateSolverBuffer<double>(allocator, n_e);
     tr.eps_a = AllocateSolverBuffer<double>(allocator, n_a);
 
+    bool sym_blocked =
+        symmetry.IsNontrivial() && symmetry.mo_irreps.Size() == n;
+    if (sym_blocked) {
+      auto check_block_diag = [&](MROrbitalDomain dom) -> bool {
+        const auto m = DomainExtent(dom);
+        if (m <= 1) {
+          return true;
+        }
+        const auto ir = (dom == MROrbitalDomain::kInactive)
+                            ? symmetry.InactiveIrreps(dims)
+                            : symmetry.ExternalIrreps(dims);
+        const auto src = FockBlock(dom, dom);
+        double max_abs = 0.0;
+        double max_off = 0.0;
+        for (std::size_t p = 0; p < m; ++p) {
+          for (std::size_t q = 0; q < m; ++q) {
+            const double mag = std::abs(src.At({p, q}));
+            max_abs = std::max(max_abs, mag);
+            if (ir[p] != ir[q]) {
+              max_off = std::max(max_off, mag);
+            }
+          }
+        }
+        return max_off <= 1e-8 * std::max(1.0, max_abs);
+      };
+      if (!check_block_diag(MROrbitalDomain::kInactive) ||
+          !check_block_diag(MROrbitalDomain::kExternal)) {
+        symmetry = ICSymmetryInfo::Trivial(n, allocator);
+        sym_blocked = false;
+      }
+    }
+
     auto diag_block = [&](MROrbitalDomain dom, Buffer<T>& u_buf,
                           Buffer<double>& eps_buf) {
       const auto m = DomainExtent(dom);
       if (m == 0) {
         return;
       }
-      auto f_blk = AllocateSolverBuffer<T>(allocator, m * m);
       const auto src = FockBlock(dom, dom);
+      if (sym_blocked) {
+        std::ranges::fill(u_buf.Span(), T{});
+        const auto ir = (dom == MROrbitalDomain::kInactive)
+                            ? symmetry.InactiveIrreps(dims)
+                            : symmetry.ExternalIrreps(dims);
+        auto cols = AllocateSolverBuffer<std::size_t>(allocator, m);
+        for (std::uint8_t g = 0; g < symmetry.irrep_count; ++g) {
+          std::size_t cnt = 0;
+          for (std::size_t p = 0; p < m; ++p) {
+            if (ir[p] == g) {
+              cols.Span()[cnt++] = p;
+            }
+          }
+          if (cnt == 0) {
+            continue;
+          }
+          auto f_sub = AllocateSolverBuffer<T>(allocator, cnt * cnt);
+          auto u_sub = AllocateSolverBuffer<T>(allocator, cnt * cnt);
+          auto e_sub = AllocateSolverBuffer<double>(allocator, cnt);
+          for (std::size_t a = 0; a < cnt; ++a) {
+            const auto pa = cols.Span()[a];
+            for (std::size_t b = 0; b < cnt; ++b) {
+              const auto pb = cols.Span()[b];
+              f_sub.Span()[a * cnt + b] =
+                  T{0.5} *
+                  (src.At({pa, pb}) + ArrayConjugate(src.At({pb, pa})));
+            }
+          }
+          const auto ws = EighWorkspace<T>(cnt);
+          auto ws_s = AllocateSolverBuffer<T>(allocator, ws.scalar);
+          auto ws_r = AllocateSolverBuffer<double>(allocator, ws.real);
+          auto ws_i = AllocateSolverBuffer<int>(allocator, ws.integer);
+          const int info = EighInto(
+              NDArray<const T, 2>(f_sub.Span(), {cnt, cnt}),
+              NDArray<double, 1>(e_sub.Span(), {cnt}),
+              NDArray<T, 2>(u_sub.Span(), {cnt, cnt}),
+              LapackWorkspace<T>{ws_s.Span(), ws_r.Span(), ws_i.Span()});
+          ArrayRequire(info == 0, ArrayErrorCode::kBackend);
+          for (std::size_t b = 0; b < cnt; ++b) {
+            const auto pb = cols.Span()[b];
+            eps_buf.Span()[pb] = e_sub.Span()[b];
+            for (std::size_t a = 0; a < cnt; ++a) {
+              const auto pa = cols.Span()[a];
+              u_buf.Span()[pa * m + pb] = u_sub.Span()[a * cnt + b];
+            }
+          }
+        }
+        return;
+      }
+      auto f_blk = AllocateSolverBuffer<T>(allocator, m * m);
       for (std::size_t p = 0; p < m; ++p) {
         for (std::size_t q = 0; q < m; ++q) {
           const T v =
@@ -467,7 +627,7 @@ struct ICMOIntegrals {
             auto buf_a = AllocateSolverBuffer<T>(allocator, sz);
             auto buf_b = AllocateSolverBuffer<T>(allocator, sz);
             std::ranges::copy(eri_blocks[idx].Span(), buf_a.Span().begin());
-            // Transform one axis at a time.
+            // Transform one axis at a time via contiguous BLAS GEMM.
             for (std::size_t axis = 0; axis < 4; ++axis) {
               if (ds[axis] == MROrbitalDomain::kActive) {
                 continue;
@@ -482,19 +642,36 @@ struct ICMOIntegrals {
                 right *= ext[k];
               }
               const bool bra_leg = kSpinor ? (axis < 2) : (axis % 2 == 0);
-              const auto* src = buf_a.Span().data();
-              auto* dst = buf_b.Span().data();
-              for (std::size_t l = 0; l < left; ++l) {
-                for (std::size_t r = 0; r < right; ++r) {
+              if (right == 1) {
+                // dst[l, p] = sum_q src[l, q] * op_t[q, p]
+                auto op_t = AllocateSolverBuffer<T>(allocator, m * m);
+                for (std::size_t q = 0; q < m; ++q) {
                   for (std::size_t p = 0; p < m; ++p) {
-                    T acc{};
-                    for (std::size_t q = 0; q < m; ++q) {
-                      const T uval =
-                          bra_leg ? ArrayConjugate(u.At({q, p})) : u.At({q, p});
-                      acc += uval * src[(l * m + q) * right + r];
-                    }
-                    dst[(l * m + p) * right + r] = acc;
+                    op_t.Span()[q * m + p] =
+                        bra_leg ? ArrayConjugate(u.At({q, p})) : u.At({q, p});
                   }
+                }
+                MatmulInto(NDArray<const T, 2>(buf_a.Span(), {left, m}),
+                           NDArray<const T, 2>(op_t.Span(), {m, m}),
+                           NDArray<T, 2>(buf_b.Span(), {left, m}));
+              } else {
+                // For each l: dst_l[p, r] = sum_q op[p, q] * src_l[q, r]
+                auto op = AllocateSolverBuffer<T>(allocator, m * m);
+                for (std::size_t p = 0; p < m; ++p) {
+                  for (std::size_t q = 0; q < m; ++q) {
+                    op.Span()[p * m + q] =
+                        bra_leg ? ArrayConjugate(u.At({q, p})) : u.At({q, p});
+                  }
+                }
+                const NDArray<const T, 2> op_view(op.Span(), {m, m});
+                const std::size_t slab = m * right;
+                for (std::size_t l = 0; l < left; ++l) {
+                  MatmulInto(
+                      op_view,
+                      NDArray<const T, 2>(buf_a.Span().subspan(l * slab, slab),
+                                          {m, right}),
+                      NDArray<T, 2>(buf_b.Span().subspan(l * slab, slab),
+                                    {m, right}));
                 }
               }
               std::swap(buf_a, buf_b);
@@ -511,6 +688,7 @@ struct ICMOIntegrals {
     ICMOIntegrals result;
     result.dims = dims;
     result.demand = demand;
+    result.symmetry = symmetry.Clone(allocator);
     result.e_closed = e_closed;
     const auto copy = [&](const Buffer<T>& source) {
       auto out = AllocateSolverBuffer<T>(allocator, source.Size());
@@ -539,6 +717,12 @@ struct ICMOIntegrals {
   void BroadcastFromRoot(ExecutionContext& context, Allocator allocator) {
     if (context.Size() <= 1) {
       return;
+    }
+    std::array<std::uint64_t, 1> sym_flag{
+        as<std::uint64_t>(symmetry.irrep_count)};
+    context.Broadcast(std::span<std::uint64_t>(sym_flag), 0);
+    if (sym_flag[0] <= 1 && symmetry.IsNontrivial()) {
+      symmetry = ICSymmetryInfo::Trivial(dims.Total(), allocator);
     }
     if (f_core.Size() > 0) {
       context.Broadcast(f_core.Span(), 0);
@@ -570,6 +754,7 @@ struct ICMOIntegrals {
     ICMOIntegrals res;
     res.dims = dims;
     res.demand = demand;
+    res.symmetry = ICSymmetryInfo::Trivial(n, allocator);
     res.f_core = AllocateSolverBuffer<T>(allocator, n * n);
     res.fock = AllocateSolverBuffer<T>(allocator, n * n);
 
@@ -665,6 +850,8 @@ struct ICMOIntegrals {
     ICMOIntegrals res;
     res.dims = dims;
     res.demand = demand;
+    res.symmetry = ICSymmetryFromPointGroupState(
+        reference.PointGroupState(), partition.Correlated(), allocator);
     res.f_core = AllocateSolverBuffer<double>(allocator, n_corr * n_corr);
     res.fock = AllocateSolverBuffer<double>(allocator, n_corr * n_corr);
     res.InitDeltas(allocator);
@@ -938,6 +1125,8 @@ struct ICMOIntegrals {
     ICMOIntegrals res;
     res.dims = dims;
     res.demand = demand;
+    res.symmetry = ICSymmetryFromPointGroupState(
+        reference.PointGroupState(), partition.Correlated(), allocator);
     res.f_core = AllocateSolverBuffer<Scalar>(allocator, n_corr * n_corr);
     res.fock = AllocateSolverBuffer<Scalar>(allocator, n_corr * n_corr);
     res.InitDeltas(allocator);
@@ -1282,10 +1471,27 @@ void ICPrepareFockAndOrbitals(ICMOIntegrals<T>& ints, NDArray<const T, 2> rdm1,
   const auto fill_diagonal = [&](MROrbitalDomain domain,
                                  Buffer<double>& energies) {
     const auto fock = ints.FockBlock(domain, domain);
-    energies = AllocateSolverBuffer<double>(allocator, fock.shape()[0]);
-    for (std::size_t i = 0; i < energies.Size(); ++i) {
+    const auto m = fock.shape()[0];
+    energies = AllocateSolverBuffer<double>(allocator, m);
+    double max_abs = 0.0;
+    double max_offdiag = 0.0;
+    double max_imag_diag = 0.0;
+    for (std::size_t i = 0; i < m; ++i) {
+      for (std::size_t j = 0; j < m; ++j) {
+        const T v = fock.At({i, j});
+        ArrayRequire(SolverFinite(v), ArrayErrorCode::kNumeric);
+        max_abs = std::max(max_abs, std::abs(v));
+        if (i == j) {
+          max_imag_diag = std::max(max_imag_diag, std::abs(std::imag(v)));
+        } else {
+          max_offdiag = std::max(max_offdiag, std::abs(v));
+        }
+      }
       energies.Span()[i] = std::real(fock.At({i, i}));
     }
+    const double tol = 1e-8 * std::max(1.0, max_abs);
+    ArrayRequire(max_offdiag <= tol && max_imag_diag <= tol,
+                 ArrayErrorCode::kNumeric);
   };
   fill_diagonal(MROrbitalDomain::kInactive, eps_i);
   fill_diagonal(MROrbitalDomain::kExternal, eps_e);

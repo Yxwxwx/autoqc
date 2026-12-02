@@ -1587,5 +1587,529 @@ void CISpinFreeCanonicalRDMsFromDeterminantsInto(
   }
 }
 
+// Exact multiset combination count H(n, k) = C(n + k - 1, k) for joint-pair
+// symmetric spin-free RDM packing (0 <= c_0 <= ... <= c_{k-1} < n).
+constexpr std::size_t CISpinFreeJointPackedCount(std::size_t orbitals,
+                                                 std::size_t degree) {
+  if (degree == 0) {
+    return 1;
+  }
+  const auto pairs = orbitals * orbitals;
+  if (pairs == 0) {
+    return 0;
+  }
+  return CIParticleCombination(pairs + degree - 1, degree);
+}
+
+// Direct exact canonical spin-free 1..4 RDM/TRDM builder storing rank-4 in
+// joint-permutation nondecreasing pair order (0 <= c1 <= c2 <= c3 <= c4 < n^2)
+// without ever allocating the dense n^8 tensor. Optional rdm1..rdm3 remain in
+// dense canonical order (small: <= n^6) while rdm4_joint has length H(n^2, 4).
+template <LapackScalar T>
+void CISpinFreeCanonicalRDM4JointPackedFromDeterminantsInto(
+    std::size_t orbitals, std::size_t alpha_electrons,
+    std::size_t beta_electrons, NDArray<const T, 1> bra,
+    NDArray<const T, 1> ket, Allocator allocator, ExecutionContext* context,
+    int root, NDArray<T, 2> rdm1, NDArray<T, 4> rdm2, NDArray<T, 6> rdm3,
+    std::span<T> rdm4_joint, std::size_t max_degree_hint = 4) {
+  using Word = CIDeterminantSpace::Word;
+  const bool owns = !context || context->Rank() == root;
+  const auto max_degree = context && context->Size() > 1
+                              ? max_degree_hint
+                              : (!rdm4_joint.empty() ? 4UZ
+                                 : rdm3.Size()       ? 3UZ
+                                 : rdm2.Size()       ? 2UZ
+                                 : rdm1.Size()       ? 1UZ
+                                                     : 0UZ);
+  const auto electrons = ArraySizeAdd(alpha_electrons, beta_electrons);
+  const auto pairs = ArrayMultiply(orbitals, orbitals);
+  const auto h4 = CISpinFreeJointPackedCount(orbitals, 4);
+  if (owns && !rdm4_joint.empty()) {
+    ArrayRequire(rdm4_joint.size() == h4, ArrayErrorCode::kShape);
+  }
+  const auto clear_outputs = [&] {
+    if (!owns) {
+      return;
+    }
+    if (rdm1.Size()) {
+      FillInto(rdm1, T{});
+    }
+    if (rdm2.Size()) {
+      FillInto(rdm2, T{});
+    }
+    if (rdm3.Size()) {
+      FillInto(rdm3, T{});
+    }
+    if (!rdm4_joint.empty()) {
+      std::ranges::fill(rdm4_joint, T{});
+    }
+  };
+  if (max_degree == 0 || orbitals == 0 || electrons == 0) {
+    clear_outputs();
+    return;
+  }
+  if (max_degree < 4) {
+    CISpinFreeRDMOutputs<T> outs{rdm1, rdm2, rdm3, {}};
+    CISpinFreeCanonicalRDMsFromDeterminantsInto<T>(
+        orbitals, alpha_electrons, beta_electrons, bra, ket, allocator, context,
+        root, outs, max_degree);
+    if (owns && !rdm4_joint.empty()) {
+      std::ranges::fill(rdm4_joint, T{});
+    }
+    return;
+  }
+
+  const CIDeterminantSpace up(orbitals, alpha_electrons, allocator,
+                              kMaxAllocation);
+  const CIDeterminantSpace down(orbitals, beta_electrons, allocator,
+                                kMaxAllocation);
+  const auto na = up.Dimension(), nb = down.Dimension();
+  const auto det_dim = ArrayMultiply(na, nb);
+  ArrayRequire(bra.Size() == det_dim && ket.Size() == det_dim,
+               ArrayErrorCode::kShape);
+  clear_outputs();
+
+  PmrResource resource(allocator);
+  struct RowLink {
+    std::uint32_t pq, from;
+    int sign;
+  };
+  struct SpinHops {
+    std::pmr::vector<std::size_t> row_offsets;
+    std::pmr::vector<RowLink> row_links;
+    explicit SpinHops(std::pmr::memory_resource* res)
+        : row_offsets(res), row_links(res) {}
+  };
+  const auto build_hops = [&](const CIDeterminantSpace& sp) {
+    SpinHops sh(&resource);
+    const auto d = sp.Dimension();
+    sh.row_offsets.assign(d + 1, 0);
+    const auto words = CIDeterminantSpace::Words(orbitals);
+    auto bits = AllocateSolverBuffer<Word>(allocator, words);
+    if (sp.Electrons() == 0) {
+      return sh;
+    }
+    std::pmr::vector<std::pmr::vector<RowLink>> by_row(d, &resource);
+    for (std::size_t from = 0; from < d; ++from) {
+      sp.UnrankInto(from, bits.Span());
+      for (auto q = sp.Next(bits.Span(), 0, true); q < orbitals;
+           q = sp.Next(bits.Span(), q + 1, true)) {
+        const int sq = CIDeterminantSpace::Phase(bits.Span(), q);
+        CIDeterminantSpace::Toggle(bits.Span(), q);
+        for (auto p = sp.Next(bits.Span(), 0, false); p < orbitals;
+             p = sp.Next(bits.Span(), p + 1, false)) {
+          const int s = sq * CIDeterminantSpace::Phase(bits.Span(), p);
+          CIDeterminantSpace::Toggle(bits.Span(), p);
+          const auto to = sp.RankOccupation(bits.Span());
+          by_row[to].push_back({as<std::uint32_t>(p * orbitals + q),
+                                as<std::uint32_t>(from), s});
+          CIDeterminantSpace::Toggle(bits.Span(), p);
+        }
+        CIDeterminantSpace::Toggle(bits.Span(), q);
+      }
+    }
+    for (std::size_t r = 0; r < d; ++r) {
+      sh.row_offsets[r + 1] = sh.row_offsets[r] + by_row[r].size();
+      sh.row_links.insert(sh.row_links.end(), by_row[r].begin(),
+                          by_row[r].end());
+    }
+    return sh;
+  };
+
+  const auto alpha_hops = build_hops(up);
+  const auto beta_hops = build_hops(down);
+  const std::size_t n_ranks =
+      context && context->Size() > 1 ? as<std::size_t>(context->Size()) : 1UZ;
+  const std::size_t my_rank =
+      context && context->Size() > 1 ? as<std::size_t>(context->Rank()) : 0UZ;
+
+  const auto build_v1 = [&](NDArray<const T, 1> state) {
+    Buffer<T> v1 =
+        AllocateSolverBuffer<T>(allocator, ArrayMultiply(det_dim, pairs));
+    std::ranges::fill(v1.Span(), T{});
+    const auto row_begin = (det_dim * my_rank) / n_ranks;
+    const auto row_end = (det_dim * (my_rank + 1)) / n_ranks;
+    auto* out = v1.Data();
+    for (std::size_t det = row_begin; det < row_end; ++det) {
+      const auto ia = det / nb, ib = det % nb;
+      auto* dst = out + det * pairs;
+      for (auto k = alpha_hops.row_offsets[ia];
+           k < alpha_hops.row_offsets[ia + 1]; ++k) {
+        const auto& lnk = alpha_hops.row_links[k];
+        dst[lnk.pq] += T(lnk.sign) * state.At({lnk.from * nb + ib});
+      }
+      for (auto k = beta_hops.row_offsets[ib];
+           k < beta_hops.row_offsets[ib + 1]; ++k) {
+        const auto& lnk = beta_hops.row_links[k];
+        dst[lnk.pq] += T(lnk.sign) * state.At({ia * nb + lnk.from});
+      }
+    }
+    if (n_ranks > 1) {
+      context->Sum(v1.Span());
+    }
+    return v1;
+  };
+
+  const bool same_state = bra.data() == ket.data() &&
+                          bra.Size() == ket.Size() &&
+                          bra.strides()[0] == ket.strides()[0] &&
+                          bra.IsConjugated() == ket.IsConjugated();
+  auto v1_ket = build_v1(ket);
+  Buffer<T> v1_bra_buf = same_state ? Buffer<T>{} : build_v1(bra);
+  const std::span<const T> v1_bra_span =
+      same_state ? std::span<const T>(v1_ket.Span())
+                 : std::span<const T>(v1_bra_buf.Span());
+
+  // 1-RDM
+  Buffer<T> g1_buf = AllocateSolverBuffer<T>(allocator, pairs);
+  std::ranges::fill(g1_buf.Span(), T{});
+  const NDArray<T, 2> g1(g1_buf.Span(), {orbitals, orbitals});
+  {
+    const auto row_begin = (det_dim * my_rank) / n_ranks;
+    const auto row_end = (det_dim * (my_rank + 1)) / n_ranks;
+    for (std::size_t det = row_begin; det < row_end; ++det) {
+      const T b_conj = ArrayConjugate(bra.At({det}));
+      if (b_conj == T{}) {
+        continue;
+      }
+      const auto* k_row = v1_ket.Data() + det * pairs;
+      for (std::size_t pq = 0; pq < pairs; ++pq) {
+        g1_buf.Data()[pq] += b_conj * k_row[pq];
+      }
+    }
+    if (n_ranks > 1) {
+      context->Sum(g1_buf.Span());
+    }
+    if (owns && rdm1.Size()) {
+      CopyInto(g1.AsConst(), rdm1);
+    }
+  }
+
+  // 2-RDM
+  const auto n4 = ArrayMultiply(pairs, pairs);
+  Buffer<T> m2_raw_buf = AllocateSolverBuffer<T>(allocator, n4);
+  std::ranges::fill(m2_raw_buf.Span(), T{});
+  {
+    const auto row_begin = (det_dim * my_rank) / n_ranks;
+    const auto row_end = (det_dim * (my_rank + 1)) / n_ranks;
+    const auto rows = row_end - row_begin;
+    if (rows) {
+      const NDArray<const T, 2> left(
+          v1_bra_span.subspan(row_begin * pairs, rows * pairs), {rows, pairs});
+      const NDArray<const T, 2> right(
+          v1_ket.Span().subspan(row_begin * pairs, rows * pairs),
+          {rows, pairs});
+      const NDArray<T, 2> block(m2_raw_buf.Span(), {pairs, pairs});
+      MatmulInto(left.Adjoint(), right, block);
+    }
+    if (n_ranks > 1) {
+      context->Sum(m2_raw_buf.Span());
+    }
+  }
+  Buffer<T> m2_buf = AllocateSolverBuffer<T>(allocator, n4);
+  const NDArray<T, 4> m2(m2_buf.Span(),
+                         {orbitals, orbitals, orbitals, orbitals});
+  for (std::size_t q1 = 0; q1 < orbitals; ++q1) {
+    for (std::size_t p1 = 0; p1 < orbitals; ++p1) {
+      const auto b_idx = q1 * orbitals + p1;
+      for (std::size_t p2 = 0; p2 < orbitals; ++p2) {
+        for (std::size_t q2 = 0; q2 < orbitals; ++q2) {
+          const auto k_idx = p2 * orbitals + q2;
+          m2.At({p1, q1, p2, q2}) = m2_raw_buf.Data()[b_idx * pairs + k_idx];
+        }
+      }
+    }
+  }
+  m2_raw_buf = {};
+  Buffer<T> g2_buf = AllocateSolverBuffer<T>(allocator, n4);
+  const NDArray<T, 4> g2(g2_buf.Span(),
+                         {orbitals, orbitals, orbitals, orbitals});
+  if (electrons >= 2) {
+    CISpinFreeMoment2ToCanonicalInto(g1.AsConst(), m2.AsConst(), g2);
+  } else {
+    FillInto(g2, T{});
+  }
+  if (owns && rdm2.Size()) {
+    CopyInto(g2.AsConst(), rdm2);
+  }
+
+  // Ordered pair maps for canonical c1 <= c2 <= c3 <= c4:
+  // Bra list ordered by (c2, c1) with c1 <= c2; Ket list by (c3, c4) c3 <= c4.
+  const auto h2 = (pairs * (pairs + 1)) / 2;
+  Buffer<std::uint32_t> bra_col_map =
+      AllocateSolverBuffer<std::uint32_t>(allocator, h2);
+  Buffer<std::uint32_t> bra_c1 =
+      AllocateSolverBuffer<std::uint32_t>(allocator, h2);
+  Buffer<std::uint32_t> bra_c2 =
+      AllocateSolverBuffer<std::uint32_t>(allocator, h2);
+  Buffer<std::uint32_t> ket_col_map =
+      AllocateSolverBuffer<std::uint32_t>(allocator, h2);
+  Buffer<std::uint32_t> ket_c3 =
+      AllocateSolverBuffer<std::uint32_t>(allocator, h2);
+  Buffer<std::uint32_t> ket_c4 =
+      AllocateSolverBuffer<std::uint32_t>(allocator, h2);
+  Buffer<std::size_t> ket_c3_start =
+      AllocateSolverBuffer<std::size_t>(allocator, pairs + 1);
+  {
+    std::size_t ib = 0;
+    for (std::size_t c2 = 0; c2 < pairs; ++c2) {
+      const auto p2 = c2 / orbitals, q2 = c2 % orbitals;
+      const auto q2p2 = q2 * orbitals + p2;
+      for (std::size_t c1 = 0; c1 <= c2; ++c1, ++ib) {
+        const auto p1 = c1 / orbitals, q1 = c1 % orbitals;
+        const auto q1p1 = q1 * orbitals + p1;
+        bra_col_map.Data()[ib] = as<std::uint32_t>(q2p2 * pairs + q1p1);
+        bra_c1.Data()[ib] = as<std::uint32_t>(c1);
+        bra_c2.Data()[ib] = as<std::uint32_t>(c2);
+      }
+    }
+    std::size_t ik = 0;
+    for (std::size_t c3 = 0; c3 < pairs; ++c3) {
+      ket_c3_start.Data()[c3] = ik;
+      for (std::size_t c4 = c3; c4 < pairs; ++c4, ++ik) {
+        ket_col_map.Data()[ik] = as<std::uint32_t>(c3 * pairs + c4);
+        ket_c3.Data()[ik] = as<std::uint32_t>(c3);
+        ket_c4.Data()[ik] = as<std::uint32_t>(c4);
+      }
+    }
+    ket_c3_start.Data()[pairs] = ik;
+  }
+
+  // Precompute binomial tables for fast colex addressing c1 + C(c2+1,2) +
+  // C(c3+2,3) + C(c4+3,4).
+  Buffer<std::size_t> bin2 =
+      AllocateSolverBuffer<std::size_t>(allocator, pairs);
+  Buffer<std::size_t> bin3 =
+      AllocateSolverBuffer<std::size_t>(allocator, pairs);
+  Buffer<std::size_t> bin4 =
+      AllocateSolverBuffer<std::size_t>(allocator, pairs);
+  for (std::size_t c = 0; c < pairs; ++c) {
+    bin2.Data()[c] = CIParticleCombination(c + 1, 2);
+    bin3.Data()[c] = CIParticleCombination(c + 2, 3);
+    bin4.Data()[c] = CIParticleCombination(c + 3, 4);
+  }
+
+  constexpr std::size_t kPageRows = 128;
+  const auto pages = det_dim / kPageRows + (det_dim % kPageRows != 0);
+  const auto fill_p2_page = [&](std::size_t first, std::size_t end,
+                                std::span<const T> v1_src, std::span<T> panel) {
+    const auto rows = end - first;
+    std::ranges::fill(panel.first(rows * n4), T{});
+    for (std::size_t det = first; det < end; ++det) {
+      const auto ia = det / nb, ib = det % nb;
+      auto* dst_row = panel.data() + (det - first) * n4;
+      for (auto k = alpha_hops.row_offsets[ia];
+           k < alpha_hops.row_offsets[ia + 1]; ++k) {
+        const auto& lnk = alpha_hops.row_links[k];
+        auto* dst = dst_row + lnk.pq * pairs;
+        const auto* src = v1_src.data() + (lnk.from * nb + ib) * pairs;
+        const T w(lnk.sign);
+        for (std::size_t cd = 0; cd < pairs; ++cd) {
+          dst[cd] += w * src[cd];
+        }
+      }
+      for (auto k = beta_hops.row_offsets[ib];
+           k < beta_hops.row_offsets[ib + 1]; ++k) {
+        const auto& lnk = beta_hops.row_links[k];
+        auto* dst = dst_row + lnk.pq * pairs;
+        const auto* src = v1_src.data() + (ia * nb + lnk.from) * pairs;
+        const T w(lnk.sign);
+        for (std::size_t cd = 0; cd < pairs; ++cd) {
+          dst[cd] += w * src[cd];
+        }
+      }
+    }
+  };
+
+  Buffer<T> p2_bra_buf =
+      AllocateSolverBuffer<T>(allocator, ArrayMultiply(kPageRows, n4));
+  Buffer<T> p2_ket_buf =
+      !same_state
+          ? AllocateSolverBuffer<T>(allocator, ArrayMultiply(kPageRows, n4))
+          : Buffer<T>{};
+  Buffer<T> p2_bra_half =
+      AllocateSolverBuffer<T>(allocator, ArrayMultiply(kPageRows, h2));
+  Buffer<T> p2_ket_half =
+      AllocateSolverBuffer<T>(allocator, ArrayMultiply(kPageRows, h2));
+
+  const auto n6 = ArrayMultiply(n4, pairs);
+  Buffer<T> gram3_buf = AllocateSolverBuffer<T>(allocator, n6);
+  std::ranges::fill(gram3_buf.Span(), T{});
+
+  // Local accumulator for canonical joint-packed M_4 (reduced once across MPI).
+  Buffer<T> m4_joint_buf =
+      electrons >= 4 ? AllocateSolverBuffer<T>(allocator, h4) : Buffer<T>{};
+  if (m4_joint_buf.Size()) {
+    std::ranges::fill(m4_joint_buf.Span(), T{});
+  }
+  constexpr std::size_t kTileColsB = 256;
+  Buffer<T> gram4_tile =
+      electrons >= 4
+          ? AllocateSolverBuffer<T>(allocator,
+                                    ArrayMultiply(std::min(kTileColsB, h2), h2))
+          : Buffer<T>{};
+
+  // Single pass over determinant pages! Zero P2 recomputation across tiles!
+  for (std::size_t page = my_rank; page < pages; page += n_ranks) {
+    const auto first = page * kPageRows;
+    const auto end = std::min(det_dim, first + kPageRows);
+    const auto rows = end - first;
+    fill_p2_page(first, end, v1_bra_span, p2_bra_buf.Span());
+    {
+      const NDArray<const T, 2> left(p2_bra_buf.Span().first(rows * n4),
+                                     {rows, n4});
+      const NDArray<const T, 2> right(
+          v1_ket.Span().subspan(first * pairs, rows * pairs), {rows, pairs});
+      const NDArray<T, 2> g3_block(gram3_buf.Span(), {n4, pairs});
+      MatmulInto(left.Adjoint(), right, g3_block, {}, T{1}, T{1});
+    }
+    if (electrons < 4) {
+      continue;
+    }
+    std::span<const T> ket_full = p2_bra_buf.Span();
+    if (!same_state) {
+      fill_p2_page(first, end, v1_ket.Span(), p2_ket_buf.Span());
+      ket_full = p2_ket_buf.Span();
+    }
+    // Gather half-packed bra (c1 <= c2) and ket (c3 <= c4) panels.
+    for (std::size_t r = 0; r < rows; ++r) {
+      const auto* src_b = p2_bra_buf.Data() + r * n4;
+      const auto* src_k = ket_full.data() + r * n4;
+      auto* dst_b = p2_bra_half.Data() + r * h2;
+      auto* dst_k = p2_ket_half.Data() + r * h2;
+      for (std::size_t c = 0; c < h2; ++c) {
+        dst_b[c] = src_b[bra_col_map.Data()[c]];
+        dst_k[c] = src_k[ket_col_map.Data()[c]];
+      }
+    }
+    const NDArray<const T, 2> left_half(p2_bra_half.Span().first(rows * h2),
+                                        {rows, h2});
+    const NDArray<const T, 2> right_half(p2_ket_half.Span().first(rows * h2),
+                                         {rows, h2});
+    for (std::size_t cb0 = 0; cb0 < h2; cb0 += kTileColsB) {
+      const auto cb_len = std::min(kTileColsB, h2 - cb0);
+      const auto c2_min = bra_c2.Data()[cb0];
+      const auto j_base = ket_c3_start.Data()[c2_min];
+      const auto k_cols = h2 - j_base;
+      if (k_cols == 0) {
+        continue;
+      }
+      auto tile_span = gram4_tile.Span().first(cb_len * k_cols);
+      const NDArray<T, 2> g4_block(tile_span, {cb_len, k_cols});
+      const auto left_slice =
+          left_half.SliceAxis(1, NDArraySlice::Range(cb0, cb0 + cb_len));
+      const auto right_slice =
+          right_half.SliceAxis(1, NDArraySlice::Range(j_base, h2));
+      MatmulInto(left_slice.Adjoint(), right_slice, g4_block, {}, T{1}, T{0});
+      auto* m4_out = m4_joint_buf.Data();
+      for (std::size_t i = 0; i < cb_len; ++i) {
+        const auto c1 = bra_c1.Data()[cb0 + i];
+        const auto c2 = bra_c2.Data()[cb0 + i];
+        const auto prefix = as<std::size_t>(c1) + bin2.Data()[c2];
+        const auto j_start = ket_c3_start.Data()[c2];
+        const auto* row_ptr = tile_span.data() + i * k_cols;
+        for (std::size_t j = j_start; j < h2; ++j) {
+          const auto c3 = ket_c3.Data()[j];
+          const auto c4 = ket_c4.Data()[j];
+          const auto idx4 = prefix + bin3.Data()[c3] + bin4.Data()[c4];
+          m4_out[idx4] += row_ptr[j - j_base];
+        }
+      }
+    }
+  }
+
+  if (n_ranks > 1) {
+    context->Sum(gram3_buf.Span());
+    if (m4_joint_buf.Size()) {
+      context->Sum(m4_joint_buf.Span());
+    }
+  }
+
+  if (owns) {
+    Buffer<T> m3_buf = AllocateSolverBuffer<T>(allocator, n6);
+    const NDArray<T, 6> m3(m3_buf.Span(), {orbitals, orbitals, orbitals,
+                                           orbitals, orbitals, orbitals});
+    for (std::size_t col_b = 0; col_b < n4; ++col_b) {
+      const auto q2p2 = col_b / pairs, q1p1 = col_b % pairs;
+      const auto q2 = q2p2 / orbitals, p2 = q2p2 % orbitals;
+      const auto q1 = q1p1 / orbitals, p1 = q1p1 % orbitals;
+      for (std::size_t p3 = 0; p3 < orbitals; ++p3) {
+        for (std::size_t q3 = 0; q3 < orbitals; ++q3) {
+          const auto col_k = p3 * orbitals + q3;
+          m3.At({p1, q1, p2, q2, p3, q3}) =
+              gram3_buf.Data()[col_b * pairs + col_k];
+        }
+      }
+    }
+    gram3_buf = {};
+
+    Buffer<T> g3_buf = AllocateSolverBuffer<T>(allocator, n6);
+    const NDArray<T, 6> g3(g3_buf.Span(), {orbitals, orbitals, orbitals,
+                                           orbitals, orbitals, orbitals});
+    if (electrons >= 3) {
+      CISpinFreeMoment3ToCanonicalInto(g2.AsConst(), m2.AsConst(), m3.AsConst(),
+                                       g3);
+    } else {
+      FillInto(g3, T{});
+    }
+    if (rdm3.Size()) {
+      CopyInto(g3.AsConst(), rdm3);
+    }
+    if (!rdm4_joint.empty()) {
+      if (electrons >= 4) {
+        const auto e2_e1 = [&](std::size_t a, std::size_t b, std::size_t c,
+                               std::size_t d, std::size_t p4, std::size_t q4) {
+          auto v = m3.At({a, b, c, d, p4, q4});
+          if (b == c) {
+            v -= m2.At({a, d, p4, q4});
+          }
+          return v;
+        };
+        for (std::size_t c4 = 0; c4 < pairs; ++c4) {
+          const auto p4 = c4 / orbitals, q4 = c4 % orbitals;
+          const auto b4 = bin4.Data()[c4];
+          for (std::size_t c3 = 0; c3 <= c4; ++c3) {
+            const auto p3 = c3 / orbitals, q3 = c3 % orbitals;
+            const auto b34 = b4 + bin3.Data()[c3];
+            const bool d34 = (q3 == p4);
+            for (std::size_t c2 = 0; c2 <= c3; ++c2) {
+              const auto p2 = c2 / orbitals, q2 = c2 % orbitals;
+              const auto b234 = b34 + bin2.Data()[c2];
+              const bool d23 = (q2 == p3);
+              const bool d24 = (q2 == p4);
+              for (std::size_t c1 = 0; c1 <= c2; ++c1) {
+                const auto p1 = c1 / orbitals, q1 = c1 % orbitals;
+                const auto idx4 = b234 + c1;
+                auto val = m4_joint_buf.Data()[idx4];
+                if (q1 == p2) {
+                  val -= m3.At({p1, q2, p3, q3, p4, q4});
+                }
+                if (q1 == p3) {
+                  val -= e2_e1(p1, q3, p2, q2, p4, q4);
+                }
+                if (d23) {
+                  val -= e2_e1(p1, q1, p2, q3, p4, q4);
+                }
+                if (q1 == p4) {
+                  val -= g3.At({p1, p2, p3, q4, q2, q3});
+                }
+                if (d24) {
+                  val -= g3.At({p1, p2, p3, q1, q4, q3});
+                }
+                if (d34) {
+                  val -= g3.At({p1, p2, p3, q1, q2, q4});
+                }
+                rdm4_joint[idx4] = val;
+              }
+            }
+          }
+        }
+      } else {
+        std::ranges::fill(rdm4_joint, T{});
+      }
+    }
+  }
+}
+
 }  // namespace autoqc
 #endif  // AUTOQC_CI_RDM_HPP

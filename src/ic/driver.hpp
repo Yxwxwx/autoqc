@@ -24,10 +24,86 @@
 #include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
+#include "utils/timer.hpp"
 #include "wick/packed.hpp"
 #include "wick/program.hpp"
 
 namespace autoqc {
+
+// Reusable compiled WickContractionWorkspace cache for repeated executions
+// with identical integral/RDM layouts (e.g. across (bra, ket) state pairs).
+template <LapackScalar T, class Data>
+class ICMRProgramRunner {
+ public:
+  template <class Consume>
+  void Run(const ICMOIntegrals<T>& ints, const ICReferenceRDM<T>& rdm,
+           std::span<const NDArray<const T>> amplitudes, Allocator allocator,
+           std::size_t workspace_limit, Consume&& consume,
+           bool rdm_adjoint = false, double* plan_seconds = nullptr,
+           double* exec_seconds = nullptr) {
+    const Timer<> plan_timer;
+    std::array<WickContractionInput<T, Data::kRank>, Data::kLeaves> leaves{};
+    const auto active_space = ints.SpaceFor(MROrbitalDomain::kActive);
+    constexpr bool kSpinor = !std::same_as<T, double>;
+    for (std::size_t leaf = 0; leaf < Data::kLeaves; ++leaf) {
+      const auto slot = Data::bindings[leaf];
+      if (slot < 5) {
+        leaves[leaf] = rdm.template BindRDMLeaf<Data::kRank>(slot, active_space,
+                                                             rdm_adjoint);
+      } else if (slot < 107) {
+        leaves[leaf] = ints.template BindIntegralLeaf<Data::kRank>(slot);
+      } else {
+        const auto ch = slot - 107;
+        ArrayRequire(ch < amplitudes.size(), ArrayErrorCode::kBounds);
+        const auto& desc =
+            kSpinor ? kICSpinorChannels[ch] : kICScalarChannels[ch];
+        std::array<IndexSpace, 4> sp{};
+        for (std::size_t k = 0; k < desc.arity; ++k) {
+          sp[k] = ints.SpaceFor(desc.domains[k]);
+        }
+        leaves[leaf] = WickContractionInput<T, Data::kRank>::Dense(
+            amplitudes[ch], std::span<const IndexSpace>(sp).first(desc.arity));
+      }
+    }
+    const std::size_t slot_idx = rdm_adjoint ? 1UZ : 0UZ;
+    auto& ws = ws_[slot_idx];
+    if (!ws.has_value()) {
+      const auto val_elems =
+          WickContractionWorkspace<T, Data>::ValueElements(leaves);
+      if (shared_values_.Size() == 0) {
+        shared_values_ = AllocateSolverBuffer<T>(
+            allocator, std::max<std::size_t>(1, val_elems));
+      } else {
+        ArrayRequire(shared_values_.Size() >= val_elems,
+                     ArrayErrorCode::kWorkspace);
+      }
+      ws.emplace(
+          allocator, leaves, shared_values_.Span().first(val_elems),
+          workspace_limit,
+          EinsumExecutionPolicy{DefaultThreadLimit(), EinsumThreading::kAuto});
+      const auto need_scr = std::max<std::size_t>(1, ws->WorkspaceElements());
+      if (shared_scratch_.Size() < need_scr) {
+        shared_scratch_ = AllocateSolverBuffer<T>(allocator, need_scr);
+      }
+    } else {
+      ws->RebindLeaves(leaves);
+    }
+    if (plan_seconds) {
+      *plan_seconds += plan_timer.Elapsed().wall;
+    }
+    const Timer<> exec_timer;
+    ws->Execute(shared_scratch_.Span().first(ws->WorkspaceElements()));
+    if (exec_seconds) {
+      *exec_seconds += exec_timer.Elapsed().wall;
+    }
+    consume(*ws);
+  }
+
+ private:
+  Buffer<T> shared_values_;
+  Buffer<T> shared_scratch_;
+  std::array<std::optional<WickContractionWorkspace<T, Data>>, 2> ws_{};
+};
 
 // Execute any build-time generated ICMR WickContractionProgram Data with
 // ICMOIntegrals, ICReferenceRDM (using packed 2..4 RDMs for spinor without
@@ -37,14 +113,18 @@ void ICMRExecuteProgram(const ICMOIntegrals<T>& ints,
                         const ICReferenceRDM<T>& rdm,
                         std::span<const NDArray<const T>> amplitudes,
                         Allocator allocator, std::size_t workspace_limit,
-                        Consume&& consume) {
+                        Consume&& consume, bool rdm_adjoint = false,
+                        double* plan_seconds = nullptr,
+                        double* exec_seconds = nullptr) {
+  const Timer<> plan_timer;
   std::array<WickContractionInput<T, Data::kRank>, Data::kLeaves> leaves{};
   const auto active_space = ints.SpaceFor(MROrbitalDomain::kActive);
   constexpr bool kSpinor = !std::same_as<T, double>;
   for (std::size_t leaf = 0; leaf < Data::kLeaves; ++leaf) {
     const auto slot = Data::bindings[leaf];
     if (slot < 5) {
-      leaves[leaf] = rdm.template BindRDMLeaf<Data::kRank>(slot, active_space);
+      leaves[leaf] = rdm.template BindRDMLeaf<Data::kRank>(slot, active_space,
+                                                           rdm_adjoint);
     } else if (slot < 107) {
       leaves[leaf] = ints.template BindIntegralLeaf<Data::kRank>(slot);
     } else {
@@ -69,7 +149,14 @@ void ICMRExecuteProgram(const ICMOIntegrals<T>& ints,
       EinsumExecutionPolicy{DefaultThreadLimit(), EinsumThreading::kAuto});
   auto scratch = AllocateSolverBuffer<T>(
       allocator, std::max<std::size_t>(1, ws.WorkspaceElements()));
+  if (plan_seconds) {
+    *plan_seconds += plan_timer.Elapsed().wall;
+  }
+  const Timer<> exec_timer;
   ws.Execute(scratch.Span().first(ws.WorkspaceElements()));
+  if (exec_seconds) {
+    *exec_seconds += exec_timer.Elapsed().wall;
+  }
   consume(ws);
 }
 
@@ -327,6 +414,189 @@ std::pmr::vector<ICExternalTuple> ICEnumerateExternalTuples(
   return out;
 }
 
+// Compute the exact Abelian character irrep of every active operator basis
+// element mu in [0, d_act) for class `cls`, matching MRSpinorChannelOp /
+// MRScalarChannelOp and ICForEachActiveIndex.
+template <LapackScalar T>
+void ICActiveOperatorIrrepsInto(std::size_t cls,
+                                std::span<const std::uint8_t> active_irreps,
+                                const ICSymmetryInfo& sym,
+                                std::span<std::uint8_t> out) {
+  const auto na = active_irreps.size();
+  const auto d = ICClassActiveDim<T>(cls, na);
+  ArrayRequire(out.size() == d, ArrayErrorCode::kShape);
+  auto mul = [&](std::uint8_t a, std::uint8_t b) { return sym.Multiply(a, b); };
+  auto dual = [&](std::uint8_t a) { return sym.Dual(a); };
+  if constexpr (!std::same_as<T, double>) {
+    std::size_t mu = 0;
+    switch (as<ICSector>(cls)) {
+      case ICSector::kCCVV:
+        out[0] = 0;
+        break;
+      case ICSector::kCAVV:  // a_a
+        for (std::size_t a = 0; a < na; ++a) {
+          out[mu++] = dual(active_irreps[a]);
+        }
+        break;
+      case ICSector::kCCAV:  // a†_a
+        for (std::size_t a = 0; a < na; ++a) {
+          out[mu++] = active_irreps[a];
+        }
+        break;
+      case ICSector::kAAVV:  // a_b a_a (a < b)
+        for (std::size_t a = 0; a < na; ++a) {
+          for (std::size_t b = a + 1; b < na; ++b) {
+            out[mu++] = mul(dual(active_irreps[a]), dual(active_irreps[b]));
+          }
+        }
+        break;
+      case ICSector::kCCAA:  // a†_a a†_b (a < b)
+        for (std::size_t a = 0; a < na; ++a) {
+          for (std::size_t b = a + 1; b < na; ++b) {
+            out[mu++] = mul(active_irreps[a], active_irreps[b]);
+          }
+        }
+        break;
+      case ICSector::kCAAV:  // 1 ; a†_a a_b
+        out[mu++] = 0;
+        for (std::size_t a = 0; a < na; ++a) {
+          for (std::size_t b = 0; b < na; ++b) {
+            out[mu++] = mul(active_irreps[a], dual(active_irreps[b]));
+          }
+        }
+        break;
+      case ICSector::kAAAV:  // a_a ; a†_a a_c a_b (b < c)
+        for (std::size_t a = 0; a < na; ++a) {
+          out[mu++] = dual(active_irreps[a]);
+        }
+        for (std::size_t a = 0; a < na; ++a) {
+          for (std::size_t b = 0; b < na; ++b) {
+            const auto ab = mul(active_irreps[a], dual(active_irreps[b]));
+            for (std::size_t c = b + 1; c < na; ++c) {
+              out[mu++] = mul(ab, dual(active_irreps[c]));
+            }
+          }
+        }
+        break;
+      case ICSector::kCAAA:  // a†_a ; a†_a a†_b a_c (a < b)
+        for (std::size_t a = 0; a < na; ++a) {
+          out[mu++] = active_irreps[a];
+        }
+        for (std::size_t a = 0; a < na; ++a) {
+          for (std::size_t b = a + 1; b < na; ++b) {
+            const auto ab = mul(active_irreps[a], active_irreps[b]);
+            for (std::size_t c = 0; c < na; ++c) {
+              out[mu++] = mul(ab, dual(active_irreps[c]));
+            }
+          }
+        }
+        break;
+      default:
+        break;
+    }
+    ArrayRequire(mu == d || as<ICSector>(cls) == ICSector::kCCVV,
+                 ArrayErrorCode::kShape);
+  } else {
+    // Scalar ordinary point groups have real self-dual 1D irreps.
+    std::size_t mu = 0;
+    switch (as<ICScalarFamily>(cls)) {
+      case ICScalarFamily::kCCVVPlus:
+      case ICScalarFamily::kCCVVMinus:
+        out[0] = 0;
+        break;
+      case ICScalarFamily::kCAVVPlus:
+      case ICScalarFamily::kCAVVMinus:
+      case ICScalarFamily::kCCAVPlus:
+      case ICScalarFamily::kCCAVMinus:
+        for (std::size_t a = 0; a < na; ++a) {
+          out[mu++] = active_irreps[a];
+        }
+        break;
+      case ICScalarFamily::kAAVVPlus:
+      case ICScalarFamily::kCCAAPlus:
+        for (std::size_t a = 0; a < na; ++a) {
+          for (std::size_t b = a; b < na; ++b) {
+            out[mu++] = mul(active_irreps[a], active_irreps[b]);
+          }
+        }
+        break;
+      case ICScalarFamily::kAAVVMinus:
+      case ICScalarFamily::kCCAAMinus:
+        for (std::size_t a = 0; a < na; ++a) {
+          for (std::size_t b = a + 1; b < na; ++b) {
+            out[mu++] = mul(active_irreps[a], active_irreps[b]);
+          }
+        }
+        break;
+      case ICScalarFamily::kCAAV:
+        out[mu++] = 0;
+        for (std::size_t k = 0; k < 2; ++k) {
+          for (std::size_t a = 0; a < na; ++a) {
+            for (std::size_t b = 0; b < na; ++b) {
+              out[mu++] = mul(active_irreps[a], active_irreps[b]);
+            }
+          }
+        }
+        break;
+      case ICScalarFamily::kAAAV:
+      case ICScalarFamily::kCAAA:
+        for (std::size_t a = 0; a < na; ++a) {
+          out[mu++] = active_irreps[a];
+        }
+        for (std::size_t a = 0; a < na; ++a) {
+          for (std::size_t b = 0; b < na; ++b) {
+            const auto ab = mul(active_irreps[a], active_irreps[b]);
+            for (std::size_t c = 0; c < na; ++c) {
+              out[mu++] = mul(ab, active_irreps[c]);
+            }
+          }
+        }
+        break;
+    }
+    ArrayRequire(mu == d ||
+                     as<ICScalarFamily>(cls) == ICScalarFamily::kCCVVPlus ||
+                     as<ICScalarFamily>(cls) == ICScalarFamily::kCCVVMinus,
+                 ArrayErrorCode::kShape);
+  }
+}
+
+// Compute the exact Abelian character irrep of the non-active (inactive +
+// external) excitation operator O_ext(tup) for class `cls`.
+template <LapackScalar T>
+std::uint8_t ICExternalTupleIrrep(std::size_t cls, const ICExternalTuple& tup,
+                                  std::span<const std::uint8_t> inactive_irreps,
+                                  std::span<const std::uint8_t> external_irreps,
+                                  const ICSymmetryInfo& sym) {
+  auto mul = [&](std::uint8_t a, std::uint8_t b) { return sym.Multiply(a, b); };
+  auto dual = [&](std::uint8_t a) { return sym.Dual(a); };
+  const auto sec = ICClassSector<T>(cls);
+  const auto& ix = tup.idx;
+  switch (sec) {
+    case ICSector::kCCVV:  // a†_r a†_s a_j a_i
+      return mul(
+          mul(external_irreps[ix[2]], external_irreps[ix[3]]),
+          mul(dual(inactive_irreps[ix[0]]), dual(inactive_irreps[ix[1]])));
+    case ICSector::kCAVV:  // a†_r a†_s a_i
+      return mul(mul(external_irreps[ix[1]], external_irreps[ix[2]]),
+                 dual(inactive_irreps[ix[0]]));
+    case ICSector::kCCAV:  // a†_r a_j a_i
+      return mul(external_irreps[ix[2]], mul(dual(inactive_irreps[ix[0]]),
+                                             dual(inactive_irreps[ix[1]])));
+    case ICSector::kAAVV:  // a†_r a†_s
+      return mul(external_irreps[ix[0]], external_irreps[ix[1]]);
+    case ICSector::kCCAA:  // a_j a_i
+      return mul(dual(inactive_irreps[ix[0]]), dual(inactive_irreps[ix[1]]));
+    case ICSector::kCAAV:  // a†_r a_i
+      return mul(external_irreps[ix[1]], dual(inactive_irreps[ix[0]]));
+    case ICSector::kAAAV:  // a†_r
+      return external_irreps[ix[0]];
+    case ICSector::kCAAA:  // a_i
+      return dual(inactive_irreps[ix[0]]);
+    default:
+      return 0;
+  }
+}
+
 // ============================================================================
 // Active-Block Indexing Helpers (Spinor 8 Sectors & Scalar 13 Families)
 // ============================================================================
@@ -467,31 +737,6 @@ void ICAssembleActiveMatrixBlock(std::size_t cls, std::size_t n_a,
   }
 
   constexpr bool kSpinor = !std::same_as<T, double>;
-  // Collect component-pair block index -> (bra_comp, ket_comp, ket_stride).
-  auto find_block = [&](std::size_t bc, std::size_t kc) -> std::size_t {
-    if constexpr (kSpinor) {
-      const auto sec = as<ICSector>(cls);
-      for (std::size_t blk = 0; blk < kICSpinorActiveBlockCount; ++blk) {
-        if (kICSpinorActiveBlocks[blk].sector == sec &&
-            kICSpinorActiveBlocks[blk].bra_comp == bc &&
-            kICSpinorActiveBlocks[blk].ket_comp == kc) {
-          return blk;
-        }
-      }
-    } else {
-      const auto fam = as<ICScalarFamily>(cls);
-      for (std::size_t blk = 0; blk < kICScalarActiveBlockCount; ++blk) {
-        if (kICScalarActiveBlocks[blk].family == fam &&
-            kICScalarActiveBlocks[blk].bra_comp == bc &&
-            kICScalarActiveBlocks[blk].ket_comp == kc) {
-          return blk;
-        }
-      }
-    }
-    ArrayRequire(false, ArrayErrorCode::kBounds);
-    return 0;
-  };
-
   auto ket_full_size = [&](std::size_t blk) -> std::size_t {
     const std::size_t ar = kSpinor ? kICSpinorActiveBlocks[blk].ket_arity
                                    : kICScalarActiveBlocks[blk].ket_arity;
@@ -502,19 +747,101 @@ void ICAssembleActiveMatrixBlock(std::size_t cls, std::size_t n_a,
     return sz;
   };
 
+  // Hoist all <= 3x3 component-pair output views, strides, and contiguity
+  // outside the O(d^2) assembly loop.
+  constexpr std::size_t kMaxComp = 3;
+  struct BlockView {
+    bool active = false;
+    bool contig = false;
+    std::size_t ksz = 0;
+    const T* data = nullptr;
+    std::optional<NDArray<const T>> view;
+  };
+  std::array<std::array<BlockView, kMaxComp>, kMaxComp> bviews{};
+  if constexpr (kSpinor) {
+    const auto sec = as<ICSector>(cls);
+    for (std::size_t blk = 0; blk < kICSpinorActiveBlockCount; ++blk) {
+      if (kICSpinorActiveBlocks[blk].sector != sec) {
+        continue;
+      }
+      const auto slot = Meta::kOutputIndex[blk];
+      if (slot == Meta::kEmptyOutput) {
+        continue;
+      }
+      const auto bc = kICSpinorActiveBlocks[blk].bra_comp;
+      const auto kc = kICSpinorActiveBlocks[blk].ket_comp;
+      auto& bv = bviews[bc][kc];
+      bv.active = true;
+      bv.ksz = ket_full_size(blk);
+      bv.view = ws.Output(slot);
+      bv.contig = bv.view->IsContiguous() && !bv.view->IsConjugated();
+      bv.data =
+          bv.contig ? (bv.view->Storage().data() + bv.view->Origin()) : nullptr;
+    }
+  } else {
+    const auto fam = as<ICScalarFamily>(cls);
+    for (std::size_t blk = 0; blk < kICScalarActiveBlockCount; ++blk) {
+      if (kICScalarActiveBlocks[blk].family != fam) {
+        continue;
+      }
+      const auto slot = Meta::kOutputIndex[blk];
+      if (slot == Meta::kEmptyOutput) {
+        continue;
+      }
+      const auto bc = kICScalarActiveBlocks[blk].bra_comp;
+      const auto kc = kICScalarActiveBlocks[blk].ket_comp;
+      auto& bv = bviews[bc][kc];
+      bv.active = true;
+      bv.ksz = ket_full_size(blk);
+      bv.view = ws.Output(slot);
+      bv.contig = bv.view->IsContiguous() && !bv.view->IsConjugated();
+      bv.data =
+          bv.contig ? (bv.view->Storage().data() + bv.view->Origin()) : nullptr;
+    }
+  }
+
+  constexpr std::size_t kFastDim = 4096;
+  if (d <= kFastDim && dst.IsContiguous()) {
+    std::array<std::uint8_t, kFastDim> comp_of{};
+    std::array<std::size_t, kFastDim> lin_of{};
+    ICForEachActiveIndex<T>(
+        cls, n_a, [&](std::size_t mu, std::size_t comp, std::size_t lin) {
+          comp_of[mu] = as<std::uint8_t>(comp);
+          lin_of[mu] = lin;
+        });
+    auto* dst_ptr = dst.Storage().data() + dst.Origin();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (d >= 128)
+#endif
+    for (std::size_t mu = 0; mu < d; ++mu) {
+      const auto bc = comp_of[mu];
+      const auto blin = lin_of[mu];
+      auto* row = dst_ptr + mu * d;
+      for (std::size_t nu = 0; nu < d; ++nu) {
+        const auto& bv = bviews[bc][comp_of[nu]];
+        if (!bv.active) {
+          continue;
+        }
+        const auto flat = blin * bv.ksz + lin_of[nu];
+        row[nu] = bv.contig ? bv.data[flat]
+                            : bv.view->Read(bv.view->LinearOffset(flat));
+      }
+    }
+    return;
+  }
+
   ICForEachActiveIndex<T>(
       cls, n_a, [&](std::size_t mu, std::size_t bc, std::size_t blin) {
         ICForEachActiveIndex<T>(
             cls, n_a, [&](std::size_t nu, std::size_t kc, std::size_t klin) {
-              const auto blk = find_block(bc, kc);
-              const auto slot = Meta::kOutputIndex[blk];
-              if (slot == Meta::kEmptyOutput) {
+              const auto& bv = bviews[bc][kc];
+              if (!bv.active) {
                 return;
               }
-              const auto view = ws.Output(slot);
-              const auto ksz = ket_full_size(blk);
+              const auto flat = blin * bv.ksz + klin;
               dst.At({mu, nu}) =
-                  view.Read(view.LinearOffset(blin * ksz + klin));
+                  bv.contig ? bv.data[flat]
+                            : bv.view->Read(bv.view->LinearOffset(flat));
             });
       });
 }
@@ -1090,6 +1417,23 @@ struct ICPrepareFlags {
   bool need_active_fock = false;
   bool need_rhs = true;
   std::size_t max_rdm_rank = 4;
+  std::optional<ICRDMStorageLayout> rdm_layout{};
+  bool zero_copy_adjoint = true;
+};
+
+struct ICPrepareProfile {
+  double rdm_seconds = 0.0;
+  double rdm_adjoint_seconds = 0.0;
+  double wick_plan_seconds = 0.0;
+  double wick_exec_seconds = 0.0;
+  double wick_metric_seconds = 0.0;
+  double wick_dyall_seconds = 0.0;
+  double wick_fock_seconds = 0.0;
+  double wick_rhs_seconds = 0.0;
+  double assemble_seconds = 0.0;
+  double restore_seconds = 0.0;
+  std::size_t rdm_calls = 0;
+  std::size_t rdm_peak_bytes = 0;
 };
 
 template <LapackScalar T>
@@ -1118,9 +1462,15 @@ template <LapackScalar T>
 struct ICPreparedBundle {
   static constexpr std::size_t kClasses = ICClassCount<T>();
   std::size_t n_model = 0;
+  std::size_t ensemble_size = 0;
+  Buffer<std::size_t> model_root_ids;  // [n_model] original SA root IDs
+  ICSymmetryInfo symmetry;
+  Buffer<std::uint8_t> state_irreps;  // [n_model]
+  bool has_state_symmetry = false;
   Buffer<T> active_h_ref;  // [n_model, n_model] = h_ref - e_closed * I
   Buffer<T> h_ref;         // [n_model, n_model]
   std::array<ICPreparedClass<T>, kClasses> classes;
+  ICPrepareProfile profile{};
 };
 
 // Prepare active metric / Dyall / active Fock / packed RHS across all model
@@ -1143,6 +1493,24 @@ ICPreparedBundle<T> ICPrepareBundle(
 
   ICPreparedBundle<T> bundle;
   bundle.n_model = n_m;
+  bundle.ensemble_size = ref.ensemble_size > 0 ? ref.ensemble_size : n_m;
+  bundle.model_root_ids = AllocateSolverBuffer<std::size_t>(allocator, n_m);
+  for (std::size_t i = 0; i < n_m; ++i) {
+    bundle.model_root_ids.Span()[i] =
+        (ref.model_root_ids.Size() == n_m) ? ref.model_root_ids.Span()[i] : i;
+  }
+  bundle.symmetry = ints.symmetry.Clone(allocator);
+  bundle.has_state_symmetry =
+      ref.has_state_symmetry && ref.state_irreps.Size() == n_m &&
+      bundle.symmetry.IsNontrivial() &&
+      bundle.symmetry.mo_irreps.Size() == ints.dims.Total();
+  bundle.state_irreps = AllocateSolverBuffer<std::uint8_t>(allocator, n_m);
+  if (bundle.has_state_symmetry) {
+    std::ranges::copy(ref.state_irreps.Span(),
+                      bundle.state_irreps.Span().begin());
+  } else {
+    std::ranges::fill(bundle.state_irreps.Span(), std::uint8_t{0});
+  }
   bundle.h_ref = AllocateSolverBuffer<T>(allocator, n_m * n_m);
   bundle.active_h_ref = AllocateSolverBuffer<T>(allocator, n_m * n_m);
   std::ranges::copy(ref.h_ref.Span(), bundle.h_ref.Span().begin());
@@ -1211,13 +1579,37 @@ ICPreparedBundle<T> ICPrepareBundle(
     }
   };
 
-  auto run_pair_active = [&](std::size_t b, std::size_t k,
-                             const ICReferenceRDM<T>& rdm, bool do_metric,
-                             bool do_dyall, bool do_fock, bool do_rhs) {
-    if (do_metric) {
-      auto run_m = [&]<class Data, class Meta>() {
-        ICMRExecuteProgram<T, Data>(
-            ints, rdm, {}, allocator, workspace_limit, [&](const auto& ws) {
+  using MetricData = std::conditional_t<kSpinor, ICSpinorActiveMetricData,
+                                        ICScalarActiveMetricData>;
+  using MetricMeta = std::conditional_t<kSpinor, ICSpinorActiveMetricMeta,
+                                        ICScalarActiveMetricMeta>;
+  using DyallData = std::conditional_t<kSpinor, ICSpinorActiveDyallData,
+                                       ICScalarActiveDyallData>;
+  using DyallMeta = std::conditional_t<kSpinor, ICSpinorActiveDyallMeta,
+                                       ICScalarActiveDyallMeta>;
+  using FockData = std::conditional_t<kSpinor, ICSpinorActiveFockData,
+                                      ICScalarActiveFockData>;
+  using FockMeta = std::conditional_t<kSpinor, ICSpinorActiveFockMeta,
+                                      ICScalarActiveFockMeta>;
+  using RHSData = std::conditional_t<kSpinor, ICSpinorRHSData, ICScalarRHSData>;
+  using RHSMeta = std::conditional_t<kSpinor, ICSpinorRHSMeta, ICScalarRHSMeta>;
+
+  {
+    ICMRProgramRunner<T, MetricData> metric_runner;
+    ICMRProgramRunner<T, DyallData> dyall_runner;
+    ICMRProgramRunner<T, FockData> fock_runner;
+    ICMRProgramRunner<T, RHSData> rhs_runner;
+
+    auto run_pair_active = [&](std::size_t b, std::size_t k,
+                               const ICReferenceRDM<T>& rdm, bool rdm_adjoint,
+                               bool do_metric, bool do_dyall, bool do_fock,
+                               bool do_rhs) {
+      if (do_metric) {
+        const Timer<> t_prog;
+        metric_runner.Run(
+            ints, rdm, {}, allocator, workspace_limit,
+            [&](const auto& ws) {
+              const Timer<> t_asm;
               for (std::size_t c = 0; c < kClasses; ++c) {
                 const auto d = bundle.classes[c].d_act;
                 if (d == 0) {
@@ -1225,24 +1617,22 @@ ICPreparedBundle<T> ICPrepareBundle(
                 }
                 auto tmp = AllocateSolverBuffer<T>(allocator, d * d);
                 NDArray<T, 2> mat(tmp.Span(), {d, d});
-                ICAssembleActiveMatrixBlock<T, Meta>(c, na, ws, mat);
+                ICAssembleActiveMatrixBlock<T, MetricMeta>(c, na, ws, mat);
                 place_tile(bundle.classes[c].metric, d, b, k, mat.AsConst(),
                            true);
               }
-            });
-      };
-      if constexpr (kSpinor) {
-        run_m.template
-        operator()<ICSpinorActiveMetricData, ICSpinorActiveMetricMeta>();
-      } else {
-        run_m.template
-        operator()<ICScalarActiveMetricData, ICScalarActiveMetricMeta>();
+              bundle.profile.assemble_seconds += t_asm.Elapsed().wall;
+            },
+            rdm_adjoint, &bundle.profile.wick_plan_seconds,
+            &bundle.profile.wick_exec_seconds);
+        bundle.profile.wick_metric_seconds += t_prog.Elapsed().wall;
       }
-    }
-    if (do_dyall) {
-      auto run_d = [&]<class Data, class Meta>() {
-        ICMRExecuteProgram<T, Data>(
-            ints, rdm, {}, allocator, workspace_limit, [&](const auto& ws) {
+      if (do_dyall) {
+        const Timer<> t_prog;
+        dyall_runner.Run(
+            ints, rdm, {}, allocator, workspace_limit,
+            [&](const auto& ws) {
+              const Timer<> t_asm;
               for (std::size_t c = 0; c < kClasses; ++c) {
                 const auto d = bundle.classes[c].d_act;
                 if (d == 0) {
@@ -1250,33 +1640,29 @@ ICPreparedBundle<T> ICPrepareBundle(
                 }
                 auto tmp = AllocateSolverBuffer<T>(allocator, d * d);
                 NDArray<T, 2> mat(tmp.Span(), {d, d});
-                ICAssembleActiveMatrixBlock<T, Meta>(c, na, ws, mat);
+                ICAssembleActiveMatrixBlock<T, DyallMeta>(c, na, ws, mat);
                 if (flags.dyall_diagonal_only) {
                   std::ranges::copy(tmp.Span(), bundle.classes[c]
                                                     .dyall_diag.Span()
                                                     .subspan(b * d * d, d * d)
                                                     .begin());
                 } else {
-                  // Store R = <I|O†[H_act,O]|J> into dyall_active; restored
-                  // in-place below.
                   place_tile(bundle.classes[c].dyall_active, d, b, k,
                              mat.AsConst(), false);
                 }
               }
-            });
-      };
-      if constexpr (kSpinor) {
-        run_d.template
-        operator()<ICSpinorActiveDyallData, ICSpinorActiveDyallMeta>();
-      } else {
-        run_d.template
-        operator()<ICScalarActiveDyallData, ICScalarActiveDyallMeta>();
+              bundle.profile.assemble_seconds += t_asm.Elapsed().wall;
+            },
+            rdm_adjoint, &bundle.profile.wick_plan_seconds,
+            &bundle.profile.wick_exec_seconds);
+        bundle.profile.wick_dyall_seconds += t_prog.Elapsed().wall;
       }
-    }
-    if (do_fock) {
-      auto run_f = [&]<class Data, class Meta>() {
-        ICMRExecuteProgram<T, Data>(
-            ints, rdm, {}, allocator, workspace_limit, [&](const auto& ws) {
+      if (do_fock) {
+        const Timer<> t_prog;
+        fock_runner.Run(
+            ints, rdm, {}, allocator, workspace_limit,
+            [&](const auto& ws) {
+              const Timer<> t_asm;
               for (std::size_t c = 0; c < kClasses; ++c) {
                 const auto d = bundle.classes[c].d_act;
                 if (d == 0) {
@@ -1284,28 +1670,26 @@ ICPreparedBundle<T> ICPrepareBundle(
                 }
                 auto tmp = AllocateSolverBuffer<T>(allocator, d * d);
                 NDArray<T, 2> mat(tmp.Span(), {d, d});
-                ICAssembleActiveMatrixBlock<T, Meta>(c, na, ws, mat);
+                ICAssembleActiveMatrixBlock<T, FockMeta>(c, na, ws, mat);
                 place_tile(bundle.classes[c].active_fock, d, b, k,
                            mat.AsConst(), true);
               }
-            });
-      };
-      if constexpr (kSpinor) {
-        run_f.template
-        operator()<ICSpinorActiveFockData, ICSpinorActiveFockMeta>();
-      } else {
-        run_f.template
-        operator()<ICScalarActiveFockData, ICScalarActiveFockMeta>();
+              bundle.profile.assemble_seconds += t_asm.Elapsed().wall;
+            },
+            rdm_adjoint, &bundle.profile.wick_plan_seconds,
+            &bundle.profile.wick_exec_seconds);
+        bundle.profile.wick_fock_seconds += t_prog.Elapsed().wall;
       }
-    }
-    if (do_rhs) {
-      auto run_r = [&]<class Data, class Meta>() {
-        ICMRExecuteProgram<T, Data>(
-            ints, rdm, {}, allocator, workspace_limit, [&](const auto& ws) {
+      if (do_rhs) {
+        const Timer<> t_prog;
+        rhs_runner.Run(
+            ints, rdm, {}, allocator, workspace_limit,
+            [&](const auto& ws) {
+              const Timer<> t_asm;
               std::array<std::optional<NDArray<const T>>, kChannels> ch_views{};
               for (std::size_t ch = 0; ch < kChannels; ++ch) {
-                const auto slot = Meta::kOutputIndex[ch];
-                if (slot != Meta::kEmptyOutput) {
+                const auto slot = RHSMeta::kOutputIndex[ch];
+                if (slot != RHSMeta::kEmptyOutput) {
                   ch_views[ch] = ws.Output(slot);
                 }
               }
@@ -1329,42 +1713,107 @@ ICPreparedBundle<T> ICPrepareBundle(
                   }
                 }
               }
-            });
-      };
-      if constexpr (kSpinor) {
-        run_r.template operator()<ICSpinorRHSData, ICSpinorRHSMeta>();
-      } else {
-        run_r.template operator()<ICScalarRHSData, ICScalarRHSMeta>();
+              bundle.profile.assemble_seconds += t_asm.Elapsed().wall;
+            },
+            rdm_adjoint, &bundle.profile.wick_plan_seconds,
+            &bundle.profile.wick_exec_seconds);
+        bundle.profile.wick_rhs_seconds += t_prog.Elapsed().wall;
+      }
+    };
+
+    const auto rdm_layout = flags.rdm_layout.value_or(
+        kSpinor ? ICRDMStorageLayout::kFullPacked : ICRDMStorageLayout::kDense);
+
+    // Build load-balanced (b <= k) pair list (off-diagonal ~2x work first, then
+    // diagonal ~1x work) and distribute owner-locally across MPI ranks so each
+    // unique (b, k) 4-RDM and Wick contraction is executed by exactly one rank!
+    const std::size_t n_ranks = (context && context->Size() > 1)
+                                    ? as<std::size_t>(context->Size())
+                                    : 1UZ;
+    const std::size_t my_rank = (context && context->Size() > 1)
+                                    ? as<std::size_t>(context->Rank())
+                                    : 0UZ;
+    std::pmr::vector<std::pair<std::size_t, std::size_t>> pairs(&pmr);
+    pairs.reserve(n_m * (n_m + 1) / 2);
+    for (std::size_t b = 0; b < n_m; ++b) {
+      for (std::size_t k = b + 1; k < n_m; ++k) {
+        pairs.emplace_back(b, k);
       }
     }
-  };
+    for (std::size_t b = 0; b < n_m; ++b) {
+      pairs.emplace_back(b, b);
+    }
 
-  // Stream ONE (b, k) pair at a time (b <= k); reverse pair (k, b) uses cheap
-  // MakeAdjoint() without recomputing CI RDMs!
-  for (std::size_t b = 0; b < n_m; ++b) {
-    for (std::size_t k = b; k < n_m; ++k) {
+    // Stream ONE (b, k) pair at a time (b <= k); reverse pair (k, b) uses
+    // zero-copy adjoint view when supported without recomputing CI RDMs!
+    for (std::size_t p_idx = my_rank; p_idx < pairs.size(); p_idx += n_ranks) {
+      const auto [b, k] = pairs[p_idx];
       const bool pair_dyall =
           flags.need_dyall && (!flags.dyall_diagonal_only || b == k);
       const auto pair_rank = (pair_dyall || flags.need_active_fock)
                                  ? flags.max_rdm_rank
                                  : std::min<std::size_t>(flags.max_rdm_rank, 3);
-      const auto rdm = ref.ComputeRDM(b, k, pair_rank, allocator, context);
-      run_pair_active(b, k, rdm, flags.need_metric, pair_dyall,
+      const Timer<> t_rdm;
+      // Pass nullptr for context because pairs are already owner-local across
+      // MPI ranks (no collective inside ComputeRDM).
+      const auto rdm =
+          ref.ComputeRDM(b, k, pair_rank, allocator, nullptr, rdm_layout);
+      bundle.profile.rdm_seconds += t_rdm.Elapsed().wall;
+      ++bundle.profile.rdm_calls;
+      bundle.profile.rdm_peak_bytes =
+          std::max(bundle.profile.rdm_peak_bytes, rdm.PayloadBytes());
+      run_pair_active(b, k, rdm, false, flags.need_metric, pair_dyall,
                       flags.need_active_fock, flags.need_rhs);
       if (b != k && ((flags.need_dyall && !flags.dyall_diagonal_only) ||
                      flags.need_rhs)) {
-        const auto rdm_adj = rdm.MakeAdjoint(allocator);
-        run_pair_active(k, b, rdm_adj, false,
-                        flags.need_dyall && !flags.dyall_diagonal_only, false,
-                        flags.need_rhs);
+        if (flags.zero_copy_adjoint && rdm.SupportsZeroCopyAdjoint()) {
+          run_pair_active(k, b, rdm, true, false,
+                          flags.need_dyall && !flags.dyall_diagonal_only, false,
+                          flags.need_rhs);
+        } else {
+          const Timer<> t_adj;
+          const auto rdm_adj = rdm.MakeAdjoint(allocator);
+          bundle.profile.rdm_adjoint_seconds += t_adj.Elapsed().wall;
+          run_pair_active(k, b, rdm_adj, false, false,
+                          flags.need_dyall && !flags.dyall_diagonal_only, false,
+                          flags.need_rhs);
+        }
       }
     }
+  }
+
+  // Synchronize owner-local (b, k) active matrices across MPI ranks after
+  // Wick runner buffers have been released.
+  if (context && context->Size() > 1) {
+    for (std::size_t c = 0; c < kClasses; ++c) {
+      auto& blk = bundle.classes[c];
+      if (blk.metric.Size() > 0) {
+        context->Sum(blk.metric.Span());
+      }
+      if (blk.dyall_diag.Size() > 0) {
+        context->Sum(blk.dyall_diag.Span());
+      }
+      if (blk.dyall_active.Size() > 0) {
+        context->Sum(blk.dyall_active.Span());
+      }
+      if (blk.active_fock.Size() > 0) {
+        context->Sum(blk.active_fock.Span());
+      }
+      if (blk.source.Size() > 0) {
+        context->Sum(blk.source.Span());
+      }
+    }
+    bundle.profile.rdm_calls = as<std::size_t>(
+        std::llround(context->Sum(as<double>(bundle.profile.rdm_calls))));
+    bundle.profile.rdm_peak_bytes =
+        context->MaxCount(bundle.profile.rdm_peak_bytes);
   }
 
   // Finalize Hermiticity diagnostics & full active Dyall matrix restoration
   // IN-PLACE (zero duplicate matrix allocation!):
   //   F_D = 1/2 (R + R† + S * H_act_ref + H_act_ref * S)
   // and verify restoration defect ||(R + S*H_act_ref) - (R† + H_act_ref*S)||.
+  const Timer<> t_restore;
   for (std::size_t c = 0; c < kClasses; ++c) {
     auto& blk = bundle.classes[c];
     const auto md = blk.TotalActDim();
@@ -1373,10 +1822,14 @@ ICPreparedBundle<T> ICPrepareBundle(
     }
     auto herm_defect = [&](const Buffer<T>& m) {
       double err = 0.0;
+      const auto* data = m.Span().data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(max : err) if (md >= 128)
+#endif
       for (std::size_t i = 0; i < md; ++i) {
-        for (std::size_t j = 0; j < md; ++j) {
-          err = std::max(err, std::abs(m.Span()[i * md + j] -
-                                       ArrayConjugate(m.Span()[j * md + i])));
+        for (std::size_t j = i; j < md; ++j) {
+          err = std::max(err, std::abs(data[i * md + j] -
+                                       ArrayConjugate(data[j * md + i])));
         }
       }
       return err;
@@ -1388,32 +1841,40 @@ ICPreparedBundle<T> ICPrepareBundle(
       blk.active_fock_herm_defect = herm_defect(blk.active_fock);
     }
     if (flags.need_dyall && !flags.dyall_diagonal_only && flags.need_metric) {
-      // Restore F_D in-place on upper triangle (row <= col) + conjugate lower.
+      // Restore F_D in-place blockwise by (bi <= kj) with contiguous nu loops
+      // and OpenMP parallelism over mu.
       const auto d = blk.d_act;
+      const auto* s_ptr = blk.metric.Span().data();
+      auto* f_ptr = blk.dyall_active.Span().data();
+      const auto* h_ptr = bundle.active_h_ref.Span().data();
       double rest_err = 0.0;
-      for (std::size_t row = 0; row < md; ++row) {
-        const std::size_t bi = row / d;
-        const std::size_t mu = row % d;
-        for (std::size_t col = row; col < md; ++col) {
-          const std::size_t kj = col / d;
-          const std::size_t nu = col % d;
-          const T r_val = blk.dyall_active.Span()[row * md + col];
-          const T l_val =
-              ArrayConjugate(blk.dyall_active.Span()[col * md + row]);
-          T se{}, es{};
-          for (std::size_t l = 0; l < n_m; ++l) {
-            se += blk.metric.Span()[row * md + (l * d + nu)] *
-                  bundle.active_h_ref.Span()[l * n_m + kj];
-            es += bundle.active_h_ref.Span()[bi * n_m + l] *
-                  blk.metric.Span()[(l * d + mu) * md + col];
-          }
-          const T f_r = r_val + se;
-          const T f_l = l_val + es;
-          rest_err = std::max(rest_err, std::abs(f_r - f_l));
-          const T fd = T{0.5} * (f_r + f_l);
-          blk.dyall_active.Span()[row * md + col] = fd;
-          if (row != col) {
-            blk.dyall_active.Span()[col * md + row] = ArrayConjugate(fd);
+      for (std::size_t bi = 0; bi < n_m; ++bi) {
+        for (std::size_t kj = bi; kj < n_m; ++kj) {
+          const bool diag_tile = (bi == kj);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(max : rest_err) if (d >= 64)
+#endif
+          for (std::size_t mu = 0; mu < d; ++mu) {
+            const std::size_t row = bi * d + mu;
+            const std::size_t nu_start = diag_tile ? mu : 0UZ;
+            for (std::size_t nu = nu_start; nu < d; ++nu) {
+              const std::size_t col = kj * d + nu;
+              const T r_val = f_ptr[row * md + col];
+              const T l_val = ArrayConjugate(f_ptr[col * md + row]);
+              T se{}, es{};
+              for (std::size_t l = 0; l < n_m; ++l) {
+                se += s_ptr[row * md + (l * d + nu)] * h_ptr[l * n_m + kj];
+                es += h_ptr[bi * n_m + l] * s_ptr[(l * d + mu) * md + col];
+              }
+              const T f_r = r_val + se;
+              const T f_l = l_val + es;
+              rest_err = std::max(rest_err, std::abs(f_r - f_l));
+              const T fd = T{0.5} * (f_r + f_l);
+              f_ptr[row * md + col] = fd;
+              if (row != col) {
+                f_ptr[col * md + row] = ArrayConjugate(fd);
+              }
+            }
           }
         }
       }
@@ -1421,6 +1882,7 @@ ICPreparedBundle<T> ICPrepareBundle(
       blk.dyall_adjoint_defect = herm_defect(blk.dyall_active);
     }
   }
+  bundle.profile.restore_seconds += t_restore.Elapsed().wall;
   return bundle;
 }
 
@@ -1437,10 +1899,29 @@ ICPreparedBundle<T> ICSubsetPreparedBundle(
   ArrayRequire(n_sub > 0 && n_sub <= n_full, ArrayErrorCode::kShape);
   for (std::size_t i = 0; i < n_sub; ++i) {
     ArrayRequire(selected[i] < n_full, ArrayErrorCode::kBounds);
+    for (std::size_t j = i + 1; j < n_sub; ++j) {
+      ArrayRequire(selected[i] != selected[j], ArrayErrorCode::kLayout);
+    }
   }
 
   ICPreparedBundle<T> out;
   out.n_model = n_sub;
+  out.ensemble_size =
+      full.ensemble_size > 0 ? full.ensemble_size : full.n_model;
+  out.model_root_ids = AllocateSolverBuffer<std::size_t>(allocator, n_sub);
+  for (std::size_t i = 0; i < n_sub; ++i) {
+    out.model_root_ids.Span()[i] = (full.model_root_ids.Size() == n_full)
+                                       ? full.model_root_ids.Span()[selected[i]]
+                                       : selected[i];
+  }
+  out.symmetry = full.symmetry.Clone(allocator);
+  out.has_state_symmetry =
+      full.has_state_symmetry && full.state_irreps.Size() == n_full;
+  out.state_irreps = AllocateSolverBuffer<std::uint8_t>(allocator, n_sub);
+  for (std::size_t i = 0; i < n_sub; ++i) {
+    out.state_irreps.Span()[i] =
+        out.has_state_symmetry ? full.state_irreps.Span()[selected[i]] : 0;
+  }
   out.h_ref = AllocateSolverBuffer<T>(allocator, n_sub * n_sub);
   out.active_h_ref = AllocateSolverBuffer<T>(allocator, n_sub * n_sub);
   for (std::size_t i = 0; i < n_sub; ++i) {

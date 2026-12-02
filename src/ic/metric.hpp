@@ -48,6 +48,7 @@ struct ICMetricDiagnostics {
   double raw_hermitian_defect = 0.;
   double gram_error_before_refinement = 0.;
   double orthonormality_defect = 0.;
+  double estimated_precision_floor = 0.;
   std::size_t refinement_steps = 0;
 };
 
@@ -307,25 +308,37 @@ class ICMetricSpace {
     }
 
     out.diagnostics_.orthonormality_defect = defect;
+    const double cond = std::max(1.0, out.diagnostics_.condition_number);
+    const double cond_floor =
+        (n > 256) ? std::max(options.gram_refinement_tolerance,
+                             64.0 * std::sqrt(as<double>(n)) *
+                                 std::numeric_limits<double>::epsilon() * cond)
+                  : options.gram_refinement_tolerance;
+    out.diagnostics_.estimated_precision_floor = cond_floor;
     if (options.refine_gram) {
       // Small blocks (n <= 256) use 80-bit extended congruence and enforce the
-      // strict gram_refinement_tolerance; large blocks (n > 256) use double
-      // BLAS GEMM whose roundoff scales with ||X||^2 ||S|| eps_double.
-      const double hard_tol =
-          (n > 256) ? std::max(options.gram_refinement_tolerance, 1e-4)
-                    : options.gram_refinement_tolerance;
+      // strict gram_refinement_tolerance. Large blocks (n > 256) use double
+      // BLAS GEMM whose roundoff scales with sqrt(n) * cond(S) * eps_double;
+      // allow only the condition-evidenced precision floor capped at 1e-5
+      // (never an unconditional 1e-4 pass).
+      const double hard_tol = (n > 256)
+                                  ? std::max(options.gram_refinement_tolerance,
+                                             std::min(1e-5, cond_floor))
+                                  : options.gram_refinement_tolerance;
       if (defect > options.gram_refinement_tolerance && defect <= hard_tol) {
         msg::println<2>(
             stderr,
-            "ICMetric warning: large-block (n={}, k={}) Gram defect {:.3e} "
-            "exceeds strict tol {:.3e} (within double-GEMM bound {:.3e})",
-            n, k, defect, options.gram_refinement_tolerance, hard_tol);
+            "ICMetric warning: large-block (n={}, k={}, cond={:.3e}) Gram "
+            "defect {:.3e} exceeds strict tol {:.3e} (within condition floor "
+            "{:.3e})",
+            n, k, cond, defect, options.gram_refinement_tolerance, hard_tol);
       }
       if (!(defect <= hard_tol)) {
         msg::println<0>(
             stderr,
-            "ICMetric failure: Gram defect {:.3e} > tol {:.3e} (n={}, k={})",
-            defect, hard_tol, n, k);
+            "ICMetric failure: Gram defect {:.3e} > tol {:.3e} (n={}, k={}, "
+            "cond={:.3e}, floor={:.3e})",
+            defect, hard_tol, n, k, cond, cond_floor);
         ArrayRequire(false, ArrayErrorCode::kNumeric);
       }
     }
@@ -383,6 +396,28 @@ class ICMetricSpace {
     }
     const auto u = Eigenvectors();
     double max_null = 0.;
+    if (dropped * raw_dim_ >= 32768 && cols <= 16) {
+      constexpr std::size_t kChunk = 256;
+      std::array<T, kChunk * 16> proj_buf{};
+      std::array<double, 16> col_sq{};
+      for (std::size_t off = 0; off < dropped; off += kChunk) {
+        const auto chunk = std::min(kChunk, dropped - off);
+        const auto u_sub =
+            u.SliceAxis(1, NDArraySlice::Range(off, off + chunk));
+        const NDArray<T, 2> proj(std::span<T>(proj_buf.data(), chunk * cols),
+                                 {chunk, cols});
+        MatmulInto(u_sub.Adjoint(), rhs, proj);
+        for (std::size_t d = 0; d < chunk; ++d) {
+          for (std::size_t c = 0; c < cols; ++c) {
+            col_sq[c] += std::norm(proj.At({d, c}));
+          }
+        }
+      }
+      for (std::size_t c = 0; c < cols; ++c) {
+        max_null = std::max(max_null, std::sqrt(col_sq[c]));
+      }
+      return max_null;
+    }
     for (std::size_t c = 0; c < cols; ++c) {
       double null_sq = 0.;
 #ifdef _OPENMP
