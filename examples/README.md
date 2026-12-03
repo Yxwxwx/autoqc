@@ -1,0 +1,68 @@
+# AutoQC Examples
+
+Each example is a short, self-contained C++23 program (~30–80 lines) demonstrating one AutoQC capability cleanly without CLI boilerplate.
+
+## Index
+
+### 1. Molecule & Basis Construction
+| File | Topic | AutoQC Highlights |
+|---|---|---|
+| [01_mole_constexpr.cpp](01_mole_constexpr.cpp) | Compile-time molecule & basis | `constexpr Mole::Create()`, `static_assert` on AO/shell sizes (spherical/Cartesian/spinor), per-atom mixed basis, `MaxMemory` |
+
+### 2. Hartree–Fock (SCF) & Modular Composition
+| File | Topic | AutoQC Highlights |
+|---|---|---|
+| [02_scf_rhf_uhf_rohf_ghf.cpp](02_scf_rhf_uhf_rohf_ghf.cpp) | Non-relativistic SCF flavors | `RHF` + `Stability()`, open-shell triplet `ROHF`, `UHF`, and complex `GHF` |
+| [03_scf_symmetry.cpp](03_scf_symmetry.cpp) | Point-group symmetry SCF | `Method<H, RhfWaveFunction, SymmetrySpec<PointGroupTable<kC2v>>>`, symmetry-labeled MOs |
+| [04_scf_relativistic.cpp](04_scf_relativistic.cpp) | Relativistic SCF hierarchy | Type-safe `Hamiltonian` switching: `NR-RHF` → `SFX2C1e` → `X2C1e` → `X2CAMF` → 4c `DCB-DHF` (`RunWithSMH`) |
+| [05_scf_custom_term.cpp](05_scf_custom_term.cpp) | Custom Hamiltonian operator | Plugging a user-defined one-body `TermEvaluator` directly into `Hamiltonian{...}` |
+
+### 3. Single-Reference Correlation (MP2 & CC)
+| File | Topic | AutoQC Highlights |
+|---|---|---|
+| [06_mp2_ccsd.cpp](06_mp2_ccsd.cpp) | Build-time Wick MP2 & CCSD | `CorrelatedReference`, `MP2` / `CCSD` with `WithFrozenCore` across `RHF`, `ROHF`, and `UHF` |
+
+### 4. CI / CASCI & DMRG under Symmetries
+| File | Topic | AutoQC Highlights |
+|---|---|---|
+| [07_casci_symmetry.cpp](07_casci_symmetry.cpp) | Spatial CASCI symmetries | `CASCI` on `N2 CAS(6,6)` comparing `D2h + FixedSz` (`SpatialFCI`), `D2h + FixedTotalSpin` (`SpinCSFFCI`), and `C1` |
+| [08_casci_relativistic.cpp](08_casci_relativistic.cpp) | Relativistic spinor CASCI | 2c `X2C1e` in double group `D2h*` + Kramers (`RequireTimeReversal`) and 4c `Dirac-Coulomb` positive-energy spinors |
+| [09_casci_dmrg.cpp](09_casci_dmrg.cpp) | Native `block2` DMRG | `DMRGSolver<>` (`SU2`) with `D2h` symmetry labels and explicit sweep/noise/Davidson schedule |
+
+### 5. MCSCF / CASSCF & SA-CASSCF
+| File | Topic | AutoQC Highlights |
+|---|---|---|
+| [10_mcscf_symmetry.cpp](10_mcscf_symmetry.cpp) | Point-group SA-CASSCF | `D2h` state-averaged `CASSCF` (`States(ag, b1u).Weights(...)`) with second-order `WMK` & `MCSCFSTP<D2h>` |
+| [11_mcscf_relativistic.cpp](11_mcscf_relativistic.cpp) | Relativistic Kramers SA-CASSCF | `X2C1e` in `D2h*` + `RequireTimeReversal` averaging `E1g` / `E1u` Kramers doublets |
+
+### 6. Multi-Reference Dynamic Correlation (NEVPT2, CASPT2, MRCI)
+| File | Topic | AutoQC Highlights |
+|---|---|---|
+| [12_mr_single_state.cpp](12_mr_single_state.cpp) | Single-state ICMR | Reusing one `O2` triplet `CASSCF(8,6)` across `SC-NEVPT2`, `FIC-NEVPT2`, `SS-CASPT2` (unshifted & imaginary shift), and `FIC-MRCISD(+Q)` |
+| [13_mr_multistate.cpp](13_mr_multistate.cpp) | Multistate ICMR | `LiF` `SA2-CASSCF(2,2)` → `QD-SC-NEVPT2` (Van Vleck & Bloch), `MS-FIC-NEVPT2` (SS-SR & MS-MR), `XMS-CASPT2`, and 2-root `FIC-MRCISD(+Q)` |
+| [14_mr_relativistic_nevpt2.cpp](14_mr_relativistic_nevpt2.cpp) | Relativistic spinor NEVPT2 | `F` atom `X2CAMF(Breit)` `D2h*` Kramers `SA6-CASSCF` → `QD-SC` & shared `NEVPT2::Prepare()` (`6-root` & `4+2` subsets) for `2P_3/2–2P_1/2` SOC splitting |
+
+### 7. Hybrid MPI + OpenMP
+| File | Topic | AutoQC Highlights |
+|---|---|---|
+| [15_mpi_hybrid.cpp](15_mpi_hybrid.cpp) | MPI + OpenMP workflow | `Runtime` + `MpiTopology` + `ExecutionContext` driving `RHF → SA-CASSCF → MS-FIC-NEVPT2` across ranks |
+
+## Building and Running
+
+With an installed AutoQC SDK CLI:
+
+```sh
+autoqc run examples/01_mole_constexpr.cpp
+autoqc run examples/06_mp2_ccsd.cpp
+```
+
+From the paired CMake build trees (`build/` for OpenMP-only, `build-mpi/` for MPI+OpenMP):
+
+```sh
+cmake --build build --target example_01_mole_constexpr
+./build/unit_test/example_01_mole_constexpr
+
+# Hybrid MPI run (OpenMPI 5)
+cmake --build build-mpi --target example_15_mpi_hybrid
+mpirun --bind-to none -np 2 ./build-mpi/unit_test/example_15_mpi_hybrid
+```

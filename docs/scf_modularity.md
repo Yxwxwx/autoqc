@@ -278,7 +278,7 @@ KDIIS 联合坐标见文末；X2C flavors 的来源检查见 point_group.md，�
 
 H 中的各项按顺序累加，重复类型合法。`ScalarEnergy` 为显式常数，
 `ClampedNucleiEnergy` 显式加入核排斥；省略后者不会自动补入。原方法默认
-入口的核排斥行为保持。完整示例见 `examples/scf_composition.cpp`。
+入口的核排斥行为保持。完整示例见 `examples/03_scf_symmetry.cpp`。
 
 `OneBody<Species,Model>` 值持有 model 的参数，空 NR model 不增加描述符大小。
 例如 `OneBody<ElectronSpecies,SFX2C1e<options>>{1., provider}`；模型类型确定
@@ -301,13 +301,13 @@ MMF/MP 的实际 MakeFrame 校验源分子身份，不能用相同尺寸替代�
 `X2CMP::BackTransformInto(bound,result,...)` 和 `X2CCorrActiveSpace` 现在能
 识别组合入口的完整结果身份，并核对实际 MP 快照。当前既有导出器只支持
 单位一体/Coulomb、一次核排斥且无额外非零常数或势的标准 MP operator；
-其他组合在写出前明确拒绝。完整示例见 `examples/frozen_x2c_composition.cpp`。
+其他组合在写出前明确拒绝。
 `PreparationReport()` 仍单独计量 MP 的一次准备，不在每次 Run 中重复记账。
 
 原 X2C1e/X2CAMF 的 decoupling、有限核、原子参考与残余二电子近似保持；
 没有把 AMF 叫作完整两电子 picture change。原子准备报告继续返回，准备期
 分配沿用 Mole allocator/budget，组合层没有增加完整矩阵 scratch。
-完整安装示例见 `examples/x2c_composition.cpp`。KR 的二维/四维物理空间仍由
+完整安装示例见 `examples/04_scf_relativistic.cpp`。KR 的二维/四维物理空间仍由
 所选模型决定，没有把 4C 默认成 2C。
 
 4C 组合额外包含 `scf/dirac_composition.hpp`，方法仍显式包含 `scf/dhf.hpp`
@@ -322,7 +322,7 @@ Coulomb 与磁项系数分别进入原 `RkbTermTable`，原 Gaunt 负号、Breit
 每个 small 轴的 `1/(2c)` 只应用一次。共用同一 JK workspace 与 J−K 闭合，
 没有新的 Fock 或 SCF 主循环。DHF backend 的编译期 physical 参数必须与 H
 匹配；KR 从 H 取得实际 frame 及 RKB orbital policy。两者保留原电子支，
-不替换成固定 hcore projector。见 `examples/dirac_composition.cpp`。
+不替换成固定 hcore projector。见 `examples/04_scf_relativistic.cpp`。
 
 4C 新组合暂限上述内建项与显式常数；其他一体扩展仍待迁移。
 `Bind(h,mf).RunWithSMH(options,start_cycle)` 复用原 OAO 微迭代和宏迭代。
@@ -331,7 +331,7 @@ Visscher 开启时只接受单位 Coulomb
 
 自定义实 Hermitian AO 一体算符通过 `TermTraits` 和局部 `TermEvaluator`
 提供 Validate、AppendIdentity、AccumulateCoreInto，见
-`examples/custom_one_body.cpp`；不必修改 term 枚举或 SCF 驱动。
+`examples/05_scf_custom_term.cpp`；不必修改 term 枚举或 SCF 驱动。
 验证须覆盖 AOFrame、shape、Hermiticity、alias 和数据版本；数据改变时
 作者必须更新 identity。裸借用无法自动检测所有数据修改或悬空访问。
 

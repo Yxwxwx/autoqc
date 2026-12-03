@@ -1,7 +1,7 @@
 # Mole 与 Basis：不可变定义、AO 布局和 SDK
 
 `mol/mole_builder.hpp` 提供普通 C++ 的 fluent 入口，直接包含所需模块即可。
-完整示例位于 [examples/mole.cpp](../examples/mole.cpp)。`Mole` 保存不可变的科学定义，
+完整示例位于 [examples/01_mole_constexpr.cpp](../examples/01_mole_constexpr.cpp)。`Mole` 保存不可变的科学定义，
 不拥有 MPI 状态、积分 scratch 或完整 ERI 张量。
 
 `Mole::Create()` 返回按原子数增长的值类型描述，不预留巨大固定容量，也不分配堆

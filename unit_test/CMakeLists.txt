@@ -254,27 +254,29 @@ if(AUTOQC_BUILD_SDK AND AUTOQC_ENABLE_NUMERICS)
       target_compile_definitions(casci_test PRIVATE AUTOQC_TEST_TMP_DIR="${autoqc_test_tmp}")
     endif()
     autoqc_ci_test(casci_test "ci;sdk" AUTOQC_CASCI_MPI)
-    foreach(example h2 kramers)
-      set(target mcscf_${example}_example)
-      add_executable(${target} ../examples/mcscf_${example}.cpp)
+    add_executable(example_01_mole_constexpr ../examples/01_mole_constexpr.cpp)
+    target_link_libraries(example_01_mole_constexpr PRIVATE autoqc::sdk)
+    foreach(example
+        02_scf_rhf_uhf_rohf_ghf
+        03_scf_symmetry
+        04_scf_relativistic
+        05_scf_custom_term
+        06_mp2_ccsd
+        07_casci_symmetry
+        08_casci_relativistic
+        09_casci_dmrg
+        10_mcscf_symmetry
+        11_mcscf_relativistic
+        12_mr_single_state
+        13_mr_multistate
+        14_mr_relativistic_nevpt2
+        15_mpi_hybrid)
+      set(target example_${example})
+      add_executable(${target} ../examples/${example}.cpp)
       target_link_libraries(${target} PRIVATE autoqc::sdk autoqc::native autoqc::gto)
-      if(AUTOQC_ENABLE_BLOCK2)
+      if(example STREQUAL "09_casci_dmrg" AND AUTOQC_ENABLE_BLOCK2)
         target_link_libraries(${target} PRIVATE autoqc::dmrg)
       endif()
-    endforeach()
-
-    foreach(example o2_ss lif_ms f_spinor)
-      set(target icmr_${example}_example)
-      add_executable(${target} ../examples/icmr_${example}.cpp)
-      target_link_libraries(${target} PRIVATE autoqc::sdk autoqc::native autoqc::gto)
-    endforeach()
-    foreach(example h2 x2c dirac odd_dirac)
-      set(target fcisolver_${example}_example)
-      add_executable(${target} ../examples/fcisolver_${example}.cpp)
-      target_link_libraries(${target} PRIVATE autoqc::sdk autoqc::native autoqc::gto)
-    endforeach()
-    foreach(target fcisolver_x2c_example fcisolver_dirac_example)
-      target_compile_definitions(${target} PRIVATE AUTOQC_TEST_TMP_DIR="${autoqc_test_tmp}")
     endforeach()
   endif()
 

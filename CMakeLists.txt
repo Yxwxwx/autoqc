@@ -401,7 +401,7 @@ if(AUTOQC_BUILD_MOLE_EXAMPLE)
   if(NOT AUTOQC_BUILD_SDK)
     message(FATAL_ERROR "AUTOQC_BUILD_MOLE_EXAMPLE requires AUTOQC_BUILD_SDK")
   endif()
-  add_executable(autoqc_mole_example examples/mole.cpp)
+  add_executable(autoqc_mole_example examples/01_mole_constexpr.cpp)
   target_link_libraries(autoqc_mole_example PRIVATE autoqc::sdk)
   if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(autoqc_mole_example PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -834,20 +834,25 @@ set(autoqc_mcscf_headers src/mcscf/active.hpp src/mcscf/checkpoint.hpp src/mcscf
   src/mcscf/states.hpp src/mcscf/superci.hpp src/mcscf/wmk.hpp)
 install(FILES ${autoqc_mcscf_headers}
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/mcscf)
-install(FILES examples/scf_composition.cpp examples/custom_one_body.cpp
-  examples/x2c_composition.cpp
-  examples/dirac_composition.cpp
-  examples/frozen_x2c_composition.cpp
-  examples/fcisolver_h2.cpp
-  examples/fcisolver_x2c.cpp
-  examples/fcisolver_dirac.cpp
-  examples/fcisolver_odd_dirac.cpp
-  examples/mcscf_h2.cpp
-  examples/mcscf_kramers.cpp
+install(FILES examples/README.md
+  examples/01_mole_constexpr.cpp
+  examples/02_scf_rhf_uhf_rohf_ghf.cpp
+  examples/03_scf_symmetry.cpp
+  examples/04_scf_relativistic.cpp
+  examples/05_scf_custom_term.cpp
+  examples/06_mp2_ccsd.cpp
+  examples/07_casci_symmetry.cpp
+  examples/08_casci_relativistic.cpp
+  examples/09_casci_dmrg.cpp
+  examples/10_mcscf_symmetry.cpp
+  examples/11_mcscf_relativistic.cpp
   DESTINATION ${CMAKE_INSTALL_DATADIR}/autoqc/examples)
 if(TARGET autoqc_icmr_kernels AND AUTOQC_ENABLE_LIBCINT)
-  install(FILES examples/icmr_f_spinor.cpp examples/icmr_lif_ms.cpp
-    examples/icmr_o2_ss.cpp DESTINATION ${CMAKE_INSTALL_DATADIR}/autoqc/examples)
+  install(FILES examples/12_mr_single_state.cpp
+    examples/13_mr_multistate.cpp
+    examples/14_mr_relativistic_nevpt2.cpp
+    examples/15_mpi_hybrid.cpp
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/autoqc/examples)
 endif()
 install(FILES ${autoqc_mol_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/mol)
 set(autoqc_ao2mo_headers src/ao2mo/factors.hpp src/ao2mo/plan.hpp src/ao2mo/kernels.hpp src/ao2mo/response.hpp src/ao2mo/distributed.hpp src/ao2mo/relativistic.hpp src/ao2mo/gto.hpp src/ao2mo/storage.hpp)

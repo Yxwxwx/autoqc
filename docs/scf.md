@@ -2014,7 +2014,7 @@ KR 约束响应同样使用独立 chart，不对动态 no-pair projector 求导�
 ### 普通用户的稳定性入口
 
 H/W 绑定使用 `problem.Stability(options={})`、`problem.StableOPT(options={})`，
-需包含 `scf/newton.hpp`，例如 `examples/scf_composition.cpp`。两者转发相同的
+需包含 `scf/newton.hpp`，例如 `examples/02_scf_rhf_uhf_rohf_ghf.cpp`。两者转发相同的
 完整 Hamiltonian 给原有 backend，使用其最近一次结果，不自动先 Run。
 原 backend 与 H 都须存活；H 参数变化使旧结果失效。分析结果持有原结果的
 共享所有权；StableOPT 保留最后已接受状态并恢复原初猜，不修改旧结果快照。
@@ -2342,8 +2342,7 @@ H/W 绑定提供 `WithInitialGuess(kind_or_orbitals)`、`WithInitialDensity(...)
 `LoadSCFCheckpoint(problem,path)` 和 `LoadSCFOrbitals(problem,path)`，再将返回
 对象交给绑定的 restart/初猜入口。SCFRestart 是拥有密度（可选轨道）的快照，
 不会把文件中的 Fock 作为已经收敛的新结果。源快照或文件销毁后，已配置的初始
-密度仍由 backend 拥有。示例 `examples/scf_composition.cpp` 仅在显式提供目录
-参数时执行文件 I/O。
+密度仍由 backend 拥有。更多单文件示例见 `examples/README.md`。
 
 ## S 度量目标子空间投影
 

@@ -66,9 +66,9 @@ const auto r2 = NEVPT2(hf, casscf).Run(context, opts, kDoublet);
 ```
 
 See runnable single-file examples:
-- `examples/icmr_o2_ss.cpp` — O2 / cc-pVDZ triplet CAS(8,6) single-state methods
-- `examples/icmr_lif_ms.cpp` — LiF / aug-cc-pVDZ SA2 CAS(2,2) multistate methods
-- `examples/icmr_f_spinor.cpp` — F atom (`cc-pVTZ-DK` X2C1e and `dyall-v3z` X2CAMF) spinor SA6 CAS(7e,16s) joint 6-root and 4+2 grouped models
+- `examples/12_mr_single_state.cpp` — O2 / cc-pVDZ triplet CAS(8,6) single-state methods
+- `examples/13_mr_multistate.cpp` — LiF / aug-cc-pVDZ SA2 CAS(2,2) multistate methods
+- `examples/14_mr_relativistic_nevpt2.cpp` — F atom (`cc-pVDZ-DK` X2CAMF(Breit)) spinor `D2h*` Kramers SA6 CAS(5e,6s) joint 6-root and 4+2 grouped models via `NEVPT2::Prepare()`
 
 ---
 

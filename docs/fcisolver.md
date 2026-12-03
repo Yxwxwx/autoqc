@@ -7,14 +7,14 @@ Supported scalar types are `double` and `std::complex<double>`.
 The active space contains every determinant at the specified total electron
 number. For spatial integral input, mode `2*i + spin` denotes the indicated
 spin of spatial orbital `i`. Both spin occupations participate in the total-N
-space. [H₂ SDK input](../examples/fcisolver_h2.cpp)
+space. [H₂ SDK input](../examples/07_casci_symmetry.cpp)
 
 The local C1 spinor entry uses `SpinorFCI` and complex scalar storage.
 `CIX2CCorrInput` reuses the molecular-projector X2C preparation and its RKB
 lift. It validates the active and inactive coefficient metric, and records the
 projection and frozen columns. The provider returns an inactive-vacuum
 Hamiltonian with the core energy and core contribution to the one-body term
-already included. [X2C SDK input](../examples/fcisolver_x2c.cpp)
+already included. [X2C SDK input](../examples/08_casci_relativistic.cpp)
 
 For native two-component Coulomb input, use
 `CINativeSpinorInput(problem, reference, inactive, active, local_context)`
@@ -28,7 +28,7 @@ electron–electron picture change. Select retained SCF columns, and assign
 every occupied column to the active or inactive list. Each inactive column
 has unit occupation. The native example runs with `--native-spinor` and
 checks the 15-state water spectrum against independent PySCF spinor X2C1e
-at Coulomb coefficient 0.8. [Native 2C SDK input](../examples/fcisolver_dirac.cpp)
+at Coulomb coefficient 0.8. [Native 2C SDK input](../examples/08_casci_relativistic.cpp)
 
 For native four-component input, bind the Dirac electronic Hamiltonian to
 a DHF reference and pass its converged SCF result to
@@ -50,7 +50,7 @@ uses a caller-supplied local context. The small MPI example prepares the
 dense input on each rank and uses owner-distributed STP for σ, Davidson
 and RDMs. It checks the full 15-state water spectrum against an independent
 PySCF Dirac–Coulomb–Breit calculation with the same active and frozen spaces.
-[4C SDK input](../examples/fcisolver_dirac.cpp)
+[4C SDK input](../examples/08_casci_relativistic.cpp)
 
 The direct native 2C, 4C and X2C molecular-projector adapters accumulate
 chemists' integrals into their owned row-major output using bounded shell
@@ -400,7 +400,7 @@ The returned options record the original numerical settings. The caller
 chooses the execution policy for the new run. Use the loaded bank as the
 initial block to `SolveInto` to measure fresh residuals. A failed load
 leaves the coefficient contents unspecified if it has begun reading them.
-[H₂ SDK input](../examples/fcisolver_h2.cpp)
+[H₂ SDK input](../examples/07_casci_symmetry.cpp)
 
 Local and one-rank Davidson use the same CGS2 projection kernels.
 The real projection uses the local Gram kernel, and the complex projection
@@ -643,8 +643,8 @@ The H₂ example derives inversion parity from the AO coefficients, checks the
 forbidden transformed integrals against roundoff, and compares the combined
 even and odd spectra with the PySCF reference. The X2C example checks the
 complex action with frozen spinors through the C1 double-group binding.
-[H₂ SDK input](../examples/fcisolver_h2.cpp)
-[X2C SDK input](../examples/fcisolver_x2c.cpp)
+[H₂ SDK input](../examples/07_casci_symmetry.cpp)
+[X2C SDK input](../examples/08_casci_relativistic.cpp)
 
 ## Spatial α/β determinants
 
@@ -674,7 +674,7 @@ panels separate the two spins. Two-body panels use αα, αβ and ββ removal
 channels, with exchange only in the same-spin blocks. Each panel selects
 the compatible spectator spin counts and irrep. The prepared operator
 uses the same local `ApplyBlock` and distributed `SolveInto` entry points
-as the determinant STP path. [H₂ SDK input](../examples/fcisolver_h2.cpp)
+as the determinant STP path. [H₂ SDK input](../examples/07_casci_symmetry.cpp)
 
 ## Fixed-total-spin CSFs
 
@@ -1048,7 +1048,7 @@ as the representative of its node and receives the complete panel directly.
 `RDM1Into` and `RDM2Into` give spin-orbital densities through the removal
 panels, including spin-changing transitions.
 
-[H₂ SDK input](../examples/fcisolver_h2.cpp)
+[H₂ SDK input](../examples/07_casci_symmetry.cpp)
 
 ## Non-Abelian spinor double groups
 
@@ -1104,7 +1104,7 @@ serves every root tile of that page. If any rank cannot reserve the mask,
 the operator uses the ordinary page transport. When multiple ranks share
 a node and the sector has at least as many rows as the work panel has
 elements, the reduction also groups ranks by node.
-[X2C SDK input](../examples/fcisolver_x2c.cpp)
+[X2C SDK input](../examples/08_casci_relativistic.cpp)
 
 ### Kramers real arithmetic
 
@@ -1128,7 +1128,7 @@ the two quaternionic rows, so the Schur multiplicity matrix is real
 in this gauge and the two rows account for the Kramers degeneracy.
 Broken time reversal is rejected by this binding. The ordinary complex
 binding remains available for that Hamiltonian.
-[H₂ native 2C and 4C Kramers SDK checks](../examples/fcisolver_x2c.cpp)
+[H₂ native 2C and 4C Kramers SDK checks](../examples/08_casci_relativistic.cpp)
 
 For an odd-electron quaternion-group irrep, solve one row and use
 `op.CopyPartnerRowInto(coefficients, partner, output)` to write the same
@@ -1153,7 +1153,7 @@ solves one row of each irrep, checks both rows' residuals, and compares the
 combined dimension and the three lowest pairs against an
 independent determinant diagonalization using PySCF orbitals. It also
 checks the full residuals and state and transition densities.
-[N₂⁺ odd-electron no-pair SDK check](../examples/fcisolver_odd_dirac.cpp)
+[N₂⁺ odd-electron no-pair SDK check](../examples/08_casci_relativistic.cpp)
 
 ### Compile-time spinor integral storage
 
@@ -1189,7 +1189,7 @@ Hamiltonian retains the original two-component frame, column addresses, and
 the table. The optional typed row target supports bounded HDF5 output.
 A multi-rank context splits the two-electron AO shell work. A certified
 time-reversal binding also accepts `Transform::kKramersPacked`.
-[X2C projector example](../examples/fcisolver_x2c.cpp)
+[X2C projector example](../examples/08_casci_relativistic.cpp)
 
 Preparation verifies the SCF convention and complete active and frozen
 doublets where required. The one-body matrix connects equal diagonal
@@ -1234,7 +1234,7 @@ the conversion tile is bounded by the largest charge block width. All
 charge blocks for a tile share one AO shell sweep and the first sweep also
 builds the inactive-core contribution. Multiple canonical row tiles can
 require multiple sweeps.
-[2C and 4C checks](../examples/fcisolver_x2c.cpp)
+[2C and 4C checks](../examples/08_casci_relativistic.cpp)
 
 For a certified Kramers binding, pass the adapter's
 `Transform::kKramersPacked` after the optional row target to select the
@@ -1264,7 +1264,7 @@ When the workspace admits an extra bra and ket buffer, the packed
 transform retains two recent density panels on each side within the shell
 sweep. This reuses panels across electron-interchanged shell pairs.
 The default uses direct antisymmetrized pair contraction.
-[Packed Kramers SDK use](../examples/fcisolver_odd_dirac.cpp)
+[Packed Kramers SDK use](../examples/08_casci_relativistic.cpp)
 
 For native 2C or 4C pairs, `CIDenseSpinorInput::PrepareKramersPackedCollective`
 uses the certified Kramers transform across the supplied context. All ranks
@@ -1339,7 +1339,7 @@ complex integral panels. It folds conjugate charges and spectator orbits when
 the corresponding integral covariance is exact, and retains every panel when
 covariance holds to roundoff. State and transition densities use the complete
 spectator space and return complex tensors in the original spinor frame.
-[H₂ native 2C C₂h* spectrum check](../examples/fcisolver_x2c.cpp)
+[H₂ native 2C C₂h* spectrum check](../examples/08_casci_relativistic.cpp)
 
 ## Relativistic performance acceptance
 
