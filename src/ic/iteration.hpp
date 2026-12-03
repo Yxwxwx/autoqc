@@ -231,6 +231,7 @@ inline std::size_t ICRDMCacheBudget(const ICIterationMemory& memory,
 struct ICIterationProfile {
   ICPrepareProfile preparation;
   ICIterationMemory memory;
+  ICNativeRDMProfile native_rdm{};
   std::size_t eri_packed_bytes = 0, eri_read_bytes = 0, eri_written_bytes = 0;
   std::size_t local_rdm_pairs = 0, resident_rdm_bytes = 0;
   std::size_t rdm_read_bytes = 0, rdm_written_bytes = 0;

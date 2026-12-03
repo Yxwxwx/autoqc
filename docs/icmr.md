@@ -235,16 +235,52 @@ In 40-minute single-node allocations the six-root cc-pVTZ-DK FIC-MRCISD run and 
 
 ---
 
-## 5. Future DMRG Provider Contract (Not Implemented in This Release)
+## 5. Native DMRG references
 
-> [!IMPORTANT]
-> DMRG / Block2 (`src/ci/dmrg.hpp`) is **explicitly excluded** from this release and has **not** been modified or validated for ICMR. All production runs in this release use AutoQC's exact `FCI`/`STP` reference states.
+See the [native DMRG correlation guide](dmrg_icmr.md) for the support matrix,
+SDK setup and memory contracts.
 
-All ICMR drivers (`ICPrepareBundle`, `RunNEVPT2`, `RunCASPT2`, `RunMRCI`) depend only on the compact `ICReference<T>` / `ICReferenceRDM<T>` data interface:
-- `n_active`, `n_states`, `h_ref`, `cas_energies`, `sa_rdm1`
-- `ComputeRDM(bra, ket, max_rank, allocator, context) -> ICReferenceRDM<T>` returning:
-  - `rdm0` ($\langle \Psi_{\text{bra}} | \Psi_{\text{ket}} \rangle$)
-  - `rdm1` ($[n_A, n_A]$)
-  - `rdm2..rdm4` in particle-colex packed $[\binom{n_A}{k}, \binom{n_A}{k}]$ format for spinor, or canonical normal-ordered $[n_A^{2k}]$ format for scalar spin-free
+Build AutoQC with `AUTOQC_ENABLE_BLOCK2=ON` and point `block2_DIR` to an
+installed native C++ Block2 shared library built for the same toolchain, scalar
+types, and MPI configuration. The DMRG-SCF result and solver remain borrowed
+for the duration of the correlation calculation. Keep its execution context
+and scratch paths live as well.
 
-Adding a future DMRG provider requires only implementing an adapter populating `ICReferenceRDM<T>` from MPS transition densities (using the exact same sign, adjoint, and packed-colex conventions), with zero changes to the Wick kernels, metric orthogonalizer, or NEVPT2/CASPT2/MRCI solvers.
+```cpp
+#include "ic/dmrg_reference.hpp"
+#include "nevpt2/nevpt2.hpp"
+
+// solver and cas are the existing DMRGSolver and its accepted MCSCFResult.
+const auto ref = autoqc::DMRGReference(solver, cas);
+const auto result = autoqc::NEVPT2(hf, ref).Run(context);
+```
+
+Pass the same kind of reference to `CASPT2` or `MRCI`. The accepted MPS
+version and the ordered orbital frame are checked before use. The projected
+reference Hamiltonian comes from the overlap and transition 1- and 2-RDMs.
+State rotations and model subsets retain the parent ensemble density.
+
+Complex SGF stores fully packed rank-`k` RDMs with shape
+$[\binom{n_A}{k}, \binom{n_A}{k}]$. Scalar SU2 retains its dense rank 1–3
+conventions and supports both existing rank-4 packed layouts. SZ rank 3/4
+is outside this interface. Canonical sorting writes packed output directly
+from the native fragments. The native Block2 stack, temporary MPSs,
+fragments and environments are separate memory costs.
+
+All ranks on the solver communicator enter each NPDM in a common order.
+One designated rank retains and contracts each canonical pair. The HDF5 FIC
+NEVPT2 path exchanges derived class data in bounded tiles. A molecular scalar
+and a no-symmetry spinor example are available as
+`examples/16_mr_dmrg.cpp` and `examples/17_mr_spinor_dmrg.cpp`. Set
+`AUTOQC_DMRG_SCRATCH` to a new directory visible to the participating ranks.
+For a multi-rank run, set `AUTOQC_DMRG_MPI=1` and use a matching MPI-enabled
+installation and rank/thread allocation.
+
+The molecular workflows have been exercised for scalar SU2 and no-symmetry
+complex SGF. For an adjacent monomial Kramers action, partner rows can be
+constructed by conjugating and refactoring the accepted MPS with every
+singular value retained. The complex sewing matrix determines whether the
+model space is eligible for Kramers pair reuse. Use the general packed path
+when the model is not closed under time reversal or its sewing is not
+monomial. Double-group Wick blocking uses the supported Abelian diagonal
+subgroup.

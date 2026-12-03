@@ -9,10 +9,14 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <optional>
 #include <span>
+#include <string_view>
 #include <utility>
 
 #include "ci/rdm.hpp"
+#include "ci/rdm_layout.hpp"
 #include "ci/relativistic.hpp"
 #include "ci/space.hpp"
 #include "ic/integrals.hpp"
@@ -27,29 +31,12 @@
 #include "utils/resources.hpp"
 #include "utils/solver.hpp"
 #include "utils/symmetry.hpp"
+#include "utils/timer.hpp"
 #include "wick/contraction.hpp"
 #include "wick/multireference.hpp"
 #include "wick/packed.hpp"
 
 namespace autoqc {
-
-// Single (bra, ket) pair of active-space 0..4 RDMs/TRDMs in exact canonical
-// convention:
-//   - Spinor (T = std::complex<double>):
-//       rdm0 = <bra | ket>
-//       rdm1[p, q] = <bra | a†_p a_q | ket>
-//       packed_k[P, Q] = <bra | a†_{p_1}..a†_{p_k} a_{q_k}..a_{q_1} | ket>
-//       in strict colexicographic order [C(n_A, k), C(n_A, k)], ZERO dense
-//       n_A^8!
-//   - Scalar (T = double):
-//       rdm0 = <bra | ket>
-//       rdm_k[p_1..p_k, q_1..q_k] = <bra | e_{p_1 q_1, ..., p_k q_k} | ket>
-//       normal-ordered unitary-group generators.
-enum class ICRDMStorageLayout : std::uint8_t {
-  kDense,
-  kPartialPacked,
-  kFullPacked
-};
 
 enum class RDMLayoutPolicy : std::uint8_t {
   kAuto,
@@ -75,47 +62,6 @@ constexpr ICRDMStorageLayout ICResolveRDMLayout(RDMLayoutPolicy policy,
                  : ICRDMStorageLayout::kFullPacked;
   }
   throw ArrayError(ArrayErrorCode::kLayout);
-}
-
-template <LapackScalar T>
-constexpr std::array<std::size_t, 5> ICRDMElements(std::size_t active,
-                                                   std::size_t max_rank,
-                                                   ICRDMStorageLayout layout) {
-  ArrayRequire(max_rank <= 4 && layout <= ICRDMStorageLayout::kFullPacked);
-  std::array<std::size_t, 5> counts{1};
-  std::size_t power = 1;
-  for (std::size_t k = 1; k <= max_rank; ++k) {
-    if constexpr (!std::same_as<T, double>) {
-      const auto c = WickCombinationCount(active, k);
-      if (layout == ICRDMStorageLayout::kFullPacked) {
-        counts[k] = ArrayMultiply(c, c);
-        continue;
-      }
-      power = ArrayMultiply(power, active);
-      counts[k] = ArrayMultiply(
-          layout == ICRDMStorageLayout::kPartialPacked ? c : power, power);
-    } else if (k == 4 && layout != ICRDMStorageLayout::kDense) {
-      const auto pairs = ArrayMultiply(active, active);
-      const auto half = WickMultisetCombinationCount(pairs, 2);
-      counts[k] = layout == ICRDMStorageLayout::kFullPacked
-                      ? WickMultisetCombinationCount(pairs, 4)
-                      : ArrayMultiply(half, half);
-    } else {
-      power = ArrayMultiply(power, active);
-      counts[k] = ArrayMultiply(power, power);
-    }
-  }
-  return counts;
-}
-
-template <LapackScalar T>
-constexpr std::size_t ICRDMPairBytes(std::size_t active, std::size_t max_rank,
-                                     ICRDMStorageLayout layout) {
-  std::size_t elements = 0;
-  for (const auto count : ICRDMElements<T>(active, max_rank, layout)) {
-    elements = ArraySizeAdd(elements, count);
-  }
-  return ArrayMultiply(elements, sizeof(T));
 }
 
 enum class ICTimeReversalPolicy : std::uint8_t {
@@ -166,6 +112,25 @@ struct ICReferenceRDM {
   Buffer<T> rdm2;
   Buffer<T> rdm3;
   Buffer<T> rdm4;
+
+  std::array<Buffer<T>*, 5> Buffers() {
+    return {&rdm0_buf, &rdm1, &rdm2, &rdm3, &rdm4};
+  }
+
+  static ICReferenceRDM Allocate(std::size_t active, std::size_t degree,
+                                 ICRDMStorageLayout layout,
+                                 Allocator allocator) {
+    ICReferenceRDM result;
+    result.n_active = active;
+    result.max_rank = degree;
+    result.layout = layout;
+    const auto counts = ICRDMElements<T>(active, degree, layout);
+    const auto buffers = result.Buffers();
+    for (std::size_t i = 0; i <= degree; ++i) {
+      *buffers[i] = AllocateSolverBuffer<T>(allocator, counts[i]);
+    }
+    return result;
+  }
 
   std::size_t PayloadBytes() const noexcept {
     return (rdm0_buf.Size() + rdm1.Size() + rdm2.Size() + rdm3.Size() +
@@ -425,6 +390,77 @@ struct ICReferenceRDM {
     }
     return max_err;
   }
+
+  // For a fixed particle number, use the highest available rank to impose
+  // exact scalar trace identities before a rank-revealing metric solve.
+  void CloseScalarParticleTraces(std::size_t electrons)
+    requires(!kSpinor)
+  {
+    const auto buffers = Buffers();
+    const IndexSpace space{.identity = 1, .extent = n_active};
+    for (auto rank = std::min(max_rank, electrons); rank >= 2; --rank) {
+      const auto upper = BindRDMLeaf<8>(rank, space);
+      auto lower = buffers[rank - 1]->Span();
+      for (std::size_t flat = 0; flat < lower.size(); ++flat) {
+        std::array<std::size_t, 8> coordinates{};
+        auto index = flat;
+        for (auto axis = 2 * rank - 1; axis-- > 0;) {
+          if (axis != rank - 1) {
+            coordinates[axis] = index % n_active;
+            index /= n_active;
+          }
+        }
+        long double sum = 0;
+        for (std::size_t p = 0; p < n_active; ++p) {
+          coordinates[rank - 1] = coordinates[2 * rank - 1] = p;
+          sum += upper.Read(std::span(coordinates).first(2 * rank));
+        }
+        const auto trace = as<double>(sum / (electrons - rank + 1));
+        const auto original = lower[flat];
+        ArrayRequire(
+            std::abs(trace - original) <=
+                1e-10 * std::max({1., std::abs(trace), std::abs(original)}),
+            ArrayErrorCode::kNumeric);
+        lower[flat] = trace;
+      }
+    }
+  }
+};
+
+struct ICNativeRDMCache {
+  std::size_t bytes = 0;
+  bool spill = false;
+  std::string_view scratch_directory{};
+};
+
+struct ICNativeRDMProfile {
+  std::size_t sweeps = 0, cache_hits = 0;
+  std::array<std::size_t, 5> native_rank_requests{};
+  std::size_t generated_payload_bytes = 0;
+  std::size_t native_fragment_peak_bytes = 0, native_fragment_bytes = 0;
+  std::size_t native_fragment_read_bytes = 0, native_fragments_read = 0;
+  std::size_t native_environment_stack_bytes = 0;
+  std::size_t local_cache_payload_bytes = 0;
+  std::uint64_t cache_read_bytes = 0, cache_written_bytes = 0;
+  double sweep_seconds = 0., sort_seconds = 0., fragment_reduce_seconds = 0.;
+  double model_rotation_seconds = 0.;
+};
+
+// An external wavefunction supplies exact transition representatives. Calls
+// run on the bound context's owning thread, including ranks without output.
+template <LapackScalar T>
+struct ICNativeRDMSource {
+  virtual ~ICNativeRDMSource() = default;
+  virtual void Check() const = 0;
+  virtual ExecutionContext& Context() const = 0;
+  virtual std::span<const T> Sewing() const = 0;
+  virtual ICNativeRDMProfile Profile() const = 0;
+  virtual void RecordModelRotation(double) const {}
+  virtual std::size_t CacheUnspentBytes() const = 0;
+  virtual std::size_t States() const = 0;
+  virtual ICReferenceRDM<T> Read(std::size_t bra, std::size_t ket,
+                                 std::size_t degree, ICRDMStorageLayout layout,
+                                 Allocator allocator, int owner) const = 0;
 };
 
 // Backend-neutral multireference state container supporting:
@@ -462,6 +498,39 @@ struct ICReference {
   double max_overlap_defect = 0.0;
   double max_href_herm_defect = 0.0;
 
+  std::shared_ptr<const ICNativeRDMSource<T>> source;
+  Buffer<T> native_coefficients;  // [physical state, native state], without
+                                  // conjugation
+  Buffer<std::uint8_t>
+      native_irreps;  // present only for audited physical labels
+
+  std::size_t CoordinateCount() const {
+    return source ? source->States() : ci_dim;
+  }
+
+  std::span<const T> Coordinates(std::size_t state) const {
+    ArrayRequire(state < n_states, ArrayErrorCode::kBounds);
+    const auto width = CoordinateCount();
+    return (source ? native_coefficients : ci_vectors)
+        .Span()
+        .subspan(state * width, width);
+  }
+
+  T StateSewing(std::size_t bra, std::size_t ket) const {
+    ArrayRequire(static_cast<bool>(source), ArrayErrorCode::kLayout);
+    const auto sewing = source->Sewing();
+    const auto a = Coordinates(bra), b = Coordinates(ket);
+    ArrayRequire(sewing.size() == ArrayMultiply(a.size(), b.size()),
+                 ArrayErrorCode::kLayout);
+    T value{};
+    for (std::size_t i = 0; i < a.size(); ++i) {
+      for (std::size_t j = 0; j < b.size(); ++j) {
+        value += ArrayConjugate(a[i] * b[j]) * sewing[i * b.size() + j];
+      }
+    }
+    return value;
+  }
+
   void SetActiveKramersAction(std::span<const std::size_t> partners,
                               std::span<const T> phases, Allocator allocator) {
     ArrayRequire(partners.size() == n_active && phases.size() == n_active,
@@ -476,7 +545,8 @@ struct ICReference {
 
   std::span<const T> StateVector(std::size_t state) const {
     ArrayRequire(state < n_states, ArrayErrorCode::kBounds);
-    return ci_vectors.Span().subspan(state * ci_dim, ci_dim);
+    ArrayRequire(!source, ArrayErrorCode::kLayout);
+    return Coordinates(state);
   }
 
   // Validate scientific & algebraic integrity of the reference states before
@@ -484,26 +554,35 @@ struct ICReference {
   void Validate(const ICMOIntegrals<T>& ints, bool require_eigenstates = false,
                 double overlap_tol = 1e-10, double residual_tol = 1e-7) const {
     ArrayRequire(converged, ArrayErrorCode::kNumeric);
-    ArrayRequire(n_states > 0 && ci_dim > 0 && n_active == ints.dims.n_active,
-                 ArrayErrorCode::kShape);
-    ArrayRequire(ci_vectors.Size() == n_states * ci_dim &&
+    ArrayRequire(
+        n_states > 0 && CoordinateCount() > 0 && n_active == ints.dims.n_active,
+        ArrayErrorCode::kShape);
+    ArrayRequire((source ? native_coefficients : ci_vectors).Size() ==
+                         ArrayMultiply(n_states, CoordinateCount()) &&
                      h_ref.Size() == n_states * n_states &&
                      cas_energies.Size() == n_states &&
                      sa_rdm1.Size() == n_active * n_active,
                  ArrayErrorCode::kShape);
-    if constexpr (kSpinor) {
-      ArrayRequire(
-          CIDeterminantSpace::Dimension(n_active, n_act_elec) == ci_dim,
-          ArrayErrorCode::kShape);
+    if (source) {
+      source->Check();
+      ArrayRequire(ci_dim == 0 && !ci_vectors.Size() &&
+                       max_overlap_defect <= overlap_tol,
+                   ArrayErrorCode::kNumeric);
     } else {
-      ArrayRequire(
-          n_act_alpha + n_act_beta == n_act_elec &&
-              CIDeterminantSpace::Dimension(n_active, n_act_alpha) *
-                      CIDeterminantSpace::Dimension(n_active, n_act_beta) ==
-                  ci_dim,
-          ArrayErrorCode::kShape);
+      if constexpr (kSpinor) {
+        ArrayRequire(
+            CIDeterminantSpace::Dimension(n_active, n_act_elec) == ci_dim,
+            ArrayErrorCode::kShape);
+      } else {
+        ArrayRequire(
+            n_act_alpha + n_act_beta == n_act_elec &&
+                CIDeterminantSpace::Dimension(n_active, n_act_alpha) *
+                        CIDeterminantSpace::Dimension(n_active, n_act_beta) ==
+                    ci_dim,
+            ArrayErrorCode::kShape);
+      }
     }
-    for (const T& v : ci_vectors.Span()) {
+    for (const T& v : (source ? native_coefficients : ci_vectors).Span()) {
       ArrayRequire(SolverFinite(v), ArrayErrorCode::kNumeric);
     }
     for (const T& v : sa_rdm1.Span()) {
@@ -521,11 +600,11 @@ struct ICReference {
     // Check exact state orthonormality <Psi_i | Psi_j> = delta_{ij}.
     double ov_err = 0.0;
     for (std::size_t i = 0; i < n_states; ++i) {
-      const auto vi = StateVector(i);
+      const auto vi = Coordinates(i);
       for (std::size_t j = i; j < n_states; ++j) {
-        const auto vj = StateVector(j);
+        const auto vj = Coordinates(j);
         T ov{};
-        for (std::size_t d = 0; d < ci_dim; ++d) {
+        for (std::size_t d = 0; d < vi.size(); ++d) {
           ov += ArrayConjugate(vi[d]) * vj[d];
         }
         const T target = (i == j) ? T{1} : T{};
@@ -558,6 +637,93 @@ struct ICReference {
     }
   }
 
+  // A single owner retains the result. Every rank follows the same list
+  // of upper-triangle native pairs, also for a dense model-space rotation.
+  ICReferenceRDM<T> CollectRDM(std::size_t bra, std::size_t ket,
+                               std::size_t degree, Allocator allocator,
+                               ExecutionContext& context,
+                               ICRDMStorageLayout layout, int owner) const {
+    context.Validate([&] {
+      ArrayRequire(source && &source->Context() == &context && owner >= 0 &&
+                       owner < context.Size() && bra < n_states &&
+                       ket < n_states && degree <= 4,
+                   ArrayErrorCode::kLayout);
+      source->Check();
+    });
+    context.MatchWords(std::array<std::uint64_t, 5>{
+        bra, ket, degree, as<std::uint64_t>(layout), as<std::uint64_t>(owner)});
+    const auto b = Coordinates(bra), k = Coordinates(ket);
+    // Rotations can change the set of native pairs entered collectively.
+    if (context.Size() > 1) {
+      BasisHash hash;
+      for (const auto coordinates : {b, k}) {
+        for (T v : coordinates) {
+          hash.Word(std::bit_cast<std::uint64_t>(std::real(v)));
+          if constexpr (kSpinor) {
+            hash.Word(std::bit_cast<std::uint64_t>(std::imag(v)));
+          }
+        }
+      }
+      const auto digest = hash.Finish();
+      std::array<std::uint64_t, 4> words =
+          std::bit_cast<std::array<std::uint64_t, 4>>(digest);
+      context.MatchWords(words);
+    }
+    ICReferenceRDM<T> result;
+    bool initialized = false;
+    double rotation_seconds = 0.;
+    const auto accumulate = [&](ICReferenceRDM<T>&& term, T weight) {
+      if (!initialized) {
+        result = std::move(term);
+        initialized = true;
+        if (weight != T{1}) {
+          for (auto* dst : result.Buffers()) {
+            for (auto& x : dst->Span()) {
+              x *= weight;
+            }
+          }
+        }
+      } else {
+        const auto in = term.Buffers();
+        const auto out = result.Buffers();
+        for (std::size_t i = 0; i <= degree; ++i) {
+          for (std::size_t j = 0; j < out[i]->Size(); ++j) {
+            out[i]->Data()[j] += weight * in[i]->Data()[j];
+          }
+        }
+      }
+      result.rdm0 = result.rdm0_buf.Data()[0];
+    };
+    for (std::size_t a = 0; a < b.size(); ++a) {
+      for (std::size_t j = a; j < k.size(); ++j) {
+        const T forward = ArrayConjugate(b[a]) * k[j];
+        const T reverse = a == j ? T{} : ArrayConjugate(b[j]) * k[a];
+        if (forward == T{} && reverse == T{}) {
+          continue;
+        }
+        auto term = source->Read(a, j, degree, layout, allocator, owner);
+        context.Validate([&] {
+          if (context.Rank() == owner) {
+            const Timer<> timer;
+            if (reverse != T{}) {
+              accumulate(term.MakeAdjoint(allocator), reverse);
+            }
+            if (forward != T{}) {
+              accumulate(std::move(term), forward);
+            }
+            rotation_seconds += timer.Elapsed().wall;
+          }
+        });
+      }
+    }
+    context.Require(context.Rank() != owner || initialized,
+                    ArrayErrorCode::kNumeric);
+    if (context.Rank() == owner) {
+      source->RecordModelRotation(rotation_seconds);
+    }
+    return result;
+  }
+
   // Exact active-space 0..max_rank RDM/TRDM for (bra, ket) using AutoQC's
   // native spinor packed colex or scalar canonical determinant routines.
   ICReferenceRDM<T> ComputeRDM(
@@ -567,6 +733,26 @@ struct ICReference {
                                           : ICRDMStorageLayout::kDense,
       const ICSymmetryInfo* sym = nullptr,
       std::span<const std::uint8_t> active_irreps = {}) const {
+    if (source) {
+      ArrayRequire(context, ArrayErrorCode::kThread);
+      auto result =
+          CollectRDM(bra, ket, max_rank, allocator, *context, layout, 0);
+      if (context->Size() > 1) {
+        context->Validate([&] {
+          if (context->Rank() != 0) {
+            result = ICReferenceRDM<T>::Allocate(n_active, max_rank, layout,
+                                                 allocator);
+          }
+        });
+        for (auto* buf : result.Buffers()) {
+          if (buf->Size()) {
+            context->Broadcast(buf->Span(), 0);
+          }
+        }
+        result.rdm0 = result.rdm0_buf.Data()[0];
+      }
+      return result;
+    }
     ArrayRequire(bra < n_states && ket < n_states && max_rank <= 4,
                  ArrayErrorCode::kBounds);
     const auto counts = ICRDMElements<T>(n_active, max_rank, layout);
@@ -862,6 +1048,11 @@ struct ICReference {
     for (std::size_t b = 0; b < n_states; ++b) {
       for (std::size_t a = b; a < n_states; ++a) {
         const auto rdm = ComputeRDM(b, a, 2, allocator, context);
+        if (source) {
+          ArrayRequire(rdm.MaxPartialTraceError(n_act_elec) <=
+                           1e-10 * std::max(1., as<double>(n_act_elec)),
+                       ArrayErrorCode::kNumeric);
+        }
         max_overlap_defect = std::max(
             max_overlap_defect, std::abs(rdm.rdm0 - (b == a ? T{1} : T{})));
         T val = T(ints.e_closed) * rdm.rdm0;
@@ -930,6 +1121,31 @@ struct ICReference {
     const auto& sym = ints.symmetry;
     if (!sym.IsNontrivial() || sym.mo_irreps.Size() != ints.dims.Total() ||
         n_active == 0 || n_states == 0) {
+      return;
+    }
+    if (source) {
+      if (native_irreps.Size() != source->States()) {
+        return;
+      }
+      for (std::size_t i = 0; i < n_states; ++i) {
+        std::optional<std::uint8_t> sector;
+        const auto c = Coordinates(i);
+        for (std::size_t j = 0; j < c.size(); ++j) {
+          if (c[j] == T{}) {
+            continue;
+          }
+          const auto g = native_irreps.Data()[j];
+          if (sector && *sector != g) {
+            return;
+          }
+          sector = g;
+        }
+        if (!sector) {
+          return;
+        }
+        state_irreps.Data()[i] = *sector;
+      }
+      has_state_symmetry = true;
       return;
     }
     const auto act_ir = sym.ActiveIrreps(ints.dims);
@@ -1041,6 +1257,18 @@ struct ICReference {
     has_state_symmetry = all_pure;
   }
 
+  void AllocateCoordinatesLike(ICReference& out, Allocator allocator) const {
+    out.source = source;
+    out.ci_dim = ci_dim;
+    auto& coords = source ? out.native_coefficients : out.ci_vectors;
+    coords = AllocateSolverBuffer<T>(
+        allocator, ArrayMultiply(out.n_states, CoordinateCount()));
+    if (native_irreps.Size()) {
+      out.native_irreps =
+          AllocateSolverBuffer<std::uint8_t>(allocator, native_irreps.Size());
+      std::ranges::copy(native_irreps.Span(), out.native_irreps.Data());
+    }
+  }
   // Create a unitarily rotated reference |Psi'_J> = sum_I |Psi_I> U[I, J]
   // while preserving the physical SA ensemble density D_SA unchanged even for
   // unequal SA weights (transforming W' = U† W U covariantly).
@@ -1102,14 +1330,16 @@ struct ICReference {
         u_rot.Adjoint(), NDArray<const T, 2>(wu.Span(), {n_states, n_states}),
         NDArray<T, 2>(out.sa_weight_matrix.Span(), {n_states, n_states}));
 
-    out.ci_vectors = AllocateSolverBuffer<T>(allocator, n_states * ci_dim);
-    std::fill(out.ci_vectors.Span().begin(), out.ci_vectors.Span().end(), T{});
+    AllocateCoordinatesLike(out, allocator);
+    const auto width = CoordinateCount();
+    auto& coords = source ? out.native_coefficients : out.ci_vectors;
+    std::fill(coords.Span().begin(), coords.Span().end(), T{});
     for (std::size_t j = 0; j < n_states; ++j) {
-      auto dst = out.ci_vectors.Span().subspan(j * ci_dim, ci_dim);
+      auto dst = coords.Span().subspan(j * width, width);
       for (std::size_t i = 0; i < n_states; ++i) {
         const T c = u_rot.At({i, j});
-        const auto src = StateVector(i);
-        for (std::size_t d = 0; d < ci_dim; ++d) {
+        const auto src = Coordinates(i);
+        for (std::size_t d = 0; d < width; ++d) {
           dst[d] += c * src[d];
         }
       }
@@ -1119,7 +1349,24 @@ struct ICReference {
       out.SetActiveKramersAction(active_kramers_partners.Span(),
                                  active_kramers_phases.Span(), allocator);
     }
-    out.PopulateReferenceHamiltonian(ints, allocator, context);
+    if (source) {
+      source->Check();
+      const std::array shape{n_states, n_states};
+      out.h_ref = AllocateSolverBuffer<T>(allocator, ArrayProduct(shape));
+      const NDArray<T, 2> projected(out.h_ref.Span(), shape);
+      const NDArray<T, 2> work(wu.Span(), shape);
+      MatmulInto(NDArray<const T, 2>(h_ref.Span(), shape), u_rot, work);
+      MatmulInto(u_rot.Adjoint(), work.AsConst(), projected);
+      out.cas_energies = AllocateSolverBuffer<double>(allocator, n_states);
+      for (std::size_t i = 0; i < n_states; ++i) {
+        out.cas_energies.Data()[i] = std::real(projected.At({i, i}));
+      }
+      out.max_overlap_defect = max_overlap_defect;
+      out.max_href_herm_defect = max_href_herm_defect;
+      out.InferStateSymmetry(ints, allocator);
+    } else {
+      out.PopulateReferenceHamiltonian(ints, allocator, context);
+    }
     return out;
   }
 
@@ -1148,7 +1395,9 @@ struct ICReference {
     out.sa_weights = AllocateSolverBuffer<double>(allocator, out.n_states);
     out.model_root_ids =
         AllocateSolverBuffer<std::size_t>(allocator, out.n_states);
-    out.ci_vectors = AllocateSolverBuffer<T>(allocator, out.n_states * ci_dim);
+    AllocateCoordinatesLike(out, allocator);
+    const auto width = CoordinateCount();
+    auto& coords = source ? out.native_coefficients : out.ci_vectors;
     double wsum = 0.0;
     for (std::size_t i = 0; i < out.n_states; ++i) {
       const auto s = selected_states[i];
@@ -1156,19 +1405,50 @@ struct ICReference {
           (model_root_ids.Size() == n_states) ? model_root_ids.Span()[s] : s;
       out.sa_weights.Span()[i] = sa_weights.Span()[s];
       wsum += sa_weights.Span()[s];
-      const auto src = StateVector(s);
-      auto dst = out.ci_vectors.Span().subspan(i * ci_dim, ci_dim);
+      const auto src = Coordinates(s);
+      auto dst = coords.Span().subspan(i * width, width);
       std::ranges::copy(src, dst.begin());
     }
     for (auto& w : out.sa_weights.Span()) {
       w = (wsum > 0.0) ? (w / wsum) : (1.0 / as<double>(out.n_states));
+    }
+    if (source) {
+      out.sa_rdm1 = AllocateSolverBuffer<T>(allocator, sa_rdm1.Size());
+      std::ranges::copy(sa_rdm1.Span(), out.sa_rdm1.Data());
+      out.has_immutable_sa_rdm1 = true;
+      out.sa_weight_matrix = AllocateSolverBuffer<T>(
+          allocator, ArrayMultiply(out.n_states, out.n_states));
+      for (std::size_t i = 0; i < out.n_states; ++i) {
+        for (std::size_t j = 0; j < out.n_states; ++j) {
+          out.sa_weight_matrix.Data()[i * out.n_states + j] =
+              sa_weight_matrix
+                  .Data()[selected_states[i] * n_states + selected_states[j]];
+        }
+      }
     }
     if (has_active_kramers && active_kramers_partners.Size() == n_active &&
         active_kramers_phases.Size() == n_active) {
       out.SetActiveKramersAction(active_kramers_partners.Span(),
                                  active_kramers_phases.Span(), allocator);
     }
-    out.PopulateReferenceHamiltonian(ints, allocator, context);
+    if (source) {
+      source->Check();
+      out.h_ref = AllocateSolverBuffer<T>(
+          allocator, ArrayMultiply(out.n_states, out.n_states));
+      out.cas_energies = AllocateSolverBuffer<double>(allocator, out.n_states);
+      for (std::size_t i = 0; i < out.n_states; ++i) {
+        for (std::size_t j = 0; j < out.n_states; ++j) {
+          out.h_ref.Data()[i * out.n_states + j] =
+              h_ref.Data()[selected_states[i] * n_states + selected_states[j]];
+        }
+        out.cas_energies.Data()[i] = cas_energies.Data()[selected_states[i]];
+      }
+      out.max_overlap_defect = max_overlap_defect;
+      out.max_href_herm_defect = max_href_herm_defect;
+      out.InferStateSymmetry(ints, allocator);
+    } else {
+      out.PopulateReferenceHamiltonian(ints, allocator, context);
+    }
     return out;
   }
 
@@ -1310,12 +1590,50 @@ struct ICReference {
   }
 };
 
-// Transform a spinor kFullPacked 0..transform_rank RDM/TRDM from (I, J) to its
-// Kramers partner pair (bar_I, bar_J) via the generic WickSemilinearTransform
-// packed primitive (zero dense rank-8 materialization):
-//   Gamma^{bar_I bar_J}_{P; Q} =
-//     eta_I * conj(eta_J) * conj(kappa_P) * kappa_Q * conj(Gamma^{I J}_{bar_P;
-//     bar_Q}).
+// Optional native reference factory for the same molecular method entry points.
+template <std::size_t targets, LapackScalar T>
+struct ICMCSCFReference {
+  const MCSCFResult<targets, T>& result;
+  ExecutionContext* bound_context = nullptr;
+  void* solver = nullptr;
+  std::weak_ptr<const void> lifetime{};
+  using Factory = ICReference<T> (*)(const ICMCSCFReference&,
+                                     const ICMOIntegrals<T>&, Allocator,
+                                     ExecutionContext&, ICNativeRDMCache);
+  Factory factory = nullptr;
+
+  auto ReserveNative(ExecutionContext& context) const {
+    using Reservation = decltype(result.reference.Molecule()
+                                     .ResourceOwner()
+                                     ->ReserveExternalBytes(0));
+    std::optional<Reservation> reservation;
+    if (factory) {
+      context.Validate([&] {
+        ArrayRequire(!lifetime.expired() &&
+                         (!bound_context || bound_context == &context),
+                     ArrayErrorCode::kLayout);
+        reservation.emplace(
+            result.reference.Molecule().ResourceOwner()->ReserveExternalBytes(
+                result.native_reservation_bytes));
+      });
+    }
+    return reservation;
+  }
+
+  ICReference<T> Prepare(const ICMOIntegrals<T>& ints, Allocator allocator,
+                         ExecutionContext& context,
+                         ICNativeRDMCache cache = {}) const {
+    if (factory) {
+      context.Require(
+          !lifetime.expired() && (!bound_context || bound_context == &context),
+          ArrayErrorCode::kLayout);
+      return factory(*this, ints, allocator, context, cache);
+    }
+    return ICReference<T>::FromMCSCF(result, ints, allocator, &context);
+  }
+};
+
+// Transform the packed transition to its Kramers partner pair.
 template <LapackScalar T>
 ICReferenceRDM<T> ICTransformRDMTimeReversal(
     const ICReferenceRDM<T>& src, std::span<const std::size_t> partners,
@@ -1495,90 +1813,122 @@ ICTimeReversalAudit<T> ICAuditTimeReversal(const ICMOIntegrals<T>& ints,
 
     // (c) & (d) Audit exact determinant-space CI state monomial sewing and
     // model-space closure: Theta |Psi_I> == eta_I |Psi_{bar_I}>.
-    const CIDeterminantSpace sp(na, ref.n_act_elec, allocator, kMaxAllocation);
-    if (sp.Dimension() != ref.ci_dim) {
-      return audit;
-    }
-    const auto ci_dim = ref.ci_dim;
-    const auto words = CIDeterminantSpace::Words(na);
-    auto det_dst = AllocateSolverBuffer<std::size_t>(allocator, ci_dim);
-    auto det_ph = AllocateSolverBuffer<T>(allocator, ci_dim);
-    auto bits_a =
-        AllocateSolverBuffer<CIDeterminantSpace::Word>(allocator, words);
-    auto bits_b =
-        AllocateSolverBuffer<CIDeterminantSpace::Word>(allocator, words);
-    for (std::size_t d = 0; d < ci_dim; ++d) {
-      sp.UnrankInto(d, bits_a.Span());
-      std::ranges::fill(bits_b.Span(), CIDeterminantSpace::Word{0});
-      int order = 1;
-      T ph{1};
-      for (std::size_t w = 0; w < words; ++w) {
-        for (auto bits = bits_a.Span()[w]; bits; bits &= bits - 1) {
-          const auto p =
-              w * CIDeterminantSpace::kWordBits + std::countr_zero(bits);
-          const auto q = partners[p];
-          ph *= kappa[p];
-          if (order * CIDeterminantSpace::Phase(bits_b.Span(), q) < 0) {
-            ph = -ph;
-          }
-          order = -order;
-          CIDeterminantSpace::Toggle(bits_b.Span(), q);
-        }
-      }
-      det_dst.Data()[d] = sp.RankOccupation(bits_b.Span());
-      det_ph.Data()[d] = ph;
-    }
-
     audit.state_partner = AllocateSolverBuffer<std::size_t>(allocator, n_m);
     audit.state_phase = AllocateSolverBuffer<T>(allocator, n_m);
-    auto phi = AllocateSolverBuffer<T>(allocator, ci_dim);
     bool sew_ok = true;
-    double max_sew_err = 0.0;
-    for (std::size_t i = 0; i < n_m; ++i) {
-      const auto psi_i = ref.StateVector(i);
-      std::ranges::fill(phi.Span(), T{});
-      for (std::size_t d = 0; d < ci_dim; ++d) {
-        const T c = psi_i[d];
-        if (c != T{}) {
-          phi.Data()[det_dst.Data()[d]] += det_ph.Data()[d] * ArrayConjugate(c);
-        }
+    double max_sew_err = 0.;
+    if (ref.source) {
+      if (ref.source->Sewing().empty()) {
+        return audit;
       }
-      std::size_t best_j = n_m;
-      double best_abs = -1.0;
-      T best_ov{};
-      for (std::size_t j = 0; j < n_m; ++j) {
-        const auto psi_j = ref.StateVector(j);
-        T ov{};
+      for (std::size_t i = 0; i < n_m; ++i) {
+        std::size_t best = n_m;
+        T phase{};
+        double other = 0.;
+        for (std::size_t j = 0; j < n_m; ++j) {
+          const T value = ref.StateSewing(j, i);
+          if (std::abs(value) > std::abs(phase)) {
+            other = std::max(other, std::abs(phase));
+            phase = value;
+            best = j;
+          } else {
+            other = std::max(other, std::abs(value));
+          }
+        }
+        const double magnitude = std::abs(phase);
+        const double defect = std::max(other, std::abs(1. - magnitude));
+        max_sew_err = std::max(max_sew_err, defect);
+        if (best == n_m || defect > tol) {
+          sew_ok = false;
+          break;
+        }
+        audit.state_partner.Data()[i] = best;
+        audit.state_phase.Data()[i] = phase / T(magnitude);
+      }
+    } else {
+      const CIDeterminantSpace sp(na, ref.n_act_elec, allocator,
+                                  kMaxAllocation);
+      if (sp.Dimension() != ref.ci_dim) {
+        return audit;
+      }
+      const auto ci_dim = ref.ci_dim;
+      const auto words = CIDeterminantSpace::Words(na);
+      auto det_dst = AllocateSolverBuffer<std::size_t>(allocator, ci_dim);
+      auto det_ph = AllocateSolverBuffer<T>(allocator, ci_dim);
+      auto bits_a =
+          AllocateSolverBuffer<CIDeterminantSpace::Word>(allocator, words);
+      auto bits_b =
+          AllocateSolverBuffer<CIDeterminantSpace::Word>(allocator, words);
+      for (std::size_t d = 0; d < ci_dim; ++d) {
+        sp.UnrankInto(d, bits_a.Span());
+        std::ranges::fill(bits_b.Span(), CIDeterminantSpace::Word{0});
+        int order = 1;
+        T ph{1};
+        for (std::size_t w = 0; w < words; ++w) {
+          for (auto bits = bits_a.Span()[w]; bits; bits &= bits - 1) {
+            const auto p =
+                w * CIDeterminantSpace::kWordBits + std::countr_zero(bits);
+            const auto q = partners[p];
+            ph *= kappa[p];
+            if (order * CIDeterminantSpace::Phase(bits_b.Span(), q) < 0) {
+              ph = -ph;
+            }
+            order = -order;
+            CIDeterminantSpace::Toggle(bits_b.Span(), q);
+          }
+        }
+        det_dst.Data()[d] = sp.RankOccupation(bits_b.Span());
+        det_ph.Data()[d] = ph;
+      }
+
+      auto phi = AllocateSolverBuffer<T>(allocator, ci_dim);
+      for (std::size_t i = 0; i < n_m; ++i) {
+        const auto psi_i = ref.StateVector(i);
+        std::ranges::fill(phi.Span(), T{});
         for (std::size_t d = 0; d < ci_dim; ++d) {
-          ov += ArrayConjugate(psi_j[d]) * phi.Data()[d];
+          const T c = psi_i[d];
+          if (c != T{}) {
+            phi.Data()[det_dst.Data()[d]] +=
+                det_ph.Data()[d] * ArrayConjugate(c);
+          }
         }
-        const double mag = std::abs(ov);
-        if (mag > best_abs) {
-          best_abs = mag;
-          best_ov = ov;
-          best_j = j;
+        std::size_t best_j = n_m;
+        double best_abs = -1.0;
+        T best_ov{};
+        for (std::size_t j = 0; j < n_m; ++j) {
+          const auto psi_j = ref.StateVector(j);
+          T ov{};
+          for (std::size_t d = 0; d < ci_dim; ++d) {
+            ov += ArrayConjugate(psi_j[d]) * phi.Data()[d];
+          }
+          const double mag = std::abs(ov);
+          if (mag > best_abs) {
+            best_abs = mag;
+            best_ov = ov;
+            best_j = j;
+          }
         }
+        if (best_j >= n_m || best_abs < 1.0 - tol) {
+          max_sew_err = std::max(max_sew_err, 1.0 - std::max(0.0, best_abs));
+          sew_ok = false;
+          break;
+        }
+        const T eta = best_ov / T(best_abs);
+        const auto psi_j = ref.StateVector(best_j);
+        double res2 = 0.0;
+        for (std::size_t d = 0; d < ci_dim; ++d) {
+          const T diff = phi.Data()[d] - eta * psi_j[d];
+          res2 += std::norm(diff);
+        }
+        const double res = std::sqrt(res2);
+        max_sew_err = std::max(max_sew_err, res);
+        if (res > tol) {
+          sew_ok = false;
+          break;
+        }
+        audit.state_partner.Data()[i] = best_j;
+        audit.state_phase.Data()[i] = eta;
       }
-      if (best_j >= n_m || best_abs < 1.0 - tol) {
-        max_sew_err = std::max(max_sew_err, 1.0 - std::max(0.0, best_abs));
-        sew_ok = false;
-        break;
-      }
-      const T eta = best_ov / T(best_abs);
-      const auto psi_j = ref.StateVector(best_j);
-      double res2 = 0.0;
-      for (std::size_t d = 0; d < ci_dim; ++d) {
-        const T diff = phi.Data()[d] - eta * psi_j[d];
-        res2 += std::norm(diff);
-      }
-      const double res = std::sqrt(res2);
-      max_sew_err = std::max(max_sew_err, res);
-      if (res > tol) {
-        sew_ok = false;
-        break;
-      }
-      audit.state_partner.Data()[i] = best_j;
-      audit.state_phase.Data()[i] = eta;
     }
     if (sew_ok) {
       const double expected_sq = (ref.n_act_elec % 2 == 1) ? -1.0 : 1.0;

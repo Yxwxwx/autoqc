@@ -128,6 +128,7 @@ struct MCSCFResult {
   std::size_t fixed_ci_microsteps = 0, fixed_ci_restarts = 0;
   std::size_t active_electrons = 0;
   std::uint64_t native_mps_version = 0;
+  BasisDigest native_mps_frame{};
   MCSCFActiveBackend active_backend = MCSCFActiveBackend::kSTP;
   GtoBackend integral_backend = kGtoBackend;
   double light_speed = 0.;
@@ -145,6 +146,33 @@ struct MCSCFResult {
   }
   NDArray<const T, 2> Coefficients() const&& = delete;
 };
+
+// Bind accepted MPS data to the ordered active and closed orbital frame.
+template <std::size_t targets, LapackScalar T>
+BasisDigest MCSCFMPSFrameIdentity(const MCSCFResult<targets, T>& result) {
+  BasisHash hash;
+  const auto c = result.Coefficients();
+  hash.Word(result.active_electrons);
+  hash.Word(result.closed);
+  hash.Word(result.frozen);
+  hash.Word(result.occupied.Size());
+  for (auto byte : result.reference.Frame().identity) {
+    hash.Byte(byte);
+  }
+  hash.Word(c.shape()[0]);
+  hash.Word(c.shape()[1]);
+  for (const auto orbital : result.occupied.Span()) {
+    hash.Word(orbital);
+    for (std::size_t ao = 0; ao < c.shape()[0]; ++ao) {
+      const T coefficient = c.At({ao, orbital});
+      hash.Word(std::bit_cast<std::uint64_t>(std::real(coefficient)));
+      if constexpr (!std::same_as<T, double>) {
+        hash.Word(std::bit_cast<std::uint64_t>(std::imag(coefficient)));
+      }
+    }
+  }
+  return hash.Finish();
+}
 
 template <class HF>
 concept MCSCFSpinorReference =
@@ -719,6 +747,11 @@ class MCSCF {
                   CIProjectSpatialPointGroup<Group>(
                       one(0), two(1), labels.Span().subspan(closed_count));
                 }
+              });
+            } else {
+              ci_context.Validate([&] {
+                CIProjectNativeMatrix(one(0));
+                MCSCFProjectSpinorERI(two(1));
               });
             }
             FillInto(one(2), T{});
@@ -3373,6 +3406,7 @@ class MCSCF {
         light_speed);
     if constexpr (kDMRG) {
       result.native_mps_version = dmrg_->CaptureAcceptedMPSVersion();
+      result.native_mps_frame = MCSCFMPSFrameIdentity(result);
     }
 #if defined(AUTOQC_USE_HDF5)
     if (save_checkpoint) {

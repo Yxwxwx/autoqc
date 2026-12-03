@@ -631,6 +631,12 @@ These indices address native MPS rows. To obtain a parent-irrep or
 Kramers property, contract the required native rows with the corresponding
 symmetry transformation.
 
+For exact RDM-based correlation, construct
+`DMRGReference(solver, result)` with the accepted DMRG-SCF result and
+keep the solver, result, context and MPS files live. See
+[Native DMRG references](icmr.md#5-native-dmrg-references) for supported layouts,
+MPI behavior and molecular examples.
+
 DMRG keeps the active site order fixed and excludes active–active rotations
 and natural-orbital canonicalization. WMK re-solves the MPS with exact
 occupied-space integrals in its inactive–active phase. When rotations

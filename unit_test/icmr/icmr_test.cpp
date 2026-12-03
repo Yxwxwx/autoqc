@@ -104,7 +104,7 @@ TEST(ICMRKernels, TransitionAdjointsPreserveEveryExactLayout) {
     for (const auto layout :
          {ICRDMStorageLayout::kDense, ICRDMStorageLayout::kPartialPacked,
           ICRDMStorageLayout::kFullPacked}) {
-      const auto rdm = ref.ComputeRDM(0, 1, 4, allocator, nullptr, layout);
+      auto rdm = ref.ComputeRDM(0, 1, 4, allocator, nullptr, layout);
       EXPECT_EQ(rdm.PayloadBytes(), ICRDMPairBytes<T>(active, 4, layout));
       EXPECT_LT(rdm.MaxPartialTraceError(4), 1e-10);
       const auto reverse = rdm.MakeAdjoint(allocator);
@@ -121,6 +121,23 @@ TEST(ICMRKernels, TransitionAdjointsPreserveEveryExactLayout) {
           error = std::max(error, std::abs(x[i] - y[i]));
         }
         EXPECT_LT(error, 1e-10);
+      }
+      if constexpr (std::same_as<T, double>) {
+        const auto lower = ref.ComputeRDM(0, 1, 3, allocator);
+        rdm.rdm1.Data()[0] += 2e-12;
+        rdm.CloseScalarParticleTraces(4);
+        for (const auto member :
+             {&ICReferenceRDM<T>::rdm1, &ICReferenceRDM<T>::rdm2,
+              &ICReferenceRDM<T>::rdm3}) {
+          const auto x = (rdm.*member).Span();
+          const auto y = (lower.*member).Span();
+          ASSERT_EQ(x.size(), y.size());
+          for (auto i = 0UZ; i < x.size(); ++i) {
+            EXPECT_NEAR(x[i], y[i], 1e-13);
+          }
+        }
+        rdm.rdm3.Data()[0] += 1e-5;
+        EXPECT_THROW(rdm.CloseScalarParticleTraces(4), ArrayError);
       }
       for (std::size_t k = 0; k <= 4; ++k) {
         const IndexSpace space{.identity = 1, .extent = active};

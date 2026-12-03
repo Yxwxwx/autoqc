@@ -2215,74 +2215,71 @@ TEST(MCSCF, ScalarOrbitalChartsCommuteWithCartesianSignFlips) {
   constexpr std::array operations{0x01U, 0x81U, 0x09U, 0x11U,
                                   0x99U, 0x0fU, 0x69U, 0xffU};
   for (auto group_id = 0UZ; group_id < operations.size(); ++group_id) {
-    SCFVisitPointGroup(
-        as<PointGroup>(group_id), [&]<PointGroup group>() {
-          using Group = PointGroupTable<group>;
-          const auto allowed = operations[group_id];
-          const auto invariant = [&](std::size_t p, std::size_t q) {
-            for (auto mask = 0UZ; mask < 8; ++mask) {
-              if ((allowed & (1U << mask)) &&
-                  std::popcount((p ^ q) & mask) % 2) {
-                return false;
+    SCFVisitPointGroup(as<PointGroup>(group_id), [&]<PointGroup group>() {
+      using Group = PointGroupTable<group>;
+      const auto allowed = operations[group_id];
+      const auto invariant = [&](std::size_t p, std::size_t q) {
+        for (auto mask = 0UZ; mask < 8; ++mask) {
+          if ((allowed & (1U << mask)) && std::popcount((p ^ q) & mask) % 2) {
+            return false;
+          }
+        }
+        return true;
+      };
+      const auto definition = SCFPointGroupPackDefinition(group, {});
+      const SCFResult<double> reference(
+          mol, 1, frame, {},
+          [&](auto&, auto, auto, auto, auto words) {
+            words[std::to_underlying(SCFPointGroupWord::kRank)] = n;
+            auto labels = words.subspan(SCFPointGroupStorage::kHeaderWords);
+            for (auto p = 0UZ; p < n; ++p) {
+              labels[p] = 0;
+              for (auto g = 0UZ; g < Group::kRank; ++g) {
+                labels[p] |=
+                    std::uint64_t(std::popcount(p & Group::kGeneratorMasks[g]) %
+                                  2)
+                    << g;
               }
             }
-            return true;
-          };
-          const auto definition = SCFPointGroupPackDefinition(group, {});
-          const SCFResult<double> reference(
-              mol, 1, frame, {},
-              [&](auto&, auto, auto, auto, auto words) {
-                words[std::to_underlying(SCFPointGroupWord::kRank)] = n;
-                auto labels = words.subspan(SCFPointGroupStorage::kHeaderWords);
-                for (auto p = 0UZ; p < n; ++p) {
-                  labels[p] = 0;
-                  for (auto g = 0UZ; g < Group::kRank; ++g) {
-                    labels[p] |=
-                        std::uint64_t(
-                            std::popcount(p & Group::kGeneratorMasks[g]) % 2)
-                        << g;
-                  }
+            SCFReport report{};
+            report.rank = n;
+            report.point_group = {.active = true,
+                                  .group = group,
+                                  .convention = Group::kConvention};
+            return report;
+          },
+          definition);
+      const auto span = std::span(columns);
+      WithMCSCFOrbitalChart<SymmetrySpec<Group>>(
+          reference, {span.subspan(16, 8), span.subspan(8, 8), span.first(8)},
+          mol.GetAllocator(), mol.MaxMemoryBytes(),
+          [&](const auto& chart, auto) {
+            ASSERT_EQ(chart.Coordinates(), 192UZ / std::popcount(allowed));
+            std::array<bool, n * n> seen{};
+            for (const auto& [i, j] : chart.Pairs()) {
+              const auto [p, q] = std::minmax(i, j);
+              ASSERT_LT(q, n);
+              EXPECT_GE(p, 8UZ);
+              EXPECT_NE(p / 8, q / 8);
+              EXPECT_TRUE(invariant(p, q));
+              EXPECT_FALSE(std::exchange(seen[p * n + q], true));
+            }
+            std::array<double, 192> angles;
+            angles.fill(.041);
+            const auto count = chart.Coordinates();
+            chart.RotateInto(identity.AsConst(),
+                             NDArray<const double, 1>(
+                                 std::span(angles).first(count), {count}),
+                             rotation);
+            for (auto p = 0UZ; p < n; ++p) {
+              for (auto q = 0UZ; q < n; ++q) {
+                if (p < 8 || q < 8 || !invariant(p, q)) {
+                  EXPECT_EQ(rotation.At({p, q}), double(p == q));
                 }
-                SCFReport report{};
-                report.rank = n;
-                report.point_group = {.active = true,
-                                      .group = group,
-                                      .convention = Group::kConvention};
-                return report;
-              },
-              definition);
-          const auto span = std::span(columns);
-          WithMCSCFOrbitalChart<SymmetrySpec<Group>>(
-              reference,
-              {span.subspan(16, 8), span.subspan(8, 8), span.first(8)},
-              mol.GetAllocator(), mol.MaxMemoryBytes(),
-              [&](const auto& chart, auto) {
-                ASSERT_EQ(chart.Coordinates(), 192UZ / std::popcount(allowed));
-                std::array<bool, n * n> seen{};
-                for (const auto& [i, j] : chart.Pairs()) {
-                  const auto [p, q] = std::minmax(i, j);
-                  ASSERT_LT(q, n);
-                  EXPECT_GE(p, 8UZ);
-                  EXPECT_NE(p / 8, q / 8);
-                  EXPECT_TRUE(invariant(p, q));
-                  EXPECT_FALSE(std::exchange(seen[p * n + q], true));
-                }
-                std::array<double, 192> angles;
-                angles.fill(.041);
-                const auto count = chart.Coordinates();
-                chart.RotateInto(identity.AsConst(),
-                                 NDArray<const double, 1>(
-                                     std::span(angles).first(count), {count}),
-                                 rotation);
-                for (auto p = 0UZ; p < n; ++p) {
-                  for (auto q = 0UZ; q < n; ++q) {
-                    if (p < 8 || q < 8 || !invariant(p, q)) {
-                      EXPECT_EQ(rotation.At({p, q}), double(p == q));
-                    }
-                  }
-                }
-              });
-        });
+              }
+            }
+          });
+    });
   }
 }
 
@@ -2306,6 +2303,26 @@ TEST(MCSCF, RealActiveERIKeepsChemistsSymmetry) {
   EXPECT_EQ(values, within_tolerance);
   g.At({1, 0, 1, 1}) += 1e-8;
   EXPECT_THROW(MCSCFProjectRealERI(g), ArrayError);
+}
+
+TEST(MCSCF, SpinorActiveERIProjectsValidatedRoundoff) {
+  using T = std::complex<double>;
+  std::array<T, 16> values{};
+  const NDArray<T, 4> g(values, {2, 2, 2, 2});
+  const T v{.1, -.2};
+  g.At({0, 0, 0, 1}) = v;
+  g.At({0, 1, 0, 0}) = v + T{0., 2e-13};
+  g.At({0, 0, 1, 0}) = g.At({1, 0, 0, 0}) = std::conj(v);
+  g.At({1, 1, 1, 1}) = T{.3, 1e-13};
+  MCSCFProjectSpinorERI(g);
+  const auto q = g.At({0, 0, 0, 1});
+  EXPECT_LT(std::abs(q - (v + T{0., 5e-14})), 1e-16);
+  EXPECT_EQ(g.At({0, 1, 0, 0}), q);
+  EXPECT_EQ(g.At({0, 0, 1, 0}), std::conj(q));
+  EXPECT_EQ(g.At({1, 0, 0, 0}), std::conj(q));
+  EXPECT_EQ(g.At({1, 1, 1, 1}), T{.3});
+  g.At({1, 0, 0, 0}) += 1e-8;
+  EXPECT_THROW(MCSCFProjectSpinorERI(g), ArrayError);
 }
 
 TEST(MCSCF, SinglesPullbackUsesRealKramersTangent) {

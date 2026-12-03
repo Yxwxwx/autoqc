@@ -1804,6 +1804,7 @@ struct ICPrepareFlags {
   bool use_symmetry_blocking = true;
   // Audited relativistic Kramers / time-reversal covariance policy.
   ICTimeReversalPolicy time_reversal = ICTimeReversalPolicy::kAuto;
+  bool close_scalar_particle_traces = false;
 };
 
 // Estimate one spinor pair worker's rank-six active intermediates.
@@ -2290,12 +2291,20 @@ ICPreparedBundle<T> ICPrepareBundle(
     }
     std::pmr::vector<std::pair<std::size_t, std::size_t>> local_pairs(&pmr);
     local_pairs.reserve((pairs.size() + n_ranks - 1) / n_ranks);
+    std::pmr::vector<int> owners(&pmr);
+    if (ref.source) {
+      owners.resize(pairs.size());
+    }
     if (store && n_ranks > 1 && pairs.size() > n_ranks) {
       // An off-diagonal transition supplies two different Krylov actions.
       std::pmr::vector<std::size_t> work(n_ranks, 0, &pmr);
-      for (const auto& pair : pairs) {
+      for (std::size_t i = 0; i < pairs.size(); ++i) {
+        const auto& pair = pairs[i];
         const auto [b, k] = pair;
         const auto owner = std::ranges::min_element(work);
+        if (ref.source) {
+          owners[i] = as<int>(owner - work.begin());
+        }
         if (as<std::size_t>(owner - work.begin()) == my_rank) {
           local_pairs.push_back(pair);
         }
@@ -2310,6 +2319,9 @@ ICPreparedBundle<T> ICPrepareBundle(
         *owner += weight;
       }
     } else {
+      for (std::size_t i = 0; i < owners.size(); ++i) {
+        owners[i] = as<int>(i % n_ranks);
+      }
       for (std::size_t i = my_rank; i < pairs.size(); i += n_ranks) {
         local_pairs.push_back(pairs[i]);
       }
@@ -2370,6 +2382,9 @@ ICPreparedBundle<T> ICPrepareBundle(
         team_plan = {1, DefaultThreadLimit()};
       }
     }
+    if (ref.source) {
+      team_plan = {1, DefaultThreadLimit()};
+    }
     bundle.profile.pair_workers_used = as<std::size_t>(team_plan.outer_workers);
     BudgetAllocator<true> safe_alloc_owner(allocator);
     Allocator worker_alloc = allocator;
@@ -2397,9 +2412,17 @@ ICPreparedBundle<T> ICPrepareBundle(
     }
     std::pmr::vector<ICPrepareProfile> worker_profs(
         as<std::size_t>(team_plan.outer_workers), &pmr);
-    const auto run_local_pairs = [&] {
+    const auto needed_rank = [&](std::size_t b, std::size_t k) {
+      return flags.need_active_fock || (flags.need_dyall &&
+                                        (!flags.dyall_diagonal_only || b == k))
+                 ? flags.max_rdm_rank
+                 : std::min<std::size_t>(flags.max_rdm_rank, 3);
+    };
+    using Pair = std::pair<std::size_t, std::size_t>;
+    const auto run_local_pairs = [&](std::span<const Pair> work_pairs,
+                                     ICReferenceRDM<T>* prepared) {
       WickParallelForTasks(
-          local_pairs.size(), team_plan,
+          work_pairs.size(), team_plan,
           [&](int tid, int nteams, EinsumExecutionPolicy inner_policy,
               auto&& next_task) {
             const WickExecutionPolicy wpol{
@@ -2597,15 +2620,14 @@ ICPreparedBundle<T> ICPrepareBundle(
             };
 
             while (const auto idx = next_task()) {
-              const auto [b, k] = local_pairs[*idx];
+              const auto [b, k] = work_pairs[*idx];
               const bool pair_dyall =
                   flags.need_dyall && (!flags.dyall_diagonal_only || b == k);
-              const auto pair_rank =
-                  (pair_dyall || flags.need_active_fock)
-                      ? flags.max_rdm_rank
-                      : std::min<std::size_t>(flags.max_rdm_rank, 3);
+              const auto pair_rank = needed_rank(b, k);
               const Timer<> t_rdm;
-              auto rdm = ref.ComputeRDM(b, k, pair_rank, worker_alloc, nullptr,
+              auto rdm = prepared ? std::move(*prepared)
+                                  : ref.ComputeRDM(
+                                        b, k, pair_rank, worker_alloc, nullptr,
                                         rdm_layout, sym_ptr, active_irreps);
               lprof.rdm_seconds += t_rdm.Elapsed().wall;
               ++lprof.rdm_calls;
@@ -2758,7 +2780,28 @@ ICPreparedBundle<T> ICPrepareBundle(
             }
           });
     };
-    CollectivePhase(context, run_local_pairs);
+    if (ref.source) {
+      ArrayRequire(context, ArrayErrorCode::kThread);
+      for (std::size_t i = 0; i < pairs.size(); ++i) {
+        const auto [b, k] = pairs[i];
+        const Timer<> timer;
+        auto rdm = ref.CollectRDM(b, k, needed_rank(b, k), worker_alloc,
+                                  *context, rdm_layout, owners[i]);
+        context->Validate([&] {
+          if (context->Rank() == owners[i]) {
+            if constexpr (std::same_as<T, double>) {
+              if (flags.close_scalar_particle_traces) {
+                rdm.CloseScalarParticleTraces(ref.n_act_elec);
+              }
+            }
+            worker_profs[0].rdm_seconds += timer.Elapsed().wall;
+            run_local_pairs(std::span<const Pair>(&pairs[i], 1), &rdm);
+          }
+        });
+      }
+    } else {
+      CollectivePhase(context, [&] { run_local_pairs(local_pairs, nullptr); });
+    }
     if constexpr (!std::same_as<Store, std::nullptr_t>) {
       if (store && pairs.size() < n_ranks) {
         CollectivePhase(context, [&] { store->ShareReverse(pairs); });

@@ -16,6 +16,8 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <limits>
@@ -29,13 +31,17 @@
 #include <utility>
 #include <vector>
 
+#include "ci/dmrg_partner.hpp"
 #include "ci/integrals.hpp"
 #include "ci/space.hpp"
 #include "utils/allocator.hpp"
 #include "utils/group_action.hpp"
+#include "utils/msg.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
+#include "utils/resources.hpp"
 #include "utils/solver.hpp"
+#include "utils/timer.hpp"
 
 namespace autoqc {
 
@@ -82,7 +88,14 @@ struct DMRGSweepReport {
 };
 
 struct DMRGStateRoot {
-  std::size_t sector = 0, root = 0;
+  std::size_t sector = 0, root = 0, partner = 0;
+};
+
+struct DMRGNPDMProfile {
+  std::size_t sweeps = 0, fragment_peak_bytes = 0, fragment_total_bytes = 0;
+  std::size_t environment_stack_bytes = 0;
+  std::size_t fragment_read_bytes = 0, fragments_read = 0;
+  double sweep_seconds = 0., sort_seconds = 0., fragment_reduce_seconds = 0.;
 };
 
 enum class DMRGSolveMode { kInitial, kTrial, kModel };
@@ -110,6 +123,11 @@ class DMRGSolver {
       kRestricted, block2::SU2,
       std::conditional_t<kCollinear, block2::SZ, block2::SGF>>;
   using MPS = block2::MPS<Symmetry, T>;
+  struct Partner {
+    DMRGStateRoot source;
+    BasisDigest action;
+    std::shared_ptr<MPS> mps;
+  };
   struct State {
     std::shared_ptr<MPS> accepted, model, trial;
     DMRGSweepReport accepted_report{}, trial_report{};
@@ -138,23 +156,27 @@ class DMRGSolver {
       ArrayRequire(
           options.stack_bytes > 0 && options.stack_bytes <= byte_limit_,
           ArrayErrorCode::kWorkspace);
-      ArrayRequire(
-          options.sweeps > 0 && options.threads > 0 &&
-              (!context || options.threads <= context->ThreadLimit()) &&
-              options.bond_dimension > 0 &&
-              options.bond_dimension <=
-                  std::numeric_limits<block2::ubond_t>::max() &&
-              options.initial_bond_dimension <=
-                  std::numeric_limits<block2::ubond_t>::max() &&
-              std::isfinite(options.cutoff) && options.cutoff >= 0. &&
-              options.davidson_soft_max_iterations > 0 &&
-              options.davidson_max_iterations >=
-                  options.davidson_soft_max_iterations &&
-              std::isfinite(options.energy_tolerance) &&
-              options.energy_tolerance >= 0 &&
-              std::isfinite(options.davidson_tolerance) &&
-              options.davidson_tolerance >= 0,
-          ArrayErrorCode::kNumeric);
+      ArrayRequire(options.threads > 0 &&
+                       (!context || options.threads <= context->ThreadLimit()),
+                   ArrayErrorCode::kThread);
+#if defined(_OPENMP)
+      ArrayRequire(options.threads <= omp_get_num_procs(),
+                   ArrayErrorCode::kThread);
+#endif
+      ArrayRequire(options.sweeps > 0 && options.bond_dimension > 0 &&
+                       options.bond_dimension <=
+                           std::numeric_limits<block2::ubond_t>::max() &&
+                       options.initial_bond_dimension <=
+                           std::numeric_limits<block2::ubond_t>::max() &&
+                       std::isfinite(options.cutoff) && options.cutoff >= 0. &&
+                       options.davidson_soft_max_iterations > 0 &&
+                       options.davidson_max_iterations >=
+                           options.davidson_soft_max_iterations &&
+                       std::isfinite(options.energy_tolerance) &&
+                       options.energy_tolerance >= 0 &&
+                       std::isfinite(options.davidson_tolerance) &&
+                       options.davidson_tolerance >= 0,
+                   ArrayErrorCode::kNumeric);
       const auto sweeps = as<std::size_t>(options.sweeps);
       ArrayRequire(options.bond_dimensions.size() <= sweeps &&
                        options.noises.size() <= sweeps &&
@@ -245,6 +267,8 @@ class DMRGSolver {
   }
 
   ~DMRGSolver() {
+    ClearPartners();
+    ClearDensityScratch();
     states_.clear();
     driver_.reset();
     if (context_) {
@@ -298,6 +322,7 @@ class DMRGSolver {
   }
 
   void ClearSectors() {
+    ClearPartners();
     accepted_mps_version_ = 0;
     for (auto& state : states_) {
       state = {};
@@ -313,6 +338,19 @@ class DMRGSolver {
       accepted_mps_version_ = NextDMRGAcceptedMPSVersion();
     }
     return accepted_mps_version_;
+  }
+
+  // The token's allocator remains valid after the last borrowed reference.
+  template <class Owner>
+  std::weak_ptr<const void> BorrowLifetime(Allocator allocator, Owner owner) {
+    if (!lifetime_) {
+      lifetime_ = std::allocate_shared<char>(
+          ResourceAllocator<char, Owner>(allocator, std::move(owner)), 0);
+    }
+    return lifetime_;
+  }
+  ExecutionContext* BoundContext() const noexcept {
+    return context_;
   }
 
   bool MatchesAcceptedMPSVersion(const ExecutionContext& context,
@@ -492,6 +530,7 @@ class DMRGSolver {
         }
       }
     });
+    ClearPartners();
     accepted_mps_version_ = 0;
     states_.swap(loaded);
     selected_ = 0;
@@ -674,37 +713,9 @@ class DMRGSolver {
       ket = RootMPS(state.trial, candidate, "OVERLAP-KET")
                 ->deep_copy("OVERLAP-R");
     });
-    double value = 0.;
-    Phase([&] {
-      if (!OwnsDensity(0)) {
-        return;
-      }
-      driver_->align_mps_center(bra, ket);
-      // The identity has one owner. The native distributed Expect would
-      // otherwise visit an empty identity block on non-owning ranks.
-      using Identity = block2::IdentityMPO<Symmetry, Scalar>;
-      auto identity = std::allocate_shared<Identity>(
-          std::pmr::polymorphic_allocator<Identity>(&resource_),
-          bra->info->basis, ket->info->basis, driver_->ghamil->vacuum,
-          driver_->ghamil->opf);
-      identity->basis = driver_->ghamil->basis;
-      using Environment = block2::MovingEnvironment<Symmetry, Scalar, Scalar>;
-      auto environment = std::allocate_shared<Environment>(
-          std::pmr::polymorphic_allocator<Environment>(&resource_), identity,
-          bra, ket, "MPS-OVERLAP");
-      environment->init_environments(false);
-      const auto bond = std::max(bra->info->bond_dim, ket->info->bond_dim);
-      block2::Expect<Symmetry, Scalar, Scalar, Scalar> overlap(environment,
-                                                               bond, bond);
-      overlap.iprint = 0;
-      value = std::abs(overlap.solve(false, ket->center != 0));
-      environment->remove_partition_files();
-      ArrayRequire(std::isfinite(value) && value <= 1. + 1e-8,
-                   ArrayErrorCode::kNumeric);
-    });
-    if (context_) {
-      context_->Broadcast(std::span(&value, 1), 0);
-    }
+    const double value = std::abs(SiteOverlap(bra, ket));
+    ArrayRequire(std::isfinite(value) && value <= 1. + 1e-8,
+                 ArrayErrorCode::kNumeric);
     return std::min(value, 1.);
   }
 
@@ -730,6 +741,121 @@ class DMRGSolver {
     return std::min(1., std::abs(SitePairOverlap<true>(
                             bra_root, ket_root, reversal.Phases(), allocator,
                             limit, ordinary_overlap)));
+  }
+
+  DMRGStateRoot KramersPartner(DMRGStateRoot representative,
+                               const MonomialAntiunitaryAction& action,
+                               Allocator allocator, std::size_t limit)
+    requires std::same_as<T, std::complex<double>>
+  {
+    MatchAcceptedDensity(12, representative, representative, 0);
+    BasisHash hash;
+    Phase([&] {
+      ArrayRequire(
+          representative.partner == 0 && accepted_mps_version_ &&
+              action.Dimension() == states_[representative.sector].sites &&
+              action.SquareSign() == -1,
+          ArrayErrorCode::kLayout);
+      for (std::size_t p = 0; p < action.Dimension(); ++p) {
+        ArrayRequire(action.Destinations()[p] == (p ^ 1UZ),
+                     ArrayErrorCode::kLayout);
+        hash.Byte(action.Phases()[p]);
+      }
+    });
+    const auto digest = hash.Finish();
+    if (context_) {
+      context_->MatchWords(std::bit_cast<std::array<std::uint64_t, 4>>(digest));
+    }
+    const auto old = std::ranges::find_if(partners_, [&](const auto& p) {
+      return p.source.sector == representative.sector &&
+             p.source.root == representative.root && p.action == digest;
+    });
+    if (old != partners_.end()) {
+      representative.partner = as<std::size_t>(old - partners_.begin()) + 1;
+      return representative;
+    }
+    const auto accepted =
+        AcceptedDensityStates(representative, representative).first;
+    const auto tag = "AQ-PARTNER-" + std::to_string(partners_.size());
+    const auto data_path = [&](std::string_view suffix) {
+      const auto directory =
+          std::filesystem::path(block2::frame_<double>()->mps_dir);
+      return (directory / (tag + std::string(suffix))).string();
+    };
+    std::shared_ptr<MPS> mps;
+    Phase([&] {
+      if (OwnsDensity(0)) {
+        auto chain = accepted->deep_copy("AQ-PARTNER-SOURCE");
+        struct SourceFiles {
+          const MPS& mps;
+          ~SourceFiles() {
+            RemovePartnerFiles(mps);
+          }
+        } copied_source{*chain};
+        UseBoundarySite(chain);
+        chain->info->load_mutable();
+        while (chain->center != 0) {
+          chain->move_left(driver_->ghamil->opf->cg, nullptr);
+        }
+        mps = DMRGTransformAdjacentPairs(chain, action.Phases(), tag, allocator,
+                                         resource_, limit);
+        mps->info->save_data(data_path("-info.bin"));
+      }
+    });
+    Phase([&] {
+      if (!OwnsDensity(0)) {
+        using Info = block2::MPSInfo<Symmetry>;
+        auto info = std::allocate_shared<Info>(
+            std::pmr::polymorphic_allocator<Info>(&resource_), 0);
+        info->load_data(data_path("-info.bin"));
+        mps = std::allocate_shared<MPS>(
+            std::pmr::polymorphic_allocator<MPS>(&resource_), info);
+        mps->load_data();
+      }
+      partners_.push_back({representative, digest, std::move(mps)});
+    });
+    representative.partner = partners_.size();
+    return representative;
+  }
+
+  Scalar AcceptedKramersSewing(DMRGStateRoot bra, DMRGStateRoot ket,
+                               const MonomialAntiunitaryAction& reversal,
+                               Allocator allocator, std::size_t limit)
+    requires std::same_as<Scalar, std::complex<double>>
+  {
+    MatchAcceptedDensity(11, bra, ket, 0);
+    Phase([&] {
+      ArrayRequire(!states_[bra.sector].trial && !states_[ket.sector].trial &&
+                       states_[bra.sector].sites == reversal.Dimension() &&
+                       reversal.Dimension() % 2 == 0 &&
+                       reversal.SquareSign() == -1,
+                   ArrayErrorCode::kLayout);
+      for (std::size_t p = 0; p < reversal.Dimension(); ++p) {
+        ArrayRequire(reversal.Destinations()[p] == (p ^ 1UZ),
+                     ArrayErrorCode::kLayout);
+      }
+    });
+    auto [b, k] = AcceptedDensityStates(bra, ket);
+    std::shared_ptr<MPS> left, right;
+    Phase([&] {
+      left = b->deep_copy("SEWING-BRA");
+      right = k->deep_copy("SEWING-KET");
+    });
+    Scalar value{};
+    Phase([&] {
+      if (OwnsDensity(0)) {
+        UseBoundarySite(left);
+        UseBoundarySite(right);
+        value = ContractPairSites<true>(left, right, reversal.Phases(),
+                                        allocator, limit);
+        ArrayRequire(SolverFinite(value) && std::abs(value) <= 1. + 1e-8,
+                     ArrayErrorCode::kNumeric);
+      }
+    });
+    if (context_) {
+      context_->Broadcast(std::span(&value, 1), 0);
+    }
+    return value;
   }
 
   // Signed expectation of the lifted parent-group row exchange.
@@ -794,20 +920,214 @@ class DMRGSolver {
   {
     MatchAcceptedDensity(0, bra, ket, root);
     const auto& left = states_[bra.sector];
-    const auto& right = states_[ket.sector];
-    const auto allowed = left.accepted->info->target.twos() ==
-                         right.accepted->info->target.twos();
+    const auto allowed =
+        AcceptedTarget(bra).twos() == AcceptedTarget(ket).twos();
     ReadSpinFreeRDM(one, two, root, left, allowed,
                     [&] { return AcceptedDensityStates(bra, ket); });
   }
 
+  // Every rank participates in the native sweep and fragment reductions.
+  // The sink validates the requested layout, then selects raw offsets locally.
+  template <class Sink>
+  DMRGNPDMProfile CollectAcceptedNPDM(DMRGStateRoot bra, DMRGStateRoot ket,
+                                      std::size_t degree, Sink& sink,
+                                      int root = 0)
+    requires(kRestricted || (!kCollinear && !std::same_as<T, double>))
+  {
+    MatchAcceptedDensity(16 + degree, bra, ket, root);
+    if (context_) {
+      context_->MatchWords(
+          std::array<std::uint64_t, 1>{as<std::uint64_t>(sink.layout)});
+      context_->MatchWords(sink.site_to_active);
+    }
+    const auto& state = states_[bra.sector];
+    const auto& right = states_[ket.sector];
+    const bool owns = OwnsDensity(root);
+    const auto limit = byte_limit_ - options_.stack_bytes;
+    Phase([&] {
+      ArrayRequire(degree <= 4 && state.sites == right.sites &&
+                       state.electrons == right.electrons,
+                   ArrayErrorCode::kShape);
+      sink.Validate(state.sites, degree, owns);
+      ArrayRequire(sink.output.size_bytes() <= limit,
+                   ArrayErrorCode::kWorkspace);
+    });
+    DMRGNPDMProfile profile;
+    const auto lq = AcceptedTarget(bra), rq = AcceptedTarget(ket);
+    if (degree > state.electrons || (kRestricted && lq.twos() != rq.twos()) ||
+        (degree == 0 && lq != rq)) {
+      std::ranges::fill(sink.output, T{});
+      return profile;
+    }
+    // The native unmasked sorter forms uint64 row-major strides even when
+    // the destination stores only a canonical subset.
+    auto raw_extent = 1UZ;
+    for (std::size_t axis = 0; axis < 2 * degree; ++axis) {
+      raw_extent = ArrayMultiply(raw_extent, state.sites);
+    }
+    auto [left, rket] = AcceptedDensityStates(bra, ket);
+    if (degree == 0) {
+      std::shared_ptr<MPS> b, k;
+      Phase([&] {
+        b = left->deep_copy("OVERLAP-L");
+        k = rket->deep_copy("OVERLAP-R");
+      });
+      const auto overlap = SiteOverlap(b, k);
+      if (owns) {
+        sink.output[0] = overlap;
+      }
+      return profile;
+    }
+    constexpr std::array expressions = [] {
+      if constexpr (kRestricted) {
+        return std::array{"(C+D)0", "((C+(C+D)0)1+D)0",
+                          "((C+((C+(C+D)0)1+D)0)1+D)0",
+                          "((C+((C+((C+(C+D)0)1+D)0)1+D)0)1+D)0"};
+      } else {
+        return std::array{"CD", "CCDD", "CCCDDD", "CCCCDDDD"};
+      }
+    }();
+    const auto prepare = [&](const auto& scheme) {
+      Phase([&] {
+        const auto n = as<int>(state.sites);
+        block2::TensorFunctions<Symmetry, T> tf(driver_->ghamil->opf);
+        auto counter = std::allocate_shared<block2::NPDMCounter>(
+            std::pmr::polymorphic_allocator<block2::NPDMCounter>(&resource_),
+            scheme->n_max_ops, n);
+        for (int site = 0; site < n - 1; ++site) {
+          std::uint64_t elements = 0;
+          std::vector<std::vector<std::vector<std::uint64_t>>> offsets;
+          tf.npdm_middle_intermediates(scheme, counter, n, site, elements,
+                                       offsets);
+          const auto bytes = ArrayMultiply(elements, sizeof(T));
+          profile.fragment_peak_bytes =
+              std::max(profile.fragment_peak_bytes, bytes);
+          profile.fragment_total_bytes =
+              ArraySizeAdd(profile.fragment_total_bytes, bytes);
+        }
+        ArrayRequire(
+            profile.fragment_peak_bytes <= limit - sink.output.size_bytes(),
+            ArrayErrorCode::kWorkspace);
+      });
+    };
+    const auto collect = [&](auto& expect) {
+      const auto& env = expect.me;
+      struct Target {
+        Sink* data;
+      };
+      using NativeSort = block2::TensorFunctions<Symmetry, T>;
+      struct Sort final : NativeSort {
+        explicit Sort(const NativeSort& native, ExecutionContext* execution,
+                      DMRGNPDMProfile& counters)
+            : NativeSort(native.opf), context(execution), profile(counters) {}
+        std::shared_ptr<block2::GTensor<T, std::uint64_t>> npdm_sort_load_file(
+            const std::string& filename, bool compressed) const override {
+          std::shared_ptr<block2::GTensor<T, std::uint64_t>> fragment;
+          const auto load = [&] {
+            fragment = NativeSort::npdm_sort_load_file(filename, compressed);
+            profile.fragment_read_bytes =
+                ArraySizeAdd(profile.fragment_read_bytes,
+                             std::span(*fragment->data).size_bytes());
+            ++profile.fragments_read;
+          };
+          if (!context || context->Size() == 1) {
+            load();
+            return fragment;
+          }
+          context->Validate(load);
+          // This is the same fragment reduction as ParallelTensorFunctions,
+          // with collective error handling before any rank sends a payload.
+          const Timer<> timer;
+          context->Sum(std::span<T>(*fragment->data));
+          profile.fragment_reduce_seconds += timer.Elapsed().wall;
+          return fragment;
+        }
+        ExecutionContext* context;
+        DMRGNPDMProfile& profile;
+      };
+      const Sort sorter(*env->mpo->tf, context_, profile);
+      Target target{&sink};
+      const std::vector<Target*> targets{&target};
+      std::ranges::fill(sink.output, T{});
+      const Timer<> timer;
+      for (int site = 0; site < env->n_sites - 1; ++site) {
+        const auto filename = env->get_npdm_fragment_filename(site);
+        sorter.template npdm_sort<T>(env->mpo->npdm_scheme, targets, filename,
+                                     env->n_sites, env->n_sites, site, false, 1,
+                                     0);
+      }
+      profile.sort_seconds = timer.Elapsed().wall;
+    };
+    const Timer<> timer;
+    SweepDensity(as<int>(2 * degree), expressions[degree - 1], rket, left,
+                 prepare, collect, true, &profile.environment_stack_bytes);
+    profile.sweeps = 1;
+    profile.sweep_seconds = timer.Elapsed().wall - profile.sort_seconds;
+    return profile;
+  }
+
  private:
+  using DensityEnvironment = block2::MovingEnvironment<Symmetry, T, T>;
+
+  struct DensityFiles {
+    const DensityEnvironment& environment;
+    bool fragments;
+
+    ~DensityFiles() {
+      try {
+        environment.remove_partition_files();
+        if (fragments) {
+          for (int site = 0; site < environment.n_sites - 1; ++site) {
+            std::error_code error;
+            std::filesystem::remove(
+                environment.get_npdm_fragment_filename(site) + ".npy", error);
+          }
+        }
+      } catch (...) {
+        // Cleanup must not replace the original density error.
+      }
+    }
+  };
+
+  Scalar SiteOverlap(const std::shared_ptr<MPS>& bra,
+                     const std::shared_ptr<MPS>& ket) {
+    Scalar value{};
+    Phase([&] {
+      if (!OwnsDensity(0)) {
+        return;
+      }
+      driver_->align_mps_center(bra, ket);
+      // The identity has one owner. The native distributed Expect would
+      // otherwise visit an empty identity block on non-owning ranks.
+      using Identity = block2::IdentityMPO<Symmetry, Scalar>;
+      auto identity = std::allocate_shared<Identity>(
+          std::pmr::polymorphic_allocator<Identity>(&resource_),
+          bra->info->basis, ket->info->basis, driver_->ghamil->vacuum,
+          driver_->ghamil->opf);
+      identity->basis = driver_->ghamil->basis;
+      auto environment = std::allocate_shared<DensityEnvironment>(
+          std::pmr::polymorphic_allocator<DensityEnvironment>(&resource_),
+          identity, bra, ket, "MPS-OVERLAP");
+      const DensityFiles files{*environment, false};
+      environment->init_environments(false);
+      const auto bond = std::max(bra->info->bond_dim, ket->info->bond_dim);
+      block2::Expect<Symmetry, Scalar, Scalar, Scalar> overlap(environment,
+                                                               bond, bond);
+      overlap.iprint = 0;
+      value = overlap.solve(false, ket->center != 0);
+    });
+    if (context_) {
+      context_->Broadcast(std::span(&value, 1), 0);
+    }
+    return value;
+  }
+
   void MatchAcceptedDensity(std::size_t kind, DMRGStateRoot bra,
                             DMRGStateRoot ket, int root) const {
     if (context_) {
-      context_->MatchWords(
-          std::array<std::uint64_t, 6>{kind, bra.sector, bra.root, ket.sector,
-                                       ket.root, as<std::uint64_t>(root)});
+      context_->MatchWords(std::array<std::uint64_t, 8>{
+          kind, bra.sector, bra.root, bra.partner, ket.sector, ket.root,
+          ket.partner, as<std::uint64_t>(root)});
     }
     Phase([&] {
       ArrayRequire(
@@ -818,6 +1138,15 @@ class DMRGSolver {
       const auto& right = states_[ket.sector];
       ArrayRequire(bra.root < left.roots && ket.root < right.roots,
                    ArrayErrorCode::kBounds);
+      for (const auto state : {bra, ket}) {
+        if (state.partner) {
+          ArrayRequire(state.partner <= partners_.size(),
+                       ArrayErrorCode::kBounds);
+          const auto& row = partners_[state.partner - 1].source;
+          ArrayRequire(row.sector == state.sector && row.root == state.root,
+                       ArrayErrorCode::kLayout);
+        }
+      }
       ArrayRequire(left.accepted && right.accepted && left.accepted_frame &&
                        left.accepted_frame == right.accepted_frame &&
                        driver_slot_ != kMaxAllocation,
@@ -825,15 +1154,135 @@ class DMRGSolver {
     });
   }
 
+  Symmetry AcceptedTarget(DMRGStateRoot state) const {
+    if (state.partner) {
+      return partners_[state.partner - 1].mps->info->target;
+    }
+    const auto& data = states_[state.sector];
+    const auto& info = data.accepted->info;
+    if (data.roots > 1) {
+      const auto& targets =
+          static_cast<const block2::MultiMPSInfo<Symmetry>&>(*info).targets;
+      ArrayRequire(targets.size() == 1, ArrayErrorCode::kBackend);
+      return targets.front();
+    }
+    return info->target;
+  }
+
   auto AcceptedDensityStates(DMRGStateRoot bra, DMRGStateRoot ket) {
-    const auto& left = states_[bra.sector];
-    const auto& right = states_[ket.sector];
-    auto first = RootMPS(left.accepted, bra.root, "RDM-BRA", left.roots);
-    auto second =
-        bra.sector == ket.sector && bra.root == ket.root
-            ? first
-            : RootMPS(right.accepted, ket.root, "RDM-KET", right.roots);
+    density_scratch_ = true;
+    const auto root = [&](DMRGStateRoot state, const char* tag) {
+      const auto& sector = states_[state.sector];
+      return state.partner
+                 ? partners_[state.partner - 1].mps
+                 : RootMPS(sector.accepted, state.root, tag, sector.roots);
+    };
+    auto first = root(bra, "RDM-BRA");
+    const bool same = bra.sector == ket.sector && bra.root == ket.root &&
+                      bra.partner == ket.partner;
+    auto second = same ? first : root(ket, "RDM-KET");
     return std::pair{std::move(first), std::move(second)};
+  }
+
+  static void RemovePartnerFiles(const MPS& mps) noexcept {
+    try {
+      const auto remove = [](const std::string& path) {
+        std::error_code error;
+        std::filesystem::remove(path, error);
+      };
+      for (int i = -1; i < mps.n_sites; ++i) {
+        remove(mps.get_filename(i));
+      }
+      for (int i = 0; i <= mps.n_sites; ++i) {
+        remove(mps.info->get_filename(false, i));
+        remove(mps.info->get_filename(true, i));
+      }
+      const auto directory =
+          std::filesystem::path(block2::frame_<double>()->mps_dir);
+      remove((directory / (mps.info->tag + "-info.bin")).string());
+    } catch (...) {
+      // Scratch cleanup runs during stack unwinding.
+    }
+  }
+
+  void ClearPartners() noexcept {
+    if (OwnsDensity(0) && driver_) {
+      for (const auto& partner : partners_) {
+        RemovePartnerFiles(*partner.mps);
+      }
+    }
+    partners_.clear();
+  }
+
+  void ClearDensityScratch() noexcept {
+    if (!density_scratch_ || !driver_) {
+      return;
+    }
+    const auto& frame = *block2::frame_<double>();
+    constexpr std::array<std::string_view, 11> tags{
+        "RDM-BRA",     "RDM-KET",     "RDM-BRA@TMP",      "RDM-KET@TMP",
+        "PDM-BRA@TMP", "PDM-KET@TMP", "OVERLAP-L",        "OVERLAP-R",
+        "SEWING-BRA",  "SEWING-KET",  "AQ-PARTNER-SOURCE"};
+    const auto native_file = [&](std::string_view name) {
+      if (!name.starts_with(frame.prefix)) {
+        return false;
+      }
+      name.remove_prefix(frame.prefix.size());
+      for (std::string_view kind :
+           {".MPS.INFO.", ".MPS.", ".MMPS.", ".MMPS-WFN."}) {
+        if (!name.starts_with(kind)) {
+          continue;
+        }
+        auto tail = name.substr(kind.size());
+        const auto dot = tail.find('.');
+        if (dot == tail.npos ||
+            std::ranges::find(tags, tail.substr(0, dot)) == tags.end()) {
+          return false;
+        }
+        tail.remove_prefix(dot + 1);
+        if (kind == ".MPS.INFO.") {
+          if (tail.starts_with("LEFT.")) {
+            tail.remove_prefix(5);
+          } else if (tail.starts_with("RIGHT.")) {
+            tail.remove_prefix(6);
+          } else {
+            return false;
+          }
+        }
+        int index = 0;
+        const auto* last = tail.data() + tail.size();
+        const auto [end, status] = std::from_chars(tail.data(), last, index);
+        return status == std::errc{} && end == last;
+      }
+      return false;
+    };
+    const auto remove_file = [](const std::filesystem::path& path) {
+      std::error_code error;
+      const auto status = std::filesystem::symlink_status(path, error);
+      if (std::filesystem::is_regular_file(status) ||
+          std::filesystem::is_symlink(status)) {
+        std::filesystem::remove(path, error);
+      }
+    };
+    try {
+      if (OwnsDensity(0)) {
+        std::error_code error;
+        for (auto it =
+                 std::filesystem::directory_iterator(frame.mps_dir, error);
+             !error && it != std::filesystem::directory_iterator{};
+             it.increment(error)) {
+          if (native_file(it->path().filename().string())) {
+            remove_file(it->path());
+          }
+        }
+      }
+      for (const auto* name :
+           {"RDM-BRA-mps_info.bin", "RDM-KET-mps_info.bin"}) {
+        remove_file(std::filesystem::path(frame.save_dir) / name);
+      }
+    } catch (...) {
+      // Do not throw during solver destruction.
+    }
   }
 
   template <std::size_t degree, class GetStates>
@@ -1395,75 +1844,158 @@ class DMRGSolver {
         return driver_->get_npdm({expression}, ket, bra, 0, algorithm, 0, 0.);
       }
     }
-    {
-      // The native two-site driver reads the private density copies without
-      // synchronizing their publication. Separate those two phases.
-      std::shared_ptr<MPS> right, left;
+    return SweepDensity(
+        operators, expression, ket, bra, [](const auto&) {},
+        [](auto& expect) { return expect.get_npdm(); }, false);
+  }
+
+  // Bound renormalized operator storage before Block2 enters its aborting
+  // secondary stack allocator. Repeated operator names only overcount here.
+  static std::size_t DensityEnvironmentStack(const MPO& mpo, const MPS& bra,
+                                             const MPS& ket) {
+    std::size_t peak = 0;
+    const auto cut_bytes = [&](const auto& names, bool left, int cut) {
+      block2::StateInfo<Symmetry> a, b;
+      a.load_data(bra.info->get_filename(left, cut));
+      b.load_data(ket.info->get_filename(left, cut));
+      std::size_t bytes = 0;
+      for (const auto& name : names->data) {
+        if (name->get_type() == block2::OpTypes::Zero) {
+          continue;
+        }
+        ArrayRequire(name->get_type() == block2::OpTypes::Elem,
+                     ArrayErrorCode::kBackend);
+        const auto delta =
+            static_cast<const block2::OpElement<Symmetry, T>&>(*name).q_label;
+        for (int k = 0; k < b.n; ++k) {
+          const auto labels = delta + b.quanta[k];
+          for (int j = 0; j < labels.count(); ++j) {
+            const auto i = a.find_state(labels[j]);
+            if (i != -1) {
+              const auto block = ArrayMultiply(
+                  ArrayMultiply(a.n_states[i], b.n_states[k]), sizeof(T));
+              bytes = ArraySizeAdd(bytes, ArraySizeAdd(block, 63) / 64 * 64);
+            }
+          }
+        }
+      }
+      return bytes;
+    };
+    for (int cut = 1; cut < mpo.n_sites; ++cut) {
+      peak = std::max({peak,
+                       cut_bytes(mpo.left_operator_names[cut - 1], true, cut),
+                       cut_bytes(mpo.right_operator_names[cut], false, cut)});
+    }
+    return peak;
+  }
+
+  template <class Prepare, class Collect>
+  auto SweepDensity(int operators, const char* expression,
+                    const std::shared_ptr<MPS>& ket,
+                    const std::shared_ptr<MPS>& bra, Prepare&& prepare,
+                    Collect&& collect, bool canonical,
+                    std::size_t* environment_stack_bytes = nullptr) {
+    constexpr auto algorithm = block2::ExpectationAlgorithmTypes::SymbolFree;
+    // The native two-site driver reads the private density copies without
+    // synchronizing their publication. Separate those two phases.
+    std::shared_ptr<MPS> right, left;
+    Phase([&] {
+      right = ket->deep_copy("PDM-KET@TMP");
+      left = bra == ket ? right : bra->deep_copy("PDM-BRA@TMP");
+    });
+    Phase([&] {
+      const auto load = [](const auto& state) {
+        state->load_mutable();
+        state->info->bond_dim = std::max(state->info->bond_dim,
+                                         state->info->get_max_bond_dimension());
+      };
+      load(right);
+      if (left != right) {
+        load(left);
+      }
+    });
+    if (left->dot != right->dot) {
       Phase([&] {
-        right = ket->deep_copy("PDM-KET@TMP");
-        left = bra == ket ? right : bra->deep_copy("PDM-BRA@TMP");
+        // Both sides of a moving environment use the same active-site count.
+        UseBoundarySite(left);
+        UseBoundarySite(right);
       });
+    }
+    driver_->align_mps_center(left, right);
+    const auto make = [this]<class Native>(auto&&... args) {
+      return std::allocate_shared<Native>(
+          std::pmr::polymorphic_allocator<Native>(&resource_),
+          std::forward<decltype(args)>(args)...);
+    };
+    const int pattern_sites = canonical ? left->n_sites : 0;
+    const auto permutations =
+        make.template operator()<block2::SpinPermScheme>([&] {
+          if constexpr (kRestricted) {
+            return block2::SpinPermScheme::initialize_su2(
+                operators, expression, true, false, {}, pattern_sites);
+          } else {
+            return block2::SpinPermScheme::initialize_sz(
+                operators, expression, true, {}, pattern_sites);
+          }
+        }());
+    const auto scheme =
+        make.template operator()<block2::NPDMScheme>(permutations);
+    prepare(scheme);
+    using DensityMPO = block2::GeneralNPDMMPO<Symmetry, Scalar>;
+    auto source =
+        make.template operator()<DensityMPO>(driver_->ghamil, scheme, true);
+    source->iprint = 0;
+    source->delta_quantum = (left->info->target - right->info->target)[0];
+    if constexpr (kRestricted) {
+      // A spin-summed transition is a rank-zero SU(2) operator.
+      if (canonical) {
+        const auto q = source->delta_quantum;
+        source->delta_quantum = Symmetry(q.n(), 0, q.pg());
+      }
+    }
+    source->parallel_rule = driver_->prule;
+    source->build();
+    if (environment_stack_bytes) {
       Phase([&] {
-        const auto load = [](const auto& state) {
-          state->load_mutable();
-          state->info->bond_dim = std::max(
-              state->info->bond_dim, state->info->get_max_bond_dimension());
-        };
-        load(right);
-        if (left != right) {
-          load(left);
+        *environment_stack_bytes =
+            DensityEnvironmentStack(*source, *left, *right);
+        const auto& stack = block2::frame_<double>()->dallocs[1];
+        const auto capacity = ArrayMultiply(stack->size, sizeof(double));
+        if (*environment_stack_bytes > capacity) {
+          msg::println<0>(stderr,
+                          "DMRG rank-{} NPDM operator stack requires up to {} "
+                          "bytes on rank {}; available {} bytes",
+                          operators / 2, *environment_stack_bytes,
+                          context_ ? context_->Rank() : 0, capacity);
+          throw ArrayError(ArrayErrorCode::kWorkspace);
         }
       });
-      driver_->align_mps_center(left, right);
-      const auto make = [this]<class Native>(auto&&... args) {
-        return std::allocate_shared<Native>(
-            std::pmr::polymorphic_allocator<Native>(&resource_),
-            std::forward<decltype(args)>(args)...);
-      };
-      const auto permutations =
-          make.template operator()<block2::SpinPermScheme>([&] {
-            if constexpr (kRestricted) {
-              return block2::SpinPermScheme::initialize_su2(operators,
-                                                            expression, true);
-            } else {
-              return block2::SpinPermScheme::initialize_sz(operators,
-                                                           expression);
-            }
-          }());
-      const auto scheme =
-          make.template operator()<block2::NPDMScheme>(permutations);
-      using DensityMPO = block2::GeneralNPDMMPO<Symmetry, Scalar>;
-      auto source =
-          make.template operator()<DensityMPO>(driver_->ghamil, scheme, true);
-      source->iprint = 0;
-      source->delta_quantum = (left->info->target - right->info->target)[0];
-      source->parallel_rule = driver_->prule;
-      source->build();
-      const auto rule =
-          make.template operator()<block2::Rule<Symmetry, Scalar>>();
-      std::shared_ptr<MPO> mpo =
-          make.template operator()<block2::SimplifiedMPO<Symmetry, Scalar>>(
-              source, rule, false, false);
-      if (driver_->prule) {
-        mpo = make.template operator()<block2::ParallelMPO<Symmetry, Scalar>>(
-            mpo, driver_->prule);
-      }
-      using Environment = block2::MovingEnvironment<Symmetry, Scalar, Scalar>;
-      const auto environment =
-          make.template operator()<Environment>(mpo, left, right, "NPDM");
-      environment->cached_contraction = false;
-      environment->fused_contraction_rotation = true;
-      environment->init_environments(false);
-      block2::Expect<Symmetry, Scalar, Scalar, Scalar> expect(
-          environment, left->info->bond_dim, right->info->bond_dim);
-      expect.algo_type = algorithm;
-      expect.zero_dot_algo = std::same_as<Scalar, double> && right->dot == 1;
-      expect.cutoff = 0.;
-      expect.iprint = 0;
-      expect.solve(true, right->center == 0);
-      environment->remove_partition_files();
-      return expect.get_npdm();
     }
+    const auto rule =
+        make.template operator()<block2::Rule<Symmetry, Scalar>>();
+    std::shared_ptr<MPO> mpo =
+        make.template operator()<block2::SimplifiedMPO<Symmetry, Scalar>>(
+            source, rule, false, false);
+    if (driver_->prule) {
+      mpo = make.template operator()<block2::ParallelMPO<Symmetry, Scalar>>(
+          mpo, driver_->prule);
+    }
+    const auto environment =
+        make.template operator()<DensityEnvironment>(mpo, left, right, "NPDM");
+    // The caller owns the rank-local directory. Remove only this sweep's
+    // lossless fragments, including when the collector rejects its input.
+    const DensityFiles files{*environment, canonical};
+    environment->cached_contraction = false;
+    environment->fused_contraction_rotation = true;
+    environment->init_environments(false);
+    block2::Expect<Symmetry, Scalar, Scalar, Scalar> expect(
+        environment, left->info->bond_dim, right->info->bond_dim);
+    expect.algo_type = algorithm;
+    expect.zero_dot_algo = std::same_as<Scalar, double> && right->dot == 1;
+    expect.cutoff = 0.;
+    expect.iprint = 0;
+    expect.solve(true, right->center == 0);
+    return collect(expect);
   }
 
   static bool UsesNativeDensity(const MPS& bra, const MPS& ket) {
@@ -1757,6 +2289,7 @@ class DMRGSolver {
     } else if (state.model_trial) {
       state.model = std::move(state.trial);
     } else {
+      ClearPartners();
       accepted_mps_version_ = 0;
       state.accepted = std::move(state.trial);
       state.accepted_report = state.trial_report;
@@ -2119,6 +2652,7 @@ class DMRGSolver {
       state.model_trial = update == DMRGSolveMode::kModel;
       state.trial_frame = density_frame;
     } else {
+      ClearPartners();
       accepted_mps_version_ = 0;
       state.accepted = std::move(mps);
       state.sites = sites;
@@ -2130,6 +2664,7 @@ class DMRGSolver {
     }
   }
 
+  std::shared_ptr<const void> lifetime_;
   PmrResource resource_;
   ExecutionContext* context_;
   DMRGOptions options_;
@@ -2138,8 +2673,10 @@ class DMRGSolver {
       davidson_thresholds_{&resource_};
   std::size_t byte_limit_ = 0, selected_ = 0, driver_slot_ = kMaxAllocation;
   std::uint64_t accepted_mps_version_ = 0;
+  bool density_scratch_ = false;
   BasisDigest site_identity_{};
   std::pmr::vector<State> states_{&resource_};
+  std::pmr::vector<Partner> partners_{&resource_};
   std::optional<Driver> driver_;
 };
 

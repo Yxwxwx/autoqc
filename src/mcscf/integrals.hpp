@@ -150,6 +150,48 @@ inline void MCSCFProjectRealERI(NDArray<double, 4> g) {
   }
 }
 
+inline void MCSCFProjectSpinorERI(NDArray<std::complex<double>, 4> g) {
+  using T = std::complex<double>;
+  const auto n = g.shape()[0];
+  ArrayRequire(std::ranges::equal(g.shape(), std::array{n, n, n, n}),
+               ArrayErrorCode::kShape);
+  const auto entry = [&](const std::array<std::size_t, 4>& indices) -> T& {
+    const auto [p, q, r, s] = indices;
+    return g.At({p, q, r, s});
+  };
+  for (auto p = 0UZ; p < n; ++p) {
+    for (auto q = 0UZ; q < n; ++q) {
+      for (auto r = 0UZ; r < n; ++r) {
+        for (auto s = 0UZ; s < n; ++s) {
+          const std::array pqrs{p, q, r, s}, rspq{r, s, p, q};
+          const std::array qpsr{q, p, s, r}, srqp{s, r, q, p};
+          if (std::min({rspq, qpsr, srqp}) < pqrs) {
+            continue;
+          }
+          const auto a = entry(pqrs), b = entry(rspq);
+          const auto c = std::conj(entry(qpsr)), d = std::conj(entry(srqp));
+          ArrayRequire(CINativeWithinRoundoff(a, b) &&
+                           CINativeWithinRoundoff(a, c) &&
+                           CINativeWithinRoundoff(a, d),
+                       ArrayErrorCode::kNumeric);
+          if (CIHamiltonianView<T>::Equal(a, b) &&
+              CIHamiltonianView<T>::Equal(a, c) &&
+              CIHamiltonianView<T>::Equal(b, d) &&
+              CIHamiltonianView<T>::Equal(c, d)) {
+            continue;
+          }
+          auto mean = CINativeMean(CINativeMean(a, b), CINativeMean(c, d));
+          if (pqrs == qpsr || pqrs == srqp) {
+            mean = T{mean.real()};
+          }
+          entry(pqrs) = entry(rspq) = mean;
+          entry(qpsr) = entry(srqp) = std::conj(mean);
+        }
+      }
+    }
+  }
+}
+
 // Build the compact second-order active Hamiltonian, or its directional
 // derivative. Scratch is the occupied square and quartet in local order.
 template <bool spatial, bool derivative = false, LapackScalar T>

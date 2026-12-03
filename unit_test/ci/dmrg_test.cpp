@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <complex>
@@ -14,10 +15,13 @@
 #include <ranges>
 #include <span>
 #include <string>
+#include <utility>
 
 #include <gtest/gtest.h>
 
+#include "ci/dmrg_rdm.hpp"
 #include "ci/sigma.hpp"
+#include "icmr/l0_oracle.hpp"
 #include "mcscf/root_overlap.hpp"
 #include "utils/cast.hpp"
 #include "utils/msg.hpp"
@@ -377,11 +381,19 @@ static void CheckDMRGWeightedSector(ExecutionContext& context,
   constexpr DMRGStateRoot bra{0, 0}, ket{1, 1};
   solver.SpinFreeRDMInto(bra, ket, d, g);
   const auto forward = rho;
+  std::array<double, n * n> canonical{};
+  DMRGCanonicalRDMInto(
+      solver, bra, ket, 1, ICRDMStorageLayout::kFullPacked,
+      owns ? std::span<double>(canonical) : std::span<double>{});
   solver.SpinFreeRDMInto(ket, bra, d, g);
   if (owns) {
     EXPECT_NEAR(std::abs(d.At({0, 2})), std::sqrt(2.), 1e-9);
     for (auto p = 0UZ; p < n; ++p) {
       for (auto q = 0UZ; q < n; ++q) {
+        EXPECT_NEAR(canonical[p * n + q], forward[q * n + p], 1e-9);
+        if (labels[p] == labels[q]) {
+          EXPECT_LT(std::abs(canonical[p * n + q]), 1e-12);
+        }
         EXPECT_NEAR(d.At({p, q}), forward[q * n + p], 1e-9);
         auto partial_trace = 0.;
         for (auto r = 0UZ; r < n; ++r) {
@@ -637,7 +649,23 @@ static void CheckDMRGSpinorCharge(ExecutionContext& context,
   const auto forward_two = native_two;
   solver.RawRDMInto<1>(right, left, d1, root);
   solver.RawRDMInto<2>(right, left, d2, root);
+  std::array<T, sites * sites> canonical{};
+  DMRGCanonicalRDMInto(solver, left, right, 1, ICRDMStorageLayout::kFullPacked,
+                       owns ? std::span<T>(canonical) : std::span<T>{}, root);
   if (owns) {
+    double allowed = 0.;
+    for (std::size_t p = 0; p < sites; ++p) {
+      for (std::size_t q = 0; q < sites; ++q) {
+        const T value = canonical[p * sites + q];
+        EXPECT_LT(std::abs(value - forward_one[p * sites + q]), 1e-10);
+        if (charges[p] == charges[q]) {
+          EXPECT_LT(std::abs(value), 1e-12);
+        } else {
+          allowed = std::max(allowed, std::abs(value));
+        }
+      }
+    }
+    EXPECT_GT(allowed, .1);
     CIDeterminantOperator op(input, budget.GetAllocator(),
                              budget.AvailableBytes());
     const auto& det = op.Space();
@@ -696,6 +724,486 @@ static void CheckDMRGSpinorCharge(ExecutionContext& context,
   }
 }
 
+static void CheckCanonicalSU2(ExecutionContext& context,
+                              const std::filesystem::path& scratch, int spin,
+                              bool exhaustive) {
+  constexpr auto n = 4UZ;
+  constexpr std::array columns{0UZ, 1UZ, 2UZ, 3UZ};
+  const auto sys =
+      L0ScalarSystem::CreateRandom(0, n, 0, 2 + spin / 2, 2 - spin / 2);
+  const CIHamiltonianView<double> input{
+      {{BasisDigest{1}, AoRepresentation::kSpherical, n},
+       {BasisDigest{2}, 1},
+       {BasisDigest{3}, 1},
+       columns},
+      {sys.h1, {n, n}},
+      {sys.g_chem, {n, n, n, n}},
+      4,
+      sys.e_nuc,
+      CIOrbitalLayout::kInterleavedSpatial};
+  const auto [parts, mps] = DMRGTestPaths(context, scratch);
+  DMRGSolver<> solver(parts, SystemAllocator(), 120UZ << 20,
+                      {.stack_bytes = 64UZ << 20,
+                       .bond_dimension = 48,
+                       .threads = 2,
+                       .twice_spin = spin,
+                       .energy_tolerance = 1e-14,
+                       .davidson_tolerance = 1e-20,
+                       .mps_directory = mps},
+                      &context);
+  std::array<double, 2> energies{};
+  solver.PrepareSectors(2, context);
+  solver.SolveInto(input, energies, {.root_weights = std::array{.7, .3}});
+  std::array<std::size_t, 2> roots{};
+  for (auto i = 0UZ; i < 2; ++i) {
+    const auto match = std::ranges::min_element(
+        sys.cas_energies, {},
+        [&](double e) { return std::abs(e - energies[i]); });
+    roots[i] = as<std::size_t>(match - sys.cas_energies.begin());
+    ASSERT_NEAR(*match, energies[i], 1e-11);
+  }
+  const int root = context.Size() - 1;
+  const bool owner = context.Rank() == root;
+  const DMRGStateRoot b{0, 0}, k{0, 1};
+  // Fix the one undetermined real relative phase from the rank-one transition.
+  double phase = 1.;
+  for (std::size_t degree = 1; degree <= 4; ++degree) {
+    if (!exhaustive && degree == 3) {
+      continue;
+    }
+    const auto dense =
+        owner ? sys.ComputeCanonicalRDM(degree, sys.cas_states[roots[0]],
+                                        sys.cas_states[roots[1]])
+              : std::vector<double>{};
+    const auto compare = [&](ICRDMStorageLayout layout) {
+      const auto size = ICRDMElements<double>(n, degree, layout)[degree];
+      auto result =
+          AllocateSolverBuffer<double>(SystemAllocator(), owner ? size : 0);
+      const auto profile = DMRGCanonicalRDMInto(solver, b, k, degree, layout,
+                                                result.Span(), root);
+      if (!owner) {
+        return;
+      }
+      std::size_t at = 0;
+      double error = 0., norm = 0., refnorm = 0.;
+      const auto compare_at = [&](std::size_t ix) {
+        const auto delta = result.Data()[at++] - phase * dense[ix];
+        error = std::max(error, std::abs(delta));
+        norm += delta * delta;
+        refnorm += dense[ix] * dense[ix];
+      };
+      if (degree < 4 || layout == ICRDMStorageLayout::kDense) {
+        if (degree == 1) {
+          double dot = 0;
+          for (std::size_t i = 0; i < size; ++i) {
+            dot += dense[i] * result.Data()[i];
+          }
+          ASSERT_GT(std::abs(dot), 1e-8);
+          phase = dot < 0 ? -1. : 1.;
+        }
+        for (std::size_t i = 0; i < size; ++i) {
+          compare_at(i);
+        }
+      } else {
+        const auto visit = [&](std::array<std::size_t, 4> pairs) {
+          std::size_t p = 0, q = 0;
+          for (auto pair : pairs) {
+            p = p * n + pair / n;
+            q = q * n + pair % n;
+          }
+          compare_at(p * n * n * n * n + q);
+        };
+        if (layout == ICRDMStorageLayout::kFullPacked) {
+          for (auto d = 0UZ; d < n * n; ++d)
+            for (auto c = 0UZ; c <= d; ++c)
+              for (auto h = 0UZ; h <= c; ++h)
+                for (auto a = 0UZ; a <= h; ++a) {
+                  visit({a, h, c, d});
+                }
+        } else {
+          for (auto h = 0UZ; h < n * n; ++h)
+            for (auto a = 0UZ; a <= h; ++a)
+              for (auto d = 0UZ; d < n * n; ++d)
+                for (auto c = 0UZ; c <= d; ++c) {
+                  visit({a, h, c, d});
+                }
+        }
+      }
+      if (exhaustive) {
+        msg::println(
+            "SU2 spin={} rank={} layout={} payload={} fragment_peak={} "
+            "fragment_total={} sweep={:.6f} sort={:.6f} max_error={:.3e} "
+            "norm_error={:.3e}",
+            spin, degree, as<int>(layout), result.Bytes(),
+            profile.fragment_peak_bytes, profile.fragment_total_bytes,
+            profile.sweep_seconds, profile.sort_seconds, error,
+            std::sqrt(norm / refnorm));
+      }
+      EXPECT_EQ(at, size);
+      EXPECT_GT(refnorm, 1e-8);
+      EXPECT_LT(error, 1e-9) << spin << " " << degree;
+      EXPECT_LT(std::sqrt(norm / refnorm), 1e-9) << spin << " " << degree;
+    };
+    if (degree != 4 || exhaustive) {
+      compare(ICRDMStorageLayout::kDense);
+    }
+    if (degree == 4) {
+      if (exhaustive) {
+        compare(ICRDMStorageLayout::kPartialPacked);
+      }
+      compare(ICRDMStorageLayout::kFullPacked);
+    }
+  }
+  solver.SelectSector(1);
+  std::array<double, 1> other_energy{};
+  solver.SolveInto(input, other_energy, {.twice_spin = spin == 0 ? 2 : 0});
+  std::array<double, n * n> forbidden;
+  forbidden.fill(1.);
+  const auto profile = DMRGCanonicalRDMInto(
+      solver, b, {1, 0}, 1, ICRDMStorageLayout::kDense,
+      owner ? std::span<double>(forbidden) : std::span<double>{}, root);
+  EXPECT_EQ(profile.sweeps, 0UZ);
+  if (owner) {
+    EXPECT_TRUE(
+        std::ranges::all_of(forbidden, [](double v) { return v == 0.; }));
+  }
+}
+
+static void CheckCanonicalSGF(ExecutionContext& context,
+                              const std::filesystem::path& scratch) {
+  using T = std::complex<double>;
+  constexpr auto n = 6UZ, electrons = 4UZ, dim = 15UZ;
+  constexpr std::array columns{0UZ, 1UZ, 2UZ, 3UZ, 4UZ, 5UZ};
+  const auto allocator = SystemAllocator();
+  constexpr auto budget = 120UZ << 20;
+  std::array<T, n * n> one{}, factor{};
+  std::array<T, n * n * n * n> two{};
+  for (auto p : columns) {
+    for (auto q : columns) {
+      const auto angle = as<double>(p) - as<double>(q);
+      one[p * n + q] = p == q ? -.9 + .31 * p
+                              : .17 * std::cos((p + 1) * (q + 1)) *
+                                    std::polar(1., .31 * angle);
+      factor[p * n + q] =
+          .25 * std::sin(1. + (p + 1) * (q + 1)) * std::polar(1., .47 * angle);
+    }
+  }
+  for (auto p = 0UZ; p < factor.size(); ++p) {
+    for (auto q = 0UZ; q < factor.size(); ++q) {
+      two[p * factor.size() + q] = factor[p] * factor[q];
+    }
+  }
+  const CIHamiltonianView<T> input{
+      {{BasisDigest{1}, AoRepresentation::kSpinor, n},
+       {BasisDigest{2}, 1},
+       {BasisDigest{3}, 1},
+       columns},
+      {one, {n, n}},
+      {two, {n, n, n, n}},
+      electrons,
+      0.,
+      CIOrbitalLayout::kSpinOrbital};
+  CIDeterminantOperator<T> oracle(input, allocator, budget);
+  const auto [parts, mps] = DMRGTestPaths(context, scratch);
+  DMRGSolver<block2::ElemOpTypes::SGF, T> solver(parts, allocator, budget,
+                                                 {.stack_bytes = 64UZ << 20,
+                                                  .bond_dimension = 48,
+                                                  .threads = 2,
+                                                  .energy_tolerance = 1e-13,
+                                                  .davidson_tolerance = 1e-19,
+                                                  .mps_directory = mps},
+                                                 &context);
+  std::array<double, 2> energy{};
+  solver.SolveInto(input, energy);
+  std::array<std::array<T, dim>, 2> vectors{};
+  for (auto i = 0UZ; i < 2; ++i) {
+    solver.RootDeterminantsInto(
+        false, i, context.Rank() == 0 ? &oracle.Space() : nullptr,
+        context.Rank() == 0 ? std::span<T>(vectors[i]) : std::span<T>{});
+    context.Broadcast(std::span(vectors[i]), 0);
+    std::array<T, dim> hv{};
+    oracle.ApplyBlock(NDArray<const T, 2>(vectors[i], {dim, 1}),
+                      NDArray<T, 2>(hv, {dim, 1}));
+    double residual = 0.;
+    for (auto j = 0UZ; j < dim; ++j) {
+      residual += std::norm(hv[j] - energy[i] * vectors[i][j]);
+    }
+    EXPECT_LT(std::sqrt(residual), 1e-9);
+  }
+  const int root = context.Size() - 1;
+  const bool owns = context.Rank() == root;
+  const DMRGStateRoot b{0, 0}, k{0, 1};
+  Buffer<T> lower = AllocateSolverBuffer<T>(allocator, owns ? 1UZ : 0UZ);
+  for (const auto state : {b, k}) {
+    T overlap{};
+    DMRGCanonicalRDMInto(solver, b, state, 0, ICRDMStorageLayout::kFullPacked,
+                         owns ? std::span(&overlap, 1) : std::span<T>{}, root);
+    if (owns) {
+      T ref{};
+      for (auto i = 0UZ; i < dim; ++i) {
+        ref += std::conj(vectors[0][i]) * vectors[state.root][i];
+      }
+      EXPECT_NEAR(std::abs(ref - overlap), 0., 1e-11);
+      if (state.root == k.root) {
+        lower.Data()[0] = overlap;
+      }
+    }
+  }
+  const auto check = [&]<std::size_t degree>() {
+    const auto m = CIParticleCombination(n, degree);
+    auto ref = AllocateSolverBuffer<T>(allocator, owns ? m * m : 0);
+    if (owns) {
+      CIPackedRDMFromDeterminantsInto<degree, T>(
+          n, electrons, {vectors[0], {dim}}, {vectors[1], {dim}},
+          NDArray<T, 2>(ref.Span(), {m, m}), allocator);
+    }
+    std::array<std::size_t, 2 * degree> axes{};
+    axes.fill(n);
+    auto raw =
+        AllocateSolverBuffer<T>(allocator, owns ? ArrayProduct(axes) : 0);
+    solver.template RawRDMInto<degree>(
+        b, k,
+        owns ? NDArray<T, 2 * degree>(raw.Span(), axes)
+             : NDArray<T, 2 * degree>{},
+        root);
+    constexpr auto power = [] {
+      std::size_t size = 1;
+      for (std::size_t i = 0; i < degree; ++i) {
+        size *= n;
+      }
+      return size;
+    }();
+    struct Tuple {
+      std::size_t index = 0, raw_reverse = 0;
+      int sign = 0;
+      bool canonical = false;
+    };
+    std::array<Tuple, power> tuples{};
+    for (auto x = 0UZ; x < power; ++x) {
+      auto t = x;
+      std::array<std::size_t, degree> a{};
+      unsigned mask = 0;
+      int sign = 1;
+      std::size_t reverse = 0;
+      for (auto i = degree; i-- > 0;) {
+        a[i] = t % n;
+        t /= n;
+        reverse = reverse * n + a[i];
+        for (auto j = i + 1; j < degree; ++j) {
+          if (a[i] == a[j]) {
+            sign = 0;
+          } else if (a[i] > a[j]) {
+            sign = -sign;
+          }
+        }
+        mask |= 1U << a[i];
+      }
+      std::size_t index = 0;
+      for (unsigned z = 0; z < mask; ++z) {
+        index += std::popcount(z) == as<int>(degree);
+      }
+      tuples[x] = {index, reverse, sign,
+                   sign != 0 && std::ranges::is_sorted(a)};
+    }
+    for (auto layout :
+         {ICRDMStorageLayout::kFullPacked, ICRDMStorageLayout::kPartialPacked,
+          ICRDMStorageLayout::kDense}) {
+      const auto extent = ICRDMElements<T>(n, degree, layout)[degree];
+      auto out = AllocateSolverBuffer<T>(allocator, owns ? extent : 0);
+      const auto profile =
+          DMRGCanonicalRDMInto(solver, b, k, degree, layout, out.Span(), root);
+      EXPECT_EQ(profile.sweeps, 1UZ);
+      if (!owns) {
+        continue;
+      }
+      double err = 0., raw_err = 0., mag = 0.;
+      for (auto x = 0UZ; x < power; ++x) {
+        const auto p = tuples[x];
+        if (layout != ICRDMStorageLayout::kDense && !p.canonical) {
+          continue;
+        }
+        for (auto y = 0UZ; y < power; ++y) {
+          const auto q = tuples[y];
+          if (layout == ICRDMStorageLayout::kFullPacked && !q.canonical) {
+            continue;
+          }
+          const auto addr =
+              layout == ICRDMStorageLayout::kFullPacked
+                  ? p.index * m + q.index
+                  : (layout == ICRDMStorageLayout::kPartialPacked ? p.index
+                                                                  : x) *
+                            power +
+                        y;
+          const auto expected = p.sign && q.sign
+                                    ? as<double>(p.sign * q.sign) *
+                                          ref.Data()[p.index * m + q.index]
+                                    : T{};
+          mag = std::max(mag, std::abs(expected));
+          err = std::max(err, std::abs(out.Data()[addr] - expected));
+          raw_err = std::max(raw_err,
+                             std::abs(out.Data()[addr] -
+                                      raw.Data()[x * power + q.raw_reverse]));
+        }
+      }
+      EXPECT_GT(mag, 1e-4);
+      EXPECT_LT(err, 1e-10) << degree << " " << as<int>(layout);
+      EXPECT_LT(raw_err, 1e-11) << degree << " " << as<int>(layout);
+      if (layout == ICRDMStorageLayout::kFullPacked) {
+        // Inserting the contracted orbital at the end of each list adds
+        // one sign per occupied orbital above it.
+        auto i = 0UZ;
+        for (unsigned p = 0; p < (1U << n); ++p) {
+          if (std::popcount(p) != as<int>(degree - 1)) {
+            continue;
+          }
+          for (unsigned q = 0; q < (1U << n); ++q) {
+            if (std::popcount(q) != as<int>(degree - 1)) {
+              continue;
+            }
+            T trace{};
+            for (unsigned bit = 1; bit < (1U << n); bit <<= 1) {
+              if ((p | q) & bit) {
+                continue;
+              }
+              auto row = 0UZ, col = 0UZ;
+              for (unsigned s = 0; s < std::max(p | bit, q | bit); ++s) {
+                if (std::popcount(s) == as<int>(degree)) {
+                  row += s < (p | bit);
+                  col += s < (q | bit);
+                }
+              }
+              const auto parity = std::popcount((p ^ q) & ~(bit - 1)) % 2;
+              trace += (parity ? -1. : 1.) * out.Data()[row * m + col];
+            }
+            EXPECT_LT(std::abs(trace - as<double>(electrons + 1 - degree) *
+                                           lower.Data()[i++]),
+                      1e-10);
+          }
+        }
+        EXPECT_EQ(i, lower.Size());
+        lower = std::move(out);
+      }
+    }
+  };
+  std::array<T, n * n> plain{}, permuted{};
+  constexpr std::array<std::uint64_t, n> new_index{2, 4, 1, 5, 0, 3};
+  const auto bound = [&](auto& values) {
+    return owns ? std::span<T>(values) : std::span<T>{};
+  };
+  DMRGCanonicalRDMInto(solver, b, k, 1, ICRDMStorageLayout::kFullPacked,
+                       bound(plain), root);
+  DMRGCanonicalRDMInto(solver, b, k, 1, ICRDMStorageLayout::kFullPacked,
+                       bound(permuted), root, new_index);
+  if (owns) {
+    for (std::size_t p = 0; p < n; ++p) {
+      for (std::size_t q = 0; q < n; ++q) {
+        EXPECT_LT(std::abs(permuted[new_index[p] * n + new_index[q]] -
+                           plain[p * n + q]),
+                  1e-11);
+      }
+    }
+  }
+  check.template operator()<1>();
+  check.template operator()<2>();
+  check.template operator()<3>();
+  check.template operator()<4>();
+}
+
+static void CheckNativeSewing(ExecutionContext& context,
+                              const std::filesystem::path& scratch) {
+  using T = std::complex<double>;
+  constexpr auto n = 4UZ;
+  constexpr std::array columns{0UZ, 1UZ, 2UZ, 3UZ};
+  constexpr std::array<std::uint16_t, n> charges{0, 1, 0, 1};
+  std::array<T, n * n> matrix{};
+  std::array<T, n * n * n * n> repulsion{};
+  NDArray<T, 2> h(matrix, {n, n});
+  h.At({0, 0}) = h.At({1, 1}) = -.6;
+  h.At({2, 2}) = h.At({3, 3}) = .2;
+  h.At({0, 2}) = h.At({3, 1}) = T{.31, .29};
+  h.At({1, 3}) = h.At({2, 0}) = T{.31, -.29};
+  const CIHamiltonianView<T> input{
+      {{BasisDigest{1}, AoRepresentation::kSpherical, n},
+       {BasisDigest{2}, 1},
+       {BasisDigest{3}, 1},
+       columns},
+      h.AsConst(),
+      {repulsion, {n, n, n, n}},
+      1,
+      0.,
+      CIOrbitalLayout::kSpinOrbital};
+  const auto [parts, mps] = DMRGTestPaths(context, scratch);
+  const auto allocator = SystemAllocator();
+  constexpr std::size_t limit = 96UZ << 20;
+  DMRGSolver<block2::ElemOpTypes::SGF, T> solver(parts, allocator, limit,
+                                                 {.stack_bytes = 32UZ << 20,
+                                                  .bond_dimension = 16,
+                                                  .threads = 2,
+                                                  .mps_directory = mps},
+                                                 &context);
+  solver.PrepareSectors(2, context);
+  const CIDeterminantSpace space(n, 1, allocator, limit);
+  std::array<std::array<T, n>, 2> vectors{};
+  for (std::size_t i = 0; i < 2; ++i) {
+    solver.SelectSector(i);
+    std::array<double, 1> energy{};
+    solver.SolveInto(input, energy, {charges, as<std::uint16_t>(i)});
+    solver.RootDeterminantsInto(
+        false, 0, context.Rank() == 0 ? &space : nullptr,
+        context.Rank() == 0 ? std::span<T>(vectors[i]) : std::span<T>{});
+  }
+  constexpr std::array<std::size_t, n> partners{1, 0, 3, 2};
+  constexpr std::array<std::uint8_t, n> phases{1, 3, 1, 3};
+  const MonomialAntiunitaryAction theta(partners, phases, -1);
+  for (std::size_t b = 0; b < 2; ++b) {
+    for (std::size_t k = 0; k < 2; ++k) {
+      const T native =
+          solver.AcceptedKramersSewing({b, 0}, {k, 0}, theta, allocator, limit);
+      if (context.Rank() == 0) {
+        T expected{};
+        for (std::size_t p = 0; p < n; ++p) {
+          expected += MonomialQuarterTurn(
+              phases[p], std::conj(vectors[b][partners[p]] * vectors[k][p]));
+        }
+        EXPECT_LT(std::abs(native - expected), 1e-10);
+        EXPECT_NEAR(std::abs(native), double(b != k), 1e-10);
+      }
+    }
+  }
+  const auto version = solver.CaptureAcceptedMPSVersion();
+  ASSERT_TRUE(solver.MatchesAcceptedMPSVersion(context, version));
+  const auto mate = solver.KramersPartner({0, 0}, theta, allocator, limit);
+  const auto sewing =
+      solver.AcceptedKramersSewing(mate, {0, 0}, theta, allocator, limit);
+  EXPECT_NEAR(std::abs(sewing - T{1}), 0., 1e-10);
+  const int root = context.Size() - 1;
+  std::array<T, n * n> d1{};
+  const auto out = context.Rank() == root ? std::span<T>(d1) : std::span<T>{};
+  DMRGCanonicalRDMInto(solver, mate, mate, 1, ICRDMStorageLayout::kFullPacked,
+                       out, root);
+  context.Broadcast(std::span(d1), root);
+  std::array<T, 36> absent;
+  absent.fill(T{1});
+  const auto empty_rank = DMRGCanonicalRDMInto(
+      solver, mate, mate, 2, ICRDMStorageLayout::kFullPacked,
+      context.Rank() == root ? std::span<T>(absent) : std::span<T>{}, root);
+  EXPECT_EQ(empty_rank.sweeps, 0UZ);
+  if (context.Rank() == root) {
+    EXPECT_TRUE(std::ranges::all_of(absent, [](T v) { return v == T{}; }));
+  }
+  if (context.Rank() == 0) {
+    for (std::size_t p = 0; p < n; ++p) {
+      for (std::size_t q = 0; q < n; ++q) {
+        const auto expected =
+            MonomialQuarterTurn(as<unsigned>((4 + phases[q] - phases[p]) & 3),
+                                vectors[0][p] * std::conj(vectors[0][q]));
+        EXPECT_LT(std::abs(d1[partners[p] * n + partners[q]] - expected),
+                  1e-10);
+      }
+    }
+  }
+}
+
 TEST(DMRGSolver, NativeHamiltonianModes) {
   Runtime runtime(
       RuntimeOptions{.use_mpi = std::getenv("AUTOQC_DMRG_MPI") != nullptr,
@@ -737,6 +1245,15 @@ TEST(DMRGSolver, NativeHamiltonianModes) {
   EXPECT_NO_THROW(check.template operator()<block2::ElemOpTypes::SU2>(true));
   EXPECT_NO_THROW(CheckDMRGWeightedSector(context, base / "weighted-sector"));
   EXPECT_NO_THROW(CheckDMRGSpinorCharge(context, base / "spinor-charge"));
+  const bool exhaustive = std::getenv("AUTOQC_DMRG_EXHAUSTIVE") != nullptr;
+  EXPECT_NO_THROW(
+      CheckCanonicalSU2(context, base / "canonical-singlet", 0, exhaustive));
+  if (exhaustive) {
+    EXPECT_NO_THROW(
+        CheckCanonicalSU2(context, base / "canonical-triplet", 2, true));
+  }
+  EXPECT_NO_THROW(CheckCanonicalSGF(context, base / "canonical-sgf"));
+  EXPECT_NO_THROW(CheckNativeSewing(context, base / "sewing"));
   const auto real_density = base / "high-density-real";
   const auto complex_density = base / "high-density-complex";
   EXPECT_NO_THROW(CheckDMRGHighDensities<double>(context, real_density));

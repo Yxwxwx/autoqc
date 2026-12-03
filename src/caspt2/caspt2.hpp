@@ -443,9 +443,16 @@ inline Buffer<double> CASPT2MolcasCoordinates(ICScalarFamily family,
   }
   auto product = AllocateSolverBuffer<double>(allocator, ArrayMultiply(n, n));
   NDArray<double, 2> sc(product.Span(), {n, n});
-  MatmulInto(s, c.AsConst(), sc);
   auto scaled = AllocateSolverBuffer<double>(allocator, ArrayMultiply(n, n));
   NDArray<double, 2> sn(scaled.Span(), {n, n});
+  // Use the same checked Hermitian metric that produced x. The subsequent
+  // normalization can amplify roundoff from the two BLAS products.
+  for (std::size_t i = 0; i < n; ++i) {
+    for (std::size_t j = i; j < n; ++j) {
+      sn.At({i, j}) = sn.At({j, i}) = 0.5 * s.At({i, j}) + 0.5 * s.At({j, i});
+    }
+  }
+  MatmulInto(sn.AsConst(), c.AsConst(), sc);
   MatmulInto(c.Adjoint(), sc.AsConst(), sn);
   basis = {};
   auto norms = AllocateSolverBuffer<double>(allocator, n);
@@ -481,8 +488,10 @@ inline Buffer<double> CASPT2MolcasCoordinates(ICScalarFamily family,
                           : 0.;
   }
   for (std::size_t i = 0; i < n; ++i) {
-    for (std::size_t j = 0; j < n; ++j) {
-      sn.At({i, j}) *= scale.Data()[i] * scale.Data()[j];
+    for (std::size_t j = i; j < n; ++j) {
+      const auto value = 0.5 * sn.At({i, j}) + 0.5 * sn.At({j, i});
+      sn.At({i, j}) = sn.At({j, i}) =
+          value * (scale.Data()[i] * scale.Data()[j]);
     }
   }
   auto metric =
@@ -771,10 +780,14 @@ CASPT2Result<T> RunCASPT2(
   // Build common (SA or SS) Fock for XMS / MS-MR / SS.
   const Timer<> orbital_timer;
   auto ints = ints_in.Clone(allocator);
-  const NDArray<const T, 2> fock_rdm1 =
-      external_sa_rdm1.has_value()
-          ? *external_sa_rdm1
-          : NDArray<const T, 2>(base_ref.sa_rdm1.Span(), {na, na});
+  const auto state_density =
+      n_m == 1 && !external_sa_rdm1 && base_ref.has_immutable_sa_rdm1
+          ? base_ref.ComputeRDM(0, 0, 1, allocator, context)
+          : ICReferenceRDM<T>{};
+  const auto fock_rdm1 = external_sa_rdm1.value_or(
+      NDArray<const T, 2>(state_density.rdm1.Size() ? state_density.rdm1.Span()
+                                                    : base_ref.sa_rdm1.Span(),
+                          {na, na}));
   Buffer<double> eps_i, eps_e;
   ICPrepareFockAndOrbitals(ints, fock_rdm1, options.semicanonicalize, allocator,
                            eps_i, eps_e, context);
@@ -802,6 +815,9 @@ CASPT2Result<T> RunCASPT2(
   prep_flags.need_active_fock = true;
   prep_flags.need_rhs = true;
   prep_flags.max_rdm_rank = 4;
+  prep_flags.close_scalar_particle_traces =
+      options.ipea_kind == CASPT2IPEAKind::kScalarOpenMolcas &&
+      options.ipea_shift > 0;
 
   // For SS-SR with state-specific Fock, evaluate each state's amplitudes
   // and cross-state couplings in that state's semicanonical I/E frame.
@@ -1748,6 +1764,9 @@ CASPT2Result<T> RunCASPT2(
   res.e_total = res.total_energies.Span()[0];
   res.e_corr = res.corr_energies.Span()[0];
   res.profile.memory.peak_bytes = res.iteration_owner->Stats().peak_bytes;
+  if (ref_in.source) {
+    res.profile.native_rdm = ref_in.source->Profile();
+  }
   res.wall_seconds = timer.Elapsed().wall;
   return res;
 }
@@ -1759,9 +1778,16 @@ class CASPT2 {
 
  public:
   CASPT2(const HF& hf, const MCSCFResult<targets, T>& mcscf)
-      : hf_(hf), mcscf_(mcscf) {}
+      : CASPT2(hf, ICMCSCFReference<targets, T>{mcscf}) {}
+
+  CASPT2(const HF& hf, ICMCSCFReference<targets, T> input)
+      : hf_(hf), mcscf_(input.result), reference_(std::move(input)) {}
 
   CASPT2Result<T> Run(const CASPT2Options& options = {}) const {
+    if (reference_.bound_context) {
+      ArrayRequire(!reference_.lifetime.expired(), ArrayErrorCode::kLayout);
+      return Run(*reference_.bound_context, options);
+    }
     Runtime runtime;
     ExecutionContext context(runtime);
     auto res = Run(context, options);
@@ -1774,12 +1800,19 @@ class CASPT2 {
                       const CASPT2Options& options = {},
                       std::span<const std::size_t> model_subset = {}) const {
     options.Validate(kSpinor);
+    const auto native_reservation = reference_.ReserveNative(context);
     const auto& mol = mcscf_.reference.Molecule();
     const auto owner = mol.ResourceOwner();
     const auto available =
         owner ? owner->AvailableBytes() : mol.MaxMemoryBytes();
-    const auto limit = ICCommonCapacity(
-        &context, ICIterationLimit(options.execution, &context, available));
+    const auto native_bytes =
+        reference_.factory ? mcscf_.native_reservation_bytes : 0UZ;
+    const auto cap = ICIterationLimit(options.execution, &context);
+    if (reference_.factory) {
+      context.Require(native_bytes < cap, ArrayErrorCode::kWorkspace);
+    }
+    const auto limit =
+        ICCommonCapacity(&context, std::min(cap - native_bytes, available));
     BudgetAllocator<true> input_memory(mol.GetAllocator(), limit);
     const auto allocator = input_memory.GetAllocator();
     const auto partition =
@@ -1804,14 +1837,21 @@ class CASPT2 {
         context, hf_, mcscf_, partition, ICIntegralDemand::kCASPT2, allocator,
         options.integral_backend);
     const double ao2mo = input_timer.Elapsed().wall;
-    const auto full_ref =
-        ICReference<T>::FromMCSCF(mcscf_, ints, allocator, &context);
+    const auto cache = std::min(limit / 32, 32UZ << 20);
+    const auto full_ref = reference_.Prepare(
+        ints, allocator, context,
+        {cache, options.execution.storage == ICStorage::kOutOfCore,
+         options.execution.scratch_dir});
     const double reference_time = input_timer.Elapsed().wall - ao2mo;
     auto compute = [&](const ICReference<T>& reference,
                        std::optional<NDArray<const T, 2>> ensemble = {}) {
       auto controls = options;
-      controls.execution.memory_budget_bytes =
-          ICCommonCapacity(&context, input_memory.AvailableBytes());
+      controls.execution.memory_budget_bytes = ICCommonCapacity(
+          &context,
+          input_memory.AvailableBytes() -
+              std::min(input_memory.AvailableBytes(),
+                       full_ref.source ? full_ref.source->CacheUnspentBytes()
+                                       : 0UZ));
       ArrayRequire(controls.execution.memory_budget_bytes > 0,
                    ArrayErrorCode::kWorkspace);
       auto value = RunCASPT2<T>(ints, reference, controls, mol.GetAllocator(),
@@ -1846,6 +1886,7 @@ class CASPT2 {
  private:
   const HF& hf_;
   const MCSCFResult<targets, T>& mcscf_;
+  ICMCSCFReference<targets, T> reference_;
 };
 
 template <class HF, std::size_t targets, LapackScalar T>

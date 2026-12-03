@@ -713,6 +713,9 @@ MRCIResult<T> RunMRCIWithSource(const ICMOIntegrals<T>& ints_in,
     CollectivePhase(context, [&] { ladder->Finish(res.profile); });
   }
   res.profile.memory.peak_bytes = res.iteration_owner->Stats().peak_bytes;
+  if (ref.source) {
+    res.profile.native_rdm = ref.source->Profile();
+  }
   res.wall_seconds = timer.Elapsed().wall;
   return res;
 }
@@ -730,9 +733,16 @@ template <class HF, std::size_t targets, LapackScalar T>
 class MRCI {
  public:
   MRCI(const HF& hf, const MCSCFResult<targets, T>& mcscf)
-      : hf_(hf), mcscf_(mcscf) {}
+      : MRCI(hf, ICMCSCFReference<targets, T>{mcscf}) {}
+
+  MRCI(const HF& hf, ICMCSCFReference<targets, T> input)
+      : hf_(hf), mcscf_(input.result), reference_(std::move(input)) {}
 
   MRCIResult<T> Run(const MRCIOptions& options = {}) const {
+    if (reference_.bound_context) {
+      ArrayRequire(!reference_.lifetime.expired(), ArrayErrorCode::kLayout);
+      return Run(*reference_.bound_context, options);
+    }
     Runtime runtime;
     ExecutionContext context(runtime);
     auto res = Run(context, options);
@@ -744,12 +754,19 @@ class MRCI {
   MRCIResult<T> Run(ExecutionContext& context, const MRCIOptions& options = {},
                     std::span<const std::size_t> model_subset = {}) const {
     options.Validate();
+    const auto native_reservation = reference_.ReserveNative(context);
     const auto& mol = mcscf_.reference.Molecule();
     const auto owner = mol.ResourceOwner();
     const auto available =
         owner ? owner->AvailableBytes() : mol.MaxMemoryBytes();
-    const auto limit = ICCommonCapacity(
-        &context, ICIterationLimit(options.execution, &context, available));
+    const auto native_bytes =
+        reference_.factory ? mcscf_.native_reservation_bytes : 0UZ;
+    const auto cap = ICIterationLimit(options.execution, &context);
+    if (reference_.factory) {
+      context.Require(native_bytes < cap, ArrayErrorCode::kWorkspace);
+    }
+    const auto limit =
+        ICCommonCapacity(&context, std::min(cap - native_bytes, available));
     BudgetAllocator<true> input_memory(mol.GetAllocator(), limit);
     const auto allocator = input_memory.GetAllocator();
     const auto partition =
@@ -775,16 +792,23 @@ class MRCI {
         ICMOIntegrals<T>::FromMCSCF(context, hf_, mcscf_, partition, demand,
                                     allocator, options.integral_backend);
     const double ao2mo = input_timer.Elapsed().wall;
-    const auto full_ref =
-        ICReference<T>::FromMCSCF(mcscf_, ints, allocator, &context);
+    const auto cache = std::min(limit / 32, 32UZ << 20);
+    const auto full_ref = reference_.Prepare(
+        ints, allocator, context,
+        {cache, options.execution.storage == ICStorage::kOutOfCore,
+         options.execution.scratch_dir});
     std::optional<ICReference<T>> subset;
     if (!model_subset.empty()) {
       subset.emplace(full_ref.Subset(model_subset, ints, allocator, &context));
     }
     const double reference_time = input_timer.Elapsed().wall - ao2mo;
     auto controls = options;
-    controls.execution.memory_budget_bytes =
-        ICCommonCapacity(&context, input_memory.AvailableBytes());
+    controls.execution.memory_budget_bytes = ICCommonCapacity(
+        &context,
+        input_memory.AvailableBytes() -
+            std::min(
+                input_memory.AvailableBytes(),
+                full_ref.source ? full_ref.source->CacheUnspentBytes() : 0UZ));
     ArrayRequire(controls.execution.memory_budget_bytes > 0,
                  ArrayErrorCode::kWorkspace);
     const auto publish = [&](ICExternalLadder<T>& out,
@@ -811,6 +835,7 @@ class MRCI {
  private:
   const HF& hf_;
   const MCSCFResult<targets, T>& mcscf_;
+  ICMCSCFReference<targets, T> reference_;
 };
 
 template <class HF, std::size_t targets, LapackScalar T>

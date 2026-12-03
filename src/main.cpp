@@ -520,6 +520,10 @@ static int Cli(std::span<const char* const> arguments) {
       "  find_package(autoqc CONFIG REQUIRED COMPONENTS native gto)\n"
       "  target_link_libraries(program PRIVATE autoqc::native autoqc::gto)\n"
       "endif()\n"
+      "if(autoqc_WITH_BLOCK2)\n"
+      "  find_package(autoqc CONFIG REQUIRED COMPONENTS dmrg)\n"
+      "  target_link_libraries(program PRIVATE autoqc::dmrg)\n"
+      "endif()\n"
       "autoqc_precompile_target(program)\n"
       "autoqc_prepare_wick_target(program)\n";
   for (const char* property :
