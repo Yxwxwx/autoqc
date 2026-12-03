@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <complex>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -1805,6 +1806,16 @@ struct ICPrepareFlags {
   ICTimeReversalPolicy time_reversal = ICTimeReversalPolicy::kAuto;
 };
 
+// Estimate one spinor pair worker's rank-six active intermediates.
+constexpr std::size_t ICSpinorActiveWorkerBytes(std::size_t na, bool metric,
+                                                bool dyall, bool active_fock) {
+  const auto n2 = ArrayMultiply(na, na);
+  const auto n6 = ArrayMultiply(ArrayMultiply(n2, n2), n2);
+  const auto slots =
+      (metric ? 5UZ : 0UZ) + (dyall ? 10UZ : 0UZ) + (active_fock ? 5UZ : 0UZ);
+  return ArrayMultiply(ArrayMultiply(slots, n6), sizeof(std::complex<double>));
+}
+
 struct ICPrepareProfile {
   double rdm_seconds = 0.0;
   double rdm_adjoint_seconds = 0.0;
@@ -1992,8 +2003,9 @@ ICPreparedBundle<T> ICPrepareBundle(
   bool stream_active = false;
   if constexpr (!std::same_as<Store, std::nullptr_t>) {
     if (store) {
-      CollectivePhase(context,
-                      [&] { stream_active = store->PrepareClasses(flags); });
+      CollectivePhase(context, [&] {
+        stream_active = store->PrepareClasses(flags, bundle, ints.dims);
+      });
     }
   }
   for (std::size_t c = 0; c < kClasses; ++c) {
@@ -2326,15 +2338,10 @@ ICPreparedBundle<T> ICPrepareBundle(
         ICRDMPairBytes<T>(na, flags.max_rdm_rank, rdm_layout);
     std::size_t per_worker_bytes = ArraySizeAdd(32UZ << 20, rdm_bytes);
     if constexpr (kSpinor) {
-      const auto na2 = ArrayMultiply(na, na);
-      const auto na6 = ArrayMultiply(ArrayMultiply(na2, na2), na2);
-      const auto ws_slots = (flags.need_metric ? 5UZ : 0UZ) +
-                            (flags.need_dyall ? 10UZ : 0UZ) +
-                            (flags.need_active_fock ? 5UZ : 0UZ);
-      per_worker_bytes = ArraySizeAdd(
-          per_worker_bytes,
-          ArraySizeAdd(rdm_bytes,
-                       ArrayMultiply(ArrayMultiply(ws_slots, na6), sizeof(T))));
+      const auto active = ICSpinorActiveWorkerBytes(
+          na, flags.need_metric, flags.need_dyall, flags.need_active_fock);
+      per_worker_bytes =
+          ArraySizeAdd(per_worker_bytes, ArraySizeAdd(rdm_bytes, active));
     } else {
       per_worker_bytes = ArraySizeAdd(per_worker_bytes, 32UZ << 20);
     }

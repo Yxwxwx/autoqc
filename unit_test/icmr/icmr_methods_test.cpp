@@ -120,8 +120,8 @@ TEST(ICMRMethods, SpinorAllMethodsMatchHilbertOracleAndRotationInvariance) {
   ref2.n_states = 2;
   ref2.ci_dim = sp.Dimension();
   ref2.sa_weights = AllocateSolverBuffer<double>(alloc, 2);
-  ref2.sa_weights.Span()[0] = 0.5;
-  ref2.sa_weights.Span()[1] = 0.5;
+  ref2.sa_weights.Span()[0] = 0.7;
+  ref2.sa_weights.Span()[1] = 0.3;
   ref2.ci_vectors = AllocateSolverBuffer<C>(alloc, 2 * ref2.ci_dim);
   const auto c0 = extract_cas(sys.cas_states[0]);
   const auto c1 = extract_cas(sys.cas_states[1]);
@@ -141,6 +141,12 @@ TEST(ICMRMethods, SpinorAllMethodsMatchHilbertOracleAndRotationInvariance) {
   const auto ref2_rot =
       ref2.RotateStates(NDArray<const C, 2>(u_rot, {2, 2}), ints, alloc, ctx);
 
+  EXPECT_TRUE(ref2_rot.has_immutable_sa_rdm1);
+  EXPECT_GT(std::abs(ref2_rot.sa_weight_matrix.Data()[1]), 1e-3);
+  for (std::size_t i = 0; i < ref2.sa_rdm1.Size(); ++i) {
+    EXPECT_NEAR(std::abs(ref2_rot.sa_rdm1.Data()[i] - ref2.sa_rdm1.Data()[i]),
+                0., 1e-13);
+  }
   // Build L0 exact Hilbert-space contracted spans (1-state and 2-state)
   const std::vector<std::vector<C>> l0_s1{sys.cas_states[0]};
   const std::vector<std::vector<C>> l0_s2{sys.cas_states[0], sys.cas_states[1]};
@@ -293,6 +299,25 @@ TEST(ICMRMethods, SpinorAllMethodsMatchHilbertOracleAndRotationInvariance) {
   xms_opt.full_fock = true;
   const auto xms2 = RunCASPT2<C>(ints, ref2, xms_opt, alloc, ctx);
   const auto xms2_rot = RunCASPT2<C>(ints, ref2_rot, xms_opt, alloc, ctx);
+  auto ms_options = xms_opt;
+  ms_options.variant = CASPT2Variant::kMS;
+  const auto ms = RunCASPT2<C>(ints, ref2, ms_options, alloc, ctx);
+  const auto exact_ms = L0SolveMSMRPT2Oracle<C>(
+      l0_s2, ext2, apply_h, apply_f_sa, 0, 0.0, alloc, false);
+  EXPECT_FALSE(ms.rotated_model_fock);
+  EXPECT_EQ(ms.reference_rotation.Size(), 0UZ);
+  EXPECT_EQ(ms.fock_policy, CASPT2FockPolicy::kEnsemble);
+  ASSERT_EQ(xms2.reference_rotation.Size(), 4UZ);
+  for (std::size_t j = 0; j < 2; ++j) {
+    EXPECT_NEAR(ms.total_energies.Data()[j], exact_ms.energies[j], 1e-10);
+    for (std::size_t i = 0; i < 2; ++i) {
+      const auto& u = xms2.reference_rotation;
+      const auto residual = ms.f_model.Data()[2 * i] * u.Data()[j] +
+                            ms.f_model.Data()[2 * i + 1] * u.Data()[2 + j] -
+                            u.Data()[2 * i + j] * xms2.fock_e0.Data()[j];
+      EXPECT_LT(std::abs(residual), 1e-11);
+    }
+  }
   for (std::size_t r = 0; r < 2; ++r) {
     EXPECT_NEAR(xms2.total_energies.Span()[r], l0_xms2.energies[r], 1e-10);
     EXPECT_NEAR(xms2_rot.total_energies.Span()[r],
@@ -329,6 +354,17 @@ TEST(ICMRMethods, SpinorAllMethodsMatchHilbertOracleAndRotationInvariance) {
   const auto ci2 = RunMRCI<C>(ints, ref2, m_opt, alloc, ctx);
   const auto ci2_rot = RunMRCI<C>(ints, ref2_rot, m_opt, alloc, ctx);
 #if defined(AUTOQC_USE_HDF5)
+  // The active-Fock Wick worker and the resident class matrices overlap.
+  constexpr ICSpaceDimensions dims{
+      .n_inactive = 2, .n_active = 6, .n_external = 2};
+  const auto placement = [&](std::size_t limit) {
+    return ICIterationPreflight<C>(
+        dims, 2, ICIntegralDemand::kCASPT2, ICRDMStorageLayout::kFullPacked,
+        limit, ICStorage::kAuto, {}, 0,
+        ICSpinorActiveWorkerBytes(dims.n_active, true, false, true));
+  };
+  EXPECT_TRUE(placement(9'500'000).stream_active_matrices);
+  EXPECT_FALSE(placement(32UZ << 20).stream_active_matrices);
   auto disk_mrci = m_opt;
   disk_mrci.execution.storage = ICStorage::kOutOfCore;
   disk_mrci.execution.rdm_layout = RDMLayoutPolicy::kPartialPacked;
@@ -443,10 +479,9 @@ TEST(ICMRMethods, IPEAShiftOfOneElectronPromotion) {
     options.ipea_kind = scalar ? CASPT2IPEAKind::kScalarOpenMolcas
                                : CASPT2IPEAKind::kSpinorDiagonal;
     options.ipea_shift = 0.3;
-    // The normalized external state has S=1. Primitive diagonal S is 1
-    // (spatial) or 1/2 (two equally occupied spinors); the hole weight is 1/2
-    // in both.
-    const double gap = 2 + options.ipea_shift * (scalar ? 0.5 : 0.25);
+    // The scalar primitive E_ra E_aa has one particle and two hole roles.
+    // The spinor diagonal has two equally occupied, norm-one-half primitives.
+    const double gap = 2 + options.ipea_shift * (scalar ? 1.5 : 0.25);
     EXPECT_NEAR(RunCASPT2<T>(ints, state, options, alloc).e_total,
                 -1 - 0.04 / gap, 1e-11);
   };
@@ -788,6 +823,25 @@ TEST(ICMRMethods, ScalarAllMethodsMatchHilbertOracleAndRotationInvariance) {
   xms_opt.full_fock = true;
   const auto xms2 = RunCASPT2<double>(ints, ref2, xms_opt, alloc, ctx);
   const auto xms2_rot = RunCASPT2<double>(ints, ref2_rot, xms_opt, alloc, ctx);
+  auto ms_options = xms_opt;
+  ms_options.variant = CASPT2Variant::kMS;
+  const auto ms = RunCASPT2<double>(ints, ref2, ms_options, alloc, ctx);
+  const auto exact_ms = L0SolveMSMRPT2Oracle<double>(
+      l0_s2, ext2, apply_h, apply_f_sa, 0, 0.0, alloc, false);
+  EXPECT_FALSE(ms.rotated_model_fock);
+  EXPECT_EQ(ms.reference_rotation.Size(), 0UZ);
+  EXPECT_EQ(ms.fock_policy, CASPT2FockPolicy::kEnsemble);
+  ASSERT_EQ(xms2.reference_rotation.Size(), 4UZ);
+  for (std::size_t j = 0; j < 2; ++j) {
+    EXPECT_NEAR(ms.total_energies.Data()[j], exact_ms.energies[j], 1e-10);
+    for (std::size_t i = 0; i < 2; ++i) {
+      const auto& u = xms2.reference_rotation;
+      const auto residual = ms.f_model.Data()[2 * i] * u.Data()[j] +
+                            ms.f_model.Data()[2 * i + 1] * u.Data()[2 + j] -
+                            u.Data()[2 * i + j] * xms2.fock_e0.Data()[j];
+      EXPECT_LT(std::abs(residual), 1e-11);
+    }
+  }
   for (std::size_t r = 0; r < 2; ++r) {
     EXPECT_NEAR(xms2.total_energies.Span()[r], l0_xms2.energies[r], 1e-10);
     EXPECT_NEAR(xms2_rot.total_energies.Span()[r],
@@ -803,6 +857,13 @@ TEST(ICMRMethods, ScalarAllMethodsMatchHilbertOracleAndRotationInvariance) {
   EXPECT_NEAR(ci1.e_variational, l0_ci1.energies[0], 1e-10);
   EXPECT_NEAR(ci1.ref_weight, l0_ci1.ref_weights[0], 1e-10);
   EXPECT_NEAR(ci1.e_plus_q, l0_ci1.plus_q_energies[0], 1e-10);
+
+  const auto embedded = EmbedScalarToSpinor(ints, ref1, alloc, ctx);
+  const auto zpt = RunCASPT2(embedded.ints, embedded.ref, {}, alloc, ctx);
+  const auto zci = RunMRCI(embedded.ints, embedded.ref, {}, alloc, ctx);
+  EXPECT_NEAR(zpt.e_total, pt1.e_total, 1e-10);
+  EXPECT_NEAR(zci.e_variational, ci1.e_variational, 1e-10);
+  EXPECT_NEAR(zci.ref_weight, ci1.ref_weight, 1e-9);
 
   const auto ci2 = RunMRCI<double>(ints, ref2, m_opt, alloc, ctx);
   const auto ci2_rot = RunMRCI<double>(ints, ref2_rot, m_opt, alloc, ctx);
@@ -910,7 +971,7 @@ TEST(ICMRMethods, MolecularScalarH2H2OSymmetrySFX2C1eAndPreparedSubset) {
       // matches standalone NEVPT2(hf, cas2).Run(ctx, opts, subset) to < 1e-12
       // Eh while keeping the unchanged 2-state SA Fock!
       constexpr auto sa2 =
-          States(Root(0, 0, 0), Root(0, 1, 0)).Weights(std::array{1.0, 1.0});
+          States(Root(0, 0, 0), Root(0, 1, 0)).Weights(std::array{0.7, 0.3});
       const auto cas2 = mc.Run(ctx, sa2, MCSCFAlgorithm::kWMK, mc_opts);
       ctx.Require(cas2.Converged(), ArrayErrorCode::kNumeric);
 
@@ -929,6 +990,20 @@ TEST(ICMRMethods, MolecularScalarH2H2OSymmetrySFX2C1eAndPreparedSubset) {
       const auto ref2 = ICReference<double>::FromMCSCF(cas2, ints, alloc, &ctx);
       const NDArray<const double, 2> sa2_rdm1(ref2.sa_rdm1.Span(),
                                               {ref2.n_active, ref2.n_active});
+      const auto sub_ref = ref2.Subset(kRoot0, ints, alloc, &ctx);
+      const auto ss_sub = CASPT2(hf, cas2).Run(ctx, po, kRoot0);
+      const auto ss_control = RunCASPT2(ints, sub_ref, po, alloc, &ctx);
+      EXPECT_NEAR(ss_sub.e_total, ss_control.e_total, 1e-11);
+      auto xms = po;
+      xms.variant = CASPT2Variant::kXMS;
+      const auto ensemble_sub = CASPT2(hf, cas2).Run(ctx, xms, kRoot0);
+      const auto ensemble_control =
+          RunCASPT2<double>(ints, sub_ref, xms, alloc, &ctx, sa2_rdm1);
+      EXPECT_NEAR(ensemble_sub.e_total, ensemble_control.e_total, 1e-11);
+      EXPECT_EQ(ss_sub.fock_policy, CASPT2FockPolicy::kStateSpecific);
+      EXPECT_EQ(ensemble_sub.fock_policy, CASPT2FockPolicy::kEnsemble);
+      EXPECT_EQ(ensemble_sub.ensemble_size, 2UZ);
+      EXPECT_EQ(ensemble_sub.model_root_ids.Data()[0], 0UZ);
       Buffer<double> eps_i, eps_e;
       ICPrepareFockAndOrbitals(ints, sa2_rdm1, true, alloc, eps_i, eps_e, &ctx);
       ICPrepareFlags flags;
@@ -1015,12 +1090,39 @@ TEST(ICMRMethods, MolecularScalarH2H2OSymmetrySFX2C1eAndPreparedSubset) {
     EXPECT_NEAR(pt_c1.e_total, pt_c2v.e_total, 1e-8);
     EXPECT_NEAR(pt_c1.e_total, -76.222611255495, 1e-6);
 
+    auto ipea = po;
+    ipea.ipea_kind = CASPT2IPEAKind::kScalarOpenMolcas;
+    ipea.ipea_shift = .25;
+    const auto shifted = CASPT2(hf_c1, cas_c1).Run(ctx, ipea);
+    // Independent OpenMolcas all-electron CAS(6,5), quasi-canonical orbitals.
+    EXPECT_NEAR(shifted.e_total, -76.2219463484, 1e-6);
+    EXPECT_NEAR(CASPT2(hf_c2v, cas_c2v).Run(ctx, ipea).e_total, shifted.e_total,
+                1e-6);
+
     MRCIOptions co;
     co.integral_backend = GtoBackend::kLibcint;
     const auto ci_c1 = MRCI(hf_c1, cas_c1).Run(ctx, co);
     const auto ci_c2v = MRCI(hf_c2v, cas_c2v).Run(ctx, co);
     EXPECT_NEAR(ci_c1.e_variational, ci_c2v.e_variational, 1e-8);
     EXPECT_NEAR(ci_c1.e_variational, -76.229505604500, 1e-6);
+    const auto aaav = as<std::size_t>(ICScalarFamily::kAAAV);
+    const auto& block = pt_c2v.class_reports[aaav];
+    EXPECT_GT(block.active_space.blocks, 1UZ);
+    EXPECT_LT(block.active_space.largest_block, block.raw_active_dim);
+#if defined(AUTOQC_USE_HDF5)
+    po.execution.storage = ICStorage::kOutOfCore;
+    co.execution.storage = ICStorage::kOutOfCore;
+    const auto disk_pt = CASPT2(hf_c2v, cas_c2v).Run(ctx, po);
+    const auto disk_ci = MRCI(hf_c2v, cas_c2v).Run(ctx, co);
+    EXPECT_NEAR(disk_pt.e_total, pt_c2v.e_total, 1e-10);
+    EXPECT_NEAR(disk_ci.e_variational, ci_c2v.e_variational, 1e-10);
+    EXPECT_NEAR(disk_ci.ref_weight, ci_c2v.ref_weight, 1e-9);
+    EXPECT_EQ(disk_pt.class_reports[aaav].kept_active_dim,
+              block.kept_active_dim);
+    EXPECT_GT(disk_ci.profile.memory.retained_basis_bytes, 0UZ);
+    EXPECT_LT(disk_ci.profile.memory.eigh_bytes,
+              ci_c1.profile.memory.eigh_bytes);
+#endif
   }
 
   // --- C. HF / cc-pVDZ-DK SFX2C1e CAS(2,2): scalar relativistic ICMR ---

@@ -790,7 +790,7 @@ set(autoqc_utils_headers
   src/utils/symmetry.hpp src/utils/point_group.hpp src/utils/double_group.hpp src/utils/group_action.hpp src/utils/symmetry_basis.hpp src/utils/ga.hpp src/utils/blas.hpp src/utils/simd.hpp
   src/utils/timer.hpp src/utils/resources.hpp src/utils/solver.hpp
   src/utils/orthogonalization.hpp src/utils/linear_solver.hpp src/utils/ga_solver.hpp src/utils/linear_solver_storage.hpp
-  src/utils/eigensolver.hpp src/utils/ga_space.hpp src/utils/kramers.hpp src/utils/mixing.hpp src/utils/mixing_storage.hpp src/utils/mixing_lbfgs.hpp src/utils/newton.hpp
+  src/utils/eigensolver.hpp src/utils/eigensolver_storage.hpp src/utils/ga_space.hpp src/utils/kramers.hpp src/utils/mixing.hpp src/utils/mixing_storage.hpp src/utils/mixing_lbfgs.hpp src/utils/newton.hpp
   src/utils/msg.hpp
   src/utils/autodiff.hpp
   src/utils/einsum_response.hpp
@@ -804,10 +804,12 @@ endif()
 install(FILES ${autoqc_utils_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/utils)
 set(autoqc_wick_headers src/wick/optimize.hpp src/wick/program.hpp src/wick/distributed.hpp src/wick/distributed_program.hpp src/wick/packed.hpp src/wick/contraction.hpp src/wick/scalar.hpp src/wick/wick.hpp src/wick/graph.hpp src/wick/codegen.hpp src/wick/reference.hpp src/wick/integrals.hpp src/wick/orbital.hpp src/wick/orbital_equations.hpp src/wick/oo.hpp src/wick/multireference.hpp)
 install(FILES ${autoqc_wick_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/wick)
-set(autoqc_ic_headers src/ic/driver.hpp src/ic/effective.hpp src/ic/equations.hpp
+set(autoqc_ic_headers src/ic/active_space.hpp src/ic/iteration.hpp src/ic/driver.hpp src/ic/effective.hpp src/ic/equations.hpp
   src/ic/integrals.hpp src/ic/metric.hpp src/ic/reference.hpp src/ic/spaces.hpp)
 if(TARGET autoqc_icmr_kernels)
   install(FILES ${autoqc_ic_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/ic)
+  install(FILES src/mrci/external_integrals.hpp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/mrci)
+  list(APPEND autoqc_ic_headers src/mrci/external_integrals.hpp)
   foreach(method caspt2 mrci nevpt2)
     install(FILES src/${method}/${method}.hpp
       DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/${method})

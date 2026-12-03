@@ -11,7 +11,6 @@
 #include <exception>
 #include <limits>
 #include <memory>
-#include <memory_resource>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -19,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "ic/active_space.hpp"
 #include "ic/caspt2_kernels.hpp"
 #include "ic/driver.hpp"
 #include "ic/effective.hpp"
@@ -58,6 +58,14 @@ enum class CASPT2Variant : std::uint8_t {
 enum class CASPT2Contraction : std::uint8_t {
   kSSSR = 0,  // State-specific contraction per reference state
   kMSMR = 1,  // Common multistate-multireference contracted basis
+};
+
+enum class CASPT2FockPolicy : std::uint8_t { kStateSpecific, kEnsemble };
+
+enum class CASPT2ShiftCorrection : std::uint8_t {
+  kNone,
+  kDiagonalHylleraas,
+  kFullHylleraas
 };
 
 enum class CASPT2ShiftKind : std::uint8_t {
@@ -136,6 +144,7 @@ struct CASPT2Options {
 };
 
 struct CASPT2ClassReport {
+  ICActiveSpaceReport active_space;
   ICSector sector = ICSector::kCCVV;
   std::string_view name;
   double energy = 0.0;
@@ -163,6 +172,12 @@ struct CASPT2Result {
   std::shared_ptr<BudgetAllocator<true>> iteration_owner;
   CASPT2Variant variant = CASPT2Variant::kSS;
   CASPT2Contraction contraction = CASPT2Contraction::kMSMR;
+  CASPT2FockPolicy fock_policy = CASPT2FockPolicy::kStateSpecific;
+  CASPT2ShiftCorrection shift_correction = CASPT2ShiftCorrection::kNone;
+  std::size_t ensemble_size = 0;
+  Buffer<std::size_t> model_root_ids;  // Input root order before XMS rotation.
+  Buffer<T>
+      reference_rotation;  // Columns in input model basis; empty for identity.
   bool full_fock = true;
   std::size_t n_states = 0;
   Buffer<double> ref_energies;
@@ -372,6 +387,154 @@ void CASPT2FillIPEAWeights(std::size_t cls, std::span<const double> n_occ,
   }
 }
 
+// Express the OpenMolcas primitive diagonal in the retained AutoQC basis.
+// The extra explicit singles are redundant with products of spin-free E's;
+// including them in a primitive diagonal would change the physical shift.
+inline Buffer<double> CASPT2MolcasCoordinates(ICScalarFamily family,
+                                              NDArray<const double, 2> rotation,
+                                              std::span<const std::size_t> rows,
+                                              NDArray<const double, 2> s,
+                                              NDArray<const double, 2> x,
+                                              const ICMetricOptions& options,
+                                              Allocator allocator) {
+  const auto na = rotation.shape()[0], n = rows.size(), k = x.shape()[1];
+  const bool triple =
+      family == ICScalarFamily::kAAAV || family == ICScalarFamily::kCAAA;
+  const bool caav = family == ICScalarFamily::kCAAV;
+  const auto singles = triple ? na : as<std::size_t>(caav);
+  const bool paired = family >= ICScalarFamily::kAAVVPlus &&
+                      family <= ICScalarFamily::kCCAAMinus;
+  const int sign = (family == ICScalarFamily::kAAVVMinus ||
+                    family == ICScalarFamily::kCCAAMinus)
+                       ? -1
+                       : 1;
+  const auto arity = triple ? 3UZ : ((caav || paired) ? 2UZ : 1UZ);
+  auto ids = AllocateSolverBuffer<std::array<std::size_t, 2>>(allocator, n);
+  std::size_t count = 0;
+  ICForEachActiveIndex<double>(as<std::size_t>(family), na,
+                               [&](auto row, auto comp, auto flat) {
+                                 if (count < n && row == rows[count]) {
+                                   ids.Data()[count++] = {comp, flat};
+                                 }
+                               });
+  ArrayRequire(count == n, ArrayErrorCode::kShape);
+  auto basis = AllocateSolverBuffer<double>(allocator, ArrayMultiply(n, n));
+  NDArray<double, 2> c(basis.Span(), {n, n});
+  for (std::size_t i = 0; i < n; ++i) {
+    for (std::size_t j = 0; j < n; ++j) {
+      const auto [ic, old] = ids.Data()[i];
+      const auto [jc, next] = ids.Data()[j];
+      double coefficient = 0.;
+      if (ic == jc && rows[j] >= singles) {
+        coefficient = 1.;
+        auto a = old, b = next;
+        for (std::size_t t = 0; t < arity; ++t) {
+          coefficient *= rotation.At({a % na, b % na});
+          a /= na;
+          b /= na;
+        }
+        if (paired && old / na != old % na) {
+          coefficient += sign * rotation.At({old % na, next / na}) *
+                         rotation.At({old / na, next % na});
+        }
+      }
+      c.At({i, j}) = coefficient;
+    }
+  }
+  auto product = AllocateSolverBuffer<double>(allocator, ArrayMultiply(n, n));
+  NDArray<double, 2> sc(product.Span(), {n, n});
+  MatmulInto(s, c.AsConst(), sc);
+  auto scaled = AllocateSolverBuffer<double>(allocator, ArrayMultiply(n, n));
+  NDArray<double, 2> sn(scaled.Span(), {n, n});
+  MatmulInto(c.Adjoint(), sc.AsConst(), sn);
+  basis = {};
+  auto norms = AllocateSolverBuffer<double>(allocator, n);
+  for (std::size_t i = 0; i < n; ++i) {
+    norms.Data()[i] = std::max(0., sn.At({i, i}));
+  }
+  // sbdiag_ser uses the one-based Molcas row within each symmetry sector.
+  auto order = AllocateSolverBuffer<std::size_t>(allocator, n);
+  for (std::size_t i = 0; i < n; ++i) {
+    order.Data()[i] = i;
+  }
+  auto ordinal = [&](std::size_t i) {
+    const auto row = rows[i];
+    if (row < singles) {
+      return kMaxAllocation;
+    }
+    const auto t = row - singles;
+    if (triple) {
+      return t / na % na + na * (t / (na * na)) + na * na * (t % na);
+    }
+    if (caav) {
+      return t / (na * na) * na * na + t / na % na + na * (t % na);
+    }
+    return t;
+  };
+  std::ranges::sort(order.Span(), {}, ordinal);
+  auto scale = AllocateSolverBuffer<double>(allocator, n);
+  for (std::size_t j = 0; j < n; ++j) {
+    const auto i = order.Data()[j];
+    const double norm = norms.Data()[i];
+    scale.Data()[i] = rows[i] >= singles && norm > 1e-10
+                          ? (1.0 + 3e-6 * as<double>(j + 1)) / std::sqrt(norm)
+                          : 0.;
+  }
+  for (std::size_t i = 0; i < n; ++i) {
+    for (std::size_t j = 0; j < n; ++j) {
+      sn.At({i, j}) *= scale.Data()[i] * scale.Data()[j];
+    }
+  }
+  auto metric =
+      ICMetricSpace<double>::Build(sn.AsConst(), allocator, allocator, options);
+  const auto km = metric.KeptDimension();
+  if (km < k) {
+    msg::println<0>(stderr,
+                    "CASPT2 IPEA: class {} has {} Molcas directions for {} "
+                    "retained directions",
+                    as<int>(family), km, k);
+    throw ArrayError(ArrayErrorCode::kNumeric);
+  }
+  auto ybuf = std::move(metric).TakeTransform();
+  scaled = {};
+  NDArray<double, 2> y(ybuf.Span(), {n, km});
+  for (std::size_t i = 0; i < n; ++i) {
+    for (std::size_t j = 0; j < km; ++j) {
+      y.At({i, j}) *= scale.Data()[i];
+    }
+  }
+  auto ubuf = AllocateSolverBuffer<double>(allocator, ArrayMultiply(k, km));
+  NDArray<double, 2> u(ubuf.Span(), {k, km});
+  ICMetricExtendedCongruenceInto(x, sc.AsConst(), y.AsConst(), u, allocator);
+  product = {};
+  auto gram = AllocateSolverBuffer<double>(allocator, ArrayMultiply(k, k));
+  NDArray<double, 2> g(gram.Span(), {k, k});
+  MatmulInto(u.AsConst(), u.Adjoint(), g);
+  double defect = 0;
+  for (std::size_t i = 0; i < k; ++i) {
+    for (std::size_t j = 0; j < k; ++j) {
+      defect = std::max(defect, std::abs(g.At({i, j}) - as<double>(i == j)));
+    }
+  }
+  if (defect > 1e-7) {
+    msg::println<0>(stderr,
+                    "CASPT2 IPEA: class {} physical-space overlap defect "
+                    "{:.3e} ({} Molcas, {} native)",
+                    as<int>(family), defect, km, k);
+    throw ArrayError(ArrayErrorCode::kNumeric);
+  }
+  auto out = AllocateSolverBuffer<double>(allocator, ArrayMultiply(n, k));
+  NDArray<double, 2> coords(out.Span(), {n, k});
+  MatmulInto(y.AsConst(), u.Adjoint(), coords);
+  for (std::size_t i = 0; i < n; ++i) {
+    const auto norm = std::sqrt(norms.Data()[i]);
+    for (std::size_t j = 0; j < k; ++j) {
+      coords.At({i, j}) *= norm;
+    }
+  }
+  return out;
+}
+
 template <LapackScalar T>
 T CASPT2Dot(std::span<const T> x, std::span<const T> y) {
   const NDArraySpace<T> space(x.size());
@@ -463,25 +626,45 @@ template <LapackScalar T>
 ICReference<T> CASPT2RotateReference(
     const ICReference<T>& reference, const ICMOIntegrals<T>& ints,
     std::span<const T> fock, std::span<double> e0, std::span<T> rotated_fock,
-    Allocator allocator, ExecutionContext* context) {
+    Allocator allocator, ExecutionContext* context, Buffer<T>& u_xms) {
   const auto n_m = reference.n_states;
-  auto f_sym = AllocateSolverBuffer<T>(allocator, n_m * n_m);
-  for (std::size_t i = 0; i < n_m; ++i) {
-    for (std::size_t j = 0; j < n_m; ++j) {
-      f_sym.Span()[i * n_m + j] =
-          T{0.5} * (fock[i * n_m + j] + ArrayConjugate(fock[j * n_m + i]));
+  std::span<const std::uint8_t> labels;
+  if (reference.has_state_symmetry && reference.state_irreps.Size() == n_m &&
+      ints.symmetry.IsNontrivial()) {
+    labels = reference.state_irreps.Span();
+    double off = 0., scale = 1.;
+    for (std::size_t i = 0; i < n_m; ++i) {
+      for (std::size_t j = 0; j < n_m; ++j) {
+        const auto v = std::abs(fock[i * n_m + j]);
+        scale = std::max(scale, v);
+        if (labels[i] != labels[j]) {
+          off = std::max(off, v);
+        }
+      }
+    }
+    if (off > 64 * std::numeric_limits<double>::epsilon() * scale) {
+      labels = {};
     }
   }
-  auto u_xms = AllocateSolverBuffer<T>(allocator, n_m * n_m);
-  const auto ws = EighWorkspace<T>(n_m);
-  auto ws_s = AllocateSolverBuffer<T>(allocator, ws.scalar);
-  auto ws_r = AllocateSolverBuffer<double>(allocator, ws.real);
-  auto ws_i = AllocateSolverBuffer<int>(allocator, ws.integer);
-  const int info = EighInto(
-      NDArray<const T, 2>(f_sym.Span(), {n_m, n_m}),
-      NDArray<double, 1>(e0, {n_m}), NDArray<T, 2>(u_xms.Span(), {n_m, n_m}),
-      LapackWorkspace<T>{ws_s.Span(), ws_r.Span(), ws_i.Span()});
-  ArrayRequire(info == 0, ArrayErrorCode::kBackend);
+  u_xms = AllocateSolverBuffer<T>(allocator, ArrayMultiply(n_m, n_m));
+  ICEighByIrrep<T>(NDArray<const T, 2>(fock, {n_m, n_m}), labels, u_xms.Span(),
+                   e0, allocator);
+  if (!labels.empty()) {
+    auto order = AllocateSolverBuffer<std::size_t>(allocator, n_m);
+    for (std::size_t j = 0; j < n_m; ++j) {
+      order.Data()[j] = j;
+    }
+    std::ranges::sort(order.Span(), [&](auto a, auto b) {
+      return e0[a] == e0[b] ? a < b : e0[a] < e0[b];
+    });
+    for (std::size_t i = 0; i < n_m; ++i) {
+      for (std::size_t j = 0; j < n_m; ++j) {
+        rotated_fock[i * n_m + j] = u_xms.Data()[i * n_m + order.Data()[j]];
+      }
+    }
+    std::ranges::copy(rotated_fock, u_xms.Data());
+    std::ranges::sort(e0);
+  }
   std::ranges::fill(rotated_fock, T{});
   for (std::size_t i = 0; i < n_m; ++i) {
     rotated_fock[i * n_m + i] = T(e0[i]);
@@ -494,7 +677,7 @@ template <LapackScalar T>
 std::optional<ICReference<T>> CASPT2PrepareModelFock(
     const ICMOIntegrals<T>& ints, const ICReference<T>& base_ref, bool rotate,
     std::span<double> e0_vals, std::span<T> f_model_rot, Allocator allocator,
-    ExecutionContext* context) {
+    ExecutionContext* context, Buffer<T>& rotation) {
   const auto n_m = base_ref.n_states;
   const auto na = ints.dims.n_active;
   // Compute model-space Fock matrix F_model[I, J] = sum_{u,v in A} F_AA[u,v]
@@ -521,7 +704,7 @@ std::optional<ICReference<T>> CASPT2PrepareModelFock(
   // Optional XMS rotation: diagonalize F_model = U diag(e0) U^H.
   if (rotate) {
     return CASPT2RotateReference<T>(base_ref, ints, f_model_raw.Span(), e0_vals,
-                                    f_model_rot, allocator, context);
+                                    f_model_rot, allocator, context, rotation);
   }
   std::ranges::copy(f_model_raw.Span(), f_model_rot.begin());
   for (std::size_t i = 0; i < n_m; ++i) {
@@ -544,15 +727,12 @@ CASPT2Result<T> RunCASPT2(
   ref_in.Validate(ints_in);
   const auto limit =
       ICCommonCapacity(context, ICIterationLimit(options.execution, context));
+  const bool is_ss = options.variant == CASPT2Variant::kSS;
   CASPT2Result<T> res;
   CollectivePhase(context, [&] {
-    res.profile.memory = ICIterationPreflight<T>(
-        ints_in.dims,
-        options.variant == CASPT2Variant::kSS ? 1UZ : ref_in.n_states,
-        ICIntegralDemand::kCASPT2,
-        ICResolveRDMLayout<T>(options.execution.rdm_layout,
-                              ints_in.dims.n_active),
-        limit, options.execution.storage);
+    ICCheckIterationInputs<T>(ints_in.dims, is_ss ? 1UZ : ref_in.n_states,
+                              ICIntegralDemand::kCASPT2, options.execution,
+                              limit);
     res.iteration_owner = std::allocate_shared<BudgetAllocator<true>>(
         ResourceAllocator<BudgetAllocator<true>>(allocator), allocator, limit);
   });
@@ -564,7 +744,6 @@ CASPT2Result<T> RunCASPT2(
         options.ipea_shift, as<int>(options.ipea_kind));
   }
 
-  const bool is_ss = (options.variant == CASPT2Variant::kSS);
   std::optional<ICReference<T>> ss_ref_opt;
   if (is_ss) {
     ArrayRequire(options.state_index < ref_in.n_states,
@@ -579,8 +758,11 @@ CASPT2Result<T> RunCASPT2(
 
   const bool use_msmr =
       is_ss || (options.contraction == CASPT2Contraction::kMSMR);
-  const bool do_xms_rotate =
-      (n_m > 1) && (options.variant == CASPT2Variant::kXMS || use_msmr);
+  if constexpr (!kSpinor) {
+    ArrayRequire(!(use_msmr && n_m > 1 && options.ipea_shift > 0),
+                 ArrayErrorCode::kLayout);
+  }
+  const bool do_xms_rotate = n_m > 1 && options.variant == CASPT2Variant::kXMS;
   const bool use_state_specific_fock =
       (n_m > 1) && (options.variant == CASPT2Variant::kMS) &&
       (options.contraction == CASPT2Contraction::kSSSR) &&
@@ -600,12 +782,19 @@ CASPT2Result<T> RunCASPT2(
   res.profile.orbital_seconds = orbital_timer.Elapsed().wall;
   auto e0_vals = AllocateSolverBuffer<double>(allocator, n_m);
   auto f_model_rot = AllocateSolverBuffer<T>(allocator, n_m * n_m);
-  const auto rot_ref_opt =
-      CASPT2PrepareModelFock<T>(ints, base_ref, do_xms_rotate, e0_vals.Span(),
-                                f_model_rot.Span(), allocator, context);
+  const auto rot_ref_opt = CASPT2PrepareModelFock<T>(
+      ints, base_ref, do_xms_rotate, e0_vals.Span(), f_model_rot.Span(),
+      allocator, context, res.reference_rotation);
   const ICReference<T>& ref = rot_ref_opt ? *rot_ref_opt : base_ref;
 
   // Prepare active S, ActiveFock, and RHS across all states in `ref`.
+  CollectivePhase(context, [&] {
+    res.profile.memory = ICPlanActiveIteration(
+        ints, ref, ICIntegralDemand::kCASPT2, options.execution, limit,
+        allocator,
+        !use_msmr && options.shift_kind == CASPT2ShiftKind::kReal &&
+            options.shift > 0 && !use_state_specific_fock);
+  });
   auto prep_flags = options.execution.Preparation<T>(na);
   prep_flags.stream_active_matrices = res.profile.memory.stream_active_matrices;
   prep_flags.need_metric = true;
@@ -624,6 +813,23 @@ CASPT2Result<T> RunCASPT2(
 
   PmrResource pmr(allocator);
   res.rotated_model_fock = do_xms_rotate;
+  res.fock_policy = use_state_specific_fock || (!external_sa_rdm1 && n_m == 1)
+                        ? CASPT2FockPolicy::kStateSpecific
+                        : CASPT2FockPolicy::kEnsemble;
+  res.ensemble_size = base_ref.ensemble_size ? base_ref.ensemble_size : n_m;
+  res.model_root_ids = AllocateSolverBuffer<std::size_t>(allocator, n_m);
+  for (std::size_t i = 0; i < n_m; ++i) {
+    res.model_root_ids.Data()[i] = base_ref.model_root_ids.Size() == n_m
+                                       ? base_ref.model_root_ids.Data()[i]
+                                       : i;
+  }
+  if (options.shift > 0) {
+    const bool full =
+        use_msmr || (options.shift_kind == CASPT2ShiftKind::kReal &&
+                     !use_state_specific_fock);
+    res.shift_correction = full ? CASPT2ShiftCorrection::kFullHylleraas
+                                : CASPT2ShiftCorrection::kDiagonalHylleraas;
+  }
   res.variant = options.variant;
   res.contraction = options.contraction;
   res.full_fock = options.full_fock;
@@ -636,24 +842,8 @@ CASPT2Result<T> RunCASPT2(
   res.fock_e0 = AllocateSolverBuffer<double>(allocator, n_m);
   std::ranges::copy(e0_vals.Span(), res.fock_e0.Span().begin());
 
-  struct OrthClassData {
-    std::size_t d_raw = 0;  // m_sub * d_act
-    std::size_t r = 0;      // kept active dim
-    std::size_t n_tuples = 0;
-    std::size_t offset = 0;  // flat offset in global orth vector
-    std::pmr::vector<ICExternalTuple> tuples;
-    Buffer<T> transform, source;
-    double max_null_rhs = 0;
-    Buffer<T> f_orth;     // [r, r]
-    Buffer<double> spec;  // [r]
-    Buffer<T> z_eig;      // [r, r]
-    Buffer<T> z_conjugate;
-    NDArray<const T, 2> Transform() const {
-      return {transform.Span(), {d_raw, r}};
-    }
-    explicit OrthClassData(std::pmr::memory_resource* rsc) : tuples(rsc) {}
-  };
-
+  using OrthClassData = ICActiveBasis<T>;
+  Buffer<double> ipea_rotation;
   auto build_orth_classes = [&](const ICMOIntegrals<T>& ints_loc,
                                 ICPreparedBundle<T>& bdl,
                                 std::span<const double> ei_loc,
@@ -666,114 +856,64 @@ CASPT2Result<T> RunCASPT2(
     oclasses.clear();
     oclasses.reserve(kClasses);
     total_orth_dim = 0;
+    std::size_t retained_bytes = 0;
     for (std::size_t c = 0; c < kClasses; ++c) {
       auto& oc = oclasses.emplace_back(&pmr);
-      transition.LoadClass(bdl, c, prep_flags);
+      Buffer<double> ipea;
       CollectivePhase(context, [&] {
-        auto& blk = bdl.classes[c];
-        auto metric_buffer = std::move(blk.metric);
-        auto f_prim = std::move(blk.active_fock);
-        oc.d_raw = blk.TotalActDim();
-        oc.n_tuples = blk.n_tuples;
         oc.offset = total_orth_dim;
         oc.tuples = ICEnumerateExternalTuples<T>(c, ints_loc.dims, ei_loc,
                                                  ee_loc, &pmr);
-        if (oc.d_raw == 0 || oc.n_tuples == 0) {
-          return;
-        }
-
-        const NDArray<const T, 2> s_mat(metric_buffer.Span(),
-                                        {oc.d_raw, oc.d_raw});
-        auto metric = ICMetricSpace<T>::Build(s_mat, allocator, allocator,
-                                              options.metric);
-        oc.r = metric.KeptDimension();
-        if (oc.r == 0) {
-          blk.source = {};
-          return;
-        }
-
-        // Assemble primitive ActiveFock + optional IPEA diagonal shift
-        if (options.ipea_kind != CASPT2IPEAKind::kNone &&
-            options.ipea_shift > 0.0) {
-          auto w_ipea = AllocateSolverBuffer<double>(allocator, blk.d_act);
-          CASPT2FillIPEAWeights<T>(c, n_occ_ipea, w_ipea.Span());
-          for (std::size_t st = 0; st < blk.n_model; ++st) {
-            for (std::size_t mu = 0; mu < blk.d_act; ++mu) {
-              const auto row = st * blk.d_act + mu;
-              const double s_diag = std::max(
-                  0.0, std::real(metric_buffer.Span()[row * oc.d_raw + row]));
-              f_prim.Span()[row * oc.d_raw + row] +=
-                  T(options.ipea_shift * w_ipea.Span()[mu] * s_diag);
-            }
+        if (options.ipea_shift > 0 && bdl.classes[c].n_tuples) {
+          ipea = AllocateSolverBuffer<double>(allocator, bdl.classes[c].d_act);
+          CASPT2FillIPEAWeights<T>(c, n_occ_ipea, ipea.Span());
+          for (auto& w : ipea.Span()) {
+            w *= options.ipea_shift;
           }
         }
-
-        // F_orth = X^H * F_prim * X
-        const auto x_view = metric.Transform();
-        const auto columns = blk.n_model;
-        oc.source = AllocateSolverBuffer<T>(
-            allocator,
-            ArrayMultiply(oc.n_tuples, ArrayMultiply(oc.r, columns)));
-        for (std::size_t t = 0; t < oc.n_tuples; ++t) {
-          const NDArray<const T, 2> rhs(
-              blk.source.Span().subspan(t * oc.d_raw * columns,
-                                        oc.d_raw * columns),
-              {oc.d_raw, columns});
-          oc.max_null_rhs = std::max(
-              oc.max_null_rhs,
-              metric.CheckNullSpaceRhs(rhs, options.metric.null_rhs_tolerance));
-          MatmulInto(x_view.Adjoint(), rhs,
-                     NDArray<T, 2>(oc.source.Span().subspan(t * oc.r * columns,
-                                                            oc.r * columns),
-                                   {oc.r, columns}));
-        }
-        blk.source = {};
-        oc.transform = std::move(metric).TakeTransform();
-        metric = {};
-        oc.f_orth = AllocateSolverBuffer<T>(allocator, oc.r * oc.r);
-        auto fx = AllocateSolverBuffer<T>(allocator, oc.d_raw * oc.r);
-        MatmulInto(NDArray<const T, 2>(f_prim.Span(), {oc.d_raw, oc.d_raw}),
-                   x_view, NDArray<T, 2>(fx.Span(), {oc.d_raw, oc.r}));
-        MatmulInto(x_view.Adjoint(),
-                   NDArray<const T, 2>(fx.Span(), {oc.d_raw, oc.r}),
-                   NDArray<T, 2>(oc.f_orth.Span(), {oc.r, oc.r}));
-        // Hermitianize F_orth
-        for (std::size_t i = 0; i < oc.r; ++i) {
-          for (std::size_t j = i; j < oc.r; ++j) {
-            const T v =
-                T{0.5} * (oc.f_orth.Span()[i * oc.r + j] +
-                          ArrayConjugate(oc.f_orth.Span()[j * oc.r + i]));
-            oc.f_orth.Span()[i * oc.r + j] = v;
-            oc.f_orth.Span()[j * oc.r + i] = ArrayConjugate(v);
-          }
-        }
-
-        // Eigendecompose F_orth = Z diag(spec) Z^H for exact intra-class
-        // inverse
-        oc.spec = AllocateSolverBuffer<double>(allocator, oc.r);
-        oc.z_eig = AllocateSolverBuffer<T>(allocator, oc.r * oc.r);
-        const auto ws = EighWorkspace<T>(oc.r);
-        auto ws_s = AllocateSolverBuffer<T>(allocator, ws.scalar);
-        auto ws_r = AllocateSolverBuffer<double>(allocator, ws.real);
-        auto ws_i = AllocateSolverBuffer<int>(allocator, ws.integer);
-        const int info =
-            EighInto(NDArray<const T, 2>(oc.f_orth.Span(), {oc.r, oc.r}),
-                     NDArray<double, 1>(oc.spec.Span(), {oc.r}),
-                     NDArray<T, 2>(oc.z_eig.Span(), {oc.r, oc.r}),
-                     LapackWorkspace<T>{ws_s.Span(), ws_r.Span(), ws_i.Span()});
-        ArrayRequire(info == 0, ArrayErrorCode::kBackend);
-
-        if constexpr (kSpinor) {
-          oc.z_conjugate =
-              AllocateSolverBuffer<T>(allocator, ArrayMultiply(oc.r, oc.r));
-          CopyInto(
-              NDArray<const T, 2>(oc.z_eig.Span(), {oc.r, oc.r}).Conjugate(),
-              NDArray<T, 2>(oc.z_conjugate.Span(), {oc.r, oc.r}));
-        }
-        total_orth_dim =
-            ArraySizeAdd(total_orth_dim, ArrayMultiply(oc.n_tuples, oc.r));
       });
+      const auto adjust = [&](std::span<const std::size_t> rows,
+                              NDArray<const T, 2> s, NDArray<const T, 2> x,
+                              NDArray<T, 2> projected) {
+        const auto n = rows.size(), k = x.shape()[1];
+        Buffer<T> coordinates;
+        if constexpr (!kSpinor) {
+          coordinates = CASPT2MolcasCoordinates(
+              as<ICScalarFamily>(c),
+              NDArray<const double, 2>(ipea_rotation.Span(), {na, na}), rows, s,
+              x, options.metric, allocator);
+          x = NDArray<const T, 2>(coordinates.Span(), {n, k});
+        }
+        auto scaled = AllocateSolverBuffer<T>(allocator, ArrayMultiply(n, k));
+        NDArray<T, 2> weighted(scaled.Span(), {n, k});
+        for (std::size_t i = 0; i < n; ++i) {
+          const double w =
+              ipea.Data()[rows[i] % ipea.Size()] *
+              (kSpinor ? std::max(0., std::real(s.At({i, i}))) : 1.);
+          for (std::size_t j = 0; j < k; ++j) {
+            weighted.At({i, j}) = w * x.At({i, j});
+          }
+        }
+        MatmulInto(x.Adjoint(), weighted.AsConst(), projected, {}, T{1}, T{1});
+      };
+      if (std::ranges::any_of(ipea.Span(), [](double w) { return w != 0.; })) {
+        ICBuildActiveBasis<T>(oc, bdl, c, ints_loc.dims, transition, prep_flags,
+                              options.metric, allocator, context, adjust);
+      } else {
+        ICBuildActiveBasis<T>(oc, bdl, c, ints_loc.dims, transition, prep_flags,
+                              options.metric, allocator, context);
+      }
+      retained_bytes = ArraySizeAdd(
+          retained_bytes,
+          ArraySizeAdd(
+              ArrayMultiply(ArraySizeAdd(oc.transform.Size(), oc.source.Size()),
+                            sizeof(T)),
+              ArrayMultiply(oc.spec.Size(), sizeof(double))));
+      total_orth_dim =
+          ArraySizeAdd(total_orth_dim, ArrayMultiply(oc.n_tuples, oc.r));
     }
+    res.profile.memory.retained_basis_bytes =
+        std::max(res.profile.memory.retained_basis_bytes, retained_bytes);
     CollectivePhase(context, [&] { transition.FinishClasses(res.profile); });
     res.profile.basis_seconds += basis_timer.Elapsed().wall;
   };
@@ -784,17 +924,12 @@ CASPT2Result<T> RunCASPT2(
                                          ICScalarCASPT2OffDiagMeta>;
   std::optional<ICMRProgramRunner<T, OffDiagData>> offdiag_runner;
   std::optional<ICIterationChannels<T>> channels;
-  Buffer<T> spectral_work;
   auto prepare_operator = [&](const auto& block_ints, const auto& classes,
                               std::size_t states, bool local_pairs) {
-    std::size_t scratch = 0;
-    for (const auto& c : classes) {
-      scratch = std::max(scratch, ArrayMultiply(c.n_tuples, c.r));
-    }
-    if (spectral_work.Size() < scratch) {
-      spectral_work = AllocateSolverBuffer<T>(allocator, scratch);
-    }
-    if (options.full_fock && scratch && local_pairs) {
+    if (options.full_fock && local_pairs &&
+        std::ranges::any_of(classes, [](const auto& block) {
+          return block.r && block.n_tuples;
+        })) {
       channels.emplace(block_ints, classes, states, allocator);
       offdiag_runner.emplace();
     } else {
@@ -822,53 +957,49 @@ CASPT2Result<T> RunCASPT2(
           rdm3_pairs.Sector(ints_loc.symmetry, b, k));
     });
   };
-  auto apply_full_fock_orth = [&](const ICMOIntegrals<T>& ints_loc,
-                                  ICTransitionStore<T>& rdm3_pairs,
-                                  std::span<const OrthClassData> oclasses,
-                                  double e0_shift, std::span<const T> y_in,
-                                  std::span<T> ay_out, bool include_offdiag) {
-    const Timer<> action_timer;
-    std::ranges::fill(ay_out, T{});
+  auto apply_full_fock_orth =
+      [&](const ICMOIntegrals<T>& ints_loc, ICTransitionStore<T>& rdm3_pairs,
+          std::span<const OrthClassData> oclasses, double e0_shift,
+          std::span<const T> y_in, std::span<T> ay_out, bool include_offdiag) {
+        const Timer<> action_timer;
+        std::ranges::fill(ay_out, T{});
 
-    // 1. Diagonal-class part: (F_orth + (delta_orb - e0_shift) I) y
-    for (std::size_t c = 0; c < kClasses; ++c) {
-      const auto& oc = oclasses[c];
-      if (oc.r == 0 || oc.n_tuples == 0) {
-        continue;
-      }
-      const auto [first, last] = ICOwnedRange(oc.n_tuples, context);
-      if (first == last) {
-        continue;
-      }
-      const auto m = last - first, off = oc.offset + first * oc.r;
-      const NDArray<const T, 2> f_mat(oc.f_orth.Span(), {oc.r, oc.r});
-      const NDArray<const T, 2> y_mat(y_in.subspan(off, m * oc.r), {m, oc.r});
-      const NDArray<T, 2> ay_mat(ay_out.subspan(off, m * oc.r), {m, oc.r});
-      MatmulInto(y_mat, f_mat.TransposeView({1, 0}), ay_mat);
-      for (std::size_t t = 0; t < m; ++t) {
-        const T d_shift = T(oc.tuples[first + t].delta_orb - e0_shift);
-        for (std::size_t p = 0; p < oc.r; ++p) {
-          ay_mat.At({t, p}) += d_shift * y_mat.At({t, p});
+        // 1. Diagonal-class part: (F_orth + (delta_orb - e0_shift) I) y
+        for (std::size_t c = 0; c < kClasses; ++c) {
+          const auto& oc = oclasses[c];
+          if (oc.r == 0 || oc.n_tuples == 0) {
+            continue;
+          }
+          const auto [first, last] = ICOwnedRange(oc.n_tuples, context);
+          if (first == last) {
+            continue;
+          }
+          const auto m = last - first, off = oc.offset + first * oc.r;
+          for (std::size_t t = 0; t < m; ++t) {
+            const double delta = oc.tuples[first + t].delta_orb - e0_shift;
+            for (std::size_t p = 0; p < oc.r; ++p) {
+              const auto i = off + t * oc.r + p;
+              ay_out[i] = T(oc.spec.Data()[p] + delta) * y_in[i];
+            }
+          }
         }
-      }
-    }
 
-    if (include_offdiag) {
-      ++res.profile.operator_applications;
-      CollectivePhase(context, [&] {
-        if (!rdm3_pairs.HasLocalPairs()) {
-          return;
+        if (include_offdiag) {
+          ++res.profile.operator_applications;
+          CollectivePhase(context, [&] {
+            if (!rdm3_pairs.HasLocalPairs()) {
+              return;
+            }
+            channels->Lift(y_in);
+            run_offdiag.template operator()<false>(ints_loc, rdm3_pairs);
+            channels->ProjectAdd(ay_out);
+          });
         }
-        channels->Lift(y_in);
-        run_offdiag.template operator()<false>(ints_loc, rdm3_pairs);
-        channels->ProjectAdd(ay_out);
-      });
-    }
-    if (context && context->Size() > 1) {
-      context->Sum(ay_out);
-    }
-    res.profile.operator_seconds += action_timer.Elapsed().wall;
-  };
+        if (context && context->Size() > 1) {
+          context->Sum(ay_out);
+        }
+        res.profile.operator_seconds += action_timer.Elapsed().wall;
+      };
 
   // Diagonal-block exact inverse preconditioner:
   //   mode 0 (none/real): (F_orth + (delta_orb - e0 + eta) I)^{-1}
@@ -883,16 +1014,6 @@ CASPT2Result<T> RunCASPT2(
           if (oc.r == 0 || oc.n_tuples == 0) {
             continue;
           }
-          const NDArray<const T, 2> z_mat(oc.z_eig.Span(), {oc.r, oc.r});
-          auto z_conj = z_mat;
-          if constexpr (kSpinor) {
-            z_conj = {oc.z_conjugate.Span(), {oc.r, oc.r}};
-          }
-          auto tmp = spectral_work.Span().first(oc.n_tuples * oc.r);
-          MatmulInto(
-              NDArray<const T, 2>(r_in.subspan(oc.offset, oc.n_tuples * oc.r),
-                                  {oc.n_tuples, oc.r}),
-              z_conj, NDArray<T, 2>(tmp, {oc.n_tuples, oc.r}));
           for (std::size_t t = 0; t < oc.n_tuples; ++t) {
             const double d_orb = oc.tuples[t].delta_orb - e0_shift;
             for (std::size_t p = 0; p < oc.r; ++p) {
@@ -909,14 +1030,10 @@ CASPT2Result<T> RunCASPT2(
                                std::abs(eff_den) >
                                    options.singular_denominator_tolerance,
                            ArrayErrorCode::kNumeric);
-              tmp[t * oc.r + p] /= T(eff_den);
+              const auto i = oc.offset + t * oc.r + p;
+              z_out[i] = r_in[i] / T(eff_den);
             }
           }
-          // Back-transform: z_out = tmp * Z^T = (Z * tmp^T)^T
-          MatmulInto(NDArray<const T, 2>(tmp, {oc.n_tuples, oc.r}),
-                     z_mat.TransposeView({1, 0}),
-                     NDArray<T, 2>(z_out.subspan(oc.offset, oc.n_tuples * oc.r),
-                                   {oc.n_tuples, oc.r}));
         }
       };
 
@@ -994,6 +1111,9 @@ CASPT2Result<T> RunCASPT2(
               return;
             }
             const auto resident = GmresWorkspace(space, controls);
+            res.profile.memory.solver_live_bytes =
+                std::max(res.profile.memory.solver_live_bytes,
+                         res.iteration_owner->Stats().live_bytes);
             const auto solver_limit = ICCommonCapacity(
                 context, res.iteration_owner->AvailableBytes());
             const bool disk =
@@ -1135,10 +1255,35 @@ CASPT2Result<T> RunCASPT2(
   };
 
   // Diagonal active occupations for optional IPEA
-  auto fill_occ = [&](NDArray<const T, 2> r1, Buffer<double>& occ) {
+  auto fill_occ = [&](const ICMOIntegrals<T>& frame, NDArray<const T, 2> r1,
+                      Buffer<double>& occ) {
+    if (options.ipea_shift == 0.) {
+      return;
+    }
     occ = AllocateSolverBuffer<double>(allocator, na);
-    for (std::size_t a = 0; a < na; ++a) {
-      occ.Span()[a] = std::real(r1.At({a, a}));
+    if constexpr (kSpinor) {
+      for (std::size_t a = 0; a < na; ++a) {
+        occ.Data()[a] = std::real(r1.At({a, a}));
+      }
+    } else {
+      const auto active = MROrbitalDomain::kActive;
+      const auto labels = frame.symmetry.IsNontrivial()
+                              ? frame.symmetry.ActiveIrreps(frame.dims)
+                              : std::span<const std::uint8_t>{};
+      ipea_rotation =
+          AllocateSolverBuffer<double>(allocator, ArrayMultiply(na, na));
+      ICEighByIrrep<double>(frame.FockBlock(active, active), labels,
+                            ipea_rotation.Span(), occ.Span(), allocator);
+      const NDArray<const double, 2> u(ipea_rotation.Span(), {na, na});
+      for (std::size_t a = 0; a < na; ++a) {
+        double v = 0.;
+        for (std::size_t b = 0; b < na; ++b) {
+          for (std::size_t c = 0; c < na; ++c) {
+            v += u.At({b, a}) * r1.At({b, c}) * u.At({c, a});
+          }
+        }
+        occ.Data()[a] = v;
+      }
     }
   };
 
@@ -1159,7 +1304,7 @@ CASPT2Result<T> RunCASPT2(
                                      options.workspace_limit, &rdm3_pairs);
     res.profile.preparation = bundle.profile;
     Buffer<double> n_occ;
-    fill_occ(fock_rdm1, n_occ);
+    fill_occ(ints, fock_rdm1, n_occ);
 
     std::pmr::vector<OrthClassData> oclasses(&pmr);
     std::size_t n_orth = 0;
@@ -1186,6 +1331,7 @@ CASPT2Result<T> RunCASPT2(
         auto& rep = res.class_reports[c];
         rep.sector = ICClassSector<T>(c);
         rep.name = ICClassName<T>(c);
+        rep.active_space = oc.report;
         rep.raw_active_dim = oc.d_raw;
         rep.kept_active_dim = oc.r;
         rep.n_tuples = oc.n_tuples;
@@ -1198,7 +1344,7 @@ CASPT2Result<T> RunCASPT2(
         rep.min_denominator = rep.min_abs_denominator =
             std::numeric_limits<double>::infinity();
         auto tile = source.Span().first(oc.r);
-        rep.max_null_rhs = oc.max_null_rhs;
+        rep.max_null_rhs = oc.report.max_null_rhs;
         auto projected = std::move(oclasses[c].source);
         for (std::size_t t = 0; t < oc.n_tuples; ++t) {
           const auto xtb = projected.Span().subspan(t * oc.r * n_m, oc.r * n_m);
@@ -1365,7 +1511,7 @@ CASPT2Result<T> RunCASPT2(
         ICPrepareFockAndOrbitals(*state_frame, r1_view,
                                  options.semicanonicalize, allocator, ei_k,
                                  ee_k, context);
-        fill_occ(r1_view, n_occ_k);
+        fill_occ(ints_k, r1_view, n_occ_k);
         const auto f_aa_k = ints_k.FockBlock(MROrbitalDomain::kActive,
                                              MROrbitalDomain::kActive);
         T acc{};
@@ -1377,7 +1523,7 @@ CASPT2Result<T> RunCASPT2(
         e0_k = std::real(acc);
         res.fock_e0.Span()[k] = e0_k;
       } else {
-        fill_occ(fock_rdm1, n_occ_k);
+        fill_occ(ints_k, fock_rdm1, n_occ_k);
       }
 
       const auto ei = state_frame ? ei_k.Span() : eps_i.Span();
@@ -1411,6 +1557,7 @@ CASPT2Result<T> RunCASPT2(
         if (k == 0) {
           res.class_reports[c].sector = ICClassSector<T>(c);
           res.class_reports[c].name = ICClassName<T>(c);
+          res.class_reports[c].active_space = oc.report;
           res.class_reports[c].raw_active_dim = oc.d_raw;
           res.class_reports[c].kept_active_dim = oc.r;
           res.class_reports[c].n_tuples = oc.n_tuples;
@@ -1422,7 +1569,7 @@ CASPT2Result<T> RunCASPT2(
           continue;
         }
         res.class_reports[c].max_null_rhs =
-            std::max(res.class_reports[c].max_null_rhs, oc.max_null_rhs);
+            std::max(res.class_reports[c].max_null_rhs, oc.report.max_null_rhs);
         auto projected = std::move(oclasses_k[c].source);
         std::ranges::copy(
             projected.Span(),
@@ -1649,10 +1796,9 @@ class CASPT2 {
         options.variant == CASPT2Variant::kSS
             ? 1UZ
             : (model_subset.empty() ? physical_states : model_subset.size());
-    (void)ICIterationPreflight<T>(
-        partition.Dims(), selected, ICIntegralDemand::kCASPT2,
-        ICResolveRDMLayout<T>(options.execution.rdm_layout, partition.n_active),
-        limit, options.execution.storage);
+    ICCheckIterationInputs<T>(partition.Dims(), selected,
+                              ICIntegralDemand::kCASPT2, options.execution,
+                              limit);
     const Timer<> input_timer;
     const auto ints = ICMOIntegrals<T>::FromMCSCF(
         context, hf_, mcscf_, partition, ICIntegralDemand::kCASPT2, allocator,
@@ -1679,6 +1825,13 @@ class CASPT2 {
       }
       const auto subset =
           full_ref.Subset(model_subset, ints, allocator, &context);
+      // Selecting roots changes the correlated model space. Only methods with
+      // a common Fock operator inherit the parent ensemble density.
+      if (options.variant == CASPT2Variant::kSS ||
+          (options.variant == CASPT2Variant::kMS &&
+           options.contraction == CASPT2Contraction::kSSSR)) {
+        return compute(subset);
+      }
       return compute(
           subset, NDArray<const T, 2>(full_ref.sa_rdm1.Span(),
                                       {full_ref.n_active, full_ref.n_active}));

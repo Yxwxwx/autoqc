@@ -6,17 +6,23 @@
 #include <cmath>
 #include <complex>
 #include <cstddef>
-#include <limits>
 #include <span>
 #include <utility>
 #include <vector>
 
-#include "ic/effective.hpp"
+#include "ci/space.hpp"
+#include "ic/equations.hpp"
+#include "ic/integrals.hpp"
 #include "ic/metric.hpp"
+#include "ic/reference.hpp"
 #include "icmr/l0_oracle.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
+#include "utils/parallel.hpp"
+#include "utils/solver.hpp"
+#include "wick/multireference.hpp"
 
 namespace autoqc {
 
@@ -375,7 +381,8 @@ L0MethodResult L0SolveMSMRPT2Oracle(std::span<const std::vector<T>> states,
                                     std::span<const std::vector<T>> ext_basis,
                                     ApplyH&& apply_h, ApplyH0&& apply_h0,
                                     int shift_kind, double shift,
-                                    Allocator allocator) {
+                                    Allocator allocator,
+                                    bool rotate_model = true) {
   const auto nm = states.size();
   const auto r = ext_basis.size();
   const auto dim = states[0].size();
@@ -415,7 +422,7 @@ L0MethodResult L0SolveMSMRPT2Oracle(std::span<const std::vector<T>> states,
   // Diagonalize H0_model = U diag(e0) U^H and A0 = Z diag(lam) Z^H!
   std::vector<double> e0(nm, 0.0), lam(r, 0.0);
   std::vector<T> u_mod(nm * nm, T{}), z_ext(r * r, T{});
-  {
+  if (rotate_model) {
     const auto ws = EighWorkspace<T>(nm);
     auto ws_s = AllocateSolverBuffer<T>(allocator, ws.scalar);
     auto ws_r = AllocateSolverBuffer<double>(allocator, ws.real);
@@ -426,6 +433,11 @@ L0MethodResult L0SolveMSMRPT2Oracle(std::span<const std::vector<T>> states,
                  LapackWorkspace<T>{ws_s.Span(), ws_r.Span(), ws_i.Span()}) ==
             0,
         ArrayErrorCode::kBackend);
+  } else {
+    for (std::size_t j = 0; j < nm; ++j) {
+      e0[j] = std::real(h0_mod[j * nm + j]);
+      u_mod[j * nm + j] = T{1};
+    }
   }
   if (r > 0) {
     const auto ws = EighWorkspace<T>(r);
@@ -502,6 +514,191 @@ L0MethodResult L0SolveMSMRPT2Oracle(std::span<const std::vector<T>> states,
                LapackWorkspace<T>{ws_s.Span(), ws_r.Span(), ws_i.Span()}) == 0,
       ArrayErrorCode::kBackend);
   return out;
+}
+
+struct EmbeddedSpinorFixture {
+  ICMOIntegrals<std::complex<double>> ints;
+  ICReference<std::complex<double>> ref;
+  std::vector<std::size_t> spatial_groups;
+};
+
+// Independently embed a frozen real scalar MO integral set & CI reference
+// into interleaved complex spinors (p -> 2p = p_alpha, 2p+1 = p_beta) with
+// exact Jordan-Wigner determinant permutation signs.
+inline EmbeddedSpinorFixture EmbedScalarToSpinor(
+    const ICMOIntegrals<double>& s_ints, const ICReference<double>& s_ref,
+    Allocator allocator, ExecutionContext* ctx) {
+  using C = std::complex<double>;
+  const auto n = s_ints.dims.Total();
+  const auto n_i = s_ints.dims.n_inactive;
+  const auto n_a = s_ints.dims.n_active;
+  const auto n_e = s_ints.dims.n_external;
+  const auto ns = 2 * n;
+
+  std::vector<double> g_chem(n * n * n * n, 0.0);
+  const std::array doms{MROrbitalDomain::kInactive, MROrbitalDomain::kActive,
+                        MROrbitalDomain::kExternal};
+  for (auto d0 : doms) {
+    for (auto d1 : doms) {
+      for (auto d2 : doms) {
+        for (auto d3 : doms) {
+          const auto idx = ICMOIntegrals<double>::Block2Index(d0, d1, d2, d3);
+          if (!s_ints.has_eri[idx]) {
+            continue;
+          }
+          const auto blk = s_ints.ERIBlock(d0, d1, d2, d3);
+          const auto o0 = s_ints.DomainOffset(d0), o1 = s_ints.DomainOffset(d1),
+                     o2 = s_ints.DomainOffset(d2), o3 = s_ints.DomainOffset(d3);
+          for (std::size_t p = 0; p < blk.shape()[0]; ++p) {
+            for (std::size_t q = 0; q < blk.shape()[1]; ++q) {
+              for (std::size_t r = 0; r < blk.shape()[2]; ++r) {
+                for (std::size_t s = 0; s < blk.shape()[3]; ++s) {
+                  g_chem[(((o0 + p) * n + (o1 + q)) * n + (o2 + r)) * n +
+                         (o3 + s)] = blk.At({p, q, r, s});
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  // Build spinor ICMOIntegrals directly by block (never allocating full ns^4
+  // when ns is large, e.g. H2O cc-pVDZ has ns=48!).
+  ICMOIntegrals<C> z_ints;
+  z_ints.dims = {2 * n_i, 2 * n_a, 2 * n_e};
+  z_ints.demand = s_ints.demand;
+  z_ints.e_closed = s_ints.e_closed;
+  z_ints.f_core = AllocateSolverBuffer<C>(allocator, ns * ns);
+  z_ints.fock = AllocateSolverBuffer<C>(allocator, ns * ns);
+  std::ranges::fill(z_ints.f_core.Span(), C{});
+  for (std::size_t p = 0; p < n; ++p) {
+    for (std::size_t q = 0; q < n; ++q) {
+      const C v(s_ints.f_core.Span()[p * n + q], 0.0);
+      z_ints.f_core.Span()[(2 * p) * ns + (2 * q)] = v;
+      z_ints.f_core.Span()[(2 * p + 1) * ns + (2 * q + 1)] = v;
+    }
+  }
+  std::ranges::copy(z_ints.f_core.Span(), z_ints.fock.Span().begin());
+  z_ints.InitDeltas(allocator);
+  z_ints.RefreshOneBodyBlocks(allocator);
+
+  // Fill antisymmetrized physicists' v[pσ, qτ, rμ, sν] = (pr|qs) δσμ δτν -
+  // (ps|qr) δσν δτμ for the same requested blocks as the scalar input.
+  for (auto d0 : doms) {
+    for (auto d1 : doms) {
+      for (auto d2 : doms) {
+        for (auto d3 : doms) {
+          if (!ICBlockRequired(z_ints.demand, d0, d1, d2, d3)) {
+            continue;
+          }
+          const auto idx = ICMOIntegrals<C>::Block2Index(d0, d1, d2, d3);
+          const auto n0 = z_ints.DomainExtent(d0), n1 = z_ints.DomainExtent(d1),
+                     n2 = z_ints.DomainExtent(d2), n3 = z_ints.DomainExtent(d3);
+          z_ints.eri_blocks[idx] =
+              AllocateSolverBuffer<C>(allocator, n0 * n1 * n2 * n3);
+          z_ints.has_eri[idx] = true;
+          auto out =
+              NDArray<C, 4>(z_ints.eri_blocks[idx].Span(), {n0, n1, n2, n3});
+          const auto o0 = s_ints.DomainOffset(d0), o1 = s_ints.DomainOffset(d1),
+                     o2 = s_ints.DomainOffset(d2), o3 = s_ints.DomainOffset(d3);
+          for (std::size_t p = 0; p < n0; ++p) {
+            const auto sp_p = o0 + p / 2, sig_p = p % 2;
+            for (std::size_t q = 0; q < n1; ++q) {
+              const auto sp_q = o1 + q / 2, sig_q = q % 2;
+              for (std::size_t r = 0; r < n2; ++r) {
+                const auto sp_r = o2 + r / 2, sig_r = r % 2;
+                for (std::size_t s = 0; s < n3; ++s) {
+                  const auto sp_s = o3 + s / 2, sig_s = s % 2;
+                  double val = 0.0;
+                  if (sig_p == sig_r && sig_q == sig_s) {
+                    val += g_chem[((sp_p * n + sp_r) * n + sp_q) * n + sp_s];
+                  }
+                  if (sig_p == sig_s && sig_q == sig_r) {
+                    val -= g_chem[((sp_p * n + sp_s) * n + sp_q) * n + sp_r];
+                  }
+                  out.At({p, q, r, s}) = C(val, 0.0);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Map scalar product determinants (alpha, beta) -> interleaved spinor
+  // determinants with exact inversion sign!
+  const CIDeterminantSpace up(n_a, s_ref.n_act_alpha, allocator,
+                              kMaxAllocation);
+  const CIDeterminantSpace dn(n_a, s_ref.n_act_beta, allocator, kMaxAllocation);
+  const CIDeterminantSpace zsp(2 * n_a, s_ref.n_act_elec, allocator,
+                               kMaxAllocation);
+  const auto n_alpha_dets = up.Dimension();
+  const auto n_beta_dets = dn.Dimension();
+
+  ICReference<C> z_ref;
+  z_ref.n_active = 2 * n_a;
+  z_ref.n_act_elec = s_ref.n_act_elec;
+  z_ref.n_states = s_ref.n_states;
+  z_ref.ci_dim = zsp.Dimension();
+  z_ref.sa_weights = AllocateSolverBuffer<double>(allocator, z_ref.n_states);
+  std::ranges::copy(s_ref.sa_weights.Span(), z_ref.sa_weights.Span().begin());
+  z_ref.ci_vectors =
+      AllocateSolverBuffer<C>(allocator, z_ref.n_states * z_ref.ci_dim);
+  std::ranges::fill(z_ref.ci_vectors.Span(), C{});
+
+  auto wa = AllocateSolverBuffer<CIDeterminantSpace::Word>(
+      allocator, CIDeterminantSpace::Words(n_a));
+  auto wb = AllocateSolverBuffer<CIDeterminantSpace::Word>(
+      allocator, CIDeterminantSpace::Words(n_a));
+  auto wz = AllocateSolverBuffer<CIDeterminantSpace::Word>(
+      allocator, CIDeterminantSpace::Words(2 * n_a));
+
+  for (std::size_t ia = 0; ia < n_alpha_dets; ++ia) {
+    up.UnrankInto(ia, wa.Span());
+    for (std::size_t ib = 0; ib < n_beta_dets; ++ib) {
+      dn.UnrankInto(ib, wb.Span());
+      std::ranges::fill(wz.Span(), CIDeterminantSpace::Word{0});
+      int sign = 1;
+      for (std::size_t p = 0; p < n_a; ++p) {
+        const bool has_a = (wa.Span()[p / 64] &
+                            (CIDeterminantSpace::Word{1} << (p % 64))) != 0;
+        const bool has_b = (wb.Span()[p / 64] &
+                            (CIDeterminantSpace::Word{1} << (p % 64))) != 0;
+        if (has_a) {
+          const auto bit = 2 * p;
+          wz.Span()[bit / 64] |= (CIDeterminantSpace::Word{1} << (bit % 64));
+          for (std::size_t q = 0; q < p; ++q) {
+            if ((wb.Span()[q / 64] &
+                 (CIDeterminantSpace::Word{1} << (q % 64))) != 0) {
+              sign = -sign;
+            }
+          }
+        }
+        if (has_b) {
+          const auto bit = 2 * p + 1;
+          wz.Span()[bit / 64] |= (CIDeterminantSpace::Word{1} << (bit % 64));
+        }
+      }
+      const auto z_idx = zsp.RankOccupation(wz.Span());
+      for (std::size_t s = 0; s < z_ref.n_states; ++s) {
+        const double val = s_ref.StateVector(s)[ia * n_beta_dets + ib];
+        if (val != 0.0) {
+          z_ref.ci_vectors.Span()[s * z_ref.ci_dim + z_idx] +=
+              C(as<double>(sign) * val, 0.0);
+        }
+      }
+    }
+  }
+  z_ref.PopulateReferenceHamiltonian(z_ints, allocator, ctx);
+
+  std::vector<std::size_t> spatial_groups(ns);
+  for (std::size_t p = 0; p < n; ++p) {
+    spatial_groups[2 * p] = p;
+    spatial_groups[2 * p + 1] = p;
+  }
+  return {std::move(z_ints), std::move(z_ref), std::move(spatial_groups)};
 }
 
 }  // namespace autoqc

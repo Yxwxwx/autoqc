@@ -116,6 +116,20 @@ class ICExternalLadder {
         options.storage == ICStorage::kOutOfCore || bytes > remaining;
     if (!disk) {
       values_ = AllocateSolverBuffer<T>(allocator, length_);
+      if constexpr (kSpinor) {
+        // Keep the row kernel available whenever the payload exhausts the
+        // budget.
+        if (pairs_ >= kTile) {
+          const auto room = (remaining - bytes) / sizeof(T);
+          if (room > kTile * kTile) {
+            columns_ = std::min(64UZ, (room - kTile * kTile) / (2 * pairs_));
+            if (columns_) {
+              work_ = AllocateSolverBuffer<T>(
+                  allocator, kTile * kTile + 2 * pairs_ * columns_);
+            }
+          }
+        }
+      }
       return;
     }
     ArrayRequire(options.storage != ICStorage::kInCore,
@@ -201,6 +215,12 @@ class ICExternalLadder {
       return;
     }
     const auto rhs = ArrayMultiply(in.shape()[2], in.shape()[3]);
+    if constexpr (kSpinor) {
+      if (columns_) {
+        ApplyPairPanels(in.data(), out.data(), rhs, alpha);
+        return;
+      }
+    }
     const auto add = [&](auto a, auto b, auto c, auto d, T w) {
       auto* y = out.data() + (a * n_ + b) * rhs;
       const auto* x = in.data() + (c * n_ + d) * rhs;
@@ -253,6 +273,58 @@ class ICExternalLadder {
   }
 
  private:
+  static constexpr std::size_t kTile = 48;
+
+  // Pack both signs of an arbitrary trial, including trials without any
+  // time-reversal symmetry. Only the integral pair exchange is Hermitian.
+  void ApplyPairPanels(const T* input, T* output, std::size_t rhs, T alpha) {
+    auto storage = work_.Span();
+    for (std::size_t start = 0; start < rhs; start += columns_) {
+      const auto width = std::min(rhs - start, columns_);
+      const auto count = pairs_ * width;
+      NDArray<T, 2> trial(storage.subspan(kTile * kTile, count),
+                          {pairs_, width});
+      NDArray<T, 2> sigma(storage.last(count), {pairs_, width});
+      for (std::size_t p = 0; p < pairs_; ++p) {
+        const auto [a, b] = map_.Data()[p];
+        const auto* ab = input + (a * n_ + b) * rhs + start;
+        const auto* ba = input + (b * n_ + a) * rhs + start;
+        for (std::size_t i = 0; i < width; ++i) {
+          trial.data()[p * width + i] = ab[i] - ba[i];
+        }
+      }
+      for (std::size_t p = 0; p < pairs_; p += kTile) {
+        const auto m = std::min(kTile, pairs_ - p);
+        auto y = sigma.SliceAxis(0, NDArraySlice::Range(p, p + m));
+        for (std::size_t q = 0; q < pairs_; q += kTile) {
+          const auto n = std::min(kTile, pairs_ - q);
+          NDArray<T, 2> tile(storage.first(m * n), {m, n});
+          for (std::size_t i = 0; i < m; ++i) {
+            const auto a = p + i;
+            for (std::size_t j = 0; j < n; ++j) {
+              const auto b = q + j;
+              tile.data()[i * n + j] =
+                  a >= b ? values_.Data()[a * (a + 1) / 2 + b]
+                         : ArrayConjugate(values_.Data()[b * (b + 1) / 2 + a]);
+            }
+          }
+          const auto x =
+              trial.AsConst().SliceAxis(0, NDArraySlice::Range(q, q + n));
+          MatmulInto(tile.AsConst(), x, y, {}, alpha, q ? T{1} : T{});
+        }
+      }
+      for (std::size_t p = 0; p < pairs_; ++p) {
+        const auto [a, b] = map_.Data()[p];
+        auto* ab = output + (a * n_ + b) * rhs + start;
+        auto* ba = output + (b * n_ + a) * rhs + start;
+        for (std::size_t i = 0; i < width; ++i) {
+          ab[i] += sigma.data()[p * width + i];
+          ba[i] -= sigma.data()[p * width + i];
+        }
+      }
+    }
+  }
+
   template <class F>
   void ForRow(std::size_t p, bool read, F&& fn) {
     const auto first = PairCount(p, PairKind::kSymmetric);
@@ -278,7 +350,8 @@ class ICExternalLadder {
   }
   std::size_t n_, pairs_, length_;
   Buffer<std::array<std::size_t, 2>> map_;
-  Buffer<T> values_, panel_;
+  Buffer<T> values_, panel_, work_;
+  std::size_t columns_ = 0;
 #if defined(AUTOQC_USE_HDF5)
   std::optional<ICIterationRows<T>> rows_;
 #endif

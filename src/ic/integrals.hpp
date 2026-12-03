@@ -42,6 +42,76 @@
 
 namespace autoqc {
 
+// Columns remain in their irrep slots, including exactly degenerate levels.
+// An empty label span requests the general Hermitian eigensolver.
+template <LapackScalar T>
+void ICEighByIrrep(NDArray<const T, 2> matrix,
+                   std::span<const std::uint8_t> labels, std::span<T> vectors,
+                   std::span<double> values, Allocator allocator) {
+  const auto n = values.size();
+  ArrayRequire(matrix.shape()[0] == n && matrix.shape()[1] == n &&
+                   vectors.size() == ArrayMultiply(n, n) &&
+                   (labels.empty() || labels.size() == n),
+               ArrayErrorCode::kShape);
+  if (!n) {
+    return;
+  }
+  const auto diagonalize = [&](std::span<const std::size_t> rows,
+                               std::span<T> z, std::span<double> e) {
+    const auto m = e.size();
+    auto block = AllocateSolverBuffer<T>(allocator, ArrayMultiply(m, m));
+    for (std::size_t i = 0; i < m; ++i) {
+      const auto p = rows.empty() ? i : rows[i];
+      for (std::size_t j = 0; j < m; ++j) {
+        const auto q = rows.empty() ? j : rows[j];
+        block.Data()[i * m + j] =
+            T{0.5} * (matrix.At({p, q}) + ArrayConjugate(matrix.At({q, p})));
+      }
+    }
+    const auto ws = EighWorkspace<T>(m);
+    auto sw = AllocateSolverBuffer<T>(allocator, ws.scalar);
+    auto rw = AllocateSolverBuffer<double>(allocator, ws.real);
+    auto iw = AllocateSolverBuffer<int>(allocator, ws.integer);
+    ArrayRequire(
+        EighInto(NDArray<const T, 2>(block.Span(), {m, m}),
+                 NDArray<double, 1>(e, {m}), NDArray<T, 2>(z, {m, m}),
+                 LapackWorkspace<T>{sw.Span(), rw.Span(), iw.Span()}) == 0,
+        ArrayErrorCode::kBackend);
+  };
+  if (labels.empty()) {
+    diagonalize({}, vectors, values);
+    return;
+  }
+  ArrayRequire(std::ranges::max(labels) < 8, ArrayErrorCode::kLayout);
+  std::ranges::fill(vectors, T{});
+  auto rows = AllocateSolverBuffer<std::size_t>(allocator, n);
+  for (std::uint8_t g = 0; g < 8; ++g) {
+    std::size_t m = 0;
+    for (std::size_t p = 0; p < n; ++p) {
+      if (labels[p] == g) {
+        rows.Data()[m++] = p;
+      }
+    }
+    if (!m) {
+      continue;
+    }
+    if (m == n) {
+      diagonalize({}, vectors, values);
+      return;
+    }
+    auto z = AllocateSolverBuffer<T>(allocator, ArrayMultiply(m, m));
+    auto e = AllocateSolverBuffer<double>(allocator, m);
+    diagonalize(rows.Span().first(m), z.Span(), e.Span());
+    for (std::size_t i = 0; i < m; ++i) {
+      const auto p = rows.Data()[i];
+      values[p] = e.Data()[i];
+      for (std::size_t j = 0; j < m; ++j) {
+        vectors[p * n + rows.Data()[j]] = z.Data()[i * m + j];
+      }
+    }
+  }
+}
+
 // Demand level controlling which 2-body MO blocks are materialized.
 // NEVPT2 and CASPT2 never require 3-external (AEEE/IEEE) or 4-external (EEEE).
 enum class ICIntegralDemand : std::uint8_t {
@@ -461,9 +531,7 @@ struct ICMOIntegrals {
         if (m <= 1) {
           return true;
         }
-        const auto ir = (dom == MROrbitalDomain::kInactive)
-                            ? symmetry.InactiveIrreps(dims)
-                            : symmetry.ExternalIrreps(dims);
+        const auto ir = symmetry.mo_irreps.Span().subspan(DomainOffset(dom), m);
         const auto src = FockBlock(dom, dom);
         double max_abs = 0.0;
         double max_off = 0.0;
@@ -479,86 +547,21 @@ struct ICMOIntegrals {
         return max_off <= 1e-8 * std::max(1.0, max_abs);
       };
       if (!check_block_diag(MROrbitalDomain::kInactive) ||
+          !check_block_diag(MROrbitalDomain::kActive) ||
           !check_block_diag(MROrbitalDomain::kExternal)) {
         symmetry = ICSymmetryInfo::Trivial(n, allocator);
         sym_blocked = false;
       }
     }
 
-    auto diag_block = [&](MROrbitalDomain dom, Buffer<T>& u_buf,
-                          Buffer<double>& eps_buf) {
-      const auto m = DomainExtent(dom);
-      if (m == 0) {
-        return;
-      }
-      const auto src = FockBlock(dom, dom);
-      if (sym_blocked) {
-        std::ranges::fill(u_buf.Span(), T{});
-        const auto ir = (dom == MROrbitalDomain::kInactive)
-                            ? symmetry.InactiveIrreps(dims)
-                            : symmetry.ExternalIrreps(dims);
-        auto cols = AllocateSolverBuffer<std::size_t>(allocator, m);
-        for (std::uint8_t g = 0; g < symmetry.irrep_count; ++g) {
-          std::size_t cnt = 0;
-          for (std::size_t p = 0; p < m; ++p) {
-            if (ir[p] == g) {
-              cols.Span()[cnt++] = p;
-            }
-          }
-          if (cnt == 0) {
-            continue;
-          }
-          auto f_sub = AllocateSolverBuffer<T>(allocator, cnt * cnt);
-          auto u_sub = AllocateSolverBuffer<T>(allocator, cnt * cnt);
-          auto e_sub = AllocateSolverBuffer<double>(allocator, cnt);
-          for (std::size_t a = 0; a < cnt; ++a) {
-            const auto pa = cols.Span()[a];
-            for (std::size_t b = 0; b < cnt; ++b) {
-              const auto pb = cols.Span()[b];
-              f_sub.Span()[a * cnt + b] =
-                  T{0.5} *
-                  (src.At({pa, pb}) + ArrayConjugate(src.At({pb, pa})));
-            }
-          }
-          const auto ws = EighWorkspace<T>(cnt);
-          auto ws_s = AllocateSolverBuffer<T>(allocator, ws.scalar);
-          auto ws_r = AllocateSolverBuffer<double>(allocator, ws.real);
-          auto ws_i = AllocateSolverBuffer<int>(allocator, ws.integer);
-          const int info = EighInto(
-              NDArray<const T, 2>(f_sub.Span(), {cnt, cnt}),
-              NDArray<double, 1>(e_sub.Span(), {cnt}),
-              NDArray<T, 2>(u_sub.Span(), {cnt, cnt}),
-              LapackWorkspace<T>{ws_s.Span(), ws_r.Span(), ws_i.Span()});
-          ArrayRequire(info == 0, ArrayErrorCode::kBackend);
-          for (std::size_t b = 0; b < cnt; ++b) {
-            const auto pb = cols.Span()[b];
-            eps_buf.Span()[pb] = e_sub.Span()[b];
-            for (std::size_t a = 0; a < cnt; ++a) {
-              const auto pa = cols.Span()[a];
-              u_buf.Span()[pa * m + pb] = u_sub.Span()[a * cnt + b];
-            }
-          }
-        }
-        return;
-      }
-      auto f_blk = AllocateSolverBuffer<T>(allocator, m * m);
-      for (std::size_t p = 0; p < m; ++p) {
-        for (std::size_t q = 0; q < m; ++q) {
-          const T v =
-              T{0.5} * (src.At({p, q}) + ArrayConjugate(src.At({q, p})));
-          f_blk.Span()[p * m + q] = v;
-        }
-      }
-      const auto ws = EighWorkspace<T>(m);
-      auto ws_s = AllocateSolverBuffer<T>(allocator, ws.scalar);
-      auto ws_r = AllocateSolverBuffer<double>(allocator, ws.real);
-      auto ws_i = AllocateSolverBuffer<int>(allocator, ws.integer);
-      const int info =
-          EighInto(NDArray<const T, 2>(f_blk.Span(), {m, m}),
-                   NDArray<double, 1>(eps_buf.Span(), {m}),
-                   NDArray<T, 2>(u_buf.Span(), {m, m}),
-                   LapackWorkspace<T>{ws_s.Span(), ws_r.Span(), ws_i.Span()});
-      ArrayRequire(info == 0, ArrayErrorCode::kBackend);
+    auto diag_block = [&](MROrbitalDomain dom, Buffer<T>& u,
+                          Buffer<double>& eps) {
+      const auto ir = !sym_blocked ? std::span<const std::uint8_t>{}
+                      : dom == MROrbitalDomain::kInactive
+                          ? symmetry.InactiveIrreps(dims)
+                          : symmetry.ExternalIrreps(dims);
+      ICEighByIrrep<T>(FockBlock(dom, dom), ir, u.Span(), eps.Span(),
+                       allocator);
     };
     diag_block(MROrbitalDomain::kInactive, tr.u_i, tr.eps_i);
     diag_block(MROrbitalDomain::kExternal, tr.u_e, tr.eps_e);

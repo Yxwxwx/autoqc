@@ -10,7 +10,6 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
-#include <memory_resource>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -19,6 +18,7 @@
 #include <variant>
 #include <vector>
 
+#include "ic/active_space.hpp"
 #include "ic/driver.hpp"
 #include "ic/integrals.hpp"
 #include "ic/iteration.hpp"
@@ -84,6 +84,7 @@ struct MRCIOptions {
 };
 
 struct MRCIClassReport {
+  ICActiveSpaceReport active_space;
   ICSector sector = ICSector::kCCVV;
   std::string_view name;
   std::size_t raw_active_dim = 0;
@@ -177,14 +178,12 @@ MRCIResult<T> RunMRCIWithSource(const ICMOIntegrals<T>& ints_in,
   const bool need_eeee = ne >= (kSpinor ? 2UZ : 1UZ);
   const bool tiled = need_eeee && (MRCIStreamExternal<T>(ne, options, limit) ||
                                    !ints_in.has_eri[eeee_slot]);
+  const auto demand =
+      tiled ? ICIntegralDemand::kMRCISDNoEEEE : ICIntegralDemand::kMRCISDFull;
   MRCIResult<T> res;
   CollectivePhase(context, [&] {
-    res.profile.memory = ICIterationPreflight<T>(
-        ints_in.dims, ref.n_states,
-        tiled ? ICIntegralDemand::kMRCISDNoEEEE : ICIntegralDemand::kMRCISDFull,
-        ICResolveRDMLayout<T>(options.execution.rdm_layout,
-                              ints_in.dims.n_active),
-        limit, options.execution.storage);
+    ICCheckIterationInputs<T>(ints_in.dims, ref.n_states, demand,
+                              options.execution, limit);
     res.iteration_owner = std::allocate_shared<BudgetAllocator<true>>(
         ResourceAllocator<BudgetAllocator<true>>(allocator), allocator, limit);
   });
@@ -213,6 +212,10 @@ MRCIResult<T> RunMRCIWithSource(const ICMOIntegrals<T>& ints_in,
                            tiled ? &external_rotation : nullptr);
   res.profile.orbital_seconds = orbital_timer.Elapsed().wall;
   // Prepare active S, Dyall H_act, and RHS source B across all model states.
+  CollectivePhase(context, [&] {
+    res.profile.memory = ICPlanActiveIteration(
+        ints, ref, demand, options.execution, limit, allocator);
+  });
   auto prep_flags = options.execution.Preparation<T>(na);
   prep_flags.stream_active_matrices = res.profile.memory.stream_active_matrices;
   prep_flags.need_metric = true;
@@ -232,22 +235,8 @@ MRCIResult<T> RunMRCIWithSource(const ICMOIntegrals<T>& ints_in,
   // Build orthonormalized, H_act-diagonalized active basis X_eff = X * Z per
   // class.
   PmrResource pmr(allocator);
-  struct MRCIClassBasis {
-    std::size_t d_raw = 0;  // n_m * d_act
-    std::size_t r = 0;
-    std::size_t n_tuples = 0;
-    std::size_t offset = 0;  // offset inside external part [0 .. n_ext)
-    std::pmr::vector<ICExternalTuple> tuples;
-    Buffer<T> x_eff;  // [d_raw, r]
-    NDArray<const T, 2> Transform() const {
-      return {x_eff.Span(), {d_raw, r}};
-    }
-    Buffer<double> spec;  // [r], eigenvalues of X^H H_act X
-    explicit MRCIClassBasis(std::pmr::memory_resource* rsc) : tuples(rsc) {}
-  };
-
   const Timer<> basis_timer;
-  std::pmr::vector<MRCIClassBasis> bases(&pmr);
+  std::pmr::vector<ICActiveBasis<T>> bases(&pmr);
   bases.reserve(kClasses);
   std::size_t n_ext = 0;
   res.n_model = n_m;
@@ -256,74 +245,30 @@ MRCIResult<T> RunMRCIWithSource(const ICMOIntegrals<T>& ints_in,
 
   for (std::size_t c = 0; c < kClasses; ++c) {
     auto& b = bases.emplace_back(&pmr);
-    transitions.LoadClass(bundle, c, prep_flags);
     CollectivePhase(context, [&] {
-      auto& blk = bundle.classes[c];
-      auto metric_buffer = std::move(blk.metric);
-      auto dyall_buffer = std::move(blk.dyall_active);
-      auto& rep = res.class_reports[c];
-      rep.sector = ICClassSector<T>(c);
-      rep.name = ICClassName<T>(c);
-      rep.raw_active_dim = blk.TotalActDim();
-      rep.n_tuples = blk.n_tuples;
-      rep.metric_herm_defect = blk.metric_herm_defect;
-      rep.dyall_restoration_defect = blk.dyall_restoration_defect;
-
-      b.d_raw = blk.TotalActDim();
-      b.n_tuples = blk.n_tuples;
       b.offset = n_ext;
       b.tuples = ICEnumerateExternalTuples<T>(c, ints.dims, eps_i.Span(),
                                               eps_e.Span(), &pmr);
-      if (b.d_raw == 0 || b.n_tuples == 0) {
-        return;
-      }
-
-      const auto metric = ICMetricSpace<T>::Build(
-          NDArray<const T, 2>(metric_buffer.Span(), {b.d_raw, b.d_raw}),
-          allocator, allocator, options.metric);
-      b.r = metric.KeptDimension();
-      rep.kept_active_dim = b.r;
-      if (b.r == 0) {
-        return;
-      }
-
-      // Diagonalize H_act_orth = X^H * dyall_active * X = Z diag(spec) Z^H
-      const auto x_v = metric.Transform();
-      auto hx = AllocateSolverBuffer<T>(allocator, b.d_raw * b.r);
-      auto h_orth = AllocateSolverBuffer<T>(allocator, b.r * b.r);
-      MatmulInto(NDArray<const T, 2>(dyall_buffer.Span(), {b.d_raw, b.d_raw}),
-                 x_v, NDArray<T, 2>(hx.Span(), {b.d_raw, b.r}));
-      MatmulInto(x_v.Adjoint(), NDArray<const T, 2>(hx.Span(), {b.d_raw, b.r}),
-                 NDArray<T, 2>(h_orth.Span(), {b.r, b.r}));
-      for (std::size_t i = 0; i < b.r; ++i) {
-        for (std::size_t j = i; j < b.r; ++j) {
-          const T v = T{0.5} * (h_orth.Span()[i * b.r + j] +
-                                ArrayConjugate(h_orth.Span()[j * b.r + i]));
-          h_orth.Span()[i * b.r + j] = v;
-          h_orth.Span()[j * b.r + i] = ArrayConjugate(v);
-        }
-      }
-
-      b.spec = AllocateSolverBuffer<double>(allocator, b.r);
-      auto z_buf = AllocateSolverBuffer<T>(allocator, b.r * b.r);
-      {
-        const auto ws = EighWorkspace<T>(b.r);
-        auto ws_s = AllocateSolverBuffer<T>(allocator, ws.scalar);
-        auto ws_r = AllocateSolverBuffer<double>(allocator, ws.real);
-        auto ws_i = AllocateSolverBuffer<int>(allocator, ws.integer);
-        const int info =
-            EighInto(NDArray<const T, 2>(h_orth.Span(), {b.r, b.r}),
-                     NDArray<double, 1>(b.spec.Span(), {b.r}),
-                     NDArray<T, 2>(z_buf.Span(), {b.r, b.r}),
-                     LapackWorkspace<T>{ws_s.Span(), ws_r.Span(), ws_i.Span()});
-        ArrayRequire(info == 0, ArrayErrorCode::kBackend);
-      }
-
-      b.x_eff = AllocateSolverBuffer<T>(allocator, b.d_raw * b.r);
-      MatmulInto(x_v, NDArray<const T, 2>(z_buf.Span(), {b.r, b.r}),
-                 NDArray<T, 2>(b.x_eff.Span(), {b.d_raw, b.r}));
-      n_ext = ArraySizeAdd(n_ext, ArrayMultiply(b.n_tuples, b.r));
     });
+    ICBuildActiveBasis<T>(b, bundle, c, ints.dims, transitions, prep_flags,
+                          options.metric, allocator, context);
+    const auto& blk = bundle.classes[c];
+    auto& rep = res.class_reports[c];
+    res.profile.memory.retained_basis_bytes = ArraySizeAdd(
+        res.profile.memory.retained_basis_bytes,
+        ArraySizeAdd(
+            ArrayMultiply(ArraySizeAdd(b.transform.Size(), b.source.Size()),
+                          sizeof(T)),
+            ArrayMultiply(b.spec.Size(), sizeof(double))));
+    rep.active_space = b.report;
+    rep.sector = ICClassSector<T>(c);
+    rep.name = ICClassName<T>(c);
+    rep.raw_active_dim = b.d_raw;
+    rep.kept_active_dim = b.r;
+    rep.n_tuples = b.n_tuples;
+    rep.metric_herm_defect = blk.metric_herm_defect;
+    rep.dyall_restoration_defect = blk.dyall_restoration_defect;
+    n_ext = ArraySizeAdd(n_ext, ArrayMultiply(b.n_tuples, b.r));
   }
 
   CollectivePhase(context, [&] { transitions.FinishClasses(res.profile); });
@@ -364,26 +309,10 @@ MRCIResult<T> RunMRCIWithSource(const ICMOIntegrals<T>& ints_in,
 
   // Project source B_orth [n_ext, n_m] (row-major) ONCE
   auto b_orth = AllocateSolverBuffer<T>(allocator, n_ext * n_m);
-  std::ranges::fill(b_orth.Span(), T{});
-  for (std::size_t c = 0; c < kClasses; ++c) {
-    auto source = std::move(bundle.classes[c].source);
-    const auto& b = bases[c];
-    if (b.r == 0 || b.n_tuples == 0) {
-      continue;
-    }
-    const NDArray<const T, 2> xe_v(b.x_eff.Span(), {b.d_raw, b.r});
-    auto xtb = AllocateSolverBuffer<T>(allocator, b.r * n_m);
-    for (std::size_t t = 0; t < b.n_tuples; ++t) {
-      const NDArray<const T, 2> v_src(
-          source.Span().subspan(t * b.d_raw * n_m, b.d_raw * n_m),
-          {b.d_raw, n_m});
-      MatmulInto(xe_v.Adjoint(), v_src, NDArray<T, 2>(xtb.Span(), {b.r, n_m}));
-      for (std::size_t p = 0; p < b.r; ++p) {
-        const auto row = b.offset + t * b.r + p;
-        for (std::size_t k = 0; k < n_m; ++k) {
-          b_orth.Span()[row * n_m + k] = xtb.Span()[p * n_m + k];
-        }
-      }
+  for (auto& b : bases) {
+    if (b.source.Size()) {
+      std::ranges::copy(b.source.Span(), b_orth.Data() + b.offset * n_m);
+      b.source = {};
     }
   }
 
@@ -623,6 +552,11 @@ MRCIResult<T> RunMRCIWithSource(const ICMOIntegrals<T>& ints_in,
           }
         }
 
+        auto eig_vecs_buf =
+            AllocateSolverBuffer<T>(allocator, ArrayMultiply(local, n_roots));
+        auto eig_vecs = space.Bind(eig_vecs_buf.Span(), n_roots);
+        res.profile.memory.solver_live_bytes =
+            res.iteration_owner->Stats().live_bytes;
         const auto solver_limit =
             ICCommonCapacity(context, res.iteration_owner->AvailableBytes());
         const auto resident = EigenWorkspace(space, d_opts);
@@ -640,9 +574,6 @@ MRCIResult<T> RunMRCIWithSource(const ICMOIntegrals<T>& ints_in,
                                                 true, staging, staging)
                                : resident;
         res.profile.history_workspace_bytes = plan.Bytes();
-        auto eig_vecs_buf =
-            AllocateSolverBuffer<T>(allocator, ArrayMultiply(local, n_roots));
-        auto eig_vecs = space.Bind(eig_vecs_buf.Span(), n_roots);
         Buffer<std::byte> backing;
         CollectivePhase(context, [&] {
           auto memory = plan.Allocate(allocator);
@@ -837,10 +768,8 @@ class MRCI {
     }
     const auto selected =
         (model_subset.empty() ? physical_states : model_subset.size());
-    (void)ICIterationPreflight<T>(
-        partition.Dims(), selected, demand,
-        ICResolveRDMLayout<T>(options.execution.rdm_layout, partition.n_active),
-        limit, options.execution.storage);
+    ICCheckIterationInputs<T>(partition.Dims(), selected, demand,
+                              options.execution, limit);
     const Timer<> input_timer;
     const auto ints =
         ICMOIntegrals<T>::FromMCSCF(context, hf_, mcscf_, partition, demand,

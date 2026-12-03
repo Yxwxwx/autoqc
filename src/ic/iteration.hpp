@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <complex>
 #include <concepts>
 #include <cstddef>
@@ -66,6 +67,7 @@ struct ICIterationMemory {
   std::size_t integral_bytes = 0, class_bytes = 0, pair_bytes = 0,
               eigh_bytes = 0;
   std::size_t planned_bytes = 0, limit = 0, peak_bytes = 0;
+  std::size_t retained_basis_bytes = 0, solver_live_bytes = 0;
   // The outer molecular build may own transformed integrals and the CAS
   // reference concurrently with the low-level solve.
   std::size_t input_live_bytes = 0, input_peak_bytes = 0;
@@ -105,7 +107,12 @@ template <LapackScalar T>
 constexpr ICIterationMemory ICIterationPreflight(
     ICSpaceDimensions dims, std::size_t states, ICIntegralDemand demand,
     ICRDMStorageLayout layout, std::size_t limit,
-    ICStorage storage = ICStorage::kAuto) {
+    ICStorage storage = ICStorage::kAuto,
+    std::span<const std::size_t> largest_blocks = {},
+    std::size_t lapack_bytes = 0, std::size_t wick_worker_bytes = 0) {
+  ArrayRequire(
+      largest_blocks.empty() || largest_blocks.size() == ICClassCount<T>(),
+      ArrayErrorCode::kShape);
   ICIterationMemory result{.limit = limit};
   const std::array lengths{dims.n_inactive, dims.n_active, dims.n_external};
   constexpr std::array domains{MROrbitalDomain::kInactive,
@@ -141,7 +148,9 @@ constexpr ICIterationMemory ICIterationPreflight(
     matrices = ArraySizeAdd(matrices, ArrayMultiply(2, matrix));
     tile = std::max(tile, ArrayMultiply(d, d));
     if (tuples) {
-      largest = std::max(largest, matrix);
+      const auto block = largest_blocks.empty() ? md : largest_blocks[c];
+      ArrayRequire(block <= md, ArrayErrorCode::kShape);
+      largest = std::max(largest, ArrayMultiply(block, block));
       sources = ArraySizeAdd(sources,
                              ArrayMultiply(tuples, ArrayMultiply(md, states)));
     }
@@ -150,8 +159,9 @@ constexpr ICIterationMemory ICIterationPreflight(
   result.integral_bytes = ArrayMultiply(integrals, sizeof(T));
   const auto eigensystem = ArrayMultiply(
       2, largest);  // Hermitian working copy and raw eigenvectors.
-  result.eigh_bytes = ArrayMultiply(eigensystem, sizeof(T));
-  const auto workspace = [&](bool disk) {
+  result.eigh_bytes =
+      ArraySizeAdd(ArrayMultiply(eigensystem, sizeof(T)), lapack_bytes);
+  const auto workspace = [&](bool disk, std::size_t worker = 0) {
     return ModuleMemoryPlan<7>::Prepare(
                {ModuleMemorySlot::For<T>(integrals, 0, 3,
                                          MemoryPurpose::kPersistent),
@@ -160,17 +170,29 @@ constexpr ICIterationMemory ICIterationPreflight(
                                          MemoryPurpose::kPhase),
                 ModuleMemorySlot::For<T>(disk ? ArrayMultiply(2, tile) : 0, 1,
                                          3, MemoryPurpose::kWorker),
-                ModuleMemorySlot::For<std::byte>(result.pair_bytes, 1, 2,
-                                                 MemoryPurpose::kWorker),
+                ModuleMemorySlot::For<std::byte>(
+                    ArraySizeAdd(result.pair_bytes, worker), 1, 2,
+                    MemoryPurpose::kWorker),
                 ModuleMemorySlot::For<T>(disk ? ArrayMultiply(2, largest) : 0,
                                          2, 3, MemoryPurpose::kPhase),
-                ModuleMemorySlot::For<T>(eigensystem, 2, 3,
-                                         MemoryPurpose::kPhase)})
+                ModuleMemorySlot::For<std::byte>(result.eigh_bytes, 2, 3,
+                                                 MemoryPurpose::kPhase)})
         .Bytes();
   };
   result.stream_active_matrices =
       storage == ICStorage::kOutOfCore ||
       (storage == ICStorage::kAuto && workspace(false) > limit);
+#if defined(AUTOQC_USE_HDF5)
+  // Use the pair-worker estimate for placement only. Its upper bound must
+  // never prevent a resident solve or reject a feasible streamed calculation.
+  if (storage == ICStorage::kAuto && !result.stream_active_matrices &&
+      wick_worker_bytes && workspace(false, wick_worker_bytes) > limit &&
+      workspace(true) < workspace(false)) {
+    result.stream_active_matrices = true;
+  }
+#else
+  (void)wick_worker_bytes;
+#endif
   result.class_bytes = ArrayMultiply(
       ArraySizeAdd(sources, result.stream_active_matrices
                                 ? ArraySizeAdd(ArrayMultiply(2, largest),
@@ -180,6 +202,19 @@ constexpr ICIterationMemory ICIterationPreflight(
   result.planned_bytes = workspace(result.stream_active_matrices);
   ArrayRequire(result.planned_bytes <= limit, ArrayErrorCode::kWorkspace);
   return result;
+}
+
+// The actual symmetry block sizes become known after preparing the orbitals.
+template <LapackScalar T>
+void ICCheckIterationInputs(ICSpaceDimensions dims, std::size_t states,
+                            ICIntegralDemand demand,
+                            const ICIterationOptions& options,
+                            std::size_t limit) {
+  constexpr std::array<std::size_t, ICClassCount<T>()> pending{};
+  (void)ICIterationPreflight<T>(
+      dims, states, demand,
+      ICResolveRDMLayout<T>(options.rdm_layout, dims.n_active), limit,
+      options.storage, pending);
 }
 
 inline std::size_t ICRDMCacheBudget(const ICIterationMemory& memory,
@@ -438,6 +473,31 @@ decltype(auto) ICWithSolverSpace([[maybe_unused]] ExecutionContext* context,
                static_cast<ICDistributedCoordinates<T>*>(nullptr));
 }
 
+// A declared irrep split may be used only if the numerical operator respects
+// it.
+template <LapackScalar T>
+bool ICRespectsSectors(NDArray<const T, 2> matrix,
+                       std::span<const std::uint8_t> bra,
+                       std::span<const std::uint8_t> ket) {
+  ArrayRequire(
+      matrix.shape()[0] == bra.size() && matrix.shape()[1] == ket.size(),
+      ArrayErrorCode::kShape);
+  double scale = 1., off = 0.;
+  for (std::size_t i = 0; i < bra.size(); ++i) {
+    for (std::size_t j = 0; j < ket.size(); ++j) {
+      const double v = std::norm(matrix.At({i, j}));
+      if (!std::isfinite(v)) {
+        return false;
+      }
+      scale = std::max(scale, v);
+      if (bra[i] != ket[j]) {
+        off = std::max(off, v);
+      }
+    }
+  }
+  return off <= 1e-20 * scale;
+}
+
 // Each locally owned unordered transition is produced by ICPrepareBundle.
 // A disk read supplies both directed Wick actions, with independent amplitudes.
 template <LapackScalar T>
@@ -480,7 +540,9 @@ class ICTransitionStore {
                ? 0
                : sym.Multiply(irreps_[b], sym.Dual(irreps_[k]));
   }
-  bool PrepareClasses(const ICPrepareFlags& flags) {
+  bool PrepareClasses(const ICPrepareFlags& flags,
+                      [[maybe_unused]] const ICPreparedBundle<T>& bundle,
+                      [[maybe_unused]] ICSpaceDimensions dims) {
     if (!flags.need_metric || flags.dyall_diagonal_only) {
       return false;
     }
@@ -503,6 +565,23 @@ class ICTransitionStore {
     ArrayRequire(options_.storage != ICStorage::kInCore,
                  ArrayErrorCode::kWorkspace);
 #if defined(AUTOQC_USE_HDF5)
+    if (flags.use_symmetry_blocking && bundle.has_state_symmetry) {
+      for (std::size_t c = 0; c < ICClassCount<T>(); ++c) {
+        const auto d = ICClassActiveDim<T>(c, active_);
+        auto active = AllocateSolverBuffer<std::uint8_t>(allocator_, d);
+        ICActiveOperatorIrrepsInto<T>(c, bundle.symmetry.ActiveIrreps(dims),
+                                      bundle.symmetry, active.Span());
+        auto& sectors = class_sectors_[c];
+        sectors = AllocateSolverBuffer<std::uint8_t>(allocator_,
+                                                     ArrayMultiply(d, states_));
+        for (std::size_t st = 0; st < states_; ++st) {
+          for (std::size_t i = 0; i < d; ++i) {
+            sectors.Data()[st * d + i] =
+                bundle.symmetry.Multiply(active.Data()[i], irreps_[st]);
+          }
+        }
+      }
+    }
     classes_.emplace(context_, allocator_, options_.scratch_dir, 1, length,
                      std::min(budget_, 64UZ << 10));
     class_tile_ = AllocateSolverBuffer<T>(allocator_, largest);
@@ -520,6 +599,12 @@ class ICTransitionStore {
     const NDArray<T, 2> tile(class_tile_.Span().first(count), {d, d});
     FillInto(tile, T{});
     fill(tile);
+    const auto sectors = class_sectors_[c].Span();
+    if (!sectors.empty() &&
+        !ICRespectsSectors<T>(tile.AsConst(), sectors.subspan(b * d, d),
+                              sectors.subspan(k * d, d))) {
+      cross_sector_[c] = true;
+    }
     if (mirror && b > k) {
       const NDArray<T, 2> reversed(class_reverse_.Span().first(count), {d, d});
       CopyInto(tile.Adjoint(), reversed);
@@ -591,6 +676,124 @@ class ICTransitionStore {
     (void)bundle;
     (void)c;
     (void)flags;
+#endif
+  }
+  bool CanSplit(std::size_t c, const ICPreparedClass<T>& cls,
+                const ICPrepareFlags& flags,
+                std::span<const std::uint8_t> sectors) const {
+    if (cls.metric.Size()) {
+      const auto n = sectors.size();
+      const auto& op = flags.need_dyall ? cls.dyall_active : cls.active_fock;
+      return ICRespectsSectors<T>({cls.metric.Span(), {n, n}}, sectors,
+                                  sectors) &&
+             ICRespectsSectors<T>({op.Span(), {n, n}}, sectors, sectors);
+    }
+#if defined(AUTOQC_USE_HDF5)
+    const auto failed = as<std::size_t>(cross_sector_[c]);
+    return !(context_ && context_->Size() > 1 ? context_->MaxCount(failed)
+                                              : failed);
+#else
+    (void)c;
+    return false;
+#endif
+  }
+  // Read a principal submatrix in physical generator order. Disk tiles are
+  // directed commutators for Dyall, and triangular in state pairs for S/F.
+  void LoadActiveBlock(ICPreparedBundle<T>& bundle, std::size_t c,
+                       const ICPrepareFlags& flags,
+                       std::span<const std::size_t> rows, NDArray<T, 2> metric,
+                       NDArray<T, 2> op) {
+    auto& blk = bundle.classes[c];
+    const auto n = rows.size(), d = blk.d_act, md = blk.TotalActDim();
+    const auto& h = flags.need_dyall ? blk.dyall_active : blk.active_fock;
+    if (blk.metric.Size()) {
+      for (std::size_t i = 0; i < n; ++i) {
+        for (std::size_t j = 0; j < n; ++j) {
+          const auto index = rows[i] * md + rows[j];
+          metric.At({i, j}) = blk.metric.Data()[index];
+          op.At({i, j}) = h.Data()[index];
+        }
+      }
+      return;
+    }
+#if defined(AUTOQC_USE_HDF5)
+    ArrayRequire(classes_.has_value(), ArrayErrorCode::kWorkspace);
+    auto load = [&](NDArray<T, 2> target, bool overlap) {
+      CollectivePhase(context_, [&] {
+        FillInto(target, T{});
+        const bool mirror = overlap || flags.need_active_fock;
+        for (std::size_t i = 0; i < n; ++i) {
+          const auto b = rows[i] / d, mu = rows[i] % d;
+          for (std::size_t j = 0; j < n;) {
+            const auto k = rows[j] / d, nu = rows[j] % d;
+            const auto first = rows.begin() + as<std::ptrdiff_t>(j);
+            const auto last = std::lower_bound(first, rows.end(), (k + 1) * d);
+            const auto end = as<std::size_t>(last - rows.begin());
+            if ((!mirror || b <= k) &&
+                indices_.Data()[PairIndex(std::max(b, k), std::min(b, k),
+                                          PairKind::kSymmetric)] !=
+                    kMaxAllocation) {
+              const auto width = rows[end - 1] - rows[j] + 1;
+              auto row = class_tile_.Span().first(width);
+              classes_->Read(
+                  0, ClassOffset(c, b, k, overlap, d * d) + mu * d + nu, row);
+              for (std::size_t t = j; t < end; ++t) {
+                const auto value = row[rows[t] - rows[j]];
+                target.At({i, t}) = value;
+                if (mirror && b < k) {
+                  target.At({t, i}) = ArrayConjugate(value);
+                }
+              }
+            }
+            j = end;
+          }
+        }
+      });
+      if (context_ && context_->Size() > 1) {
+        context_->Sum(std::span(target.data(), n * n));
+      }
+    };
+    load(metric, true);
+    load(op, false);
+    if (flags.need_dyall) {
+      // H_act = [H,O] + S H_ref. Scalar H_ref can couple only equal state
+      // irreps, so every nonzero term belongs to this same principal block.
+      CollectivePhase(context_, [&] {
+        auto index = AllocateSolverBuffer<std::size_t>(allocator_, md);
+        std::ranges::fill(index.Span(), n);
+        for (std::size_t i = 0; i < n; ++i) {
+          index.Data()[rows[i]] = i;
+        }
+        for (std::size_t i = 0; i < n; ++i) {
+          for (std::size_t j = i; j < n; ++j) {
+            const auto bi = rows[i] / d, kj = rows[j] / d;
+            T right = op.At({i, j}), left = ArrayConjugate(op.At({j, i}));
+            for (std::size_t l = 0; l < states_; ++l) {
+              const auto col = index.Data()[l * d + rows[j] % d],
+                         row = index.Data()[l * d + rows[i] % d];
+              if (col < n) {
+                right += metric.At({i, col}) *
+                         bundle.active_h_ref.Data()[l * states_ + kj];
+              }
+              if (row < n) {
+                left += bundle.active_h_ref.Data()[bi * states_ + l] *
+                        metric.At({row, j});
+              }
+            }
+            blk.dyall_restoration_defect =
+                std::max(blk.dyall_restoration_defect, std::abs(right - left));
+            const T value = T{0.5} * (right + left);
+            op.At({i, j}) = value;
+            if (i != j) {
+              op.At({j, i}) = ArrayConjugate(value);
+            }
+          }
+        }
+      });
+    }
+#else
+    (void)d;
+    throw ArrayError(ArrayErrorCode::kBackend);
 #endif
   }
   void Register(std::size_t b, std::size_t k) {
@@ -780,6 +983,7 @@ class ICTransitionStore {
       classes_.reset();
       class_tile_ = {};
       class_reverse_ = {};
+      class_sectors_ = {};
     }
 #endif
   }
@@ -830,6 +1034,8 @@ class ICTransitionStore {
   std::array<std::size_t, 5> counts_;
 #if defined(AUTOQC_USE_HDF5)
   std::optional<ICIterationRows<T>> rows_, classes_;
+  std::array<Buffer<std::uint8_t>, ICClassCount<T>()> class_sectors_;
+  std::array<bool, ICClassCount<T>()> cross_sector_{};
   Buffer<T> class_tile_, class_reverse_;
   ICReferenceRDM<T> staging_;
 #endif

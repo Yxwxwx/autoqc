@@ -13,7 +13,7 @@ AutoQC provides native C++23, build-time-generated internally contracted multire
   - `SS-CASPT2`, `MS-CASPT2`, `XMS-CASPT2`
   - Contraction modes: `SS-SR` and `MS-MR`
   - Default **full generalized Fock** coupling (`full_fock = true`), plus optional class-diagonal `CASPT2-D` (`full_fock = false`)
-  - Regularizers: unshifted default (`kNone`), real level shift (`kReal`), and Forsberg–Malmqvist imaginary shift (`kImaginary`), all with exact Hylleraas shift-corrected energies/effective Hamiltonians
+  - Unshifted, real-shift and imaginary-shift amplitude equations. The result records the Hylleraas correction used in the effective Hamiltonian
   - Explicit IPEA (`ipea_shift = 0` default): `kSpinorDiagonal` (capacity-1 native spinor prescription matching `socutils`) and `kScalarOpenMolcas` (capacity-2 scalar spin-free prescription); nonzero IPEA emits an explicit warning and is never enabled silently
 - **FIC-MRCISD (+Q)** (`src/mrci/mrci.hpp`):
   - Matrix-free single-root and multi-root variational `FIC-MRCISD` solved via AutoQC's native `DavidsonInto` (never materializes a global $N_{\text{IC}} \times N_{\text{IC}}$ Hamiltonian)
@@ -132,7 +132,18 @@ All three ICMR solvers (`NEVPT2`, `CASPT2`, and `FIC-MRCISD`) execute their gene
 
 - **Metric (`src/ic/metric.hpp`)**: `ICMetricSpace<T>::Build` performs Hermitian audit, hard negative-eigenvalue gate (`negative_tolerance`), explicit cutoff (`threshold`, default `1e-8` for NEVPT2/CASPT2/MRCI), Gram refinement (`refine_gram = true`; 80-bit `long double` congruence for small blocks `n <= 256` and threaded double-precision BLAS GEMM for large blocks `n > 256` with explicit level-2 warnings if the double-GEMM floor exceeds `gram_refinement_tolerance`), and OpenMP-parallelized null-space RHS diagnostics (`CheckNullSpaceRhs`).
 - **Effective Hamiltonians (`src/ic/effective.hpp`)**: `SolveEffectiveHamiltonianInto<T>` supports both Hermitian (`EighInto`) and genuine non-Hermitian Bloch (`GeevInto` with left/right biorthogonality normalization and imaginary-eigenvalue gate).
-- **CASPT2 Shifts & Hylleraas Energy**: For real shift $\eta$, $H_{\text{eff}} = H_{\text{ref}} + \frac12(B^\dagger T + T^\dagger B) - \eta T^\dagger S T$. For imaginary shift $\sigma$, full-Fock CASPT2 solves the strictly Hermitian positive definite system $(A_K^2 + \sigma^2 I) y_K = -A_K b_K$ via right-preconditioned GMRES and evaluates the exact Hermitian Hylleraas energy $y_K^\dagger A_K y_K + 2\operatorname{Re}(b_K^\dagger y_K)$.
+- **CASPT2 shifts.** With real shift $\eta$ and a common orbital frame, the effective Hamiltonian includes $-\eta T^\dagger S T$. With imaginary shift $\sigma>0$, full-Fock amplitudes satisfy $(A_K^2+\sigma^2 I)y_K=-A_K b_K$. The diagonal Hylleraas energy uses the unshifted $A_K$. In a common MS-MR space both shifted methods retain the off-diagonal correction. SS-SR uses the diagonal correction for state-specific frames and for imaginary shifts. Compare multistate results at matching correction conventions.
+
+| CASPT2 model | Generalized Fock in the molecular driver | Contracted generators | Reference rotation |
+|---|---|---|---|
+| SS | Selected state | Selected state | Identity |
+| MS, SS-SR | Each selected state, with its own semicanonical I/E frame | One state per equation | Identity |
+| MS, MS-MR | Original SA ensemble | Joint model space | Identity, using the original model Fock diagonal for each equation |
+| XMS, SS-SR or MS-MR | Original SA ensemble | One rotated state or the joint space | Diagonalize the model Fock within the selected states |
+
+The result exposes `model_root_ids`, `ensemble_size`, `fock_policy`, `shift_correction` and `rotated_model_fock`. Columns of `reference_rotation` give the new states in the selected input basis when rotation is applied. The physical ensemble density survives a model-space basis change, including nonuniform weights. The integral-level API also accepts an explicit common density. [BAGEL CASPT2](https://nubakery.org/smith/caspt2.html) and [OpenMolcas CASPT2](https://molcas.gitlab.io/OpenMolcas/sphinx/users.guide/programs/caspt2.html).
+
+Scalar OpenMolcas IPEA uses the independent spin-free excitation generators in the quasi-canonical active Fock frame. The shift is evaluated in normalized primitive coordinates and projected into AutoQC’s retained metric space. A multistate common MS-MR generator basis with nonzero scalar IPEA is rejected. Spinor diagonal IPEA retains its separate capacity-one convention. The default shift is zero in both cases.
 
 ---
 
@@ -154,15 +165,15 @@ const auto roots = autoqc::MRCI(hf, casscf).Run(context, ci);
 
 | Resource | Resident and HDF5 execution |
 |---|---|
-| Static class matrices | HDF5 retains directed state-pair tiles. The solver restores and diagonalizes one complete active class at a time. The largest raw class, eigensolver, retained transforms and primitive channels still require RAM. |
-| External integrals | Scalar pair rows follow real chemists’ symmetry. Spinor rows use two strict antisymmetric pairs and Hermitian pair exchange. The molecular producer rotates the required MO columns before the bounded transformation and distributes row production across ranks. Only ranks assigned a transition action retain the packed payload. The AO pair matrix, other demand blocks and input reference have separate lifetimes. |
+| Static class matrices | When state and active-generator irreps define independent sectors, each metric and active Fock/Dyall block is diagonalized separately. HDF5 reads the required rows of the directed state-pair tiles. One common absolute cutoff applies to all sectors. The retained transform, sources and primitive channels remain resident. Unavailable or incompatible sectors use the complete-class path. |
+| External integrals | Scalar pair rows follow real chemists’ symmetry. Spinor rows use two strict antisymmetric pairs and Hermitian pair exchange. The molecular producer rotates the required MO columns before the bounded transformation and distributes row production across ranks. Only ranks assigned a transition action retain the packed payload. Resident spinor rows can be contracted in bounded Hermitian pair tiles against packed spectator columns using GEMM. Scalar, disk-backed and low-budget spinor execution retain the exact row kernel. The AO pair matrix, other demand blocks and input reference have separate lifetimes. |
 | CASPT2 | Right-preconditioned GMRES retains Arnoldi vectors and their actual preconditioned images. MS-MR retains root columns for the unshifted Hylleraas effective Hamiltonian. Convergence uses the verified residual of the selected equation, including the squared operator for the imaginary shift. |
 | FIC-MRCISD | Davidson retains trial and sigma vectors in memory or typed HDF5 rows, including thick restarts. A physical reference weight at or below `1e-12` gives an undefined relaxed reference and derived corrections (NaN). `HasReferenceProjection(root)` exposes this convention. Variational energies and Ritz residuals are available independently. |
 | MPI ownership | Solver histories use disjoint contiguous coordinates. Dot products, norms, and projected Hamiltonians are global. The schedule counts both directions of off-diagonal transitions. An idle rank with sufficient resident capacity can borrow a packed transition once and apply its reverse direction. Each direction consumes its own physical amplitudes. The input trial, physical Wick channels, transformed integrals and projected result are staged on each participating rank. |
 
-`kAuto` uses the prepared capacities, `kInCore` requires resident storage, and `kOutOfCore` selects HDF5. The shape-based preflight rejects a budget below the required static phases. The child allocator enforces the remaining budget as retained metric ranks, Wick scratch and Krylov sizes become known. Rank-local scratch is disposable. Keep the scratch directory accessible to every participating process. HDF5 caches, LAPACK internals and process RSS are outside the allocator counters.
+`kAuto` uses the prepared capacities, `kInCore` requires resident storage, and `kOutOfCore` selects HDF5. For spinor CASPT2/MRCISD, automatic placement reserves room for the active Wick pair worker when choosing whether to stream the static class matrices. The hard admission check uses the actual storage choice and the child allocator enforces the byte ceiling. Rank-local scratch is disposable. Keep the scratch directory accessible to every participating process. HDF5 caches, LAPACK internals and process RSS are outside the allocator counters.
 
-`result.profile` reports rank-local RDM, active-class, external-integral, root-column and solver-bank traffic in bytes, operator applications, binding and execution time, and the measured child allocator peak. The molecular input construction has separate live and peak counters. Summing peaks from different phases overestimates the simultaneous payload.
+`result.profile` reports rank-local RDM, active-class, external-integral, root-column and solver-bank traffic in bytes, operator applications, binding and execution time, and the measured child allocator peak. The molecular input construction has separate live and peak counters. `planned_bytes` is the preparation admission estimate, `retained_basis_bytes` accounts for the retained transforms, source columns and spectra, and `solver_live_bytes` is sampled immediately before solver workspace admission. Each class reports raw and retained metric extrema, rank, largest symmetry block, maximum Gram defect and discarded-space source norm. The full-Fock and MRCISD applications still couple distinct excitation classes.
 
 For a two-state FIC-MRCISD action on F/cc-pVTZ-DK with SA6 CAS(7e,16 spinors), the retained active-space metric has a condition number of about `1.6e9`. On arbitrary complex trials, the measured normalized linearity defect was `8.5e-10` and the Hermitian bilinear defect was `2.6e-13`. The largest contribution came from CAAA, where projecting a primitive sigma discrepancy of `6.4e-12` into the retained basis gave a norm of `9.5e-9`. The original resident implementation also exceeded `1e-10` on this linearity check. Interpret large-case residuals together with the reported metric conditioning.
 
@@ -179,7 +190,7 @@ For a two-state FIC-MRCISD action on F/cc-pVTZ-DK with SA6 CAS(7e,16 spinors), t
 - **Shared SA Preparation Reuse:** For multistate workflows evaluating multiple variants, shifts, or grouped subspaces on the same SA reference (e.g., joint 6-root + 4+2 grouped Fluorine with unchanged SA6 Fock), `ICPrepareBundle` + `ICSubsetPreparedBundle` + `SolveFICOrMSFICFromPrepared` computes the 1–4 RDM contractions once and reuses them across all solves.
 - **MPI+OpenMP**:
   - CI RDM/TRDM evaluation slices determinants across MPI ranks (`CIPackedRDMFromDeterminantsInto`, `CISpinFreeCanonicalRDMsFromDeterminantsInto`) and broadcasts compact results.
-  - NEVPT2 distributes external tuples across MPI ranks (`t = my_rank; t < n_tuples; t += n_ranks`) and reduces `H_eff` / class energies via `context->Sum`. Note: in degenerate-orbital molecules (`O2` $\pi_x/\pi_y$, Fluorine $^2P_{3/2}$), `SC-NEVPT2` / `QD-SC-NEVPT2` is intrinsically non-invariant to degenerate orbital/model-space rotations, whereas `FIC-NEVPT2`, `MS-FIC (MS-MR)`, `CASPT2`, `XMS-CASPT2 (MS-MR)`, and `FIC-MRCISD` are strictly invariant.
+  - NEVPT2 distributes external tuples across MPI ranks (`t = my_rank; t < n_tuples; t += n_ranks`) and reduces `H_eff` / class energies via `context->Sum`. Conventional MS/SS-SR uses a state-specific Fock, so rotating its references can change its result. XMS/MS-MR recovers the common model-Fock basis for a fixed physical ensemble and contracted space. Degenerate reference states require a consistent basis when comparing amplitudes or mixing matrices.
   - Full-Fock CASPT2 and matrix-free FIC-MRCISD distribute `(bra_state, ket_state)` contraction pairs across MPI ranks and execute BLAS and OpenMP-parallelized `WickContractionPanels` inside each rank.
 
 ---
@@ -192,7 +203,8 @@ For a two-state FIC-MRCISD action on F/cc-pVTZ-DK with SA6 CAS(7e,16 spinors), t
 |---|---|---:|---:|---:|---:|
 | `H2 / cc-pVDZ` `CAS(2,2)` 0.9 Å | `SC-NEVPT2` / `FIC-MRCISD` | `-1.1490825556` / `-1.1539780363` | PySCF/Block2 | `2.9 nEh` / `3.6 nEh` | `0.003 s` / `0.39 s` |
 | `H2O / cc-pVDZ` `CAS(6,5)` | `SS-CASPT2` (unshifted / real 0.2 / imag 0.2) | `-76.2226112555` / `-76.2223065680` / `-76.2226101919` | OpenMolcas v24.10 | `43 nEh` / `41 nEh` / `0.20 µEh` | `0.055 s` |
-| `H2O / cc-pVDZ` `CAS(6,5)` | `FIC-MRCISD` (C1 vs C2v `14 pEh`) | `-76.2295056045` | Block2 exact FCI | `47 nEh` | `0.99 s` |
+| `H2O / cc-pVDZ` `CAS(6,5)` | `SS-CASPT2` scalar IPEA 0.25 | `-76.2219460934` | OpenMolcas v24.10 `-76.2219463484` | `0.255 µEh` | — |
+| `H2O / cc-pVDZ` `CAS(6,5)` | `FIC-MRCISD` (C1 vs C2v `14 pEh`) | `-76.2295056045` | Block2 FIC-MRCISD on an exact CAS reference | `47 nEh` | `0.99 s` |
 | `O2 / cc-pVDZ` triplet `CAS(8,6)` | `FIC-NEVPT2` / `SS-CASPT2` / `FIC-MRCISD` | `-149.9601376531` / `-149.9806346783` / `-149.9730113284` | Block2 / OpenMolcas v24.10 | `21 nEh` / `14 nEh` / `15 nEh` | `0.17 s` / `0.18 s` / `1.57 s` |
 | `N2 / cc-pVDZ` `CAS(6,6)` 1.1 Å | `SS-CASPT2` / `FIC-MRCISD` | `-109.2588652374` / `-109.2713003064` | OpenMolcas v24.10 (`SS-CASPT2`) | `1.6 nEh` | `0.24 s` / `1.85 s` |
 | `LiF / aug-cc-pVDZ` SA2 `CAS(2,2)` | Physical 2×2 rotation invariance (R=5.0 Å) | `MS-FIC(MSMR)` / `XMS-CASPT2(MSMR)` | Unrotated reference | `7.1e-14 Eh` / `0.0 Eh` | — |
@@ -212,6 +224,10 @@ For a two-state FIC-MRCISD action on F/cc-pVTZ-DK with SA6 CAS(7e,16 spinors), t
 | **F-small** `MS-FIC(MS-MR)` `η=0` | 6 / 4+2 | `577.1315` / `577.6347` | `1.59e-7` / `2.18e-8` | `-99.7020690941` | `+0.503 cm⁻¹` grouped shift |
 | **F-small** `XMS-CASPT2(MS-MR)` | 6 | `573.5317` | `1.81e-7` / `1.25e-8` | `-99.7131996743` | Exact 4+2 degeneracy preserved |
 | **F `cc-pVDZ-DK` `X2C1e` `CAS(5e,6s)`** `FIC-MRCISD(6)` | 6 | `547.6691` (`+Q 547.4685`) | `1.56e-8` / `6.24e-9` | `-99.6128470975` | `c0^2 = 0.972019 (×4), 0.972016 (×2)` |
+
+On F/cc-pVTZ-DK with all 42 external spinors, the six-state full-Fock XMS-CASPT2 calculation gave `-99.713199674298 Eh` for the lowest root and a maximum residual of `7.65e-10`. The correlation calculation took 278 s on eight CPU cores, with a measured child-allocator peak of 5.71 GB. The largest symmetry block had 3,204 raw directions. With the same six-state ensemble Fock, separately selected quartet and doublet XMS model spaces gave lowest energies of `-99.713192542678` and `-99.710557877249 Eh`.
+
+In 40-minute single-node allocations the six-root cc-pVTZ-DK FIC-MRCISD run and the dyall-v3z X2CAMF(Breit) joint calculation expired before reporting the corresponding total energies. An independent PySCF comparison on saved dyall-v3z orbitals verified the Coulomb EEEE action on all 92 external spinors to a normalized error of `1.94e-13` for both resident and HDF5 storage.
 
 ### 4.3 Historical Large-Reference Timings
 - Full-Fock `XMS-CASPT2(MS-MR)` and 6-root matrix-free `FIC-MRCISD` on large spinor active spaces (`CAS(7e, 16 spinors)`, 6 states → 36 state pairs) evaluate generated Wick kernels per `(bra, ket)` pair in each iterative Krylov/Davidson matvec; on `F-small` (`n_E=42`), 6-root `XMS-CASPT2` completes in ~40 min on 16 cores while 6-root `FIC-MRCISD` (`~1.1M` external dim) exceeds a 75-minute single-node budget (multi-node MPI state-pair distribution is implemented in `src/mrci/mrci.hpp`).

@@ -181,14 +181,16 @@ class ICMetricSpace {
     const NDArray<double, 1> evals(out.eigenvalues_.Span(), {n});
     const NDArray<T, 2> evecs(out.eigenvectors_.Span(), {n, n});
 
-    const auto ws_size = EighWorkspace<T>(n);
-    auto ws_s = AllocateSolverBuffer<T>(scratch_allocator, ws_size.scalar);
-    auto ws_r = AllocateSolverBuffer<double>(scratch_allocator, ws_size.real);
-    auto ws_i = AllocateSolverBuffer<int>(scratch_allocator, ws_size.integer);
-    const int info =
-        EighInto(sym.AsConst(), evals, evecs,
-                 LapackWorkspace<T>{ws_s.Span(), ws_r.Span(), ws_i.Span()});
-    ArrayRequire(info == 0, ArrayErrorCode::kBackend);
+    {
+      const auto ws_size = EighWorkspace<T>(n);
+      auto ws_s = AllocateSolverBuffer<T>(scratch_allocator, ws_size.scalar);
+      auto ws_r = AllocateSolverBuffer<double>(scratch_allocator, ws_size.real);
+      auto ws_i = AllocateSolverBuffer<int>(scratch_allocator, ws_size.integer);
+      const int info =
+          EighInto(sym.AsConst(), evals, evecs,
+                   LapackWorkspace<T>{ws_s.Span(), ws_r.Span(), ws_i.Span()});
+      ArrayRequire(info == 0, ArrayErrorCode::kBackend);
+    }
 
     out.diagnostics_.min_eigenvalue = evals.At({0});
     out.diagnostics_.max_eigenvalue = evals.At({n - 1});
