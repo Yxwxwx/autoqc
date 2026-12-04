@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "ci/dmrg_rdm.hpp"
+#include "ci/dmrg_response.hpp"
 #include "ic/iteration.hpp"
 #include "ic/reference.hpp"
 #include "utils/resources.hpp"
@@ -53,6 +54,12 @@ class DMRGTransitionSource final
                  ArrayMultiply(15UZ, WickMultisetCombinationCount(states_, 2)));
     cache_.reserve(entries);
     cache_remaining_ = options.bytes - entries * sizeof(CachedRank);
+    if constexpr (std::same_as<Solver, DMRGResponseSolver<T>>) {
+      accepted_mps_.solver = &solver_;
+      accepted_mps_.lifetime = lifetime_;
+      accepted_mps_.version = version_;
+      accepted_mps_.rows = std::span(rows_).first(states_);
+    }
   }
   void Check() const override {
     ArrayRequire(!lifetime_.expired() &&
@@ -61,6 +68,9 @@ class DMRGTransitionSource final
   }
   ExecutionContext& Context() const override {
     return context_;
+  }
+  const ICNativeMPSView<T>* NativeMPS() const noexcept override {
+    return accepted_mps_.solver ? &accepted_mps_ : nullptr;
   }
   std::size_t States() const override {
     return states_;
@@ -116,7 +126,8 @@ class DMRGTransitionSource final
     ICReferenceRDM<T> rdm;
     context_.Validate([&] {
       Check();
-      ArrayRequire(b <= k && k < States() && degree <= 4 && owner >= 0 &&
+      ArrayRequire(b <= k && k < States() && degree <= 4 &&
+                       degree <= options_.rank_limit && owner >= 0 &&
                        owner < context_.Size(),
                    ArrayErrorCode::kBounds);
       if (context_.Rank() == owner) {
@@ -280,6 +291,7 @@ class DMRGTransitionSource final
   std::array<DMRGStateRoot, max_states> rows_;
   std::size_t states_;
   std::size_t active_;
+  ICNativeMPSView<T> accepted_mps_{};
   Buffer<T> sewing_;
   Allocator allocator_;
   [[maybe_unused]] ICNativeRDMCache options_;
@@ -322,6 +334,7 @@ ICMCSCFReference<targets, T> DMRGReference(
               native.MatchesAcceptedMPSVersion(ctx, mc.native_mps_version),
           ArrayErrorCode::kLayout);
       ref.n_active = ints.dims.n_active;
+      ref.rdm_rank_limit = cache.rank_limit;
       ref.n_act_elec = mc.active_electrons;
       if constexpr (Solver::kSpinAdapted) {
         const auto spin = mc.roots.front().level.target.twice_spin.value_or(0);

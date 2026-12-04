@@ -431,6 +431,7 @@ struct ICNativeRDMCache {
   std::size_t bytes = 0;
   bool spill = false;
   std::string_view scratch_directory{};
+  std::size_t rank_limit = 4;
 };
 
 struct ICNativeRDMProfile {
@@ -446,6 +447,9 @@ struct ICNativeRDMProfile {
   double model_rotation_seconds = 0.;
 };
 
+template <class T>
+struct ICNativeMPSView;
+
 // An external wavefunction supplies exact transition representatives. Calls
 // run on the bound context's owning thread, including ranks without output.
 template <LapackScalar T>
@@ -453,6 +457,9 @@ struct ICNativeRDMSource {
   virtual ~ICNativeRDMSource() = default;
   virtual void Check() const = 0;
   virtual ExecutionContext& Context() const = 0;
+  virtual const ICNativeMPSView<T>* NativeMPS() const noexcept {
+    return nullptr;
+  }
   virtual std::span<const T> Sewing() const = 0;
   virtual ICNativeRDMProfile Profile() const = 0;
   virtual void RecordModelRotation(double) const {}
@@ -495,6 +502,7 @@ struct ICReference {
   bool has_state_symmetry = false;
   bool has_active_kramers = false;
   bool converged = true;
+  std::size_t rdm_rank_limit = 4;
   double max_overlap_defect = 0.0;
   double max_href_herm_defect = 0.0;
 
@@ -646,7 +654,8 @@ struct ICReference {
     context.Validate([&] {
       ArrayRequire(source && &source->Context() == &context && owner >= 0 &&
                        owner < context.Size() && bra < n_states &&
-                       ket < n_states && degree <= 4,
+                       ket < n_states &&
+                       degree <= std::min(4UZ, rdm_rank_limit),
                    ArrayErrorCode::kLayout);
       source->Check();
     });
@@ -755,6 +764,7 @@ struct ICReference {
     }
     ArrayRequire(bra < n_states && ket < n_states && max_rank <= 4,
                  ArrayErrorCode::kBounds);
+    ArrayRequire(max_rank <= rdm_rank_limit, ArrayErrorCode::kLayout);
     const auto counts = ICRDMElements<T>(n_active, max_rank, layout);
     ICReferenceRDM<T> out;
     out.n_active = n_active;
@@ -1260,6 +1270,7 @@ struct ICReference {
   void AllocateCoordinatesLike(ICReference& out, Allocator allocator) const {
     out.source = source;
     out.ci_dim = ci_dim;
+    out.rdm_rank_limit = rdm_rank_limit;
     auto& coords = source ? out.native_coefficients : out.ci_vectors;
     coords = AllocateSolverBuffer<T>(
         allocator, ArrayMultiply(out.n_states, CoordinateCount()));

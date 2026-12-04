@@ -39,6 +39,13 @@ inline constexpr std::array<ICSector, kICExternalSectorCount>
                        ICSector::kAAVV, ICSector::kCCAA, ICSector::kCAAV,
                        ICSector::kAAAV, ICSector::kCAAA};
 
+enum class ICClassSelection : std::uint8_t { kAll, kWithoutSemiInternal };
+
+constexpr bool ICIncludesSector(ICClassSelection selection, ICSector sector) {
+  return selection == ICClassSelection::kAll ||
+         (sector != ICSector::kAAAV && sector != ICSector::kCAAA);
+}
+
 constexpr std::string_view ICSectorName(ICSector sector) {
   switch (sector) {
     case ICSector::kCCVV:

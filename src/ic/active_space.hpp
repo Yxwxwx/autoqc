@@ -119,7 +119,7 @@ template <LapackScalar T, class Adjust = std::nullptr_t>
 void ICBuildActiveBasis(ICActiveBasis<T>& basis, ICPreparedBundle<T>& bundle,
                         std::size_t c, ICSpaceDimensions dims,
                         ICTransitionStore<T>& store,
-                        const ICPrepareFlags& flags,
+                        const ICPrepareFlags<>& flags,
                         const ICMetricOptions& options, Allocator allocator,
                         ExecutionContext* context, Adjust adjust = nullptr) {
   auto& blk = bundle.classes[c];

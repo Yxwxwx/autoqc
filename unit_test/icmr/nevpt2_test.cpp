@@ -3,13 +3,17 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
+#include <memory>
 #include <span>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -49,6 +53,10 @@
 #include "utils/solver.hpp"
 #include "wavefunction.hpp"
 #include "wick/multireference.hpp"
+
+#if defined(AUTOQC_USE_BLOCK2) && AUTOQC_USE_BLOCK2
+#include "ic/dmrg_reference.hpp"
+#endif
 
 namespace autoqc {
 
@@ -765,6 +773,57 @@ TEST(NEVPT2N0, SpinorNonzeroRDM4FullMatrixOracle) {
         ref3.ci_vectors.Span().subspan(s * ref3.ci_dim, ref3.ci_dim).begin());
   }
   ref3.PopulateReferenceHamiltonian(ints, alloc, ctx);
+
+  // The same retained classes must prepare and solve with rank four forbidden.
+  {
+    constexpr auto selection = ICClassSelection::kWithoutSemiInternal;
+    const std::array indices{0UZ, 1UZ};
+    auto model = ref3.Subset(indices, ints, alloc, ctx);
+    model.rdm_rank_limit = 3;
+    EXPECT_THROW((void)model.ComputeRDM(0, 0, 4, alloc, ctx), ArrayError);
+    auto frame = ints.Clone(alloc);
+    Buffer<double> eps_i, eps_e;
+    ICPrepareFockAndOrbitals(
+        frame, NDArray<const C, 2>(model.sa_rdm1.Span(), {na, na}), true, alloc,
+        eps_i, eps_e, ctx);
+    ICPrepareFlags<selection> flags;
+    flags.need_dyall = true;
+    const auto six = ICPrepareBundle<C>(frame, model, flags, eps_i.Span(),
+                                        eps_e.Span(), alloc, ctx);
+    EXPECT_EQ(six.classes[as<std::size_t>(ICSector::kAAAV)].metric.Size(), 0);
+    EXPECT_EQ(six.classes[as<std::size_t>(ICSector::kCAAA)].source.Size(), 0);
+    const NEVPT2Options options{.method = NEVPT2Method::kMS};
+    const auto mixed = SolveFICOrMSFICFromPrepared<C>(
+        frame, six, eps_i.Span(), eps_e.Span(), options, alloc, ctx);
+    EXPECT_EQ(mixed.class_report_count, 6);
+    const auto all = RunNEVPT2<C>(ints, ref3.Subset(indices, ints, alloc, ctx),
+                                  options, alloc, ctx);
+    for (auto sector = 0UZ; sector < 6; ++sector) {
+      for (auto i = 0UZ; i < mixed.sector_heff[sector].Size(); ++i) {
+        EXPECT_NEAR(std::abs(mixed.sector_heff[sector].Data()[i] -
+                             all.sector_heff[sector].Data()[i]),
+                    0., 1e-11);
+      }
+    }
+#if defined(AUTOQC_USE_HDF5)
+    auto disk_options = options;
+    disk_options.storage = NEVPT2Storage::kOutOfCore;
+    const auto plan =
+        NEVPT2EstimatePlan<C>(frame.dims, 2, 1, disk_options, ctx, selection);
+    EXPECT_EQ(plan.max_rdm_rank, 3);
+    const auto disk = RunFICOrMSFICNEVPT2OutOfCore<C>(
+        frame, model, eps_i.Span(), eps_e.Span(), disk_options, plan, alloc,
+        ctx);
+    EXPECT_EQ(disk.class_report_count, 6);
+    for (auto sector = 0UZ; sector < 6; ++sector) {
+      for (auto i = 0UZ; i < mixed.sector_heff[sector].Size(); ++i) {
+        EXPECT_NEAR(std::abs(mixed.sector_heff[sector].Data()[i] -
+                             disk.sector_heff[sector].Data()[i]),
+                    0., 1e-11);
+      }
+    }
+#endif
+  }
 
   // Proof of NONZERO rank-4 RDM contribution inside generated Wick Dyall!
   {
@@ -2393,6 +2452,214 @@ TEST(NEVPT2, W4bKramersTimeReversalCovarianceAndAudit) {
                 1e-11);
   }
 }
+
+#if defined(AUTOQC_USE_BLOCK2) && AUTOQC_USE_BLOCK2
+// The Q projector is independent of native site and Wick indexing.
+static auto NEVPT2FullSpinorResponse(const L0SpinorSystem& system, bool core,
+                                     double shift) {
+  using T = L0SpinorSystem::T;
+  const auto& state = system.cas_states[0];
+  const auto density = system.ComputeDenseRDM(1, state, state);
+  const auto fock = system.ComputeFock(density);
+  const auto d = system.full_space.Dim();
+  const auto ni = system.dims.n_inactive;
+  const auto na = system.dims.n_active;
+  const auto inactive = (1U << ni) - 1U;
+  std::vector<T> source(d), trial(d), image(d);
+  system.ApplyHamiltonianAdd(state, source);
+  std::vector<std::size_t> q;
+  for (auto i = 0UZ; i < d; ++i) {
+    const auto occupation = system.full_space.dets[i];
+    if (as<std::size_t>(std::popcount(occupation & inactive)) == ni - core &&
+        std::popcount(occupation >> (ni + na)) == !core) {
+      q.push_back(i);
+    }
+  }
+  const auto m = q.size();
+  std::vector<T> matrix(m * m), response(m);
+  for (auto j = 0UZ; j < m; ++j) {
+    trial[q[j]] = T{1};
+    std::ranges::fill(image, T{});
+    L0ApplySpinorDyallAdd(system, fock, trial, image);
+    trial[q[j]] = T{};
+    for (auto i = 0UZ; i < m; ++i) {
+      matrix[j * m + i] = image[q[i]];
+    }
+    matrix[j * m + j] += shift - system.cas_energies[0];
+    response[j] = -source[q[j]];
+  }
+  std::vector<int> pivots(m);
+  ArrayRequire(LapackSolve(as<int>(m), 1, matrix.data(), response.data(),
+                           pivots.data()) == 0,
+               ArrayErrorCode::kBackend);
+  T coupling{};
+  double overlap = 0.;
+  for (auto j = 0UZ; j < m; ++j) {
+    coupling += std::conj(source[q[j]]) * response[j];
+    overlap += std::norm(response[j]);
+  }
+  return std::pair{coupling, overlap};
+}
+
+TEST(NEVPT2, NativeFourElectronHybrid) {
+  using T = L0SpinorSystem::T;
+  Runtime runtime(RuntimeOptions{.use_mpi = NEVPT2TestUseMpi(),
+                                 .topology = {.max_ranks_per_node = 2,
+                                              .node_threads = 4,
+                                              .node_memory_bytes = 2UZ << 30}});
+  ExecutionContext context(runtime);
+  auto id = as<std::uint64_t>(
+      std::chrono::steady_clock::now().time_since_epoch().count());
+  context.Broadcast(std::span(&id, 1), 0);
+  const auto scratch = std::filesystem::path(AUTOQC_TEST_TMP_DIR) /
+                       ("nevpt2-native-" + std::to_string(id));
+  const auto shared = scratch / "mps";
+  const auto local = scratch / ("operators-" + std::to_string(context.Rank()));
+  context.Validate([&] {
+    if (context.Rank() == 0) {
+      ArrayRequire(std::filesystem::create_directories(shared));
+    }
+  });
+  context.Validate(
+      [&] { ArrayRequire(std::filesystem::create_directories(local)); });
+  {
+    const auto system = L0SpinorSystem::CreateRandom(2, 6, 2, 4);
+    const auto dims = system.dims;
+    const auto n = dims.Total();
+    const auto na = dims.n_active;
+    const auto allocator = SystemAllocator();
+    const auto ints = ICMOIntegrals<T>::FromExplicitMO(
+        dims, system.e_nuc, NDArray<const T, 2>(system.h1, {n, n}),
+        NDArray<const T, 4>(system.v_phys, {n, n, n, n}),
+        ICIntegralDemand::kNEVPT2, allocator);
+    constexpr auto a = MROrbitalDomain::kActive;
+    const auto g = ints.ERIBlock(a, a, a, a);
+    auto chem = AllocateSolverBuffer<T>(allocator, g.Size());
+    const NDArray<T, 4> chemists(chem.Span(), {na, na, na, na});
+    for (auto i = 0UZ; i < na; ++i) {
+      for (auto j = 0UZ; j < na; ++j) {
+        for (auto k = 0UZ; k < na; ++k) {
+          for (auto l = 0UZ; l < na; ++l) {
+            chemists.At({i, j, k, l}) = T{.5} * g.At({i, k, j, l});
+          }
+        }
+      }
+    }
+    const auto directory = shared.string();
+    DMRGResponseSolver<T> solver(local.string(), allocator, 512UZ << 20,
+                                 {.stack_bytes = 128UZ << 20,
+                                  .bond_dimension = 64,
+                                  .sweeps = 10,
+                                  .threads = 1,
+                                  .energy_tolerance = 1e-13,
+                                  .davidson_tolerance = 1e-24,
+                                  .cutoff = 0.,
+                                  .mps_directory = directory},
+                                 &context);
+    const std::array orbitals{0UZ, 1UZ, 2UZ, 3UZ, 4UZ, 5UZ};
+    std::array<double, 1> energy{};
+    solver.SolveInto(CIHamiltonianView<T>{{{BasisDigest{1},
+                                            AoRepresentation::kSpherical, na},
+                                           {BasisDigest{2}, 1},
+                                           {BasisDigest{3}, 1},
+                                           orbitals},
+                                          ints.OneBodyBlock(a, a),
+                                          chemists.AsConst(),
+                                          4,
+                                          ints.e_closed,
+                                          CIOrbitalLayout::kSpinOrbital},
+                     energy);
+    const auto generation = solver.CaptureAcceptedMPSVersion();
+    const auto token =
+        solver.BorrowLifetime(allocator, std::shared_ptr<const void>{});
+    const std::array<DMRGStateRoot, 1> rows{};
+    using Density = DMRGTransitionSource<DMRGResponseSolver<T>, 1>;
+    ICReference<T> ref;
+    ref.n_states = 1;
+    ref.n_active = na;
+    ref.n_act_elec = 4;
+    ref.rdm_rank_limit = 3;
+    ref.native_coefficients = AllocateSolverBuffer<T>(allocator, 1);
+    ref.native_coefficients.Data()[0] = T{1};
+    ref.sa_weights = AllocateSolverBuffer<double>(allocator, 1);
+    ref.sa_weights.Data()[0] = 1.;
+    ref.source = std::allocate_shared<Density>(
+        ResourceAllocator<Density>(allocator), solver, context, token,
+        generation, rows, 1, na, allocator, ICNativeRDMCache{.rank_limit = 3});
+    ref.PopulateReferenceHamiltonian(ints, allocator, &context);
+    constexpr double shift = .15;
+    const std::array oracle{NEVPT2FullSpinorResponse(system, false, shift),
+                            NEVPT2FullSpinorResponse(system, true, shift)};
+    const ICNativeMPSView<T> native{&solver, token, generation, rows};
+    const std::array phases{T{1.}, T{0., 1.}};
+    const NDArray<const T, 2> models(phases, {2, 1});
+    const std::array active_energies{energy[0] - ints.e_closed,
+                                     energy[0] - ints.e_closed};
+    const std::array columns{0UZ, 1UZ};
+    const std::array external_energies{2., 3.};
+    const NEVPT2SemiInternalProblem<T> shared_response{ints, ICSector::kAAAV,
+                                                       external_energies};
+    for (const auto backend : {NEVPT2SemiInternalSolver::kMPS,
+                               NEVPT2SemiInternalSolver::kBigSiteMPS}) {
+      if (!NEVPT2HasMPSBackend(backend)) {
+        continue;
+      }
+      const auto result =
+          RunNEVPT2(ints, ref,
+                    NEVPT2Options{.storage = NEVPT2Storage::kInCore,
+                                  .shift = shift,
+                                  .semi_internal_solver = backend},
+                    allocator, &context);
+      EXPECT_EQ(result.native_rank4_requests, 0UZ);
+      for (auto c = 0UZ; c < oracle.size(); ++c) {
+        ASSERT_GT(std::abs(oracle[c].first), 1e-6);
+        EXPECT_LT(std::abs(result.semi_internal[c].coupling.Data()[0] -
+                           oracle[c].first),
+                  1e-10);
+        EXPECT_NEAR(result.semi_internal[c].overlap.Data()[0].real(),
+                    oracle[c].second, 1e-10);
+        const auto& report = result.semi_internal[c].columns.Data()[0];
+        EXPECT_LE(report.global_residual, 5e-13 + 1e-8 * report.source_norm);
+        EXPECT_GE(report.last_sweep_partition_io_seconds, 0.);
+        if (context.Size() > 1) {
+          EXPECT_GT(report.last_sweep_native_mpi_seconds, 0.);
+        } else {
+          EXPECT_EQ(report.last_sweep_native_mpi_seconds, 0.);
+        }
+      }
+      const auto phased = NEVPT2NativeMPSClass<T>(
+          shared_response, native, models, active_energies, columns, shift, {},
+          context, allocator, 128UZ << 20, backend);
+      ASSERT_GT(std::abs(phased.coupling.Data()[0]), 1e-6);
+      ASSERT_GT(phased.overlap.Data()[0].real(), 0.);
+      for (auto i = 0UZ; i < columns.size(); ++i) {
+        for (auto j = 0UZ; j < columns.size(); ++j) {
+          const auto k = i * columns.size() + j;
+          const auto phase = std::conj(phases[i]) * phases[j];
+          EXPECT_LT(std::abs(phased.coupling.Data()[k] -
+                             phase * phased.coupling.Data()[0]),
+                    1e-10);
+          EXPECT_LT(std::abs(phased.overlap.Data()[k] -
+                             phase * phased.overlap.Data()[0]),
+                    1e-10);
+          EXPECT_LT(std::abs(phased.functional_defect.Data()[k]), 1e-10);
+        }
+        if (context.Size() == 2 && context.NodeSize() == 2) {
+          EXPECT_EQ(phased.columns.Data()[i].last_sweep_native_mpi_seconds, 0.);
+        }
+      }
+    }
+    EXPECT_TRUE(solver.MatchesAcceptedMPSVersion(context, generation));
+  }
+  context.Validate([&] {
+    if (context.Rank() == 0) {
+      std::filesystem::remove_all(scratch);
+    }
+  });
+  context.Close();
+  runtime.Shutdown();
+}
+#endif
 
 }  // namespace autoqc
 

@@ -2,7 +2,7 @@
 
 AutoQC implements exact **strongly contracted (`SC`)**, **fully/partially internally contracted (`FIC/PC`)**, **quasi-degenerate strongly contracted (`QD-SC`)**, and **multistate fully internally contracted (`MS-FIC`)** second-order *n*-electron valence state perturbation theory (**NEVPT2**) in both **real scalar spin-free** (`double`) and **complex relativistic spinor** (`std::complex<double>`) representations (`src/nevpt2/nevpt2.hpp`).
 
-All implementations use **exact normal-ordered 0–4 RDMs/TRDMs** (no cumulant approximation, rank truncation, density fitting/Cholesky decomposition, or implicit contracted-RDM approximation) driven by build-time-generated Wick programs (`tools/wick_codegen.cpp` → `generated/ic/nevpt2_kernels.hpp`) and method-neutral panel/tile execution (`src/wick/packed.hpp`, `src/wick/program.hpp`).
+The default eight-class internally contracted methods use **exact normal-ordered 0–4 RDMs/TRDMs** and build-time-generated Wick programs. The optional hybrid MPS method uses a separate six-class Wick program with exact 0–3 RDMs/TRDMs. Native MPS response replaces the other two classes.
 
 For the broader ICMR suite (`CASPT2` and `FIC-MRCISD`), see [`docs/icmr.md`](icmr.md).
 
@@ -10,7 +10,7 @@ For the broader ICMR suite (`CASPT2` and `FIC-MRCISD`), see [`docs/icmr.md`](icm
 
 ## 1. Public C++23 SDK (Orthogonal Options & Shared Preparation)
 
-Users construct NEVPT2 directly from an accepted `HF` + `MCSCFResult` (or from explicit `ICMOIntegrals<T>` + `ICReference<T>`). Users never manually build 0–4 RDMs, allocate solver workspaces, or invoke MPI collectives.
+Users construct NEVPT2 directly from an accepted `HF` + `MCSCFResult`, from a `DMRGReference(solver, cas)`, or from explicit `ICMOIntegrals<T>` + `ICReference<T>`. Call a distributed calculation in the same order on every rank of its execution context.
 
 ```cpp
 #include "nevpt2/nevpt2.hpp"
@@ -71,12 +71,40 @@ const auto res_d = prep.Run(context, NEVPT2Options{
 | `time_reversal` | `ICTimeReversalPolicy` | `kAuto` (default: audits Kramers covariance via `ICAuditTimeReversal` and reuses partner orbits when exact, falling back to `kOff` otherwise), `kOff`, `kRdmOnly`, `kForce` |
 | `semicanonicalize` | `bool` | `true` (default: per-irrep diagonalization of inactive/external generalized Fock); `false` retains raw MO basis with explicit off-diagonal audit |
 | `shift` | `double` | Real denominator shift $\eta$ (default `0.0`, full-matrix norm correction when $\eta \ne 0$) |
+| `semi_internal_solver` | `NEVPT2SemiInternalSolver` | Default `kInternalContraction`. Select `kMPS` for ordinary-site response or `kBigSiteMPS` for fused-endpoint response on an accepted native SU2 or complex SGF reference. |
 | `metric.threshold` | `double` | Metric linear-dependency cutoff (default `1e-8`, matching `socutils`/Block2) |
 | `memory_budget_bytes` | `std::size_t` | Optional explicit byte ceiling (in addition to `MoleSpec::MaxMemory(MB)` and `AUTOQC_MEMORY`) |
 | `scratch_dir` | `std::string_view` | Optional directory override for HDF5 out-of-core `ScratchSession` |
 | `variant` | `std::optional<NEVPT2Variant>` | Backwards-compatible legacy selector (`kSC`, `kFIC`, `kQDSCVanVleck`, `kQDSCBloch`, `kMSFICSSSR`, `kMSFICMSMR`); conflicting orthogonal + legacy fields are rejected explicitly |
 
 Every run returns `NEVPT2Result<T>` containing `e_ref`, `e_corr`, `e_total`, `total_energies`, `h_eff`, `class_reports`, `wall_seconds`, and `profile` (`NEVPT2ProfileReport` with per-phase wall timings, `rdm_generation_count`, `rdm_peak_bytes`, `rdm_layout_used`, `storage_used`, `spill_bytes_written`, `spill_bytes_read`, `io_seconds`, and `peak_rss_bytes`).
+
+### Hybrid response on an accepted MPS
+
+```cpp
+#include "ic/dmrg_reference.hpp"
+#include "nevpt2/nevpt2.hpp"
+
+const auto reference = autoqc::DMRGReference(solver, cas);
+autoqc::NEVPT2Options options;
+options.method = autoqc::NEVPT2Method::kMS;
+options.semi_internal_solver = autoqc::NEVPT2SemiInternalSolver::kMPS;
+const auto result = autoqc::NEVPT2(hf, reference).Run(context, options);
+```
+
+AAAV spans the complete symmetry-allowed space with one external particle and one fewer active electron. CAAA spans the space with one inactive hole and one additional active electron. Each source uses the coherent sum of the one-body and three-active-index terms. The other six classes use the selected SC or FIC contraction. The two uncontracted contributions can differ from their eight-class internally contracted counterparts.
+
+The BigSite strategy requires a matching Block2 library built with `USE_BIG_SITE=ON`. The endpoint basis retains the reference configuration and all single-particle or single-hole configurations. Response bonds enforce exactly one particle or hole. AutoQC fuses complete operator tensors before projecting the endpoint and packs the resulting blocks as CSR, preserving complex factors. Ordinary and fused strategies use the same source, Dyall, and effective-Hamiltonian contracts.
+
+With the installed CMake SDK, request the `sdk`, `dmrg`, and `gto` components and link `autoqc::sdk autoqc::dmrg autoqc::gto` in that order. MPI consumers use the same MPI ABI and MKL CMake package as the installed SDK and Block2 library.
+
+MS uses the full projected reference Hamiltonian. MS-MR and SS-SR share the same two uncontracted response spaces and retain their separate six-class contractions. With a real shift $\eta$, the two uncontracted contributions use $\operatorname{Herm}(W)-\eta N$, where $W=B^\dagger T$ and $N=T^\dagger T$. A model subset inherits its parent ensemble Fock. QD solves each reference eigenstate in its own semicanonical inactive and external frame. Bloch retains the directed correction, and Van Vleck uses its Hermitian part. SC and QD reject a nonzero real shift.
+
+`result.semi_internal` exposes the raw class coupling, response overlap, and the difference between the Hylleraas functional and the projected correction. QD reports the directed coupling and diagonal response overlaps in its row-dependent frames. Per-column diagnostics include the source norm, reference residual, response vector residual, and the AutoQC workspace peak and native stack reservation. `result.native_rank4_requests` must be zero on every hybrid call.
+
+The response solver normalizes each source before the native solve and restores its physical amplitude in the reported quantities. A response column must satisfy `residual_absolute_tolerance + residual_relative_tolerance * source_norm`. A bond cap or sweep limit can leave the residual above this threshold, including for invertible indefinite systems. That outcome fails the calculation.
+
+The per-column Block2 partition I/O and MPI counters are local to each rank and cover the last native sweep. The MPI counter includes time inside collectives and waits. The partition counter covers Block2 environment reads and writes. Total sweep wall time and application-owned HDF5 traffic are separate measurements.
 
 ---
 
@@ -142,6 +170,10 @@ Under `storage = NEVPT2Storage::kAuto`, AutoQC executes **in-core with zero disk
 
 ### HDF5 Out-of-Core Execution (`ScratchSession` + `IOPlan`)
 
+Hybrid SC and QD stream the six retained metric matrices and diagonal Dyall commutators to HDF5 and read tiles as each state-specific row is solved. Hybrid FIC and MS-FIC use the same six-class plan with their existing FIC tile solver. Native response files remain in the response session's scratch directory.
+
+A prepared hybrid FIC calculation can request HDF5 at execution. Its resident preparation still counts against the run's memory budget.
+
 When out-of-core is active (`AUTOQC_USE_HDF5=1`), `RunFICOrMSFICNEVPT2OutOfCore` opens a rank-local `ScratchSession` (`StorageScope::kRankLocal`, `ScratchRetention::kDelete`, rank-stamped `run_key`) and writes/reads only the large active matrices (`AAAV`/`CAAA` and any class exceeding `spill_threshold_bytes`) tile-by-tile through `HdfFile`, `HdfDataset<T, 2>`, and `IOPlan<T, 2>`:
 1. Tile-streamed `(b, k)` Wick evaluation writes `[d_act, d_act]` tiles directly to HDF5.
 2. Tile-by-tile Dyall restoration applies the $(b, k)$ shift without materializing the full `[n_m * d_act, n_m * d_act]` matrix.
@@ -150,10 +182,11 @@ When out-of-core is active (`AUTOQC_USE_HDF5=1`), `RunFICOrMSFICNEVPT2OutOfCore`
 
 ### MPI + OpenMP Strategy
 
-- **Pair-level owner-local preparation (`ICPrepareBundle`)**: Unique upper-triangle state pairs $(b \le k)$ are load-balanced (off-diagonal pairs first) and distributed owner-locally across MPI ranks (`p_idx = my_rank; p_idx += n_ranks`), so each rank computes its own 0–4 RDMs and Wick contractions without collective traffic inside `ComputeRDM`, followed by a single reduction of the compact active matrices after Wick scratch buffers are released.
+- **Active pair preparation (`ICPrepareBundle`)**: Determinant references generate their assigned upper-triangle pairs on the owner rank. Native Block2 references evaluate densities collectively in a fixed order, publish each pair to its selected rank, and run Wick contractions on that owner.
+- **Hybrid response**: With two MPI ranks on one node and multiple columns in the same native symmetry block, ranks alternate column ownership. Each owner solves and verifies its complete columns with a local MPO and its existing native frame and thread budget. Both ranks publish their private response copies before rank zero contracts the full coupling, overlap, and functional defect. Single-column blocks, larger MPI groups, and ranks on different nodes follow the collective native sweep schedule.
 - **Symmetry-block-distributed solve**: In both in-core and HDF5 out-of-core `FIC`/`MS-FIC`, symmetry blocks are distributed across MPI ranks (`b % n_ranks == my_rank`) and reduced via `context->Sum`.
 - **Single-state (`n_states = 1`) recommendation**: Prefer **1 MPI rank per socket** with OpenMP + threaded MKL inside the socket; multi-rank MPI is most beneficial for multistate references (`n_states >= 4`, e.g., Fluorine SA6 with 21 state pairs and 4 `C2h*` blocks) or multi-node memory aggregation.
-- **OpenMPI 5 under Slurm**: Always launch with `mpirun --bind-to none -np <P>` and matching `OMP_NUM_THREADS=<T> MKL_NUM_THREADS=<T> AUTOQC_THREADS=<T>`.
+- **OpenMPI under Slurm**: Request enough Slurm tasks for all ranks and enough CPUs per task for their OpenMP threads. Bind each rank to its disjoint core set, for example with `mpiexec -n <P> --map-by slot:PE=<T> --bind-to core --report-bindings`, and match the AutoQC, OpenMP, and BLAS thread limits to the allocation.
 
 ---
 
@@ -269,4 +302,4 @@ All measurements below were recorded on Slurm compute nodes (`dual Intel Xeon Go
 
 - **Degenerate-orbital SC / QD-SC non-invariance**: `SC-NEVPT2` and `QD-SC-NEVPT2` are intrinsically sensitive to rotations among degenerate orbitals or degenerate model states (`O2` $\pi_x/\pi_y$, Fluorine $^2P_{3/2}$), whereas `FIC-NEVPT2` and `MS-FIC-NEVPT2(MS-MR)` are strictly unitary-invariant.
 - **Large-block Gram refinement**: For metric blocks with $n > 256$, Gram refinement uses double-precision BLAS GEMM rather than 80-bit `long double` congruence; `ICMetricSpace` checks against the condition-number floor (`~1e-15 * cond(S)`) and emits an explicit level-2 warning whenever the defect exceeds the strict `1e-10` threshold while remaining within the physical condition floor.
-- **DMRG / MPS provider**: Excluded from this release (`src/ci/dmrg.hpp` untouched). Future MPS adapters plug into the existing `ICReference<T>::ComputeRDM` / `ICReferenceRDM<T>` contract without modifying NEVPT2 or `src/wick/`.
+- **DMRG / MPS provider**: See [Native DMRG references](dmrg_icmr.md) for the installed Block2 dependency, accepted-state lifetime, and execution examples.

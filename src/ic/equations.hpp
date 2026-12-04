@@ -40,6 +40,20 @@ struct ICChannelDesc {
   std::array<MROrbitalDomain, 4> domains;
 };
 
+template <class Description, std::size_t n>
+constexpr auto ICSelectEquations(const std::array<Description, n>& descriptions,
+                                 ICClassSelection selection) {
+  std::array<bool, n> selected{};
+  std::ranges::transform(descriptions, selected.begin(), [&](const auto& d) {
+    if constexpr (requires { d.sector; }) {
+      return ICIncludesSector(selection, d.sector);
+    } else {
+      return ICIncludesSector(selection, ICScalarFamilySector(d.family));
+    }
+  });
+  return selected;
+}
+
 inline constexpr std::array<ICChannelDesc, kICSpinorChannelCount>
     kICSpinorChannels{{
         {ICSector::kCCVV,

@@ -815,6 +815,9 @@ if(TARGET autoqc_icmr_kernels)
       DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/${method})
     list(APPEND autoqc_ic_headers src/${method}/${method}.hpp)
   endforeach()
+  install(FILES src/nevpt2/mps_response.hpp
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/nevpt2)
+  list(APPEND autoqc_ic_headers src/nevpt2/mps_response.hpp)
 endif()
 set(autoqc_cc_headers src/cc/quadruples.hpp src/cc/hierarchy_orbital.hpp src/cc/hierarchy.hpp src/cc/coupling.hpp src/cc/equations.hpp src/cc/cc.hpp src/cc/rocc.hpp src/cc/response.hpp src/cc/distributed_rocc.hpp src/cc/orbital.hpp src/cc/storage.hpp src/cc/checkpoint.hpp src/cc/distributed.hpp src/cc/distributed_ccsd.hpp src/cc/distributed_uccsd.hpp src/cc/distributed_hierarchy.hpp src/cc/distributed_coupling.hpp src/cc/distributed_psa.hpp src/cc/distributed_psa_response.hpp src/cc/uccsd_storage.hpp src/cc/molecular_distributed.hpp src/cc/distributed_orbital.hpp src/cc/iteration.hpp)
 list(APPEND autoqc_cc_headers src/cc/iteration_storage.hpp)
@@ -824,7 +827,7 @@ install(FILES ${autoqc_mp_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoq
 install(FILES src/hamiltonian.hpp src/wavefunction.hpp src/spaces.hpp src/method.hpp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc)
 set(autoqc_ci_headers src/ci/fcisolver.hpp src/ci/integrals.hpp src/ci/sigma.hpp src/ci/rdm.hpp
   src/ci/dmrg.hpp src/ci/dmrg_rdm.hpp src/ci/rdm_layout.hpp src/ci/casci.hpp src/ci/orbital_frame.hpp
-  src/ci/dmrg_partner.hpp
+  src/ci/dmrg_partner.hpp src/ci/dmrg_response.hpp src/ci/dmrg_mps_norm.hpp src/ci/dmrg_big_site.hpp
   src/ci/space.hpp src/ci/abelian_space.hpp src/ci/relativistic.hpp src/ci/stp_space.hpp
   src/ci/stp_sigma.hpp src/ci/spatial_space.hpp src/ci/double_group_space.hpp
   src/ci/csf_space.hpp src/ci/csf_sigma.hpp src/ci/pair_storage.hpp
@@ -854,6 +857,11 @@ if(TARGET autoqc_icmr_kernels AND AUTOQC_ENABLE_LIBCINT)
     examples/14_mr_relativistic_nevpt2.cpp
     examples/15_mpi_hybrid.cpp
     DESTINATION ${CMAKE_INSTALL_DATADIR}/autoqc/examples)
+  if(AUTOQC_ENABLE_BLOCK2)
+    install(FILES examples/16_mr_dmrg.cpp examples/17_mr_spinor_dmrg.cpp
+      examples/18_mps_nevpt2.cpp examples/19_mps_spinor_nevpt2.cpp
+      DESTINATION ${CMAKE_INSTALL_DATADIR}/autoqc/examples)
+  endif()
 endif()
 install(FILES ${autoqc_mol_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/mol)
 set(autoqc_ao2mo_headers src/ao2mo/factors.hpp src/ao2mo/plan.hpp src/ao2mo/kernels.hpp src/ao2mo/response.hpp src/ao2mo/distributed.hpp src/ao2mo/relativistic.hpp src/ao2mo/gto.hpp src/ao2mo/storage.hpp)

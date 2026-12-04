@@ -167,12 +167,6 @@ void ICMRExecuteProgram(const ICMOIntegrals<T>& ints,
 }
 
 template <LapackScalar T>
-constexpr std::size_t ICClassCount() noexcept {
-  return std::same_as<T, double> ? kICScalarFamilyCount
-                                 : kICExternalSectorCount;
-}
-
-template <LapackScalar T>
 constexpr std::size_t ICChannelCount() noexcept {
   return std::same_as<T, double> ? kICScalarChannelCount
                                  : kICSpinorChannelCount;
@@ -186,6 +180,71 @@ constexpr ICSector ICClassSector(std::size_t cls) noexcept {
     return as<ICSector>(cls);
   }
 }
+
+template <LapackScalar T>
+constexpr std::size_t ICClassCount(
+    ICClassSelection selection = ICClassSelection::kAll) noexcept {
+  constexpr auto count =
+      std::same_as<T, double> ? kICScalarFamilyCount : kICExternalSectorCount;
+  if (selection == ICClassSelection::kAll) {
+    return count;
+  }
+  std::size_t kept = 0;
+  for (; kept < count && ICIncludesSector(selection, ICClassSector<T>(kept));
+       ++kept) {
+  }
+  // The two semi-internal sectors are at the end in both layouts.
+  return kept;
+}
+
+template <LapackScalar T, ICClassSelection selection>
+struct ICActivePrograms {
+  static constexpr bool kSpinor = !std::same_as<T, double>;
+  static constexpr bool kSix =
+      selection == ICClassSelection::kWithoutSemiInternal;
+  using MetricData = std::conditional_t<
+      kSix,
+      std::conditional_t<kSpinor, ICSpinorActiveMetricSixData,
+                         ICScalarActiveMetricSixData>,
+      std::conditional_t<kSpinor, ICSpinorActiveMetricData,
+                         ICScalarActiveMetricData>>;
+  using MetricMeta = std::conditional_t<
+      kSix,
+      std::conditional_t<kSpinor, ICSpinorActiveMetricSixMeta,
+                         ICScalarActiveMetricSixMeta>,
+      std::conditional_t<kSpinor, ICSpinorActiveMetricMeta,
+                         ICScalarActiveMetricMeta>>;
+  using DyallData =
+      std::conditional_t<kSix,
+                         std::conditional_t<kSpinor, ICSpinorActiveDyallSixData,
+                                            ICScalarActiveDyallSixData>,
+                         std::conditional_t<kSpinor, ICSpinorActiveDyallData,
+                                            ICScalarActiveDyallData>>;
+  using DyallMeta =
+      std::conditional_t<kSix,
+                         std::conditional_t<kSpinor, ICSpinorActiveDyallSixMeta,
+                                            ICScalarActiveDyallSixMeta>,
+                         std::conditional_t<kSpinor, ICSpinorActiveDyallMeta,
+                                            ICScalarActiveDyallMeta>>;
+  using FockData =
+      std::conditional_t<kSix,
+                         std::conditional_t<kSpinor, ICSpinorActiveFockSixData,
+                                            ICScalarActiveFockSixData>,
+                         std::conditional_t<kSpinor, ICSpinorActiveFockData,
+                                            ICScalarActiveFockData>>;
+  using FockMeta =
+      std::conditional_t<kSix,
+                         std::conditional_t<kSpinor, ICSpinorActiveFockSixMeta,
+                                            ICScalarActiveFockSixMeta>,
+                         std::conditional_t<kSpinor, ICSpinorActiveFockMeta,
+                                            ICScalarActiveFockMeta>>;
+  using RHSData = std::conditional_t<
+      kSix, std::conditional_t<kSpinor, ICSpinorRHSSixData, ICScalarRHSSixData>,
+      std::conditional_t<kSpinor, ICSpinorRHSData, ICScalarRHSData>>;
+  using RHSMeta = std::conditional_t<
+      kSix, std::conditional_t<kSpinor, ICSpinorRHSSixMeta, ICScalarRHSSixMeta>,
+      std::conditional_t<kSpinor, ICSpinorRHSMeta, ICScalarRHSMeta>>;
+};
 
 template <LapackScalar T>
 constexpr std::string_view ICClassName(std::size_t cls) noexcept {
@@ -1780,13 +1839,14 @@ void ICFillSCPerturberCoeffInto(std::size_t cls, const ICExternalTuple& tup,
 // Prepared Active Matrices & Packed Sources Across Model States
 // ============================================================================
 
+template <ICClassSelection selection = ICClassSelection::kAll>
 struct ICPrepareFlags {
   bool need_metric = true;
   bool need_dyall = false;
   bool dyall_diagonal_only = false;  // SC/QD-SC only need diagonal K^{II}
   bool need_active_fock = false;
   bool need_rhs = true;
-  std::size_t max_rdm_rank = 4;
+  std::size_t max_rdm_rank = selection == ICClassSelection::kAll ? 4UZ : 3UZ;
   std::optional<ICRDMStorageLayout> rdm_layout = std::nullopt;
   bool zero_copy_adjoint = true;
   bool stream_active_matrices = false;
@@ -1860,6 +1920,7 @@ struct ICPreparedClass {
 template <LapackScalar T>
 struct ICPreparedBundle {
   static constexpr std::size_t kClasses = ICClassCount<T>();
+  ICClassSelection class_selection = ICClassSelection::kAll;
   std::size_t n_model = 0;
   std::size_t ensemble_size = 0;
   Buffer<std::size_t> model_root_ids;  // [n_model] original SA root IDs
@@ -1872,9 +1933,9 @@ struct ICPreparedBundle {
   ICPrepareProfile profile{};
 };
 
-template <LapackScalar T>
+template <LapackScalar T, ICClassSelection selection>
 void ICRestoreActiveClass(ICPreparedBundle<T>& bundle, std::size_t c,
-                          const ICPrepareFlags& flags) {
+                          const ICPrepareFlags<selection>& flags) {
   const auto n_m = bundle.n_model;
   auto& blk = bundle.classes[c];
   const auto md = blk.TotalActDim();
@@ -1947,21 +2008,23 @@ void ICRestoreActiveClass(ICPreparedBundle<T>& bundle, std::size_t c,
 // Prepare active metric / Dyall / active Fock / packed RHS across all model
 // states in `ref`. Each worker generates one transition representative at
 // a time. An optional store retains the requested ranks for iterative actions.
-template <LapackScalar T, class Store = std::nullptr_t>
+template <LapackScalar T, ICClassSelection selection,
+          class Store = std::nullptr_t>
 ICPreparedBundle<T> ICPrepareBundle(
     const ICMOIntegrals<T>& ints, const ICReference<T>& ref,
-    const ICPrepareFlags& flags, std::span<const double> eps_i,
+    const ICPrepareFlags<selection>& flags, std::span<const double> eps_i,
     std::span<const double> eps_e, Allocator allocator,
     ExecutionContext* context = nullptr,
     std::size_t workspace_limit = 512UZ * 1024 * 1024, Store* store = nullptr) {
   constexpr bool kSpinor = !std::same_as<T, double>;
-  constexpr std::size_t kClasses = ICClassCount<T>();
+  constexpr std::size_t kClasses = ICClassCount<T>(selection);
   constexpr std::size_t kChannels = ICChannelCount<T>();
   const auto n_m = ref.n_states;
   const auto na = ints.dims.n_active;
   ArrayRequire(n_m > 0 && na == ref.n_active, ArrayErrorCode::kShape);
 
   ICPreparedBundle<T> bundle;
+  bundle.class_selection = selection;
   bundle.n_model = n_m;
   bundle.ensemble_size = ref.ensemble_size > 0 ? ref.ensemble_size : n_m;
   bundle.model_root_ids = AllocateSolverBuffer<std::size_t>(allocator, n_m);
@@ -2099,20 +2162,36 @@ ICPreparedBundle<T> ICPrepareBundle(
     }
   };
 
-  using MetricData = std::conditional_t<kSpinor, ICSpinorActiveMetricData,
-                                        ICScalarActiveMetricData>;
-  using MetricMeta = std::conditional_t<kSpinor, ICSpinorActiveMetricMeta,
-                                        ICScalarActiveMetricMeta>;
-  using DyallData = std::conditional_t<kSpinor, ICSpinorActiveDyallData,
-                                       ICScalarActiveDyallData>;
-  using DyallMeta = std::conditional_t<kSpinor, ICSpinorActiveDyallMeta,
-                                       ICScalarActiveDyallMeta>;
-  using FockData = std::conditional_t<kSpinor, ICSpinorActiveFockData,
-                                      ICScalarActiveFockData>;
-  using FockMeta = std::conditional_t<kSpinor, ICSpinorActiveFockMeta,
-                                      ICScalarActiveFockMeta>;
-  using RHSData = std::conditional_t<kSpinor, ICSpinorRHSData, ICScalarRHSData>;
-  using RHSMeta = std::conditional_t<kSpinor, ICSpinorRHSMeta, ICScalarRHSMeta>;
+  using Programs = ICActivePrograms<T, selection>;
+  using MetricData = typename Programs::MetricData;
+  using MetricMeta = typename Programs::MetricMeta;
+  using DyallData = typename Programs::DyallData;
+  using DyallMeta = typename Programs::DyallMeta;
+  using FockData = typename Programs::FockData;
+  using FockMeta = typename Programs::FockMeta;
+  using RHSData = typename Programs::RHSData;
+  using RHSMeta = typename Programs::RHSMeta;
+  const auto rank_for = [&](bool diagonal) {
+    if constexpr (selection == ICClassSelection::kWithoutSemiInternal) {
+      return std::max(
+          {flags.need_metric ? MetricMeta::kMaxRDMRank : 0UZ,
+           flags.need_rhs ? RHSMeta::kMaxRDMRank : 0UZ,
+           flags.need_active_fock ? FockMeta::kMaxRDMRank : 0UZ,
+           flags.need_dyall && (!flags.dyall_diagonal_only || diagonal)
+               ? DyallMeta::kMaxRDMRank
+               : 0UZ});
+    } else {
+      return flags.need_active_fock ||
+                     (flags.need_dyall &&
+                      (!flags.dyall_diagonal_only || diagonal))
+                 ? flags.max_rdm_rank
+                 : std::min(flags.max_rdm_rank, 3UZ);
+    }
+  };
+  const auto max_rdm_rank = rank_for(true);
+  ArrayRequire(
+      max_rdm_rank <= flags.max_rdm_rank && max_rdm_rank <= ref.rdm_rank_limit,
+      ArrayErrorCode::kLayout);
 
   {
     const auto rdm_layout = flags.rdm_layout.value_or(
@@ -2346,8 +2425,7 @@ ICPreparedBundle<T> ICPrepareBundle(
     }
     // Estimate per-worker Wick + RDM footprint for budget-admitted outer
     // parallelism across independent (b, k) pairs.
-    const auto rdm_bytes =
-        ICRDMPairBytes<T>(na, flags.max_rdm_rank, rdm_layout);
+    const auto rdm_bytes = ICRDMPairBytes<T>(na, max_rdm_rank, rdm_layout);
     std::size_t per_worker_bytes = ArraySizeAdd(32UZ << 20, rdm_bytes);
     if constexpr (kSpinor) {
       const auto active = ICSpinorActiveWorkerBytes(
@@ -2413,10 +2491,7 @@ ICPreparedBundle<T> ICPrepareBundle(
     std::pmr::vector<ICPrepareProfile> worker_profs(
         as<std::size_t>(team_plan.outer_workers), &pmr);
     const auto needed_rank = [&](std::size_t b, std::size_t k) {
-      return flags.need_active_fock || (flags.need_dyall &&
-                                        (!flags.dyall_diagonal_only || b == k))
-                 ? flags.max_rdm_rank
-                 : std::min<std::size_t>(flags.max_rdm_rank, 3);
+      return rank_for(b == k);
     };
     using Pair = std::pair<std::size_t, std::size_t>;
     const auto run_local_pairs = [&](std::span<const Pair> work_pairs,
@@ -2883,6 +2958,7 @@ ICPreparedBundle<T> ICSubsetPreparedBundle(
   }
 
   ICPreparedBundle<T> out;
+  out.class_selection = full.class_selection;
   out.n_model = n_sub;
   out.ensemble_size =
       full.ensemble_size > 0 ? full.ensemble_size : full.n_model;

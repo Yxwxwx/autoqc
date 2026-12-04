@@ -100,6 +100,9 @@ struct DMRGNPDMProfile {
 
 enum class DMRGSolveMode { kInitial, kTrial, kModel };
 
+template <class T>
+class DMRGResponseSession;
+
 inline std::uint64_t NextDMRGAcceptedMPSVersion() noexcept {
   static std::atomic<std::uint64_t> next{1};
   auto version = next.load(std::memory_order_relaxed);
@@ -113,6 +116,7 @@ inline std::uint64_t NextDMRGAcceptedMPSVersion() noexcept {
 // distributed participants keep their operator scratch local.
 template <block2::ElemOpTypes mode = block2::ElemOpTypes::SU2, class T = double>
 class DMRGSolver {
+  friend class DMRGResponseSession<T>;
   static constexpr bool kRestricted = mode == block2::ElemOpTypes::SU2;
   static constexpr bool kCollinear = mode == block2::ElemOpTypes::SZ;
   static_assert(kRestricted || kCollinear || mode == block2::ElemOpTypes::SGF);

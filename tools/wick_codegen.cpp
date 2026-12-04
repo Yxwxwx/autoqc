@@ -905,8 +905,10 @@ static void EmitICMRProgram(std::FILE* header, std::FILE* manifest,
                             std::span<const TensorEquation> equations,
                             std::span<const std::string_view> names,
                             const ICMRBindingTable& bindings,
-                            std::pmr::memory_resource* resource) {
-  ArrayRequire(equations.size() == names.size() && !equations.empty(),
+                            std::pmr::memory_resource* resource,
+                            std::span<const bool> selected = {}) {
+  ArrayRequire(equations.size() == names.size() && !equations.empty() &&
+                   (selected.empty() || selected.size() == equations.size()),
                ArrayErrorCode::kExpression);
   std::pmr::vector<const TensorEquation*> non_empty(resource);
   std::pmr::vector<std::size_t> output_map(equations.size(),
@@ -916,9 +918,14 @@ static void EmitICMRProgram(std::FILE* header, std::FILE* manifest,
   std::size_t max_rdm_rank = 0;
   msg::print<0>(manifest, "[program {}]\n", symbol);
   for (std::size_t i = 0; i < equations.size(); ++i) {
+    if (!selected.empty() && !selected[i]) {
+      msg::print<0>(manifest, "  eq[{}] {}: omitted\n", i, names[i]);
+      continue;
+    }
     const auto& eq = equations[i];
     const auto rdm_rank = MRMaxRDMRank(eq);
-    ArrayRequire(rdm_rank <= 4, ArrayErrorCode::kExpression);
+    ArrayRequire(rdm_rank <= (selected.empty() ? 4UZ : 3UZ),
+                 ArrayErrorCode::kExpression);
     max_rdm_rank = std::max(max_rdm_rank, rdm_rank);
     std::pmr::vector<std::size_t> used_slots(resource);
     for (const auto& term : eq.Terms()) {
@@ -1035,51 +1042,72 @@ static void EmitICMRProvider(std::string_view suite, const char* filename,
                       suite);
 
         if (is_nevpt2) {
+          const auto emit =
+              [&]<class Description, std::size_t n>(
+                  std::string_view symbol, std::span<const TensorEquation> eqs,
+                  const std::array<std::string_view, n>& eq_names,
+                  const ICMRBindingTable& bindings,
+                  const std::array<Description, n>& descriptions) {
+                EmitICMRProgram(header, manifest, symbol, eqs, eq_names,
+                                bindings, resource);
+                const auto selected = ICSelectEquations(
+                    descriptions, ICClassSelection::kWithoutSemiInternal);
+                std::pmr::string filtered(symbol, resource);
+                filtered += "Six";
+                EmitICMRProgram(header, manifest, filtered, eqs, eq_names,
+                                bindings, resource, selected);
+                msg::print<0>(
+                    header,
+                    "static_assert({0}Meta::kMaxRDMRank <= 3);\n"
+                    "static_assert(std::ranges::find({0}Data::bindings, 4) "
+                    "== {0}Data::bindings.end());\n",
+                    std::string_view(filtered));
+              };
           {
             const auto eqs = MakeICSpinorActiveEquations(
                 ICActiveKernelKind::kMetric, resource);
-            EmitICMRProgram(header, manifest, "ICSpinorActiveMetric", eqs,
-                            spinor_active_names, spinor_bindings, resource);
+            emit("ICSpinorActiveMetric", eqs, spinor_active_names,
+                 spinor_bindings, kICSpinorActiveBlocks);
           }
           {
             const auto eqs = MakeICSpinorActiveEquations(
                 ICActiveKernelKind::kDyall, resource);
-            EmitICMRProgram(header, manifest, "ICSpinorActiveDyall", eqs,
-                            spinor_active_names, spinor_bindings, resource);
+            emit("ICSpinorActiveDyall", eqs, spinor_active_names,
+                 spinor_bindings, kICSpinorActiveBlocks);
           }
           {
             const auto eqs = MakeICSpinorActiveEquations(
                 ICActiveKernelKind::kActiveFock, resource);
-            EmitICMRProgram(header, manifest, "ICSpinorActiveFock", eqs,
-                            spinor_active_names, spinor_bindings, resource);
+            emit("ICSpinorActiveFock", eqs, spinor_active_names,
+                 spinor_bindings, kICSpinorActiveBlocks);
           }
           {
             const auto eqs = MakeICSpinorRHSEquations(resource);
-            EmitICMRProgram(header, manifest, "ICSpinorRHS", eqs,
-                            spinor_ch_names, spinor_bindings, resource);
+            emit("ICSpinorRHS", eqs, spinor_ch_names, spinor_bindings,
+                 kICSpinorChannels);
           }
           {
             const auto eqs = MakeICScalarActiveEquations(
                 ICActiveKernelKind::kMetric, resource, true);
-            EmitICMRProgram(header, manifest, "ICScalarActiveMetric", eqs,
-                            scalar_active_names, scalar_bindings, resource);
+            emit("ICScalarActiveMetric", eqs, scalar_active_names,
+                 scalar_bindings, kICScalarActiveBlocks);
           }
           {
             const auto eqs = MakeICScalarActiveEquations(
                 ICActiveKernelKind::kDyall, resource, true);
-            EmitICMRProgram(header, manifest, "ICScalarActiveDyall", eqs,
-                            scalar_active_names, scalar_bindings, resource);
+            emit("ICScalarActiveDyall", eqs, scalar_active_names,
+                 scalar_bindings, kICScalarActiveBlocks);
           }
           {
             const auto eqs = MakeICScalarActiveEquations(
                 ICActiveKernelKind::kActiveFock, resource, true);
-            EmitICMRProgram(header, manifest, "ICScalarActiveFock", eqs,
-                            scalar_active_names, scalar_bindings, resource);
+            emit("ICScalarActiveFock", eqs, scalar_active_names,
+                 scalar_bindings, kICScalarActiveBlocks);
           }
           {
             const auto eqs = MakeICScalarRHSEquations(resource);
-            EmitICMRProgram(header, manifest, "ICScalarRHS", eqs,
-                            scalar_ch_names, scalar_bindings, resource);
+            emit("ICScalarRHS", eqs, scalar_ch_names, scalar_bindings,
+                 kICScalarChannels);
           }
         } else if (is_caspt2) {
           {

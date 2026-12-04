@@ -47,6 +47,13 @@ Each example is a short, self-contained C++23 program (~30–80 lines) demonstra
 |---|---|---|
 | [15_mpi_hybrid.cpp](15_mpi_hybrid.cpp) | MPI + OpenMP workflow | `Runtime` + `MpiTopology` + `ExecutionContext` driving `RHF → SA-CASSCF → MS-FIC-NEVPT2` across ranks |
 
+### 8. Native DMRG correlation
+
+| File | Topic | AutoQC Highlights |
+|---|---|---|
+| [16_mr_dmrg.cpp](16_mr_dmrg.cpp), [17_mr_spinor_dmrg.cpp](17_mr_spinor_dmrg.cpp) | DMRG-SCF and internally contracted methods | Accepted SU2 and X2C1e SGF references reused by NEVPT2, CASPT2, and MRCI |
+| [18_mps_nevpt2.cpp](18_mps_nevpt2.cpp), [19_mps_spinor_nevpt2.cpp](19_mps_spinor_nevpt2.cpp) | Hybrid MPS-NEVPT2 | Water with scalar or spinor MPS response in AAAV and CAAA and six contracted classes using at most rank-3 densities |
+
 ## Building and Running
 
 With an installed AutoQC SDK CLI:

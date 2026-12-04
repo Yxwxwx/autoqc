@@ -26,6 +26,10 @@ consumers can request the `dmrg` component and link `autoqc::dmrg`. For multiple
 the example with the MPI-enabled SDK, set `AUTOQC_DMRG_MPI=1`, and launch
 the built executable within the allocated rank and thread budget.
 
+The hybrid examples use water in STO-3G with a [spin-free reference](../examples/18_mps_nevpt2.cpp) and a [two-component X2C1e spinor reference](../examples/19_mps_spinor_nevpt2.cpp). Both run `Prepare().Run()`, check the rank-4 request counter, and print the two uncontracted class couplings and physical response residuals.
+
+Set `AUTOQC_NEVPT2_BIG_SITE=1` to use the fused-endpoint strategy in either example. For this mode, point the corresponding serial or MPI AutoQC build at an independent Block2 install configured with `USE_BIG_SITE=ON`. The reader, solver, and accepted reference share the existing native frame.
+
 ## Representation and exactness
 
 | Reference | Canonical ranks 0–4 | Symmetry |
@@ -70,6 +74,18 @@ scratch path. A native reference has one live Block2 frame per process.
 Rank-local density fragments and partitions are removed when their sweep
 ends. Solver release clears the temporary MPS snapshots used by density and
 sewing operations and preserves the accepted-state files.
+
+Hybrid NEVPT2 reads only exact ranks 0–3. Its native response session copies
+the accepted tensors into a private scratch directory before any mutable
+operation. It measures the shifted response residual by contracting the MPS
+and MPO tensors with a streamed QR, and releases its copy and response files
+when the session ends. The prepared handle checks the accepted MPS generation
+again at execution. For two ranks on one node, compatible multistate
+columns can be solved by separate owners within the existing per-process
+frames. Temporary response files carry column-specific tags, and rank zero
+uses those files for cross-column contractions after all owners finish.
+See the [NEVPT2 method contract](nevpt2.md) for the two occupation sectors
+and the MS and QD effective Hamiltonians.
 
 The admitted workspace must cover the packed pair and the largest
 uncompressed native fragment together. Native tensor intermediates and

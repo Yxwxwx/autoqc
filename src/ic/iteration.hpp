@@ -50,7 +50,7 @@ struct ICIterationOptions {
   std::string_view scratch_dir;
 
   template <LapackScalar T>
-  ICPrepareFlags Preparation(std::size_t active) const {
+  ICPrepareFlags<> Preparation(std::size_t active) const {
     ArrayRequire(storage <= ICStorage::kOutOfCore &&
                      time_reversal <= ICTimeReversalPolicy::kForce,
                  ArrayErrorCode::kLayout);
@@ -541,7 +541,7 @@ class ICTransitionStore {
                ? 0
                : sym.Multiply(irreps_[b], sym.Dual(irreps_[k]));
   }
-  bool PrepareClasses(const ICPrepareFlags& flags,
+  bool PrepareClasses(const ICPrepareFlags<>& flags,
                       [[maybe_unused]] const ICPreparedBundle<T>& bundle,
                       [[maybe_unused]] ICSpaceDimensions dims) {
     if (!flags.need_metric || flags.dyall_diagonal_only) {
@@ -626,7 +626,7 @@ class ICTransitionStore {
 #endif
   }
   void LoadClass(ICPreparedBundle<T>& bundle, std::size_t c,
-                 const ICPrepareFlags& flags) {
+                 const ICPrepareFlags<>& flags) {
 #if defined(AUTOQC_USE_HDF5)
     if (!classes_) {
       return;
@@ -680,7 +680,7 @@ class ICTransitionStore {
 #endif
   }
   bool CanSplit(std::size_t c, const ICPreparedClass<T>& cls,
-                const ICPrepareFlags& flags,
+                const ICPrepareFlags<>& flags,
                 std::span<const std::uint8_t> sectors) const {
     if (cls.metric.Size()) {
       const auto n = sectors.size();
@@ -701,7 +701,7 @@ class ICTransitionStore {
   // Read a principal submatrix in physical generator order. Disk tiles are
   // directed commutators for Dyall, and triangular in state pairs for S/F.
   void LoadActiveBlock(ICPreparedBundle<T>& bundle, std::size_t c,
-                       const ICPrepareFlags& flags,
+                       const ICPrepareFlags<>& flags,
                        std::span<const std::size_t> rows, NDArray<T, 2> metric,
                        NDArray<T, 2> op) {
     auto& blk = bundle.classes[c];

@@ -10,7 +10,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <map>
 #include <memory>
+#include <memory_resource>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -32,6 +34,7 @@
 #include "mcscf/mcscf.hpp"
 #include "mol/gto_types.hpp"
 #include "mol/mole.hpp"
+#include "nevpt2/mps_response.hpp"
 #include "utils/allocator.hpp"
 #include "utils/cast.hpp"
 #include "utils/lapack.hpp"
@@ -45,6 +48,10 @@
 #include "utils/threading.hpp"
 #include "utils/timer.hpp"
 #include "wick/packed.hpp"
+
+#if defined(AUTOQC_USE_HDF5)
+#include "ic/iteration.hpp"
+#endif
 
 namespace autoqc {
 
@@ -134,6 +141,16 @@ struct NEVPT2Options {
   // TMPDIR or /tmp).
   // The default member initializer permits partial designated initialization.
   std::string_view scratch_dir{};  // NOLINT(readability-redundant-member-init)
+  NEVPT2SemiInternalSolver semi_internal_solver =
+      NEVPT2SemiInternalSolver::kInternalContraction;
+  NEVPT2MPSResponseOptions mps_response{};
+
+  ICClassSelection ClassSelection() const noexcept {
+    return semi_internal_solver ==
+                   NEVPT2SemiInternalSolver::kInternalContraction
+               ? ICClassSelection::kAll
+               : ICClassSelection::kWithoutSemiInternal;
+  }
 
   NEVPT2ResolvedMode Resolve() const {
     ArrayRequire(method <= NEVPT2Method::kMS &&
@@ -259,11 +276,18 @@ struct NEVPT2Options {
         ArrayErrorCode::kNumeric);
     metric.Validate();
     effective.Validate();
+    ArrayRequire(semi_internal_solver <= NEVPT2SemiInternalSolver::kBigSiteMPS,
+                 ArrayErrorCode::kLayout);
+    if (ClassSelection() != ICClassSelection::kAll) {
+      mps_response.Validate();
+    }
   }
 };
 
 struct NEVPT2ClassReport {
   ICSector sector = ICSector::kCCVV;
+  NEVPT2SemiInternalSolver solver =
+      NEVPT2SemiInternalSolver::kInternalContraction;
   std::string_view name;
   double energy =
       0.0;  // SS class energy (or average diagonal correction for MS)
@@ -351,6 +375,7 @@ constexpr ICRDMStorageLayout NEVPT2ResolveRDMLayout(RDMLayoutPolicy policy,
 // Preflight memory plan for NEVPT2 admission (using build-time manifest
 // metadata and exact active/symmetry dimensions).
 struct NEVPT2MemoryPlan {
+  ICClassSelection class_selection = ICClassSelection::kAll;
   ICRDMStorageLayout rdm_layout = ICRDMStorageLayout::kDense;
   NEVPT2Storage selected_storage = NEVPT2Storage::kInCore;
   std::size_t max_rdm_rank = 4;
@@ -358,6 +383,7 @@ struct NEVPT2MemoryPlan {
   std::size_t resident_bundle_bytes = 0;
   std::size_t outcore_resident_bytes = 0;
   std::size_t irreducible_eigh_bytes = 0;
+  std::size_t response_workspace_floor_bytes = 0;
   std::size_t effective_budget_bytes = kMaxAllocation;
   std::size_t spill_threshold_bytes = 64UZ * 1024 * 1024;
   bool fits_in_core = true;
@@ -365,17 +391,19 @@ struct NEVPT2MemoryPlan {
 };
 
 template <LapackScalar T>
-NEVPT2MemoryPlan NEVPT2EstimatePlan(const ICSpaceDimensions& dims,
-                                    std::size_t n_model,
-                                    std::size_t n_sym_blocks,
-                                    const NEVPT2Options& options,
-                                    ExecutionContext* context = nullptr) {
-  constexpr bool kSpinor = !std::same_as<T, double>;
-  constexpr std::size_t kClasses = ICClassCount<T>();
-  using DyallMeta = std::conditional_t<kSpinor, ICSpinorActiveDyallMeta,
-                                       ICScalarActiveDyallMeta>;
+NEVPT2MemoryPlan NEVPT2EstimatePlan(
+    const ICSpaceDimensions& dims, std::size_t n_model,
+    std::size_t n_sym_blocks, const NEVPT2Options& options,
+    ExecutionContext* context = nullptr,
+    ICClassSelection selection = ICClassSelection::kAll) {
+  using Full = typename ICActivePrograms<T, ICClassSelection::kAll>::DyallMeta;
+  using Partial = typename ICActivePrograms<
+      T, ICClassSelection::kWithoutSemiInternal>::DyallMeta;
   NEVPT2MemoryPlan plan{};
-  plan.max_rdm_rank = DyallMeta::kMaxRDMRank;
+  plan.class_selection = selection;
+  plan.max_rdm_rank = selection == ICClassSelection::kAll
+                          ? Full::kMaxRDMRank
+                          : Partial::kMaxRDMRank;
   plan.rdm_layout =
       NEVPT2ResolveRDMLayout<T>(options.rdm_layout, dims.n_active);
   const auto na = dims.n_active;
@@ -383,12 +411,18 @@ NEVPT2MemoryPlan NEVPT2EstimatePlan(const ICSpaceDimensions& dims,
 
   plan.rdm_pair_bytes =
       ICRDMPairBytes<T>(na, plan.max_rdm_rank, plan.rdm_layout);
+  if (selection == ICClassSelection::kWithoutSemiInternal) {
+    plan.response_workspace_floor_bytes = NEVPT2ResponseReservation<T>(
+        na, std::max(dims.n_inactive, dims.n_external),
+        options.mps_response.bond_dimension,
+        options.semi_internal_solver == NEVPT2SemiInternalSolver::kBigSiteMPS);
+  }
 
   std::size_t max_md = 0;
   std::size_t max_d = 0;
   std::size_t total_mat_bytes = 0;
   std::size_t total_src_bytes = 0;
-  for (std::size_t c = 0; c < kClasses; ++c) {
+  for (std::size_t c = 0; c < ICClassCount<T>(selection); ++c) {
     const auto d = ICClassActiveDim<T>(c, na);
     const auto md = n_model * d;
     max_d = std::max(max_d, d);
@@ -457,8 +491,11 @@ NEVPT2MemoryPlan NEVPT2EstimatePlan(const ICSpaceDimensions& dims,
   const std::size_t usable =
       (budget == kMaxAllocation) ? kMaxAllocation : (budget * 85) / 100;
   plan.fits_in_core =
-      (plan.resident_bundle_bytes + plan.irreducible_eigh_bytes) <= usable;
-  plan.fits_out_of_core = plan.outcore_resident_bytes <= usable;
+      std::max(plan.resident_bundle_bytes + plan.irreducible_eigh_bytes,
+               plan.response_workspace_floor_bytes) <= usable;
+  plan.fits_out_of_core =
+      std::max(plan.outcore_resident_bytes,
+               plan.response_workspace_floor_bytes) <= usable;
 
   if (options.storage == NEVPT2Storage::kInCore) {
     plan.selected_storage = NEVPT2Storage::kInCore;
@@ -506,6 +543,8 @@ struct NEVPT2Result {
   ICEffectiveReport effective_report{};
   std::array<double, kICExternalSectorCount> sector_energies{};
   std::array<Buffer<T>, kICExternalSectorCount> sector_heff{};
+  NEVPT2MPSResults<T> semi_internal;
+  std::size_t native_rank4_requests = 0;
   std::array<NEVPT2ClassReport, kICScalarFamilyCount> class_reports{};
   std::size_t class_report_count = 0;
   double e_ref = 0.0;
@@ -514,6 +553,278 @@ struct NEVPT2Result {
   double wall_seconds = 0.0;
   NEVPT2ProfileReport profile{};
 };
+
+template <LapackScalar T>
+std::pair<double, double> NEVPT2DiagonalizeActiveReference(
+    std::span<const T> active_h_ref, std::span<T> rotation,
+    std::span<double> eigenvalues, bool center, Allocator allocator);
+
+template <LapackScalar T>
+void NEVPT2RequireMPS(const ICReference<T>& ref, const NEVPT2Options& options,
+                      ExecutionContext* context) {
+  if (options.ClassSelection() != ICClassSelection::kAll) {
+    ArrayRequire(NEVPT2HasMPSBackend(options.semi_internal_solver) && context &&
+                     ref.source && ref.source->NativeMPS() &&
+                     &ref.source->Context() == context,
+                 ArrayErrorCode::kBackend);
+    ref.source->Check();
+  }
+}
+
+template <LapackScalar T>
+std::size_t NEVPT2NativeWorkspace(std::size_t limit,
+                                  const ICPreparedBundle<T>& bundle) {
+  auto used = 0UZ;
+  const auto add = [&](const auto& buffer) {
+    used = ArraySizeAdd(used, buffer.Span().size_bytes());
+  };
+  add(bundle.model_root_ids);
+  add(bundle.state_irreps);
+  add(bundle.active_h_ref);
+  add(bundle.h_ref);
+  for (const auto& c : bundle.classes) {
+    add(c.metric);
+    add(c.dyall_diag);
+    add(c.dyall_active);
+    add(c.active_fock);
+    add(c.source);
+  }
+  ArrayRequire(used < limit, ArrayErrorCode::kWorkspace);
+  return limit - used;
+}
+
+template <LapackScalar T>
+auto NEVPT2ReferenceSubset(const ICMOIntegrals<T>& ints,
+                           const ICReference<T>& ref,
+                           const NEVPT2Options& options, bool single_state,
+                           Allocator allocator, ExecutionContext* context) {
+  std::optional<ICReference<T>> out;
+  if (single_state) {
+    const std::array sel{options.state_index};
+    out.emplace(ref.Subset(sel, ints, allocator, context));
+  } else if (options.ClassSelection() != ICClassSelection::kAll &&
+             ref.rdm_rank_limit > 3) {
+    auto all = AllocateSolverBuffer<std::size_t>(allocator, ref.n_states);
+    for (auto j = 0UZ; j < ref.n_states; ++j) {
+      all.Data()[j] = j;
+    }
+    out.emplace(ref.Subset(all.Span(), ints, allocator, context));
+  }
+  if (out && options.ClassSelection() != ICClassSelection::kAll) {
+    out->rdm_rank_limit = std::min(out->rdm_rank_limit, 3UZ);
+  }
+  return out;
+}
+
+template <LapackScalar T>
+NEVPT2MPSResults<T> NEVPT2SolveSemiInternal(
+    const ICMOIntegrals<T>& ints, const ICReference<T>& ref,
+    std::span<const double> eps_i, std::span<const double> eps_e,
+    const NEVPT2Options& options, ExecutionContext* context,
+    Allocator allocator, std::size_t workspace_limit,
+    std::optional<std::size_t> qd_row = {}) {
+  NEVPT2MPSResults<T> out{};
+  if (options.ClassSelection() == ICClassSelection::kAll) {
+    return out;
+  }
+  NEVPT2RequireMPS(ref, options, context);
+#if defined(AUTOQC_USE_BLOCK2) && AUTOQC_USE_BLOCK2
+  const auto n = ref.n_states;
+  const auto nr = ref.CoordinateCount();
+  const auto method = options.Resolve().method;
+  ArrayRequire(n > 0 && ref.rdm_rank_limit <= 3 &&
+                   (qd_row.has_value() == (method == NEVPT2Method::kQD)) &&
+                   (!qd_row || *qd_row < n),
+               ArrayErrorCode::kLayout);
+  BudgetAllocator budget(allocator, workspace_limit);
+  const auto work = budget.GetAllocator();
+  PmrResource pmr(work);
+  std::pmr::map<std::uint8_t, std::pmr::vector<std::size_t>> groups(&pmr);
+  const std::uint8_t no_irrep = std::numeric_limits<std::uint8_t>::max();
+  auto labels = AllocateSolverBuffer<std::uint8_t>(work, n);
+  for (auto i = 0UZ; i < n; ++i) {
+    auto label = no_irrep;
+    const auto coefficients = ref.Coordinates(i);
+    if (ref.native_irreps.Size() == nr) {
+      for (auto k = 0UZ; k < nr; ++k) {
+        if (coefficients[k] != T{}) {
+          const auto native = ref.native_irreps.Data()[k];
+          ArrayRequire(label == no_irrep || label == native,
+                       ArrayErrorCode::kLayout);
+          label = native;
+        }
+      }
+    } else if (ref.has_state_symmetry) {
+      label = ref.state_irreps.Data()[i];
+    }
+    labels.Data()[i] = label;
+    groups.try_emplace(label).first->second.push_back(i);
+  }
+  const auto href = NDArray<const T, 2>(ref.h_ref.Span(), {n, n});
+  for (auto i = 0UZ; i < n; ++i) {
+    for (auto j = 0UZ; j < i; ++j) {
+      if (labels.Data()[i] != labels.Data()[j]) {
+        ArrayRequire(CINativeWithinRoundoff(href.At({i, j}), T{}),
+                     ArrayErrorCode::kLayout);
+      }
+    }
+  }
+  const auto size = ArrayMultiply(n, n);
+  const auto bytes = ArraySizeAdd(
+      ArrayMultiply(size, 3 * sizeof(T)),
+      ArrayMultiply(n, sizeof(NEVPT2MPSColumnReport) + sizeof(double)));
+  auto matrices = budget.ReserveBytes(ArrayMultiply(out.size(), bytes));
+  context->Require(bool(matrices), ArrayErrorCode::kWorkspace);
+  for (auto& c : out) {
+    c.coupling = AllocateSolverBuffer<T>(allocator, size);
+    c.overlap = AllocateSolverBuffer<T>(allocator, size);
+    c.functional_defect = AllocateSolverBuffer<T>(allocator, size);
+    c.columns = AllocateSolverBuffer<NEVPT2MPSColumnReport>(allocator, n);
+    c.column_active_energies = AllocateSolverBuffer<double>(allocator, n);
+  }
+  for (const auto& [label, indices] : groups) {
+    if (qd_row && label != labels.Data()[*qd_row]) {
+      continue;
+    }
+    const auto d = indices.size();
+    const auto square = ArrayMultiply(d, d);
+    auto hs = AllocateSolverBuffer<T>(work, square);
+    auto bs = AllocateSolverBuffer<T>(work, ArrayMultiply(d, nr));
+    auto eigenvalues = AllocateSolverBuffer<double>(work, d);
+    auto columns = AllocateSolverBuffer<std::size_t>(work, qd_row ? 1UZ : d);
+    for (auto i = 0UZ; i < d; ++i) {
+      std::ranges::copy(ref.Coordinates(indices[i]), bs.Data() + i * nr);
+      for (auto j = 0UZ; j < d; ++j) {
+        hs.Data()[i * d + j] = href.At({indices[i], indices[j]});
+        if (i == j) {
+          hs.Data()[i * d + j] -= ints.e_closed;
+        }
+      }
+      if (qd_row) {
+        eigenvalues.Data()[i] = std::real(hs.Data()[i * d + i]);
+        if (indices[i] == *qd_row) {
+          columns.Data()[0] = i;
+        }
+      } else {
+        columns.Data()[i] = i;
+      }
+    }
+    Buffer<T> rb, rotated;
+    NDArray<const T, 2> coords(bs.Span(), {d, nr});
+    NDArray<const T, 2> rotation;
+    if (!qd_row && d > 1) {
+      rb = AllocateSolverBuffer<T>(work, square);
+      rotated = AllocateSolverBuffer<T>(work, ArrayMultiply(d, nr));
+      // Diagonalize the entire projected active Hamiltonian in this block.
+      // Broadcasting also fixes the common eigenvector gauge on all ranks.
+      context->Validate([&] {
+        if (context->Rank() == 0) {
+          (void)NEVPT2DiagonalizeActiveReference<T>(
+              hs.Span(), rb.Span(), eigenvalues.Span(), false, work);
+          rotation = NDArray<const T, 2>(rb.Span(), {d, d});
+          MatmulInto(rotation.TransposeView({1, 0}), coords,
+                     NDArray<T, 2>(rotated.Span(), {d, nr}));
+        }
+      });
+      context->Broadcast(rb.Span(), 0);
+      context->Broadcast(rotated.Span(), 0);
+      context->Broadcast(eigenvalues.Span(), 0);
+      rotation = NDArray<const T, 2>(rb.Span(), {d, d});
+      coords = NDArray<const T, 2>(rotated.Span(), {d, nr});
+    } else if (!qd_row) {
+      eigenvalues.Data()[0] = std::real(hs.Data()[0]);
+    }
+    for (auto c = 0UZ; c < out.size(); ++c) {
+      const NEVPT2SemiInternalProblem<T> problem{ints, kNEVPT2MPSClasses[c],
+                                                 c == 0 ? eps_e : eps_i};
+      auto response = NEVPT2NativeMPSClass<T>(
+          problem, *ref.source->NativeMPS(), coords, eigenvalues.Span(),
+          columns.Span(), options.shift, options.mps_response, *context, work,
+          budget.AvailableBytes(), options.semi_internal_solver);
+      if (qd_row) {
+        const auto i = columns.Data()[0];
+        out[c].columns.Data()[*qd_row] = response.columns.Data()[i];
+        out[c].column_active_energies.Data()[*qd_row] = eigenvalues.Data()[i];
+        for (auto j = 0UZ; j < d; ++j) {
+          out[c].coupling.Data()[*qd_row * n + indices[j]] =
+              ArrayConjugate(response.coupling.Data()[j * d + i]);
+        }
+        out[c].overlap.Data()[*qd_row * (n + 1)] =
+            response.overlap.Data()[i * (d + 1)];
+        out[c].functional_defect.Data()[*qd_row * (n + 1)] =
+            response.functional_defect.Data()[i * (d + 1)];
+        continue;
+      }
+      auto distribute = [&](Buffer<T>& local, Buffer<T>& full) {
+        if (d > 1) {
+          const NDArray<T, 2> tmp(hs.Span(), {d, d}), m(local.Span(), {d, d});
+          MatmulInto(rotation, m.AsConst(), tmp);
+          MatmulInto(tmp.AsConst(), rotation.Adjoint(), m);
+        }
+        for (auto i = 0UZ; i < d; ++i) {
+          for (auto j = 0UZ; j < d; ++j) {
+            full.Data()[indices[i] * n + indices[j]] = local.Data()[i * d + j];
+          }
+        }
+      };
+      distribute(response.coupling, out[c].coupling);
+      distribute(response.overlap, out[c].overlap);
+      distribute(response.functional_defect, out[c].functional_defect);
+      for (auto j = 0UZ; j < d; ++j) {
+        out[c].columns.Data()[indices[j]] = response.columns.Data()[j];
+        out[c].column_active_energies.Data()[indices[j]] =
+            eigenvalues.Data()[j];
+      }
+    }
+  }
+#else
+  (void)ints;
+  (void)eps_i;
+  (void)eps_e;
+  (void)allocator;
+  (void)workspace_limit;
+  (void)qd_row;
+  throw ArrayError(ArrayErrorCode::kBackend);
+#endif
+  return out;
+}
+
+template <LapackScalar T>
+void NEVPT2AccumulateSemiInternal(NEVPT2Result<T>& result,
+                                  NEVPT2MPSResults<T> contribution,
+                                  const NEVPT2Options& options,
+                                  std::span<T> coupling, std::span<T> overlap) {
+  const auto n = result.n_states;
+  for (auto c = 0UZ; c < contribution.size(); ++c) {
+    if (!contribution[c].coupling.Size()) {
+      continue;
+    }
+    const auto sector = kNEVPT2MPSClasses[c];
+    const auto sec = as<std::size_t>(sector);
+    auto& report = result.class_reports[result.class_report_count++];
+    report.sector = sector;
+    report.name = ICSectorName(sector);
+    report.solver = options.semi_internal_solver;
+    const auto w = contribution[c].coupling.Span();
+    const auto norms = contribution[c].overlap.Span();
+    for (auto i = 0UZ; i < n; ++i) {
+      for (auto j = 0UZ; j < n; ++j) {
+        const auto ij = i * n + j;
+        const auto correction =
+            T{0.5} * (w[ij] + ArrayConjugate(w[j * n + i])) -
+            options.shift * norms[ij];
+        result.sector_heff[sec].Data()[ij] = correction;
+        coupling[ij] += w[ij];
+        overlap[ij] += norms[ij];
+        if (i == j) {
+          report.energy += std::real(correction) / as<double>(n);
+        }
+      }
+    }
+    result.sector_energies[sec] = report.energy;
+    result.semi_internal[c] = std::move(contribution[c]);
+  }
+}
 
 // Helper: build quadratic form v^H * M * v for a square [d, d] matrix M.
 template <LapackScalar T>
@@ -580,6 +891,100 @@ void NEVPT2BatchQuadFormsInto(std::span<const T> h_mat, std::span<const T> m,
   }
 }
 
+#if defined(AUTOQC_USE_HDF5)
+inline std::array<char, 32> NEVPT2BlockDatasetName(std::string_view prefix,
+                                                   std::size_t cls);
+
+template <LapackScalar T, ICClassSelection selection>
+void NEVPT2StreamActiveBlocks(
+    ScratchFile& file, IOPlan<T, 2>& io, Allocator allocator,
+    const ICMOIntegrals<T>& ints, const ICReference<T>& ref,
+    const NEVPT2Options& options, const NEVPT2MemoryPlan& plan,
+    const std::array<std::pmr::vector<ICExternalTuple>, ICClassCount<T>()>&
+        all_tuples,
+    std::span<const std::size_t> d_act, std::span<const bool> spilled,
+    std::span<Buffer<T>> res_metric, std::span<Buffer<T>> res_dyall,
+    std::span<Buffer<T>> res_source, NEVPT2ProfileReport& profile,
+    ExecutionContext* native_context, bool diagonal_only = false);
+
+// Local class matrices for SC/QD. The streamed Dyall data are diagonal
+// commutators; the row solve uses them directly with its own orbital gaps.
+template <LapackScalar T>
+class NEVPT2SCSpill {
+ public:
+  NEVPT2SCSpill(ExecutionContext& context, Allocator allocator,
+                std::string_view directory)
+      : scratch_(&context, allocator, directory),
+        io_(allocator, 64UZ << 10),
+        file_(
+            scratch_.Session().Open(scratch_.Session().Register("class_blocks"),
+                                    HdfFileMode::kCreateExclusive, 1,
+                                    {.chunk_bytes = 4096,
+                                     .metadata_bytes = 64UZ << 10,
+                                     .sieve_bytes = 4096})) {}
+
+  void Prepare(const ICMOIntegrals<T>& ints, const ICReference<T>& ref,
+               const NEVPT2Options& options, const NEVPT2MemoryPlan& plan,
+               ExecutionContext& context, Allocator allocator) {
+    constexpr auto kTotal = ICClassCount<T>();
+    constexpr auto kSelected = ICClassSelection::kWithoutSemiInternal;
+    constexpr auto kClasses = ICClassCount<T>(kSelected);
+    std::array<std::size_t, kTotal> dims{};
+    std::array<bool, kTotal> spilled{};
+    std::array<Buffer<T>, kTotal> metric, dyall, source;
+    PmrResource pmr(allocator);
+    const auto no_tuples = [&]<std::size_t... i>(std::index_sequence<i...>) {
+      return std::array{((void)i, std::pmr::vector<ICExternalTuple>(&pmr))...};
+    }(std::make_index_sequence<kTotal>{});
+    CollectivePhase(context, [&] {
+      for (auto c = 0UZ; c < kClasses; ++c) {
+        const auto d = ICClassActiveDim<T>(c, ref.n_active);
+        dims[c] = d;
+        if (d == 0) {
+          continue;
+        }
+        spilled[c] = true;
+        const auto md = ArrayMultiply(ref.n_states, d);
+        for (const bool op : {false, true}) {
+          const auto name = NEVPT2BlockDatasetName(op ? "dyall" : "metric", c);
+          const HdfDatasetSpec<2> spec{.shape = {md, op ? d : md},
+                                       .layout = HdfLayout::kContiguous};
+          (void)file_.Create<T, 2>(name.data(), spec);
+        }
+      }
+    });
+    NEVPT2StreamActiveBlocks<T, kSelected>(
+        file_, io_, allocator, ints, ref, options, plan, no_tuples, dims,
+        spilled, metric, dyall, source, profile_, &context, true);
+  }
+
+  void Read(bool dyall, std::size_t c, std::size_t d, std::size_t b,
+            std::size_t k, std::span<T> out) {
+    const auto name = NEVPT2BlockDatasetName(dyall ? "dyall" : "metric", c);
+    auto dataset = file_.Open<T, 2>(name.data());
+    dataset.ReadBlockInto({b * d, dyall ? 0UZ : k * d},
+                          NDArray<T, 2>(out, {d, d}), io_);
+  }
+
+  NEVPT2ProfileReport Finish() {
+    const auto stats = io_.Stats();
+    profile_.spill_bytes_read = as<std::size_t>(stats.read_bytes);
+    profile_.spill_bytes_written = as<std::size_t>(stats.written_bytes);
+    profile_.io_seconds = stats.io_seconds;
+    profile_.storage_used = NEVPT2Storage::kOutOfCore;
+    file_.Close();
+    scratch_.Session().Finish(true);
+    return profile_;
+  }
+
+ private:
+  ICIterationScratch scratch_;
+  IOPlan<T, 2> io_;
+  ScratchFile file_;
+  NEVPT2ProfileReport profile_{};
+};
+#endif
+
 // Evaluate SC-NEVPT2 or QD-SC-NEVPT2 (Van Vleck or Bloch) for both scalar and
 // spinor representations using the exact projected perturber representation
 //   |chi_eta^I> = sum_mu h_mu^I(eta) O_{eta, mu} |Psi_I>,
@@ -595,6 +1000,7 @@ NEVPT2Result<T> RunSCOrQDSCNEVPT2(const ICMOIntegrals<T>& ints_in,
   constexpr bool kSpinor = !std::same_as<T, double>;
   const auto resolved = options.Resolve();
   const bool is_ss = (resolved.variant == NEVPT2Variant::kSC);
+  NEVPT2RequireMPS(ref_in, options, context);
   const bool spatial_grouped =
       (options.sc_basis == SCContractionBasis::kSpatialGrouped);
   if constexpr (!kSpinor) {
@@ -605,14 +1011,9 @@ NEVPT2Result<T> RunSCOrQDSCNEVPT2(const ICMOIntegrals<T>& ints_in,
   }
 
   // Select single state for kSC or all states in ref_in for QD-SC.
-  std::optional<ICReference<T>> ss_ref_opt;
-  if (is_ss) {
-    ArrayRequire(options.state_index < ref_in.n_states,
-                 ArrayErrorCode::kBounds);
-    const std::array sel{options.state_index};
-    ss_ref_opt.emplace(ref_in.Subset(sel, ints_in, allocator, context));
-  }
-  const ICReference<T>& ref = is_ss ? *ss_ref_opt : ref_in;
+  const auto subset = NEVPT2ReferenceSubset(ints_in, ref_in, options, is_ss,
+                                            allocator, context);
+  const auto& ref = subset ? *subset : ref_in;
   ref.Validate(ints_in, /*require_eigenstates=*/true);
   const auto n_m = ref.n_states;
   const auto na = ints_in.dims.n_active;
@@ -623,25 +1024,76 @@ NEVPT2Result<T> RunSCOrQDSCNEVPT2(const ICMOIntegrals<T>& ints_in,
   // semicanonicalization! Compute ONCE for all states!
   const std::array<double, 0> no_eps{};
   const auto rdm_layout = NEVPT2ResolveRDMLayout<T>(options.rdm_layout, na);
-  ICPrepareFlags prep_flags;
-  prep_flags.need_metric = true;
-  prep_flags.need_dyall = true;
-  prep_flags.dyall_diagonal_only = true;
-  prep_flags.need_active_fock = false;
-  prep_flags.need_rhs = false;
-  prep_flags.max_rdm_rank = 4;
-  prep_flags.rdm_layout = rdm_layout;
-  prep_flags.use_symmetry_blocking = options.use_symmetry;
-  prep_flags.time_reversal = options.time_reversal;
-  const auto bundle =
-      ICPrepareBundle<T>(ints_in, ref, prep_flags, no_eps, no_eps, allocator,
-                         context, options.workspace_limit);
+  const auto prepare = [&]<ICClassSelection selection> {
+    ICPrepareFlags<selection> prep_flags;
+    prep_flags.need_dyall = true;
+    prep_flags.dyall_diagonal_only = true;
+    prep_flags.need_rhs = false;
+    prep_flags.rdm_layout = rdm_layout;
+    prep_flags.use_symmetry_blocking = options.use_symmetry;
+    prep_flags.time_reversal = options.time_reversal;
+    return ICPrepareBundle<T>(ints_in, ref, prep_flags, no_eps, no_eps,
+                              allocator, context, options.workspace_limit);
+  };
+  std::optional<ICPreparedBundle<T>> bundle;
+  auto response_workspace = options.workspace_limit;
+#if defined(AUTOQC_USE_HDF5)
+  std::optional<NEVPT2SCSpill<T>> disk;
+#endif
+  if (options.ClassSelection() == ICClassSelection::kAll) {
+    bundle.emplace(prepare.template operator()<ICClassSelection::kAll>());
+  } else {
+    constexpr auto selection = ICClassSelection::kWithoutSemiInternal;
+    response_workspace = std::min(response_workspace, context->MemoryLimit());
+    if (options.memory_budget_bytes) {
+      response_workspace =
+          std::min(response_workspace, options.memory_budget_bytes);
+    }
+    auto effective = options;
+    effective.memory_budget_bytes = response_workspace;
+    const auto plan = NEVPT2EstimatePlan<T>(ints_in.dims, n_m, 1, effective,
+                                            context, selection);
+    if (plan.selected_storage == NEVPT2Storage::kOutOfCore) {
+#if defined(AUTOQC_USE_HDF5)
+      context->Require(plan.fits_out_of_core && ScratchFilesystemAvailable(),
+                       ArrayErrorCode::kWorkspace);
+      CollectivePhase(context, [&] {
+        disk.emplace(*context, allocator, options.scratch_dir);
+      });
+      disk->Prepare(ints_in, ref, options, plan, *context, allocator);
+#else
+      throw ArrayError(ArrayErrorCode::kWorkspace);
+#endif
+    } else {
+      context->Require(plan.fits_in_core, ArrayErrorCode::kWorkspace);
+      bundle.emplace(prepare.template operator()<selection>());
+      response_workspace = NEVPT2NativeWorkspace(response_workspace, *bundle);
+    }
+  }
   double sc_semi_sec = 0.0;
   double sc_solve_sec = 0.0;
 
   // Extract diagonal-block S^{IJ} [d, d] and K^{II} [d, d] slices cleanly.
-  auto get_tile = [&](const Buffer<T>& big, std::size_t d, std::size_t b,
+  const auto dimension = [&](std::size_t c) {
+    return c < ICClassCount<T>(options.ClassSelection())
+               ? ICClassActiveDim<T>(c, na)
+               : 0UZ;
+  };
+  auto get_tile = [&](std::size_t c, bool dyall, std::size_t d, std::size_t b,
                       std::size_t k, std::span<T> dst) {
+#if defined(AUTOQC_USE_HDF5)
+    if (disk) {
+      CollectivePhase(context, [&] { disk->Read(dyall, c, d, b, k, dst); });
+      return;
+    }
+#endif
+    const auto& block = bundle->classes[c];
+    if (dyall) {
+      std::ranges::copy(block.dyall_diag.Span().subspan(b * d * d, d * d),
+                        dst.begin());
+      return;
+    }
+    const auto& big = block.metric;
     const auto md = n_m * d;
     for (std::size_t mu = 0; mu < d; ++mu) {
       const auto* src = big.Span().data() + (b * d + mu) * md + k * d;
@@ -675,6 +1127,7 @@ NEVPT2Result<T> RunSCOrQDSCNEVPT2(const ICMOIntegrals<T>& ints_in,
   std::ranges::fill(delta_heff.Span(), T{});
 
   PmrResource pmr(allocator);
+  NEVPT2MPSResults<T> semi_internal{};
   // Row-response / row-denominator convention (ORCA & socutils):
   //   W_{IJ} = <Psi_I^(1) | H | Psi_J> = -sum_eta C_eta^{IJ} / Delta_eta^I
   // where row I uses its own state-specific semicanonical I/E frame.
@@ -686,6 +1139,30 @@ NEVPT2Result<T> RunSCOrQDSCNEVPT2(const ICMOIntegrals<T>& ints_in,
     ICPrepareFockAndOrbitals(
         ints_row, NDArray<const T, 2>(rdm1_row.rdm1.Span(), {na, na}),
         options.semicanonicalize, allocator, eps_i, eps_e, context);
+    if (options.ClassSelection() != ICClassSelection::kAll) {
+      auto response = NEVPT2SolveSemiInternal(
+          ints_row, ref, eps_i.Span(), eps_e.Span(), options, context,
+          allocator, response_workspace,
+          is_ss ? std::nullopt : std::optional(row));
+      if (row == 0) {
+        semi_internal = std::move(response);
+      } else {
+        for (auto c = 0UZ; c < response.size(); ++c) {
+          const auto copy_row = [&](auto& target, const auto& values) {
+            std::copy_n(values.Data() + row * n_m, n_m,
+                        target.Data() + row * n_m);
+          };
+          copy_row(semi_internal[c].coupling, response[c].coupling);
+          copy_row(semi_internal[c].overlap, response[c].overlap);
+          copy_row(semi_internal[c].functional_defect,
+                   response[c].functional_defect);
+          semi_internal[c].columns.Data()[row] =
+              response[c].columns.Data()[row];
+          semi_internal[c].column_active_energies.Data()[row] =
+              response[c].column_active_energies.Data()[row];
+        }
+      }
+    }
     sc_semi_sec += t_row_semi.Elapsed().wall;
     const Timer<> t_row_solve;
 
@@ -714,8 +1191,7 @@ NEVPT2Result<T> RunSCOrQDSCNEVPT2(const ICMOIntegrals<T>& ints_in,
       }
 
       for (std::size_t sec = 0; sec < kICExternalSectorCount; ++sec) {
-        const auto& blk = bundle.classes[sec];
-        const auto d = blk.d_act;
+        const auto d = dimension(sec);
         if (d == 0) {
           continue;
         }
@@ -729,8 +1205,7 @@ NEVPT2Result<T> RunSCOrQDSCNEVPT2(const ICMOIntegrals<T>& ints_in,
         }
 
         auto k_ii = AllocateSolverBuffer<T>(allocator, d * d);
-        std::ranges::copy(blk.dyall_diag.Span().subspan(row * d * d, d * d),
-                          k_ii.Span().begin());
+        get_tile(sec, true, d, row, row, k_ii.Span());
         for (std::size_t a = 0; a < d; ++a) {
           for (std::size_t b = a; b < d; ++b) {
             const T v = T{0.5} * (k_ii.Span()[a * d + b] +
@@ -741,12 +1216,12 @@ NEVPT2Result<T> RunSCOrQDSCNEVPT2(const ICMOIntegrals<T>& ints_in,
         }
         auto s_tiles = AllocateSolverBuffer<T>(allocator, n_m * d * d);
         for (std::size_t col = 0; col < n_m; ++col) {
-          get_tile(blk.metric, d, row, col,
+          get_tile(sec, false, d, row, col,
                    s_tiles.Span().subspan(col * d * d, d * d));
         }
         auto s_diag_tiles = AllocateSolverBuffer<T>(allocator, n_m * d * d);
         for (std::size_t col = 0; col < n_m; ++col) {
-          get_tile(blk.metric, d, col, col,
+          get_tile(sec, false, d, col, col,
                    s_diag_tiles.Span().subspan(col * d * d, d * d));
         }
 
@@ -999,7 +1474,7 @@ NEVPT2Result<T> RunSCOrQDSCNEVPT2(const ICMOIntegrals<T>& ints_in,
       auto run_paired = [&](ICSector sec, ICScalarFamily f_plus,
                             std::optional<ICScalarFamily> f_minus) {
         const auto cp = as<std::size_t>(f_plus);
-        const auto dp = bundle.classes[cp].d_act;
+        const auto dp = dimension(cp);
         if (dp == 0) {
           return;
         }
@@ -1014,9 +1489,7 @@ NEVPT2Result<T> RunSCOrQDSCNEVPT2(const ICMOIntegrals<T>& ints_in,
         }
 
         auto kp = AllocateSolverBuffer<double>(allocator, dp * dp);
-        std::ranges::copy(bundle.classes[cp].dyall_diag.Span().subspan(
-                              row * dp * dp, dp * dp),
-                          kp.Span().begin());
+        get_tile(cp, true, dp, row, row, kp.Span());
         for (std::size_t a = 0; a < dp; ++a) {
           for (std::size_t b = a; b < dp; ++b) {
             const double v =
@@ -1028,9 +1501,9 @@ NEVPT2Result<T> RunSCOrQDSCNEVPT2(const ICMOIntegrals<T>& ints_in,
         auto sp_diag_tiles =
             AllocateSolverBuffer<double>(allocator, n_m * dp * dp);
         for (std::size_t col = 0; col < n_m; ++col) {
-          get_tile(bundle.classes[cp].metric, dp, row, col,
+          get_tile(cp, false, dp, row, col,
                    sp_tiles.Span().subspan(col * dp * dp, dp * dp));
-          get_tile(bundle.classes[cp].metric, dp, col, col,
+          get_tile(cp, false, dp, col, col,
                    sp_diag_tiles.Span().subspan(col * dp * dp, dp * dp));
         }
         auto hp_vec = AllocateSolverBuffer<double>(allocator, dp);
@@ -1040,12 +1513,10 @@ NEVPT2Result<T> RunSCOrQDSCNEVPT2(const ICMOIntegrals<T>& ints_in,
         Buffer<double> km, sm_tiles, sm_diag_tiles, hm_vec;
         if (f_minus.has_value()) {
           const auto cm = as<std::size_t>(*f_minus);
-          dm = bundle.classes[cm].d_act;
+          dm = dimension(cm);
           if (dm > 0) {
             km = AllocateSolverBuffer<double>(allocator, dm * dm);
-            std::ranges::copy(bundle.classes[cm].dyall_diag.Span().subspan(
-                                  row * dm * dm, dm * dm),
-                              km.Span().begin());
+            get_tile(cm, true, dm, row, row, km.Span());
             for (std::size_t a = 0; a < dm; ++a) {
               for (std::size_t b = a; b < dm; ++b) {
                 const double v =
@@ -1057,9 +1528,9 @@ NEVPT2Result<T> RunSCOrQDSCNEVPT2(const ICMOIntegrals<T>& ints_in,
             sm_diag_tiles =
                 AllocateSolverBuffer<double>(allocator, n_m * dm * dm);
             for (std::size_t col = 0; col < n_m; ++col) {
-              get_tile(bundle.classes[cm].metric, dm, row, col,
+              get_tile(cm, false, dm, row, col,
                        sm_tiles.Span().subspan(col * dm * dm, dm * dm));
-              get_tile(bundle.classes[cm].metric, dm, col, col,
+              get_tile(cm, false, dm, col, col,
                        sm_diag_tiles.Span().subspan(col * dm * dm, dm * dm));
             }
             hm_vec = AllocateSolverBuffer<double>(allocator, dm);
@@ -1277,6 +1748,19 @@ NEVPT2Result<T> RunSCOrQDSCNEVPT2(const ICMOIntegrals<T>& ints_in,
       sector_cauchy_excess[s] = context->Max(sector_cauchy_excess[s]);
     }
   }
+  if (options.ClassSelection() != ICClassSelection::kAll) {
+    for (auto c = 0UZ; c < semi_internal.size(); ++c) {
+      const auto s = as<std::size_t>(kNEVPT2MPSClasses[c]);
+      const auto correction = semi_internal[c].coupling.Span();
+      for (auto i = 0UZ; i < n_m; ++i) {
+        sector_e[s] += std::real(correction[i * (n_m + 1)]) / as<double>(n_m);
+      }
+      std::ranges::copy(correction, sector_delta_heff[s].Span().begin());
+      for (auto k = 0UZ; k < correction.size(); ++k) {
+        delta_heff.Data()[k] += correction[k];
+      }
+    }
+  }
   for (std::size_t i = 0; i < n_m * n_m; ++i) {
     heff.Span()[i] += delta_heff.Span()[i];
   }
@@ -1358,11 +1842,15 @@ NEVPT2Result<T> RunSCOrQDSCNEVPT2(const ICMOIntegrals<T>& ints_in,
         res.total_energies.Span()[i] - res.ref_energies.Span()[i];
   }
   res.sector_energies = sector_e;
+  res.semi_internal = std::move(semi_internal);
   res.class_report_count = kICExternalSectorCount;
   for (std::size_t s = 0; s < kICExternalSectorCount; ++s) {
     auto& cr = res.class_reports[s];
     cr.sector = as<ICSector>(s);
     cr.name = ICSectorName(cr.sector);
+    if (!ICIncludesSector(options.ClassSelection(), cr.sector)) {
+      cr.solver = options.semi_internal_solver;
+    }
     cr.energy = sector_e[s];
     cr.n_tuples = sector_tuples[s];
     cr.min_denominator = sector_has_den[s] ? sector_min_den[s] : 0.0;
@@ -1374,7 +1862,14 @@ NEVPT2Result<T> RunSCOrQDSCNEVPT2(const ICMOIntegrals<T>& ints_in,
   res.e_total = res.total_energies.Span()[0];
   res.e_corr = res.corr_energies.Span()[0];
   res.wall_seconds = timer.Elapsed().wall;
-  res.profile.AccumulatePrepare(bundle.profile);
+#if defined(AUTOQC_USE_HDF5)
+  if (disk) {
+    CollectivePhase(context, [&] { res.profile = disk->Finish(); });
+  }
+#endif
+  if (bundle) {
+    res.profile.AccumulatePrepare(bundle->profile);
+  }
   res.profile.semicanonical_seconds = sc_semi_sec;
   res.profile.solve_seconds = sc_solve_sec;
   res.profile.rdm_layout_used = rdm_layout;
@@ -1485,19 +1980,17 @@ std::pair<double, double> NEVPT2DiagonalizeActiveReference(
 // active-space bundle (allowing joint 6-root, true 4+2 grouped models, SS-SR vs
 // MS-MR, and eta=0 vs eta=0.2 sweeps to share a single 1..4-RDM preparation!).
 template <LapackScalar T>
-NEVPT2Result<T> SolveFICOrMSFICFromPrepared(const ICMOIntegrals<T>& ints,
-                                            const ICPreparedBundle<T>& bundle,
-                                            std::span<const double> eps_i,
-                                            std::span<const double> eps_e,
-                                            const NEVPT2Options& options,
-                                            Allocator allocator,
-                                            ExecutionContext* context) {
+NEVPT2Result<T> SolveFICOrMSFICFromPrepared(
+    const ICMOIntegrals<T>& ints, const ICPreparedBundle<T>& bundle,
+    std::span<const double> eps_i, std::span<const double> eps_e,
+    const NEVPT2Options& options, Allocator allocator,
+    ExecutionContext* context, NEVPT2MPSResults<T> semi_internal = {}) {
   const Timer<> timer;
   options.Validate();
   const auto resolved = options.Resolve();
   ArrayRequire(resolved.contraction == NEVPT2Contraction::kFIC,
                ArrayErrorCode::kLayout);
-  constexpr std::size_t kClasses = ICClassCount<T>();
+  const auto n_classes = ICClassCount<T>(bundle.class_selection);
   const bool is_ss = (resolved.variant == NEVPT2Variant::kFIC);
   const bool is_msmr = (resolved.variant == NEVPT2Variant::kMSFICMSMR) || is_ss;
   const auto n_m = bundle.n_model;
@@ -1540,12 +2033,12 @@ NEVPT2Result<T> SolveFICOrMSFICFromPrepared(const ICMOIntegrals<T>& ints,
     res.sector_heff[s] = AllocateSolverBuffer<T>(allocator, n_m * n_m);
     std::ranges::fill(res.sector_heff[s].Span(), T{});
   }
-  res.class_report_count = kClasses;
+  res.class_report_count = n_classes;
   PmrResource pmr(allocator);
 
   const NDArray<const T, 2> r_view(r_rot.Span(), {n_m, n_m});
 
-  for (std::size_t c = 0; c < kClasses; ++c) {
+  for (std::size_t c = 0; c < n_classes; ++c) {
     const auto& blk = bundle.classes[c];
     const auto d = blk.d_act;
     const auto md = blk.TotalActDim();
@@ -2308,6 +2801,8 @@ NEVPT2Result<T> SolveFICOrMSFICFromPrepared(const ICMOIntegrals<T>& ints,
     res.sector_energies[sec_id] += cls_e;
   }
 
+  NEVPT2AccumulateSemiInternal<T>(res, std::move(semi_internal), options,
+                                  y_total.Span(), n_total.Span());
   NEVPT2FinalizeFIC<T>(res, bundle.h_ref.Span(), y_total.Span(), n_total.Span(),
                        options, allocator);
   res.wall_seconds = timer.Elapsed().wall;
@@ -2465,7 +2960,7 @@ void NEVPT2RestoreActiveBlocks(
 }
 
 // Stream one RDM pair and its Wick outputs at a time.
-template <LapackScalar T>
+template <LapackScalar T, ICClassSelection selection>
 void NEVPT2StreamActiveBlocks(
     ScratchFile& file, IOPlan<T, 2>& io, Allocator allocator,
     const ICMOIntegrals<T>& ints, const ICReference<T>& ref,
@@ -2475,23 +2970,26 @@ void NEVPT2StreamActiveBlocks(
     std::span<const std::size_t> d_act, std::span<const bool> spilled,
     std::span<Buffer<T>> res_metric, std::span<Buffer<T>> res_dyall,
     std::span<Buffer<T>> res_source, NEVPT2ProfileReport& profile,
-    ExecutionContext* native_context) {
+    ExecutionContext* native_context, bool diagonal_only) {
   constexpr bool kSpinor = !std::same_as<T, double>;
-  constexpr auto kClasses = ICClassCount<T>();
+  constexpr auto kClasses = ICClassCount<T>(selection);
   constexpr auto kChannels = ICChannelCount<T>();
   const auto n_m = ref.n_states;
   const auto na = ints.dims.n_active;
   PmrResource pmr(allocator);
-  using MetricData = std::conditional_t<kSpinor, ICSpinorActiveMetricData,
-                                        ICScalarActiveMetricData>;
-  using MetricMeta = std::conditional_t<kSpinor, ICSpinorActiveMetricMeta,
-                                        ICScalarActiveMetricMeta>;
-  using DyallData = std::conditional_t<kSpinor, ICSpinorActiveDyallData,
-                                       ICScalarActiveDyallData>;
-  using DyallMeta = std::conditional_t<kSpinor, ICSpinorActiveDyallMeta,
-                                       ICScalarActiveDyallMeta>;
-  using RHSData = std::conditional_t<kSpinor, ICSpinorRHSData, ICScalarRHSData>;
-  using RHSMeta = std::conditional_t<kSpinor, ICSpinorRHSMeta, ICScalarRHSMeta>;
+  using Programs = ICActivePrograms<T, selection>;
+  using MetricData = typename Programs::MetricData;
+  using MetricMeta = typename Programs::MetricMeta;
+  using DyallData = typename Programs::DyallData;
+  using DyallMeta = typename Programs::DyallMeta;
+  using RHSData = typename Programs::RHSData;
+  using RHSMeta = typename Programs::RHSMeta;
+  constexpr auto kRank = DyallMeta::kMaxRDMRank;
+  static_assert(kRank >= MetricMeta::kMaxRDMRank &&
+                kRank >= RHSMeta::kMaxRDMRank);
+  ArrayRequire(plan.class_selection == selection &&
+                   plan.max_rdm_rank == kRank && kRank <= ref.rdm_rank_limit,
+               ArrayErrorCode::kLayout);
 
   auto write_tile = [&](std::size_t c, bool is_dyall, std::size_t bi,
                         std::size_t kj, NDArray<const T, 2> tile,
@@ -2513,7 +3011,7 @@ void NEVPT2StreamActiveBlocks(
     }
     const auto nm = NEVPT2BlockDatasetName(is_dyall ? "dyall" : "metric", c);
     auto ds = file.Open<T, 2>(nm.data());
-    ds.WriteBlock({bi * d, kj * d}, tile, io);
+    ds.WriteBlock({bi * d, diagonal_only && is_dyall ? 0UZ : kj * d}, tile, io);
     if (write_adj && bi != kj) {
       auto adj = AllocateSolverBuffer<T>(allocator, d * d);
       for (std::size_t mu = 0; mu < d; ++mu) {
@@ -2694,12 +3192,12 @@ void NEVPT2StreamActiveBlocks(
             metric_runner, kMetricCanon, emit_tr_metric,
             profile.wick_metric_seconds);
       }
-      if (do_dyall) {
+      if (do_dyall && (!diagonal_only || b == k)) {
         assemble_matrices.template operator()<true, DyallMeta>(
             dyall_runner, kDyallCanon, emit_tr_dyall,
             profile.wick_dyall_seconds);
       }
-      if (do_rhs) {
+      if (do_rhs && !diagonal_only) {
         const Timer<> t_prog;
         rhs_runner.Run(
             ints, rdm, {}, allocator, ooc_ws_limit,
@@ -2747,9 +3245,9 @@ void NEVPT2StreamActiveBlocks(
                          : 0;
       const auto rdm =
           native_context
-              ? ref.CollectRDM(b, k, 4, allocator, *native_context,
+              ? ref.CollectRDM(b, k, kRank, allocator, *native_context,
                                plan.rdm_layout, owner)
-              : ref.ComputeRDM(b, k, 4, allocator, nullptr, plan.rdm_layout,
+              : ref.ComputeRDM(b, k, kRank, allocator, nullptr, plan.rdm_layout,
                                ooc_sym_ptr, ooc_active_ir);
       CollectivePhase(native_context, [&] {
         if (native_context && native_context->Rank() != owner) {
@@ -2813,7 +3311,7 @@ void NEVPT2StreamActiveBlocks(
                   rdm, ref.active_kramers_partners.Span(),
                   ref.active_kramers_phases.Span(),
                   ooc_tr_audit.state_phase.Data()[b],
-                  ooc_tr_audit.state_phase.Data()[k], 4, allocator);
+                  ooc_tr_audit.state_phase.Data()[k], kRank, allocator);
               profile.rdm_adjoint_seconds += t_tr.Elapsed().wall;
               run_pair(pb, pk, rdm_tr, false, true, true, true);
               if (pb != pk) {
@@ -2846,7 +3344,12 @@ void NEVPT2StreamActiveBlocks(
         const auto name = NEVPT2BlockDatasetName(section, c);
         for (std::size_t b = 0; b < n_m; ++b) {
           for (std::size_t k = 0; k < n_m; ++k) {
-            const std::array offset{b * d, k * d};
+            const bool diagonal =
+                diagonal_only && std::string_view(section) == "dyall";
+            if (diagonal && b != k) {
+              continue;
+            }
+            const std::array offset{b * d, diagonal ? 0UZ : k * d};
             native_context->Sum(slab.Span(), [&] {
               auto data = file.Open<T, 2>(name.data());
               data.ReadBlockInto(offset, tile, io);
@@ -2875,9 +3378,11 @@ NEVPT2Result<T> RunFICOrMSFICNEVPT2OutOfCore(
     const ICMOIntegrals<T>& ints, const ICReference<T>& ref,
     std::span<const double> eps_i, std::span<const double> eps_e,
     const NEVPT2Options& options, const NEVPT2MemoryPlan& plan,
-    Allocator allocator, ExecutionContext* context) {
+    Allocator allocator, ExecutionContext* context,
+    NEVPT2MPSResults<T> semi_internal = {}) {
   const Timer<> timer;
   constexpr std::size_t kClasses = ICClassCount<T>();
+  const auto n_classes = ICClassCount<T>(plan.class_selection);
   const auto resolved = options.Resolve();
   const bool is_ss = (resolved.variant == NEVPT2Variant::kFIC);
   const bool is_msmr = (resolved.variant == NEVPT2Variant::kMSFICMSMR) || is_ss;
@@ -2903,10 +3408,14 @@ NEVPT2Result<T> RunFICOrMSFICNEVPT2OutOfCore(
   bool scratch_prepared = false;
   auto run_ooc_body = [&](ExecutionContext& local_ctx) {
     PmrResource pmr(allocator);
+    const auto tuples_for = [&](std::size_t c) {
+      return c < n_classes ? ICEnumerateExternalTuples<T>(c, ints.dims, eps_i,
+                                                          eps_e, &pmr)
+                           : std::pmr::vector<ICExternalTuple>(&pmr);
+    };
     const auto all_tuples =
         [&]<std::size_t... classes>(std::index_sequence<classes...>) {
-          return std::array{ICEnumerateExternalTuples<T>(
-              classes, ints.dims, eps_i, eps_e, &pmr)...};
+          return std::array{tuples_for(classes)...};
         }(std::make_index_sequence<kClasses>{});
 
     auto active_h_ref = AllocateSolverBuffer<T>(allocator, n_m * n_m);
@@ -2929,7 +3438,7 @@ NEVPT2Result<T> RunFICOrMSFICNEVPT2OutOfCore(
     std::array<Buffer<T>, kClasses> res_source;
     std::size_t max_d = 1;
     std::size_t max_md = 1;
-    for (std::size_t c = 0; c < kClasses; ++c) {
+    for (std::size_t c = 0; c < n_classes; ++c) {
       d_act[c] = ICClassActiveDim<T>(c, na);
       n_tuples[c] = all_tuples[c].size();
       const auto md = n_m * d_act[c];
@@ -2978,7 +3487,7 @@ NEVPT2Result<T> RunFICOrMSFICNEVPT2OutOfCore(
     {
       auto file =
           scratch.Open(fid, HdfFileMode::kCreateExclusive, 1, h5_limits);
-      for (std::size_t c = 0; c < kClasses; ++c) {
+      for (std::size_t c = 0; c < n_classes; ++c) {
         if (!spilled[c]) {
           continue;
         }
@@ -2996,10 +3505,17 @@ NEVPT2Result<T> RunFICOrMSFICNEVPT2OutOfCore(
         scratch_prepared = true;
         native_context->Require(true);
       }
-      NEVPT2StreamActiveBlocks<T>(file, io, allocator, ints, ref, options, plan,
-                                  all_tuples, d_act, spilled, res_metric,
-                                  res_dyall, res_source, res.profile,
-                                  native_context);
+      const auto stream = [&]<ICClassSelection selection> {
+        NEVPT2StreamActiveBlocks<T, selection>(
+            file, io, allocator, ints, ref, options, plan, all_tuples, d_act,
+            spilled, res_metric, res_dyall, res_source, res.profile,
+            native_context);
+      };
+      if (plan.class_selection == ICClassSelection::kAll) {
+        stream.template operator()<ICClassSelection::kAll>();
+      } else {
+        stream.template operator()<ICClassSelection::kWithoutSemiInternal>();
+      }
 
       NEVPT2RestoreActiveBlocks<T>(
           file, io, allocator, n_m, active_h_ref.Span(), d_act, spilled,
@@ -3036,14 +3552,14 @@ NEVPT2Result<T> RunFICOrMSFICNEVPT2OutOfCore(
         res.sector_heff[s] = AllocateSolverBuffer<T>(allocator, n_m * n_m);
         std::ranges::fill(res.sector_heff[s].Span(), T{});
       }
-      res.class_report_count = kClasses;
+      res.class_report_count = n_classes;
       const NDArray<const T, 2> r_view(r_rot.Span(), {n_m, n_m});
       const bool sym_ready =
           options.use_symmetry && ref.has_state_symmetry &&
           ref.state_irreps.Size() == n_m && ints.symmetry.IsNontrivial() &&
           ints.symmetry.mo_irreps.Size() == ints.dims.Total();
 
-      for (std::size_t c = 0; c < kClasses; ++c) {
+      for (std::size_t c = 0; c < n_classes; ++c) {
         const auto d = d_act[c];
         const auto md = n_m * d;
         const auto& tuples = all_tuples[c];
@@ -3724,6 +4240,8 @@ NEVPT2Result<T> RunFICOrMSFICNEVPT2OutOfCore(
         res.sector_energies[sec_id] += cls_e;
       }
 
+      NEVPT2AccumulateSemiInternal<T>(res, std::move(semi_internal), options,
+                                      y_total.Span(), n_total.Span());
       NEVPT2FinalizeFIC<T>(res, ref.h_ref.Span(), y_total.Span(),
                            n_total.Span(), options, allocator);
     }  // ScratchFile closes cleanly before scratch.Finish(true)!
@@ -3793,15 +4311,11 @@ NEVPT2Result<T> RunFICOrMSFICNEVPT2(
   const Timer<> timer;
   const auto resolved = options.Resolve();
   const bool is_ss = (resolved.variant == NEVPT2Variant::kFIC);
+  NEVPT2RequireMPS(ref_in, options, context);
 
-  std::optional<ICReference<T>> ss_ref_opt;
-  if (is_ss) {
-    ArrayRequire(options.state_index < ref_in.n_states,
-                 ArrayErrorCode::kBounds);
-    const std::array sel{options.state_index};
-    ss_ref_opt.emplace(ref_in.Subset(sel, ints_in, allocator, context));
-  }
-  const ICReference<T>& ref = is_ss ? *ss_ref_opt : ref_in;
+  const auto subset = NEVPT2ReferenceSubset(ints_in, ref_in, options, is_ss,
+                                            allocator, context);
+  const auto& ref = subset ? *subset : ref_in;
   ref.Validate(ints_in, /*require_eigenstates=*/false);
   const auto n_m = ref.n_states;
   const auto na = ints_in.dims.n_active;
@@ -3829,52 +4343,64 @@ NEVPT2Result<T> RunFICOrMSFICNEVPT2(
                        ? std::max<std::size_t>(1, ints.symmetry.irrep_count / 2)
                        : as<std::size_t>(ints.symmetry.irrep_count);
   }
-  const auto plan =
-      NEVPT2EstimatePlan<T>(ints.dims, n_m, n_sym_blocks, options, context);
+  const auto plan = NEVPT2EstimatePlan<T>(ints.dims, n_m, n_sym_blocks, options,
+                                          context, options.ClassSelection());
   if (plan.selected_storage == NEVPT2Storage::kInCore) {
     ArrayRequire(plan.fits_in_core, ArrayErrorCode::kWorkspace);
   } else {
     ArrayRequire(HdfStorageAvailable() && ScratchFilesystemAvailable() &&
                      plan.fits_out_of_core,
                  ArrayErrorCode::kWorkspace);
+  }
+  auto semi_internal = NEVPT2SolveSemiInternal(
+      ints, ref, eps_i.Span(), eps_e.Span(), options, context, allocator,
+      std::min(options.workspace_limit, plan.effective_budget_bytes));
 #if defined(AUTOQC_USE_HDF5)
-    auto res =
-        RunFICOrMSFICNEVPT2OutOfCore<T>(ints, ref, eps_i.Span(), eps_e.Span(),
-                                        options, plan, allocator, context);
+  if (plan.selected_storage == NEVPT2Storage::kOutOfCore) {
+    auto res = RunFICOrMSFICNEVPT2OutOfCore<T>(
+        ints, ref, eps_i.Span(), eps_e.Span(), options, plan, allocator,
+        context, std::move(semi_internal));
     res.profile.semicanonical_seconds = semi_sec;
     res.wall_seconds = timer.Elapsed().wall;
     return res;
+  }
 #endif
-  }
 
-  ICPrepareFlags prep_flags;
-  prep_flags.need_metric = true;
-  prep_flags.need_dyall = true;
-  prep_flags.need_active_fock = false;
-  prep_flags.need_rhs = true;
-  prep_flags.max_rdm_rank = plan.max_rdm_rank;
-  prep_flags.rdm_layout = plan.rdm_layout;
-  prep_flags.max_pair_workers = options.max_pair_workers;
-  prep_flags.use_symmetry_blocking = options.use_symmetry;
-  prep_flags.time_reversal = options.time_reversal;
-  if (plan.effective_budget_bytes < (1UZ << 40)) {
-    const std::size_t usable = (plan.effective_budget_bytes * 85) / 100;
-    const std::size_t avail = (usable > plan.resident_bundle_bytes)
-                                  ? (usable - plan.resident_bundle_bytes)
-                                  : 0UZ;
-    prep_flags.pair_parallel_budget_bytes = avail;
-    prep_flags.operand_cache_bytes =
-        options.operand_cache_bytes > 0
-            ? options.operand_cache_bytes
-            : std::min<std::size_t>(256UZ * 1024 * 1024, avail / 4);
-  } else {
-    prep_flags.operand_cache_bytes = options.operand_cache_bytes;
-  }
+  const auto prepare = [&]<ICClassSelection selection> {
+    ICPrepareFlags<selection> prep_flags;
+    prep_flags.need_metric = true;
+    prep_flags.need_dyall = true;
+    prep_flags.need_active_fock = false;
+    prep_flags.need_rhs = true;
+    prep_flags.max_rdm_rank = plan.max_rdm_rank;
+    prep_flags.rdm_layout = plan.rdm_layout;
+    prep_flags.max_pair_workers = options.max_pair_workers;
+    prep_flags.use_symmetry_blocking = options.use_symmetry;
+    prep_flags.time_reversal = options.time_reversal;
+    if (plan.effective_budget_bytes < (1UZ << 40)) {
+      const std::size_t usable = (plan.effective_budget_bytes * 85) / 100;
+      const std::size_t avail = (usable > plan.resident_bundle_bytes)
+                                    ? (usable - plan.resident_bundle_bytes)
+                                    : 0UZ;
+      prep_flags.pair_parallel_budget_bytes = avail;
+      prep_flags.operand_cache_bytes =
+          options.operand_cache_bytes > 0
+              ? options.operand_cache_bytes
+              : std::min<std::size_t>(256UZ * 1024 * 1024, avail / 4);
+    } else {
+      prep_flags.operand_cache_bytes = options.operand_cache_bytes;
+    }
+    return ICPrepareBundle<T>(ints, ref, prep_flags, eps_i.Span(), eps_e.Span(),
+                              allocator, context, options.workspace_limit);
+  };
   const auto bundle =
-      ICPrepareBundle<T>(ints, ref, prep_flags, eps_i.Span(), eps_e.Span(),
-                         allocator, context, options.workspace_limit);
-  auto res = SolveFICOrMSFICFromPrepared<T>(
-      ints, bundle, eps_i.Span(), eps_e.Span(), options, allocator, context);
+      plan.class_selection == ICClassSelection::kAll
+          ? prepare.template operator()<ICClassSelection::kAll>()
+          : prepare
+                .template operator()<ICClassSelection::kWithoutSemiInternal>();
+  auto res = SolveFICOrMSFICFromPrepared<T>(ints, bundle, eps_i.Span(),
+                                            eps_e.Span(), options, allocator,
+                                            context, std::move(semi_internal));
   res.profile.AccumulatePrepare(bundle.profile);
   res.profile.semicanonical_seconds = semi_sec;
   res.profile.rdm_layout_used = plan.rdm_layout;
@@ -3893,6 +4419,11 @@ NEVPT2Result<T> RunNEVPT2(
     std::optional<NDArray<const T, 2>> external_sa_rdm1 = std::nullopt) {
   options.Validate();
   const auto resolved = options.Resolve();
+  NEVPT2RequireMPS(ref, options, context);
+  const auto requests_before =
+      options.ClassSelection() == ICClassSelection::kAll
+          ? 0UZ
+          : ref.source->Profile().native_rank_requests[4];
   auto result = [&]() -> NEVPT2Result<T> {
     switch (resolved.variant) {
       case NEVPT2Variant::kSC:
@@ -3909,6 +4440,11 @@ NEVPT2Result<T> RunNEVPT2(
   }();
   if (ref.source) {
     result.profile.native_rdm = ref.source->Profile();
+    if (options.ClassSelection() != ICClassSelection::kAll) {
+      result.native_rank4_requests =
+          result.profile.native_rdm.native_rank_requests[4] - requests_before;
+      ArrayRequire(result.native_rank4_requests == 0, ArrayErrorCode::kBackend);
+    }
   }
   return result;
 }
@@ -3930,13 +4466,104 @@ class NEVPT2Prepared {
   NEVPT2Result<T> Run(ExecutionContext& context,
                       const NEVPT2Options& options = {},
                       std::span<const std::size_t> model_subset = {}) const {
+    const Timer<> timer;
     options.Validate();
     const auto resolved = options.Resolve();
-    // Prepared SA bundle is strictly for FIC / MS-FIC (never common-Fock QD!).
-    ArrayRequire(resolved.contraction == NEVPT2Contraction::kFIC &&
-                     options.extra_frozen == extra_frozen_ &&
-                     options.semicanonicalize == semicanonicalize_,
-                 ArrayErrorCode::kLayout);
+    ArrayRequire(
+        (mps_reference_ ? resolved.method == prepared_method_ &&
+                              resolved.contraction == prepared_contraction_
+                        : resolved.contraction == NEVPT2Contraction::kFIC) &&
+            options.extra_frozen == extra_frozen_ &&
+            options.semicanonicalize == semicanonicalize_ &&
+            options.semi_internal_solver == semi_internal_solver_,
+        ArrayErrorCode::kLayout);
+    if (mps_reference_) {
+      ArrayRequire(
+          resolved.method != NEVPT2Method::kSS ||
+              (model_subset.empty() && options.state_index == state_index_),
+          ArrayErrorCode::kLayout);
+      const auto& full_ref = *mps_reference_;
+      NEVPT2RequireMPS(full_ref, options, &context);
+      using Reservation = decltype(resource_owner_->ReserveExternalBytes(0));
+      std::optional<Reservation> reservation;
+      context.Validate([&] {
+        reservation.emplace(
+            resource_owner_->ReserveExternalBytes(native_reservation_bytes_));
+      });
+      const auto before = full_ref.source->Profile().native_rank_requests[4];
+      auto usable = std::min(workspace_limit_, options.workspace_limit);
+      if (options.memory_budget_bytes > 0) {
+        usable = std::min(usable, options.memory_budget_bytes);
+      }
+      std::optional<ICReference<T>> sub_ref;
+      if (!model_subset.empty()) {
+        sub_ref.emplace(
+            full_ref.Subset(model_subset, ints_, allocator_, &context));
+      }
+      const auto& ref = sub_ref ? *sub_ref : full_ref;
+      if (resolved.contraction == NEVPT2Contraction::kSC) {
+        auto effective = options;
+        effective.workspace_limit = usable;
+        effective.memory_budget_bytes = usable;
+        auto result = RunNEVPT2<T>(ints_, ref, effective, allocator_, &context);
+        result.resource_owner = resource_owner_;
+        result.wall_seconds = timer.Elapsed().wall;
+        return result;
+      }
+      auto effective = options;
+      effective.memory_budget_bytes = usable;
+      effective.workspace_limit = usable;
+      auto plan = NEVPT2EstimatePlan<T>(ints_.dims, ref.n_states, 1, effective,
+                                        &context, options.ClassSelection());
+      const bool use_disk = !bundle_.n_model ||
+                            plan.selected_storage == NEVPT2Storage::kOutOfCore;
+      const auto response_workspace =
+          bundle_.n_model ? NEVPT2NativeWorkspace(usable, bundle_) : usable;
+      if (use_disk && bundle_.n_model) {
+        // A Run that switches storage still owns the prepared resident bundle.
+        effective.memory_budget_bytes = response_workspace;
+        effective.workspace_limit = response_workspace;
+        plan = NEVPT2EstimatePlan<T>(ints_.dims, ref.n_states, 1, effective,
+                                     &context, options.ClassSelection());
+      }
+      context.Require(use_disk ? options.storage != NEVPT2Storage::kInCore &&
+                                     plan.fits_out_of_core &&
+                                     HdfStorageAvailable() &&
+                                     ScratchFilesystemAvailable()
+                               : plan.fits_in_core,
+                      ArrayErrorCode::kWorkspace);
+      auto correction = NEVPT2SolveSemiInternal(
+          ints_, ref, eps_i_.Span(), eps_e_.Span(), effective, &context,
+          allocator_, response_workspace);
+      auto result = [&] {
+#if defined(AUTOQC_USE_HDF5)
+        if (use_disk) {
+          auto disk_plan = plan;
+          disk_plan.spill_threshold_bytes = 0;
+          return RunFICOrMSFICNEVPT2OutOfCore<T>(
+              ints_, ref, eps_i_.Span(), eps_e_.Span(), effective, disk_plan,
+              allocator_, &context, std::move(correction));
+        }
+#endif
+        std::optional<ICPreparedBundle<T>> subset;
+        if (!model_subset.empty()) {
+          subset.emplace(
+              ICSubsetPreparedBundle<T>(bundle_, model_subset, allocator_));
+        }
+        auto resident = SolveFICOrMSFICFromPrepared<T>(
+            ints_, subset ? *subset : bundle_, eps_i_.Span(), eps_e_.Span(),
+            effective, allocator_, &context, std::move(correction));
+        resident.profile.AccumulatePrepare(bundle_.profile);
+        return resident;
+      }();
+      result.profile.native_rdm = ref.source->Profile();
+      result.native_rank4_requests =
+          result.profile.native_rdm.native_rank_requests[4] - before;
+      ArrayRequire(result.native_rank4_requests == 0, ArrayErrorCode::kBackend);
+      result.resource_owner = resource_owner_;
+      result.wall_seconds = timer.Elapsed().wall;
+      return result;
+    }
     // For single-state FIC, reusing a multi-state SA bundle is valid only if
     // the ensemble has 1 state (otherwise SS-FIC requires its state-specific
     // 1-RDM Fock, not the SA Fock!).
@@ -3961,7 +4588,7 @@ class NEVPT2Prepared {
   }
 
   std::size_t ModelCount() const noexcept {
-    return bundle_.n_model;
+    return mps_reference_ ? mps_reference_->n_states : bundle_.n_model;
   }
   double PreparationSeconds() const noexcept {
     return prep_seconds_;
@@ -3980,7 +4607,15 @@ class NEVPT2Prepared {
   Buffer<double> eps_i_;
   Buffer<double> eps_e_;
   ICPreparedBundle<T> bundle_{};
+  std::optional<ICReference<T>> mps_reference_;
   ICNativeRDMProfile native_rdm_{};
+  NEVPT2SemiInternalSolver semi_internal_solver_ =
+      NEVPT2SemiInternalSolver::kInternalContraction;
+  NEVPT2Method prepared_method_ = NEVPT2Method::kSS;
+  NEVPT2Contraction prepared_contraction_ = NEVPT2Contraction::kFIC;
+  std::size_t state_index_ = 0;
+  std::size_t native_reservation_bytes_ = 0;
+  std::size_t workspace_limit_ = 0;
   std::size_t extra_frozen_ = 0;
   bool semicanonicalize_ = true;
   double prep_seconds_ = 0.0;
@@ -4002,8 +4637,12 @@ class NEVPT2 {
     const Timer<> timer;
     options.Validate();
     const auto resolved = options.Resolve();
-    ArrayRequire(resolved.contraction == NEVPT2Contraction::kFIC,
+    const bool hybrid = options.ClassSelection() != ICClassSelection::kAll;
+    ArrayRequire(hybrid || resolved.contraction == NEVPT2Contraction::kFIC,
                  ArrayErrorCode::kLayout);
+    ArrayRequire(!hybrid || (reference_.factory &&
+                             NEVPT2HasMPSBackend(options.semi_internal_solver)),
+                 ArrayErrorCode::kBackend);
     const auto native_reservation = reference_.ReserveNative(context);
     const auto allocator = mcscf_.reference.Molecule().GetAllocator();
     const auto partition =
@@ -4012,41 +4651,90 @@ class NEVPT2 {
         context, hf_, mcscf_, partition, ICIntegralDemand::kNEVPT2, allocator,
         options.integral_backend);
     const auto& mol = mcscf_.reference.Molecule();
-    const auto available = std::min(
+    auto available = std::min(
         {mol.MaxMemoryBytes(), context.MemoryLimit(), options.workspace_limit});
+    if (hybrid) {
+      if (options.memory_budget_bytes) {
+        available = std::min(available, options.memory_budget_bytes);
+      }
+      context.Require(mcscf_.native_reservation_bytes < available,
+                      ArrayErrorCode::kWorkspace);
+      available -= mcscf_.native_reservation_bytes;
+    }
     const auto cache =
         reference_.factory ? std::min(available / 32, 32UZ << 20) : 0UZ;
-    const auto full_ref =
+    auto full_ref =
         reference_.Prepare(ints, allocator, context,
                            {cache, options.storage == NEVPT2Storage::kOutOfCore,
-                            options.scratch_dir});
-    full_ref.Validate(ints, /*require_eigenstates=*/false);
-    const NDArray<const T, 2> sa_rdm1(full_ref.sa_rdm1.Span(),
-                                      {full_ref.n_active, full_ref.n_active});
+                            options.scratch_dir, hybrid ? 3UZ : 4UZ});
+    NEVPT2RequireMPS(full_ref, options, &context);
+    const bool fic = resolved.contraction == NEVPT2Contraction::kFIC;
+    const bool ss_fic = hybrid && fic && resolved.method == NEVPT2Method::kSS;
+    if (ss_fic) {
+      const std::array sel{options.state_index};
+      full_ref = full_ref.Subset(sel, ints, allocator, &context);
+    }
+    full_ref.Validate(ints, resolved.method == NEVPT2Method::kQD);
+    const auto rdm = ss_fic ? full_ref.ComputeRDM(0, 0, 1, allocator, &context)
+                            : ICReferenceRDM<T>{};
+    const NDArray<const T, 2> sa_rdm1(
+        ss_fic ? rdm.rdm1.Span() : full_ref.sa_rdm1.Span(),
+        {full_ref.n_active, full_ref.n_active});
     Buffer<double> eps_i, eps_e;
-    ICPrepareFockAndOrbitals(ints, sa_rdm1, options.semicanonicalize, allocator,
-                             eps_i, eps_e, &context);
-    ICPrepareFlags flags;
-    flags.need_metric = true;
-    flags.need_dyall = true;
-    flags.need_active_fock = false;
-    flags.need_rhs = true;
-    flags.max_rdm_rank = 4;
-    flags.use_symmetry_blocking = options.use_symmetry;
-    flags.time_reversal = options.time_reversal;
-    auto bundle = ICPrepareBundle<T>(ints, full_ref, flags, eps_i.Span(),
-                                     eps_e.Span(), allocator, &context,
-                                     options.workspace_limit - cache);
+    if (fic) {
+      ICPrepareFockAndOrbitals(ints, sa_rdm1, options.semicanonicalize,
+                               allocator, eps_i, eps_e, &context);
+    }
     NEVPT2Prepared<T> out(allocator);
+    const auto prepare = [&]<ICClassSelection selection> {
+      ICPrepareFlags<selection> flags;
+      flags.need_dyall = true;
+      flags.use_symmetry_blocking = options.use_symmetry;
+      flags.time_reversal = options.time_reversal;
+      if (hybrid) {
+        flags.rdm_layout =
+            NEVPT2ResolveRDMLayout<T>(options.rdm_layout, full_ref.n_active);
+      }
+      return ICPrepareBundle<T>(
+          ints, full_ref, flags, eps_i.Span(), eps_e.Span(), allocator,
+          &context,
+          hybrid ? available - cache : options.workspace_limit - cache);
+    };
+    if (hybrid) {
+      auto effective = options;
+      effective.memory_budget_bytes = available - cache;
+      const auto plan =
+          NEVPT2EstimatePlan<T>(ints.dims, full_ref.n_states, 1, effective,
+                                &context, options.ClassSelection());
+      if (fic && plan.selected_storage == NEVPT2Storage::kOutOfCore) {
+        ArrayRequire(HdfStorageAvailable() && ScratchFilesystemAvailable() &&
+                         plan.fits_out_of_core,
+                     ArrayErrorCode::kWorkspace);
+      } else if (fic) {
+        ArrayRequire(plan.fits_in_core, ArrayErrorCode::kWorkspace);
+        out.bundle_ =
+            prepare
+                .template operator()<ICClassSelection::kWithoutSemiInternal>();
+      }
+      out.native_rdm_ = full_ref.source->Profile();
+      out.mps_reference_.emplace(std::move(full_ref));
+    } else {
+      out.bundle_ = prepare.template operator()<ICClassSelection::kAll>();
+    }
     out.resource_owner_ = mcscf_.reference.Molecule().ResourceOwner();
     out.ints_ = std::move(ints);
     out.eps_i_ = std::move(eps_i);
     out.eps_e_ = std::move(eps_e);
-    out.bundle_ = std::move(bundle);
     if (full_ref.source) {
       out.native_rdm_ = full_ref.source->Profile();
     }
     out.extra_frozen_ = options.extra_frozen;
+    out.semi_internal_solver_ = options.semi_internal_solver;
+    out.prepared_method_ = resolved.method;
+    out.prepared_contraction_ = resolved.contraction;
+    out.state_index_ = options.state_index;
+    out.native_reservation_bytes_ = mcscf_.native_reservation_bytes;
+    out.workspace_limit_ = available - cache;
     out.semicanonicalize_ = options.semicanonicalize;
     out.prep_seconds_ = timer.Elapsed().wall;
     return out;
@@ -4069,6 +4757,10 @@ class NEVPT2 {
                       const NEVPT2Options& options = {},
                       std::span<const std::size_t> model_subset = {}) const {
     options.Validate();
+    const bool hybrid = options.ClassSelection() != ICClassSelection::kAll;
+    ArrayRequire(!hybrid || (reference_.factory &&
+                             NEVPT2HasMPSBackend(options.semi_internal_solver)),
+                 ArrayErrorCode::kBackend);
     const auto native_reservation = reference_.ReserveNative(context);
     const auto allocator = mcscf_.reference.Molecule().GetAllocator();
     const auto partition =
@@ -4102,7 +4794,7 @@ class NEVPT2 {
     const auto full_ref =
         reference_.Prepare(ints, allocator, context,
                            {cache, options.storage == NEVPT2Storage::kOutOfCore,
-                            options.scratch_dir});
+                            options.scratch_dir, hybrid ? 3UZ : 4UZ});
     auto result = [&] {
       if (model_subset.empty()) {
         return RunNEVPT2<T>(ints, full_ref, eff_opts, allocator, &context);
