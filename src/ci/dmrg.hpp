@@ -2105,9 +2105,10 @@ class DMRGSolver {
     sweep.iprint = 0;
     sweep.cutoff = options_.cutoff;
     auto sweeps = static_cast<int>(bonds.size());
-    // Complex NPDMs use the native two-site MPS layout.
+    // Complex NPDMs use the native two-site MPS layout. A two-orbital
+    // chain is already optimized as one block in a two-site sweep.
     const bool switch_sites = std::same_as<Scalar, double> && mps->dot == 2 &&
-                              !options_.two_site_only &&
+                              mps->n_sites > 2 && !options_.two_site_only &&
                               two_site_sweeps < sweeps;
     auto completed = 0UZ;
     if (switch_sites) {

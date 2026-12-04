@@ -106,6 +106,30 @@ The response solver normalizes each source before the native solve and restores 
 
 The per-column Block2 partition I/O and MPI counters are local to each rank and cover the last native sweep. The MPI counter includes time inside collectives and waits. The partition counter covers Block2 environment reads and writes. Total sweep wall time and application-owned HDF5 traffic are separate measurements.
 
+### All-eight-sector uncontracted response
+
+```cpp
+#include "ic/dmrg_reference.hpp"
+#include "nevpt2/uncontracted.hpp"
+
+const auto reference = autoqc::DMRGReference(solver, cas);
+autoqc::NEVPT2UncontractedOptions options;
+auto prepared = autoqc::BigSiteNEVPT2(hf, reference).Prepare(context, options);
+const auto result = prepared.Run(context);
+```
+
+`BigSiteNEVPT2` uses exact occupation sectors on both endpoints. The inactive and external endpoints retain up to two holes and two particles, respectively. All eight sectors outside the CAS use native response. The default is single-state with zero shift. Common-H0 MS uses the full projected reference Hamiltonian and the parent ensemble Fock. Row QD uses state-specific frames and allows Van Vleck or Bloch assembly at zero shift. Selecting a model subset preserves the parent ensemble density. The result records the requested modes, effective correction, sector couplings and overlaps, solve diagnostics, and native RDM profile. `Prepare` limits requests to ranks 0–2. Response iterations make no RDM requests.
+
+Both historical MS selectors, SS-SR and MS-MR, resolve to the same common-H0 uncontracted solve. `requested_ms_contraction` records the selector and `MethodLabel()` reports `MS-UC-BigSite-NEVPT2` for either choice.
+
+The prepared handle borrows the accepted DMRG-SCF state and its solver. Keep the solver, reference, and bound execution context alive. A changed accepted generation invalidates the handle. A matching Block2 build with `USE_BIG_SITE=ON` is required. See the [scalar](../examples/20_bigsite_nevpt2.cpp) and [spinor](../examples/21_bigsite_spinor_nevpt2.cpp) examples.
+
+In double-group calculations, compatible sectors use the native diagonal-subgroup charges. The uncontracted driver explicitly evaluates the Kramers partners in the model. The time-reversal reuse options below describe the internally contracted and hybrid routes.
+
+The default response uses two-site sweeps. For a chain with at least three native sites, set `options.response.two_site_sweeps` to a positive count below the total sweep limit to switch to one-site sweeps. Column diagnostics report the actual one-site sweep count.
+
+`ao2mo_seconds` and `reference_seconds` report the preparation costs carried by the prepared handle. Each column reports the elapsed time for its source norm and CAS reference audits in `source_reference_seconds`, together with the reference residual in Eh and that residual divided by `max(1 Eh, |E_active|)`. Semicanonicalization of each QD row occurs during `Run`.
+
 ---
 
 ## 2. Exact 0–4 RDM Layouts & Calibrated `RDMLayoutPolicy::kAuto`

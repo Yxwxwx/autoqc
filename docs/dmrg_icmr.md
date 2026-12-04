@@ -30,6 +30,32 @@ The hybrid examples use water in STO-3G with a [spin-free reference](../examples
 
 Set `AUTOQC_NEVPT2_BIG_SITE=1` to use the fused-endpoint strategy in either example. For this mode, point the corresponding serial or MPI AutoQC build at an independent Block2 install configured with `USE_BIG_SITE=ON`. The reader, solver, and accepted reference share the existing native frame.
 
+## Uncontracted BigSite methods
+
+The [scalar](../examples/20_bigsite_nevpt2.cpp) and [spinor](../examples/21_bigsite_spinor_nevpt2.cpp) examples call `BigSiteNEVPT2` and `BigSiteMRCISD` with the same accepted `DMRGReference`. Build the examples with BigSite-enabled native Block2 and `-DAUTOQC_ENABLE_LIBCINT=ON`. The NEVPT2 driver exposes its [all-eight-sector contract](nevpt2.md#all-eight-sector-uncontracted-response). The CI driver takes `BigSiteMRCISDOptions` and optionally a subset of seed states from one compatible native charge, spin and irrep block.
+
+CI optimizes the full CAS and every allowed sector with at most two inactive holes **and** at most two external particles. The physical Hamiltonian couples these sectors. Seed overlaps refer to the selected model, while the Davidson weights refer to the full CAS. Each reported root carries the variational energy, projected residual, forbidden occupation leakage, CAS weight, and relaxed CAS energy. A separate selected-model weight tracks the seed subspace. The solver checks the final rotated MPS against the projected Hamiltonian and retains its native files for the lifetime of the result. Reloading the files requires the matching live native context and accepted generation.
+
+Let $E$ be the variational energy, $w$ the full-CAS weight, and $E_{\mathrm{CAS}}$ the Hamiltonian expectation of the normalized CAS component of the root. The relaxed-reference Davidson correction is $(1-w)(E-E_{\mathrm{CAS}})$ and the renormalized correction divides this by $w$. Both corrected energies are reported. The corrections are undefined below the configured CAS weight floor and are returned as NaN. The corrected energies carry no variational bound.
+
+CI uses rank-2 reference preparation and RDM-free sweeps. Its external four-index integrals can reside in memory or spill to HDF5. The result reports native reservation, controlled peaks, packed external integral size and I/O bytes separately. The last-sweep stack and partition I/O counters cover the final Block2 sweep. The native MPI counter covers communication and wait across the CI sweeps on the reporting rank. For a multi-node launch, use a [shared MPS path with coherent file updates](mcscf.md). AutoQC checks path visibility before the native collective solve.
+
+The spinor example accepts `AUTOQC_MRCI_SPILL=1` to force HDF5 storage. During the rank-local Block2 MPO construction, a helper runs the integral callbacks while the owning thread services their bounded reads through the HDF5 adapter. MPI operations remain on the context-owning thread.
+
+With HDF5, `MRCIMPSCheckpoint::Save(scratch, allocator, result.states)` publishes the Ritz states and the native state-averaged sweep position in one checkpoint. Load it with `MRCIMPSCheckpoint::Load(scratch, allocator, path)` and pass the lease to `ci.Restart(context, prior, options)`. Keep the same native Block2 build, Hamiltonian, orbital ordering, selected model and accepted DMRG states. The binding checks the original orbital coefficients and accepted tensor data. The continued sweep starts in the saved direction and rechecks the Ritz energies and projected residuals. The scalar example accepts `AUTOQC_MRCI_SAVE=1` to print the checkpoint path and `AUTOQC_MRCI_RESTART=<path>` to resume in a new run.
+
+CI projects the accepted model into the shared starting MPS gauge. When the projection loses an independent direction there, CI keeps the corresponding Block2-initialized direction and orthogonalizes it against the earlier centers. `projected_seeds` counts the model directions retained at startup. CI uses Block2's reduced perturbative noise when the sweep budget leaves two tight, noise-free sweeps. `MRCIMPSOptions::initial_noise` controls the startup amplitude. Every reported root must satisfy the global projected residual and leakage tolerances. Inspect the CAS weight before interpreting +Qr, which divides the Davidson correction by that weight.
+
+For a new solve, the default is two-site sweeps. Set `options.solver.two_site_sweeps` to a positive count below the total sweep limit to finish with one-site sweeps. The switch requires at least three native sites. A restart begins in the saved sweep layout and direction. `one_site_sweeps` reports how many one-site sweeps ran in the current call.
+
+Each CI root reports the largest retained bond dimension after the Ritz rotation. The exact linear combination can grow beyond the bond dimension used during the native sweep.
+
+`reference_overlaps` stores the complex overlaps ⟨model j|CI i⟩ in row-major order. The square norm of each row is the selected-model weight. `Clusters()` groups adjacent Ritz energies whose gap is at most the larger of the sweep tolerance and the sum of the two projected residual norms. Each group gives the combined residual norm and the trace of the selected-model projector in that subspace. These aggregate quantities avoid dependence on individual root rotations within an exactly degenerate eigenspace.
+
+When constructing a point-group MPO, the streamed integral adapter supplies exact zeros for symmetry-forbidden terms. It rejects any requested forbidden coefficient above `1e-10` Eh, using the maximum because Block2 can request a coefficient more than once.
+
+The projected audits for both methods factor large transfer panels by independent blocks of exactly nonzero entries. Block QR preserves the Gram matrix without a numerical screening threshold. A fully connected panel or an insufficient block workspace uses the existing dense QR within the same allocator budget.
+
 ## Representation and exactness
 
 | Reference | Canonical ranks 0–4 | Symmetry |

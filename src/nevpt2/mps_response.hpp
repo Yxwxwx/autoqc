@@ -9,6 +9,7 @@
 #include <span>
 
 #include "ic/integrals.hpp"
+#include "ic/mps_integrals.hpp"
 #include "ic/spaces.hpp"
 #include "utils/allocator.hpp"
 #include "utils/ndarray.hpp"
@@ -18,6 +19,7 @@
 #include <block2.hpp>
 #include <complex>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -66,9 +68,11 @@ struct NEVPT2MPSResponseOptions {
   double local_relative_tolerance = 2e-13;
   double residual_absolute_tolerance = 5e-13;
   double residual_relative_tolerance = 1e-8;
+  int two_site_sweeps = 0;  // Zero keeps all sweeps two-site.
 
   void Validate() const {
-    ArrayRequire(sweeps > 0 && local_iterations > 0 &&
+    ArrayRequire(sweeps > 0 && two_site_sweeps >= 0 &&
+                     two_site_sweeps < sweeps && local_iterations > 0 &&
                      local_iterations < std::numeric_limits<int>::max() &&
                      std::isfinite(cutoff) && cutoff >= 0. &&
                      std::isfinite(local_relative_tolerance) &&
@@ -85,11 +89,14 @@ struct NEVPT2MPSColumnReport {
   std::size_t bond_dimension, sweeps;
   double discarded_weight, source_norm, global_residual;
   double reference_norm_defect, reference_residual, functional_difference;
+  double normalized_reference_residual, source_reference_seconds;
   double mpo_seconds, sweep_seconds, residual_seconds, expectation_seconds;
   double last_sweep_partition_io_seconds, last_sweep_native_mpi_seconds;
   std::size_t stack_reserved_bytes, environment_stack_estimate_bytes;
   std::size_t last_sweep_stack_peak_bytes;
   std::size_t workspace_peak_bytes, external_workspace_reserved_bytes;
+  double occupation_leakage;
+  std::size_t one_site_sweeps;
 };
 
 template <LapackScalar T>
@@ -156,6 +163,14 @@ struct NEVPT2SemiInternalProblem {
 
   std::size_t SpectatorSites() const noexcept {
     return spectator_energies.size();
+  }
+
+  std::size_t CoreSites() const noexcept {
+    return HasCore() ? SpectatorSites() : 0;
+  }
+
+  std::size_t LabelOffset() const noexcept {
+    return HasCore() ? 0 : integrals.dims.n_inactive;
   }
 
   std::size_t Sites() const {
@@ -281,55 +296,66 @@ struct NEVPT2SemiInternalProblem {
 
 #if defined(AUTOQC_USE_BLOCK2) && AUTOQC_USE_BLOCK2
 
-// Block2 uses the sign-character quotient at a fixed particle number. A
-// spinor one-particle irrep first loses the same base character used by
-// MCSCFSpinorSectors. Check the resulting multiplication against native XOR.
-template <class S, LapackScalar T>
-auto NEVPT2MPSLabels(const NEVPT2SemiInternalProblem<T>& problem) {
-  using Label = typename S::pg_t;
-  const auto& sym = problem.integrals.symmetry;
-  std::vector<Label> labels(problem.Sites());
-  if (!sym.IsNontrivial()) {
-    return labels;
+template <LapackScalar T>
+struct NEVPT2UncontractedProblem {
+  const ICMOIntegrals<T>& integrals;
+  const ICMPSFrozenCore<T>& frozen;
+  ICSector sector;
+  std::span<const double> eps_i;
+  std::span<const double> eps_e;
+  double reference_absolute_tolerance;
+  double reference_relative_tolerance;
+
+  std::size_t Sites() const {
+    return integrals.dims.Total();
   }
-  const auto signs =
-      sym.is_double_group ? sym.irrep_count / 2 : sym.irrep_count;
-  ArrayRequire(
-      signs > 0 && sym.mo_irreps.Size() == problem.integrals.dims.Total(),
-      ArrayErrorCode::kLayout);
-  for (int a = 0; a < signs; ++a) {
-    ArrayRequire(sym.Dual(as<std::uint8_t>(a)) == a, ArrayErrorCode::kLayout);
-    for (int b = 0; b < signs; ++b) {
-      ArrayRequire(
-          sym.Multiply(as<std::uint8_t>(a), as<std::uint8_t>(b)) == (a ^ b),
-          ArrayErrorCode::kLayout);
-    }
+  std::size_t ActiveSites() const noexcept {
+    return integrals.dims.n_active;
   }
-  for (auto p = 0UZ; p < labels.size(); ++p) {
-    auto irrep =
-        sym.mo_irreps.Data()[p + (problem.HasCore()
-                                      ? 0
-                                      : problem.integrals.dims.n_inactive)];
-    ArrayRequire(irrep < sym.irrep_count, ArrayErrorCode::kLayout);
-    if (sym.is_double_group) {
-      irrep = sym.Multiply(irrep, sym.Dual(as<std::uint8_t>(signs)));
-    }
-    ArrayRequire(irrep < signs, ArrayErrorCode::kLayout);
-    labels[p] = as<Label>(irrep);
+  std::size_t SpectatorSites() const {
+    return ArraySizeAdd(integrals.dims.n_inactive, integrals.dims.n_external);
   }
-  return labels;
-}
+  std::size_t CoreSites() const noexcept {
+    return integrals.dims.n_inactive;
+  }
+  std::size_t LabelOffset() const noexcept {
+    return 0;
+  }
+  void Validate() const {
+    ICMPSOccupation(integrals).Validate();
+    ArrayRequire(sector != ICSector::kReference && ActiveSites() != 0,
+                 ArrayErrorCode::kLayout);
+    ArrayRequire(std::isfinite(reference_absolute_tolerance) &&
+                     reference_absolute_tolerance >= 0. &&
+                     std::isfinite(reference_relative_tolerance) &&
+                     reference_relative_tolerance > 0.,
+                 ArrayErrorCode::kNumeric);
+    (void)DyallConstant();
+  }
+  double DyallConstant() const {
+    return ICMPSDyallOperator<T>{integrals, eps_i, eps_e}.Constant();
+  }
+  template <class Add>
+  void ForEachSourceTerm(Add&& add) const {
+    ICMPSForEachSourceWord(integrals, frozen, sector, std::forward<Add>(add));
+  }
+  template <class Add>
+  void ForEachDyallTerm(Add&& add) const {
+    ICMPSDyallOperator<T>{integrals, eps_i, eps_e}.ForEachWord(
+        std::forward<Add>(add));
+  }
+};
 
 // All supplied model columns belong to one compatible native charge sector.
 // Common-space MS supplies every column. A QD row supplies one response and
 // can still contract every allowed bra in its own semicanonical frame.
-template <LapackScalar T>
+template <LapackScalar T, class Problem = NEVPT2SemiInternalProblem<T>>
 NEVPT2MPSClassResult<T> NEVPT2NativeMPSClass(
-    const NEVPT2SemiInternalProblem<T>& problem,
-    const ICNativeMPSView<T>& native, NDArray<const T, 2> coordinates,
-    std::span<const double> energies, std::span<const std::size_t> columns,
-    double shift, const NEVPT2MPSResponseOptions& options,
-    ExecutionContext& context, Allocator allocator, std::size_t workspace_limit,
+    const Problem& problem, const ICNativeMPSView<T>& native,
+    NDArray<const T, 2> coordinates, std::span<const double> energies,
+    std::span<const std::size_t> columns, double shift,
+    const NEVPT2MPSResponseOptions& options, ExecutionContext& context,
+    Allocator allocator, std::size_t workspace_limit,
     NEVPT2SemiInternalSolver solver = NEVPT2SemiInternalSolver::kMPS) {
   using Session = DMRGResponseSession<T>;
   using S = typename Session::S;
@@ -340,6 +366,7 @@ NEVPT2MPSClassResult<T> NEVPT2NativeMPSClass(
   using Info = block2::MPSInfo<S>;
   using OrdinaryInfo = block2::NEVPTMPSInfo<S>;
   using Linear = block2::Linear<S, T, T>;
+  constexpr bool kFull = std::same_as<Problem, NEVPT2UncontractedProblem<T>>;
   NEVPT2MPSClassResult<T> result;
   const auto n_model = coordinates.shape()[0];
   const auto nr = coordinates.shape()[1];
@@ -352,6 +379,8 @@ NEVPT2MPSClassResult<T> NEVPT2NativeMPSClass(
     problem.Validate();
     options.Validate();
     ArrayRequire(NEVPT2HasMPSBackend(solver), ArrayErrorCode::kBackend);
+    ArrayRequire(kFull || options.two_site_sweeps == 0,
+                 ArrayErrorCode::kLayout);
     ArrayRequire(n_model && nr == native.rows.size() &&
                      energies.size() == n_model && !columns.empty() &&
                      std::isfinite(shift),
@@ -383,6 +412,12 @@ NEVPT2MPSClassResult<T> NEVPT2NativeMPSClass(
   if (!problem.SpectatorSites()) {
     return result;
   }
+  if constexpr (kFull) {
+    if (!ICMPSOccupation(problem.integrals)
+             .Allows(ICMPSChargeDefects(problem.sector))) {
+      return result;
+    }
+  }
   if (context.Size() > 1) {
     context.MatchWords(columns);
   }
@@ -391,7 +426,11 @@ NEVPT2MPSClassResult<T> NEVPT2NativeMPSClass(
   // budgets. Each native sweep then operates on a complete MPO.
   const bool independent_columns =
       context.Size() == 2 && context.NodeSize() == 2 && columns.size() > 1;
-  const bool core = problem.HasCore();
+  const auto inactive = problem.CoreSites();
+  const bool core = inactive != 0;
+  const bool fused = solver == NEVPT2SemiInternalSolver::kBigSiteMPS;
+  auto inactive_sites = inactive;
+  auto external_sites = problem.SpectatorSites() - inactive;
   const auto bond = options.bond_dimension ? options.bond_dimension
                                            : session.ReferenceBondLimit();
   const auto active_bond = session.ReferenceBondLimit();
@@ -402,8 +441,7 @@ NEVPT2MPSClassResult<T> NEVPT2NativeMPSClass(
   const auto active_hamiltonian = session.ActiveHamiltonian();
   const Timer<> mpo_timer;
   context.Validate([&] {
-    ArrayRequire(n >= 2 && n <= std::numeric_limits<std::uint16_t>::max() &&
-                     bond > 0 &&
+    ArrayRequire(n >= 2 && n <= DMRGOperatorSiteLimit() && bond > 0 &&
                      bond <= std::numeric_limits<block2::ubond_t>::max(),
                  ArrayErrorCode::kWorkspace);
   });
@@ -411,18 +449,36 @@ NEVPT2MPSClassResult<T> NEVPT2NativeMPSClass(
       std::max(bond, ArrayMultiply(active_bond, selected.size()));
   // Includes the original and sorted word tables in both spin
   // representations and the largest unfused site tensors used by the audit.
-  const auto native_workspace_estimate = NEVPT2ResponseReservation<T>(
-      na, ns, max_bond, solver == NEVPT2SemiInternalSolver::kBigSiteMPS);
+  const auto native_workspace_estimate = [&] {
+    if constexpr (kFull) {
+      const auto occupied = ArraySizeAdd(na, inactive);
+      const auto width = ArrayMultiply(occupied, n);
+      const auto terms =
+          ArraySizeAdd(ArrayMultiply(width, width), ArrayMultiply(n, n));
+      return ArraySizeAdd(
+          ArrayMultiply(terms, 256UZ),
+          ArrayMultiply(32 * sizeof(T), ArrayMultiply(max_bond, max_bond)));
+    } else {
+      return NEVPT2ResponseReservation<T>(
+          na, ns, max_bond, solver == NEVPT2SemiInternalSolver::kBigSiteMPS);
+    }
+  }();
   auto external = budget.ReserveBytes(native_workspace_estimate);
   context.Require(bool(external), ArrayErrorCode::kWorkspace);
+  const auto endpoint_bytes =
+      kFull && fused && (inactive_sites > 1 || external_sites > 1)
+          ? workspace_limit / 4
+          : 0UZ;
+  auto endpoint = budget.ReserveBytes(endpoint_bytes);
+  context.Require(bool(endpoint), ArrayErrorCode::kWorkspace);
 
   std::shared_ptr<block2::GeneralHamiltonian<S, T>> hamiltonian;
   std::shared_ptr<block2::GeneralHamiltonian<A, T>> audit_hamiltonian;
   std::vector<typename S::pg_t> labels;
   std::vector<typename A::pg_t> audit_labels;
   context.Validate([&] {
-    labels = NEVPT2MPSLabels<S>(problem);
-    const auto offset = core ? ns : 0;
+    labels = ICMPSLabels<S>(problem.integrals, n, problem.LabelOffset());
+    const auto offset = inactive;
     ArrayRequire(na == active_hamiltonian->orb_sym.size() &&
                      std::ranges::equal(active_hamiltonian->orb_sym,
                                         std::span(labels).subspan(offset, na)),
@@ -441,23 +497,48 @@ NEVPT2MPSClassResult<T> NEVPT2NativeMPSClass(
   const auto* audit_basis = (session.Root() || independent_columns)
                                 ? &std::as_const(audit_hamiltonian->basis)
                                 : nullptr;
+  const auto& cg = hamiltonian->opf->cg;
 #ifdef _USE_BIG_SITE
   std::optional<DMRGResponseBigSite<S, T>> big_site;
   std::optional<DMRGResponseBigSite<A, T>> audit_site;
-  if (solver == NEVPT2SemiInternalSolver::kBigSiteMPS) {
+  std::optional<DMRGTwoEndpointBigSite<S, T>> full_site;
+  std::optional<DMRGTwoEndpointBigSite<A, T>> full_audit;
+  DMRGSU2EndpointRows spin_rows(session.Resource());
+  if (fused) {
     context.Validate([&] {
-      big_site.emplace(*basis, ns, core, session.Resource());
-      basis = &big_site->BasisStates();
-      if (session.Root() || independent_columns) {
-        audit_site.emplace(*audit_basis, ns, core, session.Resource());
-        audit_basis = &audit_site->BasisStates();
+      if constexpr (kFull) {
+        full_site.emplace(*basis, inactive_sites, external_sites,
+                          session.Resource());
+        if (audit_basis) {
+          full_audit.emplace(*audit_basis, inactive_sites, external_sites,
+                             session.Resource());
+          if constexpr (std::same_as<T, double>) {
+            spin_rows.Build(*full_site, *full_audit, *basis, *audit_basis, *cg,
+                            session.Resource());
+          }
+          audit_basis = &full_audit->BasisStates();
+        }
+        basis = &full_site->BasisStates();
+        inactive_sites = full_site->InactiveSites();
+        external_sites = full_site->ExternalSites();
+      } else {
+        big_site.emplace(*basis, ns, core, session.Resource());
+        basis = &big_site->BasisStates();
+        if (audit_basis) {
+          audit_site.emplace(*audit_basis, ns, core, session.Resource());
+          audit_basis = &audit_site->BasisStates();
+        }
+        inactive_sites = core ? basis->size() - na : 0UZ;
+        external_sites = core ? 0UZ : basis->size() - na;
       }
     });
   }
 #endif
   const auto sites = as<int>(basis->size());
-  const int core_sites = core ? sites - as<int>(na) : 0;
-  const auto& cg = hamiltonian->opf->cg;
+  if (options.two_site_sweeps) {
+    context.Require(sites > 2, ArrayErrorCode::kShape);
+  }
+  const int core_sites = as<int>(inactive_sites);
   std::pmr::vector<std::shared_ptr<MPS>> active(&pmr), references(&pmr),
       solutions(&pmr);
   std::pmr::vector<T> weights(&pmr);
@@ -527,8 +608,7 @@ NEVPT2MPSClassResult<T> NEVPT2NativeMPSClass(
 
   const auto target = references.front()->info->target;
   const auto expected =
-      old_target.n() +
-      (core ? as<int>(ns) * (ICMOIntegrals<T>::kSpinor ? 1 : 2) : 0);
+      old_target.n() + as<int>(inactive) * (ICMOIntegrals<T>::kSpinor ? 1 : 2);
   context.Require(target.n() == expected && target.twos() == old_target.twos(),
                   ArrayErrorCode::kLayout);
   const auto make_source = [&](auto add) { problem.ForEachSourceTerm(add); };
@@ -597,7 +677,10 @@ NEVPT2MPSClassResult<T> NEVPT2NativeMPSClass(
         }
         std::shared_ptr<MPO> raw = raw_operator(hamiltonian, expression, tag);
 #ifdef _USE_BIG_SITE
-        if (big_site) {
+        if (full_site) {
+          raw = full_site->Fuse(std::move(raw), tag, session.Resource(),
+                                endpoint_bytes, true);
+        } else if (big_site) {
           raw = big_site->Fuse(std::move(raw), hamiltonian->basis, tag,
                                session.Resource(), true);
         }
@@ -605,7 +688,7 @@ NEVPT2MPSClassResult<T> NEVPT2NativeMPSClass(
         auto simplified = session.template Make<block2::SimplifiedMPO<S, T>>(
             raw, session.template Make<block2::Rule<S, T>>(), false, false);
 #ifdef _USE_BIG_SITE
-        if (big_site) {
+        if (fused) {
           result = std::move(simplified);
         } else
 #endif
@@ -647,7 +730,18 @@ NEVPT2MPSClassResult<T> NEVPT2NativeMPSClass(
         audit_dyall = raw_operator(audit_hamiltonian, k, "audit-dyall");
       }
 #ifdef _USE_BIG_SITE
-      if (audit_site) {
+      if (full_audit) {
+        if (audit_source) {
+          audit_source =
+              full_audit->Fuse(std::move(audit_source), "audit-source",
+                               session.Resource(), endpoint_bytes, false);
+        }
+        if (audit_dyall) {
+          audit_dyall =
+              full_audit->Fuse(std::move(audit_dyall), "audit-dyall",
+                               session.Resource(), endpoint_bytes, false);
+        }
+      } else if (audit_site) {
         if (audit_source) {
           audit_source = audit_site->Fuse(std::move(audit_source),
                                           audit_hamiltonian->basis,
@@ -663,8 +757,10 @@ NEVPT2MPSClassResult<T> NEVPT2NativeMPSClass(
     }
   });
   context.Broadcast(std::span(&source_scale, 1), 0);
-  if (source_scale == 0.) {
-    return result;
+  if constexpr (!kFull) {
+    if (source_scale == 0.) {
+      return result;
+    }
   }
   const double core_constant = problem.DyallConstant();
   const auto source = native_operator(0., make_source, "source", source_scale);
@@ -679,6 +775,31 @@ NEVPT2MPSClassResult<T> NEVPT2NativeMPSClass(
   });
   const auto mpo_seconds = mpo_timer.Elapsed().wall;
   const auto m = as<block2::ubond_t>(bond);
+  std::optional<DMRGNormProjection> charge_projection;
+  if constexpr (kFull) {
+    charge_projection.emplace(ICMPSOccupation(problem.integrals),
+                              inactive_sites, external_sites,
+                              ICMPSChargeDefects(problem.sector));
+  }
+  const auto audit_norm = [&]<bool projected>(
+                              std::span<const DMRGNormTerm<S, T>> terms,
+                              const DMRGNormProjection* projection = nullptr) {
+#ifdef _USE_BIG_SITE
+    if constexpr (kFull && std::same_as<T, double>) {
+      if (full_audit) {
+        return DMRGProductNormInto<S, T, projected>(terms, *audit_basis, cg,
+                                                    work, projection, {},
+                                                    std::cref(spin_rows));
+      }
+    }
+#endif
+    return DMRGProductNormInto<S, T, projected>(terms, *audit_basis, cg, work,
+                                                projection);
+  };
+  const auto response_norm = [&](std::span<const DMRGNormTerm<S, T>> terms) {
+    return audit_norm.template operator()<kFull>(
+        terms, charge_projection ? &*charge_projection : nullptr);
+  };
   auto projected_residual = AllocateSolverBuffer<T>(work, square);
   const auto response_info = [](std::size_t stage) {
     return block2::frame_<double>()->mps_dir + "/response-info-" +
@@ -694,28 +815,44 @@ NEVPT2MPSClassResult<T> NEVPT2NativeMPSClass(
     const double constant = core_constant - energies[stage] + shift;
     std::shared_ptr<MPS> audit_reference, scaled;
     double unit_source_norm = 0.;
+    const Timer<> source_timer;
     group.Validate([&] {
       if (group.Rank() == 0) {
         audit_reference = reference->deep_copy("audit-reference-" + suffix);
         Session::AuditGauge(audit_reference, cg);
-        const std::array<DMRGNormTerm<S, T>, 1> source_terms{
-            {{audit_source.get(), audit_reference, T{1}}}};
-        unit_source_norm =
-            DMRGProductNormInto<S, T>(source_terms, *audit_basis, cg, work);
+        if (audit_source) {
+          const std::array<DMRGNormTerm<S, T>, 1> source_terms{
+              {{audit_source.get(), audit_reference, T{1}}}};
+          unit_source_norm = response_norm(source_terms);
+        }
         report.source_norm = source_scale * unit_source_norm;
         const std::array<DMRGNormTerm<S, T>, 1> id{
             {{nullptr, audit_reference, T{1}}}};
-        report.reference_norm_defect = std::abs(
-            DMRGProductNormInto<S, T>(id, *audit_basis, cg, work) - 1.);
+        report.reference_norm_defect =
+            std::abs(audit_norm.template operator()<false>(id) - 1.);
         const std::array<DMRGNormTerm<S, T>, 2> reference_residual{
             {{audit_dyall.get(), audit_reference, audit_dyall ? T{1} : T{}},
              {nullptr, audit_reference, T{core_constant - energies[stage]}}}};
-        report.reference_residual = DMRGProductNormInto<S, T>(
-            reference_residual, *audit_basis, cg, work);
+        report.reference_residual =
+            audit_norm.template operator()<false>(reference_residual);
         ArrayRequire(std::isfinite(report.source_norm) &&
                          std::isfinite(report.reference_residual) &&
                          report.reference_norm_defect <= 1e-10,
                      ArrayErrorCode::kNumeric);
+        if constexpr (kFull) {
+          const auto active_energy =
+              std::abs(energies[stage] - problem.integrals.e_closed);
+          const auto limit =
+              problem.reference_absolute_tolerance +
+              problem.reference_relative_tolerance * active_energy;
+          if (report.reference_residual > limit) {
+            msg::println<0>(
+                stderr,
+                "UC-NEVPT2 reference column {} residual {:.3e} exceeds {:.3e}",
+                stage, report.reference_residual, limit);
+            throw ArrayError(ArrayErrorCode::kNumeric);
+          }
+        }
       }
     });
     std::array norms{unit_source_norm, report.reference_norm_defect,
@@ -724,6 +861,13 @@ NEVPT2MPSClassResult<T> NEVPT2NativeMPSClass(
     report.source_norm = source_scale * norms[0];
     report.reference_norm_defect = norms[1];
     report.reference_residual = norms[2];
+    if constexpr (kFull) {
+      const auto active_energy =
+          std::abs(energies[stage] - problem.integrals.e_closed);
+      report.normalized_reference_residual =
+          report.reference_residual / std::max(1., active_energy);
+    }
+    report.source_reference_seconds = source_timer.Elapsed().wall;
     if (report.source_norm == 0.) {
       return;
     }
@@ -743,9 +887,16 @@ NEVPT2MPSClassResult<T> NEVPT2NativeMPSClass(
       } else
 #endif
       {
-        q = session.template Make<OrdinaryInfo>(
-            sites, core ? as<int>(ns) : 0, core ? 0 : as<int>(ns), core ? 1 : 0,
-            core ? 0 : 1, hamiltonian->vacuum, target, *basis);
+        if constexpr (kFull) {
+          q = session.template Make<DMRGOccupationMPSInfo<S>>(
+              ICMPSOccupation(problem.integrals),
+              ICMPSChargeDefects(problem.sector), hamiltonian->vacuum, target,
+              *basis, inactive_sites, external_sites, session.Resource());
+        } else {
+          q = session.template Make<OrdinaryInfo>(
+              sites, core ? as<int>(ns) : 0, core ? 0 : as<int>(ns),
+              core ? 1 : 0, core ? 0 : 1, hamiltonian->vacuum, target, *basis);
+        }
       }
       q->tag = "response-" + suffix;
       for (int i = 0; i <= q->n_sites; ++i) {
@@ -803,7 +954,7 @@ NEVPT2MPSClassResult<T> NEVPT2NativeMPSClass(
     std::shared_ptr<Linear> solve;
     group.Validate([&] {
 #ifdef _USE_BIG_SITE
-      if (big_site) {
+      if (fused) {
         solve =
             make_linear.template operator()<block2::LinearBigSite<S, T, T>>();
       } else
@@ -825,9 +976,24 @@ NEVPT2MPSClassResult<T> NEVPT2NativeMPSClass(
     linear.linear_soft_max_iter = options.local_iterations;
     linear.linear_max_iter = options.local_iterations + 1;
     linear.cutoff = options.cutoff;
+    const int warmup = options.two_site_sweeps;
     group.Validate([&] {
-      (void)linear.solve(options.sweeps, true,
+      if (warmup) {
+        (void)linear.solve(warmup, true, 0.);
+        ArrayRequire(linear.targets.size() == as<std::size_t>(warmup),
+                     ArrayErrorCode::kBackend);
+        lhs->dot = rhs->dot = 1;
+      }
+      (void)linear.solve(options.sweeps - warmup,
+                         !warmup || response->center == 0,
                          options.local_relative_tolerance);
+      if (warmup) {
+        response->dot = scaled->dot = 1;
+        if (group.Rank() == 0) {
+          response->save_data();
+          scaled->save_data();
+        }
+      }
     });
     report.sweep_seconds = sweep_timer.Elapsed().wall;
     const auto& frame = *block2::frame_<double>();
@@ -841,7 +1007,8 @@ NEVPT2MPSClassResult<T> NEVPT2NativeMPSClass(
     const auto& stack_usage = frame.peak_used_memory;
     report.last_sweep_stack_peak_bytes = group.MaxCount(
         std::accumulate(stack_usage.begin(), stack_usage.end(), 0UZ));
-    report.sweeps = linear.targets.size();
+    report.sweeps = as<std::size_t>(warmup) + linear.targets.size();
+    report.one_site_sweeps = warmup ? linear.targets.size() : 0;
     report.bond_dimension = response->info->bond_dim;
     if (!linear.discarded_weights.empty()) {
       report.discarded_weight = linear.discarded_weights.back();
@@ -868,8 +1035,35 @@ NEVPT2MPSClassResult<T> NEVPT2NativeMPSClass(
           {{audit_source.get(), audit_reference, T{source_scale}},
            {audit_dyall.get(), audit_response, audit_dyall ? T{1} : T{}},
            {nullptr, audit_response, T{constant}}}};
-      report.global_residual =
-          DMRGProductNormInto<S, T>(terms, *audit_basis, cg, work);
+      report.global_residual = response_norm(terms);
+      if constexpr (kFull) {
+        using Part = DMRGNormProjection::Part;
+        const std::array<DMRGNormTerm<S, T>, 1> identity{
+            {{nullptr, audit_response, T{1}}}};
+        for (auto part : {Part::kRejectedInactive, Part::kRejectedExternal}) {
+          const DMRGNormProjection outside(
+              ICMPSOccupation(problem.integrals), inactive_sites,
+              external_sites, ICMPSChargeDefects(problem.sector), part);
+          report.occupation_leakage = std::hypot(
+              report.occupation_leakage,
+              audit_norm.template operator()<true>(identity, &outside));
+        }
+        if (report.occupation_leakage > options.residual_absolute_tolerance) {
+          const auto response_length =
+              audit_norm.template operator()<false>(identity);
+          const auto limit =
+              options.residual_absolute_tolerance +
+              options.residual_relative_tolerance * response_length;
+          if (report.occupation_leakage > limit) {
+            msg::println<0>(
+                stderr, "UC-NEVPT2 {} column {} occupation leakage {:.3e}",
+                ICSectorName(problem.sector), stage, report.occupation_leakage);
+            throw ArrayError(ArrayErrorCode::kNumeric);
+          }
+        }
+        ArrayRequire(std::isfinite(report.occupation_leakage),
+                     ArrayErrorCode::kNumeric);
+      }
       const auto residual_limit =
           options.residual_absolute_tolerance +
           options.residual_relative_tolerance * report.source_norm;
@@ -888,6 +1082,9 @@ NEVPT2MPSClassResult<T> NEVPT2NativeMPSClass(
                    ArrayErrorCode::kNumeric);
     });
     group.Broadcast(std::span(&report.global_residual, 1), 0);
+    if constexpr (kFull) {
+      group.Broadcast(std::span(&report.occupation_leakage, 1), 0);
+    }
     report.residual_seconds = residual_timer.Elapsed().wall;
     Session::Align(group, response, cg, false);
     solutions[stage] = response;

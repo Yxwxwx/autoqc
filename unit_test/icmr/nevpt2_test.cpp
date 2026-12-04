@@ -37,6 +37,7 @@
 #include "method.hpp"
 #include "mol/gto_types.hpp"
 #include "mol/mole_builder.hpp"
+#include "mrci/external_integrals.hpp"
 #include "scf/guess.hpp"
 #include "scf/rhf.hpp"
 #include "scf/symmetry.hpp"  // IWYU pragma: keep (method binding traits)
@@ -2454,24 +2455,43 @@ TEST(NEVPT2, W4bKramersTimeReversalCovarianceAndAudit) {
 }
 
 #if defined(AUTOQC_USE_BLOCK2) && AUTOQC_USE_BLOCK2
+static void ReportNativeUCColumn(const ExecutionContext& context,
+                                 ICSector sector,
+                                 const NEVPT2MPSColumnReport& report,
+                                 double error) {
+  if (context.Rank() == 0 && std::getenv("AUTOQC_BIGSITE_PROFILE")) {
+    msg::println(
+        "UC-NEVPT2 {} mpo={:.6f} sweep={:.6f} audit={:.6f} cross={:.6f} "
+        "last_io={:.6f} last_mpi={:.6f} last_stack={} scratch={} "
+        "sweeps={} M={} residual={:.3e} oracle_error={:.3e}",
+        ICSectorName(sector), report.mpo_seconds, report.sweep_seconds,
+        report.residual_seconds, report.expectation_seconds,
+        report.last_sweep_partition_io_seconds,
+        report.last_sweep_native_mpi_seconds,
+        report.last_sweep_stack_peak_bytes, report.workspace_peak_bytes,
+        report.sweeps, report.bond_dimension, report.global_residual, error);
+  }
+}
+
 // The Q projector is independent of native site and Wick indexing.
-static auto NEVPT2FullSpinorResponse(const L0SpinorSystem& system, bool core,
-                                     double shift) {
-  using T = L0SpinorSystem::T;
-  const auto& state = system.cas_states[0];
-  const auto density = system.ComputeDenseRDM(1, state, state);
-  const auto fock = system.ComputeFock(density);
+template <LapackScalar T, class System>
+static auto NEVPT2FullResponse(const System& system, std::size_t root,
+                               int holes, int particles, double shift,
+                               std::span<const T> fock) {
+  constexpr bool spinor = std::same_as<System, L0SpinorSystem>;
+  constexpr auto capacity = spinor ? 1UZ : 2UZ;
+  const auto& state = system.cas_states[root];
   const auto d = system.full_space.Dim();
-  const auto ni = system.dims.n_inactive;
-  const auto na = system.dims.n_active;
+  const auto ni = capacity * system.dims.n_inactive;
+  const auto na = capacity * system.dims.n_active;
   const auto inactive = (1U << ni) - 1U;
   std::vector<T> source(d), trial(d), image(d);
   system.ApplyHamiltonianAdd(state, source);
   std::vector<std::size_t> q;
   for (auto i = 0UZ; i < d; ++i) {
     const auto occupation = system.full_space.dets[i];
-    if (as<std::size_t>(std::popcount(occupation & inactive)) == ni - core &&
-        std::popcount(occupation >> (ni + na)) == !core) {
+    if (as<int>(ni) - std::popcount(occupation & inactive) == holes &&
+        std::popcount(occupation >> (ni + na)) == particles) {
       q.push_back(i);
     }
   }
@@ -2480,12 +2500,16 @@ static auto NEVPT2FullSpinorResponse(const L0SpinorSystem& system, bool core,
   for (auto j = 0UZ; j < m; ++j) {
     trial[q[j]] = T{1};
     std::ranges::fill(image, T{});
-    L0ApplySpinorDyallAdd(system, fock, trial, image);
+    if constexpr (spinor) {
+      L0ApplySpinorDyallAdd(system, fock, trial, image);
+    } else {
+      L0ApplyScalarDyallAdd(system, fock, trial, image);
+    }
     trial[q[j]] = T{};
     for (auto i = 0UZ; i < m; ++i) {
       matrix[j * m + i] = image[q[i]];
     }
-    matrix[j * m + j] += shift - system.cas_energies[0];
+    matrix[j * m + j] += shift - system.cas_energies[root];
     response[j] = -source[q[j]];
   }
   std::vector<int> pivots(m);
@@ -2495,13 +2519,24 @@ static auto NEVPT2FullSpinorResponse(const L0SpinorSystem& system, bool core,
   T coupling{};
   double overlap = 0.;
   for (auto j = 0UZ; j < m; ++j) {
-    coupling += std::conj(source[q[j]]) * response[j];
+    coupling += ArrayConjugate(source[q[j]]) * response[j];
     overlap += std::norm(response[j]);
   }
   return std::pair{coupling, overlap};
 }
 
-TEST(NEVPT2, NativeFourElectronHybrid) {
+static auto NEVPT2FullSpinorResponse(const L0SpinorSystem& system, int holes,
+                                     int particles, double shift) {
+  const auto& state = system.cas_states[0];
+  const auto fock = system.ComputeFock(system.ComputeDenseRDM(1, state, state));
+  return NEVPT2FullResponse<L0SpinorSystem::T>(system, 0, holes, particles,
+                                               shift, fock);
+}
+
+static void CheckNativeFourElectronResponse(
+    bool uncontracted,
+    NEVPT2SemiInternalSolver layout = NEVPT2SemiInternalSolver::kMPS,
+    int two_site_sweeps = 0) {
   using T = L0SpinorSystem::T;
   Runtime runtime(RuntimeOptions{.use_mpi = NEVPT2TestUseMpi(),
                                  .topology = {.max_ranks_per_node = 2,
@@ -2524,7 +2559,8 @@ TEST(NEVPT2, NativeFourElectronHybrid) {
       [&] { ArrayRequire(std::filesystem::create_directories(local)); });
   {
     const auto system = L0SpinorSystem::CreateRandom(2, 6, 2, 4);
-    const auto dims = system.dims;
+    auto dims = system.dims;
+    dims.n_active_electrons = system.n_act_elec;
     const auto n = dims.Total();
     const auto na = dims.n_active;
     const auto allocator = SystemAllocator();
@@ -2578,74 +2614,119 @@ TEST(NEVPT2, NativeFourElectronHybrid) {
     ref.n_states = 1;
     ref.n_active = na;
     ref.n_act_elec = 4;
-    ref.rdm_rank_limit = 3;
+    const auto rank_limit = uncontracted ? 2UZ : 3UZ;
+    ref.rdm_rank_limit = rank_limit;
     ref.native_coefficients = AllocateSolverBuffer<T>(allocator, 1);
     ref.native_coefficients.Data()[0] = T{1};
     ref.sa_weights = AllocateSolverBuffer<double>(allocator, 1);
     ref.sa_weights.Data()[0] = 1.;
     ref.source = std::allocate_shared<Density>(
         ResourceAllocator<Density>(allocator), solver, context, token,
-        generation, rows, 1, na, allocator, ICNativeRDMCache{.rank_limit = 3});
+        generation, rows, 1, na, allocator,
+        ICNativeRDMCache{.rank_limit = rank_limit});
     ref.PopulateReferenceHamiltonian(ints, allocator, &context);
     constexpr double shift = .15;
-    const std::array oracle{NEVPT2FullSpinorResponse(system, false, shift),
-                            NEVPT2FullSpinorResponse(system, true, shift)};
     const ICNativeMPSView<T> native{&solver, token, generation, rows};
-    const std::array phases{T{1.}, T{0., 1.}};
-    const NDArray<const T, 2> models(phases, {2, 1});
-    const std::array active_energies{energy[0] - ints.e_closed,
-                                     energy[0] - ints.e_closed};
-    const std::array columns{0UZ, 1UZ};
-    const std::array external_energies{2., 3.};
-    const NEVPT2SemiInternalProblem<T> shared_response{ints, ICSector::kAAAV,
-                                                       external_energies};
-    for (const auto backend : {NEVPT2SemiInternalSolver::kMPS,
-                               NEVPT2SemiInternalSolver::kBigSiteMPS}) {
-      if (!NEVPT2HasMPSBackend(backend)) {
-        continue;
+    if (uncontracted) {
+      const std::array eps_i{-1.9, -1.5}, eps_e{1.2, 1.7};
+      std::vector<T> fock(n * n);
+      for (auto p = 0UZ; p < eps_i.size(); ++p) {
+        fock[p * n + p] = eps_i[p];
       }
-      const auto result =
-          RunNEVPT2(ints, ref,
-                    NEVPT2Options{.storage = NEVPT2Storage::kInCore,
-                                  .shift = shift,
-                                  .semi_internal_solver = backend},
-                    allocator, &context);
-      EXPECT_EQ(result.native_rank4_requests, 0UZ);
-      for (auto c = 0UZ; c < oracle.size(); ++c) {
-        ASSERT_GT(std::abs(oracle[c].first), 1e-6);
-        EXPECT_LT(std::abs(result.semi_internal[c].coupling.Data()[0] -
-                           oracle[c].first),
-                  1e-10);
-        EXPECT_NEAR(result.semi_internal[c].overlap.Data()[0].real(),
-                    oracle[c].second, 1e-10);
-        const auto& report = result.semi_internal[c].columns.Data()[0];
+      for (auto p = 0UZ; p < eps_e.size(); ++p) {
+        const auto q = n - eps_e.size() + p;
+        fock[q * n + q] = eps_e[p];
+      }
+      constexpr std::array holes{2, 1, 2, 0, 2, 1, 0, 1};
+      constexpr std::array particles{2, 2, 1, 2, 0, 1, 1, 0};
+      const auto responses = NEVPT2SolveNativeClasses<T, 8>(
+          ints, ref, eps_i, eps_e,
+          NEVPT2Options{.shift = shift,
+                        .semi_internal_solver = layout,
+                        .mps_response = {.two_site_sweeps = two_site_sweeps}},
+          &context, allocator, 128UZ << 20);
+      const auto profile = ref.source->Profile();
+      EXPECT_EQ(profile.native_rank_requests[3], 0UZ);
+      EXPECT_EQ(profile.native_rank_requests[4], 0UZ);
+      EXPECT_THROW(ref.ComputeRDM(0, 0, 3, allocator, &context), ArrayError);
+      EXPECT_EQ(ref.source->Profile().cache_hits, profile.cache_hits);
+      for (auto k = 0UZ; k < kICExternalSectors.size(); ++k) {
+        SCOPED_TRACE(ICSectorName(kICExternalSectors[k]));
+        const auto oracle = NEVPT2FullResponse<T>(system, 0, holes[k],
+                                                  particles[k], shift, fock);
+        const auto& response = responses[k];
+        EXPECT_GT(std::abs(oracle.first), 1e-7);
+        EXPECT_LT(std::abs(response.coupling.Data()[0] - oracle.first), 1e-10);
+        EXPECT_NEAR(response.overlap.Data()[0].real(), oracle.second, 1e-10);
+        EXPECT_LT(std::abs(response.functional_defect.Data()[0]), 1e-10);
+        const auto& report = response.columns.Data()[0];
+        ReportNativeUCColumn(
+            context, kICExternalSectors[k], report,
+            std::abs(response.coupling.Data()[0] - oracle.first));
+        EXPECT_EQ(report.one_site_sweeps > 0, two_site_sweeps > 0);
+        EXPECT_LT(report.reference_residual, 1e-10);
         EXPECT_LE(report.global_residual, 5e-13 + 1e-8 * report.source_norm);
-        EXPECT_GE(report.last_sweep_partition_io_seconds, 0.);
-        if (context.Size() > 1) {
-          EXPECT_GT(report.last_sweep_native_mpi_seconds, 0.);
-        } else {
-          EXPECT_EQ(report.last_sweep_native_mpi_seconds, 0.);
-        }
       }
-      const auto phased = NEVPT2NativeMPSClass<T>(
-          shared_response, native, models, active_energies, columns, shift, {},
-          context, allocator, 128UZ << 20, backend);
-      ASSERT_GT(std::abs(phased.coupling.Data()[0]), 1e-6);
-      ASSERT_GT(phased.overlap.Data()[0].real(), 0.);
-      for (auto i = 0UZ; i < columns.size(); ++i) {
-        for (auto j = 0UZ; j < columns.size(); ++j) {
-          const auto k = i * columns.size() + j;
-          const auto phase = std::conj(phases[i]) * phases[j];
-          EXPECT_LT(std::abs(phased.coupling.Data()[k] -
-                             phase * phased.coupling.Data()[0]),
-                    1e-10);
-          EXPECT_LT(std::abs(phased.overlap.Data()[k] -
-                             phase * phased.overlap.Data()[0]),
-                    1e-10);
-          EXPECT_LT(std::abs(phased.functional_defect.Data()[k]), 1e-10);
+    } else {
+      const std::array oracle{NEVPT2FullSpinorResponse(system, 0, 1, shift),
+                              NEVPT2FullSpinorResponse(system, 1, 0, shift)};
+      const std::array phases{T{1.}, T{0., 1.}};
+      const NDArray<const T, 2> models(phases, {2, 1});
+      const std::array active_energies{energy[0] - ints.e_closed,
+                                       energy[0] - ints.e_closed};
+      const std::array columns{0UZ, 1UZ};
+      const std::array external_energies{2., 3.};
+      const NEVPT2SemiInternalProblem<T> shared_response{ints, ICSector::kAAAV,
+                                                         external_energies};
+      for (const auto backend : {NEVPT2SemiInternalSolver::kMPS,
+                                 NEVPT2SemiInternalSolver::kBigSiteMPS}) {
+        if (!NEVPT2HasMPSBackend(backend)) {
+          continue;
         }
-        if (context.Size() == 2 && context.NodeSize() == 2) {
-          EXPECT_EQ(phased.columns.Data()[i].last_sweep_native_mpi_seconds, 0.);
+        const auto result =
+            RunNEVPT2(ints, ref,
+                      NEVPT2Options{.storage = NEVPT2Storage::kInCore,
+                                    .shift = shift,
+                                    .semi_internal_solver = backend},
+                      allocator, &context);
+        EXPECT_EQ(result.native_rank4_requests, 0UZ);
+        for (auto c = 0UZ; c < oracle.size(); ++c) {
+          ASSERT_GT(std::abs(oracle[c].first), 1e-6);
+          EXPECT_LT(std::abs(result.semi_internal[c].coupling.Data()[0] -
+                             oracle[c].first),
+                    1e-10);
+          EXPECT_NEAR(result.semi_internal[c].overlap.Data()[0].real(),
+                      oracle[c].second, 1e-10);
+          const auto& report = result.semi_internal[c].columns.Data()[0];
+          EXPECT_LE(report.global_residual, 5e-13 + 1e-8 * report.source_norm);
+          EXPECT_GE(report.last_sweep_partition_io_seconds, 0.);
+          if (context.Size() > 1) {
+            EXPECT_GT(report.last_sweep_native_mpi_seconds, 0.);
+          } else {
+            EXPECT_EQ(report.last_sweep_native_mpi_seconds, 0.);
+          }
+        }
+        const auto phased = NEVPT2NativeMPSClass<T>(
+            shared_response, native, models, active_energies, columns, shift,
+            {}, context, allocator, 128UZ << 20, backend);
+        ASSERT_GT(std::abs(phased.coupling.Data()[0]), 1e-6);
+        ASSERT_GT(phased.overlap.Data()[0].real(), 0.);
+        for (auto i = 0UZ; i < columns.size(); ++i) {
+          for (auto j = 0UZ; j < columns.size(); ++j) {
+            const auto k = i * columns.size() + j;
+            const auto phase = std::conj(phases[i]) * phases[j];
+            EXPECT_LT(std::abs(phased.coupling.Data()[k] -
+                               phase * phased.coupling.Data()[0]),
+                      1e-10);
+            EXPECT_LT(std::abs(phased.overlap.Data()[k] -
+                               phase * phased.overlap.Data()[0]),
+                      1e-10);
+            EXPECT_LT(std::abs(phased.functional_defect.Data()[k]), 1e-10);
+          }
+          if (context.Size() == 2 && context.NodeSize() == 2) {
+            EXPECT_EQ(phased.columns.Data()[i].last_sweep_native_mpi_seconds,
+                      0.);
+          }
         }
       }
     }
@@ -2659,6 +2740,220 @@ TEST(NEVPT2, NativeFourElectronHybrid) {
   context.Close();
   runtime.Shutdown();
 }
+
+TEST(NEVPT2, NativeFourElectronHybrid) {
+  CheckNativeFourElectronResponse(false);
+}
+
+TEST(NEVPT2, NativeFourElectronUncontracted) {
+  CheckNativeFourElectronResponse(true);
+}
+#ifdef _USE_BIG_SITE
+TEST(NEVPT2, NativeBigSiteSpinorUncontracted) {
+  CheckNativeFourElectronResponse(true, NEVPT2SemiInternalSolver::kBigSiteMPS);
+  CheckNativeFourElectronResponse(true, NEVPT2SemiInternalSolver::kBigSiteMPS,
+                                  4);
+}
+#endif
+
+TEST(NEVPT2, PhysicalNativeIntegralViewUsesExternalProducer) {
+  const auto check = []<class System>(const System& system) {
+    constexpr bool spinor = std::same_as<System, L0SpinorSystem>;
+    using T = std::conditional_t<spinor, std::complex<double>, double>;
+    const auto n = system.dims.Total();
+    const auto ne = system.dims.n_external;
+    const auto start = n - ne;
+    const auto& raw = [&]() -> const auto& {
+      if constexpr (spinor) {
+        return system.v_phys;
+      } else {
+        return system.g_chem;
+      }
+    }();
+    const NDArray<const T, 4> eri(raw, {n, n, n, n});
+    const auto allocator = SystemAllocator();
+    const auto ints = ICMOIntegrals<T>::FromExplicitMO(
+        system.dims, system.e_nuc, NDArray<const T, 2>(system.h1, {n, n}), eri,
+        ICIntegralDemand::kMRCISDNoEEEE, allocator);
+    const auto frozen = ICMPSUnfoldInactive(ints, allocator);
+    auto calls = 0UZ;
+    const ICMPSNativeIntegrals native(
+        ints, frozen,
+        [&](std::size_t p, std::size_t q, std::size_t r, std::size_t s) {
+          ++calls;
+          return eri.At({start + p, start + q, start + r, start + s});
+        });
+    EXPECT_LT(std::abs(native.e() - decltype(native.e()){system.e_nuc}), 1e-13);
+    const auto site = [](std::size_t p) { return as<std::uint16_t>(p); };
+    for (auto p = 0UZ; p < n; ++p) {
+      for (auto q = 0UZ; q < n; ++q) {
+        EXPECT_LT(std::abs(native.t(site(p), site(q)) - system.h1[p * n + q]),
+                  1e-13);
+        for (auto r = 0UZ; r < n; ++r) {
+          for (auto s = 0UZ; s < n; ++s) {
+            const auto expected =
+                spinor ? T{.5} * eri.At({p, r, q, s}) : eri.At({p, q, r, s});
+            EXPECT_EQ(native.v(site(p), site(q), site(r), site(s)), expected);
+          }
+        }
+      }
+    }
+    EXPECT_EQ(calls, ne * ne * ne * ne);
+    const auto check_storage = [&](ICStorage storage) {
+      ICExternalLadder<T> ladder(
+          ne, allocator, nullptr,
+          ICIterationOptions{.storage = storage, .scratch_dir = {}}, 1UZ << 20);
+      ladder.Publish([&](std::size_t p, std::size_t q, auto emit) {
+        emit([&](std::size_t r, std::size_t s) {
+          return eri.At({start + p, start + q, start + r, start + s});
+        });
+      });
+      for (auto p = 0UZ; p < ne; ++p) {
+        for (auto q = 0UZ; q < ne; ++q) {
+          for (auto r = 0UZ; r < ne; ++r) {
+            for (auto s = 0UZ; s < ne; ++s) {
+              EXPECT_EQ(ladder.ReadValue(p, q, r, s),
+                        eri.At({start + p, start + q, start + r, start + s}));
+            }
+          }
+        }
+      }
+      ICIterationProfile profile;
+      ladder.Finish(profile);
+      if (storage == ICStorage::kOutOfCore) {
+        EXPECT_GT(profile.eri_read_bytes, 0UZ);
+      }
+    };
+    check_storage(ICStorage::kInCore);
+#if defined(AUTOQC_USE_HDF5)
+    check_storage(ICStorage::kOutOfCore);
+#endif
+  };
+  check(L0ScalarSystem::CreateRandom(1, 2, 2, 1, 1));
+  check(L0SpinorSystem::CreateRandom(2, 3, 3, 2));
+}
+
+static void CheckNativeScalarUncontracted(NEVPT2SemiInternalSolver layout,
+                                          int two_site_sweeps = 0) {
+  Runtime runtime(RuntimeOptions{.use_mpi = NEVPT2TestUseMpi(),
+                                 .topology = {.max_ranks_per_node = 2,
+                                              .node_threads = 4,
+                                              .node_memory_bytes = 1UZ << 30}});
+  ExecutionContext context(runtime);
+  auto id = as<std::uint64_t>(
+      std::chrono::steady_clock::now().time_since_epoch().count());
+  context.Broadcast(std::span(&id, 1), 0);
+  const auto scratch = std::filesystem::path(AUTOQC_TEST_TMP_DIR) /
+                       ("nevpt2-scalar-native-" + std::to_string(id));
+  const auto shared = scratch / "mps";
+  const auto local = scratch / ("operators-" + std::to_string(context.Rank()));
+  context.Validate([&] {
+    if (context.Rank() == 0) {
+      ArrayRequire(std::filesystem::create_directories(shared));
+    }
+  });
+  context.Validate(
+      [&] { ArrayRequire(std::filesystem::create_directories(local)); });
+  {
+    constexpr auto spectator = 2UZ;
+    const auto system =
+        L0ScalarSystem::CreateRandom(spectator, 2, spectator, 1, 1);
+    const auto n = system.dims.Total();
+    auto dims = system.dims;
+    dims.n_active_electrons = 2;
+    const auto allocator = SystemAllocator();
+    const auto ints = ICMOIntegrals<double>::FromExplicitMO(
+        dims, system.e_nuc, NDArray<const double, 2>(system.h1, {n, n}),
+        NDArray<const double, 4>(system.g_chem, {n, n, n, n}),
+        ICIntegralDemand::kNEVPT2, allocator);
+    const auto directory = shared.string();
+    DMRGResponseSolver<double> solver(local.string(), allocator, 256UZ << 20,
+                                      {.stack_bytes = 64UZ << 20,
+                                       .bond_dimension = 48,
+                                       .sweeps = 10,
+                                       .threads = 1,
+                                       .energy_tolerance = 1e-13,
+                                       .davidson_tolerance = 1e-24,
+                                       .cutoff = 0.,
+                                       .mps_directory = directory},
+                                      &context);
+    const std::array orbitals{0UZ, 1UZ};
+    constexpr auto a = MROrbitalDomain::kActive;
+    std::array<double, 1> energy{};
+    solver.SolveInto(
+        CIHamiltonianView<double>{
+            {{BasisDigest{1}, AoRepresentation::kSpherical, 2},
+             {BasisDigest{2}, 1},
+             {BasisDigest{3}, 1},
+             orbitals},
+            ints.OneBodyBlock(a, a),
+            ints.ERIBlock(a, a, a, a),
+            2,
+            ints.e_closed,
+            CIOrbitalLayout::kInterleavedSpatial},
+        energy, DMRGSector{.twice_spin = 0});
+    const auto exact = std::ranges::min_element(
+        system.cas_energies, {},
+        [&](double e) { return std::abs(e - energy[0]); });
+    ASSERT_NEAR(*exact, energy[0], 1e-11);
+    const auto root = as<std::size_t>(exact - system.cas_energies.begin());
+    const auto generation = solver.CaptureAcceptedMPSVersion();
+    const auto token =
+        solver.BorrowLifetime(allocator, std::shared_ptr<const void>{});
+    const std::array<DMRGStateRoot, 1> rows{};
+    const ICNativeMPSView<double> native{&solver, token, generation, rows};
+    const auto frozen = ICMPSUnfoldInactive(ints, allocator);
+    constexpr std::array inactive{-1.9, -1.65}, external{1.2, 1.5};
+    const auto eps_i = std::span(inactive).first(spectator);
+    const auto eps_e = std::span(external).first(spectator);
+    constexpr std::array coeff{1.};
+    std::vector<double> fock(n * n);
+    for (auto p = 0UZ; p < spectator; ++p) {
+      fock[p * (n + 1)] = eps_i[p];
+      fock[(n - spectator + p) * (n + 1)] = eps_e[p];
+    }
+    constexpr std::array holes{2, 1, 2, 0, 2, 1, 0, 1};
+    constexpr std::array particles{2, 2, 1, 2, 0, 1, 1, 0};
+    constexpr std::array columns{0UZ};
+    for (auto k = 0UZ; k < kICExternalSectors.size(); ++k) {
+      SCOPED_TRACE(ICSectorName(kICExternalSectors[k]));
+      const auto oracle = NEVPT2FullResponse<double>(system, root, holes[k],
+                                                     particles[k], 0., fock);
+      const auto response = NEVPT2NativeMPSClass<double>(
+          NEVPT2UncontractedProblem<double>{ints, frozen, kICExternalSectors[k],
+                                            eps_i, eps_e, 1e-10, 1e-9},
+          native, NDArray<const double, 2>(coeff, {1, 1}), energy, columns, 0.,
+          {.two_site_sweeps = two_site_sweeps}, context, allocator, 128UZ << 20,
+          layout);
+      EXPECT_NEAR(response.coupling.Data()[0], oracle.first, 1e-10);
+      EXPECT_NEAR(response.overlap.Data()[0], oracle.second, 1e-10);
+      const auto& report = response.columns.Data()[0];
+      ReportNativeUCColumn(
+          context, kICExternalSectors[k], report,
+          std::abs(response.coupling.Data()[0] - oracle.first));
+      EXPECT_EQ(report.one_site_sweeps > 0, two_site_sweeps > 0);
+      EXPECT_LT(report.reference_residual, 1e-10);
+      EXPECT_LE(report.global_residual, 5e-13 + 1e-8 * report.source_norm);
+    }
+  }
+  context.Validate([&] {
+    if (context.Rank() == 0) {
+      std::filesystem::remove_all(scratch);
+    }
+  });
+  context.Close();
+  runtime.Shutdown();
+}
+
+TEST(NEVPT2, NativeScalarUncontracted) {
+  CheckNativeScalarUncontracted(NEVPT2SemiInternalSolver::kMPS);
+}
+#ifdef _USE_BIG_SITE
+TEST(NEVPT2, NativeBigSiteScalarUncontracted) {
+  CheckNativeScalarUncontracted(NEVPT2SemiInternalSolver::kBigSiteMPS);
+  CheckNativeScalarUncontracted(NEVPT2SemiInternalSolver::kBigSiteMPS, 4);
+}
+#endif
 #endif
 
 }  // namespace autoqc

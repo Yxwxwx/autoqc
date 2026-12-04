@@ -157,7 +157,7 @@ struct ICOrbitalPartition {
   Buffer<std::size_t> mo_order;
 
   ICSpaceDimensions Dims() const noexcept {
-    return {n_inactive, n_active, n_external};
+    return {n_inactive, n_active, n_external, n_frozen};
   }
   std::size_t TotalMO() const noexcept {
     return n_frozen + n_inactive + n_active + n_external;
@@ -1402,13 +1402,17 @@ struct ICMOIntegrals {
                                  ICIntegralDemand demand, Allocator allocator,
                                  GtoBackend backend) {
     const auto* trial = mcscf.frame ? &*mcscf.frame : nullptr;
-    if constexpr (kSpinor) {
-      return FromMolecularSpinor2CHF(context, hf, mcscf.reference, partition,
-                                     demand, allocator, trial, backend);
-    } else {
-      return FromMolecularSpatialHF(context, hf, mcscf.reference, partition,
-                                    demand, allocator, trial, backend);
-    }
+    auto result = [&] {
+      if constexpr (kSpinor) {
+        return FromMolecularSpinor2CHF(context, hf, mcscf.reference, partition,
+                                       demand, allocator, trial, backend);
+      } else {
+        return FromMolecularSpatialHF(context, hf, mcscf.reference, partition,
+                                      demand, allocator, trial, backend);
+      }
+    }();
+    result.dims.n_active_electrons = mcscf.active_electrons;
+    return result;
   }
 
   // Helper to construct IndexSpace descriptors for WickContractionInput.

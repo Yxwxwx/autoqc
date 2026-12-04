@@ -53,6 +53,7 @@ Each example is a short, self-contained C++23 program (~30–80 lines) demonstra
 |---|---|---|
 | [16_mr_dmrg.cpp](16_mr_dmrg.cpp), [17_mr_spinor_dmrg.cpp](17_mr_spinor_dmrg.cpp) | DMRG-SCF and internally contracted methods | Accepted SU2 and X2C1e SGF references reused by NEVPT2, CASPT2, and MRCI |
 | [18_mps_nevpt2.cpp](18_mps_nevpt2.cpp), [19_mps_spinor_nevpt2.cpp](19_mps_spinor_nevpt2.cpp) | Hybrid MPS-NEVPT2 | Water with scalar or spinor MPS response in AAAV and CAAA and six contracted classes using at most rank-3 densities |
+| [20_bigsite_nevpt2.cpp](20_bigsite_nevpt2.cpp), [21_bigsite_spinor_nevpt2.cpp](21_bigsite_spinor_nevpt2.cpp) | Uncontracted BigSite-NEVPT2 and BigSite-MRCISD | All eight NEVPT2 sectors and two coupled CI roots with relaxed-reference +Q and +Qr on a scalar or spinor DMRG-SCF reference |
 
 ## Building and Running
 

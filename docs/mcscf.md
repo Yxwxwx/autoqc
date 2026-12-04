@@ -578,8 +578,10 @@ through `Run`. Pass each rank its own operator scratch path as the first
 constructor argument and pass one writable path visible to all ranks as
 `DMRGOptions::mps_directory`. For a single node, place both on
 node-local storage. For multiple nodes, use node-local operator scratch
-and a shared filesystem for the MPS path. Create the shared directory
-before launching the solver and use a unique path for each run.
+and a shared filesystem for the MPS path. A rank reopening an MPS file
+after the writer closes it and the ranks synchronize must see the latest
+contents. Create the shared directory before launching the solver and use
+a unique path for each run.
 If scratch is on a RAM-backed filesystem, include its use in the node or
 job memory budget alongside the solver's memory. Keep persistent
 checkpoints on durable storage.

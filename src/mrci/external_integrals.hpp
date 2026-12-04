@@ -196,6 +196,47 @@ class ICExternalLadder {
     });
   }
 
+  // Complementary operators need individual ERIs in arbitrary pair order.
+  // A spilled ladder borrows its existing staging panel on the I/O owner.
+  T ReadValue(std::size_t p, std::size_t q, std::size_t r, std::size_t s) {
+    ArrayRequire(std::max({p, q, r, s}) < n_, ArrayErrorCode::kBounds);
+    if constexpr (kSpinor) {
+      if (p == q || r == s) {
+        return {};
+      }
+    }
+    const auto a = PairIndex(std::max(p, q), std::min(p, q), kKind);
+    const auto b = PairIndex(std::max(r, s), std::min(r, s), kKind);
+    const auto offset =
+        PairIndex(std::max(a, b), std::min(a, b), PairKind::kSymmetric);
+    ArrayRequire(offset < length_, ArrayErrorCode::kBounds);
+    T value{};
+#if defined(AUTOQC_USE_HDF5)
+    if (rows_) {
+      const auto first = offset - offset % panel_.Size();
+      if (first != cached_panel_) {
+        rows_->Read(
+            0, first,
+            panel_.Span().first(std::min(panel_.Size(), length_ - first)));
+        cached_panel_ = first;
+      }
+      value = panel_.Data()[offset - first];
+    } else
+#endif
+    {
+      value = values_.Data()[offset];
+    }
+    if constexpr (kSpinor) {
+      if (a < b) {
+        value = ArrayConjugate(value);
+      }
+      if ((p < q) != (r < s)) {
+        value = -value;
+      }
+    }
+    return value;
+  }
+
   void Apply(NDArray<const T> in, NDArray<T> out, T alpha, T beta) {
     ArrayRequire(
         in.Rank() == 4 && std::ranges::equal(in.shape(), out.shape()) &&
@@ -272,6 +313,14 @@ class ICExternalLadder {
 #endif
   }
 
+  bool Spilled() const noexcept {
+#if defined(AUTOQC_USE_HDF5)
+    return rows_.has_value();
+#else
+    return false;
+#endif
+  }
+
  private:
   static constexpr std::size_t kTile = 48;
 
@@ -330,6 +379,7 @@ class ICExternalLadder {
     const auto first = PairCount(p, PairKind::kSymmetric);
 #if defined(AUTOQC_USE_HDF5)
     if (rows_) {
+      cached_panel_ = kMaxAllocation;
       for (std::size_t k = 0; k <= p;) {
         auto segment = panel_.Span().first(std::min(panel_.Size(), p + 1 - k));
         if (read) {
@@ -354,6 +404,7 @@ class ICExternalLadder {
   std::size_t columns_ = 0;
 #if defined(AUTOQC_USE_HDF5)
   std::optional<ICIterationRows<T>> rows_;
+  std::size_t cached_panel_ = kMaxAllocation;
 #endif
 };
 

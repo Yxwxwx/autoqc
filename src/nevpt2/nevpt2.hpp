@@ -616,19 +616,40 @@ auto NEVPT2ReferenceSubset(const ICMOIntegrals<T>& ints,
   return out;
 }
 
-template <LapackScalar T>
-NEVPT2MPSResults<T> NEVPT2SolveSemiInternal(
+template <LapackScalar T, std::size_t classes = kNEVPT2MPSClasses.size()>
+std::array<NEVPT2MPSClassResult<T>, classes> NEVPT2SolveNativeClasses(
     const ICMOIntegrals<T>& ints, const ICReference<T>& ref,
     std::span<const double> eps_i, std::span<const double> eps_e,
     const NEVPT2Options& options, ExecutionContext* context,
     Allocator allocator, std::size_t workspace_limit,
-    std::optional<std::size_t> qd_row = {}) {
-  NEVPT2MPSResults<T> out{};
-  if (options.ClassSelection() == ICClassSelection::kAll) {
-    return out;
+    std::optional<std::size_t> qd_row = {},
+    double reference_absolute_tolerance = 1e-10,
+    double reference_relative_tolerance = 1e-9) {
+  static_assert(classes == kNEVPT2MPSClasses.size() ||
+                classes == kICExternalSectors.size());
+  constexpr bool kUncontracted = classes == kICExternalSectors.size();
+  std::array<NEVPT2MPSClassResult<T>, classes> out{};
+  if constexpr (kUncontracted) {
+    ArrayRequire(context && ref.source && ref.rdm_rank_limit <= 2 &&
+                     &ref.source->Context() == context,
+                 ArrayErrorCode::kBackend);
+    ref.source->Check();
+    ref.Validate(ints, qd_row.has_value());
+  } else {
+    if (options.ClassSelection() == ICClassSelection::kAll) {
+      return out;
+    }
+    NEVPT2RequireMPS(ref, options, context);
   }
-  NEVPT2RequireMPS(ref, options, context);
 #if defined(AUTOQC_USE_BLOCK2) && AUTOQC_USE_BLOCK2
+  ArrayRequire(ref.source->NativeMPS() != nullptr, ArrayErrorCode::kBackend);
+  const auto initial_rdm = [&] {
+    if constexpr (kUncontracted) {
+      return ref.source->Profile();
+    } else {
+      return ICNativeRDMProfile{};
+    }
+  }();
   const auto n = ref.n_states;
   const auto nr = ref.CoordinateCount();
   const auto method = options.Resolve().method;
@@ -639,6 +660,13 @@ NEVPT2MPSResults<T> NEVPT2SolveSemiInternal(
   BudgetAllocator budget(allocator, workspace_limit);
   const auto work = budget.GetAllocator();
   PmrResource pmr(work);
+  const auto frozen = [&] {
+    if constexpr (kUncontracted) {
+      return ICMPSUnfoldInactive(ints, work);
+    } else {
+      return ICMPSFrozenCore<T>{};
+    }
+  }();
   std::pmr::map<std::uint8_t, std::pmr::vector<std::size_t>> groups(&pmr);
   const std::uint8_t no_irrep = std::numeric_limits<std::uint8_t>::max();
   auto labels = AllocateSolverBuffer<std::uint8_t>(work, n);
@@ -696,8 +724,10 @@ NEVPT2MPSResults<T> NEVPT2SolveSemiInternal(
       std::ranges::copy(ref.Coordinates(indices[i]), bs.Data() + i * nr);
       for (auto j = 0UZ; j < d; ++j) {
         hs.Data()[i * d + j] = href.At({indices[i], indices[j]});
-        if (i == j) {
-          hs.Data()[i * d + j] -= ints.e_closed;
+        if constexpr (!kUncontracted) {
+          if (i == j) {
+            hs.Data()[i * d + j] -= ints.e_closed;
+          }
         }
       }
       if (qd_row) {
@@ -735,16 +765,27 @@ NEVPT2MPSResults<T> NEVPT2SolveSemiInternal(
       eigenvalues.Data()[0] = std::real(hs.Data()[0]);
     }
     for (auto c = 0UZ; c < out.size(); ++c) {
-      const NEVPT2SemiInternalProblem<T> problem{ints, kNEVPT2MPSClasses[c],
-                                                 c == 0 ? eps_e : eps_i};
-      auto response = NEVPT2NativeMPSClass<T>(
-          problem, *ref.source->NativeMPS(), coords, eigenvalues.Span(),
-          columns.Span(), options.shift, options.mps_response, *context, work,
-          budget.AvailableBytes(), options.semi_internal_solver);
+      auto response = [&] {
+        const auto solve = [&](const auto& problem) {
+          return NEVPT2NativeMPSClass<T>(
+              problem, *ref.source->NativeMPS(), coords, eigenvalues.Span(),
+              columns.Span(), options.shift, options.mps_response, *context,
+              work, budget.AvailableBytes(), options.semi_internal_solver);
+        };
+        if constexpr (kUncontracted) {
+          return solve(NEVPT2UncontractedProblem<T>{
+              ints, frozen, kICExternalSectors[c], eps_i, eps_e,
+              reference_absolute_tolerance, reference_relative_tolerance});
+        } else {
+          return solve(NEVPT2SemiInternalProblem<T>{ints, kNEVPT2MPSClasses[c],
+                                                    c == 0 ? eps_e : eps_i});
+        }
+      }();
       if (qd_row) {
         const auto i = columns.Data()[0];
         out[c].columns.Data()[*qd_row] = response.columns.Data()[i];
-        out[c].column_active_energies.Data()[*qd_row] = eigenvalues.Data()[i];
+        out[c].column_active_energies.Data()[*qd_row] =
+            eigenvalues.Data()[i] - (kUncontracted ? ints.e_closed : 0.);
         for (auto j = 0UZ; j < d; ++j) {
           out[c].coupling.Data()[*qd_row * n + indices[j]] =
               ArrayConjugate(response.coupling.Data()[j * d + i]);
@@ -773,9 +814,17 @@ NEVPT2MPSResults<T> NEVPT2SolveSemiInternal(
       for (auto j = 0UZ; j < d; ++j) {
         out[c].columns.Data()[indices[j]] = response.columns.Data()[j];
         out[c].column_active_energies.Data()[indices[j]] =
-            eigenvalues.Data()[j];
+            eigenvalues.Data()[j] - (kUncontracted ? ints.e_closed : 0.);
       }
     }
+  }
+  if constexpr (kUncontracted) {
+    const auto final_rdm = ref.source->Profile();
+    context->Require(
+        final_rdm.sweeps == initial_rdm.sweeps &&
+            final_rdm.cache_hits == initial_rdm.cache_hits &&
+            final_rdm.native_rank_requests == initial_rdm.native_rank_requests,
+        ArrayErrorCode::kBackend);
   }
 #else
   (void)ints;
@@ -784,9 +833,22 @@ NEVPT2MPSResults<T> NEVPT2SolveSemiInternal(
   (void)allocator;
   (void)workspace_limit;
   (void)qd_row;
+  (void)reference_absolute_tolerance;
+  (void)reference_relative_tolerance;
   throw ArrayError(ArrayErrorCode::kBackend);
 #endif
   return out;
+}
+
+template <LapackScalar T>
+NEVPT2MPSResults<T> NEVPT2SolveSemiInternal(
+    const ICMOIntegrals<T>& ints, const ICReference<T>& ref,
+    std::span<const double> eps_i, std::span<const double> eps_e,
+    const NEVPT2Options& options, ExecutionContext* context,
+    Allocator allocator, std::size_t workspace_limit,
+    std::optional<std::size_t> qd_row = {}) {
+  return NEVPT2SolveNativeClasses(ints, ref, eps_i, eps_e, options, context,
+                                  allocator, workspace_limit, qd_row);
 }
 
 template <LapackScalar T>

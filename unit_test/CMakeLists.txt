@@ -245,6 +245,7 @@ if(AUTOQC_BUILD_SDK AND AUTOQC_ENABLE_NUMERICS)
   target_include_directories(nevpt2_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
   target_link_libraries(nevpt2_test PRIVATE autoqc::sdk autoqc::native autoqc::gto GTest::gtest)
   if(AUTOQC_ENABLE_BLOCK2)
+    target_sources(nevpt2_test PRIVATE icmr/uc_nevpt2_test.cpp icmr/uc_mrci_test.cpp)
     target_link_libraries(nevpt2_test PRIVATE autoqc::dmrg)
     target_compile_definitions(nevpt2_test PRIVATE AUTOQC_TEST_TMP_DIR="${autoqc_test_tmp}")
   endif()
@@ -285,7 +286,8 @@ if(AUTOQC_BUILD_SDK AND AUTOQC_ENABLE_NUMERICS)
     endforeach()
     if(AUTOQC_ENABLE_BLOCK2)
       foreach(example 16_mr_dmrg 17_mr_spinor_dmrg
-                      18_mps_nevpt2 19_mps_spinor_nevpt2)
+                      18_mps_nevpt2 19_mps_spinor_nevpt2
+                      20_bigsite_nevpt2 21_bigsite_spinor_nevpt2)
         add_executable(example_${example} ../examples/${example}.cpp)
         target_link_libraries(example_${example} PRIVATE autoqc::sdk autoqc::native
                               autoqc::gto autoqc::dmrg)

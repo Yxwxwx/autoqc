@@ -12,13 +12,17 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <ranges>
 #include <span>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 
+#include "ci/dmrg_big_site.hpp"
+#include "ci/dmrg_occupation.hpp"
 #include "ci/dmrg_rdm.hpp"
 #include "ci/sigma.hpp"
 #include "icmr/l0_oracle.hpp"
@@ -28,6 +32,157 @@
 #include "utils/ndarray.hpp"
 
 namespace autoqc {
+
+#ifdef _USE_BIG_SITE
+TEST(DMRGOccupation, TwoDefectEndpointContainsBothSpinMultiplets) {
+  PmrResource resource(SystemAllocator());
+  constexpr auto orbitals = 4UZ;
+  using SU2Site = DMRGResponseBigSite<block2::SU2, double>;
+  SU2Site::Basis spatial(orbitals + 1, block2::SiteBasis<block2::SU2>::get(0));
+  using SZSite = DMRGResponseBigSite<block2::SZ, double>;
+  SZSite::Basis magnetic(orbitals + 1, block2::SiteBasis<block2::SZ>::get(0));
+  using SGFSite = DMRGResponseBigSite<block2::SGF, std::complex<double>>;
+  SGFSite::Basis spinor(orbitals + 1, block2::SiteBasis<block2::SGF>::get(0));
+  for (bool core : {false, true}) {
+    const SU2Site scalar_site(spatial, orbitals, core, resource, 2);
+    const auto& s = *scalar_site.BasisStates()[core ? 0 : 1];
+    const int scalar_charge = core ? 6 : 2;
+    const int singlet = s.find_state(block2::SU2(scalar_charge, 0, 0));
+    const int triplet = s.find_state(block2::SU2(scalar_charge, 2, 0));
+    ASSERT_GE(singlet, 0);
+    ASSERT_GE(triplet, 0);
+    EXPECT_EQ(s.n_states[singlet], 10);
+    EXPECT_EQ(s.n_states[triplet], 6);
+    EXPECT_EQ(s.n_states_total, 21);
+    const SGFSite spinor_site(spinor, orbitals, core, resource, 2);
+    const auto& g = *spinor_site.BasisStates()[core ? 0 : 1];
+    EXPECT_EQ(g.n_states_total, 11);
+    const SZSite sz_site(magnetic, orbitals, core, resource, 2);
+    const auto& z = *sz_site.BasisStates()[core ? 0 : 1];
+    const auto rows =
+        DMRGSU2EndpointAudit(spatial, magnetic, scalar_site, sz_site, core,
+                             block2::CG<block2::SU2>{}, resource);
+    EXPECT_EQ(rows.size(), 37);
+    auto begin = 0UZ;
+    auto mixed = 0UZ;
+    for (int k = 0; k < z.n; ++k) {
+      const auto end = begin + z.n_states[k];
+      for (auto i = begin; i < end; ++i) {
+        if (rows[i].size == 2) {
+          ++mixed;
+          EXPECT_EQ(z.quanta[k], block2::SZ(scalar_charge, 0, 0));
+          const auto a = rows[i].components[0], b = rows[i].components[1];
+          EXPECT_NE(a.sector, b.sector);
+          EXPECT_NEAR(std::abs(a.coefficient), std::sqrt(.5), 1e-14);
+          EXPECT_NEAR(std::abs(b.coefficient), std::sqrt(.5), 1e-14);
+        }
+        for (auto j = begin; j < end; ++j) {
+          double dot = 0.;
+          for (const auto& a : rows[i].Terms()) {
+            for (const auto& b : rows[j].Terms()) {
+              if (a.sector == b.sector && a.slot == b.slot) {
+                dot += a.coefficient * b.coefficient;
+              }
+            }
+          }
+          EXPECT_NEAR(dot, i == j ? 1. : 0., 1e-14);
+        }
+      }
+      begin = end;
+    }
+    EXPECT_EQ(mixed, 12);
+  }
+}
+#endif
+
+TEST(DMRGOccupation, OrdinaryNativeSectorsMatchExplicitStateCounts) {
+  const auto check = []<class S>(std::size_t ni, std::size_t na, std::size_t ne,
+                                 int active_electrons, int spin, int irrep) {
+    constexpr bool scalar = std::same_as<S, block2::SU2>;
+    constexpr std::size_t capacity = scalar ? 2 : 1;
+    const auto n = ni + na + ne;
+    const auto electrons = capacity * ni + as<std::size_t>(active_electrons);
+    const DMRGOccupation occupation{
+        ni, na, ne, as<std::size_t>(active_electrons), capacity};
+    const S vacuum(0, 0, 0);
+    const S target(as<int>(electrons), spin, irrep);
+    PmrResource resource(SystemAllocator());
+    typename DMRGOccupationMPSInfo<S>::Basis basis;
+    for (auto i = 0UZ; i < n; ++i) {
+      basis.push_back(block2::SiteBasis<S>::get(i % 2));
+    }
+
+    std::array<std::array<int, 3>, 3> expected{};
+    const auto core_mask = (1u << (capacity * ni)) - 1;
+    const auto external_start = capacity * (ni + na);
+    for (unsigned mask = 0; mask < (1u << (n * capacity)); ++mask) {
+      if (as<std::size_t>(std::popcount(mask)) != electrons) {
+        continue;
+      }
+      const auto holes = capacity * ni - std::popcount(mask & core_mask);
+      const auto particles =
+          as<std::size_t>(std::popcount(mask >> external_start));
+      if (holes > 2 || particles > 2) {
+        continue;
+      }
+      int character = 0;
+      for (auto i = 1UZ; i < n; i += 2) {
+        character ^=
+            std::popcount((mask >> (capacity * i)) & ((1u << capacity) - 1)) %
+            2;
+      }
+      if (character != irrep) {
+        continue;
+      }
+      if constexpr (scalar) {
+        const int twos = std::popcount(mask & 0x55555555u) -
+                         std::popcount(mask & 0xaaaaaaaau);
+        // Count multiplets at S by subtracting the M_S=S+1 sector.
+        expected[holes][particles] += (twos == spin) - (twos == spin + 2);
+      } else {
+        ++expected[holes][particles];
+      }
+    }
+    const auto dimension = [&](auto& info) {
+      // Before truncation native dimensions hold path multiplicities.
+      info.set_bond_dimension_full_fci(vacuum, vacuum);
+      return block2::StateInfo<S>::tensor_product(*info.left_dims_fci[ni],
+                                                  *info.right_dims_fci[ni],
+                                                  block2::StateInfo<S>(target))
+          .n_states_total;
+    };
+    int total = 0;
+    for (auto h = 0UZ; h <= 2; ++h) {
+      for (auto p = 0UZ; p <= 2; ++p) {
+        const DMRGChargeDefects defects{h, p};
+        DMRGOccupationMPSInfo<S> info(occupation, defects, vacuum, target,
+                                      basis, ni, ne, resource);
+        EXPECT_EQ(dimension(info), expected[h][p]) << h << ',' << p;
+        if (expected[h][p]) {
+          EXPECT_TRUE(occupation.Allows(defects));
+        }
+        total += expected[h][p];
+      }
+    }
+    using Multi = block2::MultiMPSInfo<S>;
+    DMRGOccupationMPSInfo<S, Multi> info(occupation, std::nullopt, vacuum,
+                                         std::vector{target}, basis, ni, ne,
+                                         resource);
+    EXPECT_EQ(dimension(info), total);
+    info.set_bond_dimension_fci();
+    info.set_bond_dimension(40);
+    EXPECT_EQ(dimension(info), total);
+  };
+  check.template operator()<block2::SU2>(2, 2, 2, 2, 0, 0);
+  check.template operator()<block2::SU2>(2, 2, 1, 2, 2, 1);
+  check.template operator()<block2::SGF>(3, 4, 3, 2, 0, 1);
+  check.template operator()<block2::SGF>(0, 2, 1, 0, 0, 0);
+  check.template operator()<block2::SGF>(1, 2, 0, 2, 0, 0);
+  constexpr DMRGOccupation full{2, 4, 2, 2, 1};
+  static_assert(full.Contains({2, 2}, DMRGOccupationProjection::kExternal));
+  static_assert(full.Contains({}, DMRGOccupationProjection::kCAS));
+  static_assert(!full.Contains({}, DMRGOccupationProjection::kExternal));
+}
 
 template <class Solver>
 static void RestoreDMRGTestArchive(Solver& solver, ExecutionContext& context,

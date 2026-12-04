@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <complex>
 #include <concepts>
@@ -17,6 +18,7 @@
 #include "ic/equations.hpp"
 #include "ic/integrals.hpp"
 #include "ic/metric.hpp"
+#include "ic/mps_integrals.hpp"
 #include "ic/mrcisd_kernels.hpp"
 #include "ic/nevpt2_kernels.hpp"
 #include "ic/reference.hpp"
@@ -33,6 +35,84 @@
 #include "wick/program.hpp"
 
 namespace autoqc {
+
+TEST(ICMPS, FrozenOnlyHamiltonianAndAllSourcesMatchRawOperator) {
+  const auto check = []<class System>(const System& sys) {
+    constexpr bool spinor = std::same_as<System, L0SpinorSystem>;
+    using T = std::conditional_t<spinor, std::complex<double>, double>;
+    constexpr auto capacity = spinor ? 1UZ : 2UZ;
+    const auto n = sys.dims.Total();
+    const auto& eri = [&]() -> const auto& {
+      if constexpr (spinor) {
+        return sys.v_phys;
+      } else {
+        return sys.g_chem;
+      }
+    }();
+    const auto allocator = SystemAllocator();
+    auto integrals = ICMOIntegrals<T>::FromExplicitMO(
+        sys.dims, sys.e_nuc, NDArray<const T, 2>(sys.h1, {n, n}),
+        NDArray<const T, 4>(eri, {n, n, n, n}), ICIntegralDemand::kNEVPT2,
+        allocator);
+    const auto frozen = ICMPSUnfoldInactive(integrals, allocator);
+    EXPECT_NEAR(frozen.constant, sys.e_nuc, 1e-13);
+    for (auto p = 0UZ; p < sys.h1.size(); ++p) {
+      EXPECT_LT(std::abs(frozen.one_body.Data()[p] - sys.h1[p]), 1e-13);
+    }
+    const auto& ket = sys.cas_states.front();
+    const auto& space = sys.full_space;
+    const auto ncore = capacity * sys.dims.n_inactive;
+    const auto start_external = ncore + capacity * sys.dims.n_active;
+    const auto core_mask = (1u << ncore) - 1;
+    std::vector<T> raw(space.Dim());
+    sys.ApplyHamiltonianAdd(ket, raw);
+    // Sector order is independent of the production charge lookup.
+    constexpr std::array cases{std::pair{ICSector::kCCVV, std::pair{2, 2}},
+                               std::pair{ICSector::kCAVV, std::pair{1, 2}},
+                               std::pair{ICSector::kCCAV, std::pair{2, 1}},
+                               std::pair{ICSector::kAAVV, std::pair{0, 2}},
+                               std::pair{ICSector::kCCAA, std::pair{2, 0}},
+                               std::pair{ICSector::kCAAV, std::pair{1, 1}},
+                               std::pair{ICSector::kAAAV, std::pair{0, 1}},
+                               std::pair{ICSector::kCAAA, std::pair{1, 0}}};
+    for (const auto& [sector, defects] : cases) {
+      std::vector<T> source(space.Dim());
+      ICMPSForEachSourceWord(
+          integrals, frozen, sector,
+          [&]<std::size_t k>(std::array<std::size_t, k> word, T value) {
+            if constexpr (k == 2) {
+              if constexpr (spinor) {
+                space.ApplyStringAdd(ket, source, std::array{word[0]},
+                                     std::array{word[1]}, value);
+              } else {
+                sys.ApplyEAdd(word[0], word[1], ket, source, value);
+              }
+            } else if constexpr (spinor) {
+              space.ApplyStringAdd(ket, source, std::array{word[0], word[1]},
+                                   std::array{word[3], word[2]}, value);
+            } else {
+              sys.ApplySmallE2Add(word[0], word[3], word[1], word[2], ket,
+                                  source, 0.5 * value);
+            }
+          });
+      double norm = 0.;
+      for (auto j = 0UZ; j < source.size(); ++j) {
+        const auto mask = space.dets[j];
+        const auto h = as<int>(ncore) - std::popcount(mask & core_mask);
+        const auto p = std::popcount(mask >> start_external);
+        const auto expected = std::pair{h, p} == defects ? raw[j] : T{};
+        EXPECT_LT(std::abs(source[j] - expected), 1e-12) << h << ',' << p;
+        norm += std::norm(source[j]);
+      }
+      EXPECT_GT(norm, 1e-10);
+    }
+    constexpr auto i = MROrbitalDomain::kInactive;
+    integrals.has_eri[ICMOIntegrals<T>::Block2Index(i, i, i, i)] = false;
+    EXPECT_THROW(ICMPSUnfoldInactive(integrals, allocator), ArrayError);
+  };
+  check(L0ScalarSystem::CreateRandom(1, 2, 1, 1, 1));
+  check(L0SpinorSystem::CreateRandom(2, 4, 2, 2));
+}
 
 // Helper: execute any generated ICMR WickContractionProgram Data with given
 // ICMOIntegrals, ICReferenceRDM, and optional amplitude channels.

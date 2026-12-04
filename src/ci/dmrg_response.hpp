@@ -3,7 +3,10 @@
 
 #if defined(AUTOQC_USE_BLOCK2) && AUTOQC_USE_BLOCK2
 
+#include <algorithm>
 #include <array>
+#include <atomic>
+#include <bit>
 #include <block2.hpp>
 #include <chrono>
 #include <cmath>
@@ -12,11 +15,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <ios>
 #include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
 #include <memory_resource>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -25,6 +31,8 @@
 #include <vector>
 
 #include "ci/dmrg.hpp"
+#include "ci/dmrg_occupation.hpp"
+#include "mol/basis.hpp"
 #include "utils/allocator.hpp"
 #include "utils/cast.hpp"
 #include "utils/msg.hpp"
@@ -34,6 +42,11 @@
 #include "utils/solver.hpp"
 
 namespace autoqc {
+
+inline std::size_t DMRGOperatorSiteLimit() noexcept {
+  const auto max = std::numeric_limits<std::uint16_t>::max();
+  return as<std::size_t>(block2::SiteIndex(max)[0]) + 1;
+}
 
 template <class T>
 using DMRGResponseSolver =
@@ -51,6 +64,85 @@ struct ICNativeMPSView {
   std::span<const DMRGStateRoot> rows;
 };
 
+class DMRGRetainedMPSFiles {
+ public:
+  DMRGRetainedMPSFiles() = default;
+  DMRGRetainedMPSFiles(const DMRGRetainedMPSFiles&) = delete;
+  DMRGRetainedMPSFiles& operator=(const DMRGRetainedMPSFiles&) = delete;
+  DMRGRetainedMPSFiles(DMRGRetainedMPSFiles&& other) noexcept
+      : path_(other.path_),
+        roots_(other.roots_),
+        bytes_(other.bytes_),
+        source_version_(other.source_version_),
+        source_lifetime_(std::move(other.source_lifetime_)),
+        identity_(other.identity_),
+        native_abi_(other.native_abi_),
+        occupation_(other.occupation_),
+        endpoint_sites_(other.endpoint_sites_),
+        forward_(other.forward_),
+        owned_(std::exchange(other.owned_, false)) {
+    other.roots_ = other.bytes_ = 0;
+  }
+  ~DMRGRetainedMPSFiles() {
+    if (owned_) {
+      try {
+        std::error_code error;
+        std::filesystem::remove_all(path_.CStr(), error);
+      } catch (...) {
+        // Native cleanup does not interrupt stack unwinding.
+        return;
+      }
+    }
+  }
+
+  std::size_t Roots() const noexcept {
+    return roots_;
+  }
+  std::size_t Bytes() const noexcept {
+    return bytes_;
+  }
+
+  bool Forward() const noexcept {
+    return forward_;
+  }
+
+ private:
+  template <class T>
+  friend class DMRGResponseSession;
+  friend struct MRCIMPSCheckpoint;
+  ScratchPath path_;
+  std::size_t roots_ = 0, bytes_ = 0;
+  std::uint64_t source_version_ = 0;
+  std::weak_ptr<const void> source_lifetime_;
+  BasisDigest identity_{};
+  std::array<std::uint64_t, 4> native_abi_{};
+  DMRGOccupation occupation_;
+  std::array<std::size_t, 2> endpoint_sites_{};
+  bool forward_ = true;
+  bool owned_ = false;
+};
+
+class DMRGResponseFrameGuard {
+ public:
+  DMRGResponseFrameGuard() = default;
+  DMRGResponseFrameGuard(const DMRGResponseFrameGuard&) = delete;
+  DMRGResponseFrameGuard& operator=(const DMRGResponseFrameGuard&) = delete;
+  ~DMRGResponseFrameGuard() {
+    if (held_) {
+      active_.clear(std::memory_order_release);
+    }
+  }
+
+  void Acquire() {
+    held_ = !active_.test_and_set(std::memory_order_acquire);
+    ArrayRequire(held_, ArrayErrorCode::kThread);
+  }
+
+ private:
+  inline static std::atomic_flag active_{};
+  bool held_ = false;
+};
+
 // A private native file namespace. Its shared MPS copies and rank-local
 // operator data have distinct owners even when the parent paths coincide.
 template <class T>
@@ -59,6 +151,7 @@ class DMRGResponseSession {
   using Solver = DMRGResponseSolver<T>;
   using S = typename Solver::Symmetry;
   using MPS = block2::MPS<S, T>;
+  using MultiMPS = block2::MultiMPS<S, T>;
   using MPO = block2::MPO<S, T>;
   using Environment = block2::MovingEnvironment<S, T, T>;
 
@@ -66,6 +159,7 @@ class DMRGResponseSession {
                       Allocator allocator, std::span<const std::size_t> rows)
       : context_(context), resource_(allocator), view_(view) {
     context.Validate([&] {
+      frame_guard_.Acquire();
       ArrayRequire(
           view.solver && !view.lifetime.expired() &&
               view.solver->MatchesAcceptedMPSVersion(context, view.version) &&
@@ -83,6 +177,7 @@ class DMRGResponseSession {
           std::chrono::steady_clock::now().time_since_epoch().count());
     }
     context.Broadcast(std::span(&id, 1), 0);
+    const bool cross_node = context.Size() != context.NodeSize();
     context.Validate([&] {
       auto name = ScratchPath{};
       name.Assign("autoqc-response-");
@@ -107,6 +202,12 @@ class DMRGResponseSession {
                 }
               });
         }
+        if (cross_node) {
+          std::ofstream marker(shared_.path / "published", std::ios::binary);
+          marker.write(reinterpret_cast<const char*>(&id), sizeof(id));
+          marker.close();
+          ArrayRequire(!marker.fail(), ArrayErrorCode::kBackend);
+        }
       }
       local_.owned = std::filesystem::create_directory(local_.path);
       ArrayRequire(local_.owned, ArrayErrorCode::kLayout);
@@ -114,6 +215,14 @@ class DMRGResponseSession {
       mpo_dir_ = save_dir_;
       mps_dir_ = shared_.path.string();
     });
+    if (cross_node) {
+      context.Validate([&] {
+        std::ifstream marker(shared_.path / "published", std::ios::binary);
+        std::uint64_t published = 0;
+        marker.read(reinterpret_cast<char*>(&published), sizeof(published));
+        ArrayRequire(marker && published == id, ArrayErrorCode::kBackend);
+      });
+    }
     SwapNativePaths();
   }
 
@@ -192,6 +301,245 @@ class DMRGResponseSession {
     return copy;
   }
 
+  BasisDigest ReferenceIdentity(std::span<const std::size_t> rows,
+                                BasisHash hash) const {
+    BasisDigest digest{};
+    context_.Validate([&] {
+      if (!Root()) {
+        return;
+      }
+      std::array<char, 16384> buffer{};
+      for (auto i = 0UZ; i < rows.size(); ++i) {
+        const auto row = view_.rows[rows[i]];
+        hash.Word(row.sector);
+        hash.Word(row.root);
+        hash.Word(row.partner);
+        const auto [state, roots] = Accepted(rows[i]);
+        if (std::ranges::any_of(rows.first(i), [&](auto k) {
+              return Accepted(k).first == state;
+            })) {
+          continue;
+        }
+        Solver::template VisitMPSFiles<true>(
+            *state, as<std::size_t>(state->n_sites), roots,
+            [&](const std::string& path, bool present) {
+              hash.Byte(as<std::uint8_t>(present));
+              if (!present) {
+                return;
+              }
+              std::ifstream input(path, std::ios::binary | std::ios::ate);
+              const auto bytes = as<std::streamoff>(input.tellg());
+              ArrayRequire(bytes > 0, ArrayErrorCode::kBackend);
+              hash.Word(as<std::uint64_t>(bytes));
+              input.seekg(0);
+              for (auto left = bytes; left > 0;) {
+                const auto count =
+                    std::min(left, as<std::streamoff>(buffer.size()));
+                input.read(buffer.data(), count);
+                ArrayRequire(!input.fail(), ArrayErrorCode::kBackend);
+                for (const char byte :
+                     std::span(buffer).first(as<std::size_t>(count))) {
+                  hash.Byte(as<std::uint8_t>(byte));
+                }
+                left -= count;
+              }
+            });
+      }
+      digest = hash.Finish();
+    });
+    context_.Broadcast(std::as_writable_bytes(std::span(digest)), 0);
+    return digest;
+  }
+
+  void Retain(std::span<const std::shared_ptr<MPS>> states,
+              const MultiMPS& continuation, bool forward, BasisDigest identity,
+              DMRGOccupation occupation, std::size_t inactive_sites,
+              std::size_t external_sites, DMRGRetainedMPSFiles& out) {
+    context_.Validate([&] {
+      ArrayRequire(out.roots_ == 0, ArrayErrorCode::kLayout);
+      // mps_dir_ holds the parent path while the session has activated its
+      // private frame. Publish into a sibling of that private directory.
+      out.path_.Assign(shared_.path.string());
+      out.path_.Append("-final");
+      out.source_version_ = view_.version;
+      out.source_lifetime_ = view_.lifetime;
+      out.identity_ = identity;
+      out.native_abi_ = NativeArchiveABI();
+      out.forward_ = forward;
+      out.occupation_ = occupation;
+      out.endpoint_sites_ = {inactive_sites, external_sites};
+      if (!Root()) {
+        return;
+      }
+      out.owned_ = std::filesystem::create_directory(out.path_.CStr());
+      ArrayRequire(out.owned_ && !states.empty(), ArrayErrorCode::kLayout);
+      out.roots_ = states.size();
+      const std::filesystem::path directory(out.path_.CStr());
+      const auto count = [&](const std::filesystem::path& path) {
+        const auto bytes = std::filesystem::file_size(path);
+        ArrayRequire(std::in_range<std::size_t>(bytes),
+                     ArrayErrorCode::kOverflow);
+        out.bytes_ = ArraySizeAdd(out.bytes_, as<std::size_t>(bytes));
+      };
+      const auto publish = [&](const std::filesystem::path& source) {
+        const auto destination = directory / source.filename();
+        std::error_code link_error;
+        std::filesystem::create_hard_link(source, destination, link_error);
+        if (link_error) {
+          ArrayRequire(std::filesystem::copy_file(source, destination),
+                       ArrayErrorCode::kBackend);
+        }
+        count(destination);
+      };
+      const auto save_info = [&](const MPS& state) {
+        const auto path = directory / (state.info->tag + "-info");
+        state.info->save_data(path.string());
+        count(path);
+      };
+      for (const auto& state : states) {
+        ArrayRequire(state->dot == 1 && state->center + 1 == state->n_sites,
+                     ArrayErrorCode::kLayout);
+        save_info(*state);
+        Solver::template VisitMPSFiles<true>(
+            *state, as<std::size_t>(state->n_sites), 1,
+            [&](const std::filesystem::path& source, bool exists) {
+              ArrayRequire(exists, ArrayErrorCode::kLayout);
+              publish(source);
+            });
+      }
+      ArrayRequire(
+          continuation.nroots == as<int>(states.size()) &&
+              (continuation.dot == 1 || continuation.dot == 2) &&
+              continuation.center ==
+                  (forward ? 0 : continuation.n_sites - continuation.dot),
+          ArrayErrorCode::kLayout);
+      save_info(continuation);
+      VisitContinuation<true>(
+          continuation, states.size(),
+          [&](const std::filesystem::path& path, bool present) {
+            if (present) {
+              publish(path);
+            }
+          });
+    });
+    std::array saved{out.roots_, out.bytes_};
+    context_.Broadcast(std::span(saved), 0);
+    out.roots_ = saved[0];
+    out.bytes_ = saved[1];
+  }
+
+  template <class Info>
+  std::shared_ptr<MultiMPS> LoadContinuation(
+      const DMRGRetainedMPSFiles& files, const std::shared_ptr<Info>& info,
+      BasisDigest identity, DMRGOccupation occupation,
+      std::size_t inactive_sites, std::size_t external_sites, std::size_t roots,
+      std::size_t bond) {
+    std::shared_ptr<MultiMPS> state;
+    context_.Validate([&] {
+      const bool imported = files.source_version_ == 0;
+      ArrayRequire(files.roots_ == roots && files.identity_ == identity &&
+                       files.native_abi_ == NativeArchiveABI() &&
+                       files.occupation_ == occupation &&
+                       files.endpoint_sites_ ==
+                           std::array{inactive_sites, external_sites} &&
+                       (imported || MatchesSource(files)),
+                   ArrayErrorCode::kLayout);
+      const std::filesystem::path directory(files.path_.CStr());
+      const auto saved = Make<block2::MultiMPSInfo<S>>(0);
+      std::ifstream stream(directory / (info->tag + "-info"), std::ios::binary);
+      int sites = 0;
+      stream.read(reinterpret_cast<char*>(&sites), sizeof(sites));
+      ArrayRequire(stream && sites == info->n_sites, ArrayErrorCode::kLayout);
+      stream.seekg(0);
+      saved->load_data(stream);
+      ArrayRequire(stream && saved->tag == info->tag &&
+                       saved->n_sites == info->n_sites &&
+                       saved->vacuum == info->vacuum &&
+                       saved->targets == info->targets &&
+                       saved->bond_dim <= bond,
+                   ArrayErrorCode::kLayout);
+      info->bond_dim = saved->bond_dim;
+      state = Make<MultiMPS>(info);
+      if (Root()) {
+        VisitContinuation<false>(
+            *state, roots,
+            [&](const std::filesystem::path& path, bool required) {
+              const auto file = directory / path.filename();
+              if (required || std::filesystem::exists(file)) {
+                ArrayRequire(std::filesystem::copy_file(file, path),
+                             ArrayErrorCode::kBackend);
+              }
+            });
+      }
+    });
+    context_.Validate([&] {
+      state->load_data();
+      ArrayRequire(state->n_sites == info->n_sites &&
+                       state->nroots == as<int>(roots) &&
+                       (state->dot == 1 || state->dot == 2) &&
+                       state->center ==
+                           (files.Forward() ? 0 : state->n_sites - state->dot),
+                   ArrayErrorCode::kLayout);
+    });
+    return state;
+  }
+
+  std::shared_ptr<MPS> LoadRetained(const DMRGRetainedMPSFiles& files,
+                                    std::string_view tag,
+                                    DMRGOccupation occupation,
+                                    std::size_t inactive_sites,
+                                    std::size_t external_sites) {
+    std::shared_ptr<MPS> state;
+    context_.Validate([&] {
+      ArrayRequire(files.roots_ && MatchesSource(files) &&
+                       files.occupation_ == occupation &&
+                       files.endpoint_sites_ ==
+                           std::array{inactive_sites, external_sites} &&
+                       !tag.empty() &&
+                       std::ranges::all_of(tag,
+                                           [](char c) {
+                                             return (c >= 'a' && c <= 'z') ||
+                                                    (c >= '0' && c <= '9') ||
+                                                    c == '-';
+                                           }),
+                   ArrayErrorCode::kLayout);
+      const std::filesystem::path source(files.path_.CStr());
+      const auto path = source / (std::string(tag) + "-info");
+      using Info = block2::MPSInfo<S>;
+      auto saved = Make<Info>(0);
+      std::ifstream stream(path, std::ios::binary);
+      ArrayRequire(!stream.fail(), ArrayErrorCode::kBackend);
+      saved->load_data(stream);
+      ArrayRequire(!stream.fail(), ArrayErrorCode::kBackend);
+      ArrayRequire(
+          saved->tag == tag && saved->target.n() >= 0 &&
+              as<std::size_t>(saved->target.n()) == occupation.TotalElectrons(),
+          ArrayErrorCode::kLayout);
+      auto info = Make<DMRGOccupationMPSInfo<S>>(
+          occupation, std::nullopt, saved->vacuum, saved->target, saved->basis,
+          inactive_sites, external_sites, resource_);
+      info->tag.assign(tag);
+      info->bond_dim = saved->bond_dim;
+      state = Make<MPS>(info);
+      if (Root()) {
+        Solver::template VisitMPSFiles<false>(
+            *state, as<std::size_t>(info->n_sites), 1,
+            [&](const std::filesystem::path& target, bool) {
+              ArrayRequire(std::filesystem::copy_file(
+                               source / target.filename(), target),
+                           ArrayErrorCode::kBackend);
+            });
+      }
+    });
+    context_.Validate([&] {
+      state->load_data();
+      ArrayRequire(state->n_sites == state->info->n_sites && state->dot == 1 &&
+                       state->center + 1 == state->n_sites,
+                   ArrayErrorCode::kLayout);
+    });
+    return state;
+  }
+
   // Collective wrapping of the root's private tensor publication. Native
   // Linear and Expect see a consistent one- or two-site boundary layout.
   static void Align(ExecutionContext& context,
@@ -199,20 +547,7 @@ class DMRGResponseSession {
                     const std::shared_ptr<block2::CG<S>>& cg, bool two_site) {
     context.Validate([&] {
       if (context.Rank() == 0) {
-        Solver::UseBoundarySite(state);
-        state->info->load_mutable();
-        while (state->center > 0) {
-          state->move_left(cg, nullptr);
-        }
-        if (state->canonical_form.front() == 'S') {
-          state->flip_fused_form(0, cg, nullptr);
-        }
-        if (two_site) {
-          state->dot = 2;
-          state->canonical_form.front() = 'C';
-        }
-        state->save_data();
-        state->info->deallocate_mutable();
+        RightGauge(state, cg, two_site);
       }
     });
     context.Validate([&] {
@@ -220,6 +555,25 @@ class DMRGResponseSession {
         state->load_data();
       }
     });
+  }
+
+  static void RightGauge(const std::shared_ptr<MPS>& state,
+                         const std::shared_ptr<block2::CG<S>>& cg,
+                         bool two_site) {
+    Solver::UseBoundarySite(state);
+    state->info->load_mutable();
+    while (state->center > 0) {
+      state->move_left(cg, nullptr);
+    }
+    if (state->canonical_form.front() == 'S') {
+      state->flip_fused_form(0, cg, nullptr);
+    }
+    if (two_site) {
+      state->dot = 2;
+      state->canonical_form.front() = 'C';
+    }
+    state->save_data();
+    state->info->deallocate_mutable();
   }
 
   // Root-local expectations require a complete, nonparallel MPO on the root.
@@ -287,6 +641,29 @@ class DMRGResponseSession {
   }
 
  private:
+  static constexpr auto NativeArchiveABI() {
+    return std::array<std::uint64_t, 4>{sizeof(T), sizeof(S),
+                                        sizeof(block2::ubond_t),
+                                        as<std::uint64_t>(std::endian::native)};
+  }
+
+  bool MatchesSource(const DMRGRetainedMPSFiles& files) const {
+    return files.source_version_ == view_.version &&
+           !files.source_lifetime_.owner_before(view_.lifetime) &&
+           !view_.lifetime.owner_before(files.source_lifetime_);
+  }
+
+  template <bool saving, class Visit>
+  static void VisitContinuation(const MultiMPS& state, std::size_t roots,
+                                Visit&& visit) {
+    // A native MPS built from metadata gets its own site count in load_data().
+    Solver::template VisitMPSFiles<saving>(
+        state, as<std::size_t>(state.info->n_sites), roots, visit);
+    if (roots == 1) {
+      visit(state.get_wfn_filename(0), true);
+    }
+  }
+
   struct Directory {
     std::filesystem::path path;
     bool owned = false;
@@ -319,6 +696,7 @@ class DMRGResponseSession {
   ExecutionContext& context_;
   PmrResource resource_;
   const ICNativeMPSView<T>& view_;
+  DMRGResponseFrameGuard frame_guard_;
   Directory shared_, local_;
   // Native DataFrame API uses std::string. These paths are bounded by
   // ScratchPath and charged to the native allowance.
@@ -394,7 +772,8 @@ template <class S, class T>
 std::shared_ptr<block2::MPS<S, T>> DMRGCombineResponseMPS(
     std::span<const std::shared_ptr<block2::MPS<S, T>>> states,
     std::span<const T> coefficients, std::string_view tag,
-    std::size_t site_limit, PmrResource& resource) {
+    std::size_t site_limit, PmrResource& resource,
+    std::shared_ptr<block2::MPSInfo<S>> info = {}) {
   using MPS = block2::MPS<S, T>;
   using Info = block2::MPSInfo<S>;
   using Unfused = block2::UnfusedMPS<S, T>;
@@ -406,9 +785,14 @@ std::shared_ptr<block2::MPS<S, T>> DMRGCombineResponseMPS(
   const auto& first = *states.front();
   const int n = first.n_sites;
   const S target = first.info->target, vacuum = first.info->vacuum;
-  auto info = std::allocate_shared<Info>(
-      std::pmr::polymorphic_allocator<Info>(&resource), n, vacuum, target,
-      first.info->basis);
+  if (!info) {
+    info = std::allocate_shared<Info>(
+        std::pmr::polymorphic_allocator<Info>(&resource), n, vacuum, target,
+        first.info->basis);
+  }
+  ArrayRequire(
+      info->n_sites == n && info->target == target && info->vacuum == vacuum,
+      ArrayErrorCode::kLayout);
   info->tag.assign(tag);
   auto out = std::allocate_shared<MPS>(
       std::pmr::polymorphic_allocator<MPS>(&resource), info);
