@@ -21,6 +21,14 @@
 #include <type_traits>
 #include <utility>
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 #include "utils/cast.hpp"
 
 namespace autoqc {
@@ -356,11 +364,14 @@ class Allocator {
   friend bool operator==(Allocator, Allocator) = default;
 
  private:
+  template <AllocatorElement>
+  friend class Buffer;
+
   template <AllocatorElement T, bool overwrite>
   [[nodiscard]] MemoryResult<std::span<T>> AllocInitialized(
       std::size_t count, std::size_t alignment = kDefaultAlignment,
-      std::source_location location =
-          std::source_location::current()) const noexcept {
+      std::source_location location = std::source_location::current(),
+      [[maybe_unused]] int workers = 1) const noexcept {
     using Result = MemoryResult<std::span<T>>;
     if (!ValidAlignment(alignment)) {
       return Result{MemoryError{MemoryErrorCode::kInvalidAlignment, count,
@@ -381,6 +392,19 @@ class Allocator {
     auto* pointer = reinterpret_cast<T*>(raw.Value().data());
     if constexpr (overwrite && std::is_trivially_default_constructible_v<T>) {
       std::uninitialized_default_construct_n(pointer, count);
+#ifdef _OPENMP
+    } else if (workers > 1 && bytes.Value() >= (1UZ << 20) &&
+               !omp_get_level()) {
+#pragma omp parallel num_threads(workers)
+      {
+        const auto lanes = as<std::size_t>(omp_get_num_threads()),
+                   lane = as<std::size_t>(omp_get_thread_num());
+        const auto n = count / lanes, rem = count % lanes;
+        std::uninitialized_value_construct_n(
+            pointer + n * lane + std::min(lane, rem),
+            n + as<std::size_t>(lane < rem));
+      }
+#endif
     } else {
       std::uninitialized_value_construct_n(pointer, count);
     }
@@ -396,9 +420,19 @@ static_assert(std::is_trivially_copyable_v<Allocator>);
 inline Allocator SystemAllocator() noexcept {
   static constexpr Allocator::VTable kVTable{
       [](void*, std::size_t bytes, std::size_t alignment) noexcept -> void* {
-        return ::operator new(
+        void* base = ::operator new(
             bytes, std::align_val_t(std::max(alignment, kDefaultAlignment)),
             std::nothrow);
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        // Hint only on whole 2 MiB ranges owned by this allocation.
+        constexpr std::size_t kPage = 2UZ << 20;
+        void* interior = base;
+        if (base && bytes >= (64UZ << 20) &&
+            std::align(kPage, kPage, interior, bytes)) {
+          (void)::madvise(interior, bytes - bytes % kPage, MADV_HUGEPAGE);
+        }
+#endif
+        return base;
       },
       [](void*, void*, std::size_t, std::size_t, std::size_t) noexcept {
         return false;
@@ -878,6 +912,19 @@ class Buffer {
       return MemoryResult<Buffer>{result.Error()};
     }
     return MemoryResult<Buffer>{Buffer(allocator, result.Value(), alignment)};
+  }
+  // Only first touch is parallel. The allocator is called once on the caller.
+  [[nodiscard]] static MemoryResult<Buffer> CreateParallel(
+      Allocator allocator, std::size_t count, int workers,
+      std::source_location location =
+          std::source_location::current()) noexcept {
+    auto result = allocator.AllocInitialized<T, false>(count, kDefaultAlignment,
+                                                       location, workers);
+    if (!result) {
+      return MemoryResult<Buffer>{result.Error()};
+    }
+    return MemoryResult<Buffer>{
+        Buffer(allocator, result.Value(), kDefaultAlignment)};
   }
   [[nodiscard]] static MemoryResult<Buffer> CreateForOverwrite(
       Allocator allocator, std::size_t count,

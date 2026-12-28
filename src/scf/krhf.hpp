@@ -9,6 +9,11 @@
 #include <limits>
 #include <span>
 #include <type_traits>
+#include <utility>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #include "mol/basis.hpp"
 #include "mol/gto_types.hpp"
@@ -25,6 +30,7 @@
 #include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
+#include "utils/solver.hpp"
 #include "wavefunction.hpp"
 
 namespace autoqc {
@@ -119,35 +125,81 @@ class SCFKramersOrbitalsFor : public Physical {
                  ArrayErrorCode::kLayout);
     CheckWorkspace(problem.overlap, transform);
     ArrayCheckOutput(transform, problem.overlap);
-    const auto prepared_metric = Physical::PrepareMetric(
-        problem, Matrix(1, frame_.dimension, frame_.dimension));
-    PackPaired(prepared_metric);
     const auto n = frame_.dimension, square = n * n;
-    const auto report =
-        KramersMetricInto(Matrix(0, n, n).AsConst(), Matrix(1, n, n),
-                          {workspace_.scalar.subspan(2 * square, 2 * square),
-                           workspace_.real,
-                           {}},
-                          cutoff, kMaxAllocation, relative_tolerance_);
+    // RKB uses one diagonal preconditioner per Kramers pair. Independent
+    // square roots can break exact time reversal by a rounding unit.
+    constexpr bool scaled = requires {
+      Physical::ValidateMetric(problem);
+      Physical::MetricScale(problem.overlap, 0);
+    };
+    const auto scale = [&](std::size_t i) {
+      if constexpr (scaled) {
+        return Physical::MetricScale(problem.overlap, order_[i % (n / 2)]);
+      } else {
+        return 1.;
+      }
+    };
+    if constexpr (scaled) {
+      Physical::ValidateMetric(problem);
+      const auto factors = workspace_.real.first(n);
+      for (auto i = 0UZ; i < n; ++i) {
+        factors[i] = scale(i);
+      }
+      auto packed = Matrix(0, n, n);
+      for (auto i = 0UZ; i < n; ++i) {
+        for (auto j = 0UZ; j < n; ++j) {
+          packed.At({i, j}) = problem.overlap.At({order_[i], order_[j]}) *
+                              factors[i] * factors[j];
+        }
+      }
+      SCFCheckHermitian(packed.AsConst());
+    } else {
+      PackPaired(Physical::PrepareMetric(problem, Matrix(1, n, n)));
+    }
+    const auto report = [&] {
+      if constexpr (scaled) {
+        if (SeparatedRkb(Matrix(0, n, n).AsConst(), n / 4) &&
+            SplitKramersMetric(cutoff)) {
+          return KramersEigenReport{n, 0};
+        }
+      }
+      return KramersMetricInto(
+          Matrix(0, n, n).AsConst(), Matrix(1, n, n),
+          {workspace_.scalar.subspan(2 * square, 2 * square),
+           workspace_.real,
+           {}},
+          cutoff, kMaxAllocation, relative_tolerance_);
+    }();
     ArrayRequire(report.info == 0, ArrayErrorCode::kBackend);
     if constexpr (requires { Physical::ValidateRank(frame_, report.rank); }) {
       Physical::ValidateRank(frame_, report.rank);
     }
-    for (std::size_t i = 0; i < n; ++i) {
-      for (std::size_t j = 0; j < n; ++j) {
-        transform.At({order_[i], j}) = Matrix(1, n, n).At({i, j});
+    const auto x = Matrix(1, n, n);
+    for (auto i = 0UZ; i < n; ++i) {
+      const auto factor = scale(i);
+      for (auto j = 0UZ; j < n; ++j) {
+        transform.At({order_[i], j}) = x.At({i, j}) * factor;
       }
     }
-    Physical::FinishMetric(
-        problem,
-        NDArray<Scalar, 2>(transform.Storage(), {n, report.rank},
-                           {transform.strides()[0], transform.strides()[1]},
-                           transform.Origin()));
+    if constexpr (!scaled) {
+      Physical::FinishMetric(
+          problem,
+          NDArray<Scalar, 2>(transform.Storage(), {n, report.rank},
+                             {transform.strides()[0], transform.strides()[1]},
+                             transform.Origin()));
+    }
     return report.rank;
   }
   void Diagonalize(NDArray<const Scalar, 2> fock, SCFStateView<Scalar> state,
                    std::size_t channel, SCFOccupation filling,
-                   NDArray<const Scalar, 2> transform) const {
+                   NDArray<const Scalar, 2> transform, int threads = 1) const {
+    ArrayRequire(threads > 0, ArrayErrorCode::kThread);
+#ifdef _OPENMP
+    if (omp_get_level() != 0) {
+      threads = 1;
+    }
+#endif
+    const BlasThreadScope scope(threads);
     const auto n = frame_.dimension, rank = transform.shape()[1],
                half = rank / 2;
     ArrayRequire(state.frame == frame_ && state.channels == 1 && channel == 0 &&
@@ -162,10 +214,39 @@ class SCFKramersOrbitalsFor : public Physical {
     ArrayCheckOutput(c, fock, transform, energies, occupations);
     ArrayCheckOutput(energies, fock, transform, occupations);
     ArrayCheckOutput(occupations, fock, transform);
-    PackPaired(fock);  // Reject a time-odd operator, never silently project it.
-    CopyInto(fock, Matrix(0, n, n));
-    MatmulInto(Matrix(0, n, n), transform, Matrix(1, n, rank));
-    MatmulInto(transform.Adjoint(), Matrix(1, n, rank), Matrix(2, rank, rank));
+    PackPaired(
+        fock,
+        threads);  // Reject a time-odd operator, never silently project it.
+    const auto quarter = n / 4;
+    const auto ranges = [&](auto i) {
+      const auto row = (i % 2) * half;
+      return std::pair{NDArraySlice::Range(row, row + half),
+                       NDArraySlice::Range(i * quarter, (i + 1) * quarter)};
+    };
+    // A caller-supplied transform may have a different gauge.
+    const bool split = rank == n && fock.IsContiguous() &&
+                       transform.IsContiguous() && !fock.IsConjugated() &&
+                       !transform.IsConjugated() &&
+                       SeparatedRkb(transform, half);
+    if (split) {
+      auto tmp = Matrix(1, n, n), reduced = Matrix(2, n, n);
+      for (auto i = 0UZ; i < 4; ++i) {
+        const auto [row, col] = ranges(i);
+        MatmulInto(fock.SliceAxis(1, row),
+                   transform.SliceAxis(0, row).SliceAxis(1, col),
+                   tmp.SliceAxis(1, col));
+      }
+      for (auto i = 0UZ; i < 4; ++i) {
+        const auto [row, col] = ranges(i);
+        MatmulInto(transform.SliceAxis(0, row).SliceAxis(1, col).Adjoint(),
+                   tmp.SliceAxis(0, row), reduced.SliceAxis(0, col));
+      }
+    } else {
+      MatmulInto(fock, transform, Matrix(1, n, rank),
+                 Matrix(0, n, n).Storage());
+      MatmulInto(transform.Adjoint(), Matrix(1, n, rank),
+                 Matrix(2, rank, rank));
+    }
     const auto square = n * n;
     const NDArray<double, 1> eigen(workspace_.real.first(half), {half});
     const int info = KramersEighInto(
@@ -173,18 +254,46 @@ class SCFKramersOrbitalsFor : public Physical {
         {workspace_.scalar.subspan(3 * square, square),
          workspace_.real.subspan(n / 2),
          {}},
-        kMaxAllocation, relative_tolerance_);
+        kMaxAllocation, relative_tolerance_, threads);
     ArrayRequire(info == 0, ArrayErrorCode::kBackend);
-    MatmulInto(transform, Matrix(0, rank, rank), Matrix(1, n, rank));
-    for (auto value : Matrix(1, n, rank).Storage()) {
+    // An expert-supplied metric need not have the paired gauge produced by
+    // KramersMetricInto.
+    const bool paired = SpinorHasKramersPartners(
+        transform.SliceAxis(1, NDArraySlice::Range(0, half)),
+        transform.SliceAxis(1, NDArraySlice::Range(half, rank)), order_);
+    const auto width = paired ? half : rank;
+    const auto vectors =
+        Matrix(0, rank, rank).SliceAxis(1, NDArraySlice::Range(0, width));
+    const auto solutions = Matrix(1, n, width);
+    if (split) {
+      for (auto i = 0UZ; i < 4; ++i) {
+        const auto [row, col] = ranges(i);
+        MatmulInto(transform.SliceAxis(0, row).SliceAxis(1, col),
+                   vectors.SliceAxis(0, col), solutions.SliceAxis(0, row), {},
+                   Scalar{1}, i < 2 ? Scalar{} : Scalar{1});
+      }
+    } else {
+      MatmulInto(transform, vectors, solutions);
+    }
+    for (auto value : solutions.Storage().first(n * width)) {
       ArrayRequire(std::isfinite(value.real()) && std::isfinite(value.imag()),
                    ArrayErrorCode::kNumeric);
     }
-    for (std::size_t i = 0; i < n; ++i) {
-      for (std::size_t j = 0; j < n; ++j) {
-        c.At({i, j}) = j < rank
-                           ? Matrix(1, n, rank).At({i, j / 2 + (j % 2) * half})
-                           : Scalar{};
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(threads) if (threads > 1) schedule(static)
+#endif
+    for (auto i = 0UZ; i < n / 2; ++i) {
+      const auto a = order_[i], b = order_[n / 2 + i];
+      const auto* u = solutions.data() + a * width;
+      const auto* v = solutions.data() + b * width;
+      for (auto j = 0UZ; j < half; ++j) {
+        c.At({a, 2 * j}) = u[j];
+        c.At({b, 2 * j}) = v[j];
+        c.At({a, 2 * j + 1}) = paired ? -std::conj(v[j]) : u[j + half];
+        c.At({b, 2 * j + 1}) = paired ? std::conj(u[j]) : v[j + half];
+      }
+      for (auto j = rank; j < n; ++j) {
+        c.At({a, j}) = c.At({b, j}) = Scalar{};
       }
     }
     for (std::size_t j = 0; j < n; ++j) {
@@ -196,6 +305,63 @@ class SCFKramersOrbitalsFor : public Physical {
   }
 
  private:
+  // Columns are [L,S,ΘL,ΘS]. Metric rows use that same order, whereas
+  // the final transform has native [L,ΘL,S,ΘS] rows.
+  bool SeparatedRkb(NDArray<const Scalar, 2> a, std::size_t rows) const {
+    const auto n = frame_.dimension, k = n / 4;
+    if (frame_.layout != AOFrameLayout::kRkb || n < 192 || n % 4) {
+      return false;
+    }
+    for (auto i = 0UZ; i < n; ++i) {
+      const auto other = (i / rows) % 2 ? 0UZ : k;
+      for (auto j = other; j < other + k; ++j) {
+        if (a.At({i, j}) != Scalar{} || a.At({i, j + 2 * k}) != Scalar{}) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  // Use the two independent eigensystems only at full global metric rank.
+  bool SplitKramersMetric(double cutoff) const {
+    const auto n = frame_.dimension, h = n / 2, k = h / 2;
+    const auto packed = Matrix(0, n, n);
+    const auto x = Matrix(1, n, n), block = Matrix(2, h, h),
+               v = Matrix(3, h, h);
+    const auto levels = workspace_.real.first(h);
+    FillInto(x, Scalar{});
+    for (auto component : {0UZ, 1UZ}) {
+      const auto entry = [&](auto i) {
+        return i % k + (i / k) * h + component * k;
+      };
+      for (auto i = 0UZ; i < h; ++i) {
+        for (auto j = 0UZ; j < h; ++j) {
+          block.At({i, j}) = packed.At({entry(i), entry(j)});
+        }
+      }
+      const NDArray<double, 1> values(levels.subspan(component * k, k), {k});
+      const int info = KramersEighInto(
+          block.AsConst(), values, v,
+          {workspace_.scalar.last(h * h), workspace_.real.subspan(h, k), {}},
+          kMaxAllocation, relative_tolerance_);
+      if (info || !(values.At({0}) / values.At({k - 1}) > cutoff)) {
+        return false;
+      }
+      for (auto j = 0UZ; j < h; ++j) {
+        const auto norm = std::sqrt(values.At({j % k}));
+        for (auto i = 0UZ; i < h; ++i) {
+          const auto z = v.At({i, j}) / norm;
+          ArrayRequire(SolverFinite(z), ArrayErrorCode::kNumeric);
+          x.At({entry(i), entry(j)}) = z;
+        }
+      }
+    }
+    return cutoff > 0 && std::min(levels[0], levels[k]) /
+                                 std::max(levels[k - 1], levels[h - 1]) >
+                             cutoff;
+  }
+
   static void CheckFilling(SCFOccupation filling, std::size_t rank) {
     ArrayRequire(filling.weight == 1 && filling.first % 2 == 0 &&
                      filling.count % 2 == 0 && filling.first <= rank &&
@@ -223,16 +389,19 @@ class SCFKramersOrbitalsFor : public Physical {
     return {workspace_.scalar.subspan(slot * square, rows * cols),
             {rows, cols}};
   }
-  void PackPaired(NDArray<const Scalar, 2> input) const {
+  void PackPaired(NDArray<const Scalar, 2> input, int threads = 1) const {
     const auto n = frame_.dimension;
     ArrayRequire(input.shape()[0] == n && input.shape()[1] == n);
     auto packed = Matrix(0, n, n);
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(threads) if (threads > 1) schedule(static)
+#endif
     for (std::size_t i = 0; i < n; ++i) {
       for (std::size_t j = 0; j < n; ++j) {
         packed.At({i, j}) = input.At({order_[i], order_[j]});
       }
     }
-    KramersCheckHermitian(packed.AsConst(), relative_tolerance_);
+    KramersCheckHermitian(packed.AsConst(), relative_tolerance_, threads);
   }
   AOFrame frame_;
   std::span<const std::size_t> order_;
@@ -385,7 +554,9 @@ class KramersReferenceDriver
           plan, rhs, owned.GetAllocator(),
           JKContractionPolicy(algorithm, GtoSymmetry::kS1, rhs,
                               context.Policy()),
-          JKIntegralOrder::kNative, &context);
+          JKIntegralOrder::kNative, &context,
+          JKProjection{as<std::size_t>(owned.View().electrons), false,
+                       JKPairing::kKramers});
       return consume(plan.Frame(), workspace);
     }
   }

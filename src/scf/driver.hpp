@@ -621,7 +621,20 @@ class HartreeFock : public SCFIndependentOrbitals {
   }
 
   BasisDigest Identity() const {
-    return static_cast<const Derived&>(*this).MakeIdentity();
+    const auto method = static_cast<const Derived&>(*this).MakeIdentity();
+    const auto* factors = molecule_.View().coulomb;
+    if (!factors) {
+      return method;
+    }
+    BasisHash hash;
+    hash.Text("autoqc-fitted-hf-v1");
+    for (auto byte : method) {
+      hash.Byte(byte);
+    }
+    for (auto byte : factors->identity) {
+      hash.Byte(byte);
+    }
+    return hash.Finish();
   }
   BasisDigest MakeIdentity() const {
     BasisHash hash;
@@ -831,6 +844,20 @@ class HartreeFock : public SCFIndependentOrbitals {
   }
 
  protected:
+  static constexpr JKPairing Pairing() {
+    using W = typename Derived::WaveFunctionType;
+    return std::same_as<typename ReferenceTraits<W>::Constraint, KramersPaired>
+               ? JKPairing::kKramers
+               : JKPairing::kGeneral;
+  }
+  static JKProjection Projection(std::span<const SCFOccupation> filling) {
+    if constexpr (Derived::kJKChannels == Derived::kChannels) {
+      return {std::ranges::max(filling, {}, &SCFOccupation::count).count, false,
+              Pairing()};
+    }
+    return {};
+  }
+
   // Same prepared task domain for SCF iterations and standalone responses.
   // Only consume runs on root; every rank participates until it returns.
   template <class OneBody, class Consume>
@@ -891,7 +918,7 @@ class HartreeFock : public SCFIndependentOrbitals {
         work.emplace(*plan, rhs, allocator,
                      JKContractionPolicy(algorithm, GtoSymmetry::kS1, rhs,
                                          local.Policy()),
-                     &local);
+                     &local, Pairing());
       } else {
         const auto pairs = [&] {
           if constexpr (std::same_as<Integral, double>) {
@@ -909,7 +936,12 @@ class HartreeFock : public SCFIndependentOrbitals {
         work.emplace(
             *plan, rhs, allocator,
             JKContractionPolicy(algorithm, policy_storage, rhs, local.Policy()),
-            JKIntegralOrder::kNative, &local);
+            JKIntegralOrder::kNative, &local,
+            response_algorithm || !plan->Fitted()
+                ? JKProjection{}
+                : Projection(Derived::Filling(
+                      as<std::int64_t>(result.Molecule().View().electrons),
+                      spin_)));
       }
       external.emplace(
           owner->ReserveExternalBytes(work->ExternalPayloadBytes()));
@@ -1632,7 +1664,7 @@ class HartreeFock : public SCFIndependentOrbitals {
                 plan, rhs, allocator,
                 JKContractionPolicy(algorithm, Derived::IntegralStorage(), rhs,
                                     jk_context.Policy()),
-                JKIntegralOrder::kNative, &jk_context);
+                JKIntegralOrder::kNative, &jk_context, Projection(filling));
             return execute(plan.Frame(), jk);
           } else {
             return prepare(owned, request, algorithm, jk_context, rhs, execute);

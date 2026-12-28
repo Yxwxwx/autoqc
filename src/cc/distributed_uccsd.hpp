@@ -1208,11 +1208,11 @@ UnrestrictedCCSDMethod<Reference>::RunCollective(
     // Select only after all ranks agree on the domains, so a budget failure
     // can retry the same layout on every rank.
     if (selected_fields && !restart && !checkpoint_layout) {
-      // Retain coarse contractions as the virtual spaces grow. Cap the
-      // per-panel rank-four footprint at 16^4 elements.
+      // Fitted panels bypass the AO^4 transformation scratch. Retry with
+      // smaller tiles if the Wick workspace does not fit.
       const auto coarse =
           std::clamp(ArraySizeAdd(std::ranges::max(domains), 1) / 2,
-                     Result::kWidth + 1, 16UZ);
+                     Result::kWidth + 1, mol.View().coulomb ? 28UZ : 16UZ);
       const auto tiles = [&](std::size_t edge) {
         std::size_t count = 1;
         for (const auto n : domains) {
@@ -1532,7 +1532,28 @@ UnrestrictedCCSDMethod<Reference>::RunCollective(
       }
     }
     using Transform = AO2MOGtoOutcoreWorkspace<T, 1>;
-    {
+    if (const auto* fit = mol.View().coulomb; fit && fit->Rank()) {
+      BudgetAllocator workspace(p, room());
+      ForEachFittedMOBlock<false>(
+          mol.View(), std::array{select(0), select(1)}, 0, fit->Rank(),
+          workspace, execution, &context, [&](const auto& slabs, T beta) {
+            for (auto g = 0UZ; g < integrals.size(); ++g) {
+              const auto l = g == 2 ? 1UZ : 0UZ, r = g == 0 ? 0UZ : 1UZ;
+              for (auto mask = 0UZ; mask < integrals[g].size(); ++mask) {
+                if (!integrals[g][mask]) {
+                  continue;
+                }
+                const auto view = integrals[g][mask]->Handle();
+                ForLocalCCSDTiles(view, [&](auto id, auto tile) {
+                  ContractFittedCCTile<false>(
+                      slabs[l], slabs[r], {no[l], no[r]}, mask,
+                      view.Descriptor().TileOrigin(id), tile, workspace,
+                      execution, T(scale), beta);
+                });
+              }
+            }
+          });
+    } else {
       std::optional<GtoPlan> source;
       context.Validate([&] {
         auto req =

@@ -9,7 +9,8 @@
 #include <utility>
 
 #include "ao2mo/distributed.hpp"
-#include "ao2mo/plan.hpp"  // IWYU pragma: export
+#include "ao2mo/fitting.hpp"  // IWYU pragma: export
+#include "ao2mo/plan.hpp"     // IWYU pragma: export
 #include "mol/mole_builder.hpp"
 #include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"

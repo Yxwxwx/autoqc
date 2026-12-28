@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <compare>
 #include <cstddef>
 #include <limits>
@@ -46,7 +47,7 @@ class DistributedWickValueProgram {
     std::array<std::ptrdiff_t, Data::kRank> strides{};
     std::size_t count = 0, offset = 0, phase = 0, owner = 0;
     std::size_t inbound = kNone;
-    bool fixed = false;
+    bool fixed = false, recompute = false;
   };
   struct Task {
     std::array<std::size_t, 2> sources;
@@ -58,7 +59,7 @@ class DistributedWickValueProgram {
     std::size_t begin, end, first_tile, tiles;
   };
   struct Dependency {
-    std::size_t phase, owner, consumer, tile;
+    std::size_t phase, owner, tile;
     auto operator<=>(const Dependency&) const = default;
   };
   struct Fetch {
@@ -79,6 +80,38 @@ class DistributedWickValueProgram {
     }
     return fixed;
   }();
+  // Load an invariant (ca|db) only once in the GEMM order (ab,cd).
+  // The GA tile coordinates stay unchanged, including uneven edge tiles.
+  static constexpr std::array kLadderOrder{1, 3, 0, 2};
+  static constexpr auto kPackedLadders = [] {
+    std::array<bool, Data::kSlots> packed{};
+    for (const auto& step : Data::steps) {
+      const auto s = step.inputs[0];
+      if (s < Data::kLeaves && kFixedSlots[s] &&
+          step.ranks == std::array{4UZ, 4UZ} && step.output_rank == 4 &&
+          step.labels[0] == step.labels[4] &&
+          step.labels[2] == step.labels[5] &&
+          step.labels[1] == step.free_labels[0] &&
+          step.labels[3] == step.free_labels[1] &&
+          std::ranges::find(Data::outputs, s) == Data::outputs.end()) {
+        packed[s] = true;
+      }
+    }
+    return packed;
+  }();
+  // Inputs are complete before their first use. Distinct outputs at a
+  // common depth can run together even if they belong to different steps.
+  static constexpr auto kDepth = [] {
+    std::array<std::size_t, Data::kSlots> depth{};
+    for (const auto& s : Data::steps) {
+      depth[s.output] = std::max(
+          {depth[s.output], 1 + depth[s.inputs[0]], 1 + depth[s.inputs[1]]});
+    }
+    return depth;
+  }();
+  static std::size_t Depth(const Task& t) {
+    return kDepth[Data::steps[t.step].output];
+  }
   using Input = NDArray<const T>;
 
  public:
@@ -153,9 +186,9 @@ class DistributedWickValueProgram {
       if (!fixed_ready_ || !tiles_[task.target].fixed) {
         const auto& step = Data::steps[task.step];
         const auto ports = Ports(task);
-        task.plan->Execute(std::span(ports).first(PortCount(step)),
-                           Target(task), scratch, Coefficient(step),
-                           task.overwrite ? T{} : T{1});
+        WickExecuteValueInto<T>(
+            *task.plan, std::span(ports).first(PortCount(step)), Target(task),
+            scratch, Coefficient(step), task.overwrite);
       }
     };
     for (std::size_t phase = 0; phase <= phases_; ++phase) {
@@ -177,6 +210,10 @@ class DistributedWickValueProgram {
           ArrayRequire(ready, ArrayErrorCode::kCommunication);
         }
         batch.Wait();
+      });
+      // A passive-target MPI transport can require progress on the peer.
+      // Drain every reader before any rank starts a long local contraction.
+      CollectivePhase(context_, [&] {
         while (work < tasks_.size() && tasks_[work].phase == phase) {
           if (team == teams_.size() || teams_[team].begin != work) {
             contract(work++, scratch_.Span());
@@ -185,12 +222,14 @@ class DistributedWickValueProgram {
           const auto& group = teams_[team++];
           if (!fixed_ready_ || !tiles_[tasks_[work].target].fixed) {
             const auto lanes = std::min(team_threads_, group.tiles);
+            std::atomic<std::size_t> next{lanes};
             context_.ForEach(lanes, [&](std::size_t lane, WorkerContext) {
               const auto scratch =
                   lane == 0 ? scratch_.Span()
                             : team_scratch_.Span().subspan(
                                   (lane - 1) * team_stride_, team_stride_);
-              for (std::size_t tile = lane; tile < group.tiles; tile += lanes) {
+              for (std::size_t tile = lane; tile < group.tiles;
+                   tile = next.fetch_add(1, std::memory_order_relaxed)) {
                 const auto first = group.first_tile + tile;
                 const auto end =
                     tile + 1 < group.tiles ? team_tiles_[first + 1] : group.end;
@@ -228,7 +267,7 @@ class DistributedWickValueProgram {
             const auto& slot = slots_[s];
             ArrayRequire(layout.TileCount() == slot.count,
                          ArrayErrorCode::kLayout);
-            for (std::size_t i = 0; i < layout.LocalTileCount(); ++i) {
+            const auto load = [&](std::size_t i, WorkerContext) {
               const auto id = layout.LocalTileId(i);
               const auto& tile = tiles_[slot.first + id];
               const auto lease = view.LocalTile(id);
@@ -238,8 +277,21 @@ class DistributedWickValueProgram {
               ArrayRequire(tile.owner == rank_ &&
                                std::ranges::equal(real_shape, from.shape()),
                            ArrayErrorCode::kLayout);
-              PackRangeInto(from, 0,
-                            local_.Span().subspan(tile.offset, tile.count));
+              const auto dest = local_.Span().subspan(tile.offset, tile.count);
+              if constexpr (requires { from.TransposeView(kLadderOrder); }) {
+                if (kPackedLadders[s]) {
+                  PackRangeInto(from.TransposeView(kLadderOrder), 0, dest);
+                  return;
+                }
+              }
+              PackRangeInto(from, 0, dest);
+            };
+            if (kPackedLadders[s]) {
+              context_.ForEach(layout.LocalTileCount(), load);
+            } else {
+              for (auto i = 0UZ; i < layout.LocalTileCount(); ++i) {
+                load(i, {});
+              }
             }
           },
           fields[binding]);
@@ -319,9 +371,12 @@ class DistributedWickValueProgram {
       const auto grid = std::span(slot.grid).first(spec.arity);
       slot.first = tiles_.size();
       slot.count = ArrayProduct(grid);
-      const bool root =
-          std::ranges::find(Data::outputs, s) != Data::outputs.end();
-      const auto shift = s > kLiteral && !root ? s % ranks_ : 0UZ;
+      // Align equal grids. Rotate only short intermediate grids that would
+      // otherwise concentrate all their work on the first few ranks.
+      const bool rotate =
+          slot.count < ranks_ && s > kLiteral &&
+          std::ranges::find(Data::outputs, s) == Data::outputs.end();
+      const auto shift = rotate ? s % ranks_ : 0UZ;
       for (std::size_t i = 0; i < slot.count; ++i) {
         auto& tile = tiles_.emplace_back();
         tile.owner = (i + shift) % ranks_;
@@ -333,7 +388,19 @@ class DistributedWickValueProgram {
           code /= grid[a];
         }
         const auto shape = std::span(tile.shape).first(spec.arity);
-        ContiguousStrides(shape, std::span(tile.strides).first(spec.arity));
+        if (kPackedLadders[s]) {
+          std::array<std::size_t, 4> order{};
+          std::array<std::ptrdiff_t, 4> strides{};
+          for (auto a = 0UZ; a < order.size(); ++a) {
+            order[a] = shape[kLadderOrder[a]];
+          }
+          ContiguousStrides(order, strides);
+          for (auto a = 0UZ; a < order.size(); ++a) {
+            tile.strides[kLadderOrder[a]] = strides[a];
+          }
+        } else {
+          ContiguousStrides(shape, std::span(tile.strides).first(spec.arity));
+        }
         tile.count = ArrayProduct(shape);
       }
     }
@@ -421,15 +488,10 @@ class DistributedWickValueProgram {
     const auto from = [&](std::size_t i) {
       return std::ranges::equal_range(incoming, i, {}, &Edge::first);
     };
-    const auto to = [&](std::size_t i) {
-      return std::ranges::equal_range(outgoing, i, {}, &Edge::first);
-    };
     std::pmr::vector<std::size_t> load(ranks_, 0UZ, &resource_),
         steady_load(ranks_, 0UZ, &resource_),
         counts(ArrayMultiply(tiles_.size(), ranks_), 0UZ, &resource_),
         movable(&resource_);
-    std::pmr::vector<std::array<std::size_t, 2>> priority(tiles_.size(), {},
-                                                          &resource_);
     const auto consumer = [&](std::size_t i, std::size_t rank) -> std::size_t& {
       return counts[i * ranks_ + rank];
     };
@@ -450,18 +512,8 @@ class DistributedWickValueProgram {
       const auto& slot = slots_[s];
       for (std::size_t i = slot.first; i < slot.first + slot.count; ++i) {
         movable.push_back(i);
-        auto& weight = priority[i];
-        weight[tiles_[i].fixed] = ArrayMultiply(tiles_[i].count, to(i).size());
-        for (const auto& edge : from(i)) {
-          const auto& source = tiles_[edge.second];
-          weight[source.fixed] =
-              ArraySizeAdd(weight[source.fixed], source.count);
-        }
       }
     }
-    std::ranges::sort(movable, [&](std::size_t a, std::size_t b) {
-      return priority[a] != priority[b] ? priority[a] > priority[b] : a < b;
-    });
     const auto load_cap = [&](std::span<const std::size_t> loads) {
       const auto total =
           std::accumulate(loads.begin(), loads.end(), 0UZ,
@@ -477,7 +529,8 @@ class DistributedWickValueProgram {
     };
     // Rank each move by recurring traffic first and one-time traffic second.
     // Count a source once per consumer rank, regardless of its local uses.
-    for (int sweep = 0; sweep < 4; ++sweep) {
+    for (int sweep = 0; sweep < 6; ++sweep) {
+      bool moved = false;
       for (const auto i : movable) {
         auto& tile = tiles_[i];
         const auto old = tile.owner;
@@ -507,6 +560,11 @@ class DistributedWickValueProgram {
                   distance(source.owner, rank) * source.count;
             }
           }
+          // A traffic-neutral move can serialize two phases even if
+          // the total FLOPs remain balanced. Retain the cyclic tie break.
+          if (delta == std::array<double, 2>{}) {
+            continue;
+          }
           choice = std::min(
               choice,
               std::tuple{
@@ -525,7 +583,31 @@ class DistributedWickValueProgram {
           steady_load[old] -= recurring;
           steady_load[chosen] += recurring;
           tile.owner = chosen;
+          moved = true;
         }
+      }
+      if (!moved) {
+        break;
+      }
+    }
+    if (nodes.empty()) {
+      return;
+    }
+    // A copy or outer product can replace a cross-node read in its receive
+    // buffer if all inputs are already local or independently requested.
+    for (const auto i : movable) {
+      auto& tile = tiles_[i];
+      if (nodes[tile.owner] == nodes[rank_] || !consumer(i, rank_) ||
+          work[i] > ArrayMultiply(2, tile.count)) {
+        continue;
+      }
+      if (std::ranges::all_of(from(i), [&](const auto& edge) {
+            const auto src = edge.second;
+            return tiles_[src].owner == rank_ || consumer(src, rank_);
+          })) {
+        tile.recompute = true;
+        tile.inbound = remote_count_;
+        remote_count_ = ArraySizeAdd(remote_count_, tile.count);
       }
     }
   }
@@ -545,12 +627,11 @@ class DistributedWickValueProgram {
           const bool remote = dst.owner != tile.owner;
           const auto available = sid > kLiteral ? tile.phase + remote : 0UZ;
           phase = std::max(phase, available);
-          if (remote) {
-            dependencies.push_back(
-                {available, tile.owner, dst.owner, input[p]});
+          if (remote && dst.owner == rank_ && !tile.recompute) {
+            dependencies.push_back({available, tile.owner, input[p]});
           }
         }
-        if (dst.owner == rank_) {
+        if (dst.owner == rank_ || dst.recompute) {
           tasks_.push_back(
               {input, s, to, phase, tasks_.size(), step.first && r == 0});
         }
@@ -558,19 +639,32 @@ class DistributedWickValueProgram {
       dst.phase = phase;
       phases_ = std::max(phases_, phase);
       for (std::size_t t = begin; t < tasks_.size(); ++t) {
-        tasks_[t].phase = phase;
+        // Recompute in the original receive phase, after the source fetches.
+        tasks_[t].phase = phase + dst.recompute;
       }
     });
-    std::ranges::sort(tasks_, [](const Task& a, const Task& b) {
-      return std::tie(a.phase, a.sequence) < std::tie(b.phase, b.sequence);
+    // Group writes to one tile in equation order. Start expensive tiles
+    // first to keep stragglers off the critical path at the next phase.
+    std::pmr::vector<std::size_t> cost(tiles_.size(), 0UZ, &resource_);
+    for (const auto& t : tasks_) {
+      cost[t.target] =
+          ArraySizeAdd(cost[t.target], ContractionWork(t.step, t.sources));
+    }
+    std::ranges::sort(tasks_, {}, [&](const Task& t) {
+      return std::tuple{
+          t.phase,
+          Depth(t),
+          tiles_[t.target].fixed,
+          std::numeric_limits<std::size_t>::max() - cost[t.target],
+          t.target,
+          t.sequence};
     });
   }
 
   void PrepareFetches(std::pmr::vector<Dependency>& dependencies) {
     // Keep immutable panels in separate requests so later epochs can skip them.
     const auto group = [&](const Dependency& dep) {
-      return std::tuple{dep.phase, dep.owner, dep.consumer,
-                        tiles_[dep.tile].fixed};
+      return std::tuple{dep.phase, dep.owner, tiles_[dep.tile].fixed};
     };
     std::ranges::sort(dependencies, {}, [&](const Dependency& dep) {
       return std::pair{group(dep), dep.tile};
@@ -583,10 +677,6 @@ class DistributedWickValueProgram {
                                  max_int / sizeof(T), max_extent});
     const auto max_displacement = std::min(max_int, max_extent - limit);
     for (auto first = dependencies.begin(); first != end;) {
-      if (first->consumer != rank_) {
-        ++first;
-        continue;
-      }
       std::array<int, 16> lengths{}, displacements{};
       std::size_t start = 0, destination = remote_count_, blocks = 0, count = 0,
                   previous_end = 0;
@@ -661,8 +751,10 @@ class DistributedWickValueProgram {
   NDArray<T> Target(const Task& task) {
     const auto& tile = tiles_[task.target];
     const auto r = Data::steps[task.step].output_rank;
-    return NDArray<T>(local_.Span().subspan(tile.offset, tile.count),
-                      std::span(tile.shape).first(r),
+    const auto values = tile.recompute
+                            ? remote_.Span().subspan(tile.inbound, tile.count)
+                            : local_.Span().subspan(tile.offset, tile.count);
+    return NDArray<T>(values, std::span(tile.shape).first(r),
                       std::span(tile.strides).first(r));
   }
 
@@ -685,15 +777,17 @@ class DistributedWickValueProgram {
       std::size_t total = 0, largest = 0;
       const auto& head = tasks_[begin];
       while (end < tasks_.size() && tasks_[end].phase == head.phase &&
-             tasks_[end].step == head.step) {
+             Depth(tasks_[end]) == Depth(head) &&
+             tiles_[tasks_[end].target].fixed == tiles_[head.target].fixed) {
         const auto target = tasks_[end].target;
         team_tiles_.push_back(end);
         std::size_t work = 0;
         do {
           work = ArraySizeAdd(
-              work, ContractionWork(head.step, tasks_[end++].sources));
+              work, ContractionWork(tasks_[end].step, tasks_[end].sources));
+          ++end;
         } while (end < tasks_.size() && tasks_[end].phase == head.phase &&
-                 tasks_[end].step == head.step && tasks_[end].target == target);
+                 tasks_[end].target == target);
         total = ArraySizeAdd(total, work);
         largest = std::max(largest, work);
       }

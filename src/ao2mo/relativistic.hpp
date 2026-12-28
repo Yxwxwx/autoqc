@@ -46,12 +46,14 @@ class AO2MOSpinorWorkspace {
   using Request = AO2MORequest<Scalar, Scalar, Scalar, Scalar>;
   static TensorMemoryPlan<Scalar, 10> Query(
       const AOFrame& scalar, const Request& alpha, const Request& beta,
-      AO2MOPacking packing = AO2MOPacking::kS1) {
+      AO2MOPacking packing = AO2MOPacking::kS1, std::size_t workers = 1) {
     ArrayRequire(
         scalar.layout == AOFrameLayout::kNative &&
             scalar.representation == AoRepresentation::kSpherical &&
             (packing == AO2MOPacking::kS1 || packing == AO2MOPacking::kS4),
         ArrayErrorCode::kLayout);
+    ArrayRequire(workers > 0 && (packing == AO2MOPacking::kS4 || workers == 1),
+                 ArrayErrorCode::kThread);
     alpha.Validate({scalar, scalar, scalar, scalar});
     beta.Validate({scalar, scalar, scalar, scalar});
     ArrayRequire(alpha.Shape() == beta.Shape(), ArrayErrorCode::kShape);
@@ -74,13 +76,13 @@ class AO2MOSpinorWorkspace {
       memory.Add(std::array{2 * n, shape[1]});
       memory.Add(std::array{n, 2 * shape[2]});
       memory.Add(std::array{2 * n, shape[3]});
-      memory.Add(std::array{empty ? 0UZ : n, 2 * shape[0]});
-      memory.Add(std::array{empty ? 0UZ : shape[0], 2 * n});
+      memory.Add(std::array{workers, empty ? 0UZ : n, 2 * shape[0]});
+      memory.Add(std::array{workers, empty ? 0UZ : shape[0], 2 * n});
       memory.Add(std::array{empty ? 0UZ : PairCount(n, PairKind::kSymmetric),
                             shape[0], shape[1]});
-      memory.Add(std::array{empty ? 0UZ : n, n});
-      memory.Add(std::array{empty ? 0UZ : n, 2 * shape[2]});
-      memory.Add(std::array{empty ? 0UZ : shape[2], 2 * n});
+      memory.Add(std::array{workers, empty ? 0UZ : n, n});
+      memory.Add(std::array{workers, empty ? 0UZ : n, 2 * shape[2]});
+      memory.Add(std::array{workers, empty ? 0UZ : shape[2], 2 * n});
       return memory;
     }
     if (!empty) {
@@ -106,14 +108,27 @@ class AO2MOSpinorWorkspace {
         empty ? 0UZ : ArrayProduct(std::array{n, n, shape[0], shape[1]})});
     return memory;
   }
+  static std::size_t CoulombRowsBytes(const AOFrame& scalar,
+                                      const Request& alpha, const Request& beta,
+                                      std::size_t workers) {
+    const auto shape = alpha.Shape();
+    return ArraySizeAdd(
+        sizeof(AO2MOSpinorWorkspace),
+        ArraySizeAdd(
+            Query(scalar, alpha, beta, AO2MOPacking::kS4, workers).Bytes(),
+            ArrayProduct(
+                std::array{workers, shape[2], shape[3], sizeof(Scalar)})));
+  }
   AO2MOSpinorWorkspace(const AOFrame& scalar, const Request& alpha,
                        const Request& beta, Allocator allocator,
                        std::size_t byte_limit,
-                       AO2MOPacking packing = AO2MOPacking::kS1)
+                       AO2MOPacking packing = AO2MOPacking::kS1,
+                       std::size_t workers = 1)
       : n_(scalar.dimension),
         shape_(alpha.Shape()),
         packing_(packing),
-        memory_(Query(scalar, alpha, beta, packing)) {
+        workers_(workers),
+        memory_(Query(scalar, alpha, beta, packing, workers)) {
     ArrayRequire(Bytes() <= byte_limit, ArrayErrorCode::kWorkspace);
     auto storage = Buffer<Scalar>::CreateForOverwrite(
         allocator, memory_.elements,
@@ -200,52 +215,142 @@ class AO2MOSpinorWorkspace {
       FillInto(output, Scalar{});
       return;
     }
-    const auto [p, q, r, s] = shape_;
-    const auto bra = p * q;
-    const auto c1 = Matrix(0, n_, 2 * p), c2 = Matrix(1, 2 * n_, q);
-    const auto c3 = Matrix(2, n_, 2 * r), c4 = Matrix(3, 2 * n_, s);
-    const auto first = Matrix(4, n_, 2 * p), first_pack = Matrix(5, p, 2 * n_);
-    auto half = memory_.Bind(values_.Span(), 6);
-    const auto panel = Matrix(7, n_, n_);
-    const auto second = Matrix(8, n_, 2 * r),
-               second_pack = Matrix(9, r, 2 * n_);
-    // std::complex permits array access to its real/imaginary components.
-    // The first pass reuses this panel as real storage; the second overwrites
-    // every complex element before reading it.
-    const std::span<double> raw(reinterpret_cast<double*>(panel.data()),
-                                n_ * n_);
-    const auto* ao = source.data();
-    for (std::size_t pair = 0; pair < pairs; ++pair) {
-      std::size_t ij = 0;
-      for (std::size_t i = 0; i < n_; ++i) {
-        for (std::size_t j = 0; j <= i; ++j, ++ij) {
-          raw[i * n_ + j] = raw[j * n_ + i] = ao[ij * pairs + pair];
-        }
-      }
-      MatmulInto(execution, NDArray<const double, 2>(raw, {n_, n_}), c1, first);
-      PackQuarter(first.AsConst(), first_pack, p);
-      MatmulInto(execution, first_pack, c2,
-                 NDArray<Scalar, 2>(half, {p, q}, {as<std::ptrdiff_t>(q), 1},
-                                    pair * bra));
-    }
     auto target = output.Storage().subspan(output.Origin());
-    for (std::size_t row = 0; row < bra; ++row) {
-      std::size_t kl = 0;
-      for (std::size_t k = 0; k < n_; ++k) {
-        for (std::size_t l = 0; l <= k; ++l, ++kl) {
-          const auto value = half[kl * bra + row];
-          panel.data()[k * n_ + l] = panel.data()[l * n_ + k] = value;
+    const auto width = shape_[2] * shape_[3];
+    TransformS4(
+        source, execution, nullptr, false,
+        [&](auto row, auto) {
+          return NDArray<Scalar, 2>(target.subspan(row * width, width),
+                                    {shape_[2], shape_[3]});
+        },
+        [](auto, auto, auto) {});
+  }
+
+  // Physical Coulomb adds AO pair exchange to s4. Emit each MO bra row
+  // directly, optionally followed by its reversed ket (in the same ket order).
+  template <class Emit>
+  void CoulombRowsInto(NDArray<const double, 2> source, std::span<Scalar> rows,
+                       bool reversed_ket, ExecutionContext& context,
+                       Emit&& emit) {
+    const auto pairs = PairCount(n_, PairKind::kSymmetric);
+    const auto width = ArrayMultiply(shape_[2], shape_[3]);
+    ArrayRequire(packing_ == AO2MOPacking::kS4 && source.IsContiguous() &&
+                     source.shape()[0] == pairs && source.shape()[1] == pairs,
+                 ArrayErrorCode::kShape);
+    ArrayRequire(rows.size() >= ArrayMultiply(workers_, width),
+                 ArrayErrorCode::kWorkspace);
+    ArrayCheckScratch(rows, source);
+    ArrayCheckScratch(values_.Span(), source);
+    ArrayRequire(
+        !ArrayRangesOverlap(rows.data(), rows.size_bytes(),
+                            values_.Span().data(), values_.Span().size_bytes()),
+        ArrayErrorCode::kAliasing);
+    if (!ArrayProduct(shape_)) {
+      return;
+    }
+    if (!n_) {
+      const NDArray<Scalar, 2> zero(rows.first(width), {shape_[2], shape_[3]});
+      FillInto(zero, Scalar{});
+      for (auto i = 0UZ; i < shape_[0] * shape_[1]; ++i) {
+        emit(i, false, zero.AsConst());
+        if (reversed_ket) {
+          emit(i, true, zero.AsConst());
         }
       }
-      MatmulInto(execution, panel, c3, second);
-      PackQuarter(second.AsConst(), second_pack, r);
-      MatmulInto(execution, second_pack, c4,
-                 NDArray<Scalar, 2>(target, {r, s}, {as<std::ptrdiff_t>(s), 1},
-                                    row * r * s));
+      return;
     }
+    const auto& policy = context.Policy();
+    const EinsumExecutionPolicy inner{ThreadingFor(policy).blas_threads,
+                                      EinsumThreading::kAuto, policy.blas};
+    TransformS4(
+        source, inner, &context, reversed_ket,
+        [&](auto, auto lane) {
+          return NDArray<Scalar, 2>(rows.subspan(lane * width, width),
+                                    {shape_[2], shape_[3]});
+        },
+        std::forward<Emit>(emit));
   }
 
  private:
+  template <class Target, class Emit>
+  void TransformS4(NDArray<const double, 2> source,
+                   const EinsumExecutionPolicy& execution,
+                   ExecutionContext* context, bool reversed_ket,
+                   Target&& target, Emit&& emit) {
+    const auto [p, q, r, s] = shape_;
+    const auto pairs = source.shape()[0], bra = p * q;
+    const auto c1 = Matrix(0, n_, 2 * p), c2 = Matrix(1, 2 * n_, q);
+    const auto c3 = Matrix(2, n_, 2 * r), c4 = Matrix(3, 2 * n_, s);
+    auto half = memory_.Bind(values_.Span(), 6);
+    const auto run = [&](std::size_t count, auto&& task) {
+      const auto lanes = context ? std::min(workers_, count) : 1UZ;
+      const auto work = [&](std::size_t lane) {
+        const auto begin =
+            (count / lanes) * lane + std::min(count % lanes, lane);
+        const auto end = begin + count / lanes + (lane < count % lanes);
+        for (auto index = begin; index < end; ++index) {
+          task(index, lane);
+        }
+      };
+      if (context && lanes > 1) {
+        context->ForEach(lanes, [&](auto lane, WorkerContext) { work(lane); });
+      } else {
+        work(0);
+      }
+    };
+    run(pairs, [&](auto pair, auto lane) {
+      const auto panel = Matrix(7, n_, n_, lane);
+      const auto first = Matrix(4, n_, 2 * p, lane),
+                 packed = Matrix(5, p, 2 * n_, lane);
+      // std::complex permits array access to its real/imaginary components.
+      const std::span<double> raw(reinterpret_cast<double*>(panel.data()),
+                                  n_ * n_);
+      const auto* ao = source.data();
+      std::size_t ij = 0;
+      for (auto i = 0UZ; i < n_; ++i) {
+        for (auto j = 0UZ; j <= i; ++j, ++ij) {
+          raw[i * n_ + j] = raw[j * n_ + i] =
+              context ? ao[pair * pairs + ij] : ao[ij * pairs + pair];
+        }
+      }
+      MatmulInto(execution, NDArray<const double, 2>(raw, {n_, n_}), c1, first);
+      PackQuarter(first.AsConst(), packed, p);
+      MatmulInto(execution, packed, c2,
+                 NDArray<Scalar, 2>(half.subspan(pair * bra, bra), {p, q}));
+    });
+    run(bra, [&](auto row, auto lane) {
+      const auto panel = Matrix(7, n_, n_, lane),
+                 second = Matrix(8, n_, 2 * r, lane),
+                 packed = Matrix(9, r, 2 * n_, lane);
+      auto kl = 0UZ;
+      for (auto k = 0UZ; k < n_; ++k) {
+        for (auto l = 0UZ; l <= k; ++l, ++kl) {
+          panel.data()[k * n_ + l] = panel.data()[l * n_ + k] =
+              half[kl * bra + row];
+        }
+      }
+      const auto result = target(row, lane);
+      const auto finish = [&](bool reverse) {
+        MatmulInto(execution, panel, c3, second);
+        PackQuarter(second.AsConst(), packed, r);
+        MatmulInto(execution, packed, c4, result);
+        if (reverse) {
+          for (auto& value : std::span(result.data(), result.Size())) {
+            value = std::conj(value);
+          }
+        }
+        emit(row, reverse, result.AsConst());
+      };
+      finish(false);
+      if (reversed_ket) {
+        // Conjugating both the half and result reverses just the ket spinors.
+        for (auto& value : std::span(panel.data(), panel.Size())) {
+          value = std::conj(value);
+        }
+        finish(true);
+      }
+    });
+  }
   template <std::size_t rank>
   void Validate(NDArray<const double, rank> source, NDArray<Scalar, 4> output,
                 const EinsumExecutionPolicy& execution) const {
@@ -262,8 +367,10 @@ class AO2MOSpinorWorkspace {
     ArrayCheckScratch(std::span(this, 1), source, output);
   }
   NDArray<Scalar, 2> Matrix(std::size_t slot, std::size_t rows,
-                            std::size_t columns) {
-    return {memory_.Bind(values_.Span(), slot), {rows, columns}};
+                            std::size_t columns, std::size_t lane = 0) {
+    const auto count = rows * columns;
+    return {memory_.Bind(values_.Span(), slot).subspan(lane * count, count),
+            {rows, columns}};
   }
   void PackQuarter(NDArray<const Scalar, 2> quarter, NDArray<Scalar, 2> packed,
                    std::size_t width) const {
@@ -297,6 +404,7 @@ class AO2MOSpinorWorkspace {
   std::size_t n_;
   std::array<std::size_t, 4> shape_;
   AO2MOPacking packing_;
+  std::size_t workers_;
   TensorMemoryPlan<Scalar, 10> memory_;
   Buffer<Scalar> values_;
 };

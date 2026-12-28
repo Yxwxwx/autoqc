@@ -9,12 +9,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <type_traits>
 #include <utility>
 
+#include "ao2mo/fitting.hpp"
 #include "ao2mo/gto.hpp"
 #include "ao2mo/kernels.hpp"
 #include "ao2mo/plan.hpp"
 #include "ao2mo/relativistic.hpp"
+#include "autoqc/wick_factors.hpp"
 #include "ci/double_group_space.hpp"
 #include "ci/orbital_frame.hpp"
 #include "ci/space.hpp"
@@ -24,7 +27,9 @@
 #include "mol/basis.hpp"
 #include "mol/gto.hpp"
 #include "mol/mole.hpp"
+#include "scf/dirac.hpp"
 #include "scf/iteration.hpp"
+#include "scf/rkb.hpp"
 #include "scf/symmetry_state.hpp"
 #include "utils/allocator.hpp"
 #include "utils/cast.hpp"
@@ -201,33 +206,46 @@ struct ICOrbitalPartition {
                                       std::size_t extra_frozen = 0) {
     const auto n_mo = result.reference.Report().rank;
     const auto occ = result.occupied.Span();
+    const auto frame = result.reference.Frame();
+    const bool rkb = frame.layout == AOFrameLayout::kRkb;
+    const auto n = rkb ? n_mo / 2 : n_mo;
     ArrayRequire(result.frozen <= result.closed &&
                      extra_frozen <= result.closed - result.frozen &&
-                     result.closed <= occ.size() && occ.size() <= n_mo,
+                     result.closed <= occ.size() && occ.size() <= n,
                  ArrayErrorCode::kLayout);
     ICOrbitalPartition p;
     p.n_frozen = result.frozen + extra_frozen;
     p.n_inactive = result.closed - p.n_frozen;
     p.n_active = occ.size() - result.closed;
-    p.n_external = n_mo - occ.size();
-    p.mo_order = AllocateSolverBuffer<std::size_t>(allocator, n_mo);
+    p.n_external = n - occ.size();
+    p.mo_order = AllocateSolverBuffer<std::size_t>(allocator, n);
     auto out = p.mo_order.Span();
 
-    auto used = AllocateSolverBuffer<std::uint8_t>(allocator, n_mo);
-    std::fill(used.Span().begin(), used.Span().end(), std::uint8_t{0});
-    for (std::size_t i = 0; i < occ.size(); ++i) {
-      ArrayRequire(occ[i] < n_mo && used.Span()[occ[i]] == 0,
-                   ArrayErrorCode::kLayout);
-      out[i] = occ[i];
-      used.Span()[occ[i]] = 1;
+    // In a no-pair calculation only electronic columns can enter I, A or E.
+    auto available = AllocateSolverBuffer<std::uint8_t>(allocator, n_mo);
+    std::ranges::fill(available.Span(), !rkb);
+    if (rkb) {
+      RkbSCFOrbitals::ValidateFrame(frame);
+      RkbSCFOrbitals::ValidateRank(frame, n_mo);
+      RkbSCFOrbitals::ElectronicColumnsInto(result.reference.Energies(),
+                                            result.light_speed, out);
+      for (auto col : out) {
+        available.Span()[col] = 1;
+      }
     }
-    std::size_t ext_pos = occ.size();
-    for (std::size_t m = 0; m < n_mo; ++m) {
-      if (used.Span()[m] == 0) {
+    for (auto col : occ) {
+      ArrayRequire(col < n_mo && available.Span()[col],
+                   ArrayErrorCode::kLayout);
+      available.Span()[col] = 0;
+    }
+    std::ranges::copy(occ, out.begin());
+    auto ext_pos = occ.size();
+    for (auto m = 0UZ; m < n_mo; ++m) {
+      if (available.Span()[m]) {
         out[ext_pos++] = m;
       }
     }
-    ArrayRequire(ext_pos == n_mo, ArrayErrorCode::kLayout);
+    ArrayRequire(ext_pos == n, ArrayErrorCode::kLayout);
     return p;
   }
 };
@@ -321,6 +339,18 @@ inline ICSymmetryInfo ICSymmetryFromPointGroupState(
   return info;
 }
 
+template <class HF>
+double ICMolecularCoulombScale(const HF& hf) {
+  if constexpr (requires { hf.HamiltonianModel().CoulombScale(); }) {
+    return hf.HamiltonianModel().CoulombScale();
+  } else if constexpr (requires {
+                         hf.HamiltonianModel().CouplingCoefficients()[0];
+                       }) {
+    return hf.HamiltonianModel().CouplingCoefficients()[0];
+  }
+  return 1.;
+}
+
 // Correlation-space MO integrals and generalized Fock in [I, A, E] order.
 // Conventions:
 //   - Scalar (T = double): real 8-fold chemists' (pq|rs), core-folded f_core,
@@ -346,6 +376,10 @@ struct ICMOIntegrals {
   Buffer<T> delta_i;  // [n_I, n_I]
   Buffer<T> delta_a;  // [n_A, n_A]
   Buffer<T> delta_e;  // [n_E, n_E]
+
+  // Fitted blocks are generated from canonical pairs. Manual blocks carry
+  // no permutation guarantee, even when their shapes agree.
+  bool symmetric_blocks = false;
 
   std::size_t DomainExtent(MROrbitalDomain d) const noexcept {
     switch (d) {
@@ -510,190 +544,202 @@ struct ICMOIntegrals {
 
   // Semicanonicalize inactive I and external E blocks by diagonalizing F_II
   // and F_EE (leaving active A untouched so CI states & RDMs remain valid).
-  ICCanonicalTransform<T> Semicanonicalize(Allocator allocator) {
+  ICCanonicalTransform<T> Semicanonicalize(
+      Allocator allocator, ExecutionContext* context = nullptr) {
     ICCanonicalTransform<T> tr;
     const auto n_i = dims.n_inactive;
     const auto n_a = dims.n_active;
     const auto n_e = dims.n_external;
     const auto n = dims.Total();
 
-    tr.u_i = AllocateSolverBuffer<T>(allocator, n_i * n_i);
-    tr.u_e = AllocateSolverBuffer<T>(allocator, n_e * n_e);
-    tr.eps_i = AllocateSolverBuffer<double>(allocator, n_i);
-    tr.eps_e = AllocateSolverBuffer<double>(allocator, n_e);
-    tr.eps_a = AllocateSolverBuffer<double>(allocator, n_a);
+    const auto rank = context ? context->Rank() : 0;
+    const auto ranks = context ? context->Size() : 1;
+    if (ranks > 1) {
+      context->MatchWords(std::array<std::uint64_t, 5>{
+          n_i, n_a, n_e, as<std::uint64_t>(demand), symmetric_blocks});
+    }
+    CollectivePhase(context, [&] {
+      tr.u_i = AllocateSolverBuffer<T>(allocator, ArrayMultiply(n_i, n_i));
+      tr.u_e = AllocateSolverBuffer<T>(allocator, ArrayMultiply(n_e, n_e));
+      tr.eps_i = AllocateSolverBuffer<double>(allocator, n_i);
+      tr.eps_e = AllocateSolverBuffer<double>(allocator, n_e);
+      tr.eps_a = AllocateSolverBuffer<double>(allocator, n_a);
 
-    bool sym_blocked =
-        symmetry.IsNontrivial() && symmetry.mo_irreps.Size() == n;
-    if (sym_blocked) {
-      auto check_block_diag = [&](MROrbitalDomain dom) -> bool {
-        const auto m = DomainExtent(dom);
-        if (m <= 1) {
-          return true;
-        }
-        const auto ir = symmetry.mo_irreps.Span().subspan(DomainOffset(dom), m);
-        const auto src = FockBlock(dom, dom);
-        double max_abs = 0.0;
-        double max_off = 0.0;
-        for (std::size_t p = 0; p < m; ++p) {
-          for (std::size_t q = 0; q < m; ++q) {
-            const double mag = std::abs(src.At({p, q}));
-            max_abs = std::max(max_abs, mag);
-            if (ir[p] != ir[q]) {
-              max_off = std::max(max_off, mag);
+      if (rank != 0) {
+        return;
+      }
+      bool sym_blocked =
+          symmetry.IsNontrivial() && symmetry.mo_irreps.Size() == n;
+      if (sym_blocked) {
+        auto check_block_diag = [&](MROrbitalDomain dom) -> bool {
+          const auto m = DomainExtent(dom);
+          if (m <= 1) {
+            return true;
+          }
+          const auto ir =
+              symmetry.mo_irreps.Span().subspan(DomainOffset(dom), m);
+          const auto src = FockBlock(dom, dom);
+          double max_abs = 0.0;
+          double max_off = 0.0;
+          for (std::size_t p = 0; p < m; ++p) {
+            for (std::size_t q = 0; q < m; ++q) {
+              const double mag = std::abs(src.At({p, q}));
+              max_abs = std::max(max_abs, mag);
+              if (ir[p] != ir[q]) {
+                max_off = std::max(max_off, mag);
+              }
             }
           }
+          return max_off <= 1e-8 * std::max(1.0, max_abs);
+        };
+        if (!check_block_diag(MROrbitalDomain::kInactive) ||
+            !check_block_diag(MROrbitalDomain::kActive) ||
+            !check_block_diag(MROrbitalDomain::kExternal)) {
+          symmetry = ICSymmetryInfo::Trivial(n, allocator);
+          sym_blocked = false;
         }
-        return max_off <= 1e-8 * std::max(1.0, max_abs);
+      }
+
+      auto diag_block = [&](MROrbitalDomain dom, Buffer<T>& u,
+                            Buffer<double>& eps) {
+        const auto ir = !sym_blocked ? std::span<const std::uint8_t>{}
+                        : dom == MROrbitalDomain::kInactive
+                            ? symmetry.InactiveIrreps(dims)
+                            : symmetry.ExternalIrreps(dims);
+        ICEighByIrrep<T>(FockBlock(dom, dom), ir, u.Span(), eps.Span(),
+                         allocator);
       };
-      if (!check_block_diag(MROrbitalDomain::kInactive) ||
-          !check_block_diag(MROrbitalDomain::kActive) ||
-          !check_block_diag(MROrbitalDomain::kExternal)) {
-        symmetry = ICSymmetryInfo::Trivial(n, allocator);
-        sym_blocked = false;
+      diag_block(MROrbitalDomain::kInactive, tr.u_i, tr.eps_i);
+      diag_block(MROrbitalDomain::kExternal, tr.u_e, tr.eps_e);
+      for (std::size_t u = 0; u < n_a; ++u) {
+        tr.eps_a.Span()[u] = std::real(fock.Span()[(n_i + u) * n + (n_i + u)]);
       }
-    }
 
-    auto diag_block = [&](MROrbitalDomain dom, Buffer<T>& u,
-                          Buffer<double>& eps) {
-      const auto ir = !sym_blocked ? std::span<const std::uint8_t>{}
-                      : dom == MROrbitalDomain::kInactive
-                          ? symmetry.InactiveIrreps(dims)
-                          : symmetry.ExternalIrreps(dims);
-      ICEighByIrrep<T>(FockBlock(dom, dom), ir, u.Span(), eps.Span(),
-                       allocator);
-    };
-    diag_block(MROrbitalDomain::kInactive, tr.u_i, tr.eps_i);
-    diag_block(MROrbitalDomain::kExternal, tr.u_e, tr.eps_e);
-    for (std::size_t u = 0; u < n_a; ++u) {
-      tr.eps_a.Span()[u] = std::real(fock.Span()[(n_i + u) * n + (n_i + u)]);
-    }
-
-    // Build full block-diagonal U = diag(U_I, I_A, U_E)
-    auto u_full = AllocateSolverBuffer<T>(allocator, n * n);
-    std::fill(u_full.Span().begin(), u_full.Span().end(), T{});
-    for (std::size_t p = 0; p < n_i; ++p) {
-      for (std::size_t q = 0; q < n_i; ++q) {
-        u_full.Span()[p * n + q] = tr.u_i.Span()[p * n_i + q];
-      }
-    }
-    for (std::size_t p = 0; p < n_a; ++p) {
-      u_full.Span()[(n_i + p) * n + (n_i + p)] = T{1};
-    }
-    for (std::size_t p = 0; p < n_e; ++p) {
-      for (std::size_t q = 0; q < n_e; ++q) {
-        u_full.Span()[(n_i + n_a + p) * n + (n_i + n_a + q)] =
-            tr.u_e.Span()[p * n_e + q];
-      }
-    }
-
-    // Rotate 1-body matrices: M' = U† M U
-    auto tmp1 = AllocateSolverBuffer<T>(allocator, n * n);
-    const NDArray<const T, 2> u_view(u_full.Span(), {n, n});
-    auto rotate_mat = [&](Buffer<T>& mat) {
-      MatmulInto(NDArray<const T, 2>(mat.Span(), {n, n}), u_view,
-                 NDArray<T, 2>(tmp1.Span(), {n, n}));
-      MatmulInto(u_view.Adjoint(), NDArray<const T, 2>(tmp1.Span(), {n, n}),
-                 NDArray<T, 2>(mat.Span(), {n, n}));
-    };
-    rotate_mat(f_core);
-    rotate_mat(fock);
-    RefreshOneBodyBlocks(allocator);
-
-    // Rotate populated 2-body blocks along I and E axes.
-    // Spinor physicists' v[p,q,r,s] = <pq||rs> has bra=(p,q) -> U†, ket=(r,s)
-    // -> U. Scalar chemists' (pq|rs) is real orthogonal -> U^T on all 4 legs.
-    const std::array doms{MROrbitalDomain::kInactive, MROrbitalDomain::kActive,
-                          MROrbitalDomain::kExternal};
-    auto get_u = [&](MROrbitalDomain d) -> NDArray<const T, 2> {
-      if (d == MROrbitalDomain::kInactive) {
-        return NDArray<const T, 2>(tr.u_i.Span(), {n_i, n_i});
-      }
-      if (d == MROrbitalDomain::kExternal) {
-        return NDArray<const T, 2>(tr.u_e.Span(), {n_e, n_e});
-      }
-      return NDArray<const T, 2>(delta_a.Span(), {n_a, n_a});
-    };
-
-    for (auto d0 : doms) {
-      for (auto d1 : doms) {
-        for (auto d2 : doms) {
-          for (auto d3 : doms) {
-            const auto idx = Block2Index(d0, d1, d2, d3);
-            if (!has_eri[idx]) {
-              continue;
-            }
-            const std::array ds{d0, d1, d2, d3};
-            const std::array ext{DomainExtent(d0), DomainExtent(d1),
-                                 DomainExtent(d2), DomainExtent(d3)};
-            const std::size_t sz = ext[0] * ext[1] * ext[2] * ext[3];
-            if (sz == 0) {
-              continue;
-            }
-            const bool need_rot = (d0 != MROrbitalDomain::kActive) ||
-                                  (d1 != MROrbitalDomain::kActive) ||
-                                  (d2 != MROrbitalDomain::kActive) ||
-                                  (d3 != MROrbitalDomain::kActive);
-            if (!need_rot) {
-              continue;
-            }
-
-            auto buf_a = AllocateSolverBuffer<T>(allocator, sz);
-            auto buf_b = AllocateSolverBuffer<T>(allocator, sz);
-            std::ranges::copy(eri_blocks[idx].Span(), buf_a.Span().begin());
-            // Transform one axis at a time via contiguous BLAS GEMM.
-            for (std::size_t axis = 0; axis < 4; ++axis) {
-              if (ds[axis] == MROrbitalDomain::kActive) {
-                continue;
-              }
-              const auto u = get_u(ds[axis]);
-              const auto m = ext[axis];
-              std::size_t left = 1, right = 1;
-              for (std::size_t k = 0; k < axis; ++k) {
-                left *= ext[k];
-              }
-              for (std::size_t k = axis + 1; k < 4; ++k) {
-                right *= ext[k];
-              }
-              const bool bra_leg = kSpinor ? (axis < 2) : (axis % 2 == 0);
-              if (right == 1) {
-                // dst[l, p] = sum_q src[l, q] * op_t[q, p]
-                auto op_t = AllocateSolverBuffer<T>(allocator, m * m);
-                for (std::size_t q = 0; q < m; ++q) {
-                  for (std::size_t p = 0; p < m; ++p) {
-                    op_t.Span()[q * m + p] =
-                        bra_leg ? ArrayConjugate(u.At({q, p})) : u.At({q, p});
-                  }
-                }
-                MatmulInto(NDArray<const T, 2>(buf_a.Span(), {left, m}),
-                           NDArray<const T, 2>(op_t.Span(), {m, m}),
-                           NDArray<T, 2>(buf_b.Span(), {left, m}));
-              } else {
-                // For each l: dst_l[p, r] = sum_q op[p, q] * src_l[q, r]
-                auto op = AllocateSolverBuffer<T>(allocator, m * m);
-                for (std::size_t p = 0; p < m; ++p) {
-                  for (std::size_t q = 0; q < m; ++q) {
-                    op.Span()[p * m + q] =
-                        bra_leg ? ArrayConjugate(u.At({q, p})) : u.At({q, p});
-                  }
-                }
-                const NDArray<const T, 2> op_view(op.Span(), {m, m});
-                const std::size_t slab = m * right;
-                for (std::size_t l = 0; l < left; ++l) {
-                  MatmulInto(
-                      op_view,
-                      NDArray<const T, 2>(buf_a.Span().subspan(l * slab, slab),
-                                          {m, right}),
-                      NDArray<T, 2>(buf_b.Span().subspan(l * slab, slab),
-                                    {m, right}));
-                }
-              }
-              std::swap(buf_a, buf_b);
-            }
-            std::ranges::copy(buf_a.Span(), eri_blocks[idx].Span().begin());
-          }
+      // Build full block-diagonal U = diag(U_I, I_A, U_E)
+      auto u_full = AllocateSolverBuffer<T>(allocator, ArrayMultiply(n, n));
+      std::fill(u_full.Span().begin(), u_full.Span().end(), T{});
+      for (std::size_t p = 0; p < n_i; ++p) {
+        for (std::size_t q = 0; q < n_i; ++q) {
+          u_full.Span()[p * n + q] = tr.u_i.Span()[p * n_i + q];
         }
       }
+      for (std::size_t p = 0; p < n_a; ++p) {
+        u_full.Span()[(n_i + p) * n + (n_i + p)] = T{1};
+      }
+      for (std::size_t p = 0; p < n_e; ++p) {
+        for (std::size_t q = 0; q < n_e; ++q) {
+          u_full.Span()[(n_i + n_a + p) * n + (n_i + n_a + q)] =
+              tr.u_e.Span()[p * n_e + q];
+        }
+      }
+
+      // Rotate 1-body matrices: M' = U† M U
+      auto tmp1 = AllocateSolverBuffer<T>(allocator, ArrayMultiply(n, n));
+      const NDArray<const T, 2> u_view(u_full.Span(), {n, n});
+      auto rotate_mat = [&](Buffer<T>& mat) {
+        MatmulInto(NDArray<const T, 2>(mat.Span(), {n, n}), u_view,
+                   NDArray<T, 2>(tmp1.Span(), {n, n}));
+        MatmulInto(u_view.Adjoint(), NDArray<const T, 2>(tmp1.Span(), {n, n}),
+                   NDArray<T, 2>(mat.Span(), {n, n}));
+      };
+      rotate_mat(f_core);
+      rotate_mat(fock);
+      RefreshOneBodyBlocks(allocator);
+    });
+    if (ranks > 1) {
+      BroadcastOneBody(*context, allocator);
+      context->Broadcast(tr.u_i.Span(), 0);
+      context->Broadcast(tr.u_e.Span(), 0);
+      context->Broadcast(tr.eps_i.Span(), 0);
+      context->Broadcast(tr.eps_e.Span(), 0);
+      context->Broadcast(tr.eps_a.Span(), 0);
+    }
+
+    // Each rank owns complete blocks. Reuse one temporary across all four
+    // legs, alternating with the original storage after the first multiply.
+    std::array<int, 81> owner;
+    owner.fill(-1);
+    CollectivePhase(context, [&] {
+      std::array<std::size_t, 81> load{};
+      const auto last = load.begin() + std::min(ranks, 81);
+      std::size_t capacity = 0;
+      ForRequiredBlocks([&](auto idx, auto p, auto q, auto r, auto s) {
+        if (has_eri[idx] && eri_blocks[idx].Size() &&
+            (!symmetric_blocks || Canonical(p, q, r, s))) {
+          auto worker = std::min_element(load.begin(), last);
+          *worker = ArraySizeAdd(*worker, eri_blocks[idx].Size());
+          owner[idx] = as<int>(worker - load.begin());
+          if (rank == owner[idx]) {
+            capacity = std::max(capacity, eri_blocks[idx].Size());
+          }
+        }
+      });
+      auto scratch = AllocateSolverBuffer<T>(allocator, capacity);
+      const auto policy = context ? context->Policy() : ExecutionPolicy{};
+      const EinsumExecutionPolicy execution{
+          policy.max_threads,
+          policy.mode == ExecutionMode::kSerial ? EinsumThreading::kSerial
+                                                : EinsumThreading::kAuto,
+          policy.blas};
+      ForRequiredBlocks([&](auto idx, auto p, auto q, auto r, auto s) {
+        if (rank != owner[idx]) {
+          return;
+        }
+        const std::array domains{p, q, r, s};
+        auto src = eri_blocks[idx].Span();
+        auto dst = scratch.Span().first(src.size());
+        auto left = 1UZ;
+        for (auto axis = 0UZ; axis < 4; ++axis) {
+          const auto d = domains[axis];
+          const auto m = DomainExtent(d);
+          const auto right = src.size() / left / m;
+          if (d != MROrbitalDomain::kActive) {
+            const NDArray<const T, 2> u(
+                d == MROrbitalDomain::kInactive ? tr.u_i.Span() : tr.u_e.Span(),
+                {m, m});
+            // Spinor <pq||rs> has U† on both bra legs. Scalar (pq|rs)
+            // uses real orthogonal rotations throughout.
+            const bool bra = kSpinor && axis < 2;
+            if (right == 1 && !bra) {
+              MatmulInto(execution, NDArray<const T, 2>(src, {left, m}), u,
+                         NDArray<T, 2>(dst, {left, m}));
+            } else {
+              const auto op = bra ? u.Adjoint() : u.TransposeView({1, 0});
+              const auto slab = m * right;
+              const auto multiply = [&](auto i, auto local) {
+                MatmulInto(
+                    local, op,
+                    NDArray<const T, 2>(src.subspan(i * slab, slab),
+                                        {m, right}),
+                    NDArray<T, 2>(dst.subspan(i * slab, slab), {m, right}));
+              };
+              if (context && left > 1 && src.size() >= 16384 &&
+                  policy.mode == ExecutionMode::kOuterParallel &&
+                  policy.blas.concurrent_calls == BlasSupport::kSupported &&
+                  policy.blas.SupportsThreads(1)) {
+                context->ForEach(left, [&](auto i, WorkerContext) {
+                  multiply(i, EinsumExecutionPolicy{1, EinsumThreading::kSerial,
+                                                    policy.blas});
+                });
+              } else {
+                for (auto i = 0UZ; i < left; ++i) {
+                  multiply(i, execution);
+                }
+              }
+            }
+            std::swap(src, dst);
+          }
+          left *= m;
+        }
+        if (src.data() != eri_blocks[idx].Data()) {
+          std::ranges::copy(src, eri_blocks[idx].Span().begin());
+        }
+      });
+    });
+    if (ranks > 1 || symmetric_blocks) {
+      CompleteBlocks(context, [&](std::size_t i, std::span<T> data) {
+        context->Broadcast(data, owner[i]);
+      });
     }
     return tr;
   }
@@ -717,6 +763,7 @@ struct ICMOIntegrals {
       result.fock_blocks[i] = copy(fock_blocks[i]);
     }
     result.has_eri = has_eri;
+    result.symmetric_blocks = symmetric_blocks;
     if (!include_four_external) {
       constexpr auto e = MROrbitalDomain::kExternal;
       result.has_eri[Block2Index(e, e, e, e)] = false;
@@ -740,19 +787,7 @@ struct ICMOIntegrals {
     if (context.Size() <= 1) {
       return;
     }
-    std::array<std::uint64_t, 1> sym_flag{
-        as<std::uint64_t>(symmetry.irrep_count)};
-    context.Broadcast(std::span<std::uint64_t>(sym_flag), 0);
-    if (sym_flag[0] <= 1 && symmetry.IsNontrivial()) {
-      symmetry = ICSymmetryInfo::Trivial(dims.Total(), allocator);
-    }
-    if (f_core.Size() > 0) {
-      context.Broadcast(f_core.Span(), 0);
-    }
-    if (fock.Size() > 0) {
-      context.Broadcast(fock.Span(), 0);
-    }
-    RefreshOneBodyBlocks(allocator);
+    BroadcastOneBody(context, allocator);
     for (std::size_t idx = 0; idx < 81; ++idx) {
       if (has_eri[idx] && eri_blocks[idx].Size() > 0) {
         context.Broadcast(eri_blocks[idx].Span(), 0);
@@ -849,6 +884,266 @@ struct ICMOIntegrals {
     return res;
   }
 
+ private:
+  void BroadcastOneBody(ExecutionContext& context, Allocator allocator) {
+    std::array<std::uint64_t, 1> sym_flag{
+        as<std::uint64_t>(symmetry.irrep_count)};
+    context.Broadcast(std::span<std::uint64_t>(sym_flag), 0);
+    context.Validate([&] {
+      if (sym_flag[0] <= 1 && symmetry.IsNontrivial()) {
+        symmetry = ICSymmetryInfo::Trivial(dims.Total(), allocator);
+      }
+    });
+    if (f_core.Size() > 0) {
+      context.Broadcast(f_core.Span(), 0);
+    }
+    if (fock.Size() > 0) {
+      context.Broadcast(fock.Span(), 0);
+    }
+    context.Validate([&] { RefreshOneBodyBlocks(allocator); });
+  }
+
+  template <class Use>
+  void ForRequiredBlocks(Use&& use) {
+    constexpr std::array doms{MROrbitalDomain::kInactive,
+                              MROrbitalDomain::kActive,
+                              MROrbitalDomain::kExternal};
+    for (auto p : doms) {
+      for (auto q : doms) {
+        for (auto r : doms) {
+          for (auto s : doms) {
+            if (ICBlockRequired(demand, p, q, r, s)) {
+              use(Block2Index(p, q, r, s), p, q, r, s);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  std::size_t AllocateERIBlocks(ExecutionContext& context,
+                                Allocator allocator) {
+    std::size_t bytes = 0;
+    context.Validate([&] {
+      ForRequiredBlocks([&](auto id, auto p, auto q, auto r, auto s) {
+        const auto size =
+            ArrayProduct(std::array{DomainExtent(p), DomainExtent(q),
+                                    DomainExtent(r), DomainExtent(s)});
+        bytes = ArraySizeAdd(bytes, ArrayMultiply(size, sizeof(T)));
+        ArrayRequire(bytes <= context.MemoryLimit(),
+                     ArrayErrorCode::kWorkspace);
+        eri_blocks[id] = AllocateSolverBuffer<T>(allocator, size);
+        has_eri[id] = true;
+      });
+    });
+    return bytes;
+  }
+
+  void PublishExactBlocks(ExecutionContext& context, double scale) {
+    for (auto& block : eri_blocks) {
+      if (!block.Size()) {
+        continue;
+      }
+      if (context.Rank() == 0 && scale != 1.) {
+        for (auto& value : block.Span()) {
+          value *= scale;
+        }
+      }
+      if (context.Size() > 1) {
+        context.Broadcast(block.Span(), 0);
+      }
+    }
+  }
+
+  // Each auxiliary slab is transformed once for all requested domain blocks.
+  // The generated equations use chemists' order for spatial orbitals and
+  // antisymmetrized physicists' order for spinors.
+  void FittedBlocks(ExecutionContext& context, const SCFResult<T>& reference,
+                    NDArray<const T, 2> coefficients,
+                    const ICOrbitalPartition& partition, Allocator allocator,
+                    std::size_t bytes, double scale) {
+    using Recipe = std::conditional_t<kSpinor, WickFactorAntisymmetric<T>,
+                                      WickFactorERI<T>>;
+    const auto mol = reference.Molecule().View();
+    const auto rank = mol.coulomb->Rank();
+    const auto worker = as<std::size_t>(context.Rank());
+    const auto workers = as<std::size_t>(context.Size());
+    const auto start = [&](std::size_t i) {
+      return i * (rank / workers) + std::min(i, rank % workers);
+    };
+    const auto begin = start(worker), end = start(worker + 1);
+    const bool active_only = demand == ICIntegralDemand::kActiveOnly;
+    const auto columns =
+        active_only ? partition.Active() : partition.Correlated();
+    const AO2MOSelection<T> selected{
+        reference.Frame(), {reference.Identity(), 1}, coefficients, columns};
+    const auto policy = context.Policy();
+    const EinsumExecutionPolicy execution{policy.max_threads,
+                                          EinsumThreading::kAuto, policy.blas};
+    const std::array doms{MROrbitalDomain::kInactive, MROrbitalDomain::kActive,
+                          MROrbitalDomain::kExternal};
+    context.Validate([&] {
+      if (begin == end) {
+        for (auto& block : eri_blocks) {
+          std::ranges::fill(block.Span(), T{});
+        }
+        return;
+      }
+      BudgetAllocator budget(allocator, context.MemoryLimit() - bytes);
+      const auto work = budget.GetAllocator();
+      ForEachFittedMOBlock(
+          mol, selected, begin, end, budget, execution,
+          [&](auto factors, T beta) {
+            const auto range = [&](MROrbitalDomain d) {
+              const auto offset = active_only ? 0 : DomainOffset(d);
+              return NDArraySlice::Range(offset, offset + DomainExtent(d));
+            };
+            std::array<NDArray<const T, 3>, 9> pairs;
+            for (auto p : doms) {
+              for (auto q : doms) {
+                if (active_only && (p != MROrbitalDomain::kActive ||
+                                    q != MROrbitalDomain::kActive)) {
+                  continue;
+                }
+                pairs[Block1Index(p, q)] =
+                    factors.SliceAxis(1, range(p)).SliceAxis(2, range(q));
+              }
+            }
+            const auto pair = [&](auto p, auto q) {
+              return pairs[Block1Index(p, q)].AsDynamic();
+            };
+            ForRequiredBlocks([&](auto id, auto p, auto q, auto r, auto s) {
+              auto& block = eri_blocks[id];
+              if (!Canonical(p, q, r, s)) {
+                return;
+              }
+              if (!block.Size()) {
+                return;
+              }
+              const NDArray<T, 4> out(block.Span(),
+                                      {DomainExtent(p), DomainExtent(q),
+                                       DomainExtent(r), DomainExtent(s)});
+              const auto inputs = [&]() -> typename Recipe::Inputs {
+                if constexpr (kSpinor) {
+                  return {pair(p, r), pair(q, s), pair(p, s), pair(q, r)};
+                } else {
+                  return {pair(p, q), pair(r, s)};
+                }
+              }();
+              const Recipe plan(work, inputs, out.AsDynamic(),
+                                budget.AvailableBytes(), execution);
+              auto scratch =
+                  AllocateSolverBuffer<T>(work, plan.WorkspaceElements());
+              plan.Execute(inputs, out.AsDynamic(), scratch.Span(), T{scale},
+                           beta);
+            });
+          });
+    });
+    symmetric_blocks = true;
+    CompleteBlocks(&context,
+                   [&](auto, std::span<T> data) { context.Sum(data); });
+  }
+
+  static constexpr bool Canonical(MROrbitalDomain p, MROrbitalDomain q,
+                                  MROrbitalDomain r, MROrbitalDomain s) {
+    return p <= q && r <= s && Block1Index(p, q) <= Block1Index(r, s);
+  }
+
+  template <class Publish>
+  void CompleteBlocks(ExecutionContext* context, Publish&& publish) {
+    if (context && context->Size() > 1) {
+      ForRequiredBlocks([&](auto id, auto p, auto q, auto r, auto s) {
+        if (has_eri[id] && eri_blocks[id].Size() &&
+            (!symmetric_blocks || Canonical(p, q, r, s))) {
+          auto data = eri_blocks[id].Span();
+          const bool exchange = p == r && q == s;
+          if (!symmetric_blocks || context->Size() <= context->MaxNodeSize() ||
+              (!exchange && p != q && r != s) || data.size() < 32768) {
+            publish(id, data);
+            return;
+          }
+          // A repeated MO domain admits intra-pair exchange. Equal domain
+          // pairs admit matrix transposition (adjoint for spinors).
+          const auto left = ArrayMultiply(DomainExtent(p), DomainExtent(q));
+          const auto n = exchange ? left : DomainExtent(p == q ? p : r);
+          const auto columns = exchange || p != q ? 1UZ : data.size() / left;
+          const auto batches = exchange || p == q ? 1UZ : left;
+          const auto triangle = PairCount(n, PairKind::kSymmetric);
+          const auto move = [&]<bool unpack>(auto b, auto i) {
+            const auto m = (i + 1) * columns;
+            auto* full = data.data() + (b * n + i) * n * columns;
+            auto* packed =
+                data.data() +
+                (b * triangle + PairCount(i, PairKind::kSymmetric)) * columns;
+            if (packed != full) {
+              if constexpr (unpack) {
+                std::copy_backward(packed, packed + m, full + m);
+              } else {
+                std::copy(full, full + m, packed);
+              }
+            }
+          };
+          for (auto b = 0UZ; b < batches; ++b) {
+            for (auto i = 0UZ; i < n; ++i) {
+              move.template operator()<false>(b, i);
+            }
+          }
+          publish(id, data.first(batches * triangle * columns));
+          for (auto b = batches; b--;) {
+            for (auto i = n; i--;) {
+              move.template operator()<true>(b, i);
+            }
+          }
+          context->Execute(batches * n, [&](auto k, WorkerContext) {
+            const auto i = k % n, b = k / n;
+            for (auto j = 0UZ; j < i; ++j) {
+              const auto* src = data.data() + (k * n + j) * columns;
+              auto* dst = data.data() + ((b * n + j) * n + i) * columns;
+              for (auto m = 0UZ; m < columns; ++m) {
+                if constexpr (kSpinor) {
+                  dst[m] = exchange ? ArrayConjugate(src[m]) : -src[m];
+                } else {
+                  dst[m] = src[m];
+                }
+              }
+            }
+          });
+        }
+      });
+    }
+    if (!symmetric_blocks)
+      return;
+    CollectivePhase(context, [&] {
+      // Spinor exchanges within bra/ket have odd parity. Exchanging
+      // the two pairs conjugates the integral.
+      ForRequiredBlocks([&](auto id, auto p, auto q, auto r, auto s) {
+        auto& block = eri_blocks[id];
+        if (!has_eri[id] || !block.Size() || Canonical(p, q, r, s))
+          return;
+        const auto [a, b] = std::minmax(p, q);
+        const auto [c, d] = std::minmax(r, s);
+        const bool exchange = Block1Index(a, b) > Block1Index(c, d);
+        auto source = exchange ? ERIBlock(c, d, a, b) : ERIBlock(a, b, c, d);
+        if constexpr (kSpinor) {
+          if (exchange) {
+            source = source.Conjugate();
+          }
+        }
+        const int x = exchange ? 2 : 0, y = 2 - x;
+        const auto view = source.TransposeView(
+            {x + (p > q), x + (p <= q), y + (r > s), y + (r <= s)});
+        const NDArray<T, 4> out(
+            block.Span(), {DomainExtent(p), DomainExtent(q), DomainExtent(r),
+                           DomainExtent(s)});
+        const auto sign = kSpinor && ((p > q) != (r > s)) ? T{-1} : T{1};
+        ArrayCopyWithThreads(
+            view, out, sign, T{},
+            context ? ThreadingFor(context->Policy()).outer_threads : 1);
+      });
+    });
+  }
+
+ public:
   // Construct from a molecular spatial RHF/ROHF reference & orbital
   // partition. Uses AutoQC's GTO + AO2MO half/pair transform and
   // MCSCFFockInto; never builds EEEE unless demand == kMRCISDFull.
@@ -928,6 +1223,13 @@ struct ICMOIntegrals {
     std::ranges::copy(res.f_core.Span(), res.fock.Span().begin());
     res.RefreshOneBodyBlocks(allocator);
 
+    const auto eri_bytes = res.AllocateERIBlocks(context, allocator);
+    if (mol.coulomb) {
+      res.FittedBlocks(context, reference, c_mo, partition, allocator,
+                       eri_bytes, ICMolecularCoulombScale(hf));
+      return res;
+    }
+
     // 2. Demand-driven spatial chemists' AO2MO blocks (pq|rs).
     // Rank 0 transforms and broadcasts for consistent replicated blocks.
     GtoRequest req(backend, GtoOperator::kCoulomb,
@@ -954,24 +1256,6 @@ struct ICMOIntegrals {
       return std::array<AO2MOSelection<double>, 1>{
           {{frame, {reference.Identity(), 1}, c_mo, cols_for(d), 0}}};
     };
-
-    // Preallocate required blocks on all ranks.
-    for (auto d0 : doms) {
-      for (auto d1 : doms) {
-        for (auto d2 : doms) {
-          for (auto d3 : doms) {
-            if (!ICBlockRequired(demand, d0, d1, d2, d3)) {
-              continue;
-            }
-            const auto idx = Block2Index(d0, d1, d2, d3);
-            const auto sz = res.DomainExtent(d0) * res.DomainExtent(d1) *
-                            res.DomainExtent(d2) * res.DomainExtent(d3);
-            res.eri_blocks[idx] = AllocateSolverBuffer<double>(allocator, sz);
-            res.has_eri[idx] = true;
-          }
-        }
-      }
-    }
 
     if (context.Rank() == 0) {
       const GtoPlan plan(req, mol, GtoSymmetry::kS1, allocator,
@@ -1110,16 +1394,111 @@ struct ICMOIntegrals {
         }
       }
     }
-    if (context.Size() > 1) {
-      for (std::size_t idx = 0; idx < 81; ++idx) {
-        if (res.has_eri[idx] && res.eri_blocks[idx].Size() > 0) {
-          context.Broadcast(res.eri_blocks[idx].Span(), 0);
+    res.PublishExactBlocks(context, ICMolecularCoulombScale(hf));
+    return res;
+  }
+
+ private:
+  template <class HF>
+  static ICMOIntegrals PrepareSpinor(ExecutionContext& context, const HF& hf,
+                                     const SCFResult<T>& reference,
+                                     NDArray<const T, 2> c_mo,
+                                     const ICOrbitalPartition& partition,
+                                     ICIntegralDemand demand,
+                                     Allocator allocator)
+    requires kSpinor
+  {
+    const auto mol = reference.Molecule().View();
+    const auto frame = reference.Frame();
+    const auto n = frame.dimension, m = partition.Dims().Total();
+    const auto closed = partition.mo_order.Span().first(partition.n_frozen +
+                                                        partition.n_inactive);
+    const auto select = [&](std::span<const std::size_t> columns) {
+      return AO2MOSelection<T>{frame, {reference.Identity(), 1}, c_mo, columns};
+    };
+    ICMOIntegrals res;
+    res.dims = partition.Dims();
+    res.demand = demand;
+    Buffer<T> density, potential;
+    context.Validate([&] {
+      res.symmetry = ICSymmetryFromPointGroupState(
+          reference.PointGroupState(), partition.Correlated(), allocator);
+      res.f_core = AllocateSolverBuffer<T>(allocator, ArrayMultiply(m, m));
+      density = AllocateSolverBuffer<T>(allocator, ArrayMultiply(n, n));
+      potential = AllocateSolverBuffer<T>(allocator, ArrayMultiply(n, n));
+      std::ranges::fill(density.Span(), T{});
+      std::ranges::fill(potential.Span(), T{});
+      if (context.Rank() == 0 && !closed.empty()) {
+        auto columns =
+            AllocateSolverBuffer<T>(allocator, ArrayMultiply(n, closed.size()));
+        const NDArray<T, 2> c(columns.Span(), {n, closed.size()});
+        select(closed).PackInto(c);
+        MatmulInto(c.AsConst(), c.Adjoint(),
+                   NDArray<T, 2>(density.Span(), {n, n}));
+      }
+    });
+    hf.WithResponse(
+        context, reference,
+        [&](const auto& response, std::size_t) {
+          response(frame, NDArray<const T, 3>(density.Span(), {1, n, n}),
+                   NDArray<T, 3>(potential.Span(), {1, n, n}));
+        },
+        context.MemoryLimit());
+    context.Validate([&] {
+      if (context.Rank() != 0) {
+        return;
+      }
+      // Trace the full closed density in AO space, then project only the
+      // correlated electronic columns. Frozen orbitals still enter E_closed.
+      const NDArray<T, 2> f(potential.Span(), {n, n});
+      CopyInto(reference.Hcore(), f, T{1}, T{1});
+      res.e_closed = SCFEnergy<T>(
+          {frame, reference.Overlap(), reference.Hcore(),
+           SCFClassicalEnergy(mol, hf.HamiltonianModel())},
+          {frame, 1, density.Span(), potential.Span(), {}, {}, {}});
+      ArrayRequire(std::isfinite(res.e_closed), ArrayErrorCode::kNumeric);
+      density = {};
+      const NDArray<T, 2> core(res.f_core.Span(), {m, m});
+      MCSCFMixedOneBodyInto<true>(f.AsConst(), select(partition.Correlated()),
+                                  core, allocator);
+      // Tight relativistic bases need a global Hermiticity scale.
+      double max_abs = 0., herm_err = 0.;
+      for (auto p = 0UZ; p < m; ++p) {
+        for (auto q = p; q < m; ++q) {
+          const auto a = core.At({p, q}), b = core.At({q, p});
+          ArrayRequire(SolverFinite(a) && SolverFinite(b),
+                       ArrayErrorCode::kNumeric);
+          max_abs = std::max({max_abs, std::abs(a), std::abs(b)});
+          herm_err = std::max(herm_err, std::abs(a - std::conj(b)));
+          const auto avg = .5 * (a + std::conj(b));
+          core.At({p, q}) = avg;
+          core.At({q, p}) = std::conj(avg);
         }
       }
+      ArrayRequire(herm_err <= 1e-8 * std::max(1., max_abs),
+                   ArrayErrorCode::kNumeric);
+    });
+    density = {};
+    potential = {};
+    if (context.Size() > 1) {
+      context.Broadcast(std::span(&res.e_closed, 1), 0);
+      context.Broadcast(res.f_core.Span(), 0);
+    }
+    context.Validate([&] {
+      res.InitDeltas(allocator);
+      res.fock = AllocateSolverBuffer<T>(allocator, res.f_core.Size());
+      std::ranges::copy(res.f_core.Span(), res.fock.Span().begin());
+      res.RefreshOneBodyBlocks(allocator);
+    });
+    const auto eri_bytes = res.AllocateERIBlocks(context, allocator);
+    if (mol.coulomb) {
+      res.FittedBlocks(context, reference, c_mo, partition, allocator,
+                       eri_bytes, ICMolecularCoulombScale(hf));
     }
     return res;
   }
 
+ public:
   // Construct from a 2-component spinor HF (X2C / X2CAMF) reference.
   template <class HF>
     requires(kSpinor &&
@@ -1138,115 +1517,20 @@ struct ICMOIntegrals {
     const auto scalar_frame = MakeAOFrame(mol, AoRepresentation::kSpherical);
     const auto n_scalar = scalar_frame.dimension;
     const auto n_mo = reference.Report().rank;
-    const auto dims = partition.Dims();
-    const auto n_corr = dims.Total();
     ArrayRequire(partition.TotalMO() == n_mo &&
                      reference.Frame().dimension == 2 * n_scalar,
                  ArrayErrorCode::kLayout);
 
-    ICMOIntegrals res;
-    res.dims = dims;
-    res.demand = demand;
-    res.symmetry = ICSymmetryFromPointGroupState(
-        reference.PointGroupState(), partition.Correlated(), allocator);
-    res.f_core = AllocateSolverBuffer<Scalar>(allocator, n_corr * n_corr);
-    res.fock = AllocateSolverBuffer<Scalar>(allocator, n_corr * n_corr);
-    res.InitDeltas(allocator);
-
-    // 1. Core Fock (frozen + correlated inactive) in spinor MO basis, using
-    // a global-scale Hermiticity audit (required for uncontracted
-    // relativistic bases such as dyall-v3z whose tight s-exponents give
-    // O(10^5 Eh) virtual kinetic energies where elementwise 1e-12
-    // off-diagonal checks over-reject).
-    const auto n_ao = reference.Frame().dimension;
     const auto c_mo =
         (trial ? trial->Coefficients(reference) : reference.Coefficients())
             .SliceAxis(1, NDArraySlice::Range(0, n_mo));
-    const auto n_closed = partition.n_frozen + partition.n_inactive;
-    const auto closed_cols = partition.mo_order.Span().first(n_closed);
-    auto f_full = AllocateSolverBuffer<Scalar>(allocator, n_mo * n_mo);
-    {
-      auto dens_buf = AllocateSolverBuffer<Scalar>(allocator, n_ao * n_ao);
-      auto pot_buf = AllocateSolverBuffer<Scalar>(allocator, n_ao * n_ao);
-      std::ranges::fill(dens_buf.Span(), Scalar{});
-      std::ranges::fill(pot_buf.Span(), Scalar{});
-      if (context.Rank() == 0 && n_closed > 0) {
-        auto c_cl_buf =
-            AllocateSolverBuffer<Scalar>(allocator, n_ao * n_closed);
-        const NDArray<Scalar, 2> c_cl(c_cl_buf.Span(), {n_ao, n_closed});
-        AO2MOSelection<Scalar>{
-            reference.Frame(), {reference.Identity(), 1}, c_mo, closed_cols}
-            .PackInto(c_cl);
-        MatmulInto(c_cl.AsConst(), c_cl.Adjoint(),
-                   NDArray<Scalar, 2>(dens_buf.Span(), {n_ao, n_ao}));
-      }
-      const NDArray<const Scalar, 3> d3(dens_buf.Span(), {1, n_ao, n_ao});
-      const NDArray<Scalar, 3> v3(pot_buf.Span(), {1, n_ao, n_ao});
-      hf.WithResponse(
-          context, reference,
-          [&](const auto& response, std::size_t) {
-            response(reference.Frame(), d3, v3);
-          },
-          context.MemoryLimit());
-      if (context.Rank() == 0) {
-        auto tmp_buf = AllocateSolverBuffer<Scalar>(allocator, n_ao * n_mo);
-        const NDArray<Scalar, 2> tmp(tmp_buf.Span(), {n_ao, n_mo});
-        const NDArray<const Scalar, 2> v2(pot_buf.Span(), {n_ao, n_ao});
-        MatmulInto(reference.Hcore(), c_mo, tmp);
-        MatmulInto(v2, c_mo, tmp, {}, Scalar{1}, Scalar{1});
-        const NDArray<Scalar, 2> f_mat(f_full.Span(), {n_mo, n_mo});
-        MatmulInto(c_mo.Adjoint(), tmp.AsConst(), f_mat);
-        double max_abs = 0.0;
-        double herm_err = 0.0;
-        for (std::size_t p = 0; p < n_mo; ++p) {
-          for (std::size_t q = p; q < n_mo; ++q) {
-            const Scalar a = f_mat.At({p, q});
-            const Scalar b = f_mat.At({q, p});
-            ArrayRequire(SolverFinite(a) && SolverFinite(b),
-                         ArrayErrorCode::kNumeric);
-            max_abs = std::max({max_abs, std::abs(a), std::abs(b)});
-            herm_err = std::max(herm_err, std::abs(a - std::conj(b)));
-            const Scalar avg = Scalar{0.5} * (a + std::conj(b));
-            f_mat.At({p, q}) = avg;
-            f_mat.At({q, p}) = std::conj(avg);
-          }
-        }
-        ArrayRequire(herm_err <= 1e-8 * std::max(1.0, max_abs),
-                     ArrayErrorCode::kNumeric);
-      }
-      if (context.Size() > 1) {
-        context.Broadcast(f_full.Span(), 0);
-      }
+    auto res = PrepareSpinor(context, hf, reference, c_mo, partition, demand,
+                             allocator);
+    if (mol.coulomb) {
+      return res;
     }
-    const double e_nuc = SCFClassicalEnergy(mol, hf.HamiltonianModel());
-    auto h_closed =
-        AllocateSolverBuffer<Scalar>(allocator, n_closed * n_closed);
-    if (n_closed > 0) {
-      MCSCFMixedOneBodyInto<true>(
-          reference.Hcore(),
-          AO2MOSelection<Scalar>{
-              reference.Frame(), {reference.Identity(), 1}, c_mo, closed_cols},
-          NDArray<Scalar, 2>(h_closed.Span(), {n_closed, n_closed}), allocator);
-    }
-    Scalar ec(e_nuc, 0.0);
-    for (std::size_t i = 0; i < n_closed; ++i) {
-      const auto col = closed_cols[i];
-      ec += T{0.5} * (h_closed.Span()[i * n_closed + i] +
-                      f_full.Span()[col * n_mo + col]);
-    }
-    res.e_closed = std::real(ec);
 
-    const auto corr_cols = partition.Correlated();
-    for (std::size_t p = 0; p < n_corr; ++p) {
-      for (std::size_t q = 0; q < n_corr; ++q) {
-        res.f_core.Span()[p * n_corr + q] =
-            f_full.Span()[corr_cols[p] * n_mo + corr_cols[q]];
-      }
-    }
-    std::ranges::copy(res.f_core.Span(), res.fock.Span().begin());
-    res.RefreshOneBodyBlocks(allocator);
-
-    // 2. Transform 2c spinor chemists' (pq|rs) blocks using
+    // Transform 2c spinor chemists' (pq|rs) blocks using
     // AO2MOSpinorWorkspace and form antisymmetrized physicists' v[p,q,r,s]
     // = (pr|qs) - (ps|qr).
     const std::array doms{MROrbitalDomain::kInactive, MROrbitalDomain::kActive,
@@ -1279,23 +1563,6 @@ struct ICMOIntegrals {
         c_sph.AsConst().SliceAxis(0, NDArraySlice::Range(0, n_scalar));
     const auto c_beta =
         c_sph.AsConst().SliceAxis(0, NDArraySlice::Range(n_scalar, ao_dim));
-
-    for (auto d0 : doms) {
-      for (auto d1 : doms) {
-        for (auto d2 : doms) {
-          for (auto d3 : doms) {
-            if (!ICBlockRequired(demand, d0, d1, d2, d3)) {
-              continue;
-            }
-            const auto idx = Block2Index(d0, d1, d2, d3);
-            const auto sz = res.DomainExtent(d0) * res.DomainExtent(d1) *
-                            res.DomainExtent(d2) * res.DomainExtent(d3);
-            res.eri_blocks[idx] = AllocateSolverBuffer<Scalar>(allocator, sz);
-            res.has_eri[idx] = true;
-          }
-        }
-      }
-    }
 
     if (context.Rank() == 0) {
       const auto pairs = PairCount(n_scalar, PairKind::kSymmetric);
@@ -1385,13 +1652,7 @@ struct ICMOIntegrals {
         }
       }
     }
-    if (context.Size() > 1) {
-      for (std::size_t idx = 0; idx < 81; ++idx) {
-        if (res.has_eri[idx] && res.eri_blocks[idx].Size() > 0) {
-          context.Broadcast(res.eri_blocks[idx].Span(), 0);
-        }
-      }
-    }
+    res.PublishExactBlocks(context, ICMolecularCoulombScale(hf));
     return res;
   }
 
@@ -1404,8 +1665,39 @@ struct ICMOIntegrals {
     const auto* trial = mcscf.frame ? &*mcscf.frame : nullptr;
     auto result = [&] {
       if constexpr (kSpinor) {
-        return FromMolecularSpinor2CHF(context, hf, mcscf.reference, partition,
-                                       demand, allocator, trial, backend);
+        if constexpr (std::same_as<typename HF::Model::Representation, Rkb4C>) {
+          constexpr auto options = HF::Model::kDiracOptions;
+          const auto& ref = mcscf.reference;
+          // A single LL + (1/2c)^2 SS pair represents full Dirac-Coulomb only.
+          if constexpr (options.interaction != DiracInteraction::kCoulomb ||
+                        !options.with_ssss) {
+            throw ArrayError(ArrayErrorCode::kBackend);
+          }
+          context.Validate([&] {
+            ArrayRequire(ref.Molecule().View().coulomb != nullptr,
+                         ArrayErrorCode::kBackend);
+            const auto rank = ref.Report().rank;
+            ArrayRequire(
+                mcscf.light_speed == options.light_speed &&
+                    (!trial || trial->LightSpeed() == options.light_speed) &&
+                    partition.TotalMO() == rank / 2 &&
+                    partition.mo_order.Size() == rank / 2,
+                ArrayErrorCode::kLayout);
+            auto electronic =
+                AllocateSolverBuffer<std::size_t>(allocator, rank / 2);
+            RkbSCFOrbitals::ElectronicColumnsInto(
+                ref.Energies(), options.light_speed, electronic.Span());
+            ArrayRequire(std::ranges::is_permutation(partition.mo_order.Span(),
+                                                     electronic.Span()),
+                         ArrayErrorCode::kLayout);
+          });
+          return PrepareSpinor(context, hf, ref, mcscf.Coefficients(),
+                               partition, demand, allocator);
+        } else {
+          return FromMolecularSpinor2CHF(context, hf, mcscf.reference,
+                                         partition, demand, allocator, trial,
+                                         backend);
+        }
       } else {
         return FromMolecularSpatialHF(context, hf, mcscf.reference, partition,
                                       demand, allocator, trial, backend);
@@ -1560,26 +1852,14 @@ void ICPrepareFockAndOrbitals(ICMOIntegrals<T>& ints, NDArray<const T, 2> rdm1,
                               Buffer<double>& eps_i, Buffer<double>& eps_e,
                               ExecutionContext* context = nullptr,
                               Buffer<T>* external_rotation = nullptr) {
-  ints.UpdateFock(rdm1, allocator);
+  CollectivePhase(context, [&] { ints.UpdateFock(rdm1, allocator); });
   if (semicanonicalize) {
-    auto transform = ints.Semicanonicalize(allocator);
+    auto transform = ints.Semicanonicalize(allocator, context);
     if (external_rotation) {
       *external_rotation = std::move(transform.u_e);
     }
     eps_i = std::move(transform.eps_i);
     eps_e = std::move(transform.eps_e);
-    if (context && context->Size() > 1) {
-      ints.BroadcastFromRoot(*context, allocator);
-      if (external_rotation) {
-        context->Broadcast(external_rotation->Span(), 0);
-      }
-      if (eps_i.Size() > 0) {
-        context->Broadcast(eps_i.Span(), 0);
-      }
-      if (eps_e.Size() > 0) {
-        context->Broadcast(eps_e.Span(), 0);
-      }
-    }
     return;
   }
   const auto fill_diagonal = [&](MROrbitalDomain domain,

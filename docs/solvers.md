@@ -143,6 +143,7 @@ PCG 要求 A/P 固定、Hermitian SPD，检查理论实数和正曲率，违约�
 MINRES 允许 Hermitian 不定 A，P 仍需固定 SPD；采用预条件 Lanczos/MINRES 递推，
 不是对一般 PA 做 Euclidean Lanczos，也不是 MINRES-QLP。
 GMRES/FGMRES 均右预条件，保存实际 `Z_j=P_j(V_j)` 并以 Z 更新解。
+显式传入 `IdentityPreconditioner` 时，Z 与 V 在内存及 HDF5 中共用同一列。
 仅 FGMRES 放宽 P 的固定线性假设。小问题采用增量 Givens，不形成 H†H；
 小 R 秩亏时返回 breakdown 并保留最后完整 iterate，不三角除零或宣称最小范数解。
 
@@ -171,6 +172,10 @@ DIIS 取最新误差 e_m，构造 `D=[e_i-e_m]`，由稳定向量 QR 加小 R �
 `min ||e_m+D*gamma||`；`c_i=gamma_i,c_m=1-sum(gamma)`。
 输出 `(1-damping)*x_m+damping*sum(c_i*x_i)`。fitted_residual 是阻尼前的拟合量，
 不是外层收敛判据。启用时机、rank cutoff、系数范数上限均显式；失败返回最新 supplied state。
+
+大型驻留历史以行面板对增广矩阵 `[D,e_m]` 做 QR。旋量实系数拟合将实部、
+虚部视作两行。若 BLAS 允许并发单线程调用，工作线程在原拟合区内独立更新三角块，
+再按分块顺序合并。分布式路径只交换各 rank 的小三角块。
 
 `KDIISInto` 复用 `DIISWorkspace(space, space, options)` 和同一个 Space 实例。
 通过 `PushMixingHistoryInto` 提交累计角 `theta_i` 和方法给出的预条件步 `Q_i`。
@@ -577,6 +582,11 @@ eigenvalues and 2n eigenvector columns `[U, Theta U]`; column j uses
 Arbitrary local strides and conjugated input are packed into compact column
 storage; distributed views and output aliasing are rejected. Input is preserved.
 Preflight failures and nonzero backend status leave caller outputs unchanged.
+The Hermitian and time-reversal checks use a relative complex magnitude
+tolerance. If both component magnitudes are at most half the limit, the
+triangle inequality proves acceptance. All other entries use the full complex
+magnitude. The same bound skips redundant magnitude evaluations when finding
+the maximum input scale.
 
 KR is enabled by default with `AUTOQC_ENABLE_ZQUATEV=ON` and requires
 `AUTOQC_ENABLE_NUMERICS=ON`, MKL LP64. CMake fetches upstream

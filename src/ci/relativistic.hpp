@@ -15,6 +15,7 @@
 #include <span>
 #include <type_traits>
 
+#include "ao2mo/fitting.hpp"
 #include "ao2mo/plan.hpp"
 #include "ci/double_group_space.hpp"
 #include "ci/integrals.hpp"
@@ -1095,11 +1096,38 @@ class CIDenseSpinorInput {
                   {two_body, {output_pairs, output_pairs}}, classical_energy)
               .first;
         }
+        // One transformed pair contains LL + SS only for the full Coulomb
+        // operator. Truncated RKB and magnetic terms retain explicit kernels.
+        const auto full_coulomb = [&] {
+          if constexpr (std::same_as<Plan, RkbJKPlan>) {
+            return plan.Options().with_ssss && !with_magnetic &&
+                   plan.Coulomb() == RkbCoulomb::kFull;
+          }
+          return true;
+        };
+        const NDArray<Spinor, 4> eri(two_body,
+                                     {nactive_, nactive_, nactive_, nactive_});
+        if (mol.coulomb && full_coulomb()) {
+          const auto energy = workspace.FrozenCoreInto(
+              frozen_density, hcore, ca.AsConst(), hactive, classical_energy);
+          const auto execution = local.Policy();
+          AO2MOFittedInto(
+              mol, GeneralAO2MO(selected, selected, selected, selected), eri,
+              resource, budget.AvailableBytes(),
+              {execution.max_threads, EinsumThreading::kAuto, execution.blas});
+          if constexpr (std::same_as<Plan, RkbJKPlan>) {
+            scale *= plan.Contraction(0).factor;
+          }
+          if (scale != 1.) {
+            for (auto& value : two_body) {
+              value *= scale;
+            }
+          }
+          return energy;
+        }
         return workspace
-            .FrozenCoreAndIntegralsInto(
-                frozen_density, hcore, ca.AsConst(), hactive,
-                {two_body, {nactive_, nactive_, nactive_, nactive_}},
-                classical_energy)
+            .FrozenCoreAndIntegralsInto(frozen_density, hcore, ca.AsConst(),
+                                        hactive, eri, classical_energy)
             .first;
       }
     };

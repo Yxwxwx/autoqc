@@ -689,9 +689,10 @@ static std::size_t ArraySimdUnitCopy([[maybe_unused]] const T* source,
   return j;
 }
 
-template <class Source, class T, std::size_t r>
-static void ArrayCopyRange(const Source& source, NDArray<T, r> output, T alpha,
-                           T beta, std::size_t first, std::size_t last) {
+template <class Source, class T, std::size_t r, class Scale>
+static void ArrayCopyRange(const Source& source, NDArray<T, r> output,
+                           Scale alpha, Scale beta, std::size_t first,
+                           std::size_t last) {
   if (first == last) {
     return;
   }
@@ -708,6 +709,8 @@ static void ArrayCopyRange(const Source& source, NDArray<T, r> output, T alpha,
       output_dense || output.shape().empty() ? 1 : output.strides().back();
   if (!dense) {
     const auto inner = run;
+    ArrayRequire(first % inner == 0 && last % inner == 0,
+                 ArrayErrorCode::kLayout);
     const auto folds = [&](std::ptrdiff_t outer, std::ptrdiff_t step) {
       const auto width = std::ptrdiff_t(run);
       return outer % width == 0 && outer / width == step;
@@ -731,7 +734,7 @@ static void ArrayCopyRange(const Source& source, NDArray<T, r> output, T alpha,
     }
   }
   std::ptrdiff_t in =
-      alpha == T{}
+      alpha == Scale{}
           ? 0
           : (source_dense ? std::ptrdiff_t(first) : source.LinearOffset(first));
   std::ptrdiff_t out =
@@ -740,11 +743,26 @@ static void ArrayCopyRange(const Source& source, NDArray<T, r> output, T alpha,
   // Decode once, then advance the outer coordinates without a rank-sized map.
   for (std::size_t base = first; base < last; base += run) {
     std::size_t j = 0;
-    if constexpr (requires {
-                    source.IsConjugated();
-                    static_cast<const T*>(source.data());
-                  }) {
-      if (alpha == T{1} && beta == T{} && in_step == 1 && out_step == 1) {
+    if constexpr (!std::same_as<T, Scale>) {
+      if (alpha != Scale{} && !source.IsConjugated() && out_step == 1) {
+        const auto* x = source.data() + in;
+        auto* y = output.data() + out;
+        if (beta == Scale{1}) {
+          for (; j < run; ++j) {
+            y[j] += alpha * x[as<std::ptrdiff_t>(j) * in_step];
+          }
+        } else if (beta == Scale{}) {
+          for (; j < run; ++j) {
+            y[j] = alpha * x[as<std::ptrdiff_t>(j) * in_step];
+          }
+        }
+      }
+    } else if constexpr (requires {
+                           source.IsConjugated();
+                           static_cast<const T*>(source.data());
+                         }) {
+      if (alpha == Scale{1} && beta == Scale{} && in_step == 1 &&
+          out_step == 1) {
         j = ArraySimdUnitCopy(source.data() + in, output.data() + out, run,
                               source.IsConjugated());
       }
@@ -752,15 +770,16 @@ static void ArrayCopyRange(const Source& source, NDArray<T, r> output, T alpha,
     for (; j < run; ++j) {
       auto& y = output.data()[out + as<std::ptrdiff_t>(j) * out_step];
       const T value =
-          alpha == T{}
+          alpha == Scale{}
               ? T{}
               : alpha * source.Read(in + as<std::ptrdiff_t>(j) * in_step);
-      y = beta == T{} ? value : (alpha == T{} ? beta * y : value + beta * y);
+      y = beta == Scale{} ? value
+                          : (alpha == Scale{} ? beta * y : value + beta * y);
     }
     if (base + run == last) {
       break;
     }
-    if (source_dense && alpha != T{}) {
+    if (source_dense && alpha != Scale{}) {
       in += as<std::ptrdiff_t>(run);
     }
     if (output_dense) {
@@ -772,7 +791,7 @@ static void ArrayCopyRange(const Source& source, NDArray<T, r> output, T alpha,
       const bool carry = next % extent == 0;
       const auto delta =
           carry ? -as<std::ptrdiff_t>(extent - 1) : std::ptrdiff_t{1};
-      if (!source_dense && alpha != T{}) {
+      if (!source_dense && alpha != Scale{}) {
         in += delta * source.strides()[axis];
       }
       if (!output_dense) {
@@ -784,6 +803,31 @@ static void ArrayCopyRange(const Source& source, NDArray<T, r> output, T alpha,
       next /= extent;
     }
   }
+}
+
+// Share whole-row partitioning with einsum. Strided copies must never
+// start or end in the middle of the innermost axis.
+template <class Source, class T, std::size_t r, class Scale>
+static void ArrayCopyWithThreads(const Source& source, NDArray<T, r> output,
+                                 Scale alpha, Scale beta,
+                                 [[maybe_unused]] int threads) {
+#ifdef _OPENMP
+  if (threads > 1 && omp_get_level() == 0 &&
+      output.Size() >= 262144 / sizeof(T)) {
+    const auto run = source.IsContiguous() && output.IsContiguous()
+                         ? std::size_t{1}
+                         : output.shape().back();
+    const auto rows = output.Size() / run;
+    const auto chunk = rows / threads + (rows % threads != 0);
+#pragma omp parallel for num_threads(threads) schedule(static)
+    for (std::size_t i = 0; i < rows; i += chunk) {
+      ArrayCopyRange(source, output, alpha, beta, i * run,
+                     std::min(rows, i + chunk) * run);
+    }
+    return;
+  }
+#endif
+  ArrayCopyRange(source, output, alpha, beta, 0, output.Size());
 }
 
 template <class Source, class T, std::size_t r>
@@ -1601,6 +1645,11 @@ class NDArraySpace {
   void Axpy(Scalar alpha, X x, Y y) const {
     Validate(x);
     Validate(y);
+    if (x.Rank() == 1 && y.Rank() == 1 && x.IsContiguous() &&
+        y.IsContiguous() && !x.IsConjugated() && !y.IsConjugated() &&
+        !x.Overlaps(y) && BlasTryAxpy(x.Size(), T(alpha), x.data(), y.data())) {
+      return;
+    }
     CopyInto(x, y, T(alpha), T{1});
   }
   template <class X>

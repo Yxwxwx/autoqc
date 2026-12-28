@@ -562,9 +562,10 @@ reused over the frozen environment and released by libcint RAII cleanup; metric
 2c calls retain a null optimizer. `ExternalBytes()` reports the existing
 conservative libcint optimizer capacity estimate, reserved separately within
 the byte limit. It is not a measurement of libcint malloc usage. Other libcint
-internal allocations remain external. Preparation-query cost remains performance work. There is no mdgint/Libint fallback,
-spinor/derivative three-center support, automatic auxiliary-basis selection,
-DF tensor assembly or AO ERI pivoted Cholesky in this interface.
+internal allocations remain external. For spherical input, `PrepareSpinor()`
+also prepares raw LL and SS panels for `ReadSpinorPairPanelInto`. See
+[RI and CD](df.md) for the molecular interface, including auxiliary basis
+selection, the mdgint provider and AO-pair pivoted Cholesky.
 
 `GtoDFWorkspace::MetricInto(output)` assembles the real auxiliary metric into
 caller-owned storage. `ReadPairPanelInto(first, output)` produces raw three-center

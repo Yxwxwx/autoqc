@@ -8,6 +8,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <new>
 #include <optional>
 #include <span>
@@ -21,29 +22,77 @@
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/newton.hpp"
+#include "utils/orthogonalization.hpp"
 #include "utils/solver.hpp"
+#include "utils/threading.hpp"
 
 namespace autoqc {
 
 // Use one matrix scale: C^dagger F C has absolute roundoff even at tiny
 // entries.
 template <class T>
-void SCFCheckHermitian(NDArray<const T, 2> matrix) {
-  ArrayRequire(matrix.shape()[0] == matrix.shape()[1], ArrayErrorCode::kLayout);
-  double scale = 0, defect = 0;
-  for (std::size_t i = 0; i < matrix.shape()[0]; ++i) {
-    for (std::size_t j = 0; j <= i; ++j) {
-      const auto a = matrix.At({i, j}), b = matrix.At({j, i});
-      ArrayRequire(SolverFinite(a) && SolverFinite(b) &&
-                       std::isfinite(std::abs(a)) &&
-                       std::isfinite(std::abs(b)) &&
-                       std::isfinite(std::abs(a - ArrayConjugate(b))),
-                   ArrayErrorCode::kNumeric);
-      scale = std::max({scale, std::abs(a), std::abs(b)});
-      defect = std::max(defect, std::abs(a - ArrayConjugate(b)));
+void SCFCheckHermitian(NDArray<const T, 2> matrix,
+                       [[maybe_unused]] int threads) {
+  const auto n = matrix.shape()[0];
+  ArrayRequire(n == matrix.shape()[1], ArrayErrorCode::kLayout);
+  // Component infinity norms bound the complex magnitudes from below and
+  // by twice that value from above. Certify only unambiguous inputs.
+  if constexpr (std::same_as<T, std::complex<double>>) {
+    if (n >= 192 && matrix.IsContiguous()) {
+      const auto* src = matrix.data();
+      double scale = 1, defect = 0;
+      bool safe = true;
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(threads) schedule(static, 8) \
+    reduction(max : scale, defect)                                \
+    reduction(&& : safe) if (threads > 1 && !omp_get_level())
+#endif
+      for (auto i = 0UZ; i < n; ++i) {
+        for (auto j = 0UZ; j <= i; ++j) {
+          const auto x = src[i * n + j], y = src[j * n + i];
+          constexpr double limit = std::numeric_limits<double>::max() / 4;
+          const auto dx = std::abs(x.real() - y.real()),
+                     dy = std::abs(x.imag() + y.imag());
+          safe &= dx <= limit && dy <= limit && std::abs(x.real()) <= limit &&
+                  std::abs(x.imag()) <= limit && std::abs(y.real()) <= limit &&
+                  std::abs(y.imag()) <= limit;
+          scale = std::max({scale, std::abs(x.real()), std::abs(x.imag())});
+          defect = std::max({defect, dx, dy});
+        }
+      }
+      if (safe && defect <= 5e-12 * scale) {
+        return;
+      }
     }
   }
-  ArrayRequire(defect <= 1e-11 * std::max(1., scale), ArrayErrorCode::kNumeric);
+  const auto check = [&] {
+#ifdef _OPENMP
+    if (threads > 1 && n >= 256 && !omp_get_level()) {
+      double scale = 0, defect = 0;
+      bool finite = true;
+#pragma omp parallel for num_threads(threads) schedule(static, 8) \
+    reduction(max : scale, defect) reduction(&& : finite)
+      for (auto i = 0UZ; i < n; ++i) {
+        HermitianCheck row;
+        for (auto j = 0UZ; j <= i; ++j)
+          row.ObservePair(matrix.At({i, j}), matrix.At({j, i}));
+        scale = std::max(scale, row.scale);
+        defect = std::max(defect, row.defect);
+        finite = finite && row.finite;
+      }
+      return HermitianCheck{scale, defect, finite};
+    }
+#endif
+    return CheckSolverHermitian(matrix);
+  }();
+  ArrayRequire(
+      check.finite && check.defect <= 1e-11 * std::max(1., check.scale),
+      ArrayErrorCode::kNumeric);
+}
+
+template <class T>
+void SCFCheckHermitian(NDArray<const T, 2> matrix) {
+  SCFCheckHermitian(matrix, 1);
 }
 
 // Fixed-base product of pair rotations for one common orbital matrix. Multiple
@@ -213,9 +262,13 @@ class SCFOrbitalChart {
       return;
     }
     const auto matrix = ArrayMultiply(base.shape()[0], orbitals_);
-    const std::array shape{base.shape()[0], base.shape()[1]};
-    NDArray<T, 2> c(scratch.first(matrix), shape),
-        a(scratch.subspan(matrix, matrix), shape);
+    // The forward and reverse sweeps both traverse pairs of columns.
+    const auto columns = [&](std::span<T> values) {
+      return NDArray<T, 2>(values, {orbitals_, base.shape()[0]})
+          .TransposeView({1, 0});
+    };
+    const auto c = columns(scratch.first(matrix));
+    const auto a = columns(scratch.subspan(matrix, matrix));
     const auto gradient = scratch.subspan(2 * matrix, Coordinates());
     CopyInto(base, c);
     CopyInto(seed, a);
@@ -226,23 +279,24 @@ class SCFOrbitalChart {
       const auto pair = pairs_.Span()[k];
       const auto z = coordinates.At({k});
       RotatePair(c, pair, -z);
+      // The diagonal differential is real. Both coordinate directions
+      // share its trace and the off-diagonal inner product.
+      double trace = 0;
+      T coupling{};
+      for (auto i = 0UZ; i < base.shape()[0]; ++i) {
+        const auto cp = c.At({i, pair[0]}), cq = c.At({i, pair[1]});
+        const auto ap = a.At({i, pair[0]}), aq = a.At({i, pair[1]});
+        trace += std::real(ArrayConjugate(ap) * cp + ArrayConjugate(aq) * cq);
+        coupling += ArrayConjugate(ap) * cq - aq * ArrayConjugate(cp);
+      }
       const auto component = [&](T unit) {
         const auto [dc, off] = PairDifferential(z, unit);
-        double value = 0;
-        for (std::size_t i = 0; i < base.shape()[0]; ++i) {
-          const auto cp = c.At({i, pair[0]}), cq = c.At({i, pair[1]});
-          value += std::real(ArrayConjugate(a.At({i, pair[0]})) *
-                                 (dc * cp + off * cq) +
-                             ArrayConjugate(a.At({i, pair[1]})) *
-                                 (-ArrayConjugate(off) * cp + dc * cq));
-        }
-        return value;
+        return std::real(dc) * trace + std::real(off * coupling);
       };
-      if constexpr (std::same_as<T, double>) {
-        gradient[k] = component(T{1});
-      } else {
+      if constexpr (std::same_as<T, double>)
+        gradient[k] = component(1.);
+      else
         gradient[k] = T(component(T{1, 0}), component(T{0, 1}));
-      }
       ArrayRequire(SolverFinite(gradient[k]), ArrayErrorCode::kNumeric);
       RotatePair(a, pair, -z);
     }

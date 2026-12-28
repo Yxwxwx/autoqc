@@ -16,9 +16,14 @@
 #include <type_traits>
 #include <utility>
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 #include "hamiltonian.hpp"
 #include "mol/gto_types.hpp"
 #include "mol/mole_builder.hpp"
+#include "scf/jk.hpp"
 #include "scf/mean_field.hpp"
 #include "scf/soscf.hpp"
 #include "utils/blas.hpp"
@@ -36,6 +41,10 @@
 
 namespace autoqc {
 
+enum class SCFConvergence : std::uint8_t { kStrict, kPySCFSpinor };
+
+struct SCFReport;
+
 struct SCFOptions {
   std::size_t max_cycles = 64;
   double energy_tolerance = 1e-10, gradient_tolerance = 1e-7;
@@ -48,6 +57,9 @@ struct SCFOptions {
   double diis_switch_gradient = 0;
   SimplexOptions simplex;
   std::optional<SOSCFOptions> soscf;
+  SCFConvergence convergence = SCFConvergence::kStrict;
+  // Synchronous observer of the physical Fock evaluation, on the solver rank.
+  void (*progress)(const SCFReport&, bool verification) = nullptr;
   void Validate() const {
     mixing.Validate();
     simplex.Validate();
@@ -56,6 +68,7 @@ struct SCFOptions {
       ArrayRequire(damping == 0, ArrayErrorCode::kLayout);
     }
     ArrayRequire(diis <= DIISKind::kADIIS &&
+                     convergence <= SCFConvergence::kPySCFSpinor &&
                      std::isfinite(diis_switch_gradient) &&
                      diis_switch_gradient >= 0,
                  ArrayErrorCode::kNumeric);
@@ -313,6 +326,48 @@ struct SCFStateView {
   }
 };
 
+// Density guesses and trial steps need not match the current MOs.
+// Reuse caller scratch to certify D = w C C^H before applying that identity.
+template <class T>
+JKOccupied<T> SCFOccupiedColumns(SCFStateView<T> state, std::size_t channel,
+                                 NDArray<const T, 2> density,
+                                 NDArray<T, 2> weighted, NDArray<T, 2> product,
+                                 std::size_t limit) {
+  const auto n = state.frame.dimension;
+  if (!limit || channel >= state.channels)
+    return {};
+  const auto count = ArrayMultiply(state.channels, n);
+  if (state.occupations.size() != count ||
+      state.coefficients.size() != ArrayMultiply(count, n) ||
+      !density.IsContiguous() || density.IsConjugated() ||
+      !product.IsContiguous() ||
+      !std::ranges::equal(density.shape(), std::array{n, n}) ||
+      !std::ranges::equal(product.shape(), density.shape()))
+    return {};
+  const auto occ = state.occupations.subspan(channel * n, n);
+  const auto first =
+      std::ranges::find_if(occ, [](double x) { return x != 0.; });
+  if (first == occ.end() || (*first != 1. && *first != 2.))
+    return {};
+  const auto past =
+      std::find_if(first, occ.end(), [&](double x) { return x != *first; });
+  const auto start = as<std::size_t>(first - occ.begin()),
+             cols = as<std::size_t>(past - first);
+  if (cols > limit ||
+      !std::all_of(past, occ.end(), [](double x) { return x == 0.; }))
+    return {};
+  const auto c = state.Coefficients(channel)
+                     .SliceAxis(1, NDArraySlice::Range(start, start + cols))
+                     .AsConst();
+  const auto w = weighted.SliceAxis(1, NDArraySlice::Range(0, cols));
+  CopyInto(c, w, T(*first));
+  MatmulInto(w, c.Adjoint(), product);
+  if (!std::equal(product.data(), product.data() + density.Size(),
+                  density.data()))
+    return {};
+  return {c, *first};
+}
+
 // Shared fixed model correction for physical Fock builders. Keeping this at
 // namespace scope avoids Clang21's dependent local-class/lambda capture bug.
 template <LapackScalar T, class Physical, class Model>
@@ -359,14 +414,21 @@ double SCFEnergy(const SCFProblemView<T>& problem, SCFStateView<T> state) {
 template <class Evaluate, class Advance, class ValidState>
 SCFReport RunSCFCycles(const SCFOptions& options, SCFReport report,
                        Evaluate&& evaluate, Advance&& advance,
-                       ValidState&& valid_state) {
+                       ValidState&& valid_state,
+                       bool spinor_orbital_gradient = false) {
   options.Validate();
+  const bool pyscf_spinor = options.convergence == SCFConvergence::kPySCFSpinor;
+  ArrayRequire(!pyscf_spinor || spinor_orbital_gradient,
+               ArrayErrorCode::kLayout);
+  const double gradient_tolerance = pyscf_spinor
+                                        ? std::sqrt(options.energy_tolerance)
+                                        : options.gradient_tolerance;
   report.converged = false;
   double last_energy = std::numeric_limits<double>::infinity();
   double last_variational_energy = last_energy;
   bool final_check = false;
-  for (std::size_t cycle = 0; cycle < options.max_cycles; ++cycle) {
-    report.iterations = cycle;
+  for (std::size_t cycle = 0;; ++cycle) {
+    report.iterations = cycle + (pyscf_spinor && !final_check ? 1 : 0);
     evaluate(cycle, report);
     report.energy_change = report.energy - last_energy;
     const auto variational_change =
@@ -374,16 +436,28 @@ SCFReport RunSCFCycles(const SCFOptions& options, SCFReport report,
     ArrayRequire(
         std::isfinite(report.energy) && std::isfinite(report.gradient_norm),
         ArrayErrorCode::kNumeric);
+    if (options.progress) {
+      options.progress(report, final_check);
+    }
+    const auto energy_change = std::abs(report.energy_change);
+    if (pyscf_spinor && final_check) {
+      report.converged = energy_change < 10 * options.energy_tolerance ||
+                         report.gradient_norm < 3 * gradient_tolerance;
+      break;
+    }
     const bool candidate =
-        std::abs(report.energy_change) <= options.energy_tolerance &&
-        report.gradient_norm <= options.gradient_tolerance &&
-        report.density_change <= options.density_tolerance &&
-        report.orthogonality_error <= 1e-9 && valid_state(report);
+        pyscf_spinor
+            ? energy_change < options.energy_tolerance &&
+                  report.gradient_norm < gradient_tolerance
+            : energy_change <= options.energy_tolerance &&
+                  report.gradient_norm <= gradient_tolerance &&
+                  report.density_change <= options.density_tolerance &&
+                  report.orthogonality_error <= 1e-9 && valid_state(report);
     if (candidate && final_check) {
       report.converged = true;
       break;
     }
-    if (cycle + 1 == options.max_cycles) {
+    if (cycle + 1 == options.max_cycles && !(pyscf_spinor && candidate)) {
       break;
     }
     final_check = candidate;
@@ -456,22 +530,36 @@ class SCFWorkspace {
  public:
   SCFWorkspace(std::size_t n, std::size_t channels, Allocator allocator,
                SCFOptions options = {}, std::size_t byte_limit = kMaxAllocation,
-               ExecutionPolicy execution = {})
+               ExecutionPolicy execution = {}, std::size_t history_elements = 0)
       : n_(n),
         channels_(channels),
         options_(options),
         execution_(execution),
         space_(ArrayMultiply(channels, ArrayMultiply(n, n))),
+        errors_(history_elements ? history_elements
+                                 : space_.StorageElements(1)),
         states_(
-            ArrayMultiply(space_.StorageElements(1), paired_density ? 2 : 1)),
-        mixing_plan_(DIISWorkspace(states_, space_, options.mixing)) {
+            ArrayMultiply(errors_.StorageElements(1), paired_density ? 2 : 1)),
+        mixing_plan_(DIISWorkspace(states_, errors_, options.mixing)) {
     options.Validate();
+    ArrayRequire(history_elements <= space_.StorageElements(1) &&
+                     (history_elements == 0 ||
+                      (!paired_density && options.diis == DIISKind::kCDIIS)),
+                 ArrayErrorCode::kLayout);
     ArrayRequire(execution.max_threads > 0 &&
                      execution.mode <= ExecutionMode::kInnerBlas,
                  ArrayErrorCode::kThread);
     ArrayRequire(BlasCapabilitiesCompatible(execution.blas) &&
                      execution.blas.SupportsThreads(1),
                  ArrayErrorCode::kBackend);
+    if (errors_.Dimension() >= 65536 &&
+        execution.mode == ExecutionMode::kOuterParallel &&
+        execution.max_threads > 1 &&
+        options_.mixing.execution.max_threads == 1 &&
+        execution.blas.local_thread_override &&
+        execution.blas.SupportsThreads(execution.max_threads)) {
+      options_.mixing.execution = {execution.max_threads, execution.blas};
+    }
     ArrayRequire(n > 0 && channels > 0, ArrayErrorCode::kShape);
     for (int i = 0; i < 3; ++i) {
       numeric_plan_.Add(std::array{n, n});
@@ -523,7 +611,7 @@ class SCFWorkspace {
     real_ = take(real_plan_.Allocate(allocator));
     integer_ = take(Buffer<int>::Create(allocator, lapack_size_.integer));
     mixing_storage_ = take(mixing_plan_.Allocate(allocator));
-    mixing_.emplace(mixing_plan_, states_, space_, mixing_storage_.Span());
+    mixing_.emplace(mixing_plan_, states_, errors_, mixing_storage_.Span());
   }
   SCFWorkspace(const SCFWorkspace&) = delete;
   SCFWorkspace& operator=(const SCFWorkspace&) = delete;
@@ -640,6 +728,18 @@ class SCFWorkspace {
     static_assert(paired_density ==
                   !std::is_same_v<std::remove_cvref_t<Micro>, std::nullptr_t>);
     Validate(problem, filling, state);
+    const bool pyscf_spinor =
+        options_.convergence == SCFConvergence::kPySCFSpinor;
+    if (pyscf_spinor) {
+      ArrayRequire(
+          std::same_as<T, std::complex<double>> && !paired_density &&
+              problem.frame.representation == AoRepresentation::kSpinor &&
+              problem.frame.layout == AOFrameLayout::kNative &&
+              filling.size() == 1 && filling.front().first == 0 &&
+              filling.front().weight == 1 && options_.damping == 0 &&
+              !orbital_steps && std::same_as<Prepare, std::nullptr_t>,
+          ArrayErrorCode::kLayout);
+    }
     if constexpr (requires {
                     {
                       build_fock.ValidateProblem(problem, filling)
@@ -704,6 +804,7 @@ class SCFWorkspace {
                    ArrayErrorCode::kNumeric);
     }
     prepared_frame_.reset();
+    split_metric_ = false;
     if constexpr (requires {
                     orbitals.Orthogonalize(problem, Matrix(0),
                                            options_.overlap_cutoff);
@@ -714,15 +815,21 @@ class SCFWorkspace {
     } else {
       auto eigenvalues = real_plan_.Bind(real_.Span(), 0);
       const auto metric = orbitals.PrepareMetric(problem, Matrix(1));
-      ArrayRequire(EighInto(metric, NDArray<double, 1>(eigenvalues, {n_}),
-                            Matrix(2), Lapack()) == 0,
-                   ArrayErrorCode::kBackend);
-      const auto cutoff = options_.overlap_cutoff * eigenvalues.back();
-      ArrayRequire(eigenvalues.back() > 0 && eigenvalues.front() >= -cutoff,
-                   ArrayErrorCode::kNumeric);
-      const auto first = as<std::size_t>(
-          std::upper_bound(eigenvalues.begin(), eigenvalues.end(), cutoff) -
-          eigenvalues.begin());
+      auto first = 0UZ;
+      split_metric_ = problem.frame.layout == AOFrameLayout::kRkb &&
+                      n_ >= 192 && n_ % 2 == 0 &&
+                      SplitMetric(metric, eigenvalues);
+      if (!split_metric_) {
+        ArrayRequire(EighInto(metric, NDArray<double, 1>(eigenvalues, {n_}),
+                              Matrix(2), Lapack()) == 0,
+                     ArrayErrorCode::kBackend);
+        const auto cutoff = options_.overlap_cutoff * eigenvalues.back();
+        ArrayRequire(eigenvalues.back() > 0 && eigenvalues.front() >= -cutoff,
+                     ArrayErrorCode::kNumeric);
+        first = as<std::size_t>(
+            std::upper_bound(eigenvalues.begin(), eigenvalues.end(), cutoff) -
+            eigenvalues.begin());
+      }
       rank_ = n_ - first;
       for (std::size_t i = 0; i < n_; ++i) {
         for (std::size_t j = 0; j < rank_; ++j) {
@@ -732,6 +839,7 @@ class SCFWorkspace {
       }
       ArrayRequire(rank_ > 0, ArrayErrorCode::kNumeric);
       orbitals.FinishMetric(problem, Matrix(0, n_, rank_));
+      split_metric_ = split_metric_ && SeparateComponents(Matrix(0).AsConst());
     }
     if constexpr (requires { orbitals.ValidateRank(problem.frame, rank_); }) {
       orbitals.ValidateRank(problem.frame, rank_);
@@ -767,7 +875,7 @@ class SCFWorkspace {
         });
     for (std::size_t channel = 0; channel < channels_; ++channel) {
       if (!initialization.keep_density) {
-        Density(state, channel);
+        Density(state, channel, orbitals);
       }
     }
     prepared_frame_ = problem.frame;
@@ -780,7 +888,9 @@ class SCFWorkspace {
         orbital_steps->Validate(problem, state, orbitals, options_);
         orbital_steps->Reset();
       }
-      std::ranges::copy(state.density, Part(5).begin());
+      if constexpr (!requires { orbitals.DensityChange(); }) {
+        std::ranges::copy(state.density, Part(5).begin());
+      }
       MixingHistory history;
       bool energy_diis = options_.diis != DIISKind::kCDIIS;
       SCFReport initial_report;
@@ -796,9 +906,21 @@ class SCFWorkspace {
       bool verify_stationary = false, stationary_canonicalized = false;
       const auto mixed_state = Part(3);
       const auto effective = mixed_state.first(space_.StorageElements(1));
+      // The full C^H S C defect cannot affect a nonstationary SCF step.
+      // Always compute it for observers, optimizer hooks and returned reports.
+      const bool lazy_metric =
+          n_ >= 192 && channels_ == 1 && !pyscf_spinor && !options_.progress &&
+          !orbital_steps &&
+          !requires(SCFReport& r) {
+            orbitals.RecheckStationaryReference(r, options_);
+          } &&
+          !requires(SCFReport& r, std::size_t channel, NDArray<T, 2> error) {
+            orbitals.ResidualInto(state, channel, error, r, Part(1));
+          };
       return RunSCFCycles(
           options_, initial_report,
-          [&](std::size_t, SCFReport& report) {
+          [&](std::size_t cycle, SCFReport& report) {
+            const bool defer = lazy_metric && cycle + 1 < options_.max_cycles;
             if (!have_current_fock) {
               build_fock(state, effective);
               ++report.exact_fock_calls;
@@ -824,14 +946,22 @@ class SCFWorkspace {
             AccumulateLocalResiduals(
                 problem, state, effective, Part(4), report,
                 [&](std::size_t channel, double& energy, double& particles) {
-                  if constexpr (bound_traces) {
+                  if constexpr (requires {
+                                  orbitals.AccumulateTraces(problem, state,
+                                                            channel, energy,
+                                                            particles);
+                                }) {
+                    orbitals.AccumulateTraces(problem, state, channel, energy,
+                                              particles);
+                  } else if constexpr (bound_traces) {
                     build_fock.AccumulateTraces(state, channel, energy,
                                                 particles);
                   } else {
                     SCFAccumulateTraces(problem, state, channel, energy,
                                         particles);
                   }
-                });
+                },
+                orbitals, defer);
             report.variational_energy = report.energy;
             if constexpr (requires { build_fock.EnergyCorrection(state); }) {
               const auto correction = build_fock.EnergyCorrection(state);
@@ -842,19 +972,60 @@ class SCFWorkspace {
               report.energy += report.energy_correction;
             }
             orbitals.MergeErrors(state, Part(4));
-            for (const auto error : Part(4)) {
+            if (pyscf_spinor) {
               report.gradient_norm =
-                  std::hypot(report.gradient_norm, std::abs(error));
+                  SpinorOrbitalGradient(state, filling.front().count);
+            } else {
+              if constexpr (requires {
+                              orbitals.GradientNorm(
+                                  state.Matrix(Part(4), 0).AsConst());
+                            }) {
+                report.gradient_norm =
+                    orbitals.GradientNorm(state.Matrix(Part(4), 0).AsConst());
+              } else {
+                report.gradient_norm =
+                    Norm(NDArray<const T, 1>(Part(4), {Part(4).size()}));
+              }
             }
-            for (std::size_t i = 0; i < state.density.size(); ++i) {
+            if (defer && report.gradient_norm <= options_.gradient_tolerance) {
+              CheckOrthogonality(problem.overlap, state, 0, report);
+            }
+            if constexpr (requires { orbitals.DensityChange(); }) {
+              report.density_change = orbitals.DensityChange();
+            } else {
+              // The next advance records the new density before damping.
+              auto delta = Part(5).first(state.density.size());
+              for (std::size_t i = 0; i < delta.size(); ++i) {
+                delta[i] -= state.density[i];
+              }
               report.density_change =
-                  std::hypot(report.density_change,
-                             std::abs(state.density[i] - Part(5)[i]));
+                  Norm(NDArray<const T, 1>(delta, {delta.size()}));
             }
           },
           [&](std::size_t cycle, bool candidate, double variational_change,
               SCFReport& report) {
-            std::ranges::copy(state.density, Part(5).begin());
+            if constexpr (!requires { orbitals.DensityChange(); }) {
+              std::ranges::copy(state.density, Part(5).begin());
+            }
+            if constexpr (requires {
+                            orbitals.RecheckStationaryReference(report,
+                                                                options_);
+                          }) {
+              if (cycle > 0 &&
+                  orbitals.RecheckStationaryReference(report, options_) &&
+                  std::abs(report.electrons - expected_electrons) <=
+                      1e-9 * std::max(1., expected_electrons)) {
+                if (!stationary_canonicalized) {
+                  report.orbital_diagonalizations += AdvanceLocal(
+                      problem, filling, state, effective, true, orbitals);
+                  stationary_canonicalized = true;
+                }
+                // Verify the canonicalized projector without another
+                // eigensolve amplifying roundoff.
+                return;
+              }
+              stationary_canonicalized = false;
+            }
             if (!candidate && energy_diis &&
                 options_.diis_switch_gradient > 0 &&
                 report.gradient_norm <= options_.diis_switch_gradient) {
@@ -986,13 +1157,34 @@ class SCFWorkspace {
                 report.simplex_partial_steps +=
                     fitted.status != SolverStatus::kConverged;
               } else {
-                history = PushMixingHistoryInto(
-                    *mixing_, history,
-                    NDArray<const T, 1>(mixed_state, {mixed_state.size()}),
-                    NDArray<const T, 1>(Part(4), {size}));
-                (void)DIISInto(*mixing_, history,
-                               NDArray<T, 1>(mixed_state, {mixed_state.size()}),
-                               options_.mixing);
+                const auto mix = [&] {
+                  history = PushMixingHistoryInto(
+                      *mixing_, history,
+                      NDArray<const T, 1>(mixed_state, {mixed_state.size()}),
+                      NDArray<const T, 1>(Part(4), {size}));
+                  (void)DIISInto(
+                      *mixing_, history,
+                      NDArray<T, 1>(mixed_state, {mixed_state.size()}),
+                      options_.mixing);
+                };
+                if constexpr (requires {
+                                orbitals.MixCDIIS(
+                                    *mixing_, history,
+                                    state.Matrix(effective, 0),
+                                    state.Matrix(Part(4), 0).AsConst(), Part(1),
+                                    options_.mixing);
+                              }) {
+                  if (errors_.StorageElements(1) == size) {
+                    mix();
+                  } else {
+                    orbitals.MixCDIIS(*mixing_, history,
+                                      state.Matrix(effective, 0),
+                                      state.Matrix(Part(4), 0).AsConst(),
+                                      Part(1), options_.mixing);
+                  }
+                } else {
+                  mix();
+                }
               }
             }
             if (options_.fock_damping != 0) {
@@ -1051,7 +1243,8 @@ class SCFWorkspace {
           [&](const SCFReport& report) {
             return std::abs(report.electrons - expected_electrons) <=
                    1e-9 * std::max(1., expected_electrons);
-          });
+          },
+          pyscf_spinor);
     };
     if constexpr (std::is_same_v<Prepare, std::nullptr_t>) {
       return iterate(orbital_steps);
@@ -1061,48 +1254,123 @@ class SCFWorkspace {
   }
 
  private:
-  template <class Trace>
+  double SpinorOrbitalGradient(SCFStateView<T> state, std::size_t occupied) {
+    for (auto i = 0UZ; i < rank_; ++i) {
+      ArrayRequire(state.occupations[i] == (i < occupied ? 1. : 0.),
+                   ArrayErrorCode::kLayout);
+    }
+    if (!occupied || occupied == rank_) {
+      return 0.;
+    }
+    const auto c = state.Coefficients(0).AsConst();
+    const auto co = c.SliceAxis(1, NDArraySlice::Range(0, occupied));
+    const auto cv = c.SliceAxis(1, NDArraySlice::Range(occupied, rank_));
+    const auto product = Matrix(1, n_, occupied);
+    const auto virtuals = rank_ - occupied;
+    const NDArray<T, 2> gradient(
+        Part(2).first(ArrayMultiply(virtuals, occupied)), {virtuals, occupied});
+    MatmulInto(state.Fock(0), co, product);
+    MatmulInto(cv.Adjoint(), product, gradient);
+    // socutils SpinorSCF inherits PySCF's get_grad with the factor of two.
+    return 2 * Norm(gradient);
+  }
+  template <class Trace, class Orbitals = std::nullptr_t>
   void AccumulateLocalResiduals(const SCFProblemView<T>& problem,
                                 SCFStateView<T> state, std::span<T> effective,
                                 std::span<T> errors, SCFReport& report,
-                                Trace&& trace) {
+                                Trace&& trace,
+                                const Orbitals& orbitals = nullptr,
+                                bool defer_metric = false) {
     const auto s = problem.overlap;
-    const EinsumExecutionPolicy threading{
-        execution_.max_threads,
-        execution_.mode == ExecutionMode::kSerial ? EinsumThreading::kSerial
-                                                  : EinsumThreading::kAuto,
-        execution_.blas};
+    const auto threading = ResidualExecution();
     for (std::size_t channel = 0; channel < channels_; ++channel) {
       const auto d = state.Density(channel), f = state.Fock(channel);
-      SCFCheckHermitian(f.AsConst());
-      SCFCheckHermitian(state.Matrix(effective, channel).AsConst());
+      const int threads = ThreadingFor(execution_).outer_threads;
+      SCFCheckHermitian(f.AsConst(), threads);
+      SCFCheckHermitian(state.Matrix(effective, channel).AsConst(), threads);
       trace(channel, report.energy, report.electrons);
       auto error = state.Matrix(errors, channel);
-      MatmulInto(threading, f, d, Matrix(1));
-      MatmulInto(threading, Matrix(1), s, error);
-      MatmulInto(threading, s, d, Matrix(1));
-      MatmulInto(threading, Matrix(1), f, error, {}, T{-1}, T{1});
+      if constexpr (requires {
+                      orbitals.ResidualInto(state, channel, error, report,
+                                            Part(1));
+                    }) {
+        orbitals.ResidualInto(state, channel, error, report, Part(1));
+        continue;
+      }
       const auto projected = Matrix(2, rank_, rank_);
       const auto x = Matrix(0, n_, rank_);
-      MatmulInto(threading, error.AsConst(), x, Matrix(1, n_, rank_));
-      MatmulInto(threading, x.Adjoint(), Matrix(1, n_, rank_), projected);
-      std::ranges::fill(error.Storage(), T{});
-      for (std::size_t i = 0; i < rank_; ++i) {
-        for (std::size_t j = 0; j < rank_; ++j) {
-          error.At({i, j}) = projected.At({i, j});
-        }
+      const auto occupied =
+          SCFOccupiedColumns(state, channel, d.AsConst(), Matrix(1), Matrix(2),
+                             n_ >= 192 ? n_ / 8 : 0);
+      if (occupied.weight) {
+        // X^H F D S X = (X^H F Cw) (X^H S^H C)^H and similarly for S D F.
+        const auto c = occupied.columns;
+        const auto cols = c.shape()[1];
+        const auto panel = [&](auto lane, auto rows) {
+          return NDArray<T, 2>(Part(1).subspan(lane * n_ * cols, rows * cols),
+                               {rows, cols});
+        };
+        auto tmp = panel(0UZ, n_), a = panel(1UZ, rank_), b = panel(2UZ, rank_);
+        const auto term = [&](auto l, auto r, T alpha, T beta) {
+          MatmulInto(threading, l, c, tmp);
+          MatmulInto(threading, x.Adjoint(), tmp, a);
+          MatmulInto(threading, r.Adjoint(), c, tmp);
+          MatmulInto(threading, x.Adjoint(), tmp, b);
+          MatmulInto(threading, a, b.Adjoint(), projected, {},
+                     alpha * T(occupied.weight), beta);
+        };
+        term(f, s, T{1}, T{});
+        term(s, f, T{-1}, T{1});
+      } else {
+        MatmulInto(threading, f, d, Matrix(1));
+        MatmulInto(threading, Matrix(1), s, error);
+        MatmulInto(threading, s, d, Matrix(1));
+        MatmulInto(threading, Matrix(1), f, error, {}, T{-1}, T{1});
+        MetricProduct<false>(error.AsConst(), x, Matrix(1, n_, rank_),
+                             threading);
+        MetricProduct(x.Adjoint(), Matrix(1, n_, rank_), projected, threading);
       }
-      const auto c = Columns(state.Coefficients(channel));
-      MatmulInto(threading, s, c, Matrix(1, n_, rank_));
-      MatmulInto(threading, c.Adjoint(), Matrix(1, n_, rank_), projected);
-      for (std::size_t i = 0; i < rank_; ++i) {
-        for (std::size_t j = 0; j < rank_; ++j) {
-          report.orthogonality_error =
-              std::max(report.orthogonality_error,
-                       std::abs(projected.At({i, j}) - T(i == j ? 1 : 0)));
-        }
+      if (rank_ != n_) {
+        std::ranges::fill(error.Storage(), T{});
+      }
+      const auto range = NDArraySlice::Range(0, rank_);
+      CopyInto(projected.AsConst(),
+               error.SliceAxis(0, range).SliceAxis(1, range));
+      if (!defer_metric) {
+        CheckOrthogonality(s, state, channel, report);
       }
     }
+  }
+  EinsumExecutionPolicy ResidualExecution() const {
+    return {execution_.max_threads,
+            execution_.mode == ExecutionMode::kSerial ? EinsumThreading::kSerial
+                                                      : EinsumThreading::kAuto,
+            execution_.blas};
+  }
+  void CheckOrthogonality(NDArray<const T, 2> s, SCFStateView<T> state,
+                          std::size_t channel, SCFReport& report) {
+    const auto threading = ResidualExecution();
+    const int threads = ThreadingFor(execution_).outer_threads;
+    const auto projected = Matrix(2, rank_, rank_);
+    const auto c = Columns(state.Coefficients(channel));
+    if (split_metric_ && SeparateComponents(s)) {
+      MetricProduct(s, c, Matrix(1, n_, rank_), threading);
+    } else {
+      MatmulInto(threading, s, c, Matrix(1, n_, rank_));
+    }
+    MatmulInto(threading, c.Adjoint(), Matrix(1, n_, rank_), projected);
+    auto defect = report.orthogonality_error;
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(threads) schedule(static) reduction( \
+        max : defect) if (threads > 1 && rank_ >= 256 && !omp_get_level())
+#endif
+    for (std::size_t i = 0; i < rank_; ++i) {
+      for (std::size_t j = 0; j < rank_; ++j) {
+        defect = std::max(defect,
+                          std::abs(projected.At({i, j}) - T(i == j ? 1 : 0)));
+      }
+    }
+    report.orthogonality_error = defect;
   }
   template <class Orbitals>
   std::size_t AdvanceLocal(const SCFProblemView<T>& problem,
@@ -1121,7 +1389,7 @@ class SCFWorkspace {
                               channel, filling[channel], orbitals);
         });
     for (std::size_t channel = 0; channel < channels_; ++channel) {
-      Density(state, channel);
+      Density(state, channel, orbitals);
     }
     return diagonalizations;
   }
@@ -1176,10 +1444,62 @@ class SCFWorkspace {
   LapackWorkspace<T> Lapack() {
     return {Part(6), real_plan_.Bind(real_.Span(), 1), integer_.Span()};
   }
+  bool SeparateComponents(NDArray<const T, 2> m) const {
+    const auto half = n_ / 2;
+    for (auto i = 0UZ; i < half; ++i) {
+      for (auto j = 0UZ; j < half; ++j) {
+        if (m.At({i, half + j}) != T{} || m.At({half + i, j}) != T{}) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+  // RKB large and small components can be orthogonalized independently,
+  // but the rank cutoff applies to the spectrum of the complete metric.
+  bool SplitMetric(NDArray<const T, 2> metric, std::span<double> values) {
+    if (!SeparateComponents(metric)) {
+      return false;
+    }
+    const auto half = n_ / 2;
+    const BlasThreadScope scope(DiagonalizationThreads(n_));
+    std::ranges::fill(Part(2), T{});
+    for (auto start : {0UZ, half}) {
+      const auto range = NDArraySlice::Range(start, start + half);
+      ArrayRequire(
+          EighInto(metric.SliceAxis(0, range).SliceAxis(1, range),
+                   NDArray<double, 1>(values.subspan(start, half), {half}),
+                   Matrix(2).SliceAxis(0, range).SliceAxis(1, range), Lapack(),
+                   eigh_driver_) == 0,
+          ArrayErrorCode::kBackend);
+    }
+    const auto [lo, hi] = std::ranges::minmax(values);
+    return hi > 0 && lo > options_.overlap_cutoff * hi;
+  }
+  // Only the metric factor (left or right) is block diagonal.
+  template <bool left = true>
+  void MetricProduct(auto a, auto b, NDArray<T, 2> out,
+                     const auto&... policy) const {
+    if (!split_metric_) {
+      MatmulInto(policy..., a, b, out);
+      return;
+    }
+    const auto half = n_ / 2;
+    for (auto start : {0UZ, half}) {
+      const auto r = NDArraySlice::Range(start, start + half);
+      if constexpr (left) {
+        MatmulInto(policy..., a.SliceAxis(0, r).SliceAxis(1, r),
+                   b.SliceAxis(0, r), out.SliceAxis(0, r));
+      } else {
+        MatmulInto(policy..., a.SliceAxis(1, r),
+                   b.SliceAxis(0, r).SliceAxis(1, r), out.SliceAxis(1, r));
+      }
+    }
+  }
   void Project(NDArray<const T, 2> matrix, NDArray<T, 2> output) {
     const auto x = Matrix(0, n_, rank_);
-    MatmulInto(matrix, x, Matrix(1, n_, rank_));
-    MatmulInto(x.Adjoint(), Matrix(1, n_, rank_), output);
+    MetricProduct<false>(matrix, x, Matrix(1, n_, rank_));
+    MetricProduct(x.Adjoint(), Matrix(1, n_, rank_), output);
   }
   template <class Orbitals>
   void ShiftInto(NDArray<const T, 2> overlap, SCFStateView<T> state,
@@ -1198,14 +1518,35 @@ class SCFWorkspace {
     }
     MatmulInto(weighted, sc.Adjoint(), fock, {}, T(options_.level_shift), T{1});
   }
+  int DiagonalizationThreads(std::size_t dimension) const {
+    const auto& blas = execution_.blas;
+    const auto threads = std::same_as<T, std::complex<double>> &&
+                                 dimension >= 192 &&
+                                 execution_.mode != ExecutionMode::kSerial &&
+                                 blas.local_thread_override &&
+                                 blas.SupportsThreads(execution_.max_threads)
+                             ? execution_.max_threads
+                             : 1;
+    const auto plan =
+        ThreadingPlan{1, threads}.ForCurrentTeam(blas, execution_.max_threads);
+    return blas.local_thread_override ? plan.blas_threads : 1;
+  }
   template <class Orbitals>
   void DiagonalizeOrbitals(NDArray<const T, 2> fock, SCFStateView<T> state,
                            std::size_t channel, SCFOccupation filling,
                            const Orbitals& orbitals) {
     if constexpr (requires {
                     orbitals.Diagonalize(fock, state, channel, filling,
-                                         Matrix(0, n_, rank_).AsConst());
+                                         Matrix(0, n_, rank_).AsConst(),
+                                         DiagonalizationThreads(rank_));
                   }) {
+      orbitals.Diagonalize(fock, state, channel, filling,
+                           Matrix(0, n_, rank_).AsConst(),
+                           DiagonalizationThreads(rank_));
+    } else if constexpr (requires {
+                           orbitals.Diagonalize(fock, state, channel, filling,
+                                                Matrix(0, n_, rank_).AsConst());
+                         }) {
       orbitals.Diagonalize(fock, state, channel, filling,
                            Matrix(0, n_, rank_).AsConst());
     } else if constexpr (requires {
@@ -1218,6 +1559,7 @@ class SCFWorkspace {
   }
   void Diagonalize(NDArray<const T, 2> fock, SCFStateView<T> state,
                    std::size_t channel, SCFOccupation filling) {
+    const BlasThreadScope scope(DiagonalizationThreads(rank_));
     Project(fock, Matrix(2, rank_, rank_));
     auto values = state.energies.subspan(channel * n_, n_);
     // LAPACK output has its own storage; the projected input stays intact.
@@ -1227,7 +1569,7 @@ class SCFWorkspace {
                  ArrayErrorCode::kBackend);
     auto c = state.Coefficients(channel);
     std::ranges::fill(c.Storage(), T{});
-    MatmulInto(Matrix(0, n_, rank_), Matrix(1, rank_, rank_), Columns(c));
+    MetricProduct(Matrix(0, n_, rank_), Matrix(1, rank_, rank_), Columns(c));
     std::fill(values.begin() + as<std::ptrdiff_t>(rank_), values.end(),
               std::numeric_limits<double>::infinity());
     auto occupations = state.occupations.subspan(channel * n_, n_);
@@ -1235,7 +1577,13 @@ class SCFWorkspace {
     std::fill_n(occupations.begin() + as<std::ptrdiff_t>(filling.first),
                 filling.count, filling.weight);
   }
-  void Density(SCFStateView<T> state, std::size_t channel) {
+  template <class Orbitals = std::nullptr_t>
+  void Density(SCFStateView<T> state, std::size_t channel,
+               const Orbitals& orbitals = nullptr) {
+    if constexpr (requires { orbitals.DensityInto(state, channel); }) {
+      orbitals.DensityInto(state, channel);
+      return;
+    }
     const auto occupations = state.occupations.subspan(channel * n_, rank_);
     std::size_t first = 0, last = rank_;
     while (first < last && occupations[first] == 0) {
@@ -1304,9 +1652,10 @@ class SCFWorkspace {
   }
   std::size_t n_, channels_, rank_ = 0;
   std::optional<AOFrame> prepared_frame_;
+  bool split_metric_ = false;
   SCFOptions options_;
   ExecutionPolicy execution_;
-  NDArraySpace<T, double> space_, states_;
+  NDArraySpace<T, double> space_, errors_, states_;
   MixingWorkspacePlan<NDArraySpace<T, double>, NDArraySpace<T, double>>
       mixing_plan_;
   LapackWorkspaceSize lapack_size_;

@@ -239,6 +239,15 @@ resident integrals when every rank can cache the effective matrix. Abelian
 sectors prepare same-charge effective blocks and can read their input from
 pair-row storage. Tight budgets use the separate one- and two-body panels.
 
+An unlabelled complex spinor sector on a single rank can process independent
+spectator pages with OpenMP when the effective pair matrix and links are
+resident. The remaining `cached_link_bytes` allowance bounds the root
+batch, GEMM panels and private sigma vectors for every worker. Workers
+combine disjoint row ranges in fixed lane order. A small page count or
+insufficient remaining space uses the ordinary panel algorithm. Multistate
+native spinor MCSCF offers this cache up to 16 MiB and retries uncached
+if the solve needs that space.
+
 The contraction dispatch uses the exact support of each gathered panel.
 Empty panels skip contraction and scatter. For very sparse panels, indexed
 contraction evaluates every nonzero input and still updates every connected

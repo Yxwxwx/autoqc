@@ -285,15 +285,34 @@ bool MCSCFExteriorOverlapInto(const CIDeterminantSpace& active,
     active.Toggle(bits, to);
     return std::pair{active.RankOccupation(bits), T(sign)};
   };
-  const auto shear = [&](std::size_t to, std::size_t from, T scale) {
-    if (scale == T{}) {
+  // Shears out of the same orbital commute. A destination no longer
+  // occupies that orbital, so all its moves can share one unranking.
+  const auto shear = [&](std::size_t from, std::size_t begin, std::size_t end) {
+    bool any = false;
+    for (auto to = begin; to < end; ++to) {
+      if (to < from) {
+        factors.At({closed + to, closed + from}) /= factor(from, from);
+      }
+      any |= factor(to, from) != T{};
+    }
+    if (!any) {
       return;
     }
     for (auto i = 0UZ; i < d; ++i) {
       active.UnrankInto(i, bits);
-      if (occupied(from) && !occupied(to)) {
+      if (!occupied(from)) {
+        continue;
+      }
+      for (auto to = active.Next(bits, begin, false); to < end;
+           to = active.Next(bits, to + 1, false)) {
+        const auto scale = factor(to, from);
+        if (scale == T{}) {
+          continue;
+        }
         const auto [j, sign] = move(from, to);
         projected.At({j}) += sign * scale * projected.At({i});
+        active.Toggle(bits, from);
+        active.Toggle(bits, to);
       }
     }
   };
@@ -309,14 +328,10 @@ bool MCSCFExteriorOverlapInto(const CIDeterminantSpace& active,
   // Invert the row operations that reduce U to its diagonal, then the
   // pivoted elimination that reduces the Schur complement to U.
   for (auto i = 0UZ; i < m; ++i) {
-    for (auto row = 0UZ; row < i; ++row) {
-      shear(row, i, factor(row, i) / factor(i, i));
-    }
+    shear(i, 0, i);
   }
   for (auto i = m; i-- > 0;) {
-    for (auto row = i + 1; row < m; ++row) {
-      shear(row, i, factor(row, i));
-    }
+    shear(i, i + 1, m);
     const auto pivot = pivots[i];
     if (pivot != i) {
       for (auto row = 0UZ; row < d; ++row) {

@@ -226,8 +226,11 @@ CCSDMethod<Reference>::CollectiveResult CCSDMethod<Reference>::Run(
     ExecutionContext& context) const
   requires(std::same_as<W, RhfWaveFunction> || std::same_as<W, GhfWaveFunction>)
 {
-  if constexpr (std::same_as<W, RhfWaveFunction> && std::same_as<T, double>) {
-    if (context.Size() > 1 && context.Size() == context.NodeSize()) {
+  if constexpr ((std::same_as<W, RhfWaveFunction> && std::same_as<T, double>) ||
+                std::same_as<W, GhfWaveFunction>) {
+    if (context.Size() > 1 && ((std::same_as<W, RhfWaveFunction> &&
+                                context.Size() == context.NodeSize()) ||
+                               reference_.SCF().Molecule().View().coulomb)) {
       bool coarsened = false;
       try {
         return RunCollective(context, nullptr, nullptr, nullptr,
@@ -1094,7 +1097,8 @@ Result CCSDMethod<Reference>::RunCollective(
       }
     }
   }
-  if constexpr (kRestricted && std::same_as<T, double>) {
+  if constexpr ((kRestricted && std::same_as<T, double>) ||
+                (!kHierarchy && std::same_as<W, GhfWaveFunction>)) {
     if (coarsened) {
       const auto output_tiles = [&](std::size_t candidate) {
         const auto pairs =
@@ -1104,9 +1108,12 @@ Result CCSDMethod<Reference>::RunCollective(
       auto tiles = output_tiles(width);
       const auto ranks = as<std::size_t>(context.Size());
       // Merge small tiles while retaining at least one doubles tile per rank.
-      constexpr std::size_t kMaxCoarseWidth = 8;
-      for (auto candidate = width + 1; candidate <= kMaxCoarseWidth;
-           ++candidate) {
+      auto maximum = 8UZ;
+      if (molecule.View().coulomb) {
+        const auto parts = kRestricted ? ArrayMultiply(ranks, 2) : ranks;
+        maximum = std::clamp((nv - 1) / parts + 1, 8UZ, 48UZ);
+      }
+      for (auto candidate = width + 1; candidate <= maximum; ++candidate) {
         const auto count = output_tiles(candidate);
         if (count < ranks) {
           break;
@@ -1119,7 +1126,7 @@ Result CCSDMethod<Reference>::RunCollective(
       }
       // Tiny resident systems spend more time on MPI phases than on Wick work.
       constexpr std::size_t kMaxResidentAOs = 16;
-      if (frame.dimension <= kMaxResidentAOs &&
+      if (kRestricted && frame.dimension <= kMaxResidentAOs &&
           !context.MaxCount(context_room() < owner->AvailableBytes())) {
         try {
           Result::MatchSolveOptions(context, no, nv, options, execution, false);
@@ -1169,7 +1176,7 @@ Result CCSDMethod<Reference>::RunCollective(
                         layout, std::move(result_values));
           const auto distribute = [&]<std::size_t r>(GlobalArrayView<T, r> out,
                                                      NDArray<const T, r> full) {
-            Result::ForLocalTiles(out, [&](auto id, auto tile) {
+            ForLocalCCSDTiles(out, [&](auto id, auto tile) {
               const auto origin = out.Descriptor().TileOrigin(id);
               auto from = full;
               for (std::size_t axis = 0; axis < r; ++axis) {
@@ -1225,7 +1232,7 @@ Result CCSDMethod<Reference>::RunCollective(
     context.Validate([&] {
       for (std::size_t slot = 0; slot < one.size(); ++slot) {
         const auto out = one[slot]->Handle();
-        CollectiveResult::ForLocalTiles(out, [&](auto id, auto tile) {
+        ForLocalCCSDTiles(out, [&](auto id, auto tile) {
           const auto at = out.Descriptor().TileOrigin(id);
           for (std::size_t i = 0; i < tile.shape()[0]; ++i) {
             for (std::size_t j = 0; j < tile.shape()[1]; ++j) {
@@ -1558,121 +1565,147 @@ Result CCSDMethod<Reference>::RunCollective(
         requests[spin] =
             GeneralAO2MO(selection, selection, selection, selection);
       }
-      std::optional<GtoPlan> plan;
-      AO2MOGtoOutcoreOptions schedule;
-      context.Validate([&] {
-        auto source =
-            GtoRequest(backend_, GtoOperator::kCoulomb, frame.representation);
-        source.memory_mode = GtoMemoryMode::kAllowExternal;
-        plan.emplace(source, molecule.View(), GtoSymmetry::kS1, allocator,
-                     available());
-        const auto pairs = PairCount(frame.dimension, PairKind::kSymmetric);
-        const auto ranks = as<std::size_t>(context.Size());
-        schedule.ao_panel =
-            std::min(128UZ, pairs / ranks + (pairs % ranks != 0));
-        schedule.row_tile = ArrayMultiply(active, width);
-        schedule.allow_spill = false;
-        schedule.fixed_row_tile = true;
-      });
-      const auto sizes = [&](const Transform::Layout& layout) {
-        if (!layout.local_rows) {
-          return std::array<std::size_t, 3>{};
-        }
-        return std::array{
-            ArrayMultiply(layout.local_rows, layout.pairs),
-            kRestricted ? 0UZ
-                        : ArrayProduct(std::array{
-                              width, active, active,
-                              std::min(active, layout.options.tile)}),
-            kRestricted ? ArrayMultiply(width, width)
-                        : ArrayProduct(std::array{width, width, width, width})};
-      };
-      const auto additional = [&](const Transform::Layout& layout) {
-        const auto [half, panel, tile] = sizes(layout);
-        return ArrayMultiply(ArraySizeAdd(schedule.allow_spill ? 0UZ : half,
-                                          ArraySizeAdd(panel, tile)),
-                             sizeof(T));
-      };
-      const auto limit = available();
-      if (scratch) {
-        auto resident = schedule;
-        for (;;) {
-          bool fits = false;
-          context.Validate([&] {
-            const auto layout = Transform::Query(
-                context, *plan, molecule.View(), requests, resident);
-            fits = ArraySizeAdd(additional(layout),
-                                ArraySizeAdd(layout.controlled_bytes,
-                                             layout.external_bytes)) <= limit;
-          });
-          if (!context.MaxCount(!fits)) {
-            schedule = resident;
-            break;
+      if (const auto* factors = molecule.View().coulomb;
+          factors && factors->Rank()) {
+        const auto spaces = [&]<std::size_t... i>(std::index_sequence<i...>) {
+          return std::array{std::get<0>(requests[i].coefficients)...};
+        }(std::make_index_sequence<kSpinComponents>{});
+        BudgetAllocator workspace(allocator, available());
+        resident_bytes = ForEachFittedMOBlock<true>(
+            molecule.View(), spaces, 0, factors->Rank(), workspace, execution,
+            &context, [&](const auto& slabs, T beta) {
+              for (auto slot = 0UZ; slot < two.size(); ++slot) {
+                const auto view = two[slot]->Handle();
+                ForLocalCCSDTiles(view, [&](auto id, auto tile) {
+                  ContractFittedCCTile<!kRestricted>(
+                      slabs[0], slabs[0], {no, no}, slot,
+                      view.Descriptor().TileOrigin(id), tile, workspace,
+                      execution, T(scale), beta);
+                });
+              }
+            });
+      } else {
+        std::optional<GtoPlan> plan;
+        AO2MOGtoOutcoreOptions schedule;
+        context.Validate([&] {
+          auto source =
+              GtoRequest(backend_, GtoOperator::kCoulomb, frame.representation);
+          source.memory_mode = GtoMemoryMode::kAllowExternal;
+          plan.emplace(source, molecule.View(), GtoSymmetry::kS1, allocator,
+                       available());
+          const auto pairs = PairCount(frame.dimension, PairKind::kSymmetric);
+          const auto ranks = as<std::size_t>(context.Size());
+          schedule.ao_panel =
+              std::min(128UZ, pairs / ranks + (pairs % ranks != 0));
+          schedule.row_tile = ArrayMultiply(active, width);
+          schedule.allow_spill = false;
+          schedule.fixed_row_tile = true;
+        });
+        const auto sizes = [&](const Transform::Layout& layout) {
+          if (!layout.local_rows) {
+            return std::array<std::size_t, 3>{};
           }
-          if (resident.tile == width && resident.ao_panel == 1) {
-            schedule.allow_spill = true;
-            schedule.io_bytes = 64UZ * 1024;
-            // A single contiguous dataset has no raw chunk payload.
-            schedule.cache = {.chunk_bytes = 1, .metadata_bytes = 64UZ * 1024};
-            break;
+          return std::array{
+              ArrayMultiply(layout.local_rows, layout.pairs),
+              kRestricted ? 0UZ
+                          : ArrayProduct(std::array{
+                                width, active, active,
+                                std::min(active, layout.options.tile)}),
+              kRestricted
+                  ? ArrayMultiply(width, width)
+                  : ArrayProduct(std::array{width, width, width, width})};
+        };
+        const auto additional = [&](const Transform::Layout& layout) {
+          const auto [half, panel, tile] = sizes(layout);
+          return ArrayMultiply(ArraySizeAdd(schedule.allow_spill ? 0UZ : half,
+                                            ArraySizeAdd(panel, tile)),
+                               sizeof(T));
+        };
+        const auto limit = available();
+        if (scratch) {
+          auto resident = schedule;
+          for (;;) {
+            bool fits = false;
+            context.Validate([&] {
+              const auto layout = Transform::Query(
+                  context, *plan, molecule.View(), requests, resident);
+              fits = ArraySizeAdd(additional(layout),
+                                  ArraySizeAdd(layout.controlled_bytes,
+                                               layout.external_bytes)) <= limit;
+            });
+            if (!context.MaxCount(!fits)) {
+              schedule = resident;
+              break;
+            }
+            if (resident.tile == width && resident.ao_panel == 1) {
+              schedule.allow_spill = true;
+              schedule.io_bytes = 64UZ * 1024;
+              // A single contiguous dataset has no raw chunk payload.
+              schedule.cache = {.chunk_bytes = 1,
+                                .metadata_bytes = 64UZ * 1024};
+              break;
+            }
+            resident.tile = std::max(width, resident.tile / 2);
+            resident.ao_panel = std::max(1UZ, resident.ao_panel / 2);
           }
-          resident.tile = std::max(width, resident.tile / 2);
-          resident.ao_panel = std::max(1UZ, resident.ao_panel / 2);
         }
-      }
-      const auto path_bytes = schedule.allow_spill ? sizeof(ScratchPath) : 0UZ;
-      if (path_bytes) {
-        context.Require(limit >= path_bytes, ArrayErrorCode::kWorkspace);
-      }
-      Transform transform(context, *plan, molecule.View(), requests, allocator,
-                          limit - path_bytes, schedule, additional, 0,
-                          execution);
-      const auto& layout = transform.Memory();
-      std::optional<decltype(owner->ReserveExternalBytes(0))> reservation;
-      Buffer<T> half, panel, tile;
-      context.Validate([&] {
-        const auto counts = sizes(layout);
-        external = layout.external_bytes;
-        reservation.emplace(owner->ReserveExternalBytes(
-            ArraySizeAdd(external, sizeof(Transform))));
-        panel = GtoAllocate<T>(allocator, counts[1]);
-        tile = GtoAllocate<T>(allocator, counts[2]);
-        const auto room = available();
-        ArrayRequire(room >= path_bytes, ArrayErrorCode::kWorkspace);
-        const auto row_bytes = ArrayMultiply(layout.pairs, sizeof(T));
-        const auto kept =
-            std::min(layout.local_rows, (room - path_bytes) / row_bytes);
-        ArrayRequire(schedule.allow_spill || kept == layout.local_rows,
-                     ArrayErrorCode::kWorkspace);
-        half = GtoAllocate<T>(allocator, ArrayMultiply(kept, layout.pairs));
-        resident_bytes = half.Bytes();
-        spilled_bytes = ArrayMultiply(layout.local_rows - kept, row_bytes);
-      });
-      const auto publish = [&](auto first, auto r, auto s, auto values) {
-        if constexpr (kRestricted) {
-          PublishSpatialCCSDMoTiles(two, {no, no}, {active, active}, width,
-                                    first, r, s, values, T(scale), tile.Span());
-        } else {
-          PublishAntisymmetricAO2MOTiles(two, no, active, width, first, r, s,
-                                         values, T(scale), panel.Span(),
-                                         tile.Span());
+        const auto path_bytes =
+            schedule.allow_spill ? sizeof(ScratchPath) : 0UZ;
+        if (path_bytes) {
+          context.Require(limit >= path_bytes, ArrayErrorCode::kWorkspace);
         }
-      };
+        Transform transform(context, *plan, molecule.View(), requests,
+                            allocator, limit - path_bytes, schedule, additional,
+                            0, execution);
+        const auto& layout = transform.Memory();
+        std::optional<decltype(owner->ReserveExternalBytes(0))> reservation;
+        Buffer<T> half, panel, tile;
+        context.Validate([&] {
+          const auto counts = sizes(layout);
+          external = layout.external_bytes;
+          reservation.emplace(owner->ReserveExternalBytes(
+              ArraySizeAdd(external, sizeof(Transform))));
+          panel = GtoAllocate<T>(allocator, counts[1]);
+          tile = GtoAllocate<T>(allocator, counts[2]);
+          const auto room = available();
+          ArrayRequire(room >= path_bytes, ArrayErrorCode::kWorkspace);
+          const auto row_bytes = ArrayMultiply(layout.pairs, sizeof(T));
+          const auto kept =
+              std::min(layout.local_rows, (room - path_bytes) / row_bytes);
+          ArrayRequire(schedule.allow_spill || kept == layout.local_rows,
+                       ArrayErrorCode::kWorkspace);
+          half = GtoAllocate<T>(allocator, ArrayMultiply(kept, layout.pairs));
+          resident_bytes = half.Bytes();
+          spilled_bytes = ArrayMultiply(layout.local_rows - kept, row_bytes);
+        });
+        const auto publish = [&](auto first, auto r, auto s, auto values) {
+          if constexpr (kRestricted) {
+            PublishSpatialCCSDMoTiles(two, {no, no}, {active, active}, width,
+                                      first, r, s, values, T(scale),
+                                      tile.Span());
+          } else {
+            PublishAntisymmetricAO2MOTiles(two, no, active, width, first, r, s,
+                                           values, T(scale), panel.Span(),
+                                           tile.Span());
+          }
+        };
 #if defined(AUTOQC_USE_HDF5)
-      if (schedule.allow_spill && context.MaxCount(spilled_bytes)) {
-        const auto file =
-            scratch->Register(kRestricted ? "rccsd_half" : "gccsd_half");
-        const auto complete =
-            transform.Execute(*scratch, file, 1, publish, nullptr, half.Span())
-                .complete;
-        context.Require(complete, ArrayErrorCode::kLayout);
-        scratch->Remove(file);
-      } else
+        if (schedule.allow_spill && context.MaxCount(spilled_bytes)) {
+          const auto file =
+              scratch->Register(kRestricted ? "rccsd_half" : "gccsd_half");
+          const auto complete =
+              transform
+                  .Execute(*scratch, file, 1, publish, nullptr, half.Span())
+                  .complete;
+          context.Require(complete, ArrayErrorCode::kLayout);
+          scratch->Remove(file);
+        } else
 #endif
-      {
-        context.Require(
-            transform.ExecuteResident(1, publish, half.Span()).complete,
-            ArrayErrorCode::kLayout);
+        {
+          context.Require(
+              transform.ExecuteResident(1, publish, half.Span()).complete,
+              ArrayErrorCode::kLayout);
+        }
       }
     }
     if (context.Size() > 1) {

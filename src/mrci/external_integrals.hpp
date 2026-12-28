@@ -9,6 +9,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "ao2mo/fitting.hpp"
 #include "ao2mo/kernels.hpp"
 #include "ao2mo/plan.hpp"
 #include "ao2mo/relativistic.hpp"
@@ -25,66 +26,12 @@
 #include "utils/solver.hpp"
 #include "utils/symmetry.hpp"
 #include "utils/threading.hpp"
+#include "wick/integrals.hpp"
 
 namespace autoqc {
 
-// The EEEE node maps the first two external axes of its right operand onto
-// the first two axes of its output. All other Wick nodes and factors survive.
 template <class Data, bool spinor>
-struct ICTiledExternalProgram : Data {
-  static constexpr auto kIntegral = as<std::size_t>(
-      std::ranges::find(Data::bindings, 106UZ) - Data::bindings.begin());
-  static_assert(as<std::size_t>(kIntegral) < Data::kLeaves);
-  static constexpr bool ExternalStep(std::size_t i) {
-    return Data::steps[i].inputs[0] == kIntegral;
-  }
-  // Generated Wick program descriptors use these three field names.
-  // NOLINTBEGIN(readability-identifier-naming)
-  static constexpr auto bindings = [] {
-    auto b = Data::bindings;
-    b[kIntegral] = 0;  // Scalar shape witness; no four-index payload is bound.
-    return b;
-  }();
-  static constexpr auto slots = [] {
-    auto s = Data::slots;
-    s[kIntegral] = {};
-    for (const auto& slot : s) {
-      for (std::size_t i = 0; i < slot.arity; ++i) {
-        ArrayRequire(slot.witnesses[i].first != kIntegral,
-                     ArrayErrorCode::kLayout);
-      }
-    }
-    return s;
-  }();
-  static constexpr auto steps = [] {
-    auto result = Data::steps;
-    for (auto& step : result) {
-      ArrayRequire(step.inputs[1] != kIntegral, ArrayErrorCode::kLayout);
-      if (step.inputs[0] != kIntegral) {
-        continue;
-      }
-      ArrayRequire(step.ranks == std::array{4UZ, 4UZ} &&
-                       step.output_rank == 4 && !step.conjugates[0] &&
-                       !step.conjugates[1],
-                   ArrayErrorCode::kLayout);
-      constexpr std::array<std::size_t, 2> free =
-          spinor ? std::array{0UZ, 1UZ} : std::array{1UZ, 3UZ};
-      constexpr std::array<std::size_t, 2> sum =
-          spinor ? std::array{2UZ, 3UZ} : std::array{0UZ, 2UZ};
-      for (std::size_t i = 0; i < 2; ++i) {
-        ArrayRequire(step.free_labels[i] == step.labels[free[i]] &&
-                         step.labels[4 + i] == step.labels[sum[i]] &&
-                         step.free_labels[2 + i] == step.labels[6 + i],
-                     ArrayErrorCode::kLayout);
-      }
-      step.inputs = {step.inputs[1], Data::kLeaves};
-      step.ranks[1] = 0;
-      step.labels = step.free_labels;
-    }
-    return result;
-  }();
-  // NOLINTEND(readability-identifier-naming)
-};
+using ICTiledExternalProgram = WickExternalLadder<Data, spinor, 106, 0>;
 
 template <LapackScalar T>
 class ICExternalLadder {
@@ -92,6 +39,7 @@ class ICExternalLadder {
   static constexpr bool kSpinor = !std::is_same_v<T, double>;
   static constexpr auto kKind =
       kSpinor ? PairKind::kAntisymmetric : PairKind::kSymmetric;
+  static constexpr auto kPanelThreshold = 48UZ;
   ICExternalLadder(std::size_t n, Allocator allocator,
                    ExecutionContext* context, const ICIterationOptions& options,
                    std::size_t limit, bool retain_rows = true)
@@ -115,21 +63,23 @@ class ICExternalLadder {
     const bool disk =
         options.storage == ICStorage::kOutOfCore || bytes > remaining;
     if (!disk) {
-      values_ = AllocateSolverBuffer<T>(allocator, length_);
       if constexpr (kSpinor) {
-        // Keep the row kernel available whenever the payload exhausts the
-        // budget.
-        if (pairs_ >= kTile) {
-          const auto room = (remaining - bytes) / sizeof(T);
-          if (room > kTile * kTile) {
-            columns_ = std::min(64UZ, (room - kTile * kTile) / (2 * pairs_));
-            if (columns_) {
-              work_ = AllocateSolverBuffer<T>(
-                  allocator, kTile * kTile + 2 * pairs_ * columns_);
-            }
+        // Pad just the diagonal blocks. Half the free space suffices for
+        // the padding, the rest holds the trial and sigma columns.
+        const auto spare = (remaining - bytes) / sizeof(T) / pairs_;
+        if (pairs_ >= kPanelThreshold && spare >= 4) {
+          band_ = std::min({384UZ, pairs_, spare});
+          length_ = ArraySizeAdd(RowStart(pairs_ - 1), pairs_);
+          columns_ =
+              std::min(64UZ, (remaining / sizeof(T) - length_) / (2 * pairs_));
+          work_ = AllocateSolverBuffer<T>(allocator, 2 * pairs_ * columns_);
+          if (context) {
+            execution_ = {context->Policy().max_threads, EinsumThreading::kAuto,
+                          context->Policy().blas};
           }
         }
       }
+      values_ = AllocateSolverBuffer<T>(allocator, length_);
       return;
     }
     ArrayRequire(options.storage != ICStorage::kInCore,
@@ -150,6 +100,9 @@ class ICExternalLadder {
   }
   template <class Produce>
   void Publish(Produce&& produce) {
+    if constexpr (!kSpinor) {
+      work_ = {};  // Recoupled values belong to the previous integral frame.
+    }
     for (std::size_t p = 0; p < pairs_; ++p) {
       const auto [a, b] = map_.Data()[p];
       produce(a, b, [&](auto&& value) {
@@ -160,10 +113,73 @@ class ICExternalLadder {
           for (std::size_t k = 0; k < data.size(); ++k) {
             const auto [c, d] = map_.Data()[first + k];
             data[k] = value(c, d);
+            if constexpr (kSpinor) {
+              if (first + k >= p - p % band_ && first + k < p) {
+                values_.Data()[RowStart(first + k) + p] =
+                    ArrayConjugate(data[k]);
+              }
+            }
           }
         });
       });
     }
+  }
+
+  // The columns are already in the final frame. Contract one external
+  // index at a time and pack directly, including the spinor exchange.
+  void FromFitted(MoleView mol, const AO2MOSelection<T>& ext,
+                  ExecutionContext& context, BudgetAllocator<>& budget,
+                  EinsumExecutionPolicy execution, double scale) {
+    const auto rank = mol.coulomb->Rank(), square = ArrayMultiply(n_, n_);
+    const auto work = budget.GetAllocator();
+    Buffer<T> cache;
+    auto copied = 0UZ;
+    ForEachFittedMOBlock<false>(
+        mol, std::array{ext}, 0, rank, budget, execution, &context,
+        [&](const auto& slab, T) {
+          if (!length_) {
+            return;
+          }
+          auto b = slab[0];
+          if (b.shape()[0] != rank) {
+            if (!copied) {
+              cache = GtoAllocate<T>(work, ArrayMultiply(rank, square));
+            }
+            std::copy_n(b.data(), b.Size(), cache.Data() + copied);
+            copied += b.Size();
+            if (copied != cache.Size()) {
+              return;
+            }
+            b = NDArray<const T, 3>(cache.Span(), {rank, n_, n_});
+          }
+          auto rows = GtoAllocate<T>(work, ArrayMultiply(n_, square));
+          Publish([&](auto p, auto q, auto emit) {
+            const auto count = kSpinor ? p : p + 1;
+            if (!q) {
+              auto first = b.SliceAxis(1, NDArraySlice::Range(p, p + 1));
+              auto second = b;
+              if constexpr (kSpinor) {
+                second = b.SliceAxis(1, NDArraySlice::Range(0, p));
+              } else {
+                first = first.SliceAxis(2, NDArraySlice::Range(0, count));
+              }
+              const NDArray<T, 4> out(
+                  rows.Span().first(count * square),
+                  {1, kSpinor ? n_ : count, kSpinor ? count : n_, n_});
+              ContractFittedPairsInto(first, second, out, budget, execution,
+                                      T{scale}, T{});
+            }
+            emit([&](auto r, auto s) {
+              const auto* x = rows.Data();
+              if constexpr (kSpinor) {
+                return x[(r * count + q) * n_ + s] -
+                       x[(s * count + q) * n_ + r];
+              } else {
+                return x[q * square + r * n_ + s];
+              }
+            });
+          });
+        });
   }
 
   void FromDense(NDArray<const T, 4> raw, std::span<const T> rotation,
@@ -207,8 +223,7 @@ class ICExternalLadder {
     }
     const auto a = PairIndex(std::max(p, q), std::min(p, q), kKind);
     const auto b = PairIndex(std::max(r, s), std::min(r, s), kKind);
-    const auto offset =
-        PairIndex(std::max(a, b), std::min(a, b), PairKind::kSymmetric);
+    const auto offset = RowStart(std::max(a, b)) + std::min(a, b);
     ArrayRequire(offset < length_, ArrayErrorCode::kBounds);
     T value{};
 #if defined(AUTOQC_USE_HDF5)
@@ -237,6 +252,35 @@ class ICExternalLadder {
     return value;
   }
 
+  void PrepareScalarLadder(Allocator allocator, ExecutionContext* context,
+                           std::size_t limit, std::size_t columns)
+    requires(!kSpinor)
+  {
+    if (!length_ || Spilled() || n_ < WickRealPairLadder::kMinOrbitals) {
+      return;
+    }
+    if (context) {
+      execution_ = {context->Policy().max_threads, EinsumThreading::kAuto,
+                    context->Policy().blas};
+    }
+    const WickRealPairLadder plan(n_, execution_);
+    const auto retained = ArraySizeAdd(values_.Bytes(), map_.Bytes());
+    const auto extra = plan.Elements(ArrayProduct(std::array{columns, n_, n_}));
+    if (retained > limit || extra > (limit - retained) / sizeof(T)) {
+      return;
+    }
+    auto result = Buffer<T>::CreateForOverwrite(allocator, extra);
+    if (!result) {
+      return;
+    }
+    work_ = std::move(result.Value());
+    plan.Recouple(
+        [&](auto p, auto q) {
+          return values_.Data()[RowStart(std::max(p, q)) + std::min(p, q)];
+        },
+        work_.Span());
+  }
+
   void Apply(NDArray<const T> in, NDArray<T> out, T alpha, T beta) {
     ArrayRequire(
         in.Rank() == 4 && std::ranges::equal(in.shape(), out.shape()) &&
@@ -245,6 +289,15 @@ class ICExternalLadder {
             !out.Overlaps(in) &&
             (!pairs_ || length_ || !out.Size() || alpha == T{}),
         ArrayErrorCode::kLayout);
+    if constexpr (!kSpinor) {
+      if (work_.Size()) {
+        const WickRealPairLadder plan(n_, execution_);
+        if (plan.Elements(in.Size()) <= work_.Size()) {
+          plan.Apply(in, out, alpha, beta, work_.Span());
+          return;
+        }
+      }
+    }
     if (beta == T{}) {
       FillInto(out, T{});
     } else if (beta != T{1}) {
@@ -304,6 +357,14 @@ class ICExternalLadder {
   }
   void Finish(ICIterationProfile& profile) {
     profile.eri_packed_bytes = ArrayMultiply(length_, sizeof(T));
+    if constexpr (!kSpinor) {
+      if (work_.Size()) {
+        profile.eri_packed_bytes = ArraySizeAdd(
+            profile.eri_packed_bytes,
+            ArrayMultiply(WickRealPairLadder(n_, execution_).Elements(0),
+                          sizeof(T)));
+      }
+    }
 #if defined(AUTOQC_USE_HDF5)
     if (rows_) {
       profile.eri_read_bytes = rows_->Stats().read_bytes;
@@ -322,7 +383,14 @@ class ICExternalLadder {
   }
 
  private:
-  static constexpr std::size_t kTile = 48;
+  std::size_t band_ = 1;
+  EinsumExecutionPolicy execution_{};
+  std::size_t RowStart(std::size_t p) const {
+    // All prior panels have full height. The current panel can be short.
+    const auto first = p - p % band_;
+    return first * (first + band_) / 2 +
+           (p - first) * std::min(pairs_, first + band_);
+  }
 
   // Pack both signs of an arbitrary trial, including trials without any
   // time-reversal symmetry. Only the integral pair exchange is Hermitian.
@@ -331,8 +399,7 @@ class ICExternalLadder {
     for (std::size_t start = 0; start < rhs; start += columns_) {
       const auto width = std::min(rhs - start, columns_);
       const auto count = pairs_ * width;
-      NDArray<T, 2> trial(storage.subspan(kTile * kTile, count),
-                          {pairs_, width});
+      NDArray<T, 2> trial(storage.first(count), {pairs_, width});
       NDArray<T, 2> sigma(storage.last(count), {pairs_, width});
       for (std::size_t p = 0; p < pairs_; ++p) {
         const auto [a, b] = map_.Data()[p];
@@ -342,24 +409,22 @@ class ICExternalLadder {
           trial.data()[p * width + i] = ab[i] - ba[i];
         }
       }
-      for (std::size_t p = 0; p < pairs_; p += kTile) {
-        const auto m = std::min(kTile, pairs_ - p);
-        auto y = sigma.SliceAxis(0, NDArraySlice::Range(p, p + m));
-        for (std::size_t q = 0; q < pairs_; q += kTile) {
-          const auto n = std::min(kTile, pairs_ - q);
-          NDArray<T, 2> tile(storage.first(m * n), {m, n});
-          for (std::size_t i = 0; i < m; ++i) {
-            const auto a = p + i;
-            for (std::size_t j = 0; j < n; ++j) {
-              const auto b = q + j;
-              tile.data()[i * n + j] =
-                  a >= b ? values_.Data()[a * (a + 1) / 2 + b]
-                         : ArrayConjugate(values_.Data()[b * (b + 1) / 2 + a]);
-            }
-          }
-          const auto x =
-              trial.AsConst().SliceAxis(0, NDArraySlice::Range(q, q + n));
-          MatmulInto(tile.AsConst(), x, y, {}, alpha, q ? T{1} : T{});
+      const auto x = trial.AsConst();
+      for (auto p = 0UZ; p < pairs_; p += band_) {
+        // A panel and its adjoint update disjoint rows. The diagonal
+        // belongs only to the first product.
+        const auto m = std::min(band_, pairs_ - p);
+        const auto hi = NDArraySlice::Range(p, p + m),
+                   left = NDArraySlice::Range(0, p + m);
+        const NDArray<const T, 2> row(
+            values_.Span().subspan(RowStart(p), m * (p + m)), {m, p + m});
+        MatmulInto(execution_, row, x.SliceAxis(0, left),
+                   sigma.SliceAxis(0, hi), {}, alpha);
+        if (p) {
+          const auto lo = NDArraySlice::Range(0, p);
+          MatmulInto(execution_, row.SliceAxis(1, lo).Adjoint(),
+                     x.SliceAxis(0, hi), sigma.SliceAxis(0, lo), {}, alpha,
+                     T{1});
         }
       }
       for (std::size_t p = 0; p < pairs_; ++p) {
@@ -376,7 +441,7 @@ class ICExternalLadder {
 
   template <class F>
   void ForRow(std::size_t p, bool read, F&& fn) {
-    const auto first = PairCount(p, PairKind::kSymmetric);
+    const auto first = RowStart(p);
 #if defined(AUTOQC_USE_HDF5)
     if (rows_) {
       cached_panel_ = kMaxAllocation;
@@ -415,15 +480,19 @@ void MRCIPublishMolecularExternal(
     ICExternalLadder<T>& destination, const SCFResult<T>& reference,
     NDArray<const T, 2> mo, std::span<const std::size_t> columns,
     std::span<const T> rotation, GtoBackend backend, Allocator allocator,
-    ExecutionContext& context, std::size_t limit) {
+    ExecutionContext& context, std::size_t limit, double scale = 1.) {
   const auto& mol = reference.Molecule();
+  const bool fitted = mol.View().coulomb != nullptr;
   const auto frame = MakeAOFrame(mol.View(), AoRepresentation::kSpherical);
   const auto nao = frame.dimension, rows = mo.shape()[0], ne = columns.size();
   BudgetAllocator<> budget(allocator, limit);
   const auto origin = budget.GetAllocator();
   const auto n2 = ArrayMultiply(ne, ne),
              pairs = PairCount(nao, PairKind::kSymmetric);
-  auto ao = MCSCFPrepareSphericalCoulomb(mol, backend, pairs, budget, context);
+  Buffer<double> ao;
+  if (!fitted) {
+    ao = MCSCFPrepareSphericalCoulomb(mol, backend, pairs, budget, context);
+  }
   Buffer<T> coefficients, block;
   Buffer<std::size_t> ids;
   CollectivePhase(context, [&] {
@@ -447,11 +516,16 @@ void MRCIPublishMolecularExternal(
       transform(c.AsConst(), NDArray<const T, 2>(rotation, {ne, ne}));
     }
     if constexpr (ICExternalLadder<T>::kSpinor) {
-      ArrayRequire(rows == ArrayMultiply(2, nao), ArrayErrorCode::kShape);
-      auto angles = AllocateSolverBuffer<T>(origin, ArrayMultiply(rows, rows));
-      const NDArray<T, 2> angular(angles.Span(), {rows, rows});
-      GtoMolecularSpinorTransformInto(mol.View(), angular, origin);
-      transform(angular.AsConst(), c.AsConst());
+      ArrayRequire(rows == reference.Frame().dimension &&
+                       (fitted || rows == ArrayMultiply(2, nao)),
+                   ArrayErrorCode::kShape);
+      if (!fitted) {
+        auto angles =
+            AllocateSolverBuffer<T>(origin, ArrayMultiply(rows, rows));
+        const NDArray<T, 2> angular(angles.Span(), {rows, rows});
+        GtoMolecularSpinorTransformInto(mol.View(), angular, origin);
+        transform(angular.AsConst(), c.AsConst());
+      }
     }
     block = AllocateSolverBuffer<T>(origin, n2);
     ids = AllocateSolverBuffer<std::size_t>(origin, ne);
@@ -464,6 +538,21 @@ void MRCIPublishMolecularExternal(
   const EinsumExecutionPolicy execution{context.Policy().max_threads,
                                         EinsumThreading::kAuto,
                                         context.Policy().blas};
+  if (fitted && mol.View().coulomb->Rank()) {
+    try {
+      destination.FromFitted(
+          mol.View(),
+          AO2MOSelection<T>{
+              reference.Frame(), {reference.Identity(), 1}, c, all},
+          context, budget, execution, scale);
+      return;
+    } catch (const ArrayError& error) {
+      // Fall back collectively to the bounded one-pair transformation.
+      if (error.Code() != ArrayErrorCode::kWorkspace) {
+        throw;
+      }
+    }
+  }
   destination.Publish([&](std::size_t p, std::size_t q, auto emit) {
     const auto owner = as<int>(PairIndex(p, q, ICExternalLadder<T>::kKind) %
                                as<std::size_t>(context.Size()));
@@ -472,11 +561,23 @@ void MRCIPublishMolecularExternal(
         return;
       }
       const auto select = [&](auto coeff, auto which) {
-        return AO2MOSelection<T>{
-            frame, {reference.Identity(), 1}, coeff, which, 0};
+        return AO2MOSelection<T>{fitted ? reference.Frame() : frame,
+                                 {reference.Identity(), 1},
+                                 coeff,
+                                 which,
+                                 0};
       };
       const auto one = all.subspan(p, 1), two = all.subspan(q, 1);
-      if constexpr (ICExternalLadder<T>::kSpinor) {
+      if (fitted) {
+        // Keep native spinors and request only the pair row consumed below.
+        constexpr bool spinor = ICExternalLadder<T>::kSpinor;
+        const auto req =
+            GeneralAO2MO(select(c, one), select(c, spinor ? all : two),
+                         select(c, spinor ? two : all), select(c, all));
+        AO2MOFittedInto(mol.View(), req,
+                        NDArray<T, 4>(block.Span(), req.Shape()), origin,
+                        budget.AvailableBytes(), execution);
+      } else if constexpr (ICExternalLadder<T>::kSpinor) {
         auto request = [&](std::size_t start) {
           const auto coeff =
               c.SliceAxis(0, NDArraySlice::Range(start, start + nao));
@@ -505,9 +606,9 @@ void MRCIPublishMolecularExternal(
     CollectivePhase(context, [&] {
       emit([&](std::size_t r, std::size_t s) {
         if constexpr (ICExternalLadder<T>::kSpinor) {
-          return block.Data()[r * ne + s] - block.Data()[s * ne + r];
+          return scale * (block.Data()[r * ne + s] - block.Data()[s * ne + r]);
         } else {
-          return block.Data()[r * ne + s];
+          return scale * block.Data()[r * ne + s];
         }
       });
     });

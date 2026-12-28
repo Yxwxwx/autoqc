@@ -27,6 +27,8 @@
 
 namespace autoqc {
 
+class RkbJKWorkspace;
+
 // Versioned fields, never padding or a byte image of a C++ report.
 inline auto SCFReportFields(SCFReport& r) {
   return std::tie(
@@ -149,13 +151,23 @@ class SCFJKService {
       tasks_ = TaskCount(default_level);
       count_ =
           ArrayMultiply(rhs, ArrayMultiply(frame.dimension, frame.dimension));
-      const auto staging = ArrayMultiply(3 * sizeof(T), count_);
-      ArrayRequire(
-          ArraySizeAdd(other_live_bytes,
-                       ArraySizeAdd(local_.PreparedBytes(),
-                                    ArraySizeAdd(sizeof(*this), staging))) <=
-              std::min(byte_limit, context_.MemoryLimit()),
-          ArrayErrorCode::kWorkspace);
+      if constexpr (requires { local_.OccupiedColumns(); }) {
+        if (rhs <= 2) {
+          columns_ = local_.OccupiedColumns();
+        }
+      }
+      const auto fits = [&]() {
+        const auto staging = ArrayMultiply(sizeof(T), StorageElements());
+        return ArraySizeAdd(
+                   other_live_bytes,
+                   ArraySizeAdd(local_.PreparedBytes(),
+                                ArraySizeAdd(sizeof(*this), staging))) <=
+               std::min(byte_limit, context_.MemoryLimit());
+      };
+      if (columns_ && !fits()) {
+        columns_ = 0;
+      }
+      ArrayRequire(fits(), ArrayErrorCode::kWorkspace);
     });
     std::array<std::uint64_t, 8 + BasisDigest{}.size()> words{
         1,
@@ -175,7 +187,13 @@ class SCFJKService {
     std::array<std::uint64_t, BasisDigest{}.size()> task_words{};
     std::copy(identity_.begin(), identity_.end(), task_words.begin());
     context_.MatchWords(task_words);
-    context_.Validate([&] { values_ = GtoAllocate<T>(allocator, 3 * count_); });
+    if (context_.MaxCount(!columns_)) {
+      columns_ = 0;
+    } else {
+      context_.MatchWords(std::array{as<std::uint64_t>(columns_)});
+    }
+    context_.Validate(
+        [&] { values_ = GtoAllocate<T>(allocator, StorageElements()); });
     context_.Validate([&] {
       for (std::size_t stage = 0; stage < kStages; ++stage) {
         auto& plan = partitions_[stage];
@@ -197,6 +215,9 @@ class SCFJKService {
   SCFJKService& operator=(const SCFJKService&) = delete;
   ~SCFJKService() = default;
 
+  std::size_t OccupiedColumns() const {
+    return columns_;
+  }
   std::size_t PreparedBytes() const {
     return ArraySizeAdd(local_.PreparedBytes(),
                         ArraySizeAdd(sizeof(*this), values_.Bytes()));
@@ -317,6 +338,17 @@ class SCFJKService {
           as<std::uint64_t>(densities[h].symmetry);
       header_[std::to_underlying(kVersion) + h] = densities[h].version;
     }
+    // The optional compact density uses flags 4 and 8 for occupations 1 and
+    // 2. General densities continue to use the original wire representation.
+    if (columns_ && std::ranges::all_of(densities, [&](const auto& d) {
+          return d.occupied && d.occupied->columns.shape()[1] <= columns_ &&
+                 d.occupied->weight == densities.front().occupied->weight;
+        })) {
+      for (auto h = 0UZ; h < rhs_; ++h)
+        densities[h].occupied->PackInto(Columns(h));
+      header_[std::to_underlying(kFlags)] |=
+          densities.front().occupied->weight == 1 ? 4 : 8;
+    }
     Exchange();
     auto report = Request();
     const T beta = write == GtoWrite::kAccumulate ? T{1} : T{};
@@ -348,7 +380,7 @@ class SCFJKService {
   using enum SCFJKHeaderWord;
   static constexpr std::size_t kMaxRHS =
       std::to_underlying(kVersion) - std::to_underlying(kSymmetry);
-  // Schema 2 is also consumed by already compiled ranks.
+  // Keep the field offsets fixed when extending the density payload.
   static_assert(std::to_underlying(kFlags) == 6 &&
                 std::to_underlying(kSymmetry) == 7 &&
                 std::to_underlying(kVersion) == 11 &&
@@ -430,11 +462,23 @@ class SCFJKService {
     const auto n = frame_.dimension, square = count_ / rhs_;
     return {values_.Span().subspan(part * count_ + h * square, square), {n, n}};
   }
+  std::size_t StorageElements() const {
+    return ArraySizeAdd(
+        ArrayMultiply(3, count_),
+        context_.Size() == 1
+            ? 0
+            : ArrayProduct(std::array{rhs_, frame_.dimension, columns_}));
+  }
+  NDArray<T, 2> Columns(std::size_t h) {
+    const auto block = frame_.dimension * columns_;
+    return {values_.Span().subspan(3 * count_ + h * block, block),
+            {frame_.dimension, columns_}};
+  }
   void Header(Opcode opcode) {
     ArrayRequire(sequence_ < std::numeric_limits<std::uint64_t>::max() -
                                  (opcode == Opcode::kFail ? 0 : 1),
                  ArrayErrorCode::kOverflow);
-    header_ = {2,
+    header_ = {3,
                sequence_,
                as<std::uint64_t>(opcode),
                as<std::uint64_t>(frame_.representation),
@@ -446,7 +490,7 @@ class SCFJKService {
     try {
       context_.Broadcast(std::span(header_), 0);
       context_.Validate([&] {
-        ArrayRequire(header_[std::to_underlying(kSchema)] == 2 &&
+        ArrayRequire(header_[std::to_underlying(kSchema)] == 3 &&
                          header_[std::to_underlying(kSequence)] == sequence_ &&
                          header_[std::to_underlying(kOpcode)] <=
                              as<std::uint64_t>(Opcode::kFail) &&
@@ -457,8 +501,8 @@ class SCFJKService {
                      ArrayErrorCode::kCommunication);
         if (as<Opcode>(header_[std::to_underlying(kOpcode)]) ==
             Opcode::kBuildJK) {
-          ArrayRequire(header_[std::to_underlying(kFlags)] > 0 &&
-                           header_[std::to_underlying(kFlags)] <= 3,
+          const auto flags = header_[std::to_underlying(kFlags)];
+          ArrayRequire((flags & 3) && flags <= (columns_ ? 11 : 3),
                        ArrayErrorCode::kCommunication);
           ArrayRequire(local_.DirectTaskIdentity() == identity_,
                        ArrayErrorCode::kLayout);
@@ -490,6 +534,57 @@ class SCFJKService {
       throw;
     }
   }
+  void ReduceJK(bool with_j, bool with_k, bool projected) {
+    const auto reduce = [&](std::span<T> data) {
+      context_.ReduceSum(std::span<const T>(data),
+                         context_.Rank() == 0 ? data : std::span<T>{}, 0);
+    };
+    if constexpr (std::same_as<JK, RkbJKWorkspace>) {
+      if (projected && with_j && with_k && rhs_ == 1) {
+        // For D=w C C† and Hermitian B_Q, Tr(B_Q D) is real. J and K
+        // therefore have four Hermitian diagonal blocks; only K has LS.
+        // Four lower triangles plus LS fit in the consumed density (n>=2).
+        const auto j = Matrix(1, 0), k = Matrix(2, 0);
+        const auto n = frame_.dimension / 2;
+        const std::array parts{SpinorBlock(j, 0, 0), SpinorBlock(j, 1, 1),
+                               SpinorBlock(k, 0, 0), SpinorBlock(k, 1, 1),
+                               SpinorBlock(k, 0, 1)};
+        auto* const packed = values_.Span().data();
+        const auto transfer = [&]<bool pack>() {
+          auto* p = packed;
+          for (auto h = 0UZ; h < parts.size(); ++h) {
+            const auto dst = parts[h];
+            const auto stride = dst.strides()[0];
+            for (auto i = 0UZ; i < n; ++i) {
+              auto* row = dst.data() + as<std::ptrdiff_t>(i) * stride;
+              const auto width = h + 1 == parts.size() ? n : i + 1;
+              if constexpr (pack) {
+                std::copy_n(row, width, p);
+              } else {
+                std::copy_n(p, width, row);
+                if (h + 1 < parts.size()) {
+                  for (auto l = 0UZ; l < i; ++l) {
+                    dst.data()[as<std::ptrdiff_t>(l) * stride +
+                               as<std::ptrdiff_t>(i)] = ArrayConjugate(p[l]);
+                  }
+                }
+              }
+              p += width;
+            }
+          }
+          return as<std::size_t>(p - packed);
+        };
+        reduce(values_.Span().first(transfer.template operator()<true>()));
+        if (context_.Rank() == 0) {
+          transfer.template operator()<false>();
+          CopyInto(parts.back().Adjoint(), SpinorBlock(k, 1, 0));
+        }
+        return;
+      }
+    }
+    reduce(values_.Span().subspan((with_j ? 1 : 2) * count_,
+                                  (with_j && with_k ? 2 : 1) * count_));
+  }
   JKReport Request() {
     try {
       const bool with_j = header_[std::to_underlying(kFlags)] & 1,
@@ -499,10 +594,30 @@ class SCFJKService {
             as<DensitySymmetry>(header_[std::to_underlying(kSymmetry) + h]);
         densities_[h].version = header_[std::to_underlying(kVersion) + h];
       }
-      context_.Broadcast(values_.Span().first(count_), 0);
+      const auto weight = header_[std::to_underlying(kFlags)] >> 2;
+      if (weight) {
+        context_.Broadcast(values_.Span().subspan(3 * count_), 0);
+      } else {
+        context_.Broadcast(values_.Span().first(count_), 0);
+      }
       JKReport report;
       context_.Validate([&] {
-        const auto inputs = std::span(densities_).first(rhs_);
+        auto inputs = std::span(densities_).first(rhs_);
+        std::array<JKOccupied<T>, kMaxRHS> occupied;
+        if (weight) {
+          for (auto h = 0UZ; h < rhs_; ++h) {
+            const auto c = Columns(h).AsConst();
+            occupied[h] = {c, as<double>(weight)};
+            inputs[h].occupied = &occupied[h];
+            if (context_.Rank() != 0) {
+              const auto w =
+                  Matrix(1, h).SliceAxis(1, NDArraySlice::Range(0, columns_));
+              CopyInto(c, w, T(occupied[h].weight));
+              const BlasThreadScope serial(1);
+              MatmulInto(w, c.Adjoint(), Matrix(0, h));
+            }
+          }
+        }
         const auto outputs = std::span(outputs_).first(rhs_);
         if constexpr (std::same_as<Level, std::nullptr_t>) {
           report = local_.Compute(inputs, outputs, with_j, with_k,
@@ -511,14 +626,13 @@ class SCFJKService {
           report = local_.Compute(inputs, outputs, with_j, with_k,
                                   GtoWrite::kAssign, RequestLevel(), range_);
         }
+        for (auto& d : inputs)
+          d.occupied = nullptr;
         ArrayRequire(report.integral_batches ==
                          partitions_[Stage(RequestLevel())].local_batches,
                      ArrayErrorCode::kBackend);
       });
-      const auto data = values_.Span().subspan(
-          (with_j ? 1 : 2) * count_, (with_j && with_k ? 2 : 1) * count_);
-      context_.ReduceSum(std::span<const T>(data),
-                         context_.Rank() == 0 ? data : std::span<T>{}, 0);
+      ReduceJK(with_j, with_k, weight != 0);
       ++requests_;
       compute_seconds_ += report.wall_seconds;
       state_ = State::kReady;
@@ -530,7 +644,7 @@ class SCFJKService {
   }
   ExecutionContext& context_;
   AOFrame frame_;
-  std::size_t rhs_, count_ = 0, tasks_ = 0, requests_ = 0;
+  std::size_t rhs_, count_ = 0, tasks_ = 0, requests_ = 0, columns_ = 0;
   JK& local_;
   Buffer<T> values_;
   JKTaskRange range_;

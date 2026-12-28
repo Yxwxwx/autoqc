@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "autoqc/wick_factors.hpp"
 #include "mol/basis.hpp"
 #include "mol/gto.hpp"
 #include "mol/gto_backend.hpp"
@@ -46,14 +47,37 @@ struct SCFSphericalCoulombView {
   std::span<const double> pairs;
 };
 enum class JKIntegralOrder : std::uint8_t { kNative, kPairExchange };
+// Reserve projected exchange only for SCF builds that can supply occupied
+// orbitals. Matrix-only JK clients keep their original density kernels.
+enum class JKPairing : std::uint8_t { kGeneral, kKramers };
+struct JKProjection {
+  std::size_t columns = 0;
+  bool rkb = false;
+  JKPairing pairing = JKPairing::kGeneral;
+};
 enum class DensitySymmetry : std::uint8_t { kGeneral, kHermitian };
 
+template <class T>
+struct JKOccupied {
+  NDArray<const T, 2> columns;
+  double weight = 0;
+  void PackInto(NDArray<T, 2> dst) const {
+    const auto n = columns.shape()[1];
+    CopyInto(columns.SliceAxis(0, NDArraySlice::Range(0, dst.shape()[0])),
+             dst.SliceAxis(1, NDArraySlice::Range(0, n)));
+    if (n < dst.shape()[1]) {
+      FillInto(dst.SliceAxis(1, NDArraySlice::Range(n, dst.shape()[1])), T{});
+    }
+  }
+};
 template <class T>
 struct DensityView {
   AOFrame frame;
   NDArray<const T, 2> matrix;
   DensitySymmetry symmetry = DensitySymmetry::kGeneral;
   std::uint64_t version = 0;
+  // Optional borrowed certificate D = weight * columns * columns†.
+  const JKOccupied<T>* occupied = nullptr;
 };
 template <class T>
 struct JKOutput {
@@ -145,11 +169,26 @@ void CheckJKBindings(const AOFrame& frame, std::size_t rhs,
                      std::ranges::equal(density.matrix.shape(), shape) &&
                      density.symmetry <= DensitySymmetry::kHermitian,
                  ArrayErrorCode::kLayout);
-    for (std::size_t i = 0; i < density.matrix.Size(); ++i) {
-      const auto value = density.matrix.Read(density.matrix.LinearOffset(i));
-      ArrayRequire(
-          std::isfinite(std::real(value)) && std::isfinite(std::imag(value)),
-          ArrayErrorCode::kNumeric);
+    if (const auto* occ = density.occupied) {
+      ArrayRequire(occ->columns.shape()[0] == shape[0] &&
+                       occ->columns.shape()[1] &&
+                       occ->columns.shape()[1] <= shape[0] &&
+                       (occ->weight == 1 || occ->weight == 2),
+                   ArrayErrorCode::kShape);
+    }
+    const auto check_finite = [](auto values) {
+      for (auto i = 0UZ; i < values.shape()[0]; ++i) {
+        for (auto j = 0UZ; j < values.shape()[1]; ++j) {
+          const auto value = values.At({i, j});
+          ArrayRequire(std::isfinite(std::real(value)) &&
+                           std::isfinite(std::imag(value)),
+                       ArrayErrorCode::kNumeric);
+        }
+      }
+    };
+    check_finite(density.matrix);
+    if (density.occupied) {
+      check_finite(density.occupied->columns);
     }
   }
   const auto check = [&](const auto& output, std::size_t h, bool is_j) {
@@ -161,6 +200,10 @@ void CheckJKBindings(const AOFrame& frame, std::size_t rhs,
     ArrayCheckScratch(outputs, output);
     for (const auto& density : densities) {
       ArrayCheckOutput(output, density.matrix);
+      if (const auto* occ = density.occupied) {
+        ArrayCheckScratch(std::span(occ, 1), output);
+        ArrayCheckOutput(output, occ->columns);
+      }
     }
     for (std::size_t g = 0; g <= h; ++g) {
       if (with_j && (g < h || !is_j)) {
@@ -225,13 +268,17 @@ class JKPlan {
                    budget_.GetAllocator(), limit_),
         borrowed_pairs_(borrowed_pairs) {
     if (HasBorrowedPairs()) {
+      // A borrowed s4 buffer carries no fitting identity.
       ArrayRequire(
-          algorithm == JKAlgorithm::kInCore &&
+          !molecule_.coulomb && algorithm == JKAlgorithm::kInCore &&
               request.op == GtoOperator::kCoulomb &&
               request.representation == AoRepresentation::kSpherical &&
               storage == GtoSymmetry::kS4 &&
               borrowed_pairs_.size() == ArrayProduct(integrals_.Shape()),
           ArrayErrorCode::kLayout);
+      return;
+    }
+    if (Fitted()) {
       return;
     }
     if (algorithm == JKAlgorithm::kInCore) {
@@ -307,12 +354,19 @@ class JKPlan {
   MoleView Molecule() const {
     return molecule_;
   }
+  bool Fitted() const {
+    // A Schwarz mask acts on whole quartets and cannot be applied per Q.
+    const auto& request = integrals_.Request();
+    return molecule_.coulomb && IsFittedCoulomb(request.op) &&
+           request.schwarz_cutoff == 0;
+  }
   bool RealCoulomb() const {
     return integrals_.Request().op == GtoOperator::kCoulomb &&
            integrals_.Request().representation != AoRepresentation::kSpinor;
   }
   SymmetryView<const A> IntegralView() const {
-    ArrayRequire(algorithm_ == JKAlgorithm::kInCore, ArrayErrorCode::kLayout);
+    ArrayRequire(!Fitted() && algorithm_ == JKAlgorithm::kInCore,
+                 ArrayErrorCode::kLayout);
     std::array<std::ptrdiff_t, 4> strides{};
     const auto active = std::span(strides).first(integrals_.Shape().size());
     ContiguousStrides(integrals_.Shape(), active, ArrayOrder::kRowMajor);
@@ -359,6 +413,638 @@ class JKPlan {
   std::span<const A> borrowed_pairs_;
 };
 
+// One shape for all Wick calls. Borrow full panels and pad the immutable
+// tail once, using the value-initialized storage of the workspace.
+template <class A, class T>
+class FittedJK {
+ public:
+  FittedJK(const JKPlan<A>& plan, JKIntegralOrder order, Allocator allocator,
+           EinsumExecutionPolicy execution, std::size_t limit,
+           JKProjection input)
+      : factors_(CoulombPairFactors<A>(*plan.Molecule().coulomb,
+                                       plan.Integrals().Request().op)),
+        n_(plan.Frame().dimension),
+        rank_(factors_.first.shape()[0]),
+        square_(ArrayMultiply(n_, n_)) {
+    if (order == JKIntegralOrder::kPairExchange) {
+      std::swap(factors_.first, factors_.second);
+    }
+    ArrayRequire(rank_ != 0, ArrayErrorCode::kShape);
+    // Balance large panels in groups of eight, independent of local thread
+    // counts. Retain the original reduction order for small real panels
+    // (16 matrices below 128 AOs occupy less than 2 MiB).
+    const auto tasks =
+        rank_ <= 128 ? 1 + (rank_ - 1) / 16 : 8 * (1 + (rank_ - 1) / 128);
+    tile_ = std::same_as<T, double> && n_ < 128 ? std::min(rank_, 16UZ)
+                                                : 1 + (rank_ - 1) / tasks;
+    const auto tail = rank_ % tile_;
+    const bool shared = factors_.first.data() == factors_.second.data();
+    const auto count = tail ? ArrayMultiply(tile_, square_) : 0UZ;
+    const auto padding = ArrayMultiply(shared ? 1UZ : 2UZ, count);
+    data_ = GtoAllocate<A>(allocator,
+                           ArraySizeAdd(ArrayMultiply(2, square_), padding));
+    const auto last_panel = [&](auto source, std::size_t offset) {
+      if (!tail) {
+        return source.SliceAxis(0, NDArraySlice::Range(0, tile_));
+      }
+      const auto buffer = data_.Span().subspan(offset, count);
+      std::copy_n(source.data() + (rank_ - tail) * square_, tail * square_,
+                  buffer.data());
+      return NDArray<const A, 3>(buffer, {tile_, n_, n_});
+    };
+    left_ = last_panel(factors_.first, 0);
+    right_ = shared ? left_ : last_panel(factors_.second, count);
+    density_ = {data_.Span().subspan(padding, square_), {n_, n_}};
+    result_ = {data_.Span().last(square_), {n_, n_}};
+    if constexpr (!std::same_as<A, T>) {
+      // Avoid starting a team for each small real/imaginary block.
+      if (n_ <= 32 && execution.threading == EinsumThreading::kAuto) {
+        execution.max_threads = 1;
+      }
+    }
+    const auto inputs = Bindings();
+    j_.emplace(allocator, inputs, result_.AsDynamic(), limit, execution);
+    k_.emplace(allocator, inputs, result_.AsDynamic(), limit, execution);
+    const auto dense =
+        std::max(j_->WorkspaceElements(), k_->WorkspaceElements());
+    if constexpr (std::same_as<A, T>) {
+      if (input.columns && input.columns <= n_ / 2 &&
+          plan.Integrals().Request().op == GtoOperator::kCoulomb) {
+        // The real LL transform is optional. Retry the original projection
+        // first if even its small rotation and tail do not fit the budget.
+        const auto mol = plan.Molecule();
+        bool real = std::same_as<A, std::complex<double>> && input.rkb &&
+                    n_ >= 48 && mol.coulomb->large_from_spatial;
+        bool kr = std::same_as<A, std::complex<double>> &&
+                  input.pairing == JKPairing::kKramers &&
+                  input.columns % 2 == 0 && mol.coulomb->large_from_spatial;
+        for (;;) {
+          try {
+            projected_.emplace(*this, mol, allocator,
+                               kr ? input.columns / 2 : input.columns,
+                               input.rkb, real, kr, limit, execution);
+            const auto needed = projected_->WorkspaceElements();
+            work_ = GtoAllocate<A>(allocator, std::max(dense, needed));
+            return;
+          } catch (const ArrayError& e) {
+            if (e.Code() != ArrayErrorCode::kWorkspace) {
+              throw;
+            }
+          } catch (const std::bad_alloc&) {
+          }
+          projected_.reset();
+          if (!real && !kr) {
+            break;
+          }
+          real = false;
+          kr = false;
+        }
+      }
+    }
+    work_ = GtoAllocate<A>(allocator, dense);
+  }
+  std::size_t OccupiedColumns() const {
+    return projected_ ? projected_->columns.shape()[1] *
+                            (projected_->paired_columns ? 2 : 1)
+                      : 0;
+  }
+  bool CanProject(const JKOccupied<A>& occupied) const {
+    const auto c = occupied.columns;
+    if (!projected_ || c.shape()[1] > OccupiedColumns()) {
+      return false;
+    }
+    if constexpr (std::same_as<A, std::complex<double>>) {
+      if (projected_->paired_columns) {
+        const auto order = projected_->order.Span();
+        const auto n = c.shape()[1];
+        return n == OccupiedColumns() &&
+               SpinorHasKramersPartners(
+                   c.SliceAxis(1, NDArraySlice::Range(0, n, 2)),
+                   c.SliceAxis(1, NDArraySlice::Range(1, n, 2)), order);
+      }
+    }
+    return true;
+  }
+  void SplitChannels() {
+    split_ = true;
+  }
+  std::size_t Tasks() const {
+    return 1 + (rank_ - 1) / tile_;
+  }
+  void Compute(std::span<const DensityView<T>> densities, std::span<T> j,
+               std::span<T> k, bool with_j, bool with_k, JKTaskRange range) {
+    if (with_j) {
+      std::ranges::fill(j, T{});
+    }
+    if (with_k) {
+      std::ranges::fill(k, T{});
+    }
+    if constexpr (std::same_as<A, T>) {
+      if (with_j && with_k && projected_ &&
+          std::ranges::all_of(densities, [&](const auto& d) {
+            return d.occupied && CanProject(*d.occupied);
+          })) {
+        for (auto h = 0UZ; h < densities.size(); ++h) {
+          const auto block = [&](auto values) {
+            // JKWorkspace stores [p,q,channel] with the channel contiguous.
+            const auto stride = as<std::ptrdiff_t>(densities.size());
+            return NDArray<A, 2>(values, {n_, n_},
+                                 {as<std::ptrdiff_t>(n_) * stride, stride}, h);
+          };
+          ComputeOccupied(*densities[h].occupied, {block(j), block(k)}, range);
+        }
+        return;
+      }
+    }
+    const auto size = range.Count();
+    for (std::size_t t = 0; t < size; ++t) {
+      const auto first = (range.begin + t * range.step) * tile_;
+      auto inputs = Bindings();
+      if (rank_ - first >= tile_) {
+        inputs[0] = inputs[0].Rebind(factors_.first.Storage(), first * square_);
+        inputs[1] =
+            inputs[1].Rebind(factors_.second.Storage(), first * square_);
+      }
+      // Real factors act independently on both components of a complex density.
+      constexpr auto kComponents = std::same_as<A, T> ? 1UZ : 2UZ;
+      for (std::size_t u = 0; u < kComponents * densities.size(); ++u) {
+        const auto h = u / kComponents;
+        if constexpr (std::same_as<A, T>) {
+          CopyInto(densities[h].matrix, density_);
+        } else {
+          const auto& d = densities[h].matrix;
+          for (auto i = 0UZ; i < n_; ++i) {
+            for (auto j = 0UZ; j < n_; ++j) {
+              const auto x = d.At({i, j});
+              density_.data()[i * n_ + j] = u % 2 ? x.imag() : x.real();
+            }
+          }
+        }
+        const auto accumulate = [&](std::span<T> out) {
+          for (std::size_t i = 0; i < square_; ++i) {
+            auto& value = out[i * densities.size() + h];
+            const auto x = result_.data()[i];
+            if constexpr (std::same_as<A, T>) {
+              value += x;
+            } else if (u % 2) {
+              value.imag(value.imag() + x);
+            } else {
+              value.real(value.real() + x);
+            }
+          }
+        };
+        if (with_j && (!split_ || h % 2 == 0)) {
+          j_->Execute(inputs, result_.AsDynamic(), work_.Span());
+          accumulate(j);
+        }
+        if (with_k && (!split_ || h % 2)) {
+          k_->Execute(inputs, result_.AsDynamic(), work_.Span());
+          accumulate(k);
+        }
+      }
+    }
+  }
+
+ private:
+  typename WickFactorJ<A>::Inputs Bindings() const {
+    return {left_.AsDynamic(), right_.AsDynamic(),
+            density_.AsDynamic().AsConst()};
+  }
+  std::pair<NDArray<const A, 3>, NDArray<const A, 3>> factors_;
+  std::size_t n_, rank_, tile_, square_;
+  Buffer<A> data_, work_;
+  NDArray<const A, 3> left_, right_;
+  NDArray<A, 2> density_, result_;
+  std::optional<WickFactorJ<A>> j_;
+  std::optional<WickFactorK<A>> k_;
+  // The existing dense-density kernels and their scratch stay available for
+  // guesses, responses and any occupation pattern without a compact product.
+  friend class RkbJKWorkspace;
+  struct Projected {
+    const std::size_t stride;
+    const WickTaskTeamPlan team;
+    const int blas_threads;
+    Buffer<A> values;
+    NDArray<A, 2> columns;
+    std::optional<WickFactorProject<A>> apply;
+    std::optional<WickFactorCharge<A>> trace;
+    std::optional<WickFactorPotential<A>> potential;
+    std::optional<WickFactorExchange<A>> gram;
+    Buffer<A> angular;
+    Buffer<std::size_t> order;
+    const bool paired_columns;
+    Buffer<double> tail_storage;
+    NDArray<const double, 3> spatial;
+    std::optional<WickFactorProject<double>> scalar;
+    std::optional<WickFactorProject<double>> scalar_j;
+    NDArray<const double, 3> RealBlock(std::size_t tile, std::size_t t) const {
+      const auto start = tile * t, n = spatial.shape()[1];
+      return spatial.shape()[0] - start < t
+                 ? NDArray<const double, 3>(tail_storage.Span(), {t, n, n})
+                 : spatial.SliceAxis(0, NDArraySlice::Range(start, start + t));
+    }
+    static NDArray<const double, 2> Charge(const A* x, std::size_t t) {
+      return {std::span(reinterpret_cast<const double*>(x), 2 * t), {t, 2}};
+    }
+    static NDArray<double, 3> Coulomb(A* x, std::size_t n) {
+      return {std::span(reinterpret_cast<double*>(x), 2 * n * n), {n, n, 2}};
+    }
+    const EinsumExecutionPolicy rotation;
+    // Interleave both spin components, then expose the standard complex
+    // component layout to the real Wick projection as four columns per MO.
+    static NDArray<const double, 2> Occupied(const A* x, std::size_t m,
+                                             std::size_t cols) {
+      return {std::span(reinterpret_cast<const double*>(x), 2 * m * cols),
+              {m / 2, 4 * cols}};
+    }
+    static NDArray<double, 3> Project(A* x, std::size_t t, std::size_t m,
+                                      std::size_t cols) {
+      return {std::span(reinterpret_cast<double*>(x), 2 * t * m * cols),
+              {t, m / 2, 4 * cols}};
+    }
+    static WickTaskTeamPlan Team(std::size_t tasks, std::size_t bytes,
+                                 std::size_t limit,
+                                 const EinsumExecutionPolicy& exec) {
+      if ((exec.threading != EinsumThreading::kAuto &&
+           exec.threading != EinsumThreading::kBatch) ||
+          exec.blas.concurrent_calls != BlasSupport::kSupported ||
+          !exec.blas.SupportsThreads(1)) {
+        return {};
+      }
+      return WickComputeOuterWorkers(tasks, exec.max_threads, 0, bytes, limit);
+    }
+    Projected(FittedJK& jk, MoleView mol, Allocator allocator, std::size_t cols,
+              bool paired, bool real, bool kr, std::size_t limit,
+              EinsumExecutionPolicy execution)
+        : stride(ArraySizeAdd(
+              ArrayMultiply(jk.square_, paired ? 5 : 2),
+              ArrayMultiply(jk.tile_, ArraySizeAdd(3, ArrayProduct(std::array{
+                                                          paired ? 2UZ : 1UZ,
+                                                          jk.n_, cols}))))),
+          team(Team(jk.Tasks(), ArrayMultiply(stride, sizeof(A)), limit,
+                    execution)),
+          blas_threads(team.outer_workers > 1 &&
+                               execution.blas.local_thread_override
+                           ? 1
+                           : 0),
+          values(GtoAllocate<A>(
+              allocator,
+              ArrayMultiply(stride, as<std::size_t>(team.outer_workers)))),
+          columns(jk.density_.Storage(), {jk.n_, cols}),
+          paired_columns(kr),
+          rotation(execution) {
+      if (team.outer_workers > 1) {
+        execution = {1, EinsumThreading::kSerial, execution.blas};
+      }
+      const NDArray<A, 3> x(values.Span(), {jk.tile_, jk.n_, cols});
+      const NDArray<A, 3> y(values.Span().subspan(paired ? x.Size() : 0),
+                            {jk.tile_, jk.n_, cols});
+      const NDArray<A, 1> rho(values.Span().last(jk.tile_), {jk.tile_});
+      const auto c = columns.AsDynamic().AsConst();
+      const auto f = jk.left_.AsDynamic();
+      const auto r = jk.result_.AsDynamic();
+      if constexpr (std::same_as<A, std::complex<double>>) {
+        if (kr || real) {
+          order = GtoAllocate<std::size_t>(allocator, jk.n_);
+          SpinorKramersOrderInto(mol, order.Span());
+        }
+        if (real) {
+          const auto tile = jk.tile_, m = jk.n_, n = m / 2;
+          // Time-even B commutes with Theta. Each native pair contains
+          // one even row, so B[C,Theta C] on those rows gives all of BC.
+          for (auto i = 0UZ; i < n; ++i) {
+            ArrayRequire((order.Data()[i] % 2) != (order.Data()[n + i] % 2),
+                         ArrayErrorCode::kLayout);
+          }
+          const auto even = jk.left_.SliceAxis(1, NDArraySlice::Range(0, m, 2));
+          const NDArray<const A, 2> both(jk.result_.Storage(), {m, 2 * cols});
+          const auto buf_even = x.template Reshape<3>({tile, n, 2 * cols});
+          apply.emplace(allocator,
+                        typename WickFactorProject<A>::Inputs{even.AsDynamic(),
+                                                              both.AsDynamic()},
+                        buf_even.AsDynamic(), limit, execution);
+          angular = GtoAllocate<A>(allocator, jk.square_);
+          GtoMolecularSpinorTransformInto(mol, jk.result_, allocator);
+          for (auto i = 0UZ; i < m; ++i) {
+            std::copy_n(jk.result_.data() + (i / 2 + i % 2 * n) * m, m,
+                        angular.Data() + i * m);
+          }
+          spatial = mol.coulomb->Real();
+          const auto tail = jk.rank_ % tile;
+          if (tail) {
+            tail_storage = GtoAllocate<double>(
+                allocator, ArrayMultiply(tile, jk.square_ / 4));
+            std::copy_n(spatial.data() + (jk.rank_ - tail) * n * n,
+                        tail * n * n, tail_storage.Data());
+          }
+          const auto g = spatial.SliceAxis(0, NDArraySlice::Range(0, tile));
+          const auto co = Occupied(c.data(), m, cols);
+          const auto buf = Project(x.data(), tile, m, cols);
+          scalar.emplace(allocator,
+                         typename WickFactorProject<double>::Inputs{
+                             g.AsDynamic(), co.AsDynamic()},
+                         buf.AsDynamic(), limit, execution);
+          const auto tr = g.TransposeView({1, 2, 0});
+          const auto rho2 = Charge(rho.data(), tile);
+          const auto j = Coulomb(jk.result_.data(), n);
+          scalar_j.emplace(allocator,
+                           typename WickFactorProject<double>::Inputs{
+                               tr.AsDynamic(), rho2.AsDynamic()},
+                           j.AsDynamic(), limit, execution);
+          ArrayRequire(scalar_j->WorkspaceElements() == 0,
+                       ArrayErrorCode::kWorkspace);
+          ArrayRequire(scalar->WorkspaceElements() == 0,
+                       ArrayErrorCode::kWorkspace);
+        }
+      }
+      if (!apply) {
+        apply.emplace(allocator, typename WickFactorProject<A>::Inputs{f, c},
+                      x.AsDynamic(), limit, execution);
+      }
+      trace.emplace(
+          allocator,
+          typename WickFactorCharge<A>::Inputs{x.AsDynamic().AsConst(), c},
+          rho.AsDynamic(), limit, execution);
+      potential.emplace(
+          allocator,
+          typename WickFactorPotential<A>::Inputs{f, rho.AsDynamic().AsConst()},
+          r, limit, execution);
+      gram.emplace(allocator,
+                   typename WickFactorExchange<A>::Inputs{
+                       x.AsDynamic().AsConst(), y.AsDynamic().AsConst()},
+                   r, limit, execution);
+    }
+    std::size_t WorkspaceElements() const {
+      return ArrayMultiply(
+          as<std::size_t>(team.outer_workers),
+          std::max({apply->WorkspaceElements(), trace->WorkspaceElements(),
+                    potential->WorkspaceElements(),
+                    gram->WorkspaceElements()}));
+    }
+  };
+  std::optional<Projected> projected_;
+  bool split_ = false;
+  NDArray<const A> Panel(std::size_t tile) const {
+    const auto start = tile * tile_;
+    return rank_ - start < tile_
+               ? left_.AsDynamic()
+               : left_.AsDynamic().Rebind(factors_.first.Storage(),
+                                          start * square_);
+  }
+  // Each lane accumulates its panels in a private block. Only for a certified
+  // density is the other mixed exchange the adjoint of this one.
+  void ComputeOccupied(const JKOccupied<A>& occupied, JKOutput<A> out,
+                       JKTaskRange range, const FittedJK* partner = nullptr,
+                       std::array<double, 3> scale = {1., 0., 0.}) {
+    auto& p = *projected_;
+    const auto cols = p.columns.shape()[1];
+    const NDArray<A, 2> c(density_.Storage(), {partner ? 2 * n_ : n_, cols});
+    const auto lanes =
+        std::min(range.Count(), as<std::size_t>(p.team.outer_workers));
+    if (!lanes) {
+      return;
+    }
+    const auto order = p.order.Span();
+    if (!p.paired_columns) {
+      occupied.PackInto(c);
+    } else {
+      const auto first =
+          occupied.columns.SliceAxis(1, NDArraySlice::Range(0, 2 * cols, 2));
+      JKOccupied<A>{first, occupied.weight}.PackInto(c);
+    }
+    const NDArray<A, 2> tmp(result_.Storage(), {n_, n_});
+    if (p.scalar) {
+      const NDArray<const A, 2> u(p.angular.Span(), {n_, n_});
+      const auto co = c.SliceAxis(0, NDArraySlice::Range(0, n_));
+      const NDArray<A, 2> last(result_.Storage(), {n_, cols});
+      MatmulInto(p.rotation, u, co, last);
+      CopyInto(last.AsConst(), co);
+    }
+
+    // The result buffer is free between the LL rotations. Hold both C_S
+    // and its time reverse even when the occupied spinors are unpaired.
+    if (p.scalar && partner) {
+      const auto* small = c.data() + n_ * cols;
+      for (auto i = 0UZ; i < n_ / 2; ++i) {
+        const auto a = order[i], b = order[i + n_ / 2];
+        for (auto j = 0UZ; j < cols; ++j) {
+          const auto u = small[a * cols + j], v = small[b * cols + j];
+          tmp.data()[2 * a * cols + j] = u;
+          tmp.data()[2 * b * cols + j] = v;
+          tmp.data()[(2 * a + 1) * cols + j] = -ArrayConjugate(v);
+          tmp.data()[(2 * b + 1) * cols + j] = ArrayConjugate(u);
+        }
+      }
+    }
+    // Per worker layout is J_LL, K_LL and (for RKB) J_SS, K_LS, K_SS.
+    const auto matrix = [&](auto lane, auto index) {
+      return NDArray<A, 2>(
+          p.values.Span().subspan(lane * p.stride + index * square_, square_),
+          {n_, n_});
+    };
+    WickParallelForTasks(
+        lanes, {as<int>(lanes), 1}, [&](int, int, auto, auto&& next) {
+          const BlasThreadScope threads(p.blas_threads);
+          while (const auto job = next()) {
+            const auto u = *job;
+            const auto span = p.values.Span().subspan(u * p.stride, p.stride);
+            const auto size = work_.Size() / lanes;
+            const auto work = work_.Span().subspan(u * size, size);
+            const auto data = span.subspan((partner ? 5 : 2) * square_);
+            const NDArray<A, 3> x(data, {tile_, n_, cols});
+            const NDArray<A, 3> y(data.subspan(partner ? x.Size() : 0),
+                                  {tile_, n_, cols});
+            const NDArray<A, 1> large(span.last(3 * tile_), {tile_}),
+                small(span.last(2 * tile_), {tile_}),
+                total(span.last(tile_), {tile_});
+            const auto project = [&](auto tile, auto panel, auto first,
+                                     auto dst, auto rho) {
+              // Preserve the planned stride even for one occupied orbital.
+              const auto mo = p.columns.AsDynamic().AsConst().Rebind(
+                  c.Storage(), first * cols);
+              if (p.scalar && first != 0) {
+                const auto h = n_ / 2;
+                const auto even =
+                    panel.template Reshape<3>({tile_, n_, n_})
+                        .SliceAxis(1, NDArraySlice::Range(0, n_, 2));
+                const NDArray<const A, 2> both(tmp.Storage(), {n_, 2 * cols});
+                const auto buf = x.template Reshape<3>({tile_, h, 2 * cols});
+                p.apply->Execute({even.AsDynamic(), both.AsDynamic()},
+                                 buf.AsDynamic(), work);
+                for (auto q = 0UZ; q < tile_; ++q) {
+                  const auto* src = x.data() + q * n_ * cols;
+                  auto* out = dst.data() + q * n_ * cols;
+                  for (auto i = 0UZ; i < h; ++i) {
+                    const auto r = order[i], s = order[h + i];
+                    const auto a = r % 2 ? s : r, b = r % 2 ? r : s;
+                    std::copy_n(src + a * cols, cols, out + a * cols);
+                    for (auto j = 0UZ; j < cols; ++j) {
+                      const auto v = ArrayConjugate(src[(a + 1) * cols + j]);
+                      out[b * cols + j] = r % 2 ? v : -v;
+                    }
+                  }
+                }
+              } else if (p.scalar) {
+                const auto g = p.RealBlock(tile, tile_);
+                const auto co = Projected::Occupied(mo.data(), n_, cols);
+                const auto buf =
+                    Projected::Project(dst.data(), tile_, n_, cols);
+                p.scalar->Execute({g.AsDynamic(), co.AsDynamic()},
+                                  buf.AsDynamic(), {});
+              } else {
+                p.apply->Execute({panel, mo}, dst.AsDynamic(), work);
+              }
+              p.trace->Execute({dst.AsDynamic().AsConst(), mo}, rho.AsDynamic(),
+                               work);
+            };
+            for (auto t = u; t < range.Count(); t += lanes) {
+              const auto tile = range.begin + t * range.step;
+              const auto left = Panel(tile);
+              const A beta = t == u ? A{} : A{1};
+              const auto direct = [&](auto panel, auto side) {
+                for (auto q = 0UZ; q < tile_; ++q) {
+                  total.data()[q] =
+                      scale[side] * large.data()[q] +
+                      (partner ? scale[side + 1] * small.data()[q] : A{});
+                  if (p.paired_columns) {
+                    total.data()[q] += ArrayConjugate(total.data()[q]);
+                  }
+                }
+                const auto dest = matrix(u, 2 * side);
+                if (!side && p.scalar) {
+                  const auto g =
+                      p.RealBlock(tile, tile_).TransposeView({1, 2, 0});
+                  const auto rho = Projected::Charge(total.data(), tile_);
+                  const auto dst = Projected::Coulomb(dest.data(), n_ / 2);
+                  p.scalar_j->Execute({g.AsDynamic(), rho.AsDynamic()},
+                                      dst.AsDynamic(), {}, 1., std::real(beta));
+                } else {
+                  p.potential->Execute({panel, total.AsDynamic().AsConst()},
+                                       dest.AsDynamic(), work, A{1}, beta);
+                }
+              };
+              const auto exchange = [&](auto a, auto b, auto slot,
+                                        double factor) {
+                if (factor != 0.) {
+                  const auto dest = matrix(u, slot);
+                  p.gram->Execute(
+                      {a.AsDynamic().AsConst(), b.AsDynamic().AsConst()},
+                      dest.AsDynamic(), work, A{1}, beta);
+                }
+              };
+              // The SS projection can borrow x until the LL projection.
+              if (partner) {
+                project(tile, partner->Panel(tile), n_, y, small);
+              }
+              project(tile, left, 0UZ, x, large);
+              if (partner) {
+                direct(partner->Panel(tile), 1UZ);
+                exchange(x, y, 3, scale[1]);
+                exchange(y, y, 4, scale[2]);
+              }
+              direct(left, 0UZ);
+              exchange(x, x, 1, scale[0]);
+            }
+            if (p.scalar) {
+              const auto n = n_ / 2;
+              auto* j = matrix(u, 0).data();
+              // Expand each scalar element to a spin diagonal in place,
+              // backwards to avoid overwriting unread values.
+              for (auto i = n; i-- > 0;) {
+                for (auto h = n; h-- > 0;) {
+                  const auto z = j[i * n + h];
+                  auto* entry = j + 2 * (i * n_ + h);
+                  entry[0] = entry[n_ + 1] = z;
+                  entry[1] = entry[n_] = A{};
+                }
+              }
+            }
+          }
+        });
+    const auto block = [&](auto dst, auto i, auto j) {
+      return dst.SliceAxis(0, NDArraySlice::Range(i * n_, (i + 1) * n_))
+          .SliceAxis(1, NDArraySlice::Range(j * n_, (j + 1) * n_));
+    };
+    // Disjoint row owners keep the reduction order of the Q panels.
+    const auto workers = square_ >= 16384 ? lanes : 1;
+    WickParallelForTasks(
+        workers, {as<int>(workers), 1}, [&](int, int, auto, auto&& next) {
+          while (const auto task = next()) {
+            const auto lane = *task;
+            const auto rows = NDArraySlice::Range(n_ * lane / workers,
+                                                  n_ * (lane + 1) / workers);
+            for (auto i = 0UZ; i < lanes; ++i) {
+              const auto add = [&](auto dst, auto index, double factor = 1.) {
+                if (factor != 0.) {
+                  CopyInto(matrix(i, index).AsConst().SliceAxis(0, rows),
+                           dst.SliceAxis(0, rows), A(occupied.weight * factor),
+                           A{1});
+                }
+              };
+              add(block(out.j, 0, 0), 0);
+              add(block(out.k, 0, 0), 1, scale[0]);
+              if (partner) {
+                add(block(out.j, 1, 1), 2);
+                add(block(out.k, 0, 1), 3, scale[1]);
+                add(block(out.k, 1, 1), 4, scale[2]);
+              }
+            }
+          }
+        });
+    // The LS block has only one rotated index. SL follows by adjoint.
+    if (p.scalar) {
+      const NDArray<const A, 2> u(p.angular.Span(), {n_, n_});
+      for (auto ll : {block(out.j, 0, 0), block(out.k, 0, 0)}) {
+        MatmulInto(p.rotation, u.Adjoint(), ll, tmp);
+        MatmulInto(p.rotation, tmp.AsConst(), u, ll);
+      }
+      if (partner) {
+        const auto ls = block(out.k, 0, 1);
+        MatmulInto(p.rotation, u.Adjoint(), ls, tmp);
+        CopyInto(tmp.AsConst(), ls);
+      }
+    }
+    if (p.paired_columns) {
+      // Only the exchange with the first member of each pair is stored.
+      // Restore K + Theta K Theta^-1 once, after reduction in native AO order.
+      const auto h = n_ / 2;
+      WickParallelForTasks(
+          workers, {as<int>(workers), 1}, [&](int, int, auto, auto&& next) {
+            while (const auto task = next()) {
+              const auto restore = [&](auto k) {
+                const auto at = [&](auto i, auto j) -> A& {
+                  return k.data()[as<std::ptrdiff_t>(i) * k.strides()[0] +
+                                  as<std::ptrdiff_t>(j) * k.strides()[1]];
+                };
+                const auto lane = *task;
+                for (auto i = h * lane / workers; i < h * (lane + 1) / workers;
+                     ++i) {
+                  const auto a = order[i], b = order[h + i];
+                  for (auto j = 0UZ; j < h; ++j) {
+                    const auto col = order[j], other = order[h + j];
+                    const auto x = at(a, col) + ArrayConjugate(at(b, other));
+                    const auto y = at(a, other) - ArrayConjugate(at(b, col));
+                    at(a, col) = x;
+                    at(b, other) = ArrayConjugate(x);
+                    at(a, other) = y;
+                    at(b, col) = -ArrayConjugate(y);
+                  }
+                }
+              };
+              restore(block(out.k, 0, 0));
+              if (partner) {
+                restore(block(out.k, 0, 1));
+                restore(block(out.k, 1, 1));
+              }
+            }
+          });
+    }
+    if (partner) {
+      CopyInto(block(out.k, 0, 1).Adjoint(), block(out.k, 1, 0));
+    }
+  }
+};
+
 // One mutable binding per concurrent invocation. Plans are read-only and may
 // be shared; outputs and workspaces must be independent.
 template <class A, class T = A>
@@ -381,7 +1067,7 @@ class JKWorkspace {
   JKWorkspace(const JKPlan<A>& plan, std::size_t rhs, Allocator allocator,
               EinsumExecutionPolicy execution = {},
               JKIntegralOrder order = JKIntegralOrder::kNative,
-              ExecutionContext* context = nullptr)
+              ExecutionContext* context = nullptr, JKProjection input = {})
       : plan_(plan),
         rhs_(rhs),
         order_(order),
@@ -422,6 +1108,34 @@ class JKWorkspace {
     shape_ = {n, n, rhs};
     const auto count = ArrayProduct(shape_);
     const auto caller_bytes = ArrayMultiply(count, 3 * sizeof(T));
+    if (plan.Fitted()) {
+      const auto origin = budget_.GetAllocator();
+      main_.values = GtoAllocate<T>(origin, ArrayMultiply(count, 3));
+      // The spinor AO-to-MO visitors also consume raw shell blocks.
+      if (plan.Algorithm() == JKAlgorithm::kDirect) {
+        main_.engine.emplace(plan.Integrals(), std::array{plan.Molecule()},
+                             origin);
+        main_.block = GtoAllocate<A>(origin, IntegralBlockElements(plan));
+      }
+      if (context && context->Policy().mode == ExecutionMode::kOuterParallel) {
+        execution.max_threads = context->Policy().max_threads;
+        execution.threading = EinsumThreading::kAuto;
+      }
+      if constexpr (std::same_as<A, std::complex<double>>) {
+        if (!input.columns || rhs != 1 ||
+            input.columns > plan.Frame().dimension / 2) {
+          PrepareScalarCoulomb(execution);
+        }
+        if (scalar_coulomb_) {
+          return;
+        }
+      }
+      fitted_ = std::allocate_shared<FittedJK<A, T>>(
+          ResourceAllocator<FittedJK<A, T>>(origin), plan, order, origin,
+          execution, budget_.AvailableBytes(), input);
+      ArrayRequire(PreparedBytes() <= plan.Limit(), ArrayErrorCode::kWorkspace);
+      return;
+    }
     external_bytes_ = NativeExternalPayloadBytes(plan, context_);
     const auto worker_count = WorkerCount(plan, context_, stream_s8_);
     std::size_t block_count = 0, engine_bytes = 0;
@@ -543,6 +1257,9 @@ class JKWorkspace {
   }
   static std::size_t ExternalPayloadBytes(const JKPlan<A>& plan,
                                           ExecutionContext* context = nullptr) {
+    if (plan.Fitted()) {
+      return 0;
+    }
     const auto native = NativeExternalPayloadBytes(plan, context);
     return ScalarCoulombEligible(plan)
                ? ArraySizeAdd(native, ScalarCoulombExternalBytes(plan, context))
@@ -553,6 +1270,9 @@ class JKWorkspace {
   // agree on this representation and count before assigning disjoint ranges.
   const AOFrame& Frame() const {
     return plan_.Frame();
+  }
+  std::size_t OccupiedColumns() const {
+    return fitted_ ? fitted_->OccupiedColumns() : 0;
   }
   std::size_t RightHandSides() const {
     return rhs_;
@@ -588,6 +1308,9 @@ class JKWorkspace {
     return TaskCount();
   }
   std::size_t TaskCount() const {
+    if (fitted_) {
+      return fitted_->Tasks();
+    }
     if constexpr (std::same_as<A, std::complex<double>>) {
       if (scalar_coulomb_) {
         return scalar_coulomb_->work.TaskCount();
@@ -642,6 +1365,12 @@ class JKWorkspace {
       return {};
     }
     ValidateCompute(densities, outputs, with_j, with_k, write);
+    if (fitted_) {
+      const auto range = tasks.value_or(JKTaskRange{0, TaskCount()});
+      fitted_->Compute(densities, Values(1), Values(2), with_j, with_k, range);
+      StoreOutputs(outputs, with_j, with_k, write);
+      return {TaskBatches(range), 0, timer.Elapsed().wall};
+    }
     PackDensities(densities);
     const auto n = shape_[0];
     JKReport report;
@@ -651,7 +1380,7 @@ class JKWorkspace {
             {Values(0), {n, n}}, {Values(1), {n, n}}, {Values(2), {n, n}},
             with_j, with_k,
             densities.front().symmetry == DensitySymmetry::kHermitian, tasks);
-        report.shell_quartets = plan_.Integrals().Size();
+        report.shell_quartets = plan_.Fitted() ? 0 : plan_.Integrals().Size();
       }
     }
     const bool scalar_done = [&] {
@@ -742,14 +1471,15 @@ class JKWorkspace {
   }
 
  private:
-  // Direct and streamed S8 have no RHS-dependent plans; reuse their capacity.
+  // Direct, fitted and streamed S8 plans can reuse their RHS capacity.
   JKReport ComputePrefix(std::span<const DensityView<T>> densities,
                          std::span<const JKOutput<T>> outputs, bool with_j,
                          bool with_k,
                          std::optional<JKTaskRange> tasks = std::nullopt) {
-    ArrayRequire((plan_.Algorithm() == JKAlgorithm::kDirect || InCoreS8()) &&
-                     !densities.empty() && densities.size() <= rhs_,
-                 ArrayErrorCode::kShape);
+    ArrayRequire(
+        (plan_.Algorithm() == JKAlgorithm::kDirect || InCoreS8() || fitted_) &&
+            !densities.empty() && densities.size() <= rhs_,
+        ArrayErrorCode::kShape);
     struct Restore {
       JKWorkspace& work;
       std::size_t rhs;
@@ -801,7 +1531,7 @@ class JKWorkspace {
           ArrayCheckScratch(worker.block.Span(), output);
         }
       }
-      if (plan_.Algorithm() == JKAlgorithm::kInCore) {
+      if (!plan_.Fitted() && plan_.Algorithm() == JKAlgorithm::kInCore) {
         const auto eri = plan_.IntegralView();
         ArrayCheckOutput(output, eri.Payload());
       }
@@ -884,6 +1614,15 @@ class JKWorkspace {
                        tasks->end <= TaskCount(),
                    ArrayErrorCode::kShape);
     }
+    if (fitted_) {
+      const auto range = tasks.value_or(JKTaskRange{0, TaskCount()});
+      ValidateCompute(first, outputs, with_j, with_k, GtoWrite::kAssign);
+      peer.ValidateCompute(second, outputs, with_j, with_k, GtoWrite::kAssign);
+      fitted_->Compute(first, Values(1), Values(2), with_j, with_k, range);
+      peer.fitted_->Compute(second, peer.Values(1), peer.Values(2), with_j,
+                            with_k, range);
+      return {range.Count(), 0};
+    }
     const auto logical = ArrayMultiply(2, plan_.Integrals().Size());
     // Cross-check both input sets against both private buffers before packing.
     for (auto* target : {this, &peer}) {
@@ -908,14 +1647,20 @@ class JKWorkspace {
     report.shell_quartets = logical;
     return report;
   }
-  void PrepareScalarCoulomb();
+  void PrepareScalarCoulomb(EinsumExecutionPolicy execution = {});
   static bool ScalarCoulombEligible(const JKPlan<A>& plan) {
     if constexpr (!std::same_as<A, std::complex<double>>) {
       return false;
     } else {
       const auto request = plan.Integrals().Request();
-      return plan.Algorithm() == JKAlgorithm::kDirect &&
-             plan.Frame().dimension >= 24 &&
+      // Only use spatial factors from a spatial fit. A joint RKB fit has
+      // its own LL/SS gauge and must retain the original spinor factors.
+      const auto* factors = plan.Molecule().coulomb;
+      const bool available =
+          plan.Fitted() ? !factors->spatial.empty() &&
+                              !factors->large.empty() && factors->small.empty()
+                        : plan.Algorithm() == JKAlgorithm::kDirect;
+      return available && plan.Frame().dimension >= 24 &&
              request.op == GtoOperator::kCoulomb &&
              request.representation == AoRepresentation::kSpinor &&
              request.precision == GtoPrecision::kBinary64 &&
@@ -943,6 +1688,9 @@ class JKWorkspace {
   }
   static std::size_t ScalarCoulombExternalBytes(const JKPlan<A>& plan,
                                                 ExecutionContext* context) {
+    if (plan.Fitted()) {
+      return 0;
+    }
     const auto external = plan.Integrals().ExternalMemory();
     if (plan.Integrals().Request().backend != GtoBackend::kMd) {
       return external.packing_payload_bytes;
@@ -1023,7 +1771,7 @@ class JKWorkspace {
     return SymmetryView<T>(payload, spaces);
   }
   bool PairJ() const {
-    return std::is_arithmetic_v<T> && !InCoreS8() &&
+    return std::is_arithmetic_v<T> && !fitted_ && !InCoreS8() &&
            plan_.Algorithm() == JKAlgorithm::kInCore && plan_.RealCoulomb();
   }
   bool InCoreS8() const {
@@ -2096,6 +2844,7 @@ class JKWorkspace {
   PmrResource resource_;
   ExecutionContext* context_;
   Worker main_;
+  std::shared_ptr<FittedJK<A, T>> fitted_;
   Buffer<SpinorPartner> partners_;
   Buffer<T> panels_;
   std::optional<std::pmr::vector<Worker>> workers_;
@@ -2119,14 +2868,14 @@ struct JKWorkspace<A, T>::ScalarCoulomb {
   Buffer<C> values;
   std::size_t n;
 
-  explicit ScalarCoulomb(JKWorkspace& parent,
-                         JKAlgorithm algorithm = JKAlgorithm::kDirect)
+  explicit ScalarCoulomb(JKWorkspace& parent, JKAlgorithm algorithm,
+                         EinsumExecutionPolicy execution = {})
       : budget(parent.scalar_budget_->GetAllocator(), Remaining(parent)),
         plan(parent.plan_.Molecule(), Request(parent), algorithm,
              GtoSymmetry::kS8, budget.GetAllocator(), *parent.context_,
              budget.Limit()),
-        work(plan, 4, budget.GetAllocator(), {}, JKIntegralOrder::kNative,
-             parent.context_),
+        work(plan, 4, budget.GetAllocator(), execution,
+             JKIntegralOrder::kNative, parent.context_),
         values(GtoAllocate<C>(
             budget.GetAllocator(),
             ArrayMultiply(7,
@@ -2253,7 +3002,8 @@ template <class A, class T>
 std::size_t JKWorkspace<A, T>::CacheCoulomb(std::size_t byte_limit)
   requires std::same_as<A, std::complex<double>>
 {
-  ArrayRequire(bool(scalar_coulomb_), ArrayErrorCode::kLayout);
+  ArrayRequire(bool(scalar_coulomb_) && !plan_.Fitted(),
+               ArrayErrorCode::kLayout);
   context_->CheckThread();
   const auto pairs = PairCount(scalar_coulomb_->n, PairKind::kSymmetric);
   const auto bytes =
@@ -2278,10 +3028,10 @@ std::size_t JKWorkspace<A, T>::CacheCoulomb(std::size_t byte_limit)
 }
 
 template <class A, class T>
-void JKWorkspace<A, T>::PrepareScalarCoulomb() {
+void JKWorkspace<A, T>::PrepareScalarCoulomb(EinsumExecutionPolicy execution) {
   if (!ScalarCoulombEligible(plan_) || rhs_ != 1 ||
       order_ != JKIntegralOrder::kNative || !context_ ||
-      shape_[0] / 2 < WorkerCount(plan_, context_)) {
+      (!plan_.Fitted() && shape_[0] / 2 < WorkerCount(plan_, context_))) {
     return;
   }
   const auto caller_bytes = ArrayMultiply(ArrayProduct(shape_), 3 * sizeof(T));
@@ -2295,8 +3045,8 @@ void JKWorkspace<A, T>::PrepareScalarCoulomb() {
                          plan_.Limit() - used - external);
   try {
     auto candidate = std::allocate_shared<ScalarCoulomb>(
-        ResourceAllocator<ScalarCoulomb>(scalar_budget_->GetAllocator()),
-        *this);
+        ResourceAllocator<ScalarCoulomb>(scalar_budget_->GetAllocator()), *this,
+        plan_.Algorithm(), execution);
     const auto actual_external = candidate->work.ExternalPayloadBytes();
     ArrayRequire(actual_external <= external &&
                      ArraySizeAdd(ArraySizeAdd(PreparedBytes(), caller_bytes),
@@ -2389,7 +3139,8 @@ void WithJK(const Mole& molecule, GtoRequest request, JKAlgorithm algorithm,
     JKWorkspace<A, T> workspace(
         plan, rhs, molecule.GetAllocator(), contraction,
         JKIntegralOrder::kNative,
-        algorithm == JKAlgorithm::kDirect ? &context : nullptr);
+        algorithm == JKAlgorithm::kDirect || plan.Fitted() ? &context
+                                                           : nullptr);
     std::forward<Consume>(consume)(plan.Frame(), workspace);
   }
   context.Close();

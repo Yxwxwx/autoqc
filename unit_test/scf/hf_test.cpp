@@ -5,6 +5,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdio>
+#include <limits>
 #include <span>
 #include <string_view>
 #include <type_traits>
@@ -28,6 +29,7 @@
 #include "scf/iteration.hpp"
 #include "scf/jk.hpp"
 #include "scf/kdiis.hpp"
+#include "scf/krhf.hpp"
 #include "scf/mean_field.hpp"
 #include "scf/newton.hpp"
 #include "scf/rhf.hpp"
@@ -44,6 +46,7 @@
 #include "utils/allocator.hpp"
 #include "utils/cast.hpp"
 #include "utils/eigensolver.hpp"
+#include "utils/kramers.hpp"
 #include "utils/msg.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
@@ -51,6 +54,119 @@
 #include "utils/scratch.hpp"
 
 namespace autoqc {
+
+TEST(HF, RkbMetricRetainsCouplingsAndAppliesTheGlobalCutoff) {
+  using C = std::complex<double>;
+  constexpr auto n = 192UZ, nn = n * n;
+  const AOFrame frame{
+      {}, AoRepresentation::kSpinor, n, AOFrameLayout::kRkb, .01};
+  BudgetAllocator budget(SystemAllocator(), 64'000'000);
+  auto data = GtoAllocate<C>(budget.GetAllocator(), 5 * nn);
+  const auto buf = data.Span();
+  std::ranges::fill(buf, C{});
+  const NDArray<C, 2> s(buf.first(nn), {n, n}), h(buf.subspan(nn, nn), {n, n});
+  for (auto i = 0UZ; i < n; ++i) {
+    s.At({i, i}) = i < n / 2 ? 1. : 4.;
+    h.At({i, i}) = i == 0 || i == n / 2 ? 0. : 8.;
+  }
+  h.At({0, n / 2}) = C{0, 2};
+  h.At({n / 2, 0}) = C{0, -2};
+  std::array<double, n> eps{}, occ{};
+  SCFStateView<C> state{frame,
+                        1,
+                        buf.subspan(2 * nn, nn),
+                        buf.subspan(3 * nn, nn),
+                        buf.subspan(4 * nn, nn),
+                        eps,
+                        occ};
+  SCFWorkspace<C> work(n, 1, budget.GetAllocator(), SCFOptions{});
+  const auto build = [&](SCFStateView<C> current, std::span<C> effective) {
+    std::ranges::copy(h.Storage(), current.fock.begin());
+    std::ranges::copy(current.fock, effective.begin());
+  };
+  const std::array filling{SCFOccupation{1}};
+  const auto check = [&](double coupling, std::size_t rank) {
+    s.At({0, n / 2}) = C{0, 2 * coupling};
+    s.At({n / 2, 0}) = C{0, -2 * coupling};
+    const SCFProblemView<C> problem{frame, s.AsConst(), h.AsConst()};
+    const auto report = work.Run(problem, filling, state, build, false,
+                                 SCFIndependentOrbitals{}, nullptr);
+    EXPECT_TRUE(report.converged);
+    EXPECT_EQ(report.rank, rank);
+    EXPECT_NEAR(report.energy, -1. / (1. - coupling), 1e-11);
+    EXPECT_LT(report.orthogonality_error, 1e-11);
+  };
+  check(0, n);
+  check(.25, n);
+  s.At({1, 1}) = 2 * SCFOptions{}.overlap_cutoff;
+  check(0, n - 1);
+#if defined(AUTOQC_USE_ZQUATEV)
+  // S and H are two time-reversed copies of the same L/S pencil.
+  constexpr auto k = n / 4;
+  std::array<std::size_t, n> order{};
+  for (auto i = 0UZ; i < n; ++i) {
+    order[i] = (2 * (i / k % 2) + i / (2 * k)) * k + i % k;
+  }
+  auto storage = GtoAllocate<C>(budget.GetAllocator(), 5 * nn);
+  std::array<double, n> levels{};
+  const auto matrix = NDArray<C, 2>(storage.Span().first(nn), {n, n});
+  const SCFKramersOrbitalsFor<RkbSCFOrbitals> kr(
+      frame, order, {storage.Span().subspan(nn), levels, {}});
+  s.At({1, 1}) = 1.;
+  h.At({k, k}) = h.At({3 * k, 3 * k}) = 0.;
+  h.At({k, 3 * k}) = C{0, -2};
+  h.At({3 * k, k}) = C{0, 2};
+  const SCFProblemView<C> paired{frame, s.AsConst(), h.AsConst()};
+  for (const auto d : {0., .25}) {
+    s.At({0, 2 * k}) = s.At({3 * k, k}) = C{0, 2 * d};
+    s.At({2 * k, 0}) = s.At({k, 3 * k}) = C{0, -2 * d};
+    ASSERT_EQ(kr.Orthogonalize(paired, matrix, 1e-12), n);
+    kr.Diagonalize(h.AsConst(), state, 0, {2}, matrix.AsConst());
+    EXPECT_NEAR(eps[0], -1. / (1. - d), 1e-11);
+    EXPECT_NEAR(eps[2], 1. / (1. + d), 1e-11);
+  }
+  s.At({0, 2 * k}) = s.At({3 * k, k}) = s.At({2 * k, 0}) = s.At({k, 3 * k}) =
+      0.;
+  s.At({0, 1}) = s.At({1, 0}) = s.At({k, k + 1}) = s.At({k + 1, k}) = .99;
+  EXPECT_THROW(kr.Orthogonalize(paired, matrix, .01), ArrayError);
+#endif
+  // Borderline complex defects need the original magnitude check.
+  h.At({0, 1}) = C{5e-11, 5e-11};
+  EXPECT_NO_THROW(SCFCheckHermitian(h.AsConst(), 2));
+  h.At({0, 1}) = C{6e-11, 6e-11};
+  EXPECT_THROW(SCFCheckHermitian(h.AsConst(), 2), ArrayError);
+  h.At({0, 1}) = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_THROW(SCFCheckHermitian(h.AsConst(), 2), ArrayError);
+}
+
+TEST(HF, PySCFSpinorConvergenceChecksThePhysicalFockOnce) {
+  SCFOptions options;
+  options.max_cycles = 2;
+  options.energy_tolerance = 1e-12;
+  options.convergence = SCFConvergence::kPySCFSpinor;
+  const auto run = [&](double final_energy, double final_gradient) {
+    std::size_t diagonalizations = 0;
+    const auto result = RunSCFCycles(
+        options, {},
+        [&](std::size_t cycle, SCFReport& report) {
+          report.energy = cycle < 2 ? -1. : final_energy;
+          report.gradient_norm = cycle < 2 ? 8e-7 : final_gradient;
+          report.density_change = 1e-5;
+          report.orthogonality_error = 1e-8;
+        },
+        [&](std::size_t cycle, bool canonicalize, double, SCFReport&) {
+          EXPECT_EQ(canonicalize, cycle == 1);
+          ++diagonalizations;
+        },
+        [](const SCFReport&) { return false; }, true);
+    EXPECT_EQ(diagonalizations, 2U);
+    EXPECT_EQ(result.iterations, 2U);
+    return result.converged;
+  };
+  EXPECT_TRUE(run(-1. + 1e-8, 2e-6));
+  EXPECT_TRUE(run(-1. + 5e-12, 4e-6));
+  EXPECT_FALSE(run(-1. + 1e-8, 4e-6));
+}
 
 TEST(HF, SMHMacroRunUsesModelMicroStepsAndFinishesWithTrueFock) {
   const auto mol = Mole::Create()
@@ -852,19 +968,24 @@ TEST(HF,
   auto different = BasisData::ParseNwchem(
       "BASIS SPHERICAL\nO S\n12 1\nO S\n1.5 1\nO P\n1.1 1\nO D\n.7 1\nEND",
       "different AMF basis", SystemAllocator());
+  auto contracted = BasisData::ParseNwchem(
+      "BASIS SPHERICAL\nO S\n8 .85 0\n2 .2 -.1\n1 0 .9\nO P\n2 .25\n.8 .8\n"
+      "O D\n.6 1\nEND",
+      "contracted AMF basis", SystemAllocator());
   ASSERT_TRUE(basis);
   ASSERT_TRUE(different);
-  for (std::size_t variant = 0; variant < 2; ++variant) {
-    const auto molecule =
-        Mole::Create()
-            .Atom("O", 0, 0, 0)
-            .Atom("O", .3, -.2, 2.4)
-            .Bohr()
-            .Basis(basis.Value().View())
-            .BasisForAtom(
-                1, variant ? different.Value().View() : basis.Value().View())
-            .MaxMemory(64)
-            .Build();
+  ASSERT_TRUE(contracted);
+  const std::array second{basis.Value().View(), different.Value().View(),
+                          contracted.Value().View()};
+  for (std::size_t variant = 0; variant < second.size(); ++variant) {
+    const auto molecule = Mole::Create()
+                              .Atom("O", 0, 0, 0)
+                              .Atom("O", .3, -.2, 2.4)
+                              .Bohr()
+                              .Basis(basis.Value().View())
+                              .BasisForAtom(1, second[variant])
+                              .MaxMemory(64)
+                              .Build();
     BudgetAllocator tracked(SystemAllocator(), 64'000'000);
     auto data = GtoAllocate<C>(tracked.GetAllocator(), 2UZ * 40 * 40);
     const NDArray<C, 2> s(data.Span().first(1600), {40, 40}),
@@ -883,17 +1004,30 @@ TEST(HF,
       model.Into(molecule.View(), request, s, h, h, tracked.GetAllocator(),
                  context, 64'000'000);
       constexpr auto magnetic = as<std::size_t>(physical.interaction);
-      for (std::size_t i = 0; i < locations.size(); ++i) {
-        EXPECT_NEAR(std::abs(h.At({locations[i][0], locations[i][1]}) -
-                             expected[3 * variant + magnetic][i]),
-                    0., 1e-9);
+      // The separate SO2 oracle covers the first two bases. Check every
+      // element against the full spinor ERI implementation for all three.
+      if (3 * variant + magnetic < expected.size()) {
+        for (std::size_t i = 0; i < locations.size(); ++i) {
+          EXPECT_NEAR(std::abs(h.At({locations[i][0], locations[i][1]}) -
+                               expected[3 * variant + magnetic][i]),
+                      0., 1e-9);
+        }
       }
       EXPECT_NO_THROW(SCFCheckHermitian(h.AsConst()));
       EXPECT_EQ(tracked.Stats().live_bytes, live);
       EXPECT_EQ(resources->Stats().allocations, allocations);
+      const NDArray<C, 2> s_reference(reference_data.Span().first(1600),
+                                      {40, 40}),
+          h_reference(reference_data.Span().subspan(1600), {40, 40});
+      model.atomic_algorithm = JKAlgorithm::kInCore;
+      model.Into(molecule.View(), request, s_reference, h_reference,
+                 h_reference, tracked.GetAllocator(), context, 64'000'000);
+      for (std::size_t i = 0; i < data.Size(); ++i) {
+        EXPECT_LE(std::abs(data.Span()[i] - reference_data.Span()[i]),
+                  1e-9 + 1e-10 * std::abs(reference_data.Span()[i]));
+      }
 #ifdef AUTOQC_USE_MD
-      CopyInto(s, NDArray<C, 2>(reference_data.Span().first(1600), {40, 40}));
-      CopyInto(h, NDArray<C, 2>(reference_data.Span().subspan(1600), {40, 40}));
+      model.atomic_algorithm = JKAlgorithm::kDirect;
       auto md = request;
       md.backend = GtoBackend::kMd;
       model.Into(molecule.View(), md, s, h, h, tracked.GetAllocator(), context,

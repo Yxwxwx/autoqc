@@ -20,6 +20,7 @@
 #include "mol/gto_backend.hpp"
 #include "mol/gto_types.hpp"
 #include "mol/mole.hpp"
+#include "scf/atomic_fock.hpp"
 #include "scf/dirac.hpp"
 #include "scf/dirac_composition.hpp"
 #include "scf/iteration.hpp"
@@ -86,8 +87,10 @@ class AtomicHFOrbitals : public Physical {
   std::size_t Bytes() const {
     return ArraySizeAdd(
         ArraySizeAdd(sizeof(*this), plan_.Bytes()),
-        ArraySizeAdd(ArrayMultiply(real_count_, sizeof(double)),
-                     ArrayMultiply(index_count_, sizeof(std::size_t))));
+        ArraySizeAdd(
+            ArrayMultiply(real_count_, sizeof(double)),
+            ArraySizeAdd(ArrayMultiply(index_count_, sizeof(std::size_t)),
+                         ArrayMultiply(extended_count_, sizeof(Wide)))));
   }
   std::size_t Orthogonalize(const SCFProblemView<Scalar>& problem,
                             NDArray<Scalar, 2> output, double cutoff) const {
@@ -103,10 +106,20 @@ class AtomicHFOrbitals : public Physical {
     ArrayCheckOutput(output, metric_, problem.hcore);
     CheckScratch(output);
     FillInto(output, Scalar{});
+    has_density_sample_ = false;
+    core_data_ = problem.hcore.data();
+    interaction_ = {};
     std::size_t first = 0;
     for (std::size_t k = 0; k < kSectors; ++k) {
       if (ranks_[k]) {
-        Scatter(Transform(k).AsConst(), k, first, output);
+        const auto x = Transform(k);
+        if constexpr (kDirac) {
+          const auto n = kComponents * counts_[k];
+          const auto core = Matrix(1, n, n);
+          Average(problem.hcore, k, core);
+          Project(core.AsConst(), x.AsConst(), RadialMatrix(6, k));
+        }
+        Scatter(x.AsConst(), k, first, output);
         first += ranks_[k] * Degeneracy(k);
       }
     }
@@ -149,9 +162,22 @@ class AtomicHFOrbitals : public Physical {
       }
       auto a = Matrix(1, r, r), b = Matrix(2, r, s), h = Matrix(3, s, s);
       const auto x = Transform(k);
-      Average(fock, k, a);
-      MatmulInto(a, x, b);
-      MatmulInto(x.Adjoint(), b, h);
+      if constexpr (kDirac) {
+        const auto core = RadialMatrix(6, k);
+        if (fock.data() == core_data_) {
+          CopyInto(core, h);
+        } else {
+          Average(fock, k, a);
+          Project(a.AsConst(), x.AsConst(), h);
+          if (interaction_.data() != nullptr) {
+            CopyInto(core, h, Scalar{1}, Scalar{1});
+          }
+        }
+      } else {
+        Average(fock, k, a);
+        MatmulInto(a, x, b);
+        MatmulInto(x.Adjoint(), b, h);
+      }
       const auto vectors = Matrix(1, s, s);
       const auto values = Eigenvalues(k).first(s);
       ArrayRequire(
@@ -160,6 +186,16 @@ class AtomicHFOrbitals : public Physical {
       if constexpr (kDirac) {
         (void)RkbSCFOrbitals::ElectronicFirst(
             values, .5 / frame_.small_component_scale);
+        if (populations_[k] > 0) {
+          for (std::size_t i = 0; i < s; ++i) {
+            for (std::size_t j = 0; j < s; ++j) {
+              h.At({i, j}) = j < ranks_[k] ? Scalar{}
+                                           : vectors.At({i, j}) *
+                                                 Occupation(k, j - ranks_[k]);
+            }
+          }
+          MatmulInto(h, vectors.Adjoint(), RadialMatrix(5, k));
+        }
       }
       MatmulInto(x, vectors, b);
       Scatter(b.AsConst(), k, first, c);
@@ -175,8 +211,207 @@ class AtomicHFOrbitals : public Physical {
       first += ranks_[k] * Degeneracy(k);
     }
   }
+  void DensityInto(SCFStateView<Scalar> state, std::size_t channel) const
+    requires(kDirac)
+  {
+    auto density = state.Density(channel);
+    FillInto(density, Scalar{});
+    for (std::size_t k = 0; k < kSectors; ++k) {
+      const auto r = kComponents * counts_[k];
+      const auto degeneracy = Degeneracy(k);
+      if (populations_[k] > 0) {
+        const auto block = Matrix(3, r, r);
+        const auto orthogonal = RadialMatrix(5, k);
+        const auto inverse = Transform(k).Adjoint();
+        Project(orthogonal.AsConst(), inverse.AsConst(), block);
+        for (std::size_t i = 0; i < r; ++i) {
+          for (std::size_t j = 0; j < r; ++j) {
+            for (std::size_t mu = 0; mu < degeneracy; ++mu) {
+              density.At({Row(k, i) + mu, Row(k, j) + mu}) = block.At({i, j});
+            }
+          }
+        }
+      }
+    }
+  }
+  double DensityChange() const
+    requires(kDirac)
+  {
+    double change = 0;
+    for (std::size_t k = 0; k < kSectors; ++k) {
+      if (populations_[k] > 0) {
+        const auto density = RadialMatrix(5, k), old = RadialMatrix(8, k);
+        const auto weight = std::sqrt(as<double>(Degeneracy(k)));
+        for (std::size_t i = 0; i < density.Size(); ++i) {
+          if (has_density_sample_) {
+            change = std::hypot(
+                change, weight * std::abs(density.data()[i] - old.data()[i]));
+          }
+          old.data()[i] = density.data()[i];
+        }
+      }
+    }
+    has_density_sample_ = true;
+    return change;
+  }
+  static bool RecheckStationaryReference(const SCFReport& report,
+                                         const SCFOptions& options)
+    requires(kDirac)
+  {
+    return report.gradient_norm <= options.gradient_tolerance &&
+           report.density_change <= options.density_tolerance &&
+           report.orthogonality_error <= 1e-9;
+  }
+  double GradientNorm(NDArray<const Scalar, 2> error) const
+    requires(kDirac)
+  {
+    double maximum = 0;
+    std::size_t first = 0;
+    for (std::size_t k = 0; k < kSectors; ++k) {
+      const auto r = kComponents * ranks_[k];
+      if (populations_[k] > 0) {
+        for (std::size_t i = 0; i < r; ++i) {
+          for (std::size_t j = 0; j < r; ++j) {
+            maximum =
+                std::max(maximum, std::abs(error.At({Column(k, first, i, 0),
+                                                     Column(k, first, j, 0)})));
+          }
+        }
+      }
+      first += ranks_[k] * Degeneracy(k);
+    }
+    return maximum;
+  }
+  template <class Workspace>
+  void MixCDIIS(Workspace& mixing, MixingHistory& history,
+                NDArray<Scalar, 2> potential, NDArray<const Scalar, 2> error,
+                std::span<Scalar> scratch, const MixingOptions& options) const
+    requires(kDirac)
+  {
+    const auto size = mixing.Errors().StorageElements(1);
+    const auto values = scratch.first(size);
+    const auto errors = scratch.subspan(size, size);
+    const auto transfer = [&]<bool pack>() {
+      std::size_t first = 0, offset = 0;
+      for (std::size_t k = 0; k < kSectors; ++k) {
+        const auto n = kComponents * ranks_[k];
+        const auto degeneracy = Degeneracy(k);
+        const auto weight = std::sqrt(as<double>(degeneracy));
+        for (std::size_t i = 0; i < n; ++i) {
+          for (std::size_t j = 0; j < n; ++j, ++offset) {
+            const auto p = Row(k, i), q = Row(k, j);
+            if constexpr (pack) {
+              Scalar average{};
+              for (std::size_t mu = 0; mu < degeneracy; ++mu) {
+                average += potential.At({p + mu, q + mu});
+              }
+              values[offset] = average / as<double>(degeneracy);
+              errors[offset] = weight * error.At({Column(k, first, i, 0),
+                                                  Column(k, first, j, 0)});
+            } else {
+              for (std::size_t mu = 0; mu < degeneracy; ++mu) {
+                potential.At({p + mu, q + mu}) = values[offset];
+              }
+            }
+          }
+        }
+        first += ranks_[k] * degeneracy;
+      }
+    };
+    transfer.template operator()<true>();
+    history = PushMixingHistoryInto(mixing, history,
+                                    NDArray<const Scalar, 1>(values, {size}),
+                                    NDArray<const Scalar, 1>(errors, {size}));
+    (void)DIISInto(mixing, history, NDArray<Scalar, 1>(values, {size}),
+                   options);
+    transfer.template operator()<false>();
+  }
+  void ResidualInto(SCFStateView<Scalar> state, std::size_t channel,
+                    NDArray<Scalar, 2> errors, SCFReport& report,
+                    std::span<Scalar> scratch) const
+    requires(kDirac)
+  {
+    FillInto(errors, Scalar{});
+    const auto c = state.Coefficients(channel);
+    std::size_t first = 0;
+    for (std::size_t k = 0; k < kSectors; ++k) {
+      const auto r = kComponents * counts_[k];
+      if (r == 0) {
+        continue;
+      }
+      const auto s = Matrix(1, r, r), d = Matrix(2, r, r);
+      // RKB admits only full-rank radial blocks; m_j degeneracy is at least 2.
+      const NDArray<Scalar, 2> tmp(scratch.first(r * r), {r, r}),
+          projected(scratch.subspan(r * r, r * r), {r, r});
+      Average(metric_, k, s);
+      if (populations_[k] > 0) {
+        const auto f = RadialMatrix(7, k), density = RadialMatrix(5, k);
+        MatmulInto(f, density, projected);
+        MatmulInto(density, f, projected, {}, Scalar{-1}, Scalar{1});
+        for (std::size_t i = 0; i < r; ++i) {
+          for (std::size_t j = 0; j < r; ++j) {
+            for (std::size_t mu = 0; mu < Degeneracy(k); ++mu) {
+              errors.At({Column(k, first, i, mu), Column(k, first, j, mu)}) =
+                  projected.At({i, j});
+            }
+          }
+        }
+      }
+      for (std::size_t i = 0; i < r; ++i) {
+        for (std::size_t j = 0; j < r; ++j) {
+          d.At({i, j}) = c.At({Row(k, i), Column(k, first, j, 0)});
+        }
+      }
+      MatmulInto(s, d, tmp);
+      MatmulInto(d.Adjoint(), tmp, projected);
+      for (std::size_t i = 0; i < r; ++i) {
+        for (std::size_t j = 0; j < r; ++j) {
+          report.orthogonality_error =
+              std::max(report.orthogonality_error,
+                       std::abs(projected.At({i, j}) - Scalar(i == j ? 1 : 0)));
+        }
+      }
+      first += ranks_[k] * Degeneracy(k);
+    }
+  }
+  void AccumulateTraces(const SCFProblemView<Scalar>&,
+                        SCFStateView<Scalar> state, std::size_t channel,
+                        double& energy, double& electrons) const
+    requires(kDirac)
+  {
+    const bool increments = interaction_.data() != nullptr;
+    const auto fock = increments ? interaction_ : state.Fock(channel).AsConst();
+    long double total_energy = 0, total_electrons = 0;
+    for (std::size_t k = 0; k < kSectors; ++k) {
+      if (populations_[k] == 0) {
+        continue;
+      }
+      const auto n = kComponents * counts_[k];
+      const auto f = Matrix(2, n, n), x = Transform(k);
+      const auto density = RadialMatrix(5, k), core = RadialMatrix(6, k),
+                 effective = RadialMatrix(7, k);
+      Average(fock, k, f);
+      Project(f.AsConst(), x.AsConst(), effective);
+      if (increments) {
+        CopyInto(core, effective, Scalar{1}, Scalar{1});
+      }
+      const auto weight = as<long double>(Degeneracy(k));
+      for (std::size_t i = 0; i < n; ++i) {
+        for (std::size_t j = 0; j < n; ++j) {
+          const auto d = as<Wide>(density.At({j, i}));
+          total_energy += .5L * weight *
+                          std::real(d * (as<Wide>(core.At({i, j})) +
+                                         as<Wide>(effective.At({i, j}))));
+        }
+        total_electrons += weight * density.At({i, i}).real();
+      }
+    }
+    energy += as<double>(total_energy);
+    electrons += as<double>(total_electrons);
+  }
 
  private:
+  using Wide = std::complex<long double>;
   template <class P, class Model>
   friend SCFReport RunAtomicHFReference(
       const Mole&, GtoRequest, SCFOptions, const Model&,
@@ -186,6 +421,11 @@ class AtomicHFOrbitals : public Physical {
       SCFStateView<typename AtomicHFOrbitals<P>::Scalar>, Allocator,
       ExecutionContext&, std::size_t);
   struct ValidatedMole {};
+  void BindInteraction(NDArray<const Scalar, 2> interaction) const
+    requires(kDirac)
+  {
+    interaction_ = interaction;
+  }
   // The shared driver has just validated this immutable owning Mole while
   // preparing S/H. Reuse that proof instead of hashing every basis value twice.
   AtomicHFOrbitals(ValidatedMole, MoleView atom,
@@ -295,6 +535,12 @@ class AtomicHFOrbitals : public Physical {
       plan_.Add(std::array{largest, largest});
     }
     plan_.Add(std::array{work.scalar});
+    if constexpr (kDirac) {
+      for (int i = 0; i < 4; ++i) {
+        plan_.Add(std::array{transforms});
+      }
+      extended_count_ = ArrayMultiply(largest, largest);
+    }
     real_work_count_ = work.real;
     real_count_ = ArraySizeAdd(ArrayMultiply(kComponents, radial), work.real);
     index_count_ = radial;
@@ -302,6 +548,9 @@ class AtomicHFOrbitals : public Physical {
     indices_ = GtoAllocate<std::size_t>(allocator, radial);
     values_ = GtoAllocate<Scalar>(allocator, plan_.elements);
     real_ = GtoAllocate<double>(allocator, real_count_);
+    if constexpr (kDirac) {
+      extended_ = GtoAllocate<Wide>(allocator, extended_count_);
+    }
     auto next = offsets_;
     for (std::size_t s = 0; s < atom.layout.shells.size(); ++s) {
       const auto instance = atom.layout.shells[s];
@@ -383,6 +632,38 @@ class AtomicHFOrbitals : public Physical {
             {n, r},
             {as<std::ptrdiff_t>(n), 1}};
   }
+  NDArray<Scalar, 2> RadialMatrix(std::size_t slot, std::size_t k) const
+    requires(kDirac)
+  {
+    const auto n = kComponents * counts_[k];
+    return {Part(slot).subspan(transforms_[k], n * n), {n, n}};
+  }
+  void Project(NDArray<const Scalar, 2> input, NDArray<const Scalar, 2> x,
+               NDArray<Scalar, 2> output) const
+    requires(kDirac)
+  {
+    const auto n = x.shape()[0];
+    auto tmp = extended_.Span().first(n * n);
+    // Tight primitive sets amplify roundoff in both basis transformations.
+    for (std::size_t i = 0; i < n; ++i) {
+      for (std::size_t j = 0; j < n; ++j) {
+        Wide value{};
+        for (std::size_t k = 0; k < n; ++k) {
+          value += as<Wide>(input.At({i, k})) * as<Wide>(x.At({k, j}));
+        }
+        tmp[i * n + j] = value;
+      }
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+      for (std::size_t j = 0; j < n; ++j) {
+        Wide value{};
+        for (std::size_t k = 0; k < n; ++k) {
+          value += std::conj(as<Wide>(x.At({k, i}))) * tmp[k * n + j];
+        }
+        output.At({i, j}) = as<Scalar>(value);
+      }
+    }
+  }
   std::span<double> Eigenvalues(std::size_t k) const {
     return real_.Span().subspan(real_work_count_ + kComponents * offsets_[k],
                                 kComponents * counts_[k]);
@@ -394,6 +675,7 @@ class AtomicHFOrbitals : public Physical {
   void CheckScratch(const Arrays&... arrays) const {
     ArrayCheckScratch(values_.Span(), arrays...);
     ArrayCheckScratch(real_.Span(), arrays...);
+    ArrayCheckScratch(extended_.Span(), arrays...);
     ArrayCheckScratch(indices_.Span(), arrays...);
     ArrayCheckScratch(std::span(this, 1), arrays...);
   }
@@ -472,14 +754,18 @@ class AtomicHFOrbitals : public Physical {
   double cutoff_;
   std::uint32_t element_ = 0;
   std::size_t rank_ = 0, real_count_ = 0, real_work_count_ = 0,
-              index_count_ = 0;
+              index_count_ = 0, extended_count_ = 0;
   std::array<std::size_t, kSectors> counts_{}, offsets_{}, transforms_{},
       ranks_{};
   std::array<double, kSectors> populations_{};
-  TensorMemoryPlan<Scalar, 5> plan_;
+  TensorMemoryPlan<Scalar, kDirac ? 9 : 5> plan_;
   Buffer<std::size_t> indices_;
   mutable Buffer<Scalar> values_;
   mutable Buffer<double> real_;
+  mutable Buffer<Wide> extended_;
+  mutable const Scalar* core_data_ = nullptr;
+  mutable NDArray<const Scalar, 2> interaction_;
+  mutable bool has_density_sample_ = false;
 };
 
 using AtomicRHFOrbitals = AtomicHFOrbitals<SCFIndependentOrbitals>;
@@ -522,6 +808,11 @@ BasisDigest AtomicHFReferenceIdentity(MoleView mol, GtoRequest& request,
   } else {
     hash.Text("autoqc-neutral-spherical-fractional-atomic-rhf-v1");
     for (auto byte : mol.state_hash) {
+      hash.Byte(byte);
+    }
+  }
+  if (mol.coulomb) {
+    for (auto byte : mol.coulomb->identity) {
       hash.Byte(byte);
     }
   }
@@ -609,10 +900,19 @@ SCFReport RunAtomicHFReference(
   auto local = context.Local(context.Policy());
   std::optional<Plan> plan;
   std::optional<Work> jk;
+  std::optional<AtomicRkbFock> radial_fock;
   Buffer<T> data;
   const auto n = frame.dimension, square = ArrayMultiply(n, n);
   request.op = GtoOperator::kCoulomb;
-  if (mol.electrons > 1) {
+  if constexpr (kDirac && std::is_same_v<Model, RkbHamiltonian<dirac>>) {
+    if (!mol.coulomb && mol.electrons > 1 &&
+        algorithm == JKAlgorithm::kDirect && request.schwarz_cutoff == 0) {
+      AtomicRkbFock::TryPrepare(radial_fock, mol, populations, request,
+                                Model::kTerms, allocator, local,
+                                byte_limit - budget.Stats().live_bytes);
+    }
+  }
+  if (mol.electrons > 1 && !radial_fock) {
     if constexpr (kDirac) {
       if constexpr (requires { model.CouplingCoefficients(); }) {
         const auto weights = model.CouplingCoefficients();
@@ -636,13 +936,36 @@ SCFReport RunAtomicHFReference(
     }
     data = GtoAllocate<T>(allocator, ArrayMultiply(2, square));
   }
-  SCFWorkspace<T> workspace(n, 1, allocator, options, byte_limit);
+  const auto history_elements = [&] {
+    if constexpr (kDirac) {
+      if (options.diis == DIISKind::kCDIIS) {
+        return orbitals.Part(5).size();
+      }
+    }
+    return std::size_t{};
+  }();
+  SCFWorkspace<T> workspace(n, 1, allocator, options, byte_limit, {},
+                            history_elements);
   const auto external = jk ? jk->ExternalPayloadBytes() : 0;
   const auto objects = sizeof(orbitals) + sizeof(plan) + sizeof(jk) +
                        sizeof(data) + sizeof(workspace) + sizeof(budget) +
-                       sizeof(local);
+                       sizeof(local) + sizeof(radial_fock);
   const auto build = [&](SCFStateView<T> current, std::span<T> effective) {
     CopyInto(hcore, current.Fock(0));
+    const auto potential = [&] {
+      if constexpr (kDirac) {
+        const auto view = current.Matrix(effective, 0);
+        FillInto(view, T{});
+        return view;
+      } else {
+        return current.Fock(0);
+      }
+    }();
+    if constexpr (kDirac && std::is_same_v<Model, RkbHamiltonian<dirac>>) {
+      if (radial_fock) {
+        radial_fock->Accumulate(current.Density(0).AsConst(), potential);
+      }
+    }
     if (jk) {
       const std::array densities{DensityView<T>{
           frame, current.Density(0).AsConst(), DensitySymmetry::kHermitian}};
@@ -650,11 +973,18 @@ SCFReport RunAtomicHFReference(
           JKOutput<T>{NDArray<T, 2>(data.Span().first(square), {n, n}),
                       NDArray<T, 2>(data.Span().subspan(square), {n, n})}};
       GetJKInto(*jk, densities, outputs);
-      CopyInto(outputs[0].j, current.Fock(0), T{interaction_scale}, T{1});
-      CopyInto(outputs[0].k, current.Fock(0),
+      CopyInto(outputs[0].j, potential, T{interaction_scale}, T{1});
+      CopyInto(outputs[0].k, potential,
                T{(kDirac ? -1. : -.5) * interaction_scale}, T{1});
     }
-    std::ranges::copy(current.fock, effective.begin());
+    if constexpr (kDirac) {
+      // Keep the constant one-body term out of DIIS and add it only after
+      // projecting the two-electron potential into the radial metric.
+      CopyInto(potential, current.Fock(0), T{1}, T{1});
+      orbitals.BindInteraction(potential.AsConst());
+    } else {
+      std::ranges::copy(current.fock, effective.begin());
+    }
   };
   const auto count = kDirac ? mol.electrons : (mol.electrons + 1) / 2;
   const std::array filling{

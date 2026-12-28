@@ -235,6 +235,38 @@ inline std::pmr::string MoleBasisDirectory(
   return path;
 }
 
+inline MemoryResult<BasisData> LoadMoleBasis(
+    const MoleBasisSelection& selection, Allocator allocator,
+    std::size_t byte_limit) {
+  if (!selection.catalog && selection.file.empty()) {
+    return BasisData::Clone(selection.custom, allocator);
+  }
+  PmrResource resource(allocator);
+  std::pmr::string path(&resource);
+  if (selection.catalog) {
+    path = MoleBasisDirectory(&resource);
+    path.append(selection.catalog->file);
+  } else {
+    path.assign(selection.file);
+  }
+  auto text = ReadBasisText(path.c_str(), allocator, byte_limit);
+  if (!text) {
+    throw std::bad_alloc{};
+  }
+  auto data = BasisData::ParseNwchem({text.Value().Data(), text.Value().Size()},
+                                     path, allocator);
+  if (data && selection.catalog) {
+    const auto view = data.Value().View();
+    if (view.identity != selection.catalog->Identity() ||
+        view.representation != selection.catalog->representation) {
+      throw BasisError(
+          selection.catalog->name, 0, 0, 0,
+          "installed payload identity differs from compiled catalog");
+    }
+  }
+  return data;
+}
+
 class MoleOwner {
  public:
   explicit MoleOwner(DefaultResourceLease resources, std::size_t max_memory)
@@ -342,20 +374,13 @@ class MoleOwner {
         }
       }
       if (slot == selections_.size()) {
-        MemoryResult<BasisData> data = Load(selection);
+        auto data =
+            LoadMoleBasis(selection, allocator, MoleMemoryBytes(max_memory_));
         if (!data) {
           throw std::bad_alloc{};
         }
         payloads_.push_back(std::move(data).Value());
-        const auto view = payloads_.back().View();
-        if (selection.catalog &&
-            (view.identity != selection.catalog->Identity() ||
-             view.representation != selection.catalog->representation)) {
-          throw BasisError(
-              selection.catalog->name, 0, 0, 0,
-              "installed payload identity differs from compiled catalog");
-        }
-        views_.push_back(view);
+        views_.push_back(payloads_.back().View());
         selections_.push_back(selection);
       }
       if (selection.catalog) {
@@ -383,26 +408,6 @@ class MoleOwner {
   }
 
  private:
-  MemoryResult<BasisData> Load(const MoleBasisSelection& selection) {
-    const auto allocator = GetAllocator();
-    if (!selection.catalog && selection.file.empty()) {
-      return BasisData::Clone(selection.custom, allocator);
-    }
-    std::pmr::string path(&resource_);
-    if (selection.catalog) {
-      path = MoleBasisDirectory(&resource_);
-      path.append(selection.catalog->file);
-    } else {
-      path.assign(selection.file);
-    }
-    auto text =
-        ReadBasisText(path.c_str(), allocator, MoleMemoryBytes(max_memory_));
-    if (!text) {
-      throw std::bad_alloc{};
-    }
-    return BasisData::ParseNwchem({text.Value().Data(), text.Value().Size()},
-                                  path, allocator);
-  }
   DefaultResourceLease resources_;
   mutable BudgetAllocator<true> budget_;
   mutable SharedMemoryReservations programs_;
@@ -417,9 +422,11 @@ inline Mole::Mole(std::span<const CenterBasis> assignments,
                   std::span<const BasisView> bases,
                   std::span<const NuclearCenter> centers, std::int64_t charge,
                   LengthUnit unit, std::shared_ptr<const MoleOwner> owner,
-                  Allocator allocator, std::size_t max_memory)
+                  Allocator allocator, std::size_t max_memory,
+                  std::shared_ptr<const CoulombFactors> coulomb)
     : Mole(assignments, bases, centers, charge, unit, allocator, max_memory) {
   owner_ = std::move(owner);
+  coulomb_ = std::move(coulomb);
   allocator_ =
       allocator;  // Owner budget outlives this descriptor when retained.
 }
@@ -437,6 +444,13 @@ inline Mole BuildMole(std::span<const MoleAtom> atoms, MoleBasisSelection basis,
 
 inline Mole Mole::WithGeometry(std::span<const NuclearCenter> centers,
                                LengthUnit unit) const {
+  // Preserve the selected integral source across method/result snapshots.
+  // Geometry changes require a new fit, even when the basis is unchanged.
+  if (coulomb_ && unit == LengthUnit::kBohr &&
+      centers.data() == centers_.data() && centers.size() == centers_.size()) {
+    return Mole(assignments_, bases_, centers, charge_, unit, owner_,
+                allocator_, max_memory_, coulomb_);
+  }
   return MoleOwner::Snapshot(View(), centers, unit, owner_);
 }
 

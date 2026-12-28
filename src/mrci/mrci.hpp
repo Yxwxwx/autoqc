@@ -160,11 +160,13 @@ bool MRCIStreamExternal(std::size_t ne, const MRCIOptions& options,
 }
 
 template <LapackScalar T, class ExternalSource>
-MRCIResult<T> RunMRCIWithSource(const ICMOIntegrals<T>& ints_in,
-                                const ICReference<T>& ref,
-                                const MRCIOptions& options, Allocator allocator,
-                                ExecutionContext* context,
-                                ExternalSource&& publish) {
+MRCIResult<T> RunMRCIWithFrame(ICMOIntegrals<T>&& molecular,
+                               const ICMOIntegrals<T>* borrowed,
+                               const ICReference<T>& ref,
+                               const MRCIOptions& options, Allocator allocator,
+                               ExecutionContext* context,
+                               ExternalSource&& publish) {
+  const auto& ints_in = borrowed ? *borrowed : molecular;
   const Timer<> timer;
   constexpr bool kSpinor = !std::same_as<T, double>;
   constexpr std::size_t kClasses = ICClassCount<T>();
@@ -180,10 +182,12 @@ MRCIResult<T> RunMRCIWithSource(const ICMOIntegrals<T>& ints_in,
                                    !ints_in.has_eri[eeee_slot]);
   const auto demand =
       tiled ? ICIntegralDemand::kMRCISDNoEEEE : ICIntegralDemand::kMRCISDFull;
+  // A tiled ladder may still need the unrotated four-external block.
+  const bool reuse = !borrowed && !(tiled && ints_in.has_eri[eeee_slot]);
   MRCIResult<T> res;
   CollectivePhase(context, [&] {
     ICCheckIterationInputs<T>(ints_in.dims, ref.n_states, demand,
-                              options.execution, limit);
+                              options.execution, limit, reuse);
     res.iteration_owner = std::allocate_shared<BudgetAllocator<true>>(
         ResourceAllocator<BudgetAllocator<true>>(allocator), allocator, limit);
   });
@@ -203,7 +207,7 @@ MRCIResult<T> RunMRCIWithSource(const ICMOIntegrals<T>& ints_in,
   // (note: the exact MRCI Hamiltonian spectrum is strictly invariant under
   //  arbitrary I/E unitary rotations!).
   const Timer<> orbital_timer;
-  auto ints = ints_in.Clone(allocator, !tiled);
+  auto ints = reuse ? std::move(molecular) : ints_in.Clone(allocator, !tiled);
   const NDArray<const T, 2> sa_rdm1(ref.sa_rdm1.Span(), {na, na});
   Buffer<double> eps_i, eps_e;
   Buffer<T> external_rotation;
@@ -214,7 +218,7 @@ MRCIResult<T> RunMRCIWithSource(const ICMOIntegrals<T>& ints_in,
   // Prepare active S, Dyall H_act, and RHS source B across all model states.
   CollectivePhase(context, [&] {
     res.profile.memory = ICPlanActiveIteration(
-        ints, ref, demand, options.execution, limit, allocator);
+        ints, ref, demand, options.execution, limit, allocator, false, reuse);
   });
   auto prep_flags = options.execution.Preparation<T>(na);
   prep_flags.stream_active_matrices = res.profile.memory.stream_active_matrices;
@@ -281,7 +285,7 @@ MRCIResult<T> RunMRCIWithSource(const ICMOIntegrals<T>& ints_in,
                               res.iteration_owner->AvailableBytes()),
                      transitions.HasLocalPairs());
     });
-    if (ints_in.has_eri[eeee_slot]) {
+    if (!reuse && ints_in.has_eri[eeee_slot]) {
       CollectivePhase(context, [&] {
         if (transitions.HasLocalPairs()) {
           ladder->FromDense(ints_in.ERIBlock(ext, ext, ext, ext),
@@ -293,6 +297,16 @@ MRCIResult<T> RunMRCIWithSource(const ICMOIntegrals<T>& ints_in,
       publish(*ladder, external_rotation.Span(), allocator);
     }
     external_rotation = {};
+    if constexpr (!kSpinor) {
+      const auto width = std::max(na, ints.dims.n_inactive);
+      CollectivePhase(context, [&] {
+        ladder->PrepareScalarLadder(
+            allocator, context,
+            std::min(options.eeee_memory_budget,
+                     res.iteration_owner->AvailableBytes()),
+            ArrayMultiply(width, width));
+      });
+    }
   }
   const std::size_t n_total = ArraySizeAdd(n_m, n_ext);
   res.profile.preparation = bundle.profile;
@@ -355,46 +369,57 @@ MRCIResult<T> RunMRCIWithSource(const ICMOIntegrals<T>& ints_in,
   const WickExecutionPolicy wick_policy{
       .einsum = {DefaultThreadLimit(), EinsumThreading::kAuto},
       .operand_cache_bytes = options.execution.operand_cache_bytes / 2};
+  const bool distribute = n_ext && tiled && transitions.ShareSingle();
+  if (distribute) {
+    // Charge the ladder owner for three pair-matrix reads and their
+    // GEMMs. The throughput estimate affects placement only.
+    const auto i = as<double>(ints.dims.n_inactive), a = as<double>(na);
+    const auto pairs = as<double>(PairCount(ne, ICExternalLadder<T>::kKind));
+    core_runner.Partition(*context,
+                          pairs * pairs * (3. + (i * i + i * a + a * a) / 32.));
+  }
   auto run_terms = [&]<bool prepare_only>() {
-    transitions.template ForEach<prepare_only>([&](std::size_t b, std::size_t k,
-                                                   const auto& rdm,
-                                                   bool adjoint,
-                                                   std::uint64_t epoch) {
-      const auto amplitudes = channels->Amplitudes(k);
-      const auto sector = transitions.Sector(ints.symmetry, b, k);
-      core_runner.template Run<prepare_only>(
-          ints, rdm, amplitudes, allocator, options.workspace_limit,
-          [&](const auto& ws) { channels->template Gather<CoreMeta>(b, ws); },
-          adjoint, &res.profile.wick_binding_seconds,
-          &res.profile.wick_action_seconds, wick_policy, epoch, {},
-          options.execution.use_symmetry, transitions.HasStateSymmetry(),
-          sector);
-      if (need_eeee) {
-        const auto gather = [&](const auto& ws) {
-          channels->template Gather<EeeeMeta>(b, ws);
-        };
-        if (ladder) {
-          std::get<1>(eeee_runner)
-              .template Run<prepare_only>(
-                  ints, rdm, amplitudes, allocator, options.workspace_limit,
-                  gather, adjoint, &res.profile.wick_binding_seconds,
-                  &res.profile.wick_action_seconds, wick_policy, epoch, {},
-                  options.execution.use_symmetry,
-                  transitions.HasStateSymmetry(), sector,
-                  [&](auto in, auto out, T alpha, T beta) {
-                    ladder->Apply(in, out, alpha, beta);
-                  });
-        } else {
-          std::get<0>(eeee_runner)
-              .template Run<prepare_only>(
-                  ints, rdm, amplitudes, allocator, options.workspace_limit,
-                  gather, adjoint, &res.profile.wick_binding_seconds,
-                  &res.profile.wick_action_seconds, wick_policy, epoch, {},
-                  options.execution.use_symmetry,
-                  transitions.HasStateSymmetry(), sector);
-        }
-      }
-    });
+    transitions.template ForEach<prepare_only>(
+        [&](std::size_t b, std::size_t k, const auto& rdm, bool adjoint,
+            std::uint64_t epoch) {
+          const auto amplitudes = channels->Amplitudes(k);
+          const auto sector = transitions.Sector(ints.symmetry, b, k);
+          core_runner.template Run<prepare_only>(
+              ints, rdm, amplitudes, allocator, options.workspace_limit,
+              [&](const auto& ws) {
+                channels->template Gather<CoreMeta>(b, ws);
+              },
+              adjoint, &res.profile.wick_binding_seconds,
+              &res.profile.wick_action_seconds, wick_policy, epoch, {},
+              options.execution.use_symmetry, transitions.HasStateSymmetry(),
+              sector);
+          if (need_eeee && (!distribute || context->Rank() == 0)) {
+            const auto gather = [&](const auto& ws) {
+              channels->template Gather<EeeeMeta>(b, ws);
+            };
+            if (ladder) {
+              std::get<1>(eeee_runner)
+                  .template Run<prepare_only>(
+                      ints, rdm, amplitudes, allocator, options.workspace_limit,
+                      gather, adjoint, &res.profile.wick_binding_seconds,
+                      &res.profile.wick_action_seconds, wick_policy, epoch, {},
+                      options.execution.use_symmetry,
+                      transitions.HasStateSymmetry(), sector,
+                      [&](auto in, auto out, T alpha, T beta) {
+                        ladder->Apply(in, out, alpha, beta);
+                      });
+            } else {
+              std::get<0>(eeee_runner)
+                  .template Run<prepare_only>(
+                      ints, rdm, amplitudes, allocator, options.workspace_limit,
+                      gather, adjoint, &res.profile.wick_binding_seconds,
+                      &res.profile.wick_action_seconds, wick_policy, epoch, {},
+                      options.execution.use_symmetry,
+                      transitions.HasStateSymmetry(), sector);
+            }
+          }
+        },
+        core_runner.KetBatch());
   };
   CollectivePhase(context, [&] {
     if (n_ext && transitions.HasLocalPairs()) {
@@ -457,9 +482,6 @@ MRCIResult<T> RunMRCIWithSource(const ICMOIntegrals<T>& ints_in,
         channels->ProjectAdd(sig_out.subspan(n_m));
       });
     }
-    if (context && context->Size() > 1) {
-      context->Sum(sig_out);
-    }
     res.profile.operator_seconds += action_timer.Elapsed().wall;
   };
 
@@ -508,7 +530,7 @@ MRCIResult<T> RunMRCIWithSource(const ICMOIntegrals<T>& ints_in,
           const std::span<const T> in(x.data(), x.Size());
           const std::span<T> out(y.data(), y.Size());
           if (coordinates) {
-            coordinates->Apply(apply_one, in, out);
+            coordinates->ApplyAdditive(apply_one, in, out);
           } else {
             apply_one(in, out);
           }
@@ -617,7 +639,13 @@ MRCIResult<T> RunMRCIWithSource(const ICMOIntegrals<T>& ints_in,
           throw ArrayError(ArrayErrorCode::kBackend);
 #endif
         } else {
+          if (transitions.CanGroupKets()) {
+            core_runner.PrepareKet(
+                allocator, std::min(options.workspace_limit,
+                                    res.iteration_owner->AvailableBytes()));
+          }
           res.solver_report = solve(vec_op);
+          core_runner.KetBatch() = {};
         }
         ArrayRequire(res.solver_report.converged_roots == n_roots,
                      ArrayErrorCode::kNumeric);
@@ -720,6 +748,16 @@ MRCIResult<T> RunMRCIWithSource(const ICMOIntegrals<T>& ints_in,
   return res;
 }
 
+template <LapackScalar T, class ExternalSource>
+MRCIResult<T> RunMRCIWithSource(const ICMOIntegrals<T>& ints_in,
+                                const ICReference<T>& ref,
+                                const MRCIOptions& options, Allocator allocator,
+                                ExecutionContext* context,
+                                ExternalSource&& publish) {
+  return RunMRCIWithFrame<T>({}, &ints_in, ref, options, allocator, context,
+                             std::forward<ExternalSource>(publish));
+}
+
 template <LapackScalar T>
 MRCIResult<T> RunMRCI(const ICMOIntegrals<T>& ints, const ICReference<T>& ref,
                       const MRCIOptions& options, Allocator allocator,
@@ -771,8 +809,17 @@ class MRCI {
     const auto allocator = input_memory.GetAllocator();
     const auto partition =
         ICOrbitalPartition::FromMCSCF(mcscf_, allocator, options.extra_frozen);
+    // In the fitted spinor path rotate the factors, never the full
+    // four-index tensor, when a pair panel fits the external space.
+    const bool fitted_panels =
+        mol.View().coulomb &&
+        (ICExternalLadder<T>::kSpinor
+             ? PairCount(partition.n_external, ICExternalLadder<T>::kKind) >=
+                   ICExternalLadder<T>::kPanelThreshold
+             : partition.n_external >= WickRealPairLadder::kMinOrbitals);
     const auto demand =
-        MRCIStreamExternal<T>(partition.n_external, options, limit)
+        fitted_panels ||
+                MRCIStreamExternal<T>(partition.n_external, options, limit)
             ? ICIntegralDemand::kMRCISDNoEEEE
             : ICIntegralDemand::kMRCISDFull;
     std::size_t physical_states = 0;
@@ -788,7 +835,7 @@ class MRCI {
     ICCheckIterationInputs<T>(partition.Dims(), selected, demand,
                               options.execution, limit);
     const Timer<> input_timer;
-    const auto ints =
+    auto ints =
         ICMOIntegrals<T>::FromMCSCF(context, hf_, mcscf_, partition, demand,
                                     allocator, options.integral_backend);
     const double ao2mo = input_timer.Elapsed().wall;
@@ -816,17 +863,18 @@ class MRCI {
       const auto& reference = mcscf_.reference;
       const auto mo = mcscf_.frame ? mcscf_.frame->Coefficients(reference)
                                    : reference.Coefficients();
-      MRCIPublishMolecularExternal<T>(out, reference, mo, partition.External(),
-                                      rotation, options.integral_backend,
-                                      resource, context,
-                                      controls.execution.memory_budget_bytes);
+      MRCIPublishMolecularExternal<T>(
+          out, reference, mo, partition.External(), rotation,
+          options.integral_backend, resource, context,
+          controls.execution.memory_budget_bytes, ICMolecularCoulombScale(hf_));
     };
-    auto result =
-        RunMRCIWithSource<T>(ints, subset ? *subset : full_ref, controls,
-                             mol.GetAllocator(), &context, publish);
+    const auto live = input_memory.Stats().live_bytes;
+    auto result = RunMRCIWithFrame<T>(std::move(ints), nullptr,
+                                      subset ? *subset : full_ref, controls,
+                                      mol.GetAllocator(), &context, publish);
     result.profile.ao2mo_seconds = ao2mo;
     result.profile.reference_seconds = reference_time;
-    result.profile.memory.input_live_bytes = input_memory.Stats().live_bytes;
+    result.profile.memory.input_live_bytes = live;
     result.profile.memory.input_peak_bytes = input_memory.Stats().peak_bytes;
     result.resource_owner = owner;
     return result;

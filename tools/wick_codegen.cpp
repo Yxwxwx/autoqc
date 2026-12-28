@@ -207,11 +207,54 @@ static std::pmr::string WickDataPath(const char* filename, bool split,
   return result;
 }
 
+// The MP series and canonical spin-orbital CC share the same normal-ordered
+// interaction. Decode its four occupation bits into OO, VO, OV, VV factors
+// before the contraction tree is chosen, independently of excitation rank.
+static void EmitCanonicalEquation(std::FILE* file,
+                                  const TensorEquation& equation,
+                                  std::string_view symbol,
+                                  std::span<const WickTensorUse> bindings,
+                                  std::pmr::memory_resource* resource,
+                                  WickContractionOutput mode,
+                                  std::FILE* definitions, bool factors) {
+  if (!factors) {
+    EmitContractionEquation(file, equation, symbol, bindings, resource, mode,
+                            definitions);
+    return;
+  }
+  constexpr auto integral = std::to_underlying(CCTensor::kInteraction);
+  constexpr auto base = integral + 16;
+  const WickIndex aux{0, 3, WickOccupation::kVirtual};
+  std::array<WickCoulombRule, 16> rules{};
+  std::array<std::array<WickIndex, 3>, 4> axes{};
+  ArrayRequire(bindings.size() >= 20, ArrayErrorCode::kExpression);
+  std::pmr::vector<WickTensorUse> ports(bindings.begin(), bindings.begin() + 4,
+                                        resource);
+  for (std::size_t i = 0; i < axes.size(); ++i) {
+    axes[i] = {aux, CCOrbitalIndex(1, !(i & 1)), CCOrbitalIndex(2, !(i & 2))};
+    ports.push_back({base + i, axes[i]});
+  }
+  ports.insert(ports.end(), bindings.begin() + 20, bindings.end());
+  for (std::size_t mask = 0; mask < rules.size(); ++mask) {
+    ArrayRequire(bindings[4 + mask].tensor == integral + mask,
+                 ArrayErrorCode::kExpression);
+    const auto pair = [&](int i, int j) {
+      return base + ((mask >> i) & 1) + 2 * ((mask >> j) & 1);
+    };
+    rules[mask] = {integral + mask,
+                   {pair(0, 2), pair(1, 3)},
+                   std::array{pair(0, 3), pair(1, 2)}};
+  }
+  EmitContractionEquation(file,
+                          WickFactorizeCoulomb(equation, rules, aux, resource),
+                          symbol, ports, resource, mode, definitions);
+}
+
 static void EmitCCProvider(
     std::string_view ranks_text, std::string_view prefix, const char* filename,
     std::pmr::memory_resource* resource,
     WickContractionOutput mode = WickContractionOutput::kFull,
-    bool split = false) {
+    bool split = false, bool factors = false) {
   const bool compact = mode == WickContractionOutput::kCompactTile;
   const bool tiled = compact || mode == WickContractionOutput::kTile;
   ArrayRequire(mode == WickContractionOutput::kFull || tiled,
@@ -347,12 +390,12 @@ static void EmitCCProvider(
           symbol += tiled ? "TileProjection" : "Projection";
           symbol.append(digits.data(), end);
           symbol += "Plan";
-          EmitContractionEquation(
+          EmitCanonicalEquation(
               file, *equation, symbol, bindings, resource,
               compact && equation->Terms().empty()
                   ? WickContractionOutput::kTile
                   : mode,
-              equation->Terms().empty() ? nullptr : definitions);
+              equation->Terms().empty() ? nullptr : definitions, factors);
           if (compact && !equation->Terms().empty()) {
             recipes.push_back(symbol);
           }
@@ -645,7 +688,7 @@ static void EmitMPProvider(
     std::string_view order_text, std::string_view prefix, const char* filename,
     std::pmr::memory_resource* resource,
     WickContractionOutput mode = WickContractionOutput::kFull,
-    bool split = false) {
+    bool split = false, bool factors = false) {
   ArrayRequire(mode == WickContractionOutput::kFull ||
                    mode == WickContractionOutput::kCompact,
                ArrayErrorCode::kExpression);
@@ -753,10 +796,10 @@ static void EmitMPProvider(
             }
           }
           // Empty equations retain the existing zero-output specialization.
-          EmitContractionEquation(
+          EmitCanonicalEquation(
               file, *equation, name, ports, resource,
               equation->Terms().empty() ? WickContractionOutput::kFull : mode,
-              equation->Terms().empty() ? nullptr : definitions);
+              equation->Terms().empty() ? nullptr : definitions, factors);
           if (mode == WickContractionOutput::kCompact &&
               !equation->Terms().empty()) {
             recipes.emplace_back(name);
@@ -1154,12 +1197,136 @@ static void EmitICMRProvider(std::string_view suite, const char* filename,
       manifest_filename);
 }
 
+static void EmitFactorProvider(const char* filename,
+                               std::pmr::memory_resource* resource) {
+  WriteWickProvider(filename, resource, [&](std::FILE* file, std::FILE*) {
+    msg::print<0>(file,
+                  "// Generated bilinear RI/CD contractions.\n"
+                  "#ifndef AUTOQC_GENERATED_WICK_FACTORS_HPP\n"
+                  "#define AUTOQC_GENERATED_WICK_FACTORS_HPP\n"
+                  "#include \"wick/program.hpp\"\nnamespace autoqc {{\n");
+    // Separate spaces allow rectangular MO blocks and distinct bra/ket sets.
+    const WickIndex p{0, 1, WickOccupation::kOccupied},
+        q{1, 2, WickOccupation::kOccupied}, r{2, 3, WickOccupation::kOccupied},
+        s{3, 4, WickOccupation::kOccupied}, aux{4, 5, WickOccupation::kVirtual};
+    const std::array eri{p, q, r, s};
+    const std::array left{aux, p, q}, right{aux, r, s};
+    const std::array j{p, q}, k{p, s}, dj{s, r}, dk{q, r};
+    const std::array rules{WickCoulombRule{0, {1, 2}}};
+    const auto emit = [&](std::string_view name,
+                          std::span<const WickIndex> output,
+                          std::span<const WickIndex> density = {}) {
+      WickTerm term(resource);
+      term.tensors.push_back({0, eri});
+      std::array<WickTensorUse, 3> ports{{{1, left}, {2, right}, {3, density}}};
+      if (!density.empty()) {
+        term.summed_indices.assign(density.begin(), density.end());
+        term.tensors.push_back(ports[2]);
+      }
+      const auto equation = TensorEquation::FromExpression(
+          std::span(&term, 1), {4, output}, resource);
+      EmitContractionEquation(
+          file, WickFactorizeCoulomb(equation, rules, aux, resource), name,
+          std::span(ports).first(density.empty() ? 2 : 3), resource,
+          WickContractionOutput::kCompact);
+    };
+    emit("WickFactorERI", eri);
+    emit("WickFactorJ", j, dj);
+    emit("WickFactorK", k, dk);
+    // For D = w C C†, exchange is w (B C) (B C)†. Keep the auxiliary
+    // gauge explicit so left and right RKB factors may differ.
+    {
+      const std::array occupied{q, r};
+      const std::array half{aux, p, r}, other{aux, s, r};
+      const std::array<WickTensorUse, 2> projection{{{1, left}, {2, occupied}}};
+      WickTerm apply(resource);
+      apply.summed_indices = {q};
+      apply.tensors = {projection[0], projection[1]};
+      EmitContractionEquation(file,
+                              TensorEquation::FromExpression(
+                                  std::span(&apply, 1), {3, half}, resource),
+                              "WickFactorProject", projection, resource,
+                              WickContractionOutput::kCompact);
+      const std::array charge{aux};
+      const std::array coefficient{p, r};
+      const std::array<WickTensorUse, 2> density{{{1, half}, {2, coefficient}}};
+      WickTerm trace(resource);
+      trace.summed_indices = {p, r};
+      trace.tensors = {density[0], {2, coefficient, true}};
+      EmitContractionEquation(file,
+                              TensorEquation::FromExpression(
+                                  std::span(&trace, 1), {3, charge}, resource),
+                              "WickFactorCharge", density, resource,
+                              WickContractionOutput::kCompact);
+      const std::array<WickTensorUse, 2> direct{{{1, left}, {2, charge}}};
+      WickTerm potential(resource);
+      potential.summed_indices = {aux};
+      potential.tensors = {direct[0], direct[1]};
+      EmitContractionEquation(file,
+                              TensorEquation::FromExpression(
+                                  std::span(&potential, 1), {3, j}, resource),
+                              "WickFactorPotential", direct, resource,
+                              WickContractionOutput::kCompact);
+      const std::array<WickTensorUse, 2> projected{{{1, half}, {2, other}}};
+      WickTerm exchange(resource);
+      exchange.summed_indices = {aux, r};
+      exchange.tensors = {projected[0], {2, other, true}};
+      EmitContractionEquation(file,
+                              TensorEquation::FromExpression(
+                                  std::span(&exchange, 1), {3, k}, resource),
+                              "WickFactorExchange", projected, resource,
+                              WickContractionOutput::kCompact);
+    }
+    {
+      const std::array pr{aux, p, r}, qs{aux, q, s}, ps{aux, p, s},
+          qr{aux, q, r};
+      const std::array<WickTensorUse, 4> ports{
+          {{1, pr}, {2, qs}, {3, ps}, {4, qr}}};
+      const std::array antisymmetric{
+          WickCoulombRule{0, {1, 2}, std::array<std::uint64_t, 2>{3, 4}}};
+      WickTerm term(resource);
+      term.tensors.push_back({0, eri});
+      const auto equation = TensorEquation::FromExpression(std::span(&term, 1),
+                                                           {5, eri}, resource);
+      EmitContractionEquation(
+          file, WickFactorizeCoulomb(equation, antisymmetric, aux, resource),
+          "WickFactorAntisymmetric", ports, resource,
+          WickContractionOutput::kCompact);
+    }
+    const std::array bra{p, r}, ket{q, s};
+    const std::array<WickTensorUse, 3> ports{{{1, left}, {2, bra}, {3, ket}}};
+    WickTerm transform(resource);
+    transform.summed_indices = {p, q};
+    transform.tensors = {ports[0], {2, bra, true}, ports[2]};
+    const auto equation = TensorEquation::FromExpression(
+        std::span(&transform, 1), {4, right}, resource);
+    EmitContractionEquation(file, equation, "WickFactorAO2MO", ports, resource,
+                            WickContractionOutput::kCompact);
+    msg::print<0>(file, "}}  // namespace autoqc\n#endif\n");
+  });
+}
+
 }  // namespace autoqc
 
 int main(int argc, char** argv) {
   try {
+    autoqc::BudgetAllocator budget(autoqc::SystemAllocator(),
+                                   autoqc::DefaultMemoryLimit());
+    autoqc::PmrResource resource(budget.GetAllocator());
+    if (argc > 1 && std::string_view(argv[1]) == "--factors") {
+      if (argc != 3) {
+        autoqc::msg::println<0>(
+            stderr, "usage: autoqc_wick_codegen --factors output.hpp");
+        return 2;
+      }
+      autoqc::EmitFactorProvider(argv[2], &resource);
+      return 0;
+    }
+    const std::string_view mode = argc > 1 ? argv[1] : "";
+    const bool factor_cc = mode == "--cc-factor-ranks";
+    const bool factor_mp = mode == "--mp-factor-order";
     const bool compact_cc_provider =
-        argc > 1 && std::string_view(argv[1]) == "--cc-compact-tile-ranks";
+        factor_cc || mode == "--cc-compact-tile-ranks";
     const bool tile_provider =
         compact_cc_provider ||
         (argc > 1 && std::string_view(argv[1]) == "--cc-tile-ranks");
@@ -1170,8 +1337,7 @@ int main(int argc, char** argv) {
         argc > 1 && std::string_view(argv[1]) == "--psa-rank";
     const bool icmr_provider =
         argc > 1 && std::string_view(argv[1]) == "--icmr";
-    const bool compact_mp_provider =
-        argc > 1 && std::string_view(argv[1]) == "--mp-compact-order";
+    const bool compact_mp_provider = factor_mp || mode == "--mp-compact-order";
     const bool mp_provider =
         compact_mp_provider ||
         (argc > 1 && std::string_view(argv[1]) == "--mp-order");
@@ -1186,6 +1352,11 @@ int main(int argc, char** argv) {
       autoqc::msg::println<0>(
           stderr,
           "usage: autoqc_wick_codegen mp.hpp cc.hpp orbital.hpp\n"
+          "       autoqc_wick_codegen --factors output.hpp\n"
+          "       autoqc_wick_codegen --cc-factor-ranks 1,2,3 Prefix "
+          "output.hpp [--split]\n"
+          "       autoqc_wick_codegen --mp-factor-order 4 Prefix output.hpp "
+          "[--split]\n"
           "       autoqc_wick_codegen --cc-ranks 1,2,3 Prefix output.hpp\n"
           "       autoqc_wick_codegen --cc-tile-ranks 1,2,3 Prefix output.hpp\n"
           "       autoqc_wick_codegen --cc-compact-tile-ranks 1,2,3 Prefix "
@@ -1198,9 +1369,6 @@ int main(int argc, char** argv) {
           "manifest.txt");
       return 2;
     }
-    autoqc::BudgetAllocator budget(autoqc::SystemAllocator(),
-                                   autoqc::DefaultMemoryLimit());
-    autoqc::PmrResource resource(budget.GetAllocator());
     if (icmr_provider) {
       autoqc::EmitICMRProvider(argv[2], argv[3], argv[4], &resource);
       autoqc::msg::println("ICMR AOT ({}): host_peak_bytes={}", argv[2],
@@ -1218,7 +1386,7 @@ int main(int argc, char** argv) {
                              compact_mp_provider
                                  ? autoqc::WickContractionOutput::kCompact
                                  : autoqc::WickContractionOutput::kFull,
-                             split_mp_provider);
+                             split_mp_provider, factor_mp);
       autoqc::msg::println("MP AOT: host_peak_bytes={}",
                            budget.Stats().peak_bytes);
       return 0;
@@ -1229,7 +1397,7 @@ int main(int argc, char** argv) {
           compact_cc_provider ? autoqc::WickContractionOutput::kCompactTile
           : tile_provider     ? autoqc::WickContractionOutput::kTile
                               : autoqc::WickContractionOutput::kFull,
-          split_cc_provider);
+          split_cc_provider, factor_cc);
       autoqc::msg::println("CC AOT: host_peak_bytes={}",
                            budget.Stats().peak_bytes);
       return 0;

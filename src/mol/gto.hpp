@@ -79,6 +79,28 @@ inline void GtoPlan::Prepare(std::span<const MoleView> inputs,
       request.exponent_cutoff == 0 ? 0. : request.exponent_cutoff));
   key.Word(std::bit_cast<std::uint64_t>(
       request.schwarz_cutoff == 0 ? 0. : request.schwarz_cutoff));
+  if (IsFittedCoulomb(request.op)) {
+    for (const auto& input : inputs) {
+      if (!input.coulomb) {
+        continue;
+      }
+      const auto& f = *input.coulomb;
+      ArrayRequire(inputs.size() == 1 && request.components == 1 && f.rank &&
+                       f.frame == MakeAOFrame(input, f.representation),
+                   ArrayErrorCode::kLayout);
+      if (request.representation == AoRepresentation::kSpinor) {
+        (void)CoulombPairFactors<std::complex<double>>(f, request.op);
+      } else {
+        ArrayRequire(request.representation == f.representation,
+                     ArrayErrorCode::kLayout);
+        (void)CoulombPairFactors<double>(f, request.op);
+      }
+      fit_ = f.identity;
+      for (auto byte : *fit_) {
+        key.Byte(byte);
+      }
+    }
+  }
   key.Word(inputs.size());
   for (std::size_t slot = 0; slot < inputs.size(); ++slot) {
     states_.Span()[slot] = inputs[slot].state_hash;
@@ -104,8 +126,8 @@ inline void GtoPlan::Prepare(std::span<const MoleView> inputs,
   }
   auto factor_offsets =
       GtoAllocate<std::size_t>(planner_allocator, shell_offsets.Span().back());
-  const bool normalize = request.backend == GtoBackend::kLibcint ||
-                         request.backend == GtoBackend::kMd;
+  const bool normalize = !fit_ && (request.backend == GtoBackend::kLibcint ||
+                                   request.backend == GtoBackend::kMd);
   if (normalize) {
     normalized_ = GtoAllocate<double>(planner_allocator, coefficients);
   }
@@ -152,6 +174,10 @@ inline void GtoPlan::Prepare(std::span<const MoleView> inputs,
       contractions = ArrayMultiply(contractions, shell.nctr);
       key.Word(task.slot);
       key.Word(task.shell);
+    }
+    if (fit_) {
+      output = std::max(output, ArrayProduct(block.shape));
+      continue;
     }
     if (request.backend == GtoBackend::kLibcint) {
       // libcint uses signed int intermediates even in its size query. Reject a
@@ -207,6 +233,22 @@ inline void GtoPlan::Prepare(std::span<const MoleView> inputs,
     output = std::max(
         output, ArrayMultiply(request.components, ArrayProduct(block.shape)));
   }
+  if (fit_) {
+    std::array<ModuleMemorySlot, 6> slots;
+    slots.fill(ModuleMemorySlot::For<double>(0, 0, 1, MemoryPurpose::kWorker));
+    slots[0] = request.representation == AoRepresentation::kSpinor
+                   ? ModuleMemorySlot::For<std::complex<double>>(
+                         output, 0, 1, MemoryPurpose::kWorker)
+                   : ModuleMemorySlot::For<double>(output, 0, 1,
+                                                   MemoryPurpose::kWorker);
+    memory_.emplace(
+        ModuleMemoryPlan<6>::Prepare(slots, false, execution_limit));
+    key_ = key.Finish();
+    if (request.schwarz_cutoff != 0) {
+      PrepareSchwarz(inputs[0], planner_allocator, execution_limit);
+    }
+    return;
+  }
 #ifdef AUTOQC_USE_LIBCINT
   if (request.backend == GtoBackend::kLibcint) {
     const auto counts = CintPackingCounts(inputs, request.representation);
@@ -218,22 +260,58 @@ inline void GtoPlan::Prepare(std::span<const MoleView> inputs,
     PackCint(inputs, request, resources, normalized_.Span());
     auto* function = CintFunction(request);
     std::size_t cache = 0;
-    // Self-pair seeds bound output products, but not every backend cache term.
-    // Query the actual domain without retaining its quartets.
-    const auto count = whole_ && whole_->compact ? Size() : blocks_.Size();
-    for (std::size_t i = 0; i < count; ++i) {
-      auto block = whole_ && whole_->compact ? Quartet(i) : blocks_.Span()[i];
+    const auto basis = resources.Get<int>(1);
+    const auto query = [&](std::array<int, 4> shells) {
       if (request.op == GtoOperator::kCoulomb &&
           request.representation != AoRepresentation::kSpinor) {
-        std::ranges::reverse(block.shells);
+        std::ranges::reverse(shells);
       }
       const auto required = function(
-          nullptr, nullptr, block.shells.data(), resources.Get<int>(0).data(),
-          GtoInteger(counts[0] / ATM_SLOTS), resources.Get<int>(1).data(),
+          nullptr, nullptr, shells.data(), resources.Get<int>(0).data(),
+          GtoInteger(counts[0] / ATM_SLOTS), basis.data(),
           GtoInteger(counts[1] / BAS_SLOTS), resources.Get<double>(2).data(),
           nullptr, nullptr);
       ArrayRequire(required > 0, ArrayErrorCode::kBackend);
       cache = std::max(cache, as<std::size_t>(required));
+    };
+    if (whole_ && whole_->compact && inputs[0].centers.size() == 1 &&
+        request.representation == AoRepresentation::kSpinor) {
+      // libcint's coincident-center spinor cache query depends on angular
+      // shape, primitive/contraction counts and kappa, not radial exponents.
+      const auto nshell = basis.size() / BAS_SLOTS;
+      auto unique = GtoAllocate<int>(planner_allocator, nshell);
+      const auto shape = [&](std::size_t shell) {
+        const auto row = basis.subspan(shell * BAS_SLOTS, BAS_SLOTS);
+        return std::array{row[ANG_OF], row[NPRIM_OF], row[NCTR_OF],
+                          row[KAPPA_OF]};
+      };
+      std::size_t count = 0;
+      for (std::size_t shell = 0; shell < nshell; ++shell) {
+        const auto key = shape(shell);
+        const auto selected = unique.Span().first(count);
+        if (std::ranges::none_of(selected, [&](int other) {
+              return key == shape(as<std::size_t>(other));
+            })) {
+          unique.Span()[count++] = GtoInteger(shell);
+        }
+      }
+      const auto representatives = unique.Span().first(count);
+      for (auto p : representatives) {
+        for (auto q : representatives) {
+          for (auto r : representatives) {
+            for (auto s : representatives) {
+              query({p, q, r, s});
+            }
+          }
+        }
+      }
+    } else {
+      // Self-pair seeds bound output products, but not every cache term.
+      const auto count = whole_ && whole_->compact ? Size() : blocks_.Size();
+      for (std::size_t i = 0; i < count; ++i) {
+        query((whole_ && whole_->compact ? Quartet(i) : blocks_.Span()[i])
+                  .shells);
+      }
     }
     if (request.op >= GtoOperator::kBreitLSLS &&
         request.op <= GtoOperator::kBreitSLSL) {
@@ -338,6 +416,11 @@ inline std::span<const std::size_t> GtoPlan::Shape(std::size_t block) const& {
 inline void GtoPlan::RequireInputs(std::span<const MoleView> inputs) const {
   ArrayRequire(inputs.size() == states_.Size(), ArrayErrorCode::kLayout);
   for (std::size_t slot = 0; slot < inputs.size(); ++slot) {
+    if (IsFittedCoulomb(request_.op)) {
+      const auto* f = inputs[slot].coulomb;
+      ArrayRequire(f ? fit_ && f->identity == *fit_ : !fit_,
+                   ArrayErrorCode::kLayout);
+    }
     ArrayRequire(inputs[slot].state_hash == states_.Span()[slot],
                  ArrayErrorCode::kLayout);
     ArrayRequire(ArraySizeAdd(memory_->Bytes(),
@@ -362,6 +445,9 @@ inline GtoEngine::GtoEngine(const GtoPlan& plan,
       resources_(plan.Memory(), backing_.Span()) {
   plan.RequireInputs(inputs);
   resources_.BeginPhase(0);
+  if (plan.fit_) {
+    return;
+  }
 #ifdef AUTOQC_USE_LIBCINT
   if (plan.Request().backend == GtoBackend::kLibcint) {
     PackCint(inputs, plan.Request(), resources_, plan.normalized_.Span());
@@ -579,7 +665,7 @@ inline void GtoEngine::ComputeTasksInto(std::span<const MoleView> current,
     ArrayCheckScratch(tasks, outputs[t]);
   }
 #ifdef AUTOQC_USE_LIBCINT
-  if (plan_.Request().backend == GtoBackend::kLibcint) {
+  if (!plan_.fit_ && plan_.Request().backend == GtoBackend::kLibcint) {
     auto* function = CintFunction(plan_.Request());
     const auto atoms = resources_.Get<int>(0), shells = resources_.Get<int>(1);
     const auto env = resources_.Get<double>(2);
@@ -757,6 +843,9 @@ inline void GtoEngine::ComputeBlocks(std::span<const MoleView> current,
     disjoint(plan_.schwarz_.Span());
     disjoint(current);
     for (const auto& input : current) {
+      if (input.coulomb) {
+        input.coulomb->CheckDisjoint(disjoint);
+      }
       disjoint(input.assignments);
       disjoint(input.centers);
       disjoint(input.bases);
@@ -783,6 +872,41 @@ inline void GtoEngine::ComputeBlocks(std::span<const MoleView> current,
         ArrayRequire(!output.Overlaps(outputs[j]), ArrayErrorCode::kAliasing);
       }
     }
+  }
+  if (plan_.fit_) {
+    // Shell consumers request arbitrary strided blocks. Two fixed first
+    // indices leave contiguous pair rows for the bilinear BLAS product.
+    const auto [left, right] =
+        CoulombPairFactors<T>(*current.front().coulomb, plan_.Request().op);
+    const auto n = left.shape()[1], stride = ArrayMultiply(n, n);
+    auto data = resources_.Get<T>(0);
+    const BlasThreadScope threads(1);
+    for (std::size_t t = 0; t < blocks.size(); ++t) {
+      if (!plan_.Keep(blocks[t])) {
+        if (write == GtoWrite::kAssign) {
+          FillInto(outputs[t], T{});
+        }
+        continue;
+      }
+      const auto& shape = blocks[t].shape;
+      const auto& begin = blocks[t].factors;
+      const auto [a, b, c, d] = shape;
+      const NDArray<T, 4> block(data.first(ArrayProduct(shape)), shape);
+      for (std::size_t i = 0; i < a; ++i) {
+        for (std::size_t k = 0; k < c; ++k) {
+          ArrayRequire(
+              BlasGemm(BlasOperation::kTranspose, BlasOperation::kNone, b, d,
+                       left.shape()[0], T{1},
+                       left.data() + (begin[0] + i) * n + begin[1], stride,
+                       right.data() + (begin[2] + k) * n + begin[3], stride,
+                       T{}, block.data() + (i * b * c + k) * d, c * d),
+              ArrayErrorCode::kBackend);
+        }
+      }
+      CopyInto(block, outputs[t], T{1},
+               write == GtoWrite::kAssign ? T{} : T{1});
+    }
+    return;
   }
 #ifdef AUTOQC_USE_LIBINTX
   if (plan_.Request().backend == GtoBackend::kLibintx) {
@@ -1381,7 +1505,8 @@ inline GtoPlan::GtoPlan(GtoRequest request, MoleView molecule,
     whole_ = whole;
   }
   Prepare(inputs, tasks.Span(), allocator, execution_limit);
-  if (whole.compact && request.backend == GtoBackend::kMd && symmetric) {
+  if (!fit_ && whole.compact && request.backend == GtoBackend::kMd &&
+      symmetric) {
     for (const auto& block : blocks_.Span()) {
       external_.batch_payload_bytes =
           std::max(external_.batch_payload_bytes,
@@ -1507,6 +1632,7 @@ inline GtoPlan::GtoPlan(const GtoPlan& source, Allocator allocator)
           GtoAllocate<std::byte>(allocator, source.cint_packing_.Size())),
       memory_(source.memory_),
       key_(source.key_),
+      fit_(source.fit_),
       external_(source.external_) {
   std::ranges::copy(source.states_.Span(), states_.Data());
   std::ranges::copy(source.normalized_.Span(), normalized_.Data());
@@ -1572,6 +1698,9 @@ inline void GtoPlan::Compute(MoleView molecule, NDArray<T> output,
   disjoint(cint_packing_.Span());
   disjoint(output.shape());
   disjoint(output.strides());
+  if (molecule.coulomb) {
+    molecule.coulomb->CheckDisjoint(disjoint);
+  }
   disjoint(molecule.assignments);
   disjoint(molecule.centers);
   disjoint(molecule.bases);
@@ -1631,7 +1760,7 @@ inline void GtoPlan::Compute(MoleView molecule, NDArray<T> output,
   GtoEngine::S8Output packed{};
 #ifdef AUTOQC_USE_MD
   if constexpr (std::is_same_v<T, double>) {
-    if (whole.symmetry == GtoSymmetry::kS8 &&
+    if (!fit_ && whole.symmetry == GtoSymmetry::kS8 &&
         Request().backend == GtoBackend::kMd &&
         Request().representation == AoRepresentation::kSpherical &&
         Request().precision == GtoPrecision::kBinary64) {

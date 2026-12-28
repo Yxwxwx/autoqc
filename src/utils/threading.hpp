@@ -3,6 +3,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <exception>
+#include <mutex>
 
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
@@ -12,6 +14,34 @@
 #endif
 
 namespace autoqc {
+
+// Keep worker exceptions inside the parallel region until the team has joined.
+template <class F>
+void ForEachWorker(int outer, F&& worker_body) {
+#ifdef _OPENMP
+  if (outer <= 1 || omp_get_level() != 0) {
+    worker_body(0, 1);
+    return;
+  }
+  std::mutex lock;
+  std::exception_ptr error;
+#pragma omp parallel num_threads(outer)
+  {
+    try {
+      worker_body(omp_get_thread_num(), omp_get_num_threads());
+    } catch (...) {
+      const std::lock_guard guard(lock);
+      if (!error)
+        error = std::current_exception();
+    }
+  }
+  if (error)
+    std::rethrow_exception(error);
+#else
+  (void)outer;
+  worker_body(0, 1);
+#endif
+}
 
 enum class ExecutionMode : std::uint8_t { kSerial, kOuterParallel, kInnerBlas };
 enum class LocalSchedule : std::uint8_t { kStatic, kDynamic };

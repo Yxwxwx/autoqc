@@ -23,6 +23,7 @@
 #include "utils/orthogonalization.hpp"
 #include "utils/resources.hpp"
 #include "utils/solver.hpp"
+#include "utils/threading.hpp"
 
 namespace autoqc {
 
@@ -484,22 +485,32 @@ static MixingReport FitMixingMatrixInto(Workspace& workspace,
                                 options);
 }
 
+inline std::size_t MixingWorkers(SolverExecutionPolicy policy,
+                                 std::size_t panels) {
+  if (panels < 2 || policy.blas.concurrent_calls != BlasSupport::kSupported ||
+      !policy.blas.SupportsThreads(1))
+    return 1;
+  return std::min(panels, as<std::size_t>(SolverThreads(policy)));
+}
+
 // Reduce the rank-local augmented QR factors in rank order. Empty and thin
 // ranks contribute zero-padded triangles. Only the small factor is exchanged.
-template <class Workspace, class Space, class Vector>
-static MixingReport FitDistributedDIISInto(Workspace& workspace,
-                                           const Space& space,
-                                           NDArray<double, 2> fit,
-                                           Vector latest, MixingHistory history,
-                                           const MixingOptions& options) {
-  auto& context = space.Context();
+template <class Workspace, class Space, class Vector, class T>
+static MixingReport FitAugmentedDIISInto(Workspace& workspace,
+                                         const Space& space, NDArray<T, 2> fit,
+                                         Vector latest, MixingHistory history,
+                                         const MixingOptions& options) {
+  constexpr bool kDistributed = requires { space.Context(); };
   const auto n = history.size, columns = n - 1;
   const auto square = ArrayMultiply(n, n);
   auto backing = workspace.Lapack().scalar;
-  const auto ranks = as<std::size_t>(context.Size());
+  auto ranks = 1UZ, self = 0UZ;
+  if constexpr (kDistributed) {
+    ranks = as<std::size_t>(space.Context().Size());
+    self = as<std::size_t>(space.Context().Rank());
+  }
   auto factors = backing.first(ArrayMultiply(ranks, square));
-  auto local =
-      factors.subspan(as<std::size_t>(context.Rank()) * square, square);
+  auto local = factors.subspan(self * square, square);
   auto merged = backing.subspan(factors.size(), square);
   auto work = backing.subspan(factors.size() + square);
   MixingReport report;
@@ -508,41 +519,111 @@ static MixingReport FitDistributedDIISInto(Workspace& workspace,
   {
     const SolverTimingScope timing(
         options.profile ? &report.timings.orthogonalization : nullptr);
-    context.Validate([&] {
+    const auto factor = [&] {
       std::ranges::fill(factors, 0.);
       ArrayRequire(fit.IsContiguous(ArrayOrder::kColumnMajor),
                    ArrayErrorCode::kLayout);
-      const auto rows = fit.shape()[0];
+      // Real DIIS coefficients minimize the Euclidean norm of the
+      // interleaved real and imaginary components, including for spinors.
+      const auto rows =
+          ArrayMultiply(fit.shape()[0], sizeof(T) / sizeof(double));
       if (rows == 0) {
         return;
       }
-      space.Copy(latest, space.Column(fit, columns));
-      ArrayRequire(
-          std::ranges::all_of(fit.Storage().first(rows * n),
-                              [](double x) { return std::isfinite(x); }),
-          ArrayErrorCode::kNumeric);
-      ArrayRequire(LapackQr(as<int>(rows), as<int>(n), fit.data(), work.data(),
-                            work.data() + n, as<int>(n)) == 0,
-                   ArrayErrorCode::kNumeric);
-      for (std::size_t c = 0; c < n; ++c) {
-        std::ranges::copy_n(fit.data() + c * rows, std::min(rows, c + 1),
-                            local.begin() + c * n);
+      if constexpr (!kDistributed) {
+        // Append short row panels to R so the history is read once and the
+        // QR working set stays in cache. Reuse the admitted fit storage.
+        const auto history_buffer = workspace.ErrorStorage();
+        ArrayRequire(history_buffer.IsContiguous(ArrayOrder::kColumnMajor),
+                     ArrayErrorCode::kLayout);
+        const auto* src =
+            reinterpret_cast<const double*>(history_buffer.data());
+        const auto* rhs = reinterpret_cast<const double*>(latest.data());
+        const std::span tmp(reinterpret_cast<double*>(fit.data()),
+                            ArrayMultiply(rows, n));
+        // Give each lane a triangle and a panel in the existing fit storage.
+        // Merge in lane order even if OpenMP supplies fewer workers.
+        const auto lanes =
+            MixingWorkers(options.execution, rows / std::max(16384UZ, 8 * n));
+        const auto chunk = rows / lanes, width = n * chunk;
+        const auto partial = [&](auto lane) {
+          return lanes == 1 ? local : tmp.subspan(width * lane, square);
+        };
+        ForEachWorker(as<int>(lanes), [&](int worker, int team) {
+          const BlasThreadScope limit(
+              lanes > 1 && options.execution.blas.local_thread_override ? 1
+                                                                        : 0);
+          for (auto lane = as<std::size_t>(worker); lane < lanes;
+               lane += team) {
+            auto qr = partial(lane);
+            std::ranges::fill(qr, 0.);
+            const auto scratch =
+                tmp.subspan(width * lane + square, width - square);
+            const auto end = lane + 1 == lanes ? rows : chunk * (lane + 1);
+            for (auto start = lane * chunk; start < end; start += 4096) {
+              const auto count = std::min(end - start, 4096UZ);
+              FoldMixingRows(qr, scratch, n, count, [&](auto panel, auto c) {
+                if (c == columns) {
+                  std::copy_n(rhs + start, count, panel.begin());
+                } else {
+                  const auto* col =
+                      src + workspace.Position(history, c) * rows + start;
+                  for (auto k = 0UZ; k < count; ++k) {
+                    panel[k] = col[k] - rhs[start + k];
+                  }
+                }
+                ArrayRequire(
+                    std::ranges::all_of(
+                        panel, [](double x) { return std::isfinite(x); }),
+                    ArrayErrorCode::kNumeric);
+              });
+            }
+          }
+        });
+        if (lanes > 1) {
+          for (auto lane = 0UZ; lane < lanes; ++lane) {
+            FoldMixingRows(local, work, n, n, [&](auto panel, auto c) {
+              std::ranges::copy(partial(lane).subspan(c * n, n), panel.begin());
+            });
+          }
+        }
+      } else {
+        space.Copy(latest, space.Column(fit, columns));
+        const std::span values(reinterpret_cast<double*>(fit.data()),
+                               ArrayMultiply(rows, n));
+        ArrayRequire(std::ranges::all_of(
+                         values, [](double x) { return std::isfinite(x); }),
+                     ArrayErrorCode::kNumeric);
+        ArrayRequire(LapackQr(as<int>(rows), as<int>(n), values.data(),
+                              work.data(), work.data() + n, as<int>(n)) == 0,
+                     ArrayErrorCode::kNumeric);
+        for (std::size_t c = 0; c < n; ++c) {
+          std::ranges::copy_n(values.data() + c * rows, std::min(rows, c + 1),
+                              local.begin() + c * n);
+        }
       }
       ArrayRequire(
           std::ranges::all_of(local, [](double x) { return std::isfinite(x); }),
           ArrayErrorCode::kNumeric);
-    });
-    // Each compact slot has exactly one nonzero contributor.
-    context.Sum(factors);
-    context.Validate([&] {
-      std::ranges::fill(merged, 0.);
-      for (std::size_t rank = 0; rank < ranks; ++rank) {
-        const auto remote = factors.subspan(rank * square, square);
-        FoldMixingRows(merged, work, n, n, [&](auto panel, std::size_t c) {
-          std::ranges::copy(remote.subspan(c * n, n), panel.begin());
-        });
-      }
-    });
+    };
+    if constexpr (kDistributed) {
+      auto& context = space.Context();
+      context.Validate(factor);
+      // Each compact slot has exactly one nonzero contributor.
+      context.Sum(factors);
+      context.Validate([&] {
+        std::ranges::fill(merged, 0.);
+        for (std::size_t rank = 0; rank < ranks; ++rank) {
+          const auto remote = factors.subspan(rank * square, square);
+          FoldMixingRows(merged, work, n, n, [&](auto panel, std::size_t c) {
+            std::ranges::copy(remote.subspan(c * n, n), panel.begin());
+          });
+        }
+      });
+    } else {
+      factor();
+      merged = local;
+    }
   }
   // The augmented triangle's final row is zero in every difference column.
   // Its RHS entry adds a constant to the objective and cannot affect the fit.
@@ -582,32 +663,55 @@ MixingReport FitMixingDifferencesInto(Workspace& workspace,
       return current;
     }
   }();
-  for (std::size_t j = 0; j < columns; ++j) {
-    auto difference = space.Column(fit, j);
-    if (consecutive) {
-      space.Copy(workspace.ErrorSnapshot(workspace.Position(history, j + 1)),
-                 difference);
-      space.Axpy(Scalar{-1},
-                 workspace.ErrorSnapshot(workspace.Position(history, j)),
-                 difference);
-    } else {
-      space.Copy(workspace.ErrorSnapshot(workspace.Position(history, j)),
-                 difference);
-      space.Axpy(Scalar{-1}, latest, difference);
+  const auto differences = [&] {
+    for (std::size_t j = 0; j < columns; ++j) {
+      auto difference = space.Column(fit, j);
+      if (consecutive) {
+        space.Copy(workspace.ErrorSnapshot(workspace.Position(history, j + 1)),
+                   difference);
+        space.Axpy(Scalar{-1},
+                   workspace.ErrorSnapshot(workspace.Position(history, j)),
+                   difference);
+      } else {
+        space.Copy(workspace.ErrorSnapshot(workspace.Position(history, j)),
+                   difference);
+        space.Axpy(Scalar{-1}, latest, difference);
+      }
     }
-  }
-  if constexpr (!Workspace::kExternalHistory &&
-                std::same_as<decltype(fit), NDArray<double, 2>> &&
-                requires { space.Context(); }) {
+  };
+  using Space = std::remove_cvref_t<decltype(space)>;
+  constexpr bool kDistributed =
+      std::same_as<decltype(fit), NDArray<double, 2>> &&
+      requires { space.Context(); };
+  using Resident =
+      MixingWorkspace<std::remove_cvref_t<decltype(workspace.States())>, Space>;
+  constexpr bool kLocal =
+      std::same_as<Workspace, Resident> &&
+      (std::same_as<Space, NDArraySpace<double>> ||
+       std::same_as<Space, NDArraySpace<std::complex<double>, double>>);
+  if constexpr (!Workspace::kExternalHistory && (kDistributed || kLocal)) {
     const auto n = history.size;
-    const auto processes = as<std::size_t>(space.Context().Size());
-    // One compact factor per rank replaces the per-column reductions.
-    if (!consecutive && processes > 1 && processes <= n &&
+    // For tall resident errors, one QR also avoids repeated sweeps of
+    // the entire history. Distributed errors exchange one triangle per rank.
+    auto processes = 1UZ;
+    bool use_qr = false;
+    if constexpr (kDistributed) {
+      processes = as<std::size_t>(space.Context().Size());
+      use_qr = processes > 1;
+    } else {
+      // Leave room in the existing tall matrix for the appended triangle,
+      // a row panel and the two length-n LAPACK vectors.
+      use_qr = space.Dimension() >= 65536 && n <= space.Dimension() / 8;
+    }
+    if (!consecutive && use_qr && processes <= n &&
         workspace.Lapack().scalar.size() >=
             DistributedMixingFactorElements(n, processes)) {
       try {
-        return FitDistributedDIISInto(workspace, space, fit, latest, history,
-                                      options);
+        if constexpr (kDistributed) {
+          differences();
+        }
+        return FitAugmentedDIISInto(workspace, space, fit, latest, history,
+                                    options);
       } catch (const ArrayError& error) {
         if (error.Code() != ArrayErrorCode::kNumeric) {
           throw;
@@ -620,6 +724,7 @@ MixingReport FitMixingDifferencesInto(Workspace& workspace,
       }
     }
   }
+  differences();
   return FitMixingMatrixInto(workspace, space, fit, latest, history, options,
                              consecutive);
 }
@@ -701,17 +806,65 @@ MixingReport DIISInto(Workspace& workspace, MixingHistory history,
         workspace.ApplyBlocks(history, options, gamma, last);
   } else {
     auto fitted = errors.Column(workspace.FitStorage(), h);
-    states.Copy(workspace.StateSnapshot(latest), candidate);
-    states.Scale(Scalar(1 - options.damping) + Scalar(options.damping) * last,
-                 candidate);
-    errors.Copy(workspace.ErrorSnapshot(latest), fitted);
-    errors.Scale(last, fitted);
-    for (std::size_t i = 0; i + 1 < history.size; ++i) {
-      const auto index = workspace.Position(history, i);
-      states.Axpy(Scalar(options.damping) * gamma[i],
-                  workspace.StateSnapshot(index), candidate);
-      errors.Axpy(gamma[i], workspace.ErrorSnapshot(index), fitted);
-    }
+    const auto combine = [&](const auto& space, auto snapshot, auto dst,
+                             Scalar weight, Scalar scale) {
+      using S = std::remove_cvref_t<decltype(space)>;
+      using Resident = MixingWorkspace<std::remove_cvref_t<decltype(states)>,
+                                       std::remove_cvref_t<decltype(errors)>>;
+      if constexpr (std::same_as<Workspace, Resident> &&
+                    std::same_as<Scalar, double> &&
+                    (std::same_as<S, NDArraySpace<double>> ||
+                     std::same_as<
+                         S, NDArraySpace<std::complex<double>, double>>)) {
+        // Use the physical column order only when every column of the
+        // selected prefix is live, including a full, wrapped history.
+        const auto rows = space.Dimension();
+        if (rows >= 65536 && rows <= BlasCapabilities::kIntegerLimit &&
+            (history.first == 0 || history.size == h)) {
+          auto coefficients = workspace.Small().last(history.size);
+          coefficients[latest] = weight;
+          for (auto i = 0UZ; i < gamma.size(); ++i) {
+            coefficients[workspace.Position(history, i)] = scale * gamma[i];
+          }
+          const auto storage = snapshot(0).Storage();
+          const NDArray<const double, 2> x(
+              std::span(reinterpret_cast<const double*>(storage.data()),
+                        ArrayMultiply(history.size, rows)),
+              {history.size, rows});
+          const NDArray<const double, 2> c(coefficients, {1, history.size});
+          NDArray<double, 2> y(
+              std::span(reinterpret_cast<double*>(dst.data()), rows),
+              {1, rows});
+          const auto lanes = MixingWorkers(options.execution, rows / 65536);
+          if (lanes == 1) {
+            MatmulInto(c, x, y);
+          } else {
+            ForEachWorker(as<int>(lanes), [&](int tid, int team) {
+              const BlasThreadScope limit(
+                  options.execution.blas.local_thread_override ? 1 : 0);
+              const auto chunk = rows / team;
+              const auto range = NDArraySlice::Range(
+                  chunk * tid, tid + 1 == team ? rows : chunk * (tid + 1));
+              MatmulInto(c, x.SliceAxis(1, range), y.SliceAxis(1, range));
+            });
+          }
+          return;
+        }
+      }
+      space.Copy(snapshot(latest), dst);
+      space.Scale(weight, dst);
+      for (auto i = 0UZ; i < gamma.size(); ++i) {
+        space.Axpy(scale * gamma[i], snapshot(workspace.Position(history, i)),
+                   dst);
+      }
+    };
+    combine(
+        states, [&](auto i) { return workspace.StateSnapshot(i); }, candidate,
+        Scalar(1 - options.damping) + Scalar(options.damping) * last,
+        Scalar(options.damping));
+    combine(
+        errors, [&](auto i) { return workspace.ErrorSnapshot(i); }, fitted,
+        last, Scalar{1});
     report.fitted_residual = errors.Norm(fitted);
   }
   if (!std::isfinite(report.fitted_residual) ||

@@ -24,6 +24,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -237,6 +238,53 @@ double MRCIMPSBilinear(NDArray<const T, 2> matrix, bool identity) {
   }
   return defect;
 }
+
+// MultiMPS uses J/T centers. DMRGBigSite's single-root K shortcut and
+// decomp_last_site flag do not cover update_multi_one_dot. At a turning
+// point there is no outgoing bond. Keep the optimized center unchanged
+// instead of diagonalizing a (physical dimension * bond)^2 density matrix.
+template <class S, class T>
+struct MRCIMultiSweep final : block2::DMRG<S, T, T> {
+  using Base = block2::DMRG<S, T, T>;
+  using Base::Base;
+  using typename Base::Iteration;
+
+  Iteration blocking(int site, bool right, block2::ubond_t bond, double noise,
+                     double threshold) override {
+    auto& env = *this->me;
+    if (this->decomp_last_site || env.dot != 1 ||
+        site != (right ? env.n_sites - 1 : 0)) {
+      return Base::blocking(site, right, bond, noise, threshold);
+    }
+    env.move_to(site);
+    auto& ket = static_cast<block2::MultiMPS<S, T>&>(*env.ket);
+    ArrayRequire(ket.canonical_form[site] == (right ? 'T' : 'J') &&
+                     !ket.tensors[site] && (site <= env.fuse_center) == !right,
+                 ArrayErrorCode::kLayout);
+    block2::frame_<double>()->activate(0);
+    ket.load_wavefunction(site);
+    Iteration result({}, 0., ket.nroots, 0);
+    result.quanta.resize(ket.nroots);
+    std::shared_ptr<block2::SparseMatrixGroup<S, T>> perturbation;
+    std::tie(result.energies, result.ndav, result.nflop, result.tdav) =
+        this->multi_one_dot_eigs_and_perturb(right, !right, site, threshold, 0.,
+                                             perturbation, result.quanta);
+    if (!env.para_rule || env.para_rule->is_root()) {
+      ket.save_wavefunction(site);
+      ket.save_data();
+    }
+    ket.unload_wavefunction(site);
+    for (auto& energy : result.energies) {
+      energy += std::real(env.mpo->const_e);
+    }
+    if (env.para_rule) {
+      auto& comm = env.para_rule->comm;
+      comm->broadcast(result.energies.data(), as<int>(result.energies.size()),
+                      comm->root);
+    }
+    return result;
+  }
+};
 
 // Internal ordinary-site counterpart of the coupled two-endpoint method.
 // native_rows names accepted native vectors within one compatible target.
@@ -671,7 +719,8 @@ MRCIMPSResult MRCISolveProjectedMPS(
       environment->delayed_contraction = block2::OpNamesSet::normal_ops();
     }
     environment->init_environments(false);
-    block2::DMRG<S, T, T> sweep(environment, {as<block2::ubond_t>(bond)}, {0.});
+    MRCIMultiSweep<S, T> sweep(environment, {as<block2::ubond_t>(bond)}, {0.});
+    sweep.decomp_last_site = !fused;
     sweep.iprint = 0;
     sweep.cutoff = 0.;
     sweep.davidson_max_iter = 200;
@@ -707,23 +756,32 @@ MRCIMPSResult MRCISolveProjectedMPS(
     sweep.solve(startup, !restart || restart->Forward(), 0.);
     ArrayRequire(sweep.energies.size() == as<std::size_t>(startup),
                  ArrayErrorCode::kBackend);
-    const auto completed_two_site = state->dot == 2 ? sweep.energies.size() : 0;
     if (options.sweeps > startup && !block2::has_abort_file()) {
       if (switch_sites) {
+        // Start a fresh convergence history in the one-site variational space.
+        result.sweeps = sweep.energies.size();
+        environment->center = state->center;
+        sweep.bond_dims.assign(1, as<block2::ubond_t>(bond));
+        sweep.noises.erase(sweep.noises.begin(),
+                           sweep.noises.begin() + startup);
+        sweep.davidson_conv_thrds.erase(
+            sweep.davidson_conv_thrds.begin(),
+            sweep.davidson_conv_thrds.begin() + startup);
         environment->dot = 1;
-      }
-      sweep.solve(options.sweeps,
-                  switch_sites ? state->center == 0 : sweep.forward,
-                  options.sweep_tolerance, startup);
-      if (switch_sites) {
+        sweep.solve(options.sweeps - startup,
+                    state->center == sweep.sweep_start_site,
+                    options.sweep_tolerance);
         state->dot = 1;
         if (session.Root()) {
           state->save_data();
         }
+      } else {
+        sweep.solve(options.sweeps, sweep.forward, options.sweep_tolerance,
+                    startup);
       }
     }
     if (state->dot == 1) {
-      result.one_site_sweeps = sweep.energies.size() - completed_two_site;
+      result.one_site_sweeps = sweep.energies.size();
     }
     const auto& frame = *block2::frame_<double>();
     const auto& stack_usage = frame.peak_used_memory;
@@ -735,7 +793,7 @@ MRCIMPSResult MRCISolveProjectedMPS(
     }
     environment->remove_partition_files();
     next_forward = sweep.forward;
-    result.sweeps = sweep.energies.size();
+    result.sweeps += sweep.energies.size();
     result.discarded_weight = sweep.discarded_weights.back();
   });
   result.sweep_seconds = sweep_timer.Elapsed().wall;
@@ -1116,7 +1174,8 @@ class BigSiteMRCISD {
       MRCIPublishMolecularExternal<T>(
           *eri, mcscf.reference, mcscf.Coefficients(), partition.External(), {},
           options.integral_backend, allocator, context,
-          ICCommonCapacity(&context, budget.AvailableBytes()));
+          ICCommonCapacity(&context, budget.AvailableBytes()),
+          ICMolecularCoulombScale(hf_));
     }
     const auto limit = ICCommonCapacity(
         &context, std::min(options.workspace_limit, budget.AvailableBytes()));

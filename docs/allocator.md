@@ -32,6 +32,9 @@ Alloc<T> 对数值/POD 元素进行 value initialization；AllocBytes 返回未�
 `AllocForOverwrite<T>` / `Buffer<T>::CreateForOverwrite` 显式开始对象生命周期，
 trivial 默认构造类型不清零；调用方必须先写后读。`std::complex` 等非 trivial 默认构造
 类型保留安全值初始化，不承诺免清零。普通 `Alloc` / `Create` 的语义不变。
+`Buffer<T>::CreateParallel(allocator, count, workers)` 仍由调用线程申请一块
+内存。大数组的值初始化可使用至多 `workers` 个 OpenMP 线程；已在并行区、
+单线程或无 OpenMP 时串行初始化。各线程只构造自己的连续区间，不并发访问分配器。
 零长度请求成功返回空 span，不调用后端、不消耗预算；释放空 span 无操作。
 允许普通 trivial 类型及 std::complex<float/double/long double>，编译期排除 owning 容器、const 元素及会隐式分配的自定义构造类型。
 
@@ -78,6 +81,10 @@ alloc 返回 nullptr 表示失败；resize 不移动；remap 成功可移动并�
 ResizeBytes / RemapBytes 接受 span 引用，成功才更新它；失败返回 false，不改旧分配。
 ResizeBytes 只尝试原地调整，初始为空时允许分配。RemapBytes 允许后端移动，但不自行复制。
 目标大小为零会释放并清空 span。System 后端不支持非平凡 resize/remap。
+
+Linux 下，`SystemAllocator()` 对至少 64 MiB 的分配，在完全属于该块的
+2 MiB 对齐区间内提示内核优先使用透明大页。该提示不增加申请容量，
+不改变系统设置。内核可以忽略提示，分配、释放与预算语义保持一致。
 
 ReallocBytes / Realloc<T> 返回新 span；先尝试后端 remap，再按需 allocate/copy/free。
 失败返回错误，旧 span 和内容保持有效；成功后只能继续使用返回的新 span。

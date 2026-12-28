@@ -89,9 +89,10 @@ class WickContractionProgram {
         }
       }
     }
-    std::pmr::unordered_multimap<std::uint64_t, std::size_t> forms(resource);
+    std::pmr::unordered_multimap<std::uint64_t, std::size_t> forms(resource),
+        sums(resource);
     const auto lower = [&](auto&& self, const TensorEquation& source,
-                           bool root) -> void {
+                           bool root) -> std::pair<std::uint64_t, bool> {
       std::optional<TensorEquation> combined;
       if (factor_sums) {
         const auto cost = [&](std::span<const WickTensorUse> inputs,
@@ -279,11 +280,12 @@ class WickContractionProgram {
                 if (inner.Terms().empty()) {
                   continue;
                 }
-                self(self, inner, false);
+                const auto [inner_id, negative] = self(self, inner, false);
                 WickTerm value(resource);
-                value.coefficient = {WickRational{1}, WickRational{}};
+                value.coefficient = {WickRational{negative ? -1 : 1},
+                                     WickRational{}};
                 value.tensors = {original.Inputs()[best_operand],
-                                 {id, best_boundary}};
+                                 {inner_id, best_boundary}};
                 for (const auto& use : value.tensors) {
                   for (const auto x : use.indices) {
                     if (!Has(source.Output().indices, x) &&
@@ -297,8 +299,21 @@ class WickContractionProgram {
             }));
       }
       const auto* equation = combined ? &*combined : &source;
-      auto final = TensorEquation::Generate(
-          equation->Output(), resource, [&](auto emit) {
+      // Factored sums of permutations may differ only in the spelling of
+      // the free indices. Keep all domain and spin information on each axis.
+      auto signature = equation->Output();
+      std::pmr::vector<WickIndex> canonical_axes(resource);
+      if (!root && std::ranges::all_of(equation->Terms(), [](const auto& term) {
+            return term.Inputs().size() == 1 && term.ReductionIndices().empty();
+          })) {
+        for (auto x : signature.indices) {
+          x.label = canonical_axes.size();
+          canonical_axes.push_back(x);
+        }
+        signature.indices = canonical_axes;
+      }
+      auto final =
+          TensorEquation::Generate(signature, resource, [&](auto emit) {
             for (const auto& original : equation->Terms()) {
               const auto count = original.Inputs().size();
               if (count == 1) {
@@ -306,6 +321,18 @@ class WickContractionProgram {
                 term.coefficient = original.Coefficient();
                 term.tensors.assign(original.Inputs().begin(),
                                     original.Inputs().end());
+                std::pmr::vector<WickIndex> mapped(resource);
+                if (!canonical_axes.empty()) {
+                  const auto order = equation->Output().indices;
+                  for (const auto& x : term.tensors[0].indices) {
+                    const auto pos = std::ranges::find(order, x);
+                    ArrayRequire(pos != order.end(),
+                                 ArrayErrorCode::kExpression);
+                    mapped.push_back(
+                        canonical_axes[as<std::size_t>(pos - order.begin())]);
+                  }
+                  term.tensors[0].indices = mapped;
+                }
                 term.summed_indices.assign(original.ReductionIndices().begin(),
                                            original.ReductionIndices().end());
                 emit(term);
@@ -470,8 +497,46 @@ class WickContractionProgram {
           });
       if (root) {
         result.outputs_.push_back(result.nodes_.size());
+      } else if (!final.Terms().empty()) {
+        // Preserve all public output slots. Only a pure internal copy can
+        // forward its source directly without introducing a view.
+        const auto& term = final.Terms().front();
+        const auto& input = term.Inputs().front();
+        if (final.Terms().size() == 1 &&
+            term.Coefficient() == WickExactScalar{WickRational{1}, {}} &&
+            term.ReductionIndices().empty() && !input.conjugates &&
+            !input.antisymmetric_split &&
+            std::ranges::equal(input.indices, final.Output().indices)) {
+          return {input.tensor, false};
+        }
+        // Hash the first form as a hint. Require one common sign for
+        // the complete ordered sum before reusing its producer.
+        const auto key = Hash(final);
+        const auto [first, end] = sums.equal_range(key);
+        for (auto it = first; it != end; ++it) {
+          const auto& prior = result.nodes_[it->second];
+          const bool negative =
+              prior.Terms().front().Coefficient() != term.Coefficient();
+          const auto match = [negative](const auto& a, const auto& b) {
+            const auto c = b.Coefficient();
+            constexpr auto kMin = std::numeric_limits<std::int64_t>::min();
+            if (negative && (c.real.Numerator() == kMin ||
+                             c.imaginary.Numerator() == kMin)) {
+              return false;
+            }
+            return a.Coefficient() == (negative ? -c : c) && a.SameForm(b);
+          };
+          if (std::ranges::equal(prior.Output().indices,
+                                 final.Output().indices) &&
+              std::ranges::equal(prior.Terms(), final.Terms(), match)) {
+            ++result.counts_.shared_hits;
+            return {prior.Output().tensor, negative};
+          }
+        }
+        sums.emplace(key, result.nodes_.size());
       }
       result.nodes_.push_back(std::move(final));
+      return {source.Output().tensor, false};
     };
     for (const auto* equation : equations) {
       lower(lower, *equation, true);

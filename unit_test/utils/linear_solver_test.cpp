@@ -1,5 +1,6 @@
 #include "utils/linear_solver.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <complex>
@@ -12,6 +13,7 @@
 
 #include "utils/allocator.hpp"
 #include "utils/cast.hpp"
+#include "utils/linear_solver_storage.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/solver.hpp"
 
@@ -218,9 +220,72 @@ static void CheckGmresPeriodicResiduals() {
     EXPECT_LT(std::abs(solution[i] - truth[i]), 1e-10);
   }
   EXPECT_LE(residual, report.threshold);
+#if defined(AUTOQC_USE_HDF5)
+  // The three spare columns hold three Arnoldi vectors for the identity,
+  // or V[0], Z[0], V[1] for a general preconditioner.
+  struct Bank {
+    std::array<std::array<T, kN>, 2 * kN + 1> rows{};
+    std::array<bool, 2 * kN + 1> written{};
+    void Write(std::size_t i, std::size_t offset, std::span<const T> values) {
+      ASSERT_EQ(offset, 0);
+      ASSERT_EQ(values.size(), rows.at(i).size());
+      std::ranges::copy(values, rows.at(i).begin());
+      written.at(i) = true;
+    }
+    void Read(std::size_t i, std::size_t offset, std::span<T> values) const {
+      ASSERT_EQ(offset, 0);
+      ASSERT_TRUE(written.at(i));
+      ASSERT_EQ(values.size(), rows.at(i).size());
+      std::ranges::copy(rows.at(i), values.begin());
+    }
+  } bank;
+  const auto mixed = GmresWorkspaceWithVectors(space, options, 7, plan.Bytes());
+  SolverWorkspace history(mixed, space,
+                          backing.Value().Span().first(mixed.Bytes()));
+  solution.fill(T{});
+  const auto result = GmresHistoryInto(space, action, IdentityPreconditioner{},
+                                       b.AsConst(), x, options, history, bank);
+  ASSERT_EQ(result.status, SolverStatus::kConverged);
+  EXPECT_TRUE(result.final_verified);
+  EXPECT_LE(result.true_residual, result.threshold);
+  EXPECT_FALSE(bank.written[0] || bank.written[1] || bank.written[kN + 1]);
+  EXPECT_FALSE(bank.written[2]);
+  EXPECT_TRUE(bank.written[3]);
+  EXPECT_TRUE(std::none_of(bank.written.begin() + kN + 1, bank.written.end(),
+                           [](bool v) { return v; }));
+  for (auto i = 0UZ; i < kN; ++i) {
+    EXPECT_LT(std::abs(solution[i] - truth[i]), 1e-10);
+  }
+  bank = {};
+  solution.fill(T{});
+  const auto flexible = [&](auto in, auto out, SolverStep) {
+    space.Copy(in, out);
+  };
+  const auto second = GmresHistoryInto(space, action, flexible, b.AsConst(), x,
+                                       options, history, bank);
+  ASSERT_EQ(second.status, SolverStatus::kConverged);
+  EXPECT_FALSE(bank.written[0] || bank.written[1] || bank.written[kN + 1]);
+  EXPECT_TRUE(bank.written[2] && bank.written[kN + 2]);
+  for (auto i = 0UZ; i < kN; ++i) {
+    EXPECT_LT(std::abs(solution[i] - truth[i]), 1e-10);
+  }
+#endif
 }
 
 TEST(LinearSolver, PeriodicResidualChecksPreserveArnoldiBasis) {
+  using C = std::complex<double>;
+  constexpr auto n = 4099UZ;
+  const NDArraySpace<C> space(n);
+  auto data = AllocateSolverBuffer<C>(SystemAllocator(), 2 * n);
+  const NDArray<C, 1> x(data.Span().first(n), {n}), y(data.Span().last(n), {n});
+  FillInto(x, C{1, -2});
+  FillInto(y, C{4, 2});
+  space.Axpy(C{2, 1}, x.AsConst(), y);
+  EXPECT_EQ(y.At({n - 1}), (C{8, -1}));
+  space.Axpy(C{-1}, x.Conjugate(), y);
+  EXPECT_EQ(y.At({0}), (C{7, -3}));
+  space.Axpy(C{1}, y.AsConst(), y);
+  EXPECT_EQ(y.At({1}), (C{14, -6}));
   CheckGmresPeriodicResiduals<double>();
   CheckGmresPeriodicResiduals<std::complex<double>>();
 }

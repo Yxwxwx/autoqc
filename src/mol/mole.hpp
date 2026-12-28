@@ -21,6 +21,7 @@ namespace autoqc {
 template <std::size_t atoms>
 class MoleSpec;
 class MoleOwner;
+struct CoulombFactors;
 
 // Matches PySCF's declared Bohr/Angstrom conversion for direct input
 // comparisons.
@@ -56,6 +57,8 @@ struct MoleView {
   BasisDigest layout_hash, state_hash;
   // Resource policy is deliberately excluded from scientific identity.
   std::size_t max_memory = kDefaultMoleMaxMemory;
+  // Optional immutable integral source, borrowed for the lifetime of this view.
+  const CoulombFactors* coulomb = nullptr;
 };
 
 struct MoleIdentity {
@@ -182,13 +185,16 @@ class Mole {
 
  private:
   friend class MoleOwner;
+  friend class DF;
   Mole(std::span<const CenterBasis> assignments,
        std::span<const BasisView> bases, std::span<const NuclearCenter> centers,
        std::int64_t charge, LengthUnit unit,
        std::shared_ptr<const MoleOwner> owner, Allocator allocator,
-       std::size_t max_memory);
+       std::size_t max_memory,
+       std::shared_ptr<const CoulombFactors> coulomb = {});
   // Declared first: vectors and PMR adapter must die before their owner.
   std::shared_ptr<const MoleOwner> owner_;
+  std::shared_ptr<const CoulombFactors> coulomb_;
   mutable BudgetAllocator<true> budget_;
   Allocator allocator_;
   std::size_t max_memory_;
@@ -365,8 +371,8 @@ inline MoleView Mole::View() const& {
        offsets.subspan(atoms + 1 + 2 * shell_offsets, shell_offsets)},
       counts_,
       center_basis_values_};
-  return {assignments_, centers_,     bases_,      layout,     charge_,
-          electrons_,   layout_hash_, state_hash_, max_memory_};
+  return {assignments_, centers_,     bases_,      layout,      charge_,
+          electrons_,   layout_hash_, state_hash_, max_memory_, coulomb_.get()};
 }
 inline Mole Mole::WithGeometry(std::span<const NuclearCenter> centers,
                                LengthUnit unit, Allocator allocator) const {

@@ -75,6 +75,19 @@ void SCFJKApplyInto(const AOFrame& integral_frame, JK& jk,
         NDArray<T, 2>(values.subspan(2 * h * count, count), {m, m}),
         NDArray<T, 2>(values.subspan((2 * h + 1) * count, count), {m, m})};
   }
+  std::array<JKOccupied<T>, rhs> occupied;
+  if constexpr (!Binding::kSpinStacked && requires { jk.OccupiedColumns(); }) {
+    const auto limit = jk.OccupiedColumns();
+    if (limit) {
+      for (auto h = 0UZ; h < rhs; ++h) {
+        occupied[h] = SCFOccupiedColumns(state, h, densities[h].matrix,
+                                         outputs[h].j, outputs[h].k, limit);
+        if (!occupied[h].weight)
+          break;
+        densities[h].occupied = &occupied[h];
+      }
+    }
+  }
   if constexpr (!std::is_same_v<
                     JK, JKWorkspace<typename Binding::IntegralScalar, T>> &&
                 !std::is_same_v<JK, RkbJKWorkspace>) {

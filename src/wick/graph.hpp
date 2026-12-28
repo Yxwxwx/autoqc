@@ -4,11 +4,13 @@
 #define AUTOQC_WICK_GRAPH_HPP
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory_resource>
 #include <numeric>
+#include <optional>
 #include <span>
 #include <tuple>
 #include <unordered_map>
@@ -407,6 +409,89 @@ class TensorEquation {
   std::pmr::vector<WickIndex> output_;
   std::pmr::vector<TensorEquationTerm> terms_;
 };
+
+// Direct alone lowers chemists' (pq|rs). With exchange, the input denotes
+// <pq||rs> = (pr|qs) - (ps|qr). The two factors form a bilinear product,
+// including for complex orbitals. Their axis order is [Q,bra,ket].
+struct WickCoulombRule {
+  std::uint64_t integral;
+  std::array<std::uint64_t, 2> direct;
+  std::optional<std::array<std::uint64_t, 2>> exchange = std::nullopt;
+};
+
+inline TensorEquation WickFactorizeCoulomb(
+    const TensorEquation& equation, std::span<const WickCoulombRule> rules,
+    WickIndex auxiliary, std::pmr::memory_resource* resource) {
+  for (std::size_t i = 0; i < rules.size(); ++i) {
+    ArrayRequire(
+        std::ranges::find(rules.first(i), rules[i].integral,
+                          &WickCoulombRule::integral) == rules.first(i).end(),
+        ArrayErrorCode::kExpression);
+  }
+  const auto distinct = [&](WickIndex index) {
+    return !WickSameDomain(index, auxiliary);
+  };
+  ArrayRequire(std::ranges::all_of(equation.Output().indices, distinct),
+               ArrayErrorCode::kExpression);
+  return TensorEquation::Generate(equation.Output(), resource, [&](auto emit) {
+    for (const auto& term : equation.Terms()) {
+      WickTerm result(resource);
+      result.coefficient = term.Coefficient();
+      result.summed_indices.assign(term.ReductionIndices().begin(),
+                                   term.ReductionIndices().end());
+      result.summed_indices.insert(result.summed_indices.end(),
+                                   term.DimensionFactors().begin(),
+                                   term.DimensionFactors().end());
+      result.deltas.assign(term.OutputConstraints().begin(),
+                           term.OutputConstraints().end());
+      ArrayRequire(std::ranges::all_of(result.summed_indices, distinct),
+                   ArrayErrorCode::kExpression);
+      const auto expand = [&](auto&& self, std::size_t pos) -> void {
+        if (pos == term.Inputs().size()) {
+          emit(result);
+          return;
+        }
+        const auto& input = term.Inputs()[pos];
+        const auto rule =
+            std::ranges::find(rules, input.tensor, &WickCoulombRule::integral);
+        if (rule == rules.end()) {
+          result.tensors.push_back(input);
+          self(self, pos + 1);
+          result.tensors.pop_back();
+          return;
+        }
+        const auto x = input.indices;
+        ArrayRequire(x.size() == 4 &&
+                         (input.antisymmetric_split == 0 ||
+                          (input.antisymmetric_split == 2 && rule->exchange)),
+                     ArrayErrorCode::kExpression);
+        // Each ERI occurrence has an independent contracted auxiliary label.
+        auto q = auxiliary;
+        q.label = pos;
+        result.summed_indices.push_back(q);
+        const auto pair = [&](const auto& ids, std::size_t a, std::size_t b,
+                              std::size_t c) {
+          const std::array left{q, x[0], x[a]}, right{q, x[b], x[c]};
+          result.tensors.push_back({ids[0], left, input.conjugates});
+          result.tensors.push_back({ids[1], right, input.conjugates});
+          self(self, pos + 1);
+          result.tensors.pop_back();
+          result.tensors.pop_back();
+        };
+        if (rule->exchange) {
+          pair(rule->direct, 2, 1, 3);
+          result.coefficient = -result.coefficient;
+          pair(*rule->exchange, 3, 1, 2);
+          result.coefficient = -result.coefficient;
+        } else {
+          pair(rule->direct, 1, 2, 3);
+        }
+        result.summed_indices.pop_back();
+      };
+      expand(expand, 0);
+    }
+  });
+}
 
 }  // namespace autoqc
 #endif  // AUTOQC_WICK_GRAPH_HPP

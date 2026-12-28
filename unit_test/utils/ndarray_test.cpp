@@ -363,6 +363,24 @@ TEST(NDArray, CopyHandlesZeroBetaAndRejectsUnsafeAlias) {
 }
 
 TEST(NDArray, CopyOuterCarriesPreserveHighRankStridesAndSplitRanges) {
+  // An unaligned split in a strided row would let adjacent workers
+  // write overlapping ranges. Exercise odd extents above the OMP cutoff.
+  {
+    constexpr auto m = 189UZ, n = 197UZ;
+    auto data = Buffer<double>::Create(SystemAllocator(), 2 * m * n);
+    ASSERT_TRUE(data);
+    const auto buf = data.Value().Span();
+    for (auto i = 0UZ; i < m * n; ++i)
+      buf[i] = as<double>(i);
+    const auto source = NDArray<const double, 2>(buf.first(m * n), {n, m})
+                            .TransposeView({1, 0});
+    const NDArray<double, 2> out(buf.last(m * n), {m, n});
+    EXPECT_THROW(ArrayCopyRange(source, out, 1., 0., 0, 1), ArrayError);
+    ArrayCopyWithThreads(source, out, -1., 0., 3);
+    for (auto i = 0UZ; i < out.Size(); ++i) {
+      ASSERT_EQ(out.data()[i], -as<double>((i % n) * m + i / n));
+    }
+  }
   const auto check = []<class T>() {
     struct Layout {
       std::array<std::size_t, 6> shape;
@@ -540,6 +558,55 @@ TEST(Matmul, ComplexConjugateAndAdjointWithNaNOutput) {
 
 // Einsum planning and execution
 namespace autoqc {
+
+TEST(Einsum, PackedGramChecksStridesRebindingAndOldOutput) {
+  constexpr auto n = 49UZ, nq = 7UZ, cols = 8UZ;
+  std::array<Complex, nq * n * cols> x{}, y{};
+  std::array<Complex, n * n> z{};
+  for (auto i = 0UZ; i < x.size(); ++i) {
+    x[i] = {as<double>(i % 5), -as<double>(i % 7)};
+    y[i] = {as<double>(i % 3), as<double>(i % 11)};
+  }
+  const NDArray<const Complex, 3> a(x, {nq, n, cols}), b(y, {nq, n, cols}),
+      other(x, {nq, n, cols}, {cols, nq * cols, 1});
+  const NDArray<Complex, 2> out(z, {n, n});
+  const auto test = [&](auto right, bool rebind) {
+    std::array inputs{a.AsDynamic(), right.AsDynamic()};
+    BudgetAllocator budget(SystemAllocator());
+    EinsumPlan<Complex> plan(budget.GetAllocator(), "qpi,qsi->ps", inputs);
+    auto work = Buffer<Complex>::Create(budget.GetAllocator(),
+                                        plan.WorkspaceElements());
+    ASSERT_TRUE(work);
+    const auto count = budget.Stats().allocations;
+    z.fill(Complex(std::numeric_limits<double>::quiet_NaN()));
+    const auto check = [&](auto source, double beta) {
+      const auto old = z;
+      inputs[1] = source.AsDynamic();
+      plan.Execute(inputs, out, work.Value().Span(), .5, beta);
+      EXPECT_EQ(budget.Stats().allocations, count);
+      for (auto p = 0UZ; p < n; ++p) {
+        for (auto s = 0UZ; s < n; ++s) {
+          auto expected = beta == 0 ? Complex{} : beta * old[p * n + s];
+          for (auto q = 0UZ; q < nq; ++q) {
+            for (auto i = 0UZ; i < cols; ++i) {
+              expected += .5 * a.At({q, p, i}) * source.At({q, s, i});
+            }
+          }
+          ASSERT_LT(std::abs(expected - z[p * n + s]), 1e-11);
+        }
+      }
+    };
+    check(right, 0.);
+    check(right, .25);
+    z[1] += Complex(1., 2.);
+    check(right, 1.);
+    if (rebind) {
+      check(b.Conjugate(), 1.);
+    }
+  };
+  test(a.Conjugate(), true);
+  test(other.Conjugate(), false);
+}
 
 TEST(Einsum, TensorNetworksMatchIndependentIndexEnumeration) {
   for (std::string_view expression :
@@ -759,6 +826,31 @@ void CheckCompiledAoMo() {
     }
   }
   const std::array unary_inputs{g.AsDynamic()};
+  {
+    const EinsumPlan<T> permute(budget.GetAllocator(), "ijkl->likj",
+                                unary_inputs);
+    std::array<T, 16> values;
+    values.fill(T{std::numeric_limits<double>::quiet_NaN()});
+    const NDArray<T, 4> out(values, {2, 2, 2, 2}, {8, 4, 2, -1}, 1);
+    permute.Execute(unary_inputs, out, {}, -.5, 0.);
+    permute.Execute(unary_inputs, out, {}, 1., 1.);
+    for (auto i = 0UZ; i < values.size(); ++i) {
+      const auto p = i / 8, q = i / 4 % 2, r = i / 2 % 2, s = i % 2;
+      EXPECT_EQ(out.At({p, q, r, s}), .5 * g.At({q, s, r, p}));
+    }
+    if constexpr (complex) {
+      const std::array plain{g.AsDynamic().Conjugate()};
+      const EinsumPlan<T> scatter(budget.GetAllocator(), "ijkl->ijlk", plain);
+      const NDArray<T, 4> dense(values, {2, 2, 2, 2});
+      values.fill(T{std::numeric_limits<double>::quiet_NaN()});
+      scatter.Execute(plain, dense, {}, .5, 0.);
+      scatter.Execute(plain, dense, {}, -1., 1.);
+      for (auto i = 0UZ; i < values.size(); ++i) {
+        const auto p = i / 8, q = i / 4 % 2, r = i / 2 % 2, s = i % 2;
+        EXPECT_EQ(values[i], -.5 * std::conj(g.At({p, q, s, r})));
+      }
+    }
+  }
   const std::array unary_axes{0, 0, 1, 1};
   const std::array unary_labels{std::span<const int>(unary_axes)};
   const std::span<const std::pair<std::size_t, std::size_t>> no_steps;
@@ -772,7 +864,8 @@ void CheckCompiledAoMo() {
     auto unary_work =
         Buffer<T>::Create(budget.GetAllocator(), unary.WorkspaceElements());
     ASSERT_TRUE(unary_work);
-    unary.Execute(unary_inputs, scalar_output, unary_work.Value().Span());
+    unary.Execute(unary_inputs, scalar_output, unary_work.Value().Span(), 1.,
+                  0.);
     T trace{};
     for (auto i = 0UZ; i < 2; ++i) {
       for (auto j = 0UZ; j < 2; ++j) {

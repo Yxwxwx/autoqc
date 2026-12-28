@@ -18,6 +18,7 @@
 #include <gtest/gtest.h>
 
 #include "ci/dmrg.hpp"
+#include "df.hpp"
 #include "mcscf/active.hpp"
 #include "mcscf/integrals.hpp"
 #include "mcscf/mcscf.hpp"
@@ -26,6 +27,7 @@
 #include "mcscf/superci.hpp"
 #include "mcscf/wmk.hpp"
 #include "mol/mole_builder.hpp"
+#include "orbitals/prepared.hpp"
 #include "scf/dhf.hpp"
 #include "scf/dirac_composition.hpp"
 #include "scf/ghf.hpp"
@@ -229,6 +231,24 @@ static void CheckNonrelativisticReferences(ExecutionContext& context) {
 
   constexpr std::array trial_active{2UZ, 1UZ};
   constexpr std::array full_columns{0UZ, 1UZ, 2UZ, 3UZ, 4UZ, 5UZ};
+  {
+    DF df(molecule);
+    df.BuildCD(1e-11);
+    RHF fitted(df.Molecule());
+    fitted.WithBackend(GtoBackend::kLibcint)
+        .WithInitialGuess(InitialGuessKind::kCore);
+    const auto ref = fitted.Run(context);
+    ASSERT_TRUE(ref.Report().converged);
+    const CASCI frozen(fitted, ref, CASCIOrbitals{active, core});
+    EXPECT_NEAR(CheckCASCI(frozen, context, df.Molecule().GetAllocator()),
+                energy, 1e-8);
+    const CASCI all(fitted, ref, CASCIOrbitals{full_columns});
+    all.WithHamiltonian(context, [&](const auto& input) {
+      WithMCSCFSpatialMixedFrame<true>(
+          ref, nullptr, trial_active, GtoBackend::kLibcint, 1., context,
+          [&](auto, auto panels) { CheckWMKPanels(panels, input); });
+    });
+  }
   const CASCI full(rhf, rhf_reference, CASCIOrbitals{full_columns});
   const CASCI reduced(rhf, rhf_reference, CASCIOrbitals{trial_active, core});
   std::array<double, 36> rotation_data{};
@@ -609,7 +629,7 @@ static void CheckPackedSpinorMixedFrame(ExecutionContext& context) {
   rotation.At({0, 0}) = rotation.At({8, 8}) = std::cos(.17);
   rotation.At({0, 8}) = rotation.At({8, 0}) = T(0., std::sin(.17));
   const CITrialOrbitals trial(ref, rotation.AsConst(), context.MemoryLimit());
-  constexpr std::array occupied{0UZ, 1UZ, 6UZ, 8UZ, 9UZ};
+  constexpr std::array occupied{1UZ, 0UZ, 8UZ, 6UZ, 9UZ};
   const auto c = trial.Coefficients(ref);
   const auto version = MCSCFMixedVersion(ref, c);
   auto buffer = AllocateSolverBuffer<T>(allocator, n * n + n * n * n * n);
@@ -633,9 +653,166 @@ static void CheckPackedSpinorMixedFrame(ExecutionContext& context) {
   }
   const CIHamiltonianView<T> input{
       {}, h_mo.AsConst(), g_mo.AsConst(), 2, 0., CIOrbitalLayout::kSpinOrbital};
+  constexpr auto o = occupied.size(), a = 3UZ;
+  std::array<double, n> tags{};
+  for (auto i = 0UZ; i < o; ++i) {
+    tags[occupied[i]] = i < o - a ? 2. : 1.;
+  }
+  const SCFOrbitalChart chart({tags, {1, n}}, allocator);
+  const auto m = chart.Coordinates();
+  auto vectors = AllocateSolverBuffer<T>(allocator, 5 * m);
+  const auto vector = [&](auto k) {
+    return NDArray<T, 1>(vectors.Span().subspan(k * m, m), {m});
+  };
+  std::array<T, a * a> density{};
+  std::array<T, a * a * a * a> density2{}, active_g{}, expected_g{};
+  std::array<T, a * a> active_h{}, expected_h{};
+  for (auto i = 0UZ; i < density.size(); ++i) {
+    density[i] = std::polar(.3, .13 * as<double>(i));
+  }
+  for (auto i = 0UZ; i < density2.size(); ++i) {
+    density2[i] = std::polar(.2, .41 * as<double>(i));
+  }
+  const NDArray<const T, 2> d1(density, {a, a});
+  const NDArray<const T, 4> d2(density2, {a, a, a, a});
+  const NDArray<T, 2> ah(active_h, {a, a});
+  const NDArray<T, 4> ag(active_g, {a, a, a, a});
+  double expected_core = 0.;
+  const auto check_model = [&](auto panels, bool compact) {
+    CheckWMKPanels(panels, input);
+    ASSERT_EQ(panels.packed != nullptr, compact);
+    MCSCFWMKModel<false, T, SCFOrbitalChart> model(chart, panels, occupied,
+                                                   allocator, &context);
+    if (compact) {
+      EXPECT_FALSE(model.TryPrepareFockContraction(allocator, 0, a));
+      ASSERT_TRUE(
+          model.TryPrepareFockContraction(allocator, context.MemoryLimit(), a));
+    }
+    model.Freeze(d1, d2);
+    for (auto k = 0UZ; k < m; ++k) {
+      vector(0).At({k}) = std::polar(.013, .17 * as<double>(k));
+    }
+    model.Hessian(vector(0).AsConst(), d1, d2, vector(1), &context);
+    if (compact) {
+      const auto rank = as<std::size_t>(context.Rank());
+      const auto ranks = as<std::size_t>(context.Size());
+      const auto rows = n * (rank + 1) / ranks - n * rank / ranks;
+      const auto bytes = rows * o * o * n * sizeof(T);
+      ASSERT_GT(bytes, 0UZ);
+      EXPECT_FALSE(model.TryPrepareMixedGemm(allocator, 2 * bytes - 1));
+      for (auto blocks : {2UZ, 5UZ}) {
+        ASSERT_TRUE(model.TryPrepareMixedGemm(allocator, blocks * bytes));
+        model.Freeze(d1, d2);
+        model.Hessian(vector(0).AsConst(), d1, d2, vector(2), &context);
+        for (auto k = 0UZ; k < m; ++k) {
+          EXPECT_LT(std::abs(vector(2).At({k}) - vector(1).At({k})), 1e-10);
+        }
+        if (blocks == 2) {
+          ASSERT_TRUE(model.ReleaseMixedGemm());
+        }
+      }
+    }
+    const bool split = compact && context.Size() > 1;
+    EXPECT_EQ(model.CanSplitActive(), split);
+    double core = model.Active(vector(0).AsConst(), .5, ah, ag, split);
+    model.Gradient(vector(0).AsConst(), d1, d2, vector(2));
+    if (split) {
+      context.Sum(std::span(&core, 1));
+      context.Sum(ah.Storage());
+      context.Sum(ag.Storage());
+      context.Sum(vector(2).Storage());
+    }
+    if (!compact) {
+      expected_h = active_h;
+      expected_g = active_g;
+      expected_core = core;
+      CopyInto(vector(1).AsConst(), vector(3));
+      CopyInto(vector(2).AsConst(), vector(4));
+    } else {
+      auto identity = AllocateSolverBuffer<T>(allocator, n * n);
+      const NDArray<T, 2> unit(identity.Span(), {n, n});
+      FillInto(unit, T{});
+      for (auto i = 0UZ; i < n; ++i) {
+        unit.At({i, i}) = 1.;
+      }
+      WithRebasedWMKPanels(
+          panels, unit.AsConst(), occupied, allocator, context.MemoryLimit(),
+          context,
+          [&](auto transformed) { CheckWMKPanels(transformed, input); });
+      EXPECT_NEAR(core, expected_core, 1e-11);
+      for (auto k = 0UZ; k < active_h.size(); ++k) {
+        EXPECT_LT(std::abs(active_h[k] - expected_h[k]), 1e-11);
+      }
+      for (auto k = 0UZ; k < active_g.size(); ++k) {
+        EXPECT_LT(std::abs(active_g[k] - expected_g[k]), 1e-11);
+      }
+      for (auto k = 0UZ; k < m; ++k) {
+        EXPECT_LT(std::abs(vector(1).At({k}) - vector(3).At({k})), 1e-10);
+        EXPECT_LT(std::abs(vector(2).At({k}) - vector(4).At({k})), 1e-10);
+      }
+      ASSERT_TRUE(model.ReleaseFockContraction());
+      EXPECT_FALSE(model.CanSplitActive());
+      EXPECT_NEAR(model.Active(vector(0).AsConst(), .5, ah, ag), expected_core,
+                  1e-11);
+      model.Gradient(vector(0).AsConst(), d1, d2, vector(2));
+      for (auto k = 0UZ; k < m; ++k) {
+        EXPECT_LT(std::abs(vector(2).At({k}) - vector(4).At({k})), 1e-10);
+      }
+    }
+    for (const auto k : {0UZ, m / 3, m / 2, m - 1}) {
+      for (const auto z : {T{1.}, T{0., 1.}}) {
+        FillInto(vector(0), T{});
+        vector(0).At({k}) = z;
+        model.Hessian(vector(0).AsConst(), d1, d2, vector(1), &context);
+        EXPECT_NEAR(model.OriginHessianDiagonal(chart.Pairs()[k], z, d1, d2),
+                    std::real(std::conj(z) * vector(1).At({k})), 1e-11);
+      }
+    }
+    if (compact) {
+      // Replace the frozen density at the same addresses.
+      density[1] += T{.03, .04};
+      density2[2] -= T{.07, .09};
+      for (auto k = 0UZ; k < m; ++k) {
+        vector(0).At({k}) = std::polar(.017, .23 * as<double>(k));
+      }
+      model.Freeze(d1, d2);
+      model.Hessian(vector(0).AsConst(), d1, d2, vector(1), &context);
+      ASSERT_TRUE(model.ReleaseMixedGemm());
+      model.Hessian(vector(0).AsConst(), d1, d2, vector(2), &context);
+      for (auto k = 0UZ; k < m; ++k) {
+        EXPECT_LT(std::abs(vector(2).At({k}) - vector(1).At({k})), 1e-10);
+      }
+    }
+  };
   WithMCSCFSpinorMixedFrame<true>(
       method, ref, &trial, occupied, GtoBackend::kLibcint, context,
-      [&](auto, auto panels) { CheckWMKPanels(panels, input); });
+      [&](auto, auto panels) { check_model(panels, false); });
+  const auto tight =
+      ref.Bytes() + trial.Bytes() + sizeof(T) * n * n * (3 * o * o + 4);
+  WithMCSCFSpinorMixedFrame<true>(
+      method, ref, &trial, occupied, GtoBackend::kLibcint, context,
+      [&](auto, auto panels) { check_model(panels, true); }, tight);
+  WithMCSCFSpinorMixedFrame<true>(
+      method, ref, &trial, occupied, GtoBackend::kLibcint, context,
+      [&](auto, auto panels) {
+        ASSERT_EQ(panels.one.shape()[0], o);
+        ASSERT_EQ(panels.same.Size(), o * o * o * o);
+        EXPECT_FALSE(panels.IsElectronic(2));
+        EXPECT_THROW(panels.OneBody(2, occupied[0]), ArrayError);
+        for (auto i : occupied) {
+          for (auto j : occupied) {
+            EXPECT_LT(std::abs(panels.OneBody(i, j) - h_mo.At({i, j})), 1e-10);
+            for (auto k : occupied) {
+              for (auto l : occupied) {
+                EXPECT_LT(
+                    std::abs(panels.ERI({i, j, k, l}) - g_mo.At({i, j, k, l})),
+                    1e-10);
+              }
+            }
+          }
+        }
+      },
+      tight, {}, true);
   WithMCSCFSpinorMixedFrame(
       method, ref, &trial, occupied, GtoBackend::kLibcint, context,
       [&](auto, auto one, auto two) {
@@ -656,7 +833,6 @@ static void CheckPackedSpinorMixedFrame(ExecutionContext& context) {
         }
         EXPECT_LT(error, 1e-10);
       });
-  constexpr auto o = occupied.size();
   auto storage = AllocateSolverBuffer<T>(allocator, o * n * o * o);
   const NDArray<T, 4> two(storage.Span(), {o, n, o, o});
   FillInto(two, T{7.});
@@ -711,16 +887,75 @@ static void CheckSpinorX2CReference(ExecutionContext& context) {
                               context.MemoryLimit());
   std::array<std::size_t, n> all{};
   std::iota(all.begin(), all.end(), 0UZ);
-  const CASCI full_spinor(method, reference, CASCIOrbitals{all});
-  full_spinor.WithHamiltonian(
-      context,
-      [&](const auto& input) {
-        constexpr std::array columns{5UZ, 10UZ, 8UZ, 2UZ};
-        WithMCSCFSpinorMixedFrame<true>(
-            method, reference, &trial, columns, GtoBackend::kLibcint, context,
-            [&](auto, auto panels) { CheckWMKPanels(panels, input); });
-      },
-      &trial);
+  const auto check_panels = [&](const auto& driver, const auto& result,
+                                const auto& orbitals) {
+    const CASCI full_spinor(driver, result, CASCIOrbitals{all});
+    full_spinor.WithHamiltonian(
+        context,
+        [&](const auto& input) {
+          constexpr std::array columns{5UZ, 10UZ, 8UZ, 2UZ};
+          WithMCSCFSpinorMixedFrame<true>(
+              driver, result, &orbitals, columns, GtoBackend::kLibcint, context,
+              [&](auto, auto panels) { CheckWMKPanels(panels, input); });
+          if (result.Molecule().View().coulomb) {
+            constexpr std::array prefix{0UZ, 1UZ, 2UZ, 3UZ};
+            WithMCSCFSpinorMixedFrame<true>(
+                driver, result, &orbitals, prefix, GtoBackend::kLibcint,
+                context,
+                [&](auto, auto panels) { CheckWMKPanels(panels, input); });
+            WithMCSCFSpinorMixedFrame(
+                driver, result, &orbitals, columns, GtoBackend::kLibcint,
+                context,
+                [&](auto, auto h, auto g) {
+                  constexpr auto o = columns.size();
+                  std::array<T, o * n> one{};
+                  std::array<T, o * n * o * o> two{};
+                  const NDArray<T, 2> a(one, {o, n});
+                  const NDArray<T, 4> b(two, {o, n, o, o});
+                  CopyInto(h, a);
+                  CopyInto(g, b);
+                  context.Sum(a.Storage());
+                  context.Sum(b.Storage());
+                  for (auto i = 0UZ; i < o; ++i) {
+                    for (auto q = 0UZ; q < n; ++q) {
+                      EXPECT_NEAR(std::abs(a.At({i, q}) -
+                                           input.one_body.At({columns[i], q})),
+                                  0., 1e-10);
+                      for (auto j = 0UZ; j < o; ++j) {
+                        for (auto k = 0UZ; k < o; ++k) {
+                          EXPECT_NEAR(std::abs(b.At({i, q, j, k}) -
+                                               input.chemists.At({columns[i], q,
+                                                                  columns[j],
+                                                                  columns[k]})),
+                                      0., 1e-10);
+                        }
+                      }
+                    }
+                  }
+                },
+                context.MemoryLimit(), {}, false, MCSCFMixedScope::kAdditive);
+          }
+        },
+        &orbitals);
+  };
+  check_panels(method, reference, trial);
+  {
+    DF df(molecule);
+    df.BuildCD(1e-11, DFSpace::kSpinor, GtoBackend::kLibcint);
+    X2CHF fitted(df.Molecule());
+    fitted.WithBackend(GtoBackend::kLibcint)
+        .WithInitialGuess(InitialGuessKind::kCore);
+    const auto driver = Method<decltype(hamiltonian), GhfWaveFunction>::Bind(
+        hamiltonian, fitted);
+    const auto result = driver.Run(context);
+    ASSERT_TRUE(result.Report().converged);
+    const CASCI ci(driver, result, CASCIOrbitals{active, core});
+    EXPECT_NEAR(CheckCASCI(ci, context, df.Molecule().GetAllocator()), expected,
+                1e-8);
+    const CITrialOrbitals rotated(result, rotation.AsConst(),
+                                  context.MemoryLimit());
+    check_panels(driver, result, rotated);
+  }
   casci.WithHamiltonian(context, [&](const auto& initial) {
     casci.WithHamiltonian(
         context,
@@ -793,6 +1028,32 @@ static void CheckSpinorX2CReference(ExecutionContext& context) {
   const MCSCF mc(method, reference, MCSCFOrbitals{optimized, core},
                  MCSCFSTP<>{});
   constexpr auto targets = States(0);
+  {
+    std::array<OrbitalPartitionRole, n> roles{};
+    roles.fill(OrbitalPartitionRole::kExternal);
+    for (auto i : core) {
+      roles[i] = OrbitalPartitionRole::kInactive;
+    }
+    for (auto i : optimized) {
+      roles[i] = OrbitalPartitionRole::kActive;
+    }
+    const PreparedOrbitals<T> prepared(
+        reference, rotation.AsConst(), reference.Occupations(), roles,
+        std::array<double, n>{},
+        {.active_orbitals = optimized.size(), .active_electrons = 3}, {},
+        molecule.MaxMemoryBytes());
+    const auto bound = mc.WithInitialOrbitals(prepared);
+    MCSCFOptions fixed{.max_cycles = 1,
+                       .integrals = GtoBackend::kLibcint,
+                       .fixed_projector_electrons = core.size() + 3};
+    const auto charged =
+        bound.Run(context, targets, MCSCFAlgorithm::kWMK, fixed);
+    EXPECT_EQ(charged.active_electrons, 3UZ);
+    EXPECT_TRUE(std::isfinite(charged.energy));
+    fixed.fixed_projector_electrons = core.size() + 2;
+    EXPECT_THROW(bound.Run(context, targets, MCSCFAlgorithm::kWMK, fixed),
+                 ArrayError);
+  }
   const MCSCFOptions controls{.max_cycles = 80,
                               .integrals = GtoBackend::kLibcint};
   const auto sci = mc.Run(context, targets, MCSCFAlgorithm::kSuperCI, controls);
@@ -1525,6 +1786,47 @@ static void CheckMCSCFKramersDoublets(ExecutionContext& context) {
     active[2 * j] = first;
     active[2 * j + 1] = first + 1;
   }
+  // Check every stored ket order against the independent full transform,
+  // including the non-contiguous occupied selection and reordered virtuals.
+  {
+    using T = std::complex<double>;
+    const auto c = reference.Coefficients();
+    const auto n = c.shape()[1], o = active.size();
+    const auto layout = MCSCFWMKSpinorPairs::Layout(n, o);
+    BudgetAllocator budget(mol.GetAllocator(), 16UZ << 20);
+    const auto allocator = budget.GetAllocator();
+    auto external = AllocateSolverBuffer<std::size_t>(allocator, n - o);
+    auto next = 0UZ;
+    for (auto i = 0UZ; i < n; ++i) {
+      if (std::ranges::find(active, i) == active.end()) {
+        external.Data()[next++] = i;
+      }
+    }
+    ASSERT_EQ(next, n - o);
+    const auto version = MCSCFMixedVersion(reference, c);
+    const auto transform = [&](std::span<T> data,
+                               const SCFPointGroupStateView* symmetry) {
+      const NDArray<T, 3> same(layout.Bind(data, 1),
+                               {o, o, PairCount(n, PairKind::kSymmetric)});
+      const NDArray<T, 4> mixed(
+          layout.Bind(data, 2),
+          {o, o, 2, PairCount(n - o, PairKind::kSymmetric)});
+      return TryMCSCFSpinorCoulombInto<true>(
+          mol, GtoBackend::kLibcint, version, c, active, 1., {}, {}, {}, budget,
+          context, same, mixed, external.Span(), {}, symmetry);
+    };
+    auto full = AllocateSolverBuffer<T>(allocator, layout.elements);
+    auto folded = AllocateSolverBuffer<T>(allocator, layout.elements);
+    ASSERT_TRUE(transform(full.Span(), nullptr));
+    ASSERT_TRUE(transform(folded.Span(), &state));
+    for (auto block : {1UZ, 2UZ}) {
+      const auto expected = layout.Bind(full.Span(), block);
+      const auto actual = layout.Bind(folded.Span(), block);
+      for (auto i = 0UZ; i < expected.size(); ++i) {
+        ASSERT_NEAR(std::abs(actual[i] - expected[i]), 0., 1e-11);
+      }
+    }
+  }
   const MCSCF mc(method, reference, MCSCFOrbitals{active},
                  MCSCFSTP<Group, RequireTimeReversal>{});
   const auto result = mc.Run(
@@ -1962,6 +2264,176 @@ static void CheckMCSCFSameIrrepKramers(ExecutionContext& context) {
 #endif
 }
 
+static void CheckFittedDiracPanels(const Mole& mol, ExecutionContext& context) {
+  using T = std::complex<double>;
+  constexpr DiracOptions dc{};
+  constexpr auto backend = GtoBackend::kLibcint;
+  DF df(mol);
+  df.Build("def2-universal-jkfit", DFSpace::kRkb);
+  const auto& fitted = df.Molecule();
+  const auto h = MakeDiracElectronicHamiltonian<dc>();
+  DHF<dc> dhf(fitted);
+  dhf.WithBackend(backend).WithInitialGuess(InitialGuessKind::kCore);
+  const auto hf = Method<decltype(h), GhfWaveFunction>::Bind(h, dhf);
+  const auto ref = hf.Run(context);
+  ASSERT_TRUE(ref.Report().converged);
+  ASSERT_EQ(ref.Report().rank, 24UZ);
+  std::array<std::size_t, 12> electronic{};
+  RkbSCFOrbitals::ElectronicColumnsInto(ref.Energies(), dc.light_speed,
+                                        electronic);
+  ASSERT_GT(electronic.front(), 0UZ);
+  const std::array ids{electronic[3], electronic[0], electronic[6],
+                       electronic[1], 0UZ};
+  const auto occupied = std::span(ids).first<2>();
+  // Independently stream the LL/SS quartets, including a negative-energy ket.
+  std::array<T, 24 * 5> coefficients{};
+  std::array<T, 5 * 5 * 5 * 5> values{};
+  const NDArray<T, 2> c(coefficients, {24, 5});
+  const NDArray<T, 4> eri(values, {5, 5, 5, 5});
+  for (auto i = 0UZ; i < 24; ++i) {
+    for (auto p = 0UZ; p < ids.size(); ++p) {
+      c.At({i, p}) = ref.Coefficients().At({i, ids[p]});
+    }
+  }
+  auto local = context.Local();
+  GtoRequest request(backend, GtoOperator::kCoulomb, AoRepresentation::kSpinor);
+  request.schwarz_cutoff = 0.;
+  request.memory_mode = GtoMemoryMode::kAllowExternal;
+  const RkbJKPlan plan(fitted.View(), request, JKAlgorithm::kDirect, dc,
+                       mol.GetAllocator(), local, mol.MaxMemoryBytes());
+  SpinorMOIntegralWorkspace workspace(plan, ids.size(), 1, mol.GetAllocator());
+  workspace.Into(ref.Frame(), c.AsConst(), eri);
+  local.Close();
+  WithMCSCFSpinorMixedFrame<true>(
+      hf, ref, nullptr, occupied, backend, context, [&](auto, auto panels) {
+        EXPECT_FALSE(panels.IsElectronic(ids.back()));
+        // Compare the compact electronic rows to the full chart polynomial,
+        // including virtual shifts, occupied shifts and zero negative rows.
+        std::array<T, 24 * 24> delta{};
+        constexpr std::array offsets{0UZ, 2UZ, 4UZ};
+        const std::array rows{ids[1], ids[2], ids[0], ids[3]};
+        const NDArray<T, 2> shift(delta, {24, 24});
+        for (auto i = 0UZ; i < rows.size(); ++i) {
+          shift.At({rows[i], occupied[i / 2]}) =
+              std::polar(.11, .4 * as<double>(i));
+        }
+        const MCSCFWMKShift<T> trial{shift.AsConst(), occupied, offsets, rows};
+        const auto check = [&]<MCSCFWMKTransform mode>() {
+          std::array<T, 2 * 24 * 2 * 2> actual{}, expected{};
+          const std::array shape{2UZ, 24UZ, 2UZ, 2UZ};
+          MCSCFWMKPolynomialInto<mode>(
+              panels, trial, [&](auto p) { return panels.ERI(p); },
+              NDArray<T, 4>(expected, shape));
+          std::ranges::fill(actual, T{1});
+          MCSCFWMKMixedERIInto<mode>(panels, trial,
+                                     NDArray<T, 4>(actual, shape));
+          EXPECT_EQ(actual, expected);
+        };
+        check.template operator()<MCSCFWMKTransform::kGradient>();
+        check.template operator()<MCSCFWMKTransform::kHessian>();
+
+        std::array<double, 24> tags{};
+        std::array<std::uint8_t, 24> allowed{};
+        for (auto p = 0UZ; p < 4; ++p) {
+          tags[ids[p]] = p < 2 ? 1. : 0.;
+          allowed[ids[p]] = 1;
+        }
+        const auto alloc = mol.GetAllocator();
+        const SCFOrbitalChart chart({tags, {1, 24}}, alloc, allowed);
+        ASSERT_EQ(chart.Coordinates(), 4UZ);
+        MCSCFWMKModel<false, T, SCFOrbitalChart> model(chart, panels, occupied,
+                                                       alloc, &context);
+        std::array<T, 4> step{}, one{}, grad{}, action{};
+        std::array<T, 16> two{};
+        for (auto i = 0UZ; i < 4; ++i) {
+          step[i] = std::polar(.08, .4 * as<double>(i));
+        }
+        const NDArray<const T, 1> x(step, {4});
+        const auto evaluate = [&](bool split = false) {
+          const NDArray<T, 2> h1(one, {2, 2});
+          const NDArray<T, 4> h2(two, {2, 2, 2, 2});
+          model.Active(x, .5, h1, h2, split);
+          if (split) {
+            context.Sum(h1.Storage());
+            context.Sum(h2.Storage());
+          }
+          model.Gradient(x, h1.AsConst(), h2.AsConst(), {grad, {4}});
+          if (split) {
+            context.Sum(std::span<T>(grad));
+          }
+          model.Freeze(h1.AsConst(), h2.AsConst());
+          model.Hessian(x, h1.AsConst(), h2.AsConst(), {action, {4}});
+        };
+        evaluate();
+        const auto ref_one = one, ref_grad = grad, ref_action = action;
+        const auto ref_two = two;
+        // Synthetic alternating density and a perturbed, nonalternating
+        // control. Compare the cached response with the polynomial action.
+        const auto response = [&](T diagonal) {
+          std::array<T, 16> gamma{};
+          gamma[0] = diagonal;
+          gamma[5] = gamma[10] = T{.375};
+          gamma[6] = gamma[9] = T{-.375};
+          const NDArray<const T, 2> d1(ref_one, {2, 2});
+          const NDArray<const T, 4> d2(gamma, {2, 2, 2, 2});
+          std::array<T, 4> y{};
+          model.Freeze(d1, d2);
+          model.Hessian(x, d1, d2, {y, {4}}, &context);
+          return y;
+        };
+        const auto alternating = response(T{}), general = response(T{.2});
+        ASSERT_TRUE(model.TryPrepareActivePairs(alloc, mol.MaxMemoryBytes()));
+        EXPECT_EQ(model.CanSplitActive(), context.Size() > 1);
+        // Four permitted rotations, 24 possible electronic/occupied entries.
+        // The projected maps fit in 1 KiB even on one rank, dense maps do not.
+        EXPECT_FALSE(model.TryPrepareMixedGemm(alloc, 1));
+        ASSERT_TRUE(model.TryPrepareMixedGemm(alloc, 1024));
+        const auto compact = response(T{}), full = response(T{.2});
+        for (auto i = 0UZ; i < action.size(); ++i) {
+          EXPECT_LT(std::abs(compact[i] - alternating[i]), 1e-11);
+          EXPECT_LT(std::abs(full[i] - general[i]), 1e-11);
+        }
+        evaluate(context.Size() > 1);
+        for (auto i = 0UZ; i < 4; ++i) {
+          EXPECT_LT(std::abs(one[i] - ref_one[i]), 1e-11);
+          EXPECT_LT(std::abs(grad[i] - ref_grad[i]), 1e-11);
+          EXPECT_LT(std::abs(action[i] - ref_action[i]), 1e-11);
+        }
+        for (auto i = 0UZ; i < 16; ++i) {
+          EXPECT_LT(std::abs(two[i] - ref_two[i]), 1e-11);
+        }
+        // Zero rotation preserves the nonmonotone occupied columns.
+        step.fill(T{});
+        EXPECT_DOUBLE_EQ(model.ActiveExactOccupied(x, .5, {one, {2, 2}},
+                                                   {two, {2, 2, 2, 2}}),
+                         .5);
+        for (auto i = 0UZ; i < two.size(); ++i) {
+          EXPECT_LT(
+              std::abs(two[i] - eri.At({i / 8, i / 4 % 2, i / 2 % 2, i % 2})),
+              1e-10);
+        }
+        for (auto p = 0UZ; p < 4; ++p) {
+          for (auto q = 0UZ; q < 4; ++q) {
+            for (const auto& indices :
+                 {std::array{p, q, 0UZ, 1UZ}, std::array{p, 0UZ, q, 1UZ},
+                  std::array{p, 0UZ, 1UZ, q}}) {
+              const auto [a, b, r, s] = indices;
+              EXPECT_LT(std::abs(panels.ERI({ids[a], ids[b], ids[r], ids[s]}) -
+                                 eri.At({a, b, r, s})),
+                        1e-10);
+            }
+          }
+        }
+      });
+  WithMCSCFSpinorMixedFrame(
+      hf, ref, nullptr, occupied, backend, context, [&](auto, auto, auto g) {
+        for (auto q = 0UZ; q < ids.size(); ++q) {
+          EXPECT_LT(std::abs(g.At({0, ids[q], 1, 0}) - eri.At({0, q, 1, 0})),
+                    1e-10);
+        }
+      });
+}
+
 static void CheckDiracSinglesFock(ExecutionContext& context) {
   using T = std::complex<double>;
   const auto mol = Mole::Create()
@@ -1970,6 +2442,7 @@ static void CheckDiracSinglesFock(ExecutionContext& context) {
                        .Basis("sto-3g")
                        .MaxMemory(128)
                        .Build();
+  CheckFittedDiracPanels(mol, context);
   constexpr DiracOptions physical{.interaction = DiracInteraction::kBreit};
   const auto h = MakeDiracElectronicHamiltonian<physical>();
   DHF<physical> dhf(mol);
@@ -2074,6 +2547,69 @@ static void CheckWMKDistributedHessian(ExecutionContext& context) {
     }
     for (auto value : storage) {
       EXPECT_NEAR(value, target, 1e-9);
+    }
+  }
+  // A real-linear Hessian has a different diagonal for each quadrature.
+  using T = std::complex<double>;
+  constexpr auto m = n / 2 + 1;
+  const SCFCoordinateSpace<T, SCFOrbitalChart> spinor(m);
+  std::array<T, m> values{};
+  std::array<double, 2 * m> curvatures{};
+  const auto action = [](T z) { return T{2. * z.real(), 9. * z.imag()}; };
+  constexpr T optimum{target, -2. * target};
+  const auto quadratic = [&](auto x,
+                             auto gradient) -> std::optional<MCSCFWMKPoint> {
+    double energy = 0.;
+    for (auto i = 0UZ; i < m; ++i) {
+      const auto delta = x.At({i}) - optimum;
+      gradient.At({i}) = action(delta);
+      energy += .5 * std::real(std::conj(delta) * gradient.At({i}));
+    }
+    return MCSCFWMKPoint{energy, 0.};
+  };
+  const auto image = [&](auto x, auto y) {
+    for (auto i = 0UZ; i < m; ++i) {
+      y.At({i}) = action(x.At({i}));
+    }
+  };
+  MCSCFWMKMicroInto<false>(
+      spinor, quadratic, image, [](bool) {}, NDArray<T, 1>(values, {m}), .01,
+      1e-10, 8, SystemAllocator(), kMaxAllocation, context, false, false,
+      std::numeric_limits<double>::infinity(), nullptr, curvatures);
+  for (auto i = 0UZ; i < m; ++i) {
+    EXPECT_EQ(curvatures[i], 2.);
+    EXPECT_EQ(curvatures[m + i], 9.);
+    EXPECT_LT(std::abs(values[i] - optimum), 1e-10);
+  }
+
+  // A quartic term can reverse the fitted energy change without changing
+  // the AH at the origin. A missing root must never yield a proposal.
+  for (const bool root_available : {true, false}) {
+    auto commits = 0UZ;
+    const auto fit = [&](auto x, auto g) -> std::optional<MCSCFWMKPoint> {
+      const auto squared = spinor.Dotc(x, x);
+      if (!root_available && squared > 0.) {
+        return std::nullopt;
+      }
+      auto point = quadratic(x, g);
+      const auto scale = squared / std::norm(optimum);
+      point->energy += scale * squared;
+      spinor.Axpy(4. * scale, x, g);
+      return point;
+    };
+    const auto report = MCSCFWMKMicroInto<false>(
+        spinor, fit, image,
+        [&](bool accept) { commits += as<std::size_t>(accept); },
+        NDArray<T, 1>(values, {m}), .01, 1e-10, 8, SystemAllocator(),
+        kMaxAllocation, context, false, false,
+        std::numeric_limits<double>::infinity(), nullptr, curvatures, true, 0.,
+        nullptr, EighDriver::kQr, false, true);
+    EXPECT_EQ(commits, 1UZ);
+    EXPECT_EQ(report.microsteps, 0UZ);
+    EXPECT_EQ(report.reduction > 0., root_available);
+    EXPECT_EQ(std::abs(values[0]) > 0., root_available);
+    if (root_available) {
+      EXPECT_EQ(report.solves, 2UZ);
     }
   }
 }
@@ -2596,6 +3132,30 @@ TEST(MCSCF, SmallSpinorCIChecksDenseRootsAndWorkspace) {
         static_cast<const MCSCFModelRitz<T>*>(nullptr), true, &input)));
     EXPECT_EQ(calls, 3UZ);
   }
+  // Four electrons in eight spinors give 70 determinants, above the
+  // dense cutoff. Orbitals 3 and 4 contribute their lower eigenvalue.
+  auto shifted = one;
+  shifted[3 * n + 4] = coupling;
+  shifted[4 * n + 3] = std::conj(coupling);
+  const auto be = Mole::Create().Atom("Be", 0, 0, 0).Basis("sto-3g").Build();
+  auto dirac = input;
+  dirac.one_body = NDArray<const T, 2>(shifted, {n, n});
+  dirac.electrons = 4;
+  dirac.identity.frame =
+      MakeAOFrame(be.View(), AoRepresentation::kSpinor, AOFrameLayout::kRkb,
+                  DiracOptions{}.SmallScale());
+  dirac.identity.molecule_state = be.View().state_hash;
+  dirac.identity.projection = CIProjection::kDiracNoPair;
+  ++dirac.identity.hamiltonian.revision;
+  EXPECT_TRUE(WithMCSCFSpinorSTP(
+      dirac, 1, CILocalBackend{be, local.MemoryLimit()}, local,
+      [&](auto& prepared, auto, auto values, auto reports, std::size_t) {
+        EXPECT_GT(prepared.CachedLinkBytes(), 0UZ);
+        EXPECT_TRUE(reports.front().verified);
+        EXPECT_NEAR(values.front(),
+                    core - 3. + .4 - std::hypot(.8, std::abs(coupling)), 1e-11);
+      },
+      0));
   local.Close();
 }
 
@@ -2863,6 +3423,50 @@ TEST(MCSCF, WMKMixedRowsMatchPolynomial) {
   CheckWMKMixedRows<double>();
   CheckWMKMixedRows<double, true>();
   CheckWMKMixedRows<std::complex<double>>();
+}
+
+TEST(MCSCF, KramersWMKCurvatureIncludesPartnerResponse) {
+  using T = std::complex<double>;
+  using Group = DoublePointGroupTable<PointGroup::kC2v>;
+  using Chart = SCFMultipletOrbitalChart<Group, RequireTimeReversal>;
+  constexpr auto n = 6UZ, o = 4UZ, a = 2UZ;
+  constexpr std::array occupied{2UZ, 3UZ, 0UZ, 1UZ};
+  constexpr std::array index{2UZ, 3UZ, 0UZ, 1UZ, 4UZ, 5UZ};
+  constexpr std::array tags{1., 1., 2., 2., 0., 0.};
+  std::array<SymmetryBasisLabel, n> labels{};
+  for (auto i = 0UZ; i < n; ++i) {
+    labels[i] = {Group::kConvention, i / 2, Group::kBaseOrder,
+                 as<std::uint16_t>(i % 2)};
+  }
+  const auto allocator = SystemAllocator();
+  const auto chart = Chart::FromPartitions({tags, {1, n}}, labels, allocator,
+                                           {}, kMaxAllocation);
+  ASSERT_EQ(chart.Coordinates(), 3UZ);
+  std::array<T, n * n> one{};
+  std::array<T, n * n * o * o> eri{};
+  for (auto i = 0UZ; i < eri.size(); ++i) {
+    eri[i] = std::polar(.2, .17 * as<double>(i));
+  }
+  const MCSCFWMKIntegrals<T> source{{one, {n, n}},
+                                    {eri, {n, n, o, o}},
+                                    {eri, {n, o, n, o}},
+                                    {eri, {n, o, o, n}},
+                                    index,
+                                    o};
+  MCSCFWMKModel<false, T, Chart> model(chart, source, occupied, allocator);
+  std::array<T, a * a> one_rdm{.5, 0., 0., .5};
+  std::array<T, a * a * a * a> two_rdm{};
+  const NDArray<const T, 2> d1(one_rdm, {a, a});
+  const NDArray<const T, 4> d2(two_rdm, {a, a, a, a});
+  model.Freeze(d1, d2);
+  std::array<T, 3> unit{}, image{};
+  for (auto i = 0UZ; i < unit.size(); ++i) {
+    unit[i] = 1.;
+    model.Hessian({unit, {3}}, d1, d2, {image, {3}});
+    EXPECT_NEAR(model.OriginHessianDiagonal(i, T{1}, d1, d2), image[i].real(),
+                1e-12);
+    unit[i] = 0.;
+  }
 }
 
 TEST(MCSCF, RealWMKOriginDiagonalMatchesFullAction) {

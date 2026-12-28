@@ -8,6 +8,10 @@
 #include <limits>
 #include <span>
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
 #include "utils/cast.hpp"
@@ -156,42 +160,63 @@ inline KramersEigenWorkspaceSize KramersEighWorkspace(
 
 // Validate the full paired representation, including the normally unused half.
 inline void KramersCheckHermitian(NDArray<const std::complex<double>, 2> input,
-                                  double relative_tolerance) {
+                                  double relative_tolerance, int threads = 1) {
+  ArrayRequire(threads > 0, ArrayErrorCode::kThread);
   const auto dimension = input.shape()[0], half = dimension / 2;
   ArrayRequire(input.shape()[1] == dimension && dimension % 2 == 0);
   ArrayRequire(std::isfinite(relative_tolerance) && relative_tolerance >= 0,
                ArrayErrorCode::kNumeric);
+  // A cheap sufficient bound. Near the boundary use the full complex norm.
+  const auto inside = [](std::complex<double> z, double limit) {
+    return std::abs(z.real()) <= .5 * limit && std::abs(z.imag()) <= .5 * limit;
+  };
   double scale = 0;
+  bool valid = true;
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(threads) if (threads > 1 &&            \
+                                                      omp_get_level() == 0) \
+    schedule(static) reduction(&& : valid) reduction(max : scale)
+#endif
   for (std::size_t i = 0; i < dimension; ++i) {
     for (std::size_t j = 0; j < dimension; ++j) {
-      const double magnitude = std::abs(input.At({i, j}));
-      ArrayRequire(std::isfinite(magnitude), ArrayErrorCode::kNumeric);
+      const auto z = input.At({i, j});
+      if (inside(z, scale)) {
+        continue;
+      }
+      const double magnitude = std::abs(z);
+      valid = valid && std::isfinite(magnitude);
       scale = std::max(scale, magnitude);
     }
   }
+  ArrayRequire(valid, ArrayErrorCode::kNumeric);
   // Scale before subtraction to avoid overflow for large finite inputs.
   if (scale > 0) {
     const auto scaled = [&](std::size_t i, std::size_t j) {
       return input.At({i, j}) / scale;
     };
+    const auto within = [&](std::complex<double> z) {
+      return inside(z, relative_tolerance) || std::abs(z) <= relative_tolerance;
+    };
     // Swapping i/j only negates and conjugates the same Hermitian defect.
-    for (std::size_t i = 0; i < dimension; ++i) {
-      for (std::size_t j = 0; j <= i; ++j) {
-        ArrayRequire(std::abs(scaled(i, j) - std::conj(scaled(j, i))) <=
-                         relative_tolerance,
-                     ArrayErrorCode::kNumeric);
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(threads) if (threads > 1 &&            \
+                                                      omp_get_level() == 0) \
+    schedule(static, 8) reduction(&& : valid)
+#endif
+    for (auto i = 0UZ; i < dimension; ++i) {
+      for (auto j = 0UZ; j <= i; ++j) {
+        valid = valid && within(scaled(i, j) - std::conj(scaled(j, i)));
+      }
+      if (i < half) {
+        for (auto j = 0UZ; j < half; ++j) {
+          valid =
+              valid &&
+              within(scaled(i + half, j + half) - std::conj(scaled(i, j))) &&
+              within(scaled(i, j + half) + std::conj(scaled(i + half, j)));
+        }
       }
     }
-    for (std::size_t i = 0; i < half; ++i) {
-      for (std::size_t j = 0; j < half; ++j) {
-        ArrayRequire(
-            std::abs(scaled(i + half, j + half) - std::conj(scaled(i, j))) <=
-                    relative_tolerance &&
-                std::abs(scaled(i, j + half) +
-                         std::conj(scaled(i + half, j))) <= relative_tolerance,
-            ArrayErrorCode::kNumeric);
-      }
-    }
+    ArrayRequire(valid, ArrayErrorCode::kNumeric);
   }
 }
 
@@ -206,7 +231,8 @@ inline int KramersEighInto(
     NDArray<std::complex<double>, 2> vectors,
     LapackWorkspace<std::complex<double>> workspace,
     std::size_t byte_limit = kMaxAllocation,
-    double relative_tolerance = 512 * std::numeric_limits<double>::epsilon()) {
+    double relative_tolerance = 512 * std::numeric_limits<double>::epsilon(),
+    int threads = 1) {
   ArrayRequire(!vectors.IsConjugated(), ArrayErrorCode::kLayout);
   const auto dimension = input.shape()[0], half = dimension / 2;
   ArrayRequire(input.shape()[1] == dimension && values.Size() == half &&
@@ -218,14 +244,21 @@ inline int KramersEighInto(
   ArrayCheckOutput(values, input, vectors);
   ArrayCheckOutput(vectors, input);
   ArrayLapackSpace(workspace, needed.controlled, input, values, vectors);
-  KramersCheckHermitian(input, relative_tolerance);
+  KramersCheckHermitian(input, relative_tolerance, threads);
   if (!dimension) {
     return 0;
   }
 #ifdef AUTOQC_USE_ZQUATEV
   const auto packed = ArrayColumnMatrix(workspace.scalar, dimension, dimension);
-  ArrayPackFinite(input, packed);
-  BlasThreadScope scope(1);
+  // KramersCheckHermitian already validated both halves for finiteness.
+  using Complex = std::complex<double>;
+  ArrayCopyWithThreads(input, packed, Complex{1}, Complex{}, threads);
+#ifdef _OPENMP
+  if (omp_get_level() != 0) {
+    threads = 1;
+  }
+#endif
+  BlasThreadScope scope(threads);
   const int info =
       AutoqcZquatev(as<int>(dimension), packed.data(), workspace.real.data());
   if (info) {
@@ -238,7 +271,7 @@ inline int KramersEighInto(
     ArrayRequire(std::isfinite(value.real()) && std::isfinite(value.imag()),
                  ArrayErrorCode::kNumeric);
   }
-  CopyInto(packed, vectors);
+  ArrayCopyWithThreads(packed, vectors, Complex{1}, Complex{}, threads);
   CopyInto(NDArray<const double, 1>(workspace.real.first(half), {half}),
            values);
   return 0;

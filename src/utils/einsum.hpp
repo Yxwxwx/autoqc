@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <complex>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -474,6 +475,19 @@ class EinsumPlan {
     ExecuteValidated(inputs, output, workspace, backend, alpha, beta);
   }
 
+  // Keep real weights real when permuting complex tensors.
+  template <std::size_t r, std::floating_point Scale>
+    requires std::same_as<T, std::complex<Scale>>
+  void Execute(std::span<const Input> inputs, NDArray<T, r> output,
+               std::span<T> workspace, Scale alpha, Scale beta) const {
+    if (root_ >= inputs_) {
+      Execute(inputs, output, workspace, T{alpha}, T{beta});
+      return;
+    }
+    ValidateExecution(inputs, output, workspace, alpha);
+    CopyRoot(inputs, output, workspace, alpha, beta);
+  }
+
   // Validate one fixed binding before executing a sequence of contractions.
   // next() populates the numeric payload, then returns true, or ends the
   // sequence with false. It keeps descriptors, thread team and BLAS state
@@ -601,13 +615,20 @@ class EinsumPlan {
           const T* pa = a + Offset(node, 0, node.batch_end, batch, false);
           const T* pb = b + Offset(node, 0, node.batch_end, batch, true);
           auto la = node.la, lb = node.lb;
+          const bool same = node.shared_pack && pa == pb;
           if (!la.leading) {
             Pack(node, pa, scratch, false, nodes_[node.a].conjugated,
                  pack_threads);
             pa = scratch;
             la = {BlasOperation::kNone, node.k};
           }
-          if (!lb.leading) {
+          if (same) {
+            pb = pa;
+            lb = {nodes_[node.a].conjugated != nodes_[node.b].conjugated
+                      ? BlasOperation::kAdjoint
+                      : BlasOperation::kTranspose,
+                  node.k};
+          } else if (!lb.leading) {
             T* packed = scratch + (node.la.leading ? 0 : node.m * node.k);
             Pack(node, pb, packed, true, nodes_[node.b].conjugated,
                  pack_threads);
@@ -662,9 +683,14 @@ class EinsumPlan {
 #endif
       execute_kernel([](auto... args) { return BlasGemm(args...); });
     }
-    if (direct) {
-      return;
+    if (!direct) {
+      CopyRoot(inputs, output, workspace, alpha, beta);
     }
+  }
+
+  template <std::size_t r, class Scale>
+  void CopyRoot(std::span<const Input> inputs, NDArray<T, r> output,
+                std::span<T> workspace, Scale alpha, Scale beta) const {
     const auto& root = nodes_[root_];
     const auto storage =
         root_ < inputs_
@@ -673,26 +699,10 @@ class EinsumPlan {
     const auto origin = root_ < inputs_ ? inputs[root_].Origin() : 0;
     const Input source(storage, output_shape_, output_strides_, origin,
                        root.conjugated);
-#ifdef _OPENMP
-    const int threads = execution_.threading == EinsumThreading::kSerial
-                            ? 1
-                            : execution_.max_threads;
-    if (threads > 1 && omp_get_level() == 0 &&
-        output.Size() >= 262144 / sizeof(T)) {
-      const auto run = source.IsContiguous() && output.IsContiguous()
-                           ? std::size_t{1}
-                           : output.shape().back();
-      const auto rows = output.Size() / run;
-      const auto chunk = rows / threads + (rows % threads != 0);
-#pragma omp parallel for num_threads(threads) schedule(static)
-      for (std::size_t i = 0; i < rows; i += chunk) {
-        ArrayCopyRange(source, output, alpha, beta, i * run,
-                       std::min(rows, i + chunk) * run);
-      }
-      return;
-    }
-#endif
-    CopyInto(source, output, alpha, beta);
+    ArrayCopyWithThreads(source, output, alpha, beta,
+                         execution_.threading == EinsumThreading::kSerial
+                             ? 1
+                             : execution_.max_threads);
   }
 
   EinsumPlan(Allocator allocator, std::span<const Input> inputs,
@@ -789,6 +799,7 @@ class EinsumPlan {
     MatrixLayout la{}, lb{};
     std::size_t packing = 0;
     EinsumSchedule schedule{};
+    bool shared_pack = false;
     bool conjugated = false;
   };
   static constexpr bool Has(std::span<const int> labels, int label) {
@@ -1489,6 +1500,19 @@ class EinsumPlan {
     }
     Dense(node);
     const auto pack_a = node.la.leading ? 0 : ArrayMultiply(node.m, node.k);
+    // Input pointers can change on rebind. Prove layout equality here and
+    // check addresses per batch, retaining workspace for distinct inputs.
+    if (!node.la.leading && !node.lb.leading &&
+        node.m_end - node.batch_end == node.n_end - node.m_end) {
+      node.shared_pack = true;
+      for (auto i = node.batch_end; i < node.m_end; ++i) {
+        const auto& x = node.axes[i];
+        const auto& y = node.axes[node.m_end + i - node.batch_end];
+        node.shared_pack &= x.extent == y.extent && x.a == y.b;
+      }
+      for (auto i = node.n_end; i < node.axes.size(); ++i)
+        node.shared_pack &= node.axes[i].a == node.axes[i].b;
+    }
     const auto pack_b = node.lb.leading ? 0 : ArrayMultiply(node.n, node.k);
     node.packing = ArraySizeAdd(pack_a, pack_b);
     packing_ = std::max(packing_, node.packing);

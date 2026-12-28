@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <complex>
 #include <cstddef>
 #include <limits>
 #include <new>
@@ -129,6 +130,16 @@ constexpr bool CintOptimizerSupported(GtoOperator op) {
          op == GtoOperator::kCoulombSSSS ||
          op == GtoOperator::kScalarCoulombSSLL ||
          op == GtoOperator::kScalarCoulombSSSS;
+}
+
+// Both three-center SS kernels order their real coefficients as
+// (i sigma_x, i sigma_y, i sigma_z, I). The alpha row determines the beta row.
+inline std::complex<double> GtoPauliAlpha(const double* values,
+                                          std::size_t stride, bool beta) {
+  if (beta) {
+    return {values[stride], values[0]};
+  }
+  return {values[3 * stride], values[2 * stride]};
 }
 
 constexpr bool GtoPauli(const GtoRequest& request) {

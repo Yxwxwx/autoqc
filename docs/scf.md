@@ -876,12 +876,34 @@ allocator, context, byte_limit, consume)` 在作用域内准备并收敛原子�
 成功、未收敛和回调异常都释放临时数据；这个准备入口会分配，与 prepared 数值迭代区别。
 调用方拥有 context，所有原子数值和 metadata 沿显式资源传递。
 
+原子 RKB 的 direct 路径按 `(l,j)` 准备紧凑的径向 `J−K` 映射。输入仅包含有占据的
+径向扇区，输出包含完整正能支所需的空扇区。准备时对输入磁分量求和，输出以一个磁分量
+代表整个简并组。球平均密度在时间反演下偶对称，原子 Gaunt/Breit 的直接电流项相消，
+交换项仍完整保留。受支持的原始基函数直接使用多极展开，复用与指数无关的角因子，
+用共同的高斯径向积分递推得到 Coulomb、Gaunt、Breit 及 spin-free 块。其他基组由
+指定积分后端生成所需壳块，再投影到同一径向映射。资源不足时沿用预算内的通用 direct
+路径。X2CAMF 复用原子自洽所得的完整 Fock，只额外计算同一密度的 spin-free 修正。
+
+原子 RKB 自洽在正交径向块内构造密度和残差，CDIIS 只存放径向块。固定的一电子算子
+单独投影，CDIIS 混合双电子势。原子的 `gradient_tolerance` 检查独立径向残差元素的
+最大绝对值，`density_tolerance` 检查按磁简并度加权的正交径向密度 Frobenius 差。
+固定收敛投影后重新构建物理 Fock，验证能量和完整正能支。算法参考
+[X2CAMF 的球对称原子实现](https://github.com/Warlocat/x2camf)。
+
 ## 非 Kramers 限制的原生 2C HF
 
 `scf/x2chf.hpp` 提供 `X2CHF(mol)`，默认 `Run()` 使用 X2CAMF（Breit）。
 `Run(X2C1e{})` 显式选择一电子模型。它使用原生 spinor AO、单密度通道和
 F=H+J−K，允许奇数电子与非 Kramers 配对的占据，不把 spinor 拆成 α/β 块。
 迭代、JK、响应与结果共享所有权沿用既有 Driver；4C Hamiltonian 被拒绝。
+`SCFOptions::convergence = SCFConvergence::kPySCFSpinor` 可采用 socutils
+`SpinorSCF` 的分子判据。每轮要求 `|ΔE| < energy_tolerance` 且实际 Fock 的
+`2‖Cᵥ† F Cₒ‖F < sqrt(energy_tolerance)`。随后以未混合 Fock 再进行一次
+对角化并重新计算能量与梯度，能量阈值放宽十倍或梯度阈值放宽三倍，满足其中
+之一即可。密度差、轨道正交性和电子数只报告。该模式适用于原生
+2C 单通道整数占据的普通迭代，`SCFReport::gradient_norm` 报告上述轨道梯度。
+`SCFOptions::progress` 可同步读取每次物理 Fock 求值的 `SCFReport`。回调第二个参数
+标记最终复核，集体 SCF 由求解轨道的 rank 调用。
 `RunWithOptimizer`、`RunWithJK`、`WithResponse`、`WithRestart` 的默认模型一致。
 检查点读取当前须显式传入模型：`LoadSCFCheckpoint(mf, path, 4096, X2CAMF{})`。
 显式模型计算后做 Stability/StableOPT 时，也应显式传入相同模型以保持身份一致。
@@ -920,7 +942,11 @@ RKB 项表。默认类型为完整 Breit；不再通过可写 `interaction` 字�
 选择 in-core；`atomic_options` 控制内部原子收敛，默认能量阈值 1e-12、梯度/密度 1e-9。
 `X2CAMF<physical, false>` 在原基组构造；默认第二模板参数为 true，复用
 一电子 X2C 的完整去收缩和回投。
-分子 J/K 仍用原 AO 基组的普通精确 Coulomb 算符。Mole、模型、光速、核模型和
+原子参考保持完整的 RKB 相互作用。球平均 direct 路径在固定 κ 扇区内计算径向积分，
+收缩基先收缩密度一侧，再收缩输出一侧；每个工作线程仅暂存一个输入壳对的
+4×4 分量块（每个收缩函数对 16 个实数）。去收缩基直接使用原始径向函数。
+分子 J/K 在原 AO 基组上使用 Coulomb 算符，可显式选用 RI 或 CD 因子。
+Mole、模型、光速、核模型和
 去收缩选择进入科学身份；atomic_algorithm 是执行策略，不改变身份。
 
 原子 SO2 使用完整正能分支作 picture change；SO4 是 full Coulomb 加所选全部

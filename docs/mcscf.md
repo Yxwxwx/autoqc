@@ -109,6 +109,35 @@ spherical AO pairs and the two spin components of the current complex MO
 coefficients when the packed workspace fits. Each MPI rank transforms a
 disjoint group of output rows. Constrained workspaces use the direct
 spinor quartet transform. Both paths evaluate the same Coulomb operator.
+For a fitted full Dirac–Coulomb Hamiltonian, the mixed transform uses
+the MO pair factors `B_LL + (1/2c)² B_SS` with the frame's light speed.
+WMK selects the electronic columns in their actual order. The gradient
+can also require negative-energy columns. Omitting SSSS or including
+Gaunt or Breit retains the term-by-term transform.
+
+The fitted gradient uses disjoint auxiliary ranges. Each rank transforms
+one occupied-by-all panel and selects the occupied pairs from it. Only the
+normal-ordered active Hamiltonian and generalized Fock need a sum, with
+the classical and one-electron terms on rank zero. The default mixed
+frame remains complete. A caller requesting `MCSCFMixedScope::kAdditive`
+must combine linear contributions before diagonalization or other nonlinear
+operations. WMK instead gives each electronic row one owner. Across nodes
+the two crossed panels reuse any leading occupied columns of the first
+panel and recover the upper triangle with the corresponding conjugation.
+
+In the four-component electronic chart the two contiguous exchange
+panels can be contracted in their native order. A rank owning a ket
+strip uses the same storage with strided views. No second copy of either
+panel is needed. At the identity, a frozen spinor density that is exactly
+antisymmetric in both pairs combines the two conjugated response terms.
+The remaining term contracts strict pairs and restores the opposite sign
+and zero diagonal. General densities keep all three response terms.
+At the identity both the input direction and the sampled rows of the
+tangent follow the chart generators. The four-component response cache
+can keep just these rows and columns, with interleaved ket assignments
+across ranks. It still needs the full gradient for the second differential
+of the chart. Index storage and both response maps share one budget.
+
 It tracks each nondegenerate root by the many-electron overlap from
 `C_old† S C_trial`. For spinors, occupied-block elimination followed by
 the exterior action in the active determinant basis evaluates the overlap
@@ -256,9 +285,10 @@ with an absolute floor of `1e-8`. An invalid orbital trial follows the
 same backtracking path as a failed root match.
 
 The WMK-QN occupied-space phase optimizes inactive–active rotations with
-exact integrals and a fresh active-space solve at each step. For scalar
-orbitals, this phase transforms only the occupied block, which includes
-frozen, inactive and active orbitals. Its external phase uses the
+exact integrals and a fresh active-space solve at each step. Scalar
+orbitals and the two-component Coulomb transform can restrict this phase
+to the occupied block, including frozen, inactive and active orbitals.
+The external phase uses the
 second-order expansion in `T = U - I` on a fixed macro frame.
 Scalar single-state FCI/STP in C1 can start with the joint fit when the
 external generalized Fock skew RMS is at most `0.006 Eh`, corresponding
@@ -266,10 +296,63 @@ to an orbital energy-derivative RMS of `0.012 Eh`. This applies to the first
 macro with up to 32 orbitals, 129–256 rotation coordinates and a limit
 of at least 12 microsteps. A rejected joint trial retries the exact
 occupied-space step.
+Multistate two-component exact CI with ordinary spinor coordinates tries
+the joint fit first above 128 complex rotations when external rotations
+are present. The two-leg integral expansion can predict an energy increase
+even when the first augmented Hessian step predicts a decrease
+`−g·s − s·Hs/2`. In that case the driver discards the fitted CI state and
+tests the direction with exact integrals and a fresh CI solve. This proposal
+does not count as an accepted microstep. A failed root match cannot produce
+the proposal. The exact occupied step remains available if the joint
+trial fails.
+For two or three two-component STP levels in a quaternion double group
+with time reversal, the joint fit starts first above 256 real coordinates
+when external rotations are present. Both rows of a rotation share the
+same HF energy gap in the stationary-step preconditioner. Every proposed
+step still passes the physical CI and root matching checks.
+For a fitted four-component C1 STP ground state with an even electron
+count, WMK also checks the gradient when the energy difference is below
+roundoff. Within ten times the gradient tolerance, a marginal step must
+reach the tolerance or lower the largest gradient component by at least
+20%. Any uphill allowance is capped at both the energy tolerance and
+`128 ε |E|`. The final energy and maximum-gradient tests still apply.
 The default rotation radius is 1.0 for two-component spinors and 1.2
 for scalar and four-component references. Super-CI and Super-CIPT use
 0.15. Set `MCSCFOptions::radius` to override the selected default.
-Real integrals use two panel arrangements and complex spinors use three.
+Real integrals use two panel arrangements. For two-component spin-free
+Coulomb in a spinor MO basis, a compact frame stores
+`(ij|pq)` for one triangle of arbitrary `p,q`. Only pairs of two
+external spinors need the two additional orders `(iv|jw)` and `(iv|wj)`,
+with one triangle of external `v,w` for each. The electrons can be
+exchanged. Reversing both within-pair orders conjugates the integral.
+The occupied list may be reordered and the coefficients may be complex.
+The transform tiles its first MO index to the available memory, shares a
+half transform between the two ket orders, and owns independent AO or MO
+rows per OpenMP worker. MPI ranks publish disjoint contiguous output slabs.
+From 24 spherical AOs, the ranks also share the shell-quartet work that
+builds the real AO pair matrix. Two-component WMK with exact CI can
+retain this matrix across frames when it fits in one eighth of available
+workspace. A failed frame admission releases it before retrying. The
+physical transform puts three occupied indices first and uses pair
+exchange to expose the free ket as a strided view.
+In a verified Kramers frame with adjacent, complete pairs, the compact
+and exchanged transforms share the first-index transform between partners.
+Time reversal flips all four indices and conjugates the value with the
+product of their partner signs. Incomplete selections use the full transform.
+The multistate quaternion STP fit can retain real pair blocks for a macro
+step when the panels satisfy the required row relations and fit the
+workspace. It checks the rotation weights before using real GEMM and
+otherwise contracts the complex panels directly.
+When the occupied quartet fits in the Fock workspace, the packed active
+transform also retains the differentiated panels until the new RDM is
+available. This saves a second contraction for the gradient.
+Dense shifts in a compact frame contract two fixed spectator indices at a
+time with GEMM, with one triangular stream per spectator pair and ket order.
+For `L`, the sum of the three single-leg changes, the active Hamiltonian
+uses `G + L/2` before contracting the fourth change. When the Fock scratch
+can hold the occupied quartet, the gradient reuses these terms as
+`G + L = 2(G + L/2) − G`. Tighter budgets recompute the derivative.
+Small frames can retain the three dense layouts.
 The 4C panels are restricted to the fixed positive-energy projector.
 For scalar frames with at least 24 basis functions, MCSCF can stage the real
 AO pair matrix for one frame and use the packed AO-to-MO transform. The
@@ -313,6 +396,15 @@ six active orbitals and at most 512 determinants per target can use
 one rank each for CI. The other ranks still take part in the parent
 calculation. If an owner runs out of workspace, the driver discards
 the tentative contributions and switches to the full subgroups.
+For multistate WMK with one ordinary spinor STP sector of up to 16 modes,
+two ranks with at least four outer workers each can solve on one owner,
+then share the selected coefficients, root reports and densities. A
+workspace failure clears the owner-local seeds and restores the distributed
+solve. The same protocol applies to single-state C1 WMK with STP when
+targeting the lowest root, up to 512 spatial determinants or 64 ordinary
+two-component determinants. The owner solves the small CI problem while
+the parent ranks retain their orbital and integral work. This placement
+does not change the target roots or occupations.
 
 Across nodes, small scalar FCI/STP fits run on rank zero from the
 replicated mixed panels and accepted CI vectors. This applies to at
@@ -323,12 +415,19 @@ rank zero also handles external fits while the maximum orbital gradient
 exceeds 100 times its tolerance. Ranks share the resulting step, fit
 status, and any diagonal needed for later refits. Larger model fits
 near convergence use the full communicator.
-A two-component C1 lowest-root FCI/STP model fit uses rank zero
+A two-component C1 lowest-root FCI/STP model fit can use rank zero
 on one or multiple nodes when the fit has at most 64 complex rotation
 coordinates and the active space has at most 64 determinants.
-Fixed-CI fits use the full communicator in this spinor case. Across
-nodes, WMK also solves the physical CI problem on rank zero for this
-single-root sector up to 64 determinants. Scalar FCI/STP with up to
+Internal fits with compact spinor panels and at least 12 complex rotation
+coordinates distribute their independent Hessian columns across ranks.
+Fixed-CI fits use the full communicator in this spinor case.
+For the lowest C1 spinor STP root, WMK assigns the CI solve to one
+rank through 64 determinants on a single node and 1024 across nodes.
+Two ranks on one node also use the 1024 limit for fitted four-component
+ground states with even electron counts and 8–16 active spinors.
+This avoids many short Davidson collectives. For 8–16 spinors above
+the dense cutoff, the solver can reuse up to 16 MiB of excitation links
+within its CI budget. Scalar FCI/STP with up to
 four target levels uses the same physical solve across nodes if all
 target sectors satisfy the compact-sector bounds below. On one node
 with two ranks, Super-CI and Super-CIPT also use this path for the
@@ -352,8 +451,10 @@ physical macro iteration and uses the existing acceptance criteria.
 Each model step re-solves the target CI states, computes their weighted
 RDMs and pulls the gradient back through the finite rotation chart.
 Mixed gradient and Hessian contractions traverse contiguous
-integral rows directly for real spatial and unmapped complex spinor
-frames. For real Coulomb panels, the fourth-leg response is the
+integral rows directly for real spatial and complex spinor frames.
+RKB uses the electronic index for every panel access. Shifts must stay
+inside that space and the negative-energy rows of the full chart stay zero.
+For real Coulomb panels, the fourth-leg response is the
 transpose of the third-leg response in the last pair of indices, so
 both can share the same contributions. The spinor path applies the bra
 and opposite-panel conjugations before accumulating each term in polynomial
@@ -372,7 +473,14 @@ occupied column on average, where the dense multiply would do mostly
 zero work.
 Active model transforms reuse the real cross-pair block and apply the
 orbital rotations as successive GEMMs when their intermediate fits the
-same workspace. The scalar lowest-root FCI/STP paths for all three
+same workspace. RKB fits can use these two-leg transforms with up to
+128 electronic columns. The unshifted term uses the compact index of
+each occupied spinor, even when the selected columns are nonconsecutive.
+For dense RKB shifts, the gradient and Hessian reuse the transposed
+panels from the active transform. The second half of the full-chart
+workspace holds one extra electronic leg during the multiply. The map
+back to the full chart is applied only after the Fock contraction.
+The scalar lowest-root FCI/STP paths for all three
 strategies can retain the immutable spherical AO Coulomb matrix for the
 method's lifetime. This applies to 48–64 spherical AOs, at most 16
 occupied orbitals, and a compact scalar CI sector. A scalar sector is
@@ -409,20 +517,51 @@ orbital subspace and reuses fixed-density Hessian products in that phase.
 Native two-component FCI and STP fits use LAPACK divide-and-conquer for
 complete augmented matrices of order 32 or larger when the workspace fits.
 If preparation fails, all ranks retry with QR in the same orbital subspace.
-For larger compact charts, MPI ranks evaluate disjoint entries of the
-initial fixed-density diagonal and combine them in one reduction.
-In bounded scalar C1 lowest-root fits at a fresh model origin, each
-diagonal entry contracts only the two free MO columns of its rotation.
+At the origin of an ordinary orbital chart, each coordinate diagonal
+uses only the two rotated generalized Fock elements and the chart curvature.
+OpenMP workers evaluate independent real and imaginary directions within
+each rank, followed by one MPI reduction when the ranks share the diagonal.
 General trial vectors use the full Hessian action.
+For a real quaternion coordinate, the two disjoint partner rotations
+contribute separate chart curvatures. Each Fock derivative includes
+both rotations, retaining the cross terms. The Hessian action at the
+identity sums both row generators and projects the result back to one
+real coordinate.
 When a complete AH fit uses ordinary complex coordinates, its real and
 imaginary axes are already orthonormal. The fit stores their Hessian images
-and reads the projected matrix directly in that basis.
-On compact ordinary complex spinor charts, the zero-origin Hessian uses
+and reads the projected matrix directly in that basis. Internal fits
+can distribute the independent columns even with occupied-only panels.
+On ordinary complex spinor charts, the zero-origin Hessian uses
 the ordered pair generators and a reverse sweep for the chart curvature.
+The sweep skips the trailing square beyond all occupied columns and
+the smaller endpoint of every rotation. No seed column or rotation can
+contribute within that square, even for a noncontiguous active space.
+For packed C1 single-root fits, a frozen density can contract the three
+shifted integral legs once. The two resulting linear maps act on the
+rotation and its complex conjugate separately. At most 128 spinors and
+8–16 occupied spinors are eligible in the driver. Each rank reserves
+`2 × local_kets × occupied² × spinors` complex values. Each freeze
+rebuilds both maps, including after in-place density changes. When the
+budget fits three more blocks of the same size, the model also keeps the
+three integral legs in local ket order. The active transformation and
+the frozen response share them within one orbital frame. With less memory
+the driver packs the legs on demand or streams the full action.
 Displaced origins keep the general chart differentiation.
-Scalar fits above 128 real coordinates use that diagonal and
-the current AH shift to precondition residual expansion. A dependent
+Matrix-free fits above 128 real coordinates use that diagonal and
+the current AH shift to precondition residual expansion. The real and
+imaginary parts of a complex residual use their own diagonal entries.
+The accepted AH image follows every scaling of the step, including
+backtracking, and can supply the BFGS update without another Hessian
+action. Replacing a history pair recomputes the image from the retained
+history. A dependent
 preconditioned vector retries with the original residual.
+For packed spinors, ranks can partition the free ket of a common trial
+direction and sum the resulting orbital differential before applying the
+chart curvature. For a dense trial with room to retain the gradient terms,
+the same partition produces additive active-space Hamiltonians. One owner
+includes the constant and one-body terms, then all ranks combine the
+active blocks before the CI solve and sum the gradient after it. Rank-local
+coordinate probes remain independent.
 In a compact scalar FCI/STP external fit with 129–256 coordinates and up
 to 32 electronic orbitals, a displacement of at least one quarter of the
 rotation radius after six model steps refreshes the base Hessian at the
@@ -448,6 +587,10 @@ the energy change over the accepted macro. If the gradient already meets
 its tolerance, WMK can try a small downhill orbital rotation and re-solve
 the exact CI problem. The trial must satisfy both convergence thresholds
 and change the orbital rotation before it can count in `iterations`.
+For the large multistate two-component joint fit, this last correction
+divides each gradient component by `max(1, |εp − εq|)` using reference
+orbital energies in hartrees. This limits stiff rotations without reducing
+the entire step to the scale of the highest virtual orbital.
 For compact single-level C1* Kramers exact fits, the final physical check
 allows energy roundoff up to 128 machine epsilons times the total energy
 magnitude, capped by the requested energy tolerance. The physical
@@ -464,6 +607,14 @@ accepted state exceeds 0.55. The remaining orthogonal roots share at
 most the remaining squared norm. Otherwise the model retries with its
 ordinary two guard roots. Physical trial solves retain their usual
 root window.
+
+For density-fitted four-component WMK the same overlap check applies to
+a single even-electron C1 ground state with 8–16 active spinors above
+the dense CI cutoff. The physical solves keep their guard roots. When
+the internal rotations exceed the full real Hessian limit, one initial
+internal microstep anchors the state before the joint fit. A truncated
+fit can use 24 real directions to resolve both quadratures of a spinor
+rotation. If workspace is tight it retries with the usual 12.
 Spatial root homing uses the same exterior overlap on both spin axes
 when the active alpha and beta occupations have the same size. Larger
 single-rank determinant solves factor the closed block once and form the

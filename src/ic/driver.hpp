@@ -8,6 +8,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <memory_resource>
 #include <optional>
 #include <span>
@@ -42,10 +43,29 @@ namespace autoqc {
 // with identical integral/RDM layouts (e.g. across (bra, ket) state pairs).
 template <LapackScalar T, class Data>
 class ICMRProgramRunner {
+  using Workspace = WickContractionWorkspace<T, Data>;
+
  public:
   std::size_t PlanBuilds() const noexcept {
-    return as<std::size_t>(ws_[0].has_value()) +
-           as<std::size_t>(ws_[1].has_value());
+    return as<std::size_t>(ws_[0] != nullptr) +
+           as<std::size_t>(ws_[1] != nullptr);
+  }
+  // For a fixed ket only the transition RDM changes between bras.
+  void PrepareKet(Allocator allocator, std::size_t limit) {
+    if (ws_[0]) {
+      repeat_ = ws_[0]->template PrepareRepeat<[](std::size_t i) {
+        return Data::bindings[i] < 5;
+      }>(allocator, limit, ws_[1].get());
+    }
+  }
+  void Partition(const ExecutionContext& context, double first_work = 0) {
+    ArrayRequire(!PlanBuilds(), ArrayErrorCode::kLayout);
+    rank_ = context.Rank();
+    ranks_ = context.Size();
+    first_work_ = first_work;
+  }
+  auto& KetBatch() {
+    return repeat_;
   }
   template <bool prepare_only = false, class Consume,
             class External = std::nullptr_t>
@@ -95,9 +115,16 @@ class ICMRProgramRunner {
     }
     const std::size_t slot_idx = rdm_adjoint ? 1UZ : 0UZ;
     auto& ws = ws_[slot_idx];
-    if (!ws.has_value()) {
-      const auto val_elems = WickContractionWorkspace<T, Data>::ValueElements(
-          leaves, canonical_outputs, policy.min_pack_intermediate_elems);
+    if (!ws) {
+      typename Workspace::OutputMask mask{};
+      std::span<const bool> outputs;
+      if (ranks_ > 1) {
+        mask = Workspace::PartitionOutputs(leaves, rank_, ranks_, first_work_);
+        outputs = mask;
+      }
+      const auto val_elems =
+          Workspace::ValueElements(leaves, canonical_outputs,
+                                   policy.min_pack_intermediate_elems, outputs);
       if (shared_values_.Size() == 0) {
         shared_values_ = AllocateSolverBuffer<T>(
             allocator, std::max<std::size_t>(1, val_elems));
@@ -105,12 +132,17 @@ class ICMRProgramRunner {
         ArrayRequire(shared_values_.Size() >= val_elems,
                      ArrayErrorCode::kWorkspace);
       }
-      ws.emplace(allocator, leaves, shared_values_.Span().first(val_elems),
-                 workspace_limit, policy, canonical_outputs);
-      const auto need_scr = std::max<std::size_t>(1, ws->WorkspaceElements());
+      // The scalar MRCISD program has thousands of steps. Keeping two
+      // workspaces inline can overflow the 8 MiB stack during preparation.
+      auto prepared = std::allocate_shared<Workspace>(
+          ResourceAllocator<Workspace>(allocator), allocator, leaves,
+          shared_values_.Span().first(val_elems), workspace_limit, policy,
+          canonical_outputs, outputs);
+      const auto need_scr = std::max(1UZ, prepared->WorkspaceElements());
       if (shared_scratch_.Size() < need_scr) {
         shared_scratch_ = AllocateSolverBuffer<T>(allocator, need_scr);
       }
+      ws = std::move(prepared);
     } else if (rdm_epoch != 0) {
       ++amp_epoch_;
       std::array<std::uint64_t, Data::kLeaves> epochs{};
@@ -132,7 +164,7 @@ class ICMRProgramRunner {
     const Timer<> exec_timer;
     auto scratch = shared_scratch_.Span().first(ws->WorkspaceElements());
     if constexpr (std::same_as<std::remove_cvref_t<External>, std::nullptr_t>) {
-      ws->Execute(scratch);
+      ws->Execute(scratch, repeat_);
     } else {
       ws->ExecuteExternal(scratch, std::forward<External>(external));
     }
@@ -143,9 +175,12 @@ class ICMRProgramRunner {
   }
 
  private:
+  int rank_ = 0, ranks_ = 1;
+  double first_work_ = 0.;
+  typename Workspace::Repeat repeat_;
   Buffer<T> shared_values_;
   Buffer<T> shared_scratch_;
-  std::array<std::optional<WickContractionWorkspace<T, Data>>, 2> ws_{};
+  std::array<std::shared_ptr<Workspace>, 2> ws_{};
   std::uint64_t amp_epoch_ = 1;
 };
 
@@ -1290,16 +1325,24 @@ void ICMapClassChannelsImpl(std::size_t cls,
                             const ICSpaceDimensions& dims,
                             ChannelViews& ch_views, ClassArray& cls_arr) {
   const auto ni = dims.n_inactive, na = dims.n_active, ne = dims.n_external;
+  bool dense = false;
+  if constexpr (!kScatter) {
+    dense = std::ranges::all_of(
+        ch_views, [](const auto& v) { return !v || v->IsContiguous(); });
+  }
   auto touch = [&](std::size_t ch, std::size_t lin, std::size_t t,
                    std::size_t mu, double scale) {
+    const auto weight = as<ArrayReal<T>>(scale);
     if constexpr (kScatter) {
-      ch_views[ch][lin] += T(scale) * cls_arr.At({t, mu});
+      ch_views[ch][lin] += weight * cls_arr.At({t, mu});
     } else {
       if (!ch_views[ch].has_value()) {
         return;
       }
       const auto& v = *ch_views[ch];
-      cls_arr.At({t, mu}) += T(scale) * v.Read(v.LinearOffset(lin));
+      ArrayRequire(lin < v.Size(), ArrayErrorCode::kBounds);
+      cls_arr.At({t, mu}) += weight * v.Read(dense ? as<std::ptrdiff_t>(lin)
+                                                   : v.LinearOffset(lin));
     }
   };
 

@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -154,6 +155,44 @@ static void ExecuteICMRProgram(const ICMOIntegrals<T>& ints,
       allocator, std::max<std::size_t>(1, ws.WorkspaceElements()));
   ws.Execute(scratch.Span().first(ws.WorkspaceElements()));
   consume_outputs(ws);
+  // Compare the union of disjoint output DAGs to the same full oracle
+  // checked by the caller, including a second use after rebinding.
+  if constexpr (std::same_as<Data, ICSpinorMRCISDSigmaData> ||
+                std::same_as<Data, ICScalarCASPT2OffDiagData>) {
+    using Workspace = WickContractionWorkspace<T, Data>;
+    typename Workspace::OutputMask covered{};
+    const WickExecutionPolicy policy{};
+    for (int rank = 0; rank < 3; ++rank) {
+      const auto mask = Workspace::PartitionOutputs(leaves, rank, 3);
+      const auto count = Workspace::ValueElements(
+          leaves, {}, policy.min_pack_intermediate_elems, mask);
+      EXPECT_LE(count, val_elems);
+      auto memory = AllocateSolverBuffer<T>(allocator, count);
+      auto part = std::allocate_shared<Workspace>(
+          ResourceAllocator<Workspace>(allocator), allocator, leaves,
+          memory.Span(), workspace_limit, policy,
+          std::span<const typename Workspace::CanonicalSpec>{}, mask);
+      ASSERT_LE(part->WorkspaceElements(), scratch.Size());
+      part->Execute(scratch.Span());
+      part->RebindLeaves(leaves);
+      part->Execute(scratch.Span());
+      for (auto i = 0UZ; i < mask.size(); ++i) {
+        ASSERT_EQ(part->HasOutput(i), mask[i]);
+        if (!mask[i]) {
+          EXPECT_THROW((void)part->Output(i), ArrayError);
+          continue;
+        }
+        EXPECT_FALSE(covered[i]);
+        covered[i] = true;
+        const auto actual = part->Output(i), expected = ws.Output(i);
+        ASSERT_EQ(actual.Size(), expected.Size());
+        for (auto j = 0UZ; j < actual.Size(); ++j)
+          ASSERT_LT(std::abs(actual.data()[j] - expected.data()[j]), 1e-12);
+      }
+    }
+    EXPECT_TRUE(std::ranges::all_of(covered, [](bool x) { return x; }));
+    EXPECT_THROW((void)Workspace::PartitionOutputs(leaves, 2, 2), ArrayError);
+  }
 }
 
 // ============================================================================
@@ -273,6 +312,28 @@ TEST(ICMetric, RankRevealingExtendedRefinementAndNegativeEigenvalueGate) {
             1e-13);
   const std::array<C, 3> rhs_bad{C{1.0, 0.0}, C{0.0, 0.0}, C{-1.0, 0.0}};
   EXPECT_GT(space.NullSpaceRhsNorm(NDArray<const C, 2>(rhs_bad, {3, 1})), 1.0);
+
+  // A complex retained direction and 65 discarded modes exercise a tile tail.
+  constexpr auto n = 72UZ;
+  std::array<C, n * n> metric{};
+  std::array<C, n * 6> sources{};
+  metric[0] = 1.;
+  metric[65] = C{0., -1.};
+  metric[65 * n] = C{0., 1.};
+  for (auto i = 65UZ; i < n; ++i) {
+    metric[i * n + i] = 1.;
+  }
+  const auto tiled = ICMetricSpace<C>::Build(
+      NDArray<const C, 2>(metric, {n, n}), alloc, alloc, opts);
+  ASSERT_EQ(tiled.DroppedDimension(), 65UZ);
+  const NDArray<const C, 2> rhs(sources, {n, 6});
+  sources[5] = 2.;
+  sources[65 * 6 + 5] = C{0., 2.};
+  sources[6 + 5] = .5;
+  double norm = 0.;
+  EXPECT_NEAR(tiled.NullSpaceRhsNorm(rhs, &norm), .5, 1e-12);
+  EXPECT_NEAR(norm, std::sqrt(8.25), 1e-12);
+  EXPECT_NEAR(tiled.NullSpaceRhsNorm(rhs.Conjugate()), norm, 1e-12);
 
   // Negative eigenvalue beyond tolerance MUST throw (hard correctness gate!).
   std::array<double, 4> bad_m{1.0, 0.0, 0.0, -1e-4};

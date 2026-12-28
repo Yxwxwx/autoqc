@@ -15,6 +15,7 @@
 
 #include <gtest/gtest.h>
 
+#include "autoqc/wick_factors.hpp"
 #include "ic/equations.hpp"
 #include "utils/allocator.hpp"
 #include "utils/cast.hpp"
@@ -23,12 +24,138 @@
 #include "utils/symmetry.hpp"
 #include "utils/threading.hpp"
 #include "wick/contraction.hpp"
+#include "wick/graph.hpp"
 #include "wick/multireference.hpp"
+#include "wick/optimize.hpp"
 #include "wick/packed.hpp"
 #include "wick/program.hpp"
 #include "wick/scalar.hpp"
 
 namespace autoqc {
+
+TEST(Wick, IndependentAuxiliaryIndicesAndConjugateFactors) {
+  BudgetAllocator budget(SystemAllocator(), 1UZ << 20);
+  PmrResource arena(budget.GetAllocator());
+  const WickIndex i{0, 1, WickOccupation::kOccupied},
+      j{1, 1, WickOccupation::kOccupied}, aux{0, 2, WickOccupation::kVirtual};
+  const std::array axes{i, j, i, j};
+  WickTerm term(&arena);
+  term.summed_indices = {i, j};
+  term.tensors = {{1, axes, true}, {1, axes}};
+  const auto source =
+      TensorEquation::FromExpression(std::span(&term, 1), {2, {}}, &arena);
+  const std::array rules{WickCoulombRule{1, {3, 4}}};
+  const auto equation = WickFactorizeCoulomb(source, rules, aux, &arena);
+  ASSERT_EQ(equation.Terms().size(), 1UZ);
+  const auto& product = equation.Terms().front();
+  EXPECT_EQ(product.ReductionIndices().size(), 4UZ);
+  EXPECT_EQ(product.Inputs().size(), 4UZ);
+  EXPECT_EQ(
+      std::ranges::count(product.Inputs(), true, &WickTensorUse::conjugates),
+      2);
+  EXPECT_THROW((void)WickFactorizeCoulomb(source, rules, i, &arena),
+               ArrayError);
+  EXPECT_THROW((void)WickFactorizeCoulomb(
+                   source, std::array{rules[0], rules[0]}, aux, &arena),
+               ArrayError);
+}
+
+TEST(Wick, ShareFactoredPermutationsWithOneOverallSign) {
+  BudgetAllocator budget(SystemAllocator(), 1UZ << 20);
+  PmrResource arena(budget.GetAllocator());
+  const auto make = [&](std::uint64_t id, int sign, bool conjugate,
+                        bool transpose_sign) {
+    const WickIndex i{id, 1, WickOccupation::kOccupied},
+        j{id + 1, 1, WickOccupation::kOccupied},
+        k{id + 2, 1, WickOccupation::kOccupied};
+    const std::array ij{i, j}, ik{i, k}, kj{k, j}, jk{j, k};
+    return TensorEquation::Generate({id, ij}, &arena, [&](auto emit) {
+      WickTerm term(&arena);
+      term.coefficient.real = WickRational{sign};
+      term.summed_indices = {k};
+      term.tensors = {{1, ik}, {2, kj, conjugate}};
+      emit(term);
+      if (transpose_sign) {
+        term.coefficient = -term.coefficient;
+      }
+      term.tensors[1].indices = jk;
+      emit(term);
+    });
+  };
+  const auto a = make(11, 1, false, true);
+  const auto b = make(12, -1, false, true);
+  const auto c = make(13, 1, true, true);
+  const auto d = make(14, 1, false, false);
+  const auto program =
+      WickContractionProgram::BuildFactored(std::array{&a, &b, &c, &d}, &arena);
+  const auto root = [&](std::size_t idx) -> const TensorEquationTerm& {
+    return program.Nodes()[program.Outputs()[idx]].Terms().front();
+  };
+  ASSERT_EQ(program.Outputs().size(), 4UZ);
+  EXPECT_EQ(root(0).Inputs()[0].tensor, root(1).Inputs()[0].tensor);
+  EXPECT_EQ(root(0).Coefficient(), -root(1).Coefficient());
+  EXPECT_NE(root(0).Inputs()[0].tensor, root(2).Inputs()[0].tensor);
+  EXPECT_NE(root(0).Inputs()[0].tensor, root(3).Inputs()[0].tensor);
+}
+
+TEST(Wick, GeneratedBilinearComplexFactors) {
+  using C = std::complex<double>;
+  BudgetAllocator budget(SystemAllocator(), 1UZ << 20);
+  const std::array<C, 8> values{C{1, 2}, C{3, -1},  C{2, 0}, C{-1, 3},
+                                C{3, 2}, C{-2, -1}, C{2, 2}, C{1, 0}};
+  const NDArray<const C, 3> b(values, {2, 2, 2});
+  const NDArray<const C, 2> d(std::span(values).first(4), {2, 2});
+  std::array<C, 4> j{}, k{};
+  std::array<C, 8> mo{};
+  std::array<C, 16> eri{}, anti{};
+  const NDArray<C, 2> j_out(j, {2, 2}), k_out(k, {2, 2});
+  const NDArray<C, 3> mo_out(mo, {2, 2, 2});
+  const NDArray<C, 4> g_out(eri, {2, 2, 2, 2}), v_out(anti, {2, 2, 2, 2});
+  const auto run = [&]<class Plan>(const typename Plan::Inputs& inputs,
+                                   const auto& result) {
+    std::array<C, 256> scratch{};
+    const Plan plan(budget.GetAllocator(), inputs, result.AsDynamic(),
+                    sizeof(scratch));
+    const auto before = budget.Stats().allocations;
+    plan.Execute(inputs, result.AsDynamic(), scratch);
+    EXPECT_EQ(budget.Stats().allocations, before);
+  };
+  const auto f = b.AsDynamic(), density = d.AsDynamic();
+  run.template operator()<WickFactorJ<C>>({f, f, density}, j_out);
+  run.template operator()<WickFactorK<C>>({f, f, density}, k_out);
+  run.template operator()<WickFactorERI<C>>({f, f}, g_out);
+  run.template operator()<WickFactorAntisymmetric<C>>({f, f, f, f}, v_out);
+  run.template operator()<WickFactorAO2MO<C>>({f, density, density}, mo_out);
+  const auto g = [&](std::size_t p, std::size_t q, std::size_t r,
+                     std::size_t s) {
+    return b.At({0, p, q}) * b.At({0, r, s}) +
+           b.At({1, p, q}) * b.At({1, r, s});
+  };
+  for (std::size_t p = 0; p < 2; ++p) {
+    for (std::size_t q = 0; q < 2; ++q) {
+      C direct{}, exchange{};
+      std::array<C, 2> transformed{};
+      for (std::size_t r = 0; r < 2; ++r) {
+        for (std::size_t s = 0; s < 2; ++s) {
+          EXPECT_EQ(g_out.At({p, q, r, s}), g(p, q, r, s));
+          EXPECT_EQ(v_out.At({p, q, r, s}), g(p, r, q, s) - g(p, s, q, r));
+          direct += g(p, q, r, s) * d.At({s, r});
+          exchange += g(p, r, s, q) * d.At({r, s});
+          for (std::size_t x = 0; x < 2; ++x) {
+            transformed[x] +=
+                std::conj(d.At({r, p})) * b.At({x, r, s}) * d.At({s, q});
+          }
+        }
+      }
+      EXPECT_EQ(j_out.At({p, q}), direct);
+      EXPECT_EQ(k_out.At({p, q}), exchange);
+      for (std::size_t x = 0; x < 2; ++x) {
+        EXPECT_EQ(mo_out.At({x, p, q}), transformed[x]);
+      }
+    }
+  }
+  EXPECT_EQ(budget.Stats().live_bytes, 0UZ);
+}
 
 TEST(WickPacked, ThreadBudgetSupportsSerialPacking) {
   EXPECT_THROW((void)WickFastBinomial(kMaxAllocation, 2), ArrayError);
@@ -1411,7 +1538,19 @@ TEST(WickTest, W3CanonicalOutputsAndPackedIntermediates) {
                                 .min_pack_intermediate_elems = 1},
             cspecs);
     auto scr_c = AllocateSolverBuffer<C>(alloc, ws_c.WorkspaceElements());
-    ws_c.Execute(scr_c.Span());
+    constexpr auto fixed = [](std::size_t) { return false; };
+    constexpr auto bytes = c2 * c2 * sizeof(C);
+    auto small = ws_c.PrepareRepeat<fixed>(alloc, bytes - 1);
+    EXPECT_FALSE(small);
+    ws_c.Execute(scr_c.Span(), small);
+    auto batch = ws_c.PrepareRepeat<fixed>(alloc, bytes);
+    ASSERT_TRUE(batch);
+    EXPECT_THROW(ws_ref.Execute(scr_ref.Span(), batch), ArrayError);
+    const auto allocations = budget.Stats().allocations;
+    ws_c.Execute(scr_c.Span(), batch);
+    std::ranges::fill(vals_c.Span(), C{});
+    ws_c.Execute(scr_c.Span(), batch);
+    EXPECT_EQ(budget.Stats().allocations, allocations);
     const auto c_out = ws_c.CanonicalOutput(0);
     ASSERT_EQ(c_out.size(), c2 * c2);
 
@@ -1427,6 +1566,11 @@ TEST(WickTest, W3CanonicalOutputsAndPackedIntermediates) {
         }
       }
     }
+    std::ranges::fill(b_buf.Span(), C{});
+    batch.Reset();
+    ws_c.Execute(scr_c.Span(), batch);
+    EXPECT_TRUE(std::ranges::all_of(ws_c.CanonicalOutput(0),
+                                    [](C value) { return value == C{}; }));
   }
 
   EXPECT_EQ(budget.Stats().live_bytes, 0);

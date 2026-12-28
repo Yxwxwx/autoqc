@@ -723,11 +723,12 @@ std::optional<ICReference<T>> CASPT2PrepareModelFock(
 }
 
 template <LapackScalar T>
-CASPT2Result<T> RunCASPT2(
-    const ICMOIntegrals<T>& ints_in, const ICReference<T>& ref_in,
-    const CASPT2Options& options, Allocator allocator,
-    ExecutionContext* context = nullptr,
-    std::optional<NDArray<const T, 2>> external_sa_rdm1 = std::nullopt) {
+CASPT2Result<T> RunCASPT2Frame(
+    ICMOIntegrals<T>&& molecular, const ICMOIntegrals<T>* borrowed,
+    const ICReference<T>& ref_in, const CASPT2Options& options,
+    Allocator allocator, ExecutionContext* context,
+    std::optional<NDArray<const T, 2>> external_sa_rdm1) {
+  const auto& ints_in = borrowed ? *borrowed : molecular;
   const Timer<> timer;
   constexpr bool kSpinor = !std::same_as<T, double>;
   constexpr std::size_t kClasses = ICClassCount<T>();
@@ -737,11 +738,18 @@ CASPT2Result<T> RunCASPT2(
   const auto limit =
       ICCommonCapacity(context, ICIterationLimit(options.execution, context));
   const bool is_ss = options.variant == CASPT2Variant::kSS;
+  const bool use_state_specific_fock =
+      (ref_in.n_states > 1) && (options.variant == CASPT2Variant::kMS) &&
+      (options.contraction == CASPT2Contraction::kSSSR) &&
+      !external_sa_rdm1.has_value();
+
+  // MS-SSSR still needs the unrotated frame for each state.
+  const bool reuse = !borrowed && !use_state_specific_fock;
   CASPT2Result<T> res;
   CollectivePhase(context, [&] {
     ICCheckIterationInputs<T>(ints_in.dims, is_ss ? 1UZ : ref_in.n_states,
                               ICIntegralDemand::kCASPT2, options.execution,
-                              limit);
+                              limit, reuse);
     res.iteration_owner = std::allocate_shared<BudgetAllocator<true>>(
         ResourceAllocator<BudgetAllocator<true>>(allocator), allocator, limit);
   });
@@ -772,14 +780,8 @@ CASPT2Result<T> RunCASPT2(
                  ArrayErrorCode::kLayout);
   }
   const bool do_xms_rotate = n_m > 1 && options.variant == CASPT2Variant::kXMS;
-  const bool use_state_specific_fock =
-      (n_m > 1) && (options.variant == CASPT2Variant::kMS) &&
-      (options.contraction == CASPT2Contraction::kSSSR) &&
-      !external_sa_rdm1.has_value();
-
-  // Build common (SA or SS) Fock for XMS / MS-MR / SS.
   const Timer<> orbital_timer;
-  auto ints = ints_in.Clone(allocator);
+  auto ints = reuse ? std::move(molecular) : ints_in.Clone(allocator);
   const auto state_density =
       n_m == 1 && !external_sa_rdm1 && base_ref.has_immutable_sa_rdm1
           ? base_ref.ComputeRDM(0, 0, 1, allocator, context)
@@ -806,7 +808,8 @@ CASPT2Result<T> RunCASPT2(
         ints, ref, ICIntegralDemand::kCASPT2, options.execution, limit,
         allocator,
         !use_msmr && options.shift_kind == CASPT2ShiftKind::kReal &&
-            options.shift > 0 && !use_state_specific_fock);
+            options.shift > 0 && !use_state_specific_fock,
+        reuse);
   });
   auto prep_flags = options.execution.Preparation<T>(na);
   prep_flags.stream_active_matrices = res.profile.memory.stream_active_matrices;
@@ -940,46 +943,61 @@ CASPT2Result<T> RunCASPT2(
                                          ICScalarCASPT2OffDiagMeta>;
   std::optional<ICMRProgramRunner<T, OffDiagData>> offdiag_runner;
   std::optional<ICIterationChannels<T>> channels;
-  auto prepare_operator = [&](const auto& block_ints, const auto& classes,
-                              std::size_t states, bool local_pairs) {
-    if (options.full_fock && local_pairs &&
-        std::ranges::any_of(classes, [](const auto& block) {
-          return block.r && block.n_tuples;
-        })) {
-      channels.emplace(block_ints, classes, states, allocator);
-      offdiag_runner.emplace();
-    } else {
-      offdiag_runner.reset();
-      channels.reset();
-    }
-  };
   const WickExecutionPolicy wick_policy{
       .einsum = {DefaultThreadLimit(), EinsumThreading::kAuto},
       .operand_cache_bytes = options.execution.operand_cache_bytes};
   auto run_offdiag = [&]<bool prepare_only>(const ICMOIntegrals<T>& ints_loc,
                                             ICTransitionStore<T>& rdm3_pairs) {
-    rdm3_pairs.template ForEach<prepare_only>([&](std::size_t b, std::size_t k,
-                                                  const auto& rdm, bool adjoint,
-                                                  std::uint64_t epoch) {
-      offdiag_runner->template Run<prepare_only>(
-          ints_loc, rdm, channels->Amplitudes(k), allocator,
-          options.workspace_limit,
-          [&](const auto& ws) {
-            channels->template Gather<OffDiagMeta>(b, ws);
-          },
-          adjoint, &res.profile.wick_binding_seconds,
-          &res.profile.wick_action_seconds, wick_policy, epoch, {},
-          options.execution.use_symmetry, rdm3_pairs.HasStateSymmetry(),
-          rdm3_pairs.Sector(ints_loc.symmetry, b, k));
+    rdm3_pairs.template ForEach<prepare_only>(
+        [&](std::size_t b, std::size_t k, const auto& rdm, bool adjoint,
+            std::uint64_t epoch) {
+          offdiag_runner->template Run<prepare_only>(
+              ints_loc, rdm, channels->Amplitudes(k), allocator,
+              options.workspace_limit,
+              [&](const auto& ws) {
+                channels->template Gather<OffDiagMeta>(b, ws);
+              },
+              adjoint, &res.profile.wick_binding_seconds,
+              &res.profile.wick_action_seconds, wick_policy, epoch, {},
+              options.execution.use_symmetry, rdm3_pairs.HasStateSymmetry(),
+              rdm3_pairs.Sector(ints_loc.symmetry, b, k));
+        },
+        offdiag_runner->KetBatch());
+  };
+  const auto prepare_operator = [&](const auto& block_ints, const auto& classes,
+                                    std::size_t states,
+                                    ICTransitionStore<T>& pairs) {
+    const bool action = options.full_fock &&
+                        std::ranges::any_of(classes, [](const auto& block) {
+                          return block.r && block.n_tuples;
+                        });
+    const bool distribute = action && pairs.ShareSingle();
+    CollectivePhase(context, [&] {
+      channels.reset();
+      offdiag_runner.reset();
+      if (action && pairs.HasLocalPairs()) {
+        channels.emplace(block_ints, classes, states, allocator);
+        offdiag_runner.emplace();
+        if (distribute) {
+          offdiag_runner->Partition(*context);
+        }
+        run_offdiag.template operator()<true>(block_ints, pairs);
+      }
     });
   };
+  enum class Image : std::uint8_t { kDiagonal, kFull, kAdditive };
   auto apply_full_fock_orth =
       [&](const ICMOIntegrals<T>& ints_loc, ICTransitionStore<T>& rdm3_pairs,
           std::span<const OrthClassData> oclasses, double e0_shift,
-          std::span<const T> y_in, std::span<T> ay_out, bool include_offdiag) {
+          std::span<const T> y_in, std::span<T> ay_out, Image image) {
         const Timer<> action_timer;
         std::ranges::fill(ay_out, T{});
 
+        // Replicated input, including the zero initial guess on every rank.
+        if (image == Image::kAdditive &&
+            std::ranges::all_of(y_in, [](T v) { return v == T{}; })) {
+          return;
+        }
         // 1. Diagonal-class part: (F_orth + (delta_orb - e0_shift) I) y
         for (std::size_t c = 0; c < kClasses; ++c) {
           const auto& oc = oclasses[c];
@@ -1000,7 +1018,7 @@ CASPT2Result<T> RunCASPT2(
           }
         }
 
-        if (include_offdiag) {
+        if (image != Image::kDiagonal) {
           ++res.profile.operator_applications;
           CollectivePhase(context, [&] {
             if (!rdm3_pairs.HasLocalPairs()) {
@@ -1011,46 +1029,10 @@ CASPT2Result<T> RunCASPT2(
             channels->ProjectAdd(ay_out);
           });
         }
-        if (context && context->Size() > 1) {
+        if (image != Image::kAdditive && context && context->Size() > 1) {
           context->Sum(ay_out);
         }
         res.profile.operator_seconds += action_timer.Elapsed().wall;
-      };
-
-  // Diagonal-block exact inverse preconditioner:
-  //   mode 0 (none/real): (F_orth + (delta_orb - e0 + eta) I)^{-1}
-  //   mode 1 (imaginary): ((F_orth + (delta_orb - e0) I)^2 + sigma^2 I)^{-1}
-  auto apply_diag_precond =
-      [&](std::span<const OrthClassData> oclasses, double e0_shift,
-          bool imag_sq_mode, double shift_val, std::span<const T> r_in,
-          std::span<T> z_out, double& min_den_out, double& min_abs_den_out) {
-        std::ranges::fill(z_out, T{});
-        for (std::size_t c = 0; c < kClasses; ++c) {
-          const auto& oc = oclasses[c];
-          if (oc.r == 0 || oc.n_tuples == 0) {
-            continue;
-          }
-          for (std::size_t t = 0; t < oc.n_tuples; ++t) {
-            const double d_orb = oc.tuples[t].delta_orb - e0_shift;
-            for (std::size_t p = 0; p < oc.r; ++p) {
-              const double d0 = oc.spec.Span()[p] + d_orb;
-              min_den_out = std::min(min_den_out, d0);
-              min_abs_den_out = std::min(min_abs_den_out, std::abs(d0));
-              double eff_den = 0.0;
-              if (imag_sq_mode) {
-                eff_den = d0 * d0 + shift_val * shift_val;
-              } else {
-                eff_den = d0 + shift_val;
-              }
-              ArrayRequire(std::isfinite(eff_den) &&
-                               std::abs(eff_den) >
-                                   options.singular_denominator_tolerance,
-                           ArrayErrorCode::kNumeric);
-              const auto i = oc.offset + t * oc.r + p;
-              z_out[i] = r_in[i] / T(eff_den);
-            }
-          }
-        }
       };
 
   // Solve one column K for given oclasses, b_orth, e0_shift, rdm3_pairs!
@@ -1060,17 +1042,11 @@ CASPT2Result<T> RunCASPT2(
                               std::size_t n_orth, double e0_shift,
                               std::span<const T> b_orth, std::span<T> y_sol,
                               std::span<T> ay_unshifted, std::size_t& iters_acc,
-                              double& max_res_acc, double& min_den_acc,
-                              double& min_abs_den_acc) {
+                              double& max_res_acc, double& min_abs_den_acc) {
     std::ranges::fill(y_sol, T{});
     std::ranges::fill(ay_unshifted, T{});
     if (n_orth == 0) {
       return;
-    }
-
-    auto neg_b = AllocateSolverBuffer<T>(allocator, n_orth);
-    for (std::size_t i = 0; i < n_orth; ++i) {
-      neg_b.Span()[i] = -b_orth[i];
     }
 
     const bool is_imag = (options.shift_kind == CASPT2ShiftKind::kImaginary) &&
@@ -1078,21 +1054,56 @@ CASPT2Result<T> RunCASPT2(
     const double real_shift =
         (options.shift_kind == CASPT2ShiftKind::kReal) ? options.shift : 0.0;
 
+    // Borrow the output for the fixed diagonal until the final verification.
+    const auto prepare_diagonal = [&](std::size_t offset, std::size_t length) {
+      for (const auto& oc : oclasses) {
+        if (!oc.r || !oc.n_tuples) {
+          continue;
+        }
+        const auto stop =
+            std::min(offset + length, oc.offset + oc.n_tuples * oc.r);
+        for (auto i = std::max(offset, oc.offset); i < stop;) {
+          const auto t = (i - oc.offset) / oc.r;
+          const auto first = oc.offset + t * oc.r;
+          const auto delta = oc.tuples[t].delta_orb - e0_shift;
+          const auto end = std::min(first + oc.r, stop);
+          for (; i < end; ++i) {
+            const auto d = oc.spec.Data()[i - first] + delta;
+            min_abs_den_acc = std::min(min_abs_den_acc, std::abs(d));
+            const auto shifted = is_imag ? d * d + options.shift * options.shift
+                                         : d + real_shift;
+            ArrayRequire(
+                std::isfinite(shifted) &&
+                    std::abs(shifted) > options.singular_denominator_tolerance,
+                ArrayErrorCode::kNumeric);
+            ay_unshifted[i] = T(shifted);
+          }
+        }
+      }
+    };
+    const auto divide = [&](std::span<const T> in, std::span<T> out,
+                            std::size_t offset) {
+      for (auto i = 0UZ; i < in.size(); ++i) {
+        out[i] = in[i] / std::real(ay_unshifted[offset + i]);
+      }
+    };
     if (!options.full_fock) {
-      // CASPT2-D: exact single-shot direct solve via intra-class eigensystem!
+      auto neg_b = AllocateSolverBuffer<T>(allocator, n_orth);
+      for (std::size_t i = 0; i < n_orth; ++i) {
+        neg_b.Span()[i] = -b_orth[i];
+      }
+
+      CollectivePhase(context, [&] { prepare_diagonal(0, n_orth); });
       if (is_imag) {
-        // y = -(A_D^2 + sigma^2 I)^{-1} A_D b
         auto ab = AllocateSolverBuffer<T>(allocator, n_orth);
         apply_full_fock_orth(ints_loc, rdm3_pairs, oclasses, e0_shift,
-                             neg_b.Span(), ab.Span(), false);
-        apply_diag_precond(oclasses, e0_shift, true, options.shift, ab.Span(),
-                           y_sol, min_den_acc, min_abs_den_acc);
+                             neg_b.Span(), ab.Span(), Image::kDiagonal);
+        divide(ab.Span(), y_sol, 0);
       } else {
-        apply_diag_precond(oclasses, e0_shift, false, real_shift, neg_b.Span(),
-                           y_sol, min_den_acc, min_abs_den_acc);
+        divide(neg_b.Span(), y_sol, 0);
       }
       apply_full_fock_orth(ints_loc, rdm3_pairs, oclasses, e0_shift, y_sol,
-                           ay_unshifted, false);
+                           ay_unshifted, Image::kDiagonal);
       return;
     }
 
@@ -1102,6 +1113,13 @@ CASPT2Result<T> RunCASPT2(
         context ? ThreadingFor(context->Policy()).blas_threads
                 : (blas.local_thread_override ? DefaultThreadLimit()
                                               : blas.fixed_threads);
+    // The diagonal D is fixed. Solve for z=-D*y so Arnoldi needs only V,
+    // including in the bounded history bank. Physical residuals are unchanged.
+    Buffer<T> image;
+    if (is_imag) {
+      CollectivePhase(
+          context, [&] { image = AllocateSolverBuffer<T>(allocator, n_orth); });
+    }
     const LinearSolverOptions controls{
         .tolerance = {.absolute = 0.0, .relative = options.residual_tolerance},
         .max_iterations = options.max_iterations,
@@ -1111,8 +1129,7 @@ CASPT2Result<T> RunCASPT2(
         .stagnation_cycles = 0,
         .orthogonalization = {},
         .execution = {.max_threads = blas_threads, .blas = blas}};
-    const auto solve = [&](auto&& apply_op, auto&& apply_pre,
-                           std::span<const T> rhs) {
+    const auto solve = [&](auto&& apply_op, std::span<const T> rhs) {
       ICWithSolverSpace<T>(
           context, allocator, n_orth,
           [&](const auto& space, ICDistributedCoordinates<T>* coordinates) {
@@ -1126,7 +1143,14 @@ CASPT2Result<T> RunCASPT2(
             if (space.Norm(b) == 0.0) {
               return;
             }
-            const auto resident = GmresWorkspace(space, controls);
+            Buffer<T> scaled;
+            CollectivePhase(context, [&] {
+              prepare_diagonal(offset, local);
+              scaled = AllocateSolverBuffer<T>(allocator, local);
+            });
+            const auto direction = scaled.Span();
+            const auto resident =
+                GmresWorkspace(space, controls, kMaxAllocation, true);
             res.profile.memory.solver_live_bytes =
                 std::max(res.profile.memory.solver_live_bytes,
                          res.iteration_owner->Stats().live_bytes);
@@ -1140,13 +1164,52 @@ CASPT2Result<T> RunCASPT2(
             ArrayRequire(
                 !disk || options.execution.storage != ICStorage::kInCore,
                 ArrayErrorCode::kWorkspace);
-            const auto plan = disk ? GmresWorkspaceWithVectors(space, controls,
-                                                               4, solver_limit)
-                                   : resident;
+#if defined(AUTOQC_USE_HDF5)
+            std::optional<ICIterationRows<T>> history;
+#endif
+            auto io_bytes = 0UZ;
+            const auto plan = [&] {
+              if (!disk) {
+                return resident;
+              }
+#if defined(AUTOQC_USE_HDF5)
+              const auto minimum =
+                  GmresWorkspaceWithVectors(space, controls, 4, kMaxAllocation);
+              CollectivePhase(context, [&] {
+                ArrayRequire(minimum.Bytes() <= solver_limit,
+                             ArrayErrorCode::kWorkspace);
+                io_bytes = std::min(64UZ << 10, solver_limit - minimum.Bytes());
+                history.emplace(context, allocator,
+                                options.execution.scratch_dir,
+                                ArraySizeAdd(controls.restart, 1),
+                                std::max(1UZ, local), io_bytes);
+              });
+              if (options.execution.storage == ICStorage::kOutOfCore) {
+                return minimum;
+              }
+              // Retain the earliest Arnoldi columns after reserving the I/O
+              // bank. All ranks must spill at the same iteration.
+              const auto available =
+                  std::min(solver_limit, res.iteration_owner->AvailableBytes());
+              const auto free =
+                  available - std::min(available, minimum.Bytes());
+              const auto slots =
+                  std::min(resident.Vectors() - 4,
+                           free / sizeof(T) / std::max(1UZ, local));
+              return GmresWorkspaceWithVectors(
+                  space, controls, 4 + ICCommonCapacity(context, slots),
+                  kMaxAllocation);
+#else
+              throw ArrayError(ArrayErrorCode::kBackend);
+#endif
+            }();
             res.profile.history_workspace_bytes =
-                std::max(res.profile.history_workspace_bytes, plan.Bytes());
+                std::max(res.profile.history_workspace_bytes,
+                         ArraySizeAdd(plan.Bytes(), io_bytes));
             Buffer<std::byte> backing;
             CollectivePhase(context, [&] {
+              ArrayRequire(plan.Bytes() <= solver_limit,
+                           ArrayErrorCode::kWorkspace);
               auto storage = plan.Allocate(allocator);
               ArrayRequire(static_cast<bool>(storage),
                            ArrayErrorCode::kWorkspace);
@@ -1157,46 +1220,45 @@ CASPT2Result<T> RunCASPT2(
             // Preserve errors from the physical callbacks across the solver
             // boundary.
             std::exception_ptr failure;
-            const auto apply = [&](const auto& operation, auto in, auto out) {
+            const auto op = [&](auto in, auto out) {
               try {
-                const std::span<const T> argument(in.data(), in.Size());
+                divide({in.data(), in.Size()}, direction, offset);
+                const std::span<const T> argument(direction);
                 const std::span<T> result(out.data(), out.Size());
                 if (coordinates) {
-                  coordinates->Apply(operation, argument, result);
+                  coordinates->ApplyAdditive(apply_op, argument, result);
                 } else {
-                  operation(argument, result);
+                  apply_op(argument, result);
+                }
+                // A successful solve ends with the true residual at z.
+                // Retain its local image in the consumed direction.
+                if (!is_imag && real_shift == 0) {
+                  std::ranges::copy(result, direction.begin());
                 }
               } catch (...) {
                 failure = std::current_exception();
                 throw;
               }
             };
-            const auto op = [&](auto in, auto out) {
-              apply(apply_op, in, out);
-            };
-            const auto precondition = [&](auto in, auto out, SolverStep) {
-              apply(apply_pre, in, out);
-            };
+            const IdentityPreconditioner precondition;
             const auto solution =
                 NDArray<T, 1>(y_sol.subspan(offset, local), {local});
             const auto report = [&] {
               if (!disk) {
-                return GmresInto(space, op, precondition, b, solution, controls,
-                                 work);
+                if (offdiag_runner && rdm3_pairs.CanGroupKets()) {
+                  offdiag_runner->PrepareKet(
+                      allocator,
+                      std::min(options.workspace_limit,
+                               res.iteration_owner->AvailableBytes()));
+                }
+                const auto result = GmresInto(space, op, precondition, b,
+                                              solution, controls, work);
+                if (offdiag_runner) {
+                  offdiag_runner->KetBatch() = {};
+                }
+                return result;
               }
 #if defined(AUTOQC_USE_HDF5)
-              std::optional<ICIterationRows<T>> history;
-              CollectivePhase(context, [&] {
-                const auto io_bytes =
-                    std::min(64UZ << 10, solver_limit - plan.Bytes());
-                history.emplace(
-                    context, allocator, options.execution.scratch_dir,
-                    ArraySizeAdd(ArrayMultiply(2, controls.restart), 1),
-                    std::max(1UZ, local), io_bytes);
-                res.profile.history_workspace_bytes =
-                    std::max(res.profile.history_workspace_bytes,
-                             ArraySizeAdd(plan.Bytes(), io_bytes));
-              });
               const auto result =
                   GmresHistoryInto(space, op, precondition, b, solution,
                                    controls, work, *history);
@@ -1216,8 +1278,32 @@ CASPT2Result<T> RunCASPT2(
                              report.final_verified && report.output_valid &&
                              report.true_residual <= report.threshold,
                          ArrayErrorCode::kNumeric);
+            CollectivePhase(context, [&] {
+              for (auto i = 0UZ; i < local; ++i) {
+                const auto j = offset + i;
+                y_sol[j] = -y_sol[j] / std::real(ay_unshifted[j]);
+                ArrayRequire(SolverFinite(y_sol[j]), ArrayErrorCode::kNumeric);
+                if (!is_imag && real_shift == 0) {
+                  ay_unshifted[j] = -direction[i];
+                }
+              }
+            });
             if (coordinates) {
               coordinates->Collect(y_sol.subspan(offset, local), y_sol);
+            }
+            if (is_imag) {
+              // The first application of A in A² already produced a complete
+              // image.
+              for (auto i = 0UZ; i < n_orth; ++i) {
+                ay_unshifted[i] = -image.Span()[i];
+              }
+            } else if (real_shift != 0) {
+              // Avoid cancellation from subtracting a large shift.
+              apply_full_fock_orth(ints_loc, rdm3_pairs, oclasses, e0_shift,
+                                   y_sol, ay_unshifted, Image::kFull);
+            } else if (coordinates) {
+              coordinates->Collect(ay_unshifted.subspan(offset, local),
+                                   ay_unshifted);
             }
             const double rel = report.true_residual / report.tolerance_scale;
             iters_acc += report.iterations;
@@ -1225,48 +1311,37 @@ CASPT2Result<T> RunCASPT2(
           });
     };
 
-    // Full Fock: matrix-free right-preconditioned GMRES!
+    // Matrix-free right-preconditioned GMRES.
     if (!is_imag) {
       auto apply_op = [&](std::span<const T> x, std::span<T> out) {
         apply_full_fock_orth(ints_loc, rdm3_pairs, oclasses, e0_shift, x, out,
-                             true);
+                             Image::kAdditive);
         if (real_shift != 0.0) {
-          for (std::size_t i = 0; i < n_orth; ++i) {
+          const auto [begin, end] = ICOwnedRange(n_orth, context);
+          for (auto i = begin; i < end; ++i) {
             out[i] += T(real_shift) * x[i];
           }
         }
       };
-      auto apply_pre = [&](std::span<const T> r, std::span<T> z) {
-        apply_diag_precond(oclasses, e0_shift, false, real_shift, r, z,
-                           min_den_acc, min_abs_den_acc);
-      };
-      solve(apply_op, apply_pre, neg_b.Span());
-      apply_full_fock_orth(ints_loc, rdm3_pairs, oclasses, e0_shift, y_sol,
-                           ay_unshifted, true);
+      solve(apply_op, b_orth);
     } else {
       // Imaginary shift (Forsberg-Malmqvist):
-      //   Solve strictly HPD (A^2 + sigma^2 I) y = -A b!
+      // (A^2 + sigma^2 I) y = -A b.
       auto rhs_im = AllocateSolverBuffer<T>(allocator, n_orth);
-      apply_full_fock_orth(ints_loc, rdm3_pairs, oclasses, e0_shift,
-                           neg_b.Span(), rhs_im.Span(), true);
-      auto tmp_a = AllocateSolverBuffer<T>(allocator, n_orth);
+      apply_full_fock_orth(ints_loc, rdm3_pairs, oclasses, e0_shift, b_orth,
+                           rhs_im.Span(), Image::kFull);
       const double sig2 = options.shift * options.shift;
       auto apply_op = [&](std::span<const T> x, std::span<T> out) {
         apply_full_fock_orth(ints_loc, rdm3_pairs, oclasses, e0_shift, x,
-                             tmp_a.Span(), true);
+                             image.Span(), Image::kFull);
         apply_full_fock_orth(ints_loc, rdm3_pairs, oclasses, e0_shift,
-                             tmp_a.Span(), out, true);
-        for (std::size_t i = 0; i < n_orth; ++i) {
+                             image.Span(), out, Image::kAdditive);
+        const auto [begin, end] = ICOwnedRange(n_orth, context);
+        for (auto i = begin; i < end; ++i) {
           out[i] += T(sig2) * x[i];
         }
       };
-      auto apply_pre = [&](std::span<const T> r, std::span<T> z) {
-        apply_diag_precond(oclasses, e0_shift, true, options.shift, r, z,
-                           min_den_acc, min_abs_den_acc);
-      };
-      solve(apply_op, apply_pre, rhs_im.Span());
-      apply_full_fock_orth(ints_loc, rdm3_pairs, oclasses, e0_shift, y_sol,
-                           ay_unshifted, true);
+      solve(apply_op, rhs_im.Span());
     }
   };
 
@@ -1305,7 +1380,6 @@ CASPT2Result<T> RunCASPT2(
 
   auto heff = AllocateSolverBuffer<T>(allocator, n_m * n_m);
   std::ranges::copy(ref.h_ref.Span(), heff.Span().begin());
-  double min_den_global = std::numeric_limits<double>::infinity();
   double min_abs_den_global = std::numeric_limits<double>::infinity();
 
   if (use_msmr) {
@@ -1327,12 +1401,7 @@ CASPT2Result<T> RunCASPT2(
     build_orth_classes(ints, bundle, eps_i.Span(), eps_e.Span(), n_occ.Span(),
                        oclasses, n_orth, rdm3_pairs);
 
-    CollectivePhase(context, [&] {
-      prepare_operator(ints, oclasses, n_m, rdm3_pairs.HasLocalPairs());
-      if (channels) {
-        run_offdiag.template operator()<true>(ints, rdm3_pairs);
-      }
-    });
+    prepare_operator(ints, oclasses, n_m, rdm3_pairs);
 
     auto source = AllocateSolverBuffer<T>(allocator, n_orth);
     auto solution = AllocateSolverBuffer<T>(allocator, n_orth);
@@ -1381,8 +1450,7 @@ CASPT2Result<T> RunCASPT2(
       const Timer<> solve_timer;
       solve_one_column(ints, rdm3_pairs, oclasses, n_orth, e0_vals.Span()[k],
                        rhs, solution.Span(), image.Span(), res.total_iterations,
-                       res.max_solver_residual, min_den_global,
-                       min_abs_den_global);
+                       res.max_solver_residual, min_abs_den_global);
       res.profile.solver_seconds += solve_timer.Elapsed().wall;
       if (n_m == 1) {
         res.e_projected = std::real(CASPT2Dot<T>(rhs, solution.Span()));
@@ -1556,12 +1624,7 @@ CASPT2Result<T> RunCASPT2(
       build_orth_classes(ints_k, bdl_k, ei, ee, n_occ_k.Span(), oclasses_k,
                          n_orth_k, rdm3_k);
 
-      CollectivePhase(context, [&] {
-        prepare_operator(ints_k, oclasses_k, 1, rdm3_k.HasLocalPairs());
-        if (channels) {
-          run_offdiag.template operator()<true>(ints_k, rdm3_k);
-        }
-      });
+      prepare_operator(ints_k, oclasses_k, 1, rdm3_k);
 
       auto b_k = AllocateSolverBuffer<T>(allocator, n_orth_k);
       auto y_k = AllocateSolverBuffer<T>(allocator, n_orth_k);
@@ -1595,8 +1658,7 @@ CASPT2Result<T> RunCASPT2(
       const Timer<> solve_timer;
       solve_one_column(ints_k, rdm3_k, oclasses_k, n_orth_k, e0_k, b_k.Span(),
                        y_k.Span(), ay_k.Span(), res.total_iterations,
-                       res.max_solver_residual, min_den_global,
-                       min_abs_den_global);
+                       res.max_solver_residual, min_abs_den_global);
       res.profile.solver_seconds += solve_timer.Elapsed().wall;
       CollectivePhase(context, [&] { rdm3_k.Finish(res.profile); });
       if (offdiag_runner) {
@@ -1755,6 +1817,9 @@ CASPT2Result<T> RunCASPT2(
   res.h_eff = std::move(heff);
   CASPT2SolveEffectiveHamiltonian(res, ref.cas_energies.Span(),
                                   options.effective, allocator);
+  if (context && context->Size() > 1 && options.full_fock) {
+    min_abs_den_global = -context->Max(-min_abs_den_global);
+  }
   res.min_abs_denominator =
       std::isfinite(min_abs_den_global) ? min_abs_den_global : 0.0;
   res.intruder_warning =
@@ -1772,6 +1837,16 @@ CASPT2Result<T> RunCASPT2(
 }
 
 // High-level molecular CASPT2 facade composable directly from HF + MCSCFResult.
+template <LapackScalar T>
+CASPT2Result<T> RunCASPT2(
+    const ICMOIntegrals<T>& ints_in, const ICReference<T>& ref_in,
+    const CASPT2Options& options, Allocator allocator,
+    ExecutionContext* context = nullptr,
+    std::optional<NDArray<const T, 2>> external_sa_rdm1 = std::nullopt) {
+  return RunCASPT2Frame<T>({}, &ints_in, ref_in, options, allocator, context,
+                           external_sa_rdm1);
+}
+
 template <class HF, std::size_t targets, LapackScalar T>
 class CASPT2 {
   static constexpr bool kSpinor = !std::same_as<T, double>;
@@ -1833,7 +1908,7 @@ class CASPT2 {
                               ICIntegralDemand::kCASPT2, options.execution,
                               limit);
     const Timer<> input_timer;
-    const auto ints = ICMOIntegrals<T>::FromMCSCF(
+    auto ints = ICMOIntegrals<T>::FromMCSCF(
         context, hf_, mcscf_, partition, ICIntegralDemand::kCASPT2, allocator,
         options.integral_backend);
     const double ao2mo = input_timer.Elapsed().wall;
@@ -1854,9 +1929,11 @@ class CASPT2 {
                                        : 0UZ));
       ArrayRequire(controls.execution.memory_budget_bytes > 0,
                    ArrayErrorCode::kWorkspace);
-      auto value = RunCASPT2<T>(ints, reference, controls, mol.GetAllocator(),
-                                &context, ensemble);
-      value.profile.memory.input_live_bytes = input_memory.Stats().live_bytes;
+      const auto live = input_memory.Stats().live_bytes;
+      auto value =
+          RunCASPT2Frame<T>(std::move(ints), nullptr, reference, controls,
+                            mol.GetAllocator(), &context, ensemble);
+      value.profile.memory.input_live_bytes = live;
       return value;
     };
     auto result = [&] {

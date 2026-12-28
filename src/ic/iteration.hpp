@@ -109,7 +109,8 @@ constexpr ICIterationMemory ICIterationPreflight(
     ICRDMStorageLayout layout, std::size_t limit,
     ICStorage storage = ICStorage::kAuto,
     std::span<const std::size_t> largest_blocks = {},
-    std::size_t lapack_bytes = 0, std::size_t wick_worker_bytes = 0) {
+    std::size_t lapack_bytes = 0, std::size_t wick_worker_bytes = 0,
+    bool prepaid_frame = false) {
   ArrayRequire(
       largest_blocks.empty() || largest_blocks.size() == ICClassCount<T>(),
       ArrayErrorCode::kShape);
@@ -156,6 +157,10 @@ constexpr ICIterationMemory ICIterationPreflight(
     }
   }
   result.pair_bytes = ICRDMPairBytes<T>(dims.n_active, 4, layout);
+  // A private molecular frame may already be charged to the input budget.
+  if (prepaid_frame) {
+    integrals = 0;
+  }
   result.integral_bytes = ArrayMultiply(integrals, sizeof(T));
   const auto eigensystem = ArrayMultiply(
       2, largest);  // Hermitian working copy and raw eigenvectors.
@@ -209,12 +214,12 @@ template <LapackScalar T>
 void ICCheckIterationInputs(ICSpaceDimensions dims, std::size_t states,
                             ICIntegralDemand demand,
                             const ICIterationOptions& options,
-                            std::size_t limit) {
+                            std::size_t limit, bool prepaid_frame = false) {
   constexpr std::array<std::size_t, ICClassCount<T>()> pending{};
   (void)ICIterationPreflight<T>(
       dims, states, demand,
       ICResolveRDMLayout<T>(options.rdm_layout, dims.n_active), limit,
-      options.storage, pending);
+      options.storage, pending, 0, 0, prepaid_frame);
 }
 
 inline std::size_t ICRDMCacheBudget(const ICIterationMemory& memory,
@@ -425,6 +430,19 @@ class ICDistributedCoordinates {
       trial_ = AllocateSolverBuffer<T>(allocator, n);
       image_ = AllocateSolverBuffer<T>(allocator, n);
     });
+    if (context.Size() > 1 &&
+        (ArrayMultiply(n, sizeof(T)) >= context.Policy().transfer_bytes ||
+         context.Size() > context.MaxNodeSize())) {
+      const auto ranks = as<std::size_t>(context.Size());
+      auto owners = Buffer<std::uint64_t>::Create(
+          allocator, ArrayMultiply(ranks, Panel::kMetadataWords));
+      auto layout = Buffer<int>::Create(
+          allocator, ArrayMultiply(ranks, Panel::kLayoutWords));
+      if (!context.MaxCount(!owners || !layout)) {
+        ownership_ = std::move(owners).Value();
+        counts_ = std::move(layout).Value();
+      }
+    }
   }
   auto Space() const {
     return GlobalArraySolverSpace<T>::Prepare(layout_.Descriptor().Context(),
@@ -440,6 +458,18 @@ class ICDistributedCoordinates {
     if (!local.empty() && local.data() != full.data() + offset_) {
       std::ranges::copy(local, full.subspan(offset_).begin());
     }
+    if (ownership_.Size()) {
+      bool sent = false;
+      if (desc.Context().template TryGatherOwnedPreparedPanels<T>(
+              ownership_.Span(), counts_.Span(), [&]() -> std::optional<Panel> {
+                if (std::exchange(sent, true)) {
+                  return std::nullopt;
+                }
+                return Panel{full, length_ ? offset_ : full.size(), length_};
+              })) {
+        return;
+      }
+    }
     for (std::size_t tile = 0; tile < layout_.TileCount(); ++tile) {
       desc.Context().Broadcast(
           full.subspan(desc.TileOrigin(tile)[0], desc.TileShape(tile)[0]),
@@ -454,7 +484,27 @@ class ICDistributedCoordinates {
                       output.begin());
   }
 
+  // f returns a rank contribution. Only the owner needs each finished tile.
+  template <class F>
+  void ApplyAdditive(F&& f, std::span<const T> input, std::span<T> output) {
+    Collect(input, trial_.Span());
+    f(trial_.Span(), image_.Span());
+    const auto& desc = layout_.Descriptor();
+    auto& context = desc.Context();
+    const std::span<const T> image = image_.Span();
+    for (auto tile = 0UZ; tile < layout_.TileCount(); ++tile) {
+      const auto owner = layout_.Owner(tile);
+      const auto part =
+          image.subspan(desc.TileOrigin(tile)[0], desc.TileShape(tile)[0]);
+      context.ReduceSum(part, owner == context.Rank() ? output : std::span<T>{},
+                        owner);
+    }
+  }
+
  private:
+  using Panel = OwnerPreparedPanel<T>;
+  Buffer<std::uint64_t> ownership_;
+  Buffer<int> counts_;
   GlobalArray<T, 1> layout_;
   Buffer<T> trial_, image_;
   std::size_t offset_ = 0, length_ = 0;
@@ -874,10 +924,34 @@ class ICTransitionStore {
     entry.rdm = std::move(value);
   }
 
+  bool CanGroupKets() const {
+    return entries_.size() > 1 && !borrowed_ &&
+           shared_reverse_ == kMaxAllocation && !OnDisk();
+  }
+  template <bool layouts_only = false, class Apply>
+  void ForEach(Apply&& apply, auto& batch) {
+    if (!batch) {
+      ForEach<layouts_only>(std::forward<Apply>(apply));
+      return;
+    }
+    ArrayRequire(CanGroupKets(), ArrayErrorCode::kLayout);
+    for (auto k = 0UZ; k < states_; ++k) {
+      batch.Reset();
+      for (auto b = 0UZ; b < states_; ++b) {
+        const auto index = indices_.Data()[PairIndex(
+            std::max(b, k), std::min(b, k), PairKind::kSymmetric)];
+        if (index != kMaxAllocation) {
+          const auto& e = entries_[index];
+          apply(b, k, e.rdm, k != e.ket, index + 2);
+        }
+      }
+    }
+  }
   template <bool layouts_only = false, class Apply>
   void ForEach(Apply&& apply) {
     if (borrowed_) {
-      apply(borrowed_->ket, borrowed_->bra, borrowed_->rdm, true, 2);
+      apply(borrowed_->ket, borrowed_->bra, borrowed_->rdm,
+            borrowed_->ket != borrowed_->bra, 2);
       return;
     }
     std::size_t first = 0, last = entries_.size();
@@ -915,6 +989,16 @@ class ICTransitionStore {
     }
   }
 
+  // Share the one diagonal transition only when every worker can retain
+  // it. The Krylov action must assign each Wick output to exactly one rank.
+  bool ShareSingle() {
+    if (states_ != 1 || !context_ || context_->Size() == 1 || !degree_ ||
+        context_->MaxCount(OnDisk() || ICRDMPairBytes<T>(active_, degree_,
+                                                         layout_) > budget_)) {
+      return false;
+    }
+    return SharePair(*context_, 0, 0);
+  }
   // An idle rank can execute the reverse action with one read-only copy of
   // its partner's packed transition. The physical amplitudes stay independent.
   void ShareReverse(
@@ -937,35 +1021,7 @@ class ICTransitionStore {
       if (group < pairs.size() && peers.Size() == 2) {
         const auto [b, k] = pairs[group];
         if (b != k) {
-          const bool receive = peers.Rank() == 1;
-          if (receive) {
-            auto& rdm = borrowed_.emplace(b, k).rdm;
-            rdm.n_active = active_;
-            rdm.max_rank = degree_;
-            rdm.layout = layout_;
-            auto payload = Payloads(rdm);
-            for (std::size_t d = 0; d <= degree_; ++d) {
-              auto buf = Buffer<T>::CreateForOverwrite(allocator_, counts_[d]);
-              if (!buf) {
-                borrowed_.reset();
-                break;
-              }
-              *payload[d] = std::move(buf).Value();
-            }
-          }
-          if (!peers.MaxCount(receive && !borrowed_)) {
-            const auto index = indices_.Data()[PairIndex(
-                std::max(b, k), std::min(b, k), PairKind::kSymmetric)];
-            auto& rdm = receive ? borrowed_->rdm : entries_[index].rdm;
-            auto payload = Payloads(rdm);
-            for (std::size_t d = 0; d <= degree_; ++d) {
-              peers.Broadcast(payload[d]->Span(), 0);
-            }
-            rdm.rdm0 = rdm.rdm0_buf.Data()[0];
-            if (!receive) {
-              shared_reverse_ = index;
-            }
-          }
+          SharePair(peers, b, k);
         }
       }
     } catch (...) {
@@ -1005,6 +1061,40 @@ class ICTransitionStore {
   }
 
  private:
+  bool SharePair(ExecutionContext& peers, std::size_t b, std::size_t k) {
+    const bool receive = peers.Rank() != 0;
+    if (receive) {
+      auto& rdm = borrowed_.emplace(b, k).rdm;
+      rdm.n_active = active_;
+      rdm.max_rank = degree_;
+      rdm.layout = layout_;
+      auto payload = Payloads(rdm);
+      for (std::size_t d = 0; d <= degree_; ++d) {
+        auto buf = Buffer<T>::CreateForOverwrite(allocator_, counts_[d]);
+        if (!buf) {
+          borrowed_.reset();
+          break;
+        }
+        *payload[d] = std::move(buf).Value();
+      }
+    }
+    if (peers.MaxCount(receive && !borrowed_)) {
+      borrowed_.reset();
+      return false;
+    }
+    const auto index = indices_.Data()[PairIndex(std::max(b, k), std::min(b, k),
+                                                 PairKind::kSymmetric)];
+    auto& rdm = receive ? borrowed_->rdm : entries_[index].rdm;
+    auto payload = Payloads(rdm);
+    for (std::size_t d = 0; d <= degree_; ++d) {
+      peers.Broadcast(payload[d]->Span(), 0);
+    }
+    rdm.rdm0 = rdm.rdm0_buf.Data()[0];
+    if (!receive && b != k) {
+      shared_reverse_ = index;
+    }
+    return true;
+  }
   std::size_t ClassOffset(std::size_t c, std::size_t b, std::size_t k,
                           bool metric, std::size_t count) const {
     return (metric ? 0 : class_offsets_.back()) + class_offsets_[c] +
@@ -1141,7 +1231,7 @@ class ICIterationChannels {
     std::array<std::optional<NDArray<const T>>, kChannels> outputs;
     for (std::size_t ch = 0; ch < Meta::kOutputIndex.size(); ++ch) {
       const auto slot = Meta::kOutputIndex[ch];
-      if (slot != Meta::kEmptyOutput) {
+      if (slot != Meta::kEmptyOutput && ws.HasOutput(slot)) {
         outputs[ch] = ws.Output(slot);
       }
     }

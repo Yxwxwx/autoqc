@@ -5,6 +5,7 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <tuple>
 
@@ -14,6 +15,7 @@
 #include "mol/gto_types.hpp"
 #include "mol/mole.hpp"
 #include "scf/atomic.hpp"
+#include "scf/atomic_fock.hpp"
 #include "scf/iteration.hpp"
 #include "scf/jk.hpp"
 #include "scf/mean_field.hpp"
@@ -142,6 +144,9 @@ struct X2CAMF
                                      DensitySymmetry::kHermitian}};
                   const std::array outputs{JKOutput<C>{j, k}};
                   auto local = context.Local(context.Policy());
+                  const bool radial =
+                      atomic_algorithm == JKAlgorithm::kDirect &&
+                      request.schwarz_cutoff == 0;
                   const auto accumulate = [&]<bool scalar>() {
                     constexpr auto selected = [] {
                       auto options = physical;
@@ -150,11 +155,34 @@ struct X2CAMF
                       }
                       return options;
                     }();
-                    const RkbJKPlan plan(
-                        atom.View(), request, atomic_algorithm,
+                    using Terms =
                         RkbHamiltonian<selected, scalar ? RkbCoulomb::kSpinFree
-                                                        : RkbCoulomb::kFull>{},
-                        scratch.GetAllocator(), context, available);
+                                                        : RkbCoulomb::kFull>;
+                    if (radial) {
+                      if constexpr (!scalar) {
+                        // The converged physical Fock corresponds to this
+                        // density. Single-electron references omit self-field.
+                        if (atom.View().electrons > 1) {
+                          CopyInto(state.Fock(0).AsConst(), spin_dependent);
+                          CopyInto(problem.hcore, spin_dependent, C{-1}, C{1});
+                          return;
+                        }
+                        FillInto(spin_dependent, C{});
+                      }
+                      std::optional<AtomicRkbFock> fock;
+                      AtomicRkbFock::TryPrepare(
+                          fock, atom.View(), populations, request,
+                          Terms::kTerms, scratch.GetAllocator(), local,
+                          available - scratch.Stats().live_bytes);
+                      if (fock) {
+                        fock->Accumulate(state.Density(0).AsConst(),
+                                         spin_dependent, C{scalar ? -1. : 1.});
+                        return;
+                      }
+                    }
+                    const RkbJKPlan plan(atom.View(), request, atomic_algorithm,
+                                         Terms{}, scratch.GetAllocator(),
+                                         context, available);
                     RkbJKWorkspace workspace(
                         plan, 1, scratch.GetAllocator(),
                         JKContractionPolicy(atomic_algorithm, GtoSymmetry::kS1,

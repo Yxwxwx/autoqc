@@ -30,6 +30,9 @@ autoqc_core_test(wick_test "wick" 60)
 
 if(AUTOQC_BUILD_SDK AND AUTOQC_ENABLE_NUMERICS AND NOT CMAKE_CROSSCOMPILING AND
    (AUTOQC_ENABLE_MD OR AUTOQC_ENABLE_LIBCINT))
+  add_executable(df_test mol/auxiliary_test.cpp mol/cholesky_test.cpp mol/df_test.cpp)
+  target_link_libraries(df_test PRIVATE autoqc::sdk autoqc::native autoqc::gto GTest::gtest_main)
+  autoqc_core_test(df_test "mol;df" 90)
   add_executable(mp_test mp/mp_test.cpp)
   target_link_libraries(mp_test PRIVATE autoqc::sdk autoqc::native autoqc::gto GTest::gtest_main)
   autoqc_core_test(mp_test "mp" 60)
@@ -420,13 +423,44 @@ if(AUTOQC_ENABLE_LIBCINT AND AUTOQC_ENABLE_NUMERICS)
 endif()
 
 if(AUTOQC_ENABLE_NUMERICS)
+  add_executable(orbital_preparation_test orbitals/preparation_test.cpp)
+  target_link_libraries(orbital_preparation_test PRIVATE autoqc::native GTest::gtest_main)
+  autoqc_core_test(orbital_preparation_test "orbitals" 60)
   add_executable(uno_test orbitals/uno_test.cpp)
   target_link_libraries(uno_test PRIVATE autoqc::native GTest::gtest_main)
   if(AUTOQC_BUILD_SDK AND AUTOQC_ENABLE_LIBCINT)
+    target_link_libraries(orbital_preparation_test PRIVATE autoqc::sdk autoqc::gto)
+    target_compile_definitions(orbital_preparation_test PRIVATE AUTOQC_TEST_SDK=1)
+    if(AUTOQC_ENABLE_BLOCK2)
+      target_link_libraries(orbital_preparation_test PRIVATE autoqc::dmrg)
+    endif()
+    if(AUTOQC_ENABLE_BLOCK2 OR AUTOQC_ENABLE_STORAGE)
+      target_compile_definitions(orbital_preparation_test PRIVATE
+        AUTOQC_ORBITAL_TEST_SCRATCH="${autoqc_test_tmp}")
+    endif()
+    if(AUTOQC_ENABLE_MPI)
+      autoqc_mpi_test(orbital_preparation_test orbital_preparation_test 2 60
+        "orbitals" --gtest_filter=AVAS.NativeSpinorTargetKeepsKramersPairsInTheSamePartition)
+      autoqc_mpi_test(orbital_preparation_test.PreparedCI orbital_preparation_test 2 60
+        "orbitals" --gtest_filter=AVAS.MolecularSpatialTargetsPrepareAnIndependentFrame)
+      set_property(TEST orbital_preparation_test.2Ranks
+        orbital_preparation_test.PreparedCI.2Ranks APPEND PROPERTY
+        ENVIRONMENT "AUTOQC_ORBITALS_TEST_MPI=1")
+    endif()
     target_link_libraries(uno_test PRIVATE autoqc::sdk autoqc::gto)
     target_compile_definitions(uno_test PRIVATE AUTOQC_TEST_SDK=1)
   endif()
   autoqc_core_test(uno_test "orbitals;UNO" 60)
+endif()
+
+# These tests can include the fitted JK recipes without linking the full SDK.
+if(TARGET autoqc_factor_kernels)
+  foreach(target wick_test mean_field_test orbital_preparation_test uno_test)
+    if(TARGET ${target})
+      add_dependencies(${target} autoqc_factor_kernels)
+      target_include_directories(${target} PRIVATE "${PROJECT_BINARY_DIR}/generated")
+    endif()
+  endforeach()
 endif()
 
 # Every maintained test uses GoogleTest and the project's strict diagnostics.

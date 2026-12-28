@@ -384,10 +384,12 @@ TEST(ParallelMpi, PreparedOwnerGatherChecksCoverageAndCoordinatesFailure) {
         std::span(ownership).first(ranks * Panel::kMetadataWords),
         std::span(layout).first(ranks * Panel::kLayoutWords), producer);
   };
-  std::array<T, 3 * kRanks> storage{};
-  const auto values = std::span(storage).first(3 * (ranks - 1));
-  const auto begin = rank ? 3 * (rank - 1) : 0;
-  const auto count = rank ? 3UZ : 0UZ;
+  // Exercise more than one full queue, with an empty owner and a short tail.
+  constexpr auto kWidth = 4 * Panel::kQueuedSlices + 1;
+  std::array<T, kWidth * kRanks> storage{};
+  const auto values = std::span(storage).first(kWidth * (ranks - 1));
+  const auto begin = rank ? kWidth * (rank - 1) : 0;
+  const auto count = rank ? kWidth : 0UZ;
   const auto expected = [](std::size_t index) {
     return T(as<double>(index + 1), -as<double>(index + 3));
   };
@@ -406,11 +408,28 @@ TEST(ParallelMpi, PreparedOwnerGatherChecksCoverageAndCoordinatesFailure) {
     return std::nullopt;
   };
   const bool gathered = run(context, success);
-  if (context.Size() > 1 && context.MaxNodeSize() == 1) {
+  if (context.Size() > 1 &&
+      (context.MaxNodeSize() == 1 || context.MaxNodeSize() == context.Size())) {
     EXPECT_TRUE(gathered);
   }
   if (gathered) {
     EXPECT_EQ(calls, 2U);
+    const auto root = context.Size() - 1;
+    if (context.Rank() != root) {
+      std::ranges::fill(values, T{});
+    }
+    context.Broadcast(values, root);
+    context.ReduceSum(std::span<const T>(values),
+                      context.Rank() == root ? values : std::span<T>{}, root);
+    for (auto i = 0UZ; i < values.size(); ++i) {
+      EXPECT_EQ(
+          values[i],
+          expected(i) * (context.Rank() == root ? as<double>(ranks) : 1.));
+    }
+    context.Sum(values);
+    for (auto i = 0UZ; i < values.size(); ++i) {
+      EXPECT_EQ(values[i], expected(i) * as<double>(2 * ranks - 1));
+    }
     EXPECT_THROW(run(context,
                      [&]() -> std::optional<Panel> {
                        return Panel{values, begin,

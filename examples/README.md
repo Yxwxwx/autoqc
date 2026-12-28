@@ -55,6 +55,14 @@ Each example is a short, self-contained C++23 program (~30–80 lines) demonstra
 | [18_mps_nevpt2.cpp](18_mps_nevpt2.cpp), [19_mps_spinor_nevpt2.cpp](19_mps_spinor_nevpt2.cpp) | Hybrid MPS-NEVPT2 | Water with scalar or spinor MPS response in AAAV and CAAA and six contracted classes using at most rank-3 densities |
 | [20_bigsite_nevpt2.cpp](20_bigsite_nevpt2.cpp), [21_bigsite_spinor_nevpt2.cpp](21_bigsite_spinor_nevpt2.cpp) | Uncontracted BigSite-NEVPT2 and BigSite-MRCISD | All eight NEVPT2 sectors and two coupled CI roots with relaxed-reference +Q and +Qr on a scalar or spinor DMRG-SCF reference |
 
+### 9. Orbital preparation
+
+| File | Topic | AutoQC Highlights |
+|---|---|---|
+| [22_orbital_preparation.cpp](22_orbital_preparation.cpp) | Spatial and spinor AVAS | Atomic targets, occupation splitting, and PM |
+| [23_orbital_preparation_rkb.cpp](23_orbital_preparation_rkb.cpp) | Explicit DHF target | Full RKB metric and fixed electronic-space localization |
+| [24_prepared_mcscf.cpp](24_prepared_mcscf.cpp) | CASSCF and DMRG-SCF | An AVAS/PM frame passed directly to both solvers |
+
 ## Building and Running
 
 With an installed AutoQC SDK CLI:

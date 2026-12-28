@@ -449,6 +449,38 @@ bool BlasGemm(BlasOperation op_a, BlasOperation op_b, std::size_t m,
     BlasFinishVendorGemm();
     return true;
   } else if constexpr (std::is_same_v<T, std::complex<double>>) {
+    // HERK touches a single triangle. A nonzero beta also requires the
+    // caller's previous output to be exactly Hermitian.
+    if (m == n && m >= 48 && k >= 48 && a == b && lda == ldb &&
+        op_a == BlasOperation::kNone && op_b == BlasOperation::kAdjoint &&
+        alpha.imag() == 0 && beta.imag() == 0) {
+      const auto hermitian = [&] {
+        if (beta == T{})
+          return true;
+        for (auto i = 0UZ; i < m; ++i) {
+          if (c[i * ldc + i].imag() != 0) {
+            return false;
+          }
+          for (auto j = 0UZ; j < i; ++j) {
+            if (c[i * ldc + j] != std::conj(c[j * ldc + i])) {
+              return false;
+            }
+          }
+        }
+        return true;
+      };
+      if (hermitian()) {
+        cblas_zherk(CblasRowMajor, CblasLower, CblasNoTrans, m, k, alpha.real(),
+                    a, lda, beta.real(), c, ldc);
+        BlasFinishVendorGemm();
+        for (auto i = 0UZ; i < m; ++i) {
+          for (auto j = 0UZ; j < i; ++j) {
+            c[j * ldc + i] = std::conj(c[i * ldc + j]);
+          }
+        }
+        return true;
+      }
+    }
     cblas_zgemm(CblasRowMajor, operation(op_a), operation(op_b), m, n, k,
                 &alpha, a, lda, b, ldb, &beta, c, ldc);
     BlasFinishVendorGemm();
@@ -512,6 +544,29 @@ bool BlasGemm(BlasOperation op_a, BlasOperation op_b, std::size_t m,
   return BlasGemm(op_a, op_b, m, 2 * n, k, alpha.real(), a, lda,
                   reinterpret_cast<const Real*>(b), 2 * ldb, beta.real(),
                   reinterpret_cast<Real*>(c), 2 * ldc);
+}
+
+// Disjoint contiguous solver vectors. Use the portable loop for small
+// vectors, a zero coefficient or dimensions unsupported by the vendor.
+template <class T>
+  requires(std::is_same_v<T, double> || std::is_same_v<T, std::complex<double>>)
+bool BlasTryAxpy(std::size_t n, T alpha, const T* x, T* y) {
+#if defined(AUTOQC_USE_MKL) || defined(AUTOQC_USE_CBLAS)
+  if (n >= 4096 && n <= BlasCapabilities::kIntegerLimit && alpha != T{}) {
+    if constexpr (std::is_same_v<T, double>) {
+      cblas_daxpy(as<int>(n), alpha, x, 1, y, 1);
+    } else {
+      cblas_zaxpy(as<int>(n), &alpha, x, 1, y, 1);
+    }
+    return true;
+  }
+#else
+  (void)n;
+  (void)alpha;
+  (void)x;
+  (void)y;
+#endif
+  return false;
 }
 
 template <class T>

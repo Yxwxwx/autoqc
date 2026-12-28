@@ -47,8 +47,7 @@ struct RkbSCFOrbitals : SCFIndependentOrbitals {
   static bool SOSCFActive(std::size_t rank, std::size_t column) {
     return column >= rank / 2 && column < rank;
   }
-  static NDArray<const Complex, 2> PrepareMetric(
-      const SCFProblemView<Complex>& problem, NDArray<Complex, 2> scratch) {
+  static void ValidateMetric(const SCFProblemView<Complex>& problem) {
     ArrayRequire(
         problem.frame.layout == AOFrameLayout::kRkb &&
             problem.frame.representation == AoRepresentation::kSpinor &&
@@ -61,6 +60,11 @@ struct RkbSCFOrbitals : SCFIndependentOrbitals {
     for (std::size_t i = 0; i < n; ++i) {
       (void)MetricScale(problem.overlap, i);
     }
+  }
+  static NDArray<const Complex, 2> PrepareMetric(
+      const SCFProblemView<Complex>& problem, NDArray<Complex, 2> scratch) {
+    ValidateMetric(problem);
+    const auto n = problem.frame.dimension;
     // Normalize each AO before the relative rank test. Removing only 1/(2c)
     // leaves tight small-component primitives dominating the entire metric.
     for (std::size_t i = 0; i < n; ++i) {

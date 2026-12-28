@@ -29,6 +29,7 @@
 #include "mcscf/root_overlap.hpp"
 #include "mcscf/states.hpp"
 #include "mcscf/superci.hpp"
+#include "orbitals/prepared.hpp"
 #include "utils/cast.hpp"
 #include "utils/group_action.hpp"
 #include "utils/mixing.hpp"
@@ -40,6 +41,8 @@ namespace autoqc {
 enum class MCSCFAlgorithm { kSuperCI, kSuperCIPT, kWMK };
 enum class MCSCFStatus { kConverged, kIterationLimit, kStepRejected };
 enum class MCSCFActiveStage { kInitial, kTrial, kModel };
+
+struct DMRGSweepReport;
 
 struct MCSCFOptions {
   std::size_t max_cycles = 40, max_backtracks = 10;
@@ -61,6 +64,12 @@ struct MCSCFOptions {
 #if defined(AUTOQC_USE_HDF5)
   const MCSCFCheckpointOutput* checkpoint_output = nullptr;
 #endif
+  // Optional synchronous observers on the root of the execution context.
+  void (*progress)(std::size_t macro, double energy, double energy_change,
+                   double gradient_max) = nullptr;
+  // The report is null at entry to the native solve.
+  void (*dmrg_progress)(MCSCFActiveStage, std::size_t evaluation,
+                        std::size_t sector, const DMRGSweepReport*) = nullptr;
 };
 
 template <MCSCFActiveBackend backend, class Group, class Antiunitary>
@@ -237,6 +246,27 @@ class MCSCF {
         dmrg_(&active.solver) {}
 #endif
 
+  // Borrow the prepared frame for Run. The returned result owns its final
+  // trial frame, even when the first gradient is already converged.
+  MCSCF WithInitialOrbitals(const PreparedOrbitals<T>& prepared) const {
+    (void)prepared.Trial().Coefficients(reference_);
+    const auto closed = prepared.InactiveOrbitals();
+    const auto in_closed = [&](std::size_t i) {
+      return std::ranges::binary_search(closed, i);
+    };
+    ArrayRequire(
+        std::ranges::equal(orbitals_.active, prepared.ActiveOrbitals()) &&
+            ArraySizeAdd(orbitals_.inactive.size(), orbitals_.frozen.size()) ==
+                closed.size() &&
+            std::ranges::all_of(orbitals_.inactive, in_closed) &&
+            std::ranges::all_of(orbitals_.frozen, in_closed),
+        ArrayErrorCode::kLayout);
+    auto bound = *this;
+    bound.initial_ = &prepared;
+    return bound;
+  }
+  MCSCF WithInitialOrbitals(const PreparedOrbitals<T>&&) const = delete;
+
   template <std::size_t n>
   auto Run(const MCSCFStates<n>& targets,
            MCSCFAlgorithm algorithm = MCSCFAlgorithm::kWMK,
@@ -257,6 +287,8 @@ class MCSCF {
     constexpr bool kTwoComponent = requires {
       requires std::same_as<typename HF::Model::Representation, Spinor2C>;
     };
+    constexpr bool kMultistateSpinor =
+        kTwoComponent && !kDouble && !kDMRG && n > 1;
     constexpr bool kCompactKR = kTwoComponent && kDouble && !kDMRG && n == 1 &&
                                 Group::kOrder == 2 &&
                                 std::same_as<Antiunitary, RequireTimeReversal>;
@@ -305,9 +337,12 @@ class MCSCF {
 #if defined(AUTOQC_USE_HDF5)
     save_checkpoint = options.checkpoint_output != nullptr;
 #endif
-    context.MatchWords(std::array<std::uint64_t, 19>{
-        as<std::uint64_t>(algorithm), options.max_cycles,
-        options.max_backtracks, std::bit_cast<std::uint64_t>(radius),
+    const bool observe_dmrg = kDMRG && options.dmrg_progress != nullptr;
+    context.MatchWords(std::array<std::uint64_t, 22>{
+        as<std::uint64_t>(algorithm),
+        options.max_cycles,
+        options.max_backtracks,
+        std::bit_cast<std::uint64_t>(radius),
         std::bit_cast<std::uint64_t>(options.energy_tolerance),
         std::bit_cast<std::uint64_t>(options.gradient_tolerance),
         as<std::uint64_t>(options.integrals),
@@ -316,20 +351,31 @@ class MCSCF {
         std::bit_cast<std::uint64_t>(options.dmrg_energy_accuracy),
         std::bit_cast<std::uint64_t>(options.dmrg_discarded_weight),
         std::bit_cast<std::uint64_t>(options.dmrg_davidson_threshold),
-        options.super_cipt_diis, options.super_ci_qn,
+        options.super_cipt_diis,
+        options.super_ci_qn,
         std::bit_cast<std::uint64_t>(options.super_ci_qn_start_gradient),
         std::bit_cast<std::uint64_t>(restart_gradient),
         options.fixed_ci_restart_microsteps,
-        !options.restart_checkpoint.empty(), save_checkpoint});
+        !options.restart_checkpoint.empty(),
+        save_checkpoint,
+        initial_ != nullptr,
+        options.progress != nullptr,
+        observe_dmrg});
     context.Match(orbitals_.active, 0, 0);
     context.Match(orbitals_.inactive, 0, 0);
     context.Match(orbitals_.frozen, 0, 0);
+    if (initial_) {
+      context.MatchWords(std::array<std::uint64_t, 2>{
+          initial_->Rank(), initial_->Selection().active_electrons});
+    }
     const auto& mol = reference_.Molecule();
     const auto allocator = mol.GetAllocator();
     const auto closed_count =
         ArraySizeAdd(orbitals_.inactive.size(), orbitals_.frozen.size());
     const auto a = orbitals_.active.size(), o = ArraySizeAdd(closed_count, a);
     const auto limit = std::min(context.MemoryLimit(), mol.MaxMemoryBytes());
+    const auto reference_bytes =
+        ArraySizeAdd(reference_.Bytes(), initial_ ? initial_->Bytes() : 0);
     std::array<MCSCFLevel, n> levels{};
     MCSCFResult<n, T> result{
         reference_, {}, {}, closed_count, orbitals_.frozen.size(), {}, {}};
@@ -390,24 +436,39 @@ class MCSCF {
               reference_.Frame() == hf_.Frame() &&
               mol.View().state_hash == hf_.Molecule().View().state_hash,
           ArrayErrorCode::kLayout);
-      ArrayRequire(reference_.Bytes() <= limit &&
-                       ArrayMultiply(o, sizeof(std::size_t)) <=
-                           limit - reference_.Bytes(),
-                   ArrayErrorCode::kWorkspace);
+      ArrayRequire(
+          reference_bytes <= limit &&
+              ArrayMultiply(o, sizeof(std::size_t)) <= limit - reference_bytes,
+          ArrayErrorCode::kWorkspace);
       result.occupied = AllocateSolverBuffer<std::size_t>(allocator, o);
       auto tail =
           std::ranges::copy(orbitals_.frozen, result.occupied.Span().begin())
               .out;
       tail = std::ranges::copy(orbitals_.inactive, tail).out;
       std::ranges::copy(orbitals_.active, tail);
-      validation.emplace(
-          hf_, reference_,
-          CASCIOrbitals{orbitals_.active,
-                        result.occupied.Span().first(closed_count)});
-      electrons = validation->ActiveElectrons();
+      if (initial_) {
+        ValidateCIColumns(orbitals_.active,
+                          result.occupied.Span().first(closed_count), r);
+        // A fixed spinor projector can target a different charge than the HF
+        // reference. Ordinary CASCI would enforce the reference electron count.
+        if (options.fixed_projector_electrons) {
+          electrons = initial_->Selection().active_electrons;
+        } else {
+          validation.emplace(hf_, *initial_);
+        }
+      } else {
+        validation.emplace(
+            hf_, reference_,
+            CASCIOrbitals{orbitals_.active,
+                          result.occupied.Span().first(closed_count)});
+      }
+      if (validation) {
+        electrons = validation->ActiveElectrons();
+      }
       if (options.fixed_projector_electrons) {
         const auto total = *options.fixed_projector_electrons;
-        ArrayRequire(!kSpatial && total >= closed_count && total <= o,
+        ArrayRequire(!kSpatial && total >= closed_count && total <= o &&
+                         (!initial_ || electrons == total - closed_count),
                      ArrayErrorCode::kLayout);
         electrons = total - closed_count;
       }
@@ -423,7 +484,7 @@ class MCSCF {
       if constexpr (requires { hf_.HamiltonianModel(); }) {
         const auto model = hf_.HamiltonianModel();
         classical = SCFClassicalEnergy(mol.View(), model);
-        if constexpr (kSpatial) {
+        if constexpr (kSpatial || kTwoComponent) {
           coulomb = model.CoulombScale();
         } else if constexpr (std::same_as<typename HF::Model::Representation,
                                           Rkb4C>) {
@@ -476,7 +537,7 @@ class MCSCF {
       return 1UZ;
     };
     const auto available = [&] {
-      return std::min(limit - reference_.Bytes(),
+      return std::min(limit - reference_bytes,
                       mol.ResourceOwner()->AvailableBytes());
     };
     const auto fixed = result.occupied.Bytes();
@@ -506,7 +567,36 @@ class MCSCF {
         return CIDeterminantSpace::Dimension(a, electrons);
       }
     };
+    constexpr bool kSingleC1STP =
+        !kDMRG && !kDirect && n == 1 && Group::kOrder == 1 && !kDouble;
+    // An odd-electron spinor may have a degenerate partner in this sector.
+    constexpr bool kSingleDirac = kSingleC1STP && requires {
+      requires std::same_as<typename HF::Model::Representation, Rkb4C>;
+    };
+    const bool fitted_dirac_ground =
+        kSingleDirac && algorithm == MCSCFAlgorithm::kWMK &&
+        mol.View().coulomb && levels[0].target.index == 0 && electrons % 2 == 0;
+    const bool dirac_fit = fitted_dirac_ground && a >= 8 && a <= 16 &&
+                           dimension(levels[0]) > kMCSCFDenseSpinorLimit;
     bool compact_sector_owners = [&] {
+      if constexpr (kSingleC1STP) {
+        // Compact fitted Dirac sectors also spend more on Davidson
+        // reductions than on sharing one converged root with a peer.
+        const auto spinor_limit = context.Size() > context.MaxNodeSize() ||
+                                          (context.Size() == 2 && dirac_fit)
+                                      ? 1024UZ
+                                      : kMCSCFDenseSpinorLimit;
+        return context.Size() > 1 && algorithm == MCSCFAlgorithm::kWMK &&
+               levels[0].target.index == 0 &&
+               dimension(levels[0]) <= (kSpatial ? 512UZ : spinor_limit);
+      }
+      if constexpr (kMultistateSpinor && !kDirect) {
+        // The threaded STP page cache can hold this sector on one owner.
+        return algorithm == MCSCFAlgorithm::kWMK && sector_count == 1 &&
+               context.Size() == 2 && a <= 16 &&
+               !context.MaxCount(ThreadingFor(context.Policy()).outer_threads <
+                                 4);
+      }
       if constexpr (kSpatial && !kDMRG && n > 1) {
         // shortcut: calibrated on two compact scalar sectors on four cores.
         return a == 6 && sector_count == 2 && context.Size() == 4 &&
@@ -697,9 +787,13 @@ class MCSCF {
               }
             });
           }
-          FillInto(matrix(rotation), T{});
-          for (auto p = 0UZ; p < r; ++p) {
-            matrix(rotation).At({p, p}) = 1.;
+          if (initial_) {
+            CopyInto(initial_->Rotation(), matrix(rotation));
+          } else {
+            FillInto(matrix(rotation), T{});
+            for (auto p = 0UZ; p < r; ++p) {
+              matrix(rotation).At({p, p}) = 1.;
+            }
           }
           const auto finish_active = [&](bool accept,
                                          bool clear_model = false) {
@@ -923,8 +1017,20 @@ class MCSCF {
                                   : stage == MCSCFActiveStage::kModel
                                       ? DMRGSolveMode::kModel
                                       : DMRGSolveMode::kTrial;
+                const auto observe = [&](const DMRGSweepReport* report) {
+                  if (observe_dmrg) {
+                    ci_context.Validate([&] {
+                      if (ci_context.Rank() == 0) {
+                        options.dmrg_progress(stage, result.active_evaluations,
+                                              slots[first], report);
+                      }
+                    });
+                  }
+                };
+                observe(nullptr);
                 dmrg_->SolveInto(input, values.Span(), binding, mode);
                 const auto report = dmrg_->SweepReport();
+                observe(&report);
                 const auto discarded = std::max(0., report.discarded_weight);
                 valid = report.energy_change &&
                         *report.energy_change <= options.dmrg_energy_accuracy &&
@@ -1540,20 +1646,36 @@ class MCSCF {
                   };
                   const auto guard = (cross.Size() ? 2UZ : 0UZ) +
                                      (same_irrep_reversal ? 1UZ : 0UZ);
-                  if constexpr (kSpatial) {
-                    const CISpinCSFSelection selection{
-                        spin,
-                        {labels.Span().subspan(closed_count),
-                         levels[first].target.irrep,
-                         labels.Span().first(closed_count)}};
+                  if constexpr (kDouble) {
+                    valid &= sectors->template WithRoots<kDirect>(
+                        levels[first].target.irrep,
+                        ArrayMultiply(roots, stride),
+                        ArrayMultiply(guard, stride), ci_budget, sector_context,
+                        use_states, &ci_search[first], seed);
+                  } else {
                     const auto solve = [&](std::size_t guards) {
-                      return WithMCSCFSpatialSTP<Group, kDirect>(
-                          input, selection, roots, ci_budget, sector_context,
-                          use_states, guards, &ci_search[first], seed);
+                      if constexpr (kSpatial) {
+                        const CISpinCSFSelection selection{
+                            spin,
+                            {labels.Span().subspan(closed_count),
+                             levels[first].target.irrep,
+                             labels.Span().first(closed_count)}};
+                        return WithMCSCFSpatialSTP<Group, kDirect>(
+                            input, selection, roots, ci_budget, sector_context,
+                            use_states, guards, &ci_search[first], seed);
+                      } else {
+                        return WithMCSCFSpinorSTP<kDirect>(
+                            input, roots, ci_budget, sector_context, use_states,
+                            guards, &ci_search[first], seed);
+                      }
                     };
-                    if constexpr (n == 1 && Group::kOrder > 1 && !kDirect) {
+                    if constexpr (n == 1 && !kDirect) {
+                      const bool try_single =
+                          kSpatial ? (Group::kOrder > 1 && r >= 48 && r <= 64 &&
+                                      a >= 8)
+                                   : dirac_fit;
                       if (stage == MCSCFActiveStage::kModel && guard == 2 &&
-                          roots == 1 && r >= 48 && r <= 64 && a >= 8) {
+                          roots == 1 && try_single) {
                         // Squared overlaps with orthonormal roots sum to at
                         // most one. Leave a margin above half for roundoff.
                         const auto prior_search = ci_search[first];
@@ -1567,22 +1689,13 @@ class MCSCF {
                       }
                     }
                     valid &= solve(guard);
-                  } else if constexpr (kDouble) {
-                    valid &= sectors->template WithRoots<kDirect>(
-                        levels[first].target.irrep,
-                        ArrayMultiply(roots, stride),
-                        ArrayMultiply(guard, stride), ci_budget, sector_context,
-                        use_states, &ci_search[first], seed);
-                  } else {
-                    valid &= WithMCSCFSpinorSTP<kDirect>(
-                        input, roots, ci_budget, sector_context, use_states,
-                        guard, &ci_search[first], seed);
                   }
                 }
               };
-              if (groups == 1) {
+              if (groups == 1 &&
+                  (!compact_sector_owners || ci_context.Size() == 1)) {
                 solve_sectors(ci_context, 0);
-              } else if constexpr (n > 1) {
+              } else if constexpr (n > 1 || kSingleC1STP) {
                 std::ranges::fill(member_storage, T{});
                 const auto rank = as<std::size_t>(ci_context.Rank());
                 const auto lane = rank % groups;
@@ -1637,8 +1750,10 @@ class MCSCF {
                   return false;
                 }
                 // Only the sector leaders contribute weighted densities.
-                ci_context.Sum(one(2).Storage());
-                ci_context.Sum(two(3).Storage());
+                if (groups > 1) {
+                  ci_context.Sum(one(2).Storage());
+                  ci_context.Sum(two(3).Storage());
+                }
                 if (!member_storage.empty()) {
                   ci_context.ReduceSum(
                       std::span<const T>(member_storage),
@@ -1742,10 +1857,16 @@ class MCSCF {
             return false;
           }();
           Buffer<double> resident_coulomb;
-          if constexpr (kSpatial && !kDMRG && n == 1) {
-            const auto aos = reference_.Frame().dimension;
-            if (coulomb != 0. && aos >= 48 && aos <= 64 && o <= 16 &&
-                levels[0].target.index == 0 && compact_spatial_ci &&
+          if constexpr (!kDMRG && ((kSpatial && n == 1) || kTwoComponent)) {
+            const auto aos =
+                reference_.Frame().dimension / (kTwoComponent ? 2 : 1);
+            const bool reuse = kTwoComponent
+                                   ? algorithm == MCSCFAlgorithm::kWMK &&
+                                         options.max_cycles && m && aos >= 24
+                                   : aos >= 48 && aos <= 64 && o <= 16 &&
+                                         levels[0].target.index == 0 &&
+                                         compact_spatial_ci;
+            if (!mol.View().coulomb && coulomb != 0. && reuse &&
                 (options.integrals == GtoBackend::kLibcint ||
                  options.integrals == GtoBackend::kMd)) {
               const auto pairs = PairCount(aos, PairKind::kSymmetric);
@@ -1764,33 +1885,44 @@ class MCSCF {
               }
             }
           }
-          const auto with_spatial_mixed =
-              [&]<bool wmk>(const CITrialOrbitals<double>* trial,
-                            std::size_t retained, bool occupied_only,
-                            auto&& consume) {
-                bool published = false;
-                const auto execute = [&] {
-                  WithMCSCFSpatialMixedFrame<wmk>(
-                      reference_, trial, occupied, options.integrals, coulomb,
-                      context,
-                      [&](auto&&... args) {
-                        published = true;
-                        consume(std::forward<decltype(args)>(args)...);
-                      },
-                      method_limit() - retained, occupied_only,
-                      resident_coulomb.Span());
-                };
-                try {
-                  execute();
-                } catch (const ArrayError& error) {
-                  if (published || !resident_coulomb.Size() ||
-                      error.Code() != ArrayErrorCode::kWorkspace) {
-                    throw;
-                  }
-                  resident_coulomb = {};
-                  execute();
-                }
+          // The normal-ordered Hamiltonian and generalized Fock are linear in
+          // the mixed integrals. Sum those small results instead of OOON.
+          const bool additive = context.Size() > 1 && mol.View().coulomb && o;
+          const auto with_mixed = [&]<bool wmk>(const CITrialOrbitals<T>* trial,
+                                                std::size_t retained,
+                                                bool occupied_only,
+                                                auto&& consume) {
+            bool published = false;
+            const auto execute = [&] {
+              const auto publish = [&](auto&&... args) {
+                published = true;
+                consume(std::forward<decltype(args)>(args)...);
               };
+              const auto scope = !wmk && additive ? MCSCFMixedScope::kAdditive
+                                                  : MCSCFMixedScope::kComplete;
+              if constexpr (kSpatial) {
+                WithMCSCFSpatialMixedFrame<wmk>(
+                    reference_, trial, occupied, options.integrals, coulomb,
+                    context, publish, method_limit() - retained, occupied_only,
+                    resident_coulomb.Span(), scope);
+              } else {
+                WithMCSCFSpinorMixedFrame<wmk>(
+                    hf_, reference_, trial, occupied, options.integrals,
+                    context, publish, method_limit() - retained,
+                    resident_coulomb.Span(), occupied_only, scope);
+              }
+            };
+            try {
+              execute();
+            } catch (const ArrayError& error) {
+              if (published || !resident_coulomb.Size() ||
+                  error.Code() != ArrayErrorCode::kWorkspace) {
+                throw;
+              }
+              resident_coulomb = {};
+              execute();
+            }
+          };
           const bool cross_node = context.MaxNodeSize() < context.Size();
           // shortcut: the compact route is calibrated on single-root C1*.
           const bool compact_kr_fit = kCompactKR && r <= 32 &&
@@ -1846,7 +1978,8 @@ class MCSCF {
                                     NDArray<const T, 2> cross,
                                     std::array<MCSCFRootReport, n>& reports,
                                     auto& coefficients, auto& gradient,
-                                    auto& update, double minimum_reduction) {
+                                    auto& update, double minimum_reduction,
+                                    bool initial_evaluation = false) {
             bool valid = true;
             const auto live_frame = result.frame ? result.frame->Bytes() : 0;
             context.Require(live_frame <= work.AvailableBytes(),
@@ -1884,9 +2017,16 @@ class MCSCF {
               };
               double core = 0.;
               context.Validate([&] {
-                core = MCSCFNormalOrderInto<kSpatial>(h, g, occupied, classical,
-                                                      one(0), two(1));
+                core = MCSCFNormalOrderInto<kSpatial>(
+                    h, g, occupied,
+                    additive && context.Rank() != 0 ? 0. : classical, one(0),
+                    two(1));
               });
+              if (additive) {
+                context.Sum(std::span(&core, 1));
+                context.Sum(one(0).Storage());
+                context.Sum(two(1).Storage());
+              }
               TensorMemoryPlan<T, n> one_layout;
               Buffer<T> member_one;
               if (algorithm == MCSCFAlgorithm::kSuperCI) {
@@ -1906,8 +2046,9 @@ class MCSCF {
                   CopyInto(d1, dest, alpha, beta);
                 }
               };
-              const auto stage =
-                  trial ? MCSCFActiveStage::kTrial : MCSCFActiveStage::kInitial;
+              const auto stage = trial && !initial_evaluation
+                                     ? MCSCFActiveStage::kTrial
+                                     : MCSCFActiveStage::kInitial;
               const auto solve = [&](ExecutionContext& active_context) {
                 return solve_active(active_context, version, core, cross,
                                     reports, coefficients, one, two,
@@ -2002,6 +2143,12 @@ class MCSCF {
                 const NDArray<T, 2> f(gf.Span(), {r, o});
                 MCSCFGeneralizedFockInto<kSpatial>(h, g, one(2).AsConst(),
                                                    two(3).AsConst(), f);
+              });
+              if (additive) {
+                context.Sum(gf.Span());
+              }
+              context.Validate([&] {
+                const NDArray<const T, 2> f(gf.Span(), {r, o});
                 const auto projected =
                     kDouble ? physical_gradient.Span() : gradient.Span();
                 for (auto k = 0UZ; k < singles_count; ++k) {
@@ -2161,14 +2308,8 @@ class MCSCF {
               });
               capture_restart();
             };
-            if constexpr (kSpatial) {
-              with_spatial_mixed.template operator()<false>(
-                  trial, retained, false, consume_mixed);
-            } else {
-              WithMCSCFSpinorMixedFrame(
-                  hf_, reference_, trial, occupied, options.integrals, context,
-                  consume_mixed, method_limit() - retained);
-            }
+            with_mixed.template operator()<false>(trial, retained, false,
+                                                  consume_mixed);
             return valid;
           };
           const auto norms = [&] {
@@ -2194,7 +2335,10 @@ class MCSCF {
             return false;
           }();
           const auto stationary_roundoff = [&] {
-            if ((large_owner_fit || compact_kr_fit || compact_scalar_fit) &&
+            // Even small Dirac sectors can have an unresolved energy change
+            // before the largest orbital gradient has reached its tolerance.
+            if ((large_owner_fit || compact_kr_fit || compact_scalar_fit ||
+                 fitted_dirac_ground) &&
                 result.gradient_max > options.gradient_tolerance &&
                 result.gradient_max <= 10 * options.gradient_tolerance) {
               return std::min(options.energy_tolerance,
@@ -2205,12 +2349,25 @@ class MCSCF {
           };
           Buffer<T> wmk_trial_origin;
           bool accepted_refit = false;
+          // Each internal complex rotation contributes two real coordinates.
+          // Once the complete Hessian no longer fits, prefer a joint model.
+          const bool wide_dirac =
+              dirac_fit && internal_count > kMCSCFWMKCompleteLimit / 2;
+          const bool joint_spinor_fit =
+              (dirac_fit || (kMultistateSpinor && m > kMCSCFWMKCompleteLimit) ||
+               (kWideKRSTP && m > kMCSCFWMKExtendedLimit)) &&
+              internal_count < m;
           const auto wmk_step = [&](bool internal, bool fixed = false,
                                     bool allow_refit = true,
                                     std::optional<std::size_t> step_limit =
                                         {}) {
             wmk_trial_origin = {};
-            const auto fit_limit = step_limit.value_or(options.wmk_microsteps);
+            // Anchor the starting active space before fitting all rotations.
+            const auto fit_limit =
+                internal && wide_dirac && joint_spinor_fit &&
+                        result.iterations == 0
+                    ? 1UZ
+                    : step_limit.value_or(options.wmk_microsteps);
             const auto coordinates =
                 internal ? wmk_indices.Span().first(internal_count)
                          : wmk_indices.Span();
@@ -2267,8 +2424,7 @@ class MCSCF {
                   dimension <= kMCSCFWMKExtendedLimit && electronic >= 64 &&
                   electronic <= Model::kExtendedActivePairLimit && a >= 8 &&
                   microsteps >= 8;
-              const bool parallel_mixed = kSpatial && Group::kOrder == 1 &&
-                                          !internal && electronic >= 32;
+              const bool parallel_mixed = electronic >= 32;
               std::optional<Model> model;
               TensorMemoryPlan<T, 9> layout;
               for (auto i = 0; i < 4; ++i) {
@@ -2287,7 +2443,11 @@ class MCSCF {
               const bool packed_pairs =
                   !internal &&
                   (electronic <= Model::kActivePairLimit || extended ||
-                   spatial_pairs(electronic)) &&
+                   (reference_.Frame().layout == AOFrameLayout::kRkb &&
+                    (electronic <= Model::kExtendedActivePairLimit ||
+                     reference_.Molecule().View().coulomb)) ||
+                   spatial_pairs(electronic) ||
+                   (kSpatial && reference_.Molecule().View().coulomb)) &&
                   fit_context.AgreePrepared([&] {
                     return model->TryPrepareActivePairs(resource,
                                                         work.AvailableBytes());
@@ -2298,18 +2458,20 @@ class MCSCF {
               const bool compact_spinor_fock = kTwoComponent && !kDouble &&
                                                !kDMRG && packed_pairs &&
                                                Group::kOrder == 1 && n == 1;
-              if (!internal && a >= 8 &&
-                  (electronic >= 64 || compact_spinor_fock) &&
+              if (!internal &&
+                  (panels.packed ||
+                   (a >= 8 && (electronic >= 64 || compact_spinor_fock))) &&
                   !fit_context.AgreePrepared([&] {
                     return model->TryPrepareFockContraction(
                         resource, work.AvailableBytes(), a);
                   })) {
                 model->ReleaseFockContraction();
               }
-              if constexpr ((kSpatial || kTwoComponent) && !kDMRG && !kDouble &&
-                            n == 1 && Group::kOrder == 1) {
-                if (!internal && !fixed && o >= 8 &&
-                    levels[0].target.index == 0 &&
+              if constexpr ((!kDMRG && kSingleC1Spinor) || kWideKRSTP) {
+                if (!internal && !fixed &&
+                    (o >= 8 || reference_.Molecule().View().coulomb) &&
+                    (kWideKRSTP ? panels.packed != nullptr
+                                : levels[0].target.index == 0) &&
                     !fit_context.AgreePrepared([&] {
                       return model->TryPrepareMixedGemm(resource,
                                                         work.AvailableBytes());
@@ -2367,11 +2529,14 @@ class MCSCF {
                   });
                   return MCSCFWMKPoint{value, 0.};
                 }
+                const bool split = !origin && !internal &&
+                                   (panels.packed || o > 16) &&
+                                   model->CanSplitActive();
                 fit_context.Validate([&] {
-                  core = internal
-                             ? model->ActiveExactOccupied(full_x, classical,
-                                                          one(0), two(1))
-                             : model->Active(full_x, classical, one(0), two(1));
+                  core = internal ? model->ActiveExactOccupied(
+                                        full_x, classical, one(0), two(1))
+                                  : model->Active(full_x, classical, one(0),
+                                                  two(1), split);
                   const auto u = model->Unitary();
                   for (auto p = 0UZ; p < o; ++p) {
                     for (auto q = 0UZ; q < o; ++q) {
@@ -2390,6 +2555,11 @@ class MCSCF {
                     }
                   }
                 });
+                if (split) {
+                  fit_context.Sum(std::span(&core, 1));
+                  fit_context.Sum(one(0).Storage());
+                  fit_context.Sum(two(1).Storage());
+                }
                 std::array<MCSCFRootReport, n> roots{};
                 ++version.revision;
                 const auto solve = [&] {
@@ -2443,11 +2613,22 @@ class MCSCF {
                     check_origin(energy(roots));
                   }
                 });
+                if (split) {
+                  fit_context.Sum(g.Storage());
+                }
                 return MCSCFWMKPoint{energy(roots), residual};
               };
               const auto hessian = [&](auto q, auto bq) {
+                // Only a matrix-free chart with an analytic diagonal calls
+                // the action on the same directions in every rank.
+                const bool collective = (std::same_as<Chart, SCFOrbitalChart> ||
+                                         kSCFRealCoordinates<Chart>) &&
+                                        (kSpatial || panels.packed ||
+                                         !panels.electronic_index.empty()) &&
+                                        dimension > kMCSCFWMKCompleteLimit;
                 model->Hessian(expand(q), frozen_one.AsConst(),
-                               frozen_two.AsConst(), full_gradient);
+                               frozen_two.AsConst(), full_gradient,
+                               collective ? &fit_context : nullptr);
                 project(bq);
               };
               const auto proposed =
@@ -2491,21 +2672,41 @@ class MCSCF {
                 }
                 return refresh_base;
               };
-              const auto diagonal =
-                  [&](std::size_t j) -> std::optional<double> {
-                if constexpr (kSpatial && !kDMRG && Group::kOrder == 1 &&
-                              n == 1 && std::same_as<Chart, SCFOrbitalChart>) {
-                  // shortcut: measured compact C1 fits, until other layouts
-                  // have an independent diagonal and trajectory check.
-                  if (!internal && !fixed && levels[0].target.index == 0 &&
-                      dimension > kMCSCFWMKExtendedLimit && dimension <= 1024 &&
-                      electronic < 2 * Model::kActivePairLimit) {
-                    return model->RealOriginHessianDiagonal(
-                        chart.Pairs()[coordinates[j]], frozen_one.AsConst(),
-                        frozen_two.AsConst());
+              const auto diagonal = [&](std::span<double> values) {
+                if constexpr (std::same_as<Chart, SCFOrbitalChart> ||
+                              kSCFRealCoordinates<Chart>) {
+                  if (dimension > kMCSCFWMKCompleteLimit) {
+                    const auto ranks = as<std::size_t>(fit_context.Size()),
+                               rank = as<std::size_t>(fit_context.Rank());
+                    const auto fill = [&] {
+                      if (ranks > 1) {
+                        std::ranges::fill(values, 0.);
+                      }
+                      fit_context.ForEach(
+                          values.size() / ranks +
+                              (rank < values.size() % ranks),
+                          [&](std::size_t k, WorkerContext) {
+                            const auto j = rank + k * ranks;
+                            T unit{1.};
+                            if constexpr (!std::same_as<T, double>) {
+                              if (j >= count) {
+                                unit = T{0., 1.};
+                              }
+                            }
+                            values[j] = model->OriginHessianDiagonal(
+                                coordinates[j % count], unit,
+                                frozen_one.AsConst(), frozen_two.AsConst());
+                          });
+                    };
+                    if (ranks > 1) {
+                      fit_context.Sum(values, fill);
+                    } else {
+                      fill();
+                    }
+                    return true;
                   }
                 }
-                return std::nullopt;
+                return false;
               };
               auto model_noise = fixed ? 0. : stationary_roundoff();
               if (wide_direct_fit &&
@@ -2517,6 +2718,11 @@ class MCSCF {
                              32 * std::numeric_limits<double>::epsilon() *
                                  std::abs(result.energy)));
               }
+              // Keep enough real AH directions for both quadratures of the
+              // degenerate spinors. A truncated fit still checks the physical
+              // step.
+              auto subspace = dirac_fit && !fixed ? 2 * kMCSCFWMKSubspace
+                                                  : kMCSCFWMKSubspace;
               const auto optimize = [&](bool complete) {
                 return MCSCFWMKMicroInto<kSCFRealCoordinates<Chart>>(
                     space, model_evaluate, hessian, finish, packed,
@@ -2528,7 +2734,8 @@ class MCSCF {
                     kTwoComponent && !kDouble && !kDMRG
                         ? EighDriver::kDivideConquer
                         : EighDriver::kQr,
-                    wide_direct_fit);
+                    wide_direct_fit, joint_spinor_fit && !internal && !fixed,
+                    subspace);
               };
               bool complete = !fixed && dimension > kMCSCFWMKSubspace &&
                               (dimension <= kMCSCFWMKCompleteLimit ||
@@ -2541,7 +2748,9 @@ class MCSCF {
                   if (error.Code() != ArrayErrorCode::kWorkspace) {
                     throw;
                   }
-                  if (!model->ReleaseMixedGemm()) {
+                  if (!complete && subspace > kMCSCFWMKSubspace) {
+                    subspace = kMCSCFWMKSubspace;
+                  } else if (!model->ReleaseMixedGemm()) {
                     if (model->ReleaseActivePairs()) {
                       if (extended) {
                         complete = false;
@@ -2594,6 +2803,12 @@ class MCSCF {
                                      options.gradient_tolerance)) &&
                            compact_spatial_ci;
                   } else {
+                    // The full internal Hessian has independent columns.
+                    if (internal &&
+                        (panels.packed || !kSCFRealCoordinates<Chart>) &&
+                        count >= kMCSCFWMKSubspace) {
+                      return false;
+                    }
                     return (!kDouble || compact_kr_owner) && !fixed &&
                            count <= kMCSCFWMKCompleteLimit / 2 &&
                            levels[0].target.index == 0 &&
@@ -2815,14 +3030,7 @@ class MCSCF {
                   fixed ? options.fixed_ci_restart_microsteps : fit_limit);
             };
             const auto* accepted = result.frame ? &*result.frame : nullptr;
-            if constexpr (kSpatial) {
-              with_spatial_mixed.template operator()<true>(accepted, 0,
-                                                           internal, build);
-            } else {
-              WithMCSCFSpinorMixedFrame<true>(hf_, reference_, accepted,
-                                              occupied, options.integrals,
-                                              context, build, method_limit());
-            }
+            with_mixed.template operator()<true>(accepted, 0, internal, build);
             if (fixed) {
               result.fixed_ci_model_evaluations += total.solves;
               result.fixed_ci_microsteps += total.microsteps;
@@ -2841,7 +3049,8 @@ class MCSCF {
             }
             result.wmk.updates += total.updates;
             result.wmk.actions += total.actions;
-            return wmk_trial_origin.Size() || report.microsteps != 0;
+            return wmk_trial_origin.Size() || report.microsteps != 0 ||
+                   (joint_spinor_fit && !internal && total.reduction > 0.);
           };
           const auto extrapolate = [&] {
             auto x = mix_direction.Span();
@@ -3083,12 +3292,8 @@ class MCSCF {
                    (std::abs(reduction) <= options.energy_tolerance &&
                     trial_gradient_within(options.gradient_tolerance))) &&
                   (!polish_slack || reduction > slack ||
-                   !context.MaxCount(std::ranges::any_of(
-                       trial_coupling.Span(), [&](auto value) {
-                         return 2 * std::abs(value) >
-                                std::max(options.gradient_tolerance,
-                                         .8 * result.gradient_max);
-                       })))) {
+                   trial_gradient_within(std::max(options.gradient_tolerance,
+                                                  .8 * result.gradient_max)))) {
                 const auto previous_gradient = result.gradient_max;
                 if (fixed && algorithm == MCSCFAlgorithm::kWMK &&
                     context.MaxCount(std::ranges::any_of(
@@ -3160,6 +3365,13 @@ class MCSCF {
                 direction.Span()[k] =
                     scale * (signs.Span()[k] > 0 ? g : -ArrayConjugate(g));
               }
+              if (joint_spinor_fit) {
+                // Both partners of a Kramers rotation have the same HF gap.
+                const auto [p, q] = chart.Pairs()[k];
+                const auto energies = reference_.Energies();
+                direction.Span()[k] /=
+                    std::max(1., std::abs(energies[p] - energies[q]));
+              }
             }
             result.wmk.reduction = 0.;
             return try_step(false, direction.Span(), options.max_backtracks,
@@ -3197,8 +3409,11 @@ class MCSCF {
                            packing.Span());
                 for (auto frozen : occupied.first(result.frozen)) {
                   for (auto row = 0UZ; row < r; ++row) {
+                    const auto expected =
+                        initial_ ? initial_->Rotation().At({row, frozen})
+                                 : T(row == frozen);
                     ArrayRequire(std::abs(matrix(rotation).At({row, frozen}) -
-                                          T(row == frozen)) <= 1e-10,
+                                          expected) <= 1e-10,
                                  ArrayErrorCode::kLayout);
                   }
                 }
@@ -3243,9 +3458,16 @@ class MCSCF {
             }
 #endif
             if (options.restart_checkpoint.empty()) {
+              if (initial_) {
+                context.Validate([&] {
+                  result.frame.emplace(reference_, matrix(rotation).AsConst(),
+                                       method_limit(), light_speed);
+                });
+              }
               context.Require(
-                  evaluate(nullptr, {}, result.roots, result.coefficients,
-                           coupling, direction, kInitialReduction),
+                  evaluate(result.frame ? &*result.frame : nullptr, {},
+                           result.roots, result.coefficients, coupling,
+                           direction, kInitialReduction, true),
                   ArrayErrorCode::kNumeric);
             }
             ready = true;
@@ -3258,6 +3480,14 @@ class MCSCF {
                           options.energy_tolerance);
             };
             for (;;) {
+              if (options.progress) {
+                context.Validate([&] {
+                  if (context.Rank() == 0) {
+                    options.progress(result.iterations, result.energy,
+                                     result.energy_change, result.gradient_max);
+                  }
+                });
+              }
               if (converged()) {
                 result.status = MCSCFStatus::kConverged;
                 break;
@@ -3303,6 +3533,15 @@ class MCSCF {
               }
               if (!accepted && algorithm == MCSCFAlgorithm::kWMK) {
                 const auto joint_first = [&] {
+                  // In a large multistate spinor chart, the joint model
+                  // already includes the expensive internal root fits.
+                  if (dirac_fit) {
+                    return wide_dirac && result.iterations > 0 &&
+                           joint_spinor_fit;
+                  }
+                  if constexpr (kMultistateSpinor || kWideKRSTP) {
+                    return joint_spinor_fit;
+                  }
                   if constexpr (kSpatial && !kDMRG && Group::kOrder == 1 &&
                                 n == 1) {
                     if (result.iterations == 0 && internal_count &&
@@ -3434,6 +3673,7 @@ class MCSCF {
   const HF& hf_;
   SCFResult<T> reference_;
   MCSCFOrbitals orbitals_;
+  const PreparedOrbitals<T>* initial_ = nullptr;
   [[no_unique_address]] std::conditional_t<kDMRG, DMRG*, std::nullptr_t> dmrg_ =
       nullptr;
 };
@@ -3455,6 +3695,13 @@ class MCSCF<HF, Group, Antiunitary, backend, DMRG, MCSCFStates<n>>
 
   using Driver::Run;
 
+  MCSCF WithInitialOrbitals(
+      const PreparedOrbitals<typename HF::Scalar>& prepared) const {
+    return MCSCF(Driver::WithInitialOrbitals(prepared), targets_);
+  }
+  MCSCF WithInitialOrbitals(
+      const PreparedOrbitals<typename HF::Scalar>&&) const = delete;
+
   auto Run(MCSCFAlgorithm algorithm = MCSCFAlgorithm::kWMK,
            const MCSCFOptions& options = {}) const {
     return Driver::Run(targets_, algorithm, options);
@@ -3467,6 +3714,8 @@ class MCSCF<HF, Group, Antiunitary, backend, DMRG, MCSCFStates<n>>
   }
 
  private:
+  MCSCF(Driver driver, MCSCFStates<n> targets)
+      : Driver(std::move(driver)), targets_(std::move(targets)) {}
   MCSCFStates<n> targets_;
 };
 

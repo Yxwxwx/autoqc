@@ -12,6 +12,7 @@
 #include "utils/allocator.hpp"
 #include "utils/cast.hpp"
 #include "utils/ndarray.hpp"
+#include "utils/solver.hpp"
 #if defined(AUTOQC_USE_HDF5)
 #include "utils/mixing_storage.hpp"
 #endif
@@ -20,6 +21,59 @@
 #endif
 
 namespace autoqc {
+
+TEST(Mixing, TallSpinorHistoryUsesRealCoefficients) {
+  using C = std::complex<double>;
+  constexpr auto n = 65537UZ;
+  NDArraySpace<double> states(1);
+  NDArraySpace<C, double> errors(n);
+  const MixingOptions options{.history = 3, .execution = {}};
+  const auto plan = DIISWorkspace(states, errors, options);
+  BudgetAllocator budget(SystemAllocator(), plan.Bytes());
+  auto backing = plan.Allocate(budget.GetAllocator());
+  ASSERT_TRUE(backing);
+  MixingWorkspace workspace(plan, states, errors, backing.Value().Span());
+  auto storage = AllocateSolverBuffer<C>(SystemAllocator(), n);
+  const NDArray<C, 1> error(storage.Span(), {n});
+  FillInto(error, C{});
+  std::array<double, 1> state{1.}, result{};
+  const NDArray<double, 1> x(state, {1}), out(result, {1});
+  MixingHistory history;
+  // The first error is purely imaginary, the second purely real.
+  error.At({n - 1}) = C{0, 1};
+  history =
+      PushMixingHistoryInto(workspace, history, x.AsConst(), error.AsConst());
+  state.front() = 6.;
+  error.At({n - 1}) = 2.;
+  history =
+      PushMixingHistoryInto(workspace, history, x.AsConst(), error.AsConst());
+  const auto report = DIISInto(workspace, history, out, options);
+  ASSERT_TRUE(report.extrapolated);
+  EXPECT_NEAR(result.front(), 2., 1e-13);
+  EXPECT_NEAR(report.fitted_residual, std::sqrt(.8), 1e-13);
+  // Wrap the ring. The three remaining errors are orthogonal with
+  // squared lengths 4, 1, 1, hence the weights are (1,4,4)/9.
+  state.front() = 3.;
+  error.At({n - 1}) = 0.;
+  error.At({0}) = 1.;
+  history =
+      PushMixingHistoryInto(workspace, history, x.AsConst(), error.AsConst());
+  state.front() = 9.;
+  error.At({0}) = 0.;
+  error.At({n - 1}) = C{0, 1};
+  history =
+      PushMixingHistoryInto(workspace, history, x.AsConst(), error.AsConst());
+  auto damped = options;
+  damped.damping = .5;
+  if (damped.execution.blas.SupportsThreads(2)) {
+    damped.execution.max_threads = 2;
+  }
+  const auto wrapped = DIISInto(workspace, history, out, damped);
+  ASSERT_TRUE(wrapped.extrapolated);
+  EXPECT_NEAR(result.front(), 7.5, 1e-13);
+  EXPECT_NEAR(wrapped.fitted_residual, 2. / 3, 1e-13);
+  EXPECT_EQ(budget.Stats().allocations, 1);
+}
 
 TEST(Mixing, DIISIndependentStateErrorShapesAndCopiedBoundedHistory) {
   NDArraySpace<double> states(3), errors(2);

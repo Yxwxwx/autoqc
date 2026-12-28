@@ -12,6 +12,7 @@
 #include <optional>
 #include <span>
 #include <type_traits>
+#include <utility>
 
 #include "mol/atomic.hpp"
 #include "mol/basis.hpp"
@@ -390,13 +391,96 @@ class AtomicValenceSelector {
                          byte_limit);
   }
 
+  // Pass the original target Gram and target-to-working cross overlap to
+  // consume. All views and the temporary allocator are scoped to the call.
+  template <class Consume>
+  decltype(auto) WithTargetOverlaps(
+      std::span<const AtomicOrbitalTarget> targets, std::size_t byte_limit,
+      Consume&& consume) const {
+    return WithReference(
+        targets, byte_limit,
+        [&](const Mole& source, std::span<const std::size_t> map,
+            Allocator temporary, std::size_t available) -> decltype(auto) {
+          const auto visit = [&](auto&& action) {
+            ForEachMinimalAtomicTarget(molecule_.View(), source.View(), map,
+                                       request_.representation, targets,
+                                       action);
+          };
+          std::size_t rank = 0;
+          visit([&](const auto&) { rank = ArraySizeAdd(rank, 1); });
+          ArrayRequire(rank > 0, ArrayErrorCode::kBounds);
+          const auto n = molecule_.NumAOs(request_.representation);
+          const auto m = source.NumAOs(request_.representation);
+          BudgetAllocator phase(temporary, available);
+          const auto alloc = phase.GetAllocator();
+          const auto remaining = [&] {
+            return phase.Limit() - phase.Stats().live_bytes;
+          };
+          auto labels = GtoAllocate<AtomicOrbitalLabel>(alloc, rank);
+          std::size_t next = 0;
+          visit([&](const auto& label) { labels.Span()[next++] = label; });
+          auto metric_data = GtoAllocate<T>(alloc, ArrayMultiply(rank, rank));
+          auto cross_data = GtoAllocate<T>(alloc, ArrayMultiply(rank, n));
+          const NDArray<T, 2> metric(metric_data.Span(), {rank, rank});
+          const NDArray<T, 2> cross(cross_data.Span(), {rank, n});
+          {
+            auto buffer = GtoAllocate<T>(alloc, ArrayMultiply(m, m));
+            const NDArray<T, 2> raw(buffer.Span(), {m, m});
+            CrossOverlapInto(source.View(), source.View(), request_, raw, alloc,
+                             ArraySizeAdd(remaining(), buffer.Bytes()));
+            for (std::size_t i = 0; i < rank; ++i) {
+              for (std::size_t j = 0; j < rank; ++j) {
+                metric.At({i, j}) = raw.At({labels.Span()[i].reference_ao,
+                                            labels.Span()[j].reference_ao});
+              }
+            }
+          }
+          {
+            auto buffer = GtoAllocate<T>(alloc, ArrayMultiply(m, n));
+            const NDArray<T, 2> raw(buffer.Span(), {m, n});
+            CrossOverlapInto(source.View(), molecule_.View(), request_, raw,
+                             alloc, ArraySizeAdd(remaining(), buffer.Bytes()));
+            for (std::size_t i = 0; i < rank; ++i) {
+              for (std::size_t j = 0; j < n; ++j) {
+                cross.At({i, j}) = raw.At({labels.Span()[i].reference_ao, j});
+              }
+            }
+          }
+          return consume(MakeAOFrame(molecule_.View(), request_.representation),
+                         source,
+                         std::span<const AtomicOrbitalLabel>(labels.Span()),
+                         metric.AsConst(), cross.AsConst(), alloc, remaining());
+        });
+  }
+
  private:
   template <bool paired>
   AtomicSubspace<T> SelectImpl(std::span<const AtomicOrbitalTarget> targets,
                                double cutoff, std::size_t byte_limit) const {
     ArrayRequire(std::isfinite(cutoff) && cutoff > 0 && cutoff < 1,
                  ArrayErrorCode::kNumeric);
+    const auto limit = std::min(byte_limit, molecule_.MaxMemoryBytes());
+    ArrayRequire(sizeof(AtomicSubspace<T>) <= limit,
+                 ArrayErrorCode::kWorkspace);
+    if (targets.empty()) {
+      return AtomicSubspace<T>(molecule_, request_.representation, limit);
+    }
+    return WithReference(
+        targets, limit,
+        [&](const Mole& source, std::span<const std::size_t> map,
+            Allocator temporary, std::size_t available) {
+          return AtomicSubspace<T>(molecule_, request_, source, map, targets,
+                                   temporary, available, cutoff,
+                                   std::bool_constant<paired>{});
+        });
+  }
+
+  template <class Consume>
+  decltype(auto) WithReference(std::span<const AtomicOrbitalTarget> targets,
+                               std::size_t byte_limit,
+                               Consume&& consume) const {
     const auto input = molecule_.View();
+    ArrayRequire(!targets.empty(), ArrayErrorCode::kShape);
     for (const auto& target : targets) {
       ArrayRequire(target.center.molecule == input.state_hash,
                    ArrayErrorCode::kLayout);
@@ -425,11 +509,6 @@ class AtomicValenceSelector {
       }
     }
     const auto limit = std::min(byte_limit, molecule_.MaxMemoryBytes());
-    ArrayRequire(sizeof(AtomicSubspace<T>) <= limit,
-                 ArrayErrorCode::kWorkspace);
-    if (targets.empty()) {
-      return AtomicSubspace<T>(molecule_, request_.representation, limit);
-    }
     BudgetAllocator phase(molecule_.GetAllocator(), limit);
     std::size_t count = 0;
     const auto selected = [&](std::size_t i) {
@@ -448,13 +527,7 @@ class AtomicValenceSelector {
     }
     return WithMinimalAtomicReference(
         molecule_, indices.Span(), phase.GetAllocator(),
-        limit - phase.Stats().live_bytes,
-        [&](const Mole& source, std::span<const std::size_t> map,
-            Allocator temporary, std::size_t available) {
-          return AtomicSubspace<T>(molecule_, request_, source, map, targets,
-                                   temporary, available, cutoff,
-                                   std::bool_constant<paired>{});
-        });
+        limit - phase.Stats().live_bytes, std::forward<Consume>(consume));
   }
   Mole molecule_;
   GtoRequest request_;

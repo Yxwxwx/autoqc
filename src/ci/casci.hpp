@@ -14,6 +14,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "ao2mo/fitting.hpp"
 #include "ao2mo/gto.hpp"
 #include "ci/fcisolver.hpp"
 #include "ci/orbital_frame.hpp"
@@ -28,6 +29,9 @@
 #include "utils/parallel.hpp"
 
 namespace autoqc {
+
+template <LapackScalar T>
+class PreparedOrbitals;
 
 struct CASCIOrbitals {
   std::span<const std::size_t> active;
@@ -98,6 +102,23 @@ class CASCI {
     SetOrbitals(1, orbitals[1]);
     ValidateElectrons();
   }
+  CASCI(const HF& hf, const PreparedOrbitals<Scalar>& prepared)
+  requires(!use_uno && !kUnrestricted)
+      : hf_(hf),
+        reference_(prepared.Reference()),
+        prepared_trial_(&prepared.Trial()),
+        prepared_bytes_(prepared.Bytes()) {
+    ArrayRequire(reference_.Identity() == hf_.Identity() &&
+                     reference_.Frame() == hf_.Frame() &&
+                     reference_.Molecule().View().state_hash ==
+                         hf_.Molecule().View().state_hash,
+                 ArrayErrorCode::kLayout);
+    SetOrbitals(0, {prepared.ActiveOrbitals(), prepared.InactiveOrbitals()},
+                prepared.Selection().active_electrons);
+    ValidateElectrons();
+  }
+  CASCI(HF&&, const PreparedOrbitals<Scalar>&) = delete;
+  CASCI(const HF&, const PreparedOrbitals<Scalar>&&) = delete;
   CASCI(HF&&, const SCFResult<Scalar>&, CASCIOrbitals) = delete;
   CASCI(HF&&, const SCFResult<Scalar>&,
         const std::array<CASCIOrbitals, 2>&) = delete;
@@ -169,7 +190,7 @@ class CASCI {
     context.MatchWords(std::array<std::uint64_t, 1>{trial != nullptr});
     context.Validate([&] {
       if (trial) {
-        ArrayRequire((kRestricted && !use_uno) || !kSpatial,
+        ArrayRequire((kRestricted && !use_uno) || !kSpatial || prepared_trial_,
                      ArrayErrorCode::kLayout);
         (void)trial->Coefficients(reference_);
       }
@@ -215,16 +236,21 @@ class CASCI {
                  : reference_.Coefficients(spin);
   }
 
-  void SetOrbitals(std::size_t spin, CASCIOrbitals orbitals) {
+  void SetOrbitals(std::size_t spin, CASCIOrbitals orbitals,
+                   std::optional<std::size_t> prepared_electrons = {}) {
     ArrayRequire(reference_.Channels() == kReferenceChannels,
                  ArrayErrorCode::kLayout);
     const auto rank = use_uno ? uno_->Report().rank : reference_.Report().rank;
     ValidateCIColumns(orbitals.active, orbitals.inactive, rank);
     constexpr auto full = kRestricted ? 2UZ : 1UZ;
+    const auto frozen_electrons = ArrayMultiply(full, orbitals.inactive.size());
     if constexpr (use_uno) {
       // Natural occupations guide the selection. The CAS fixes the inactive
       // occupation to two and the external occupation to zero.
       active_electrons_[spin] = reference_.Molecule().View().electrons;
+    } else if (prepared_electrons) {
+      active_electrons_[spin] =
+          ArraySizeAdd(frozen_electrons, *prepared_electrons);
     } else {
       const auto occupations = reference_.Occupations(spin);
       const auto occupation = [&](std::size_t i) {
@@ -249,7 +275,6 @@ class CASCI {
         }
       }
     }
-    const auto frozen_electrons = ArrayMultiply(full, orbitals.inactive.size());
     ArrayRequire(frozen_electrons <= active_electrons_[spin],
                  ArrayErrorCode::kLayout);
     active_electrons_[spin] -= frozen_electrons;
@@ -406,19 +431,6 @@ class CASCI {
     const auto mol = molecule.View();
     const auto frame = MakeAOFrame(mol, AoRepresentation::kSpherical);
     const auto allocator = budget.GetAllocator();
-    GtoRequest request(GtoBackend::kLibcint, GtoOperator::kCoulomb,
-                       AoRepresentation::kSpherical);
-    request.memory_mode = GtoMemoryMode::kAllowExternal;
-    const GtoPlan plan(request, mol, GtoSymmetry::kS1, allocator,
-                       budget.AvailableBytes());
-    const auto external = plan.ExternalMemory();
-    const auto bytes = ArraySizeAdd(external.packing_payload_bytes,
-                                    external.batch_payload_bytes);
-    auto reservation = molecule.ResourceOwner()->ReserveExternalBytes(bytes);
-    ArrayRequire(bytes <= budget.AvailableBytes(), ArrayErrorCode::kWorkspace);
-    BudgetAllocator transform_budget(allocator,
-                                     budget.AvailableBytes() - bytes);
-    const auto work = transform_budget.GetAllocator();
     const EinsumExecutionPolicy execution{policy.max_threads,
                                           EinsumThreading::kAuto, policy.blas};
     constexpr auto spins = kGeneral ? 2UZ : 1UZ;
@@ -436,10 +448,55 @@ class CASCI {
                                {reference_.Identity(), 1},
                                coefficients,
                                ActiveOrbitals(spin),
-                               spin};
+                               kGeneral ? component : spin};
       }
       return selected;
     };
+    if (mol.coulomb) {
+      for (auto a = 0UZ; a < kChannels; ++a) {
+        const auto left = select(a);
+        for (auto b = a; b < kChannels; ++b) {
+          const auto right = select(b);
+          std::array<AO2MORequest<Scalar, Scalar, Scalar, Scalar>, spins>
+              requests;
+          for (auto i = 0UZ; i < spins; ++i) {
+            requests[i] = GeneralAO2MO(left[i], left[i], right[i], right[i]);
+          }
+          const auto out = eri[a + b];
+          Buffer<Scalar> scratch;
+          const auto target = [&]() -> NDArray<Scalar, 4> {
+            if constexpr (std::same_as<T, Scalar>) {
+              return out;
+            } else {
+              scratch = AllocateSolverBuffer<Scalar>(allocator, out.Size());
+              return {scratch.Span(), requests[0].Shape()};
+            }
+          }();
+          AO2MOFittedInto(mol, requests, target, allocator,
+                          budget.AvailableBytes(), execution);
+          if (!std::same_as<T, Scalar> || scale != 1.) {
+            std::transform(target.data(), target.data() + target.Size(),
+                           out.data(), [&](Scalar value) {
+                             return IntegralValue<T>(Scalar{scale} * value);
+                           });
+          }
+        }
+      }
+      return;
+    }
+    GtoRequest request(GtoBackend::kLibcint, GtoOperator::kCoulomb,
+                       AoRepresentation::kSpherical);
+    request.memory_mode = GtoMemoryMode::kAllowExternal;
+    const GtoPlan plan(request, mol, GtoSymmetry::kS1, allocator,
+                       budget.AvailableBytes());
+    const auto external = plan.ExternalMemory();
+    const auto bytes = ArraySizeAdd(external.packing_payload_bytes,
+                                    external.batch_payload_bytes);
+    auto reservation = molecule.ResourceOwner()->ReserveExternalBytes(bytes);
+    ArrayRequire(bytes <= budget.AvailableBytes(), ArrayErrorCode::kWorkspace);
+    BudgetAllocator transform_budget(allocator,
+                                     budget.AvailableBytes() - bytes);
+    const auto work = transform_budget.GetAllocator();
     const auto pairs = PairCount(frame.dimension, PairKind::kSymmetric);
     for (auto a = 0UZ; a < kChannels; ++a) {
       const auto left = select(a);
@@ -488,6 +545,7 @@ class CASCI {
   void WithSpatialHamiltonian(
       ExecutionContext& context, Use&& use,
       const CITrialOrbitals<Scalar>* trial = nullptr) const {
+    trial = trial ? trial : prepared_trial_;
     using Group = typename Symmetry::GroupType;
     constexpr bool kProject = Group::kOrder > 1 && kRestricted && !use_uno &&
                               std::same_as<T, double> &&
@@ -508,8 +566,8 @@ class CASCI {
                          group.Convention() == Group::kConvention,
                      ArrayErrorCode::kLayout);
       }
-      auto live = reference_.Bytes();
-      if (trial) {
+      auto live = ArraySizeAdd(reference_.Bytes(), prepared_bytes_);
+      if (trial && trial != prepared_trial_) {
         live = ArraySizeAdd(live, trial->Bytes());
       }
       if constexpr (use_uno) {
@@ -650,6 +708,7 @@ class CASCI {
   void WithSpinorHamiltonian(
       ExecutionContext& context, Use&& use,
       const CITrialOrbitals<Scalar>* trial = nullptr) const {
+    trial = trial ? trial : prepared_trial_;
     using Input = CIDenseSpinorInput<Representation, Symmetry>;
     std::optional<Input> prepared;
     std::exception_ptr failure;
@@ -685,6 +744,8 @@ class CASCI {
   std::array<std::size_t, kChannels> column_count_{}, active_electrons_{};
   std::array<Buffer<std::size_t>, kChannels> columns_;
   const NaturalOrbitals<Scalar>* uno_ = nullptr;
+  const CITrialOrbitals<Scalar>* prepared_trial_ = nullptr;
+  std::size_t prepared_bytes_ = 0;
 };
 
 template <class HF>

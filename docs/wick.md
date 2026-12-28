@@ -8,6 +8,33 @@
 RHF/复数 RHF、ROHF、UHF 和标量 GHF 的分子 MP/CC 支持范围见
 [MP](mp.md) 和 [CC](cc.md)。ROHF 的 CC 使用原生 PSA flavor。
 
+## RI 与 CD 的 Wick 降阶
+
+构建期 `WickFactorizeCoulomb` 接收显式的积分张量 ID 和因子 ID。
+每次出现四指标积分时，生成独立的辅助求和指标 Q，再由 Wick 选择收缩路径。
+只给出 direct 时采用化学家记号
+`(pq|rs) = Σ_Q B[Q,p,q] B[Q,r,s]`。同时给出 exchange 时输入为
+`<pq||rs> = (pr|qs) − (ps|qr)`，生成两个带符号的项。复数因子的乘积为
+双线性，原积分上的共轭传递到两个因子。辅助域与轨道域必须互异。
+
+`autoqc_wick_codegen --factors output.hpp` 生成 `WickFactorAO2MO`、
+`WickFactorERI`、`WickFactorAntisymmetric`、`WickFactorJ` 和
+`WickFactorK`。输入与输出遵循 `WickEquationPlan` 的绑定和工作区约定。
+AO→MO 用 `B[Q,μ,ν], C[μ,p], D[ν,q]` 得到 `C† B_Q D`；
+J、K 使用 `B[Q,p,q], B'[Q,r,s]` 和 `D[s,r]` 或 `D[q,r]`，
+输出分别为 `J[p,q]`、`K[p,s]`。支持矩形轨道块和不同系数集。
+
+独立生成任意阶规范自旋轨道方程可用
+`--mp-factor-order 4 FMP fmp.hpp` 和
+`--cc-factor-ranks 1,2 FCC fcc.hpp`。参数顺序为 OO、VO、OV、VV
+四个 Fock 块，其次是相同顺序的四个三指标因子，最后是原顺序的振幅块。
+CC 使用分块输出计划，MP 使用全输出计划。两者均支持 `--split`。
+拟合分子的本地固定轨道 MP3–MP6 对非负 Coulomb 系数直接绑定四个
+三指标块。Fock 取自含冻结轨道的物理 SCF 结果，二体缩放的平方根
+分配到两个因子。普通 MP2 和 CCSD 先变换三指标因子，再为现有求解器
+生成 MO 积分块。负二体缩放、自定义高阶 MP 和使用完整 AO 积分实现
+导数的入口仍可由拟合因子还原四指标数据。
+
 ## 分子方法验收范围
 
 下表覆盖标量 Hamiltonian 的 RHF、ROHF、UHF 和 GHF 参考。
@@ -618,12 +645,18 @@ CC 方程。原 `Build` 的 CSE 行为保留。`Stats().original_*` 始终针对
 按首次消费顺序执行中间量，在最后消费后复用其空间；各根输出保留到下次 Execute。
 `Output/Slot` 不开放已过期中间量。严格零根显式覆盖为零，无伪造标量存储。
 
-Execute 先验证全部步骤与 scratch，之后重新计算当前数据，不按地址缓存数值；
+普通 `Execute` 先验证全部步骤与 scratch，之后重新计算当前数据，不按地址缓存数值；
 可预检错误不会修改数值缓冲。后端执行异常可能留下部分结果，此时全部输出无效。
 metadata 使用显式 allocator 的私有 arena，`MetadataBytes()` 报告其 backing；
 数值 backing、metadata 和第三方 BLAS 内存分别计费。热执行不增长 metadata 或申请
 本方数值内存。同一绑定不可重入，并发调用使用独立 workspace 和符合后端能力的线程预算。
 这是本地数值执行器，不负责 MPI、HDF5 或运行期求导程序生成。
+
+对一批仅部分输入变化的值计算，`PrepareRepeat<varies>(allocator, bytes)`
+按叶编号在编译期标记依赖，只保存不变子图传给可变步骤的最终值。
+`Execute(scratch, batch)` 首次写入这些值，后续在相应步骤恢复它们。
+批次仅供创建它的绑定与准备时指定的兼容绑定使用，两者的不变输入必须相同。
+输入被原位覆盖也需要先 `batch.Reset()`。预算不足时空批次沿用普通执行。
 
 full CC provider 同时保留原投影 Plans 与 `ContractionData`。`CCResidualWorkspace`
 在原导数计划与 scratch 已入预算后尝试绑定共享 primal；剩余资源不足或 scratch 不适合时，

@@ -314,6 +314,9 @@ class CISTPOperator {
         });
       } else if (lifted_one_body_) {
         Phase([&] { FillCoefficientBlocks(2); });
+        if constexpr (kComplexRowPackets && !kSymmetric) {
+          PrepareLocalPages();
+        }
       }
       const bool cross_node =
           context_ && context_->Size() > context_->NodeSize();
@@ -5602,6 +5605,103 @@ class CISTPOperator {
     }
   }
 
+  // Independent spectator pages share the lifted two-body coefficients.
+  // Private CI images and panels share the remaining link-cache allowance.
+  void PrepareLocalPages()
+    requires(kComplexRowPackets && !kSymmetric)
+  {
+    if (!context_ || context_->Size() != 1) {
+      return;
+    }
+    const auto lanes =
+        as<std::size_t>(ThreadingFor(context_->Policy()).outer_threads);
+    const auto& bin = bins_[1][0];
+    if (lanes < 2 || bin.spectators / options_.spectators < lanes) {
+      return;
+    }
+    const auto used = ArraySizeAdd(cached_link_bytes_, CoefficientCacheBytes());
+    const auto available =
+        std::min(budget_.AvailableBytes(),
+                 options_.cached_link_bytes -
+                     std::min(used, options_.cached_link_bytes)) /
+        sizeof(T) / lanes;
+    const auto per_root = ArraySizeAdd(
+        Dimension(),
+        ArrayProduct(std::array{2UZ, bin.channels, options_.spectators}));
+    const auto roots = std::min(options_.roots, available / per_root);
+    if (!roots) {
+      return;
+    }
+    auto buffer = Buffer<T>::CreateForOverwrite(budget_.GetAllocator(),
+                                                lanes * roots * per_root);
+    if (buffer) {
+      local_pages_ = std::move(buffer).Value();
+    }
+  }
+
+  // The cached links are immutable. Workers accumulate a private sigma
+  // vector per root, then reduce disjoint row ranges in fixed lane order.
+  void ApplyLocalPages(NDArray<const T, 2> x, NDArray<T, 2> y)
+    requires(kComplexRowPackets && !kSymmetric)
+  {
+    const auto& bin = bins_[1][0];
+    const auto lanes =
+        as<std::size_t>(ThreadingFor(context_->Policy()).outer_threads);
+    const auto width = bin.channels, size = options_.spectators,
+               rows = Dimension();
+    const auto stride = local_pages_.Size() / lanes;
+    const auto capacity = stride / (rows + 2 * width * size);
+    const auto tile = ArrayColumnMatrix(std::as_const(coefficient_blocks_)
+                                            .Span()
+                                            .subspan(*bin.coefficient_offset),
+                                        width, width);
+    const auto partial = [&](auto lane, auto roots) {
+      return NDArray<T, 2>(
+          local_pages_.Span().subspan(stride * lane, rows * roots),
+          {rows, roots});
+    };
+    for (auto root = 0UZ; root < x.shape()[1]; root += capacity) {
+      const auto roots = std::min(capacity, x.shape()[1] - root);
+      context_->ForEach(lanes, [&](auto lane, WorkerContext) {
+        const auto tmp = partial(lane, roots);
+        FillInto(tmp, T{});
+        const auto buf = local_pages_.Span().subspan(
+            stride * lane + rows * roots, 2 * size * width * roots);
+        for (auto first = lane * size; first < bin.spectators;
+             first += size * lanes) {
+          const auto count = std::min(size, bin.spectators - first);
+          const auto links = GetLinks(2, 0, first, count, 0, rows);
+          const auto input = ArrayColumnMatrix(buf.first(count * width * roots),
+                                               width, count * roots);
+          const auto result = ArrayColumnMatrix(buf.last(count * width * roots),
+                                                width, count * roots);
+          Pack(links, x, root, roots, 0, input);
+          MatmulInto(input.TransposeView({1, 0}).AsConst(),
+                     tile.TransposeView({1, 0}), result.TransposeView({1, 0}));
+          for (auto r = 0UZ; r < width; ++r) {
+            Visit(links, r, [&](const auto& link) {
+              for (auto j = 0UZ; j < roots; ++j) {
+                tmp.At({link.row, j}) +=
+                    T(link.weight) * result.At({r, link.spectator * roots + j});
+              }
+            });
+          }
+        }
+      });
+      context_->ForEach(lanes, [&](auto lane, WorkerContext) {
+        const auto start = rows * lane / lanes, end = rows * (lane + 1) / lanes;
+        for (auto k = 0UZ; k < lanes; ++k) {
+          const auto tmp = partial(k, roots);
+          for (auto i = start; i < end; ++i) {
+            for (auto j = 0UZ; j < roots; ++j) {
+              y.At({i, root + j}) += tmp.At({i, j});
+            }
+          }
+        }
+      });
+    }
+  }
+
   void ApplyOwnerBlock(NDArray<const T, 2> x, NDArray<T, 2> y,
                        std::size_t first_row) {
     if constexpr (kCSF) {
@@ -5656,6 +5756,12 @@ class CISTPOperator {
           }
         }
         ApplyRowPackets(x, y, first_row);
+        return;
+      }
+    }
+    if constexpr (kComplexRowPackets && !kSymmetric) {
+      if (local_pages_.Size()) {
+        ApplyLocalPages(x, y);
         return;
       }
     }
@@ -6468,6 +6574,7 @@ class CISTPOperator {
   bool lifted_one_body_ = false;
   Buffer<Pair> pairs_;
   Buffer<SwapCoefficientRow> swap_coefficient_rows_;
+  Buffer<T> local_pages_;
   Buffer<DensityScalar> matrix_, gather_, contracted_, coefficient_blocks_;
   Buffer<std::uint64_t> panel_masks_, paged_panel_mask_;
   Buffer<PanelOwnership> panel_owners_;

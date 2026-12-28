@@ -7,6 +7,7 @@
 
 #include <gtest/gtest.h>
 
+#include "df.hpp"
 #include "mol/gto_types.hpp"
 #include "mol/mole_builder.hpp"
 #include "mp/series.hpp"
@@ -61,11 +62,16 @@ TEST(MP4, Restricted) {
                             .Basis("sto-3g")
                             .MaxMemory(256)
                             .Build();
-  RHF hf(molecule);
-  hf.WithBackend(MPTestBackend()).WithOptions(MPTestSCFOptions());
-  const auto result = RMP<4>(CorrelatedReference(hf, hf.Run())).Run();
-  CheckMP4Corrections(result, {-.02426757813065712, -.011069032774670888,
-                               -.004702806695110837});
+  const auto check = [](const Mole& mol) {
+    RHF hf(mol);
+    hf.WithBackend(MPTestBackend()).WithOptions(MPTestSCFOptions());
+    const auto result = RMP<4>(CorrelatedReference(hf, hf.Run())).Run();
+    CheckMP4Corrections(result, {-.02426757813065712, -.011069032774670888,
+                                 -.004702806695110837});
+  };
+  check(molecule);
+  DF fit(molecule);
+  check(fit.BuildCD(1e-11).Molecule());
 }
 
 TEST(MP4, Unrestricted) {
@@ -90,6 +96,14 @@ TEST(MP4, Unrestricted) {
     const auto result = method.Run(context);
     EXPECT_TRUE(result.Converged());
     CheckMP4Corrections(result, expected);
+    DF fit(reference.SCF().Molecule());
+    UHF hf(fit.BuildCD(1e-11).Molecule());
+    hf.WithSpin(1).WithBackend(MPTestBackend()).WithOptions(MPTestSCFOptions());
+    const auto fitted = UMP<4>(CorrelatedReference(hf, hf.Run()));
+    if (!mpi) {
+      CheckMP4Corrections(fitted.Run(), expected);
+    }
+    CheckMP4Corrections(fitted.Run(context), expected);
   }
   context.Close();
   runtime.Shutdown();

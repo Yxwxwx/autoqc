@@ -35,6 +35,16 @@ class ScratchPath;
 class ScratchSession;
 #endif
 
+template <LapackScalar T, std::size_t rank, class F>
+void ForLocalCCSDTiles(GlobalArrayView<T, rank> output, F&& use) {
+  const auto& array = output.Descriptor();
+  for (std::size_t i = 0; i < array.LocalTileCount(); ++i) {
+    const auto tile = array.LocalTileId(i);
+    auto local = output.WriteLocalTile(tile);
+    use(tile, local.View());
+  }
+}
+
 template <LapackScalar T>
 static void PublishSpatialCCSDMoTiles(
     std::array<std::optional<GlobalArray<T, 4>>, 16>& fields,
@@ -1138,16 +1148,6 @@ class DistributedCCSDResult {
     return std::move(result).Value();
   }
 
-  template <std::size_t rank, class F>
-  static void ForLocalTiles(GlobalArrayView<T, rank> output, F&& use) {
-    const auto& array = output.Descriptor();
-    for (std::size_t i = 0; i < array.LocalTileCount(); ++i) {
-      const auto tile = array.LocalTileId(i);
-      auto local = output.WriteLocalTile(tile);
-      use(tile, local.View());
-    }
-  }
-
   template <bool restoring, std::size_t rank>
   static void Initialize(GlobalArrayView<T, rank> output,
                          GlobalArrayView<const T, rank> source,
@@ -1166,7 +1166,7 @@ class DistributedCCSDResult {
         return indices;
       }
     };
-    ForLocalTiles(output, [&](std::size_t tile, auto values) {
+    ForLocalCCSDTiles(output, [&](std::size_t tile, auto values) {
       const auto origin = target.TileOrigin(tile);
       NDArray<const T, rank> integrals;
       if constexpr (!restoring) {

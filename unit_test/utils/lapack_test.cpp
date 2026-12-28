@@ -248,6 +248,17 @@ TEST(Lapack, KramersGeneralizedComplexMetricAndKnownSpectrum) {
     }
   }
   EXPECT_LT(whitening_defect, 1e-12);
+  auto invalid = h;
+  invalid.back() += 1.;
+  EXPECT_THROW(KramersCheckHermitian({invalid, {6, 6}}, 1e-12, 2), ArrayError);
+  invalid.back() = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_THROW(KramersCheckHermitian({invalid, {6, 6}}, 1e-12, 2), ArrayError);
+  EXPECT_THROW(KramersCheckHermitian({h, {6, 6}}, 1e-12, 0), ArrayError);
+  // Each component of the time-reversal defect fits, its norm exceeds 1e-12.
+  const Complex b{4e-13, 4e-13};
+  const std::array<Complex, 4> pair{1., b, std::conj(b), 1.};
+  EXPECT_THROW(KramersCheckHermitian({pair, {2, 2}}, 1e-12, 2), ArrayError);
+  EXPECT_NO_THROW(KramersCheckHermitian({pair, {2, 2}}, 1.2e-12, 2));
   // Reuse the prepared metric for distinct H without another S eigensolve.
   const auto metric_allocations = metric_space.budget.Stats().allocations;
   for (const double shift : {0., .7}) {
@@ -265,7 +276,10 @@ TEST(Lapack, KramersGeneralizedComplexMetricAndKnownSpectrum) {
       }
     }
     ASSERT_EQ(KramersEighInto({reduced, {6, 6}}, {reduced_eigen, {3}},
-                              {reduced_vectors, {6, 6}}, metric_space.Get()),
+                              {reduced_vectors, {6, 6}}, metric_space.Get(),
+                              kMaxAllocation,
+                              512 * std::numeric_limits<double>::epsilon(),
+                              shift == 0 ? 1 : 2),
               0);
     for (std::size_t i = 0; i < 3; ++i) {
       EXPECT_NEAR(reduced_eigen[i], expected[i] + shift, 1e-12);

@@ -246,9 +246,10 @@ class RestrictedMP2Method {
         cv{frame, revision, c, v};
     const auto request = GeneralAO2MO(co, cv, co, cv);
     const std::array frames{frame, frame, frame, frame};
-    const auto ao_count = count ? ArrayProduct(std::array{n, n, n, n}) : 0;
+    const bool dense = count && !molecule.View().coulomb;
+    const auto ao_count = dense ? ArrayProduct(std::array{n, n, n, n}) : 0;
     const auto transform_bytes =
-        count ? ArraySizeAdd(
+        dense ? ArraySizeAdd(
                     sizeof(AO2MODenseWorkspace<T>),
                     AO2MODenseWorkspace<T>::Query(frames, request).Bytes())
               : 0;
@@ -263,34 +264,11 @@ class RestrictedMP2Method {
     NDArray<T, 4> t(amplitudes.Span(), amplitude_shape),
         g(integrals.Span(), integral_shape);
     if (count) {
-      auto ao = GtoAllocate<double>(phase.GetAllocator(), ao_count);
-      NDArray<double, 4> source(ao.Span(), {n, n, n, n});
-      Runtime runtime(false);
-      ExecutionContext context(runtime, execution_);
-      GtoRequest integral_request(backend_, GtoOperator::kCoulomb,
-                                  frame.representation);
-      integral_request.memory_mode = GtoMemoryMode::kAllowExternal;
-      {
-        const GtoPlan plan(integral_request, molecule.View(), GtoSymmetry::kS1,
-                           phase.GetAllocator(), owner->AvailableBytes());
-        const auto external = plan.ExternalMemory();
-        const auto workers = execution_.mode == ExecutionMode::kOuterParallel
-                                 ? as<std::size_t>(execution_.max_threads)
-                                 : 1UZ;
-        report.external_payload_bytes =
-            ArrayMultiply(workers, ArraySizeAdd(external.packing_payload_bytes,
-                                                external.batch_payload_bytes));
-        report.unbounded_external |= external.unbounded_internal;
-        auto reservation =
-            owner->ReserveExternalBytes(report.external_payload_bytes);
-        plan.Into(molecule.View(), source.AsDynamic(), phase.GetAllocator(),
-                  context);
-      }
-      AO2MODenseWorkspace<T> transform(frames, request, phase.GetAllocator(),
-                                       owner->AvailableBytes());
-      transform.ExecuteInto(source.AsConst(), g, execution);
-      context.Close();
-      runtime.Shutdown();
+      const auto external = WithCorrelatedMOERI(
+          scf, backend_, execution_, phase.GetAllocator(), execution,
+          [&](const auto& transform) { transform(request, g); });
+      report.external_payload_bytes = external.first;
+      report.unbounded_external |= external.second;
       for (auto& value : integrals.Span()) {
         value *= scale;
         ArrayRequire(
@@ -795,6 +773,7 @@ class SpinMP2Method {
           dv{frame, revision, coefficients[tau], virtuals[right], tau};
       return GeneralAO2MO(co, cv, right_occupied, dv);
     };
+    const bool fitted = molecule.View().coulomb != nullptr;
     std::size_t max_count = 0, transform_bytes = 0;
     for (std::size_t block = 0; block < kBlocks; ++block) {
       const auto left = block == 2 ? 1UZ : 0UZ, right = block ? 1UZ : 0UZ;
@@ -806,6 +785,9 @@ class SpinMP2Method {
       if (count &&
           (block == 1 || (shapes[block][0] >= 2 && shapes[block][2] >= 2))) {
         max_count = std::max(max_count, count);
+        if (fitted) {
+          continue;
+        }
         transform_bytes = std::max(
             transform_bytes,
             ArraySizeAdd(sizeof(AO2MODenseWorkspace<T>),
@@ -817,9 +799,10 @@ class SpinMP2Method {
     const auto scratch_bytes =
         ArrayMultiply(ArrayMultiply(2, max_count), sizeof(T));
     const auto ao_bytes =
-        max_count ? ArrayMultiply(ArrayProduct(std::array{n, n, n, n}),
-                                  sizeof(double))
-                  : 0;
+        max_count && !fitted
+            ? ArrayMultiply(ArrayProduct(std::array{n, n, n, n}),
+                            sizeof(double))
+            : 0;
     ArrayRequire(
         ArraySizeAdd(memory.Bytes(),
                      ArraySizeAdd(scratch_bytes,
@@ -835,10 +818,9 @@ class SpinMP2Method {
     auto accumulated = GtoAllocate<T>(phase.GetAllocator(), max_count);
     auto temporary = GtoAllocate<T>(phase.GetAllocator(), max_count);
     if (max_count) {
-      const auto external = WithCorrelatedAOERI(
-          scf, backend_, execution_, phase.GetAllocator(),
-          owner->AvailableBytes(),
-          [&](NDArray<const double, 4> source, AOFrame) {
+      const auto external = WithCorrelatedMOERI(
+          scf, backend_, execution_, phase.GetAllocator(), execution,
+          [&](const auto& transform) {
             for (std::size_t block = 0; block < kBlocks; ++block) {
               const auto left = block == 2 ? 1UZ : 0UZ,
                          right = block ? 1UZ : 0UZ;
@@ -852,30 +834,13 @@ class SpinMP2Method {
               const std::array integral_shape{shape[0], shape[2], shape[1],
                                               shape[3]};
               NDArray<T, 4> g(accumulated.Span().first(count), integral_shape);
-              NDArray<T, 4> panel(temporary.Span().first(count),
-                                  integral_shape);
               NDArray<T, 4> t(memory.Bind(amplitudes.Span(), block), shape);
               if constexpr (!std::same_as<W, GhfWaveFunction>) {
-                const auto transform = [&](std::size_t sigma, std::size_t tau) {
-                  const auto request = request_for(left, right, sigma, tau);
-                  AO2MODenseWorkspace<T> workspace(frames, request,
-                                                   phase.GetAllocator(),
-                                                   owner->AvailableBytes());
-                  workspace.ExecuteInto(source, panel, execution);
-                  for (std::size_t p = 0; p < count; ++p) {
-                    g.Storage()[p] += panel.Storage()[p];
-                  }
-                };
-                std::fill(g.Storage().begin(), g.Storage().end(), T{});
-                transform(left, right);
+                transform(request_for(left, right, left, right), g);
               } else {
                 const std::array components{request_for(left, right, 0, 0),
                                             request_for(left, right, 1, 1)};
-                AO2MODenseWorkspace<T> workspace(frames, components[0],
-                                                 phase.GetAllocator(),
-                                                 owner->AvailableBytes());
-                workspace.ExecuteInto(source, components, g, panel.Storage(),
-                                      execution);
+                transform(components, g, temporary.Span().first(count));
               }
               for (auto& value : g.Storage()) {
                 value *= scale;

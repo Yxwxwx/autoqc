@@ -4,6 +4,14 @@
 native 回退。`BlasGemm` 本身不分配工作区、不改变线程设置；调用方必须提供合法存储
 和不与只读输入重叠的输出。MKL/OpenBLAS 内部的缓存和 scratch 属于外部内存。
 
+对复双精度 `A A†`，MKL 和 CBLAS 在输入地址、行距一致且系数为实时可调用
+HERK，并用共轭转置补齐另一半。β 为零时不读旧输出。β 非零时，只有原矩阵
+逐元素严格 Hermitian 才能这样做，否则使用通用 GEMM。
+
+`NDArraySpace::Axpy` 对长度至少为 4096、连续、互不重叠且无共轭标记的向量，
+在系数非零且长度满足 ABI 时调用 CBLAS DAXPY/ZAXPY。其他情况和 Native 后端
+沿用 `CopyInto`，保留别名检查、步长和复共轭语义。
+
 Clang/GCC 的 x86 OpenBLAS 路径在 GEMM 返回后、CPU/OS 支持 AVX 时清理上半寄存器，
 避免第三方 kernel 遗留的 AVX 状态使后续 SSE 代码变慢。独立的函数调用保持调用者
 活跃向量的 ABI 约定，不改变 MXCSR、舍入或精度；其他平台/后端不执行该操作。

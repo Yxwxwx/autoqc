@@ -17,8 +17,10 @@
 #include <type_traits>
 #include <utility>
 
+#include "ao2mo/fitting.hpp"
 #include "ao2mo/kernels.hpp"
 #include "ao2mo/plan.hpp"
+#include "autoqc/wick_factors.hpp"
 #include "cc/iteration.hpp"
 #include "cc/kernels.hpp"
 #include "cc/rocc.hpp"
@@ -40,6 +42,96 @@
 #include "wick/reference.hpp"
 
 namespace autoqc {
+
+// Real Coulomb bindings store virtual axes first. Pair exchange is
+// available for one MO frame only, never across alpha and beta.
+template <std::size_t slots>
+std::size_t BindRealCCPairBlock(
+    std::size_t base, std::size_t block, bool exchange,
+    const std::array<std::array<std::size_t, 4>, slots>& shapes,
+    std::array<std::array<std::ptrdiff_t, 4>, slots>& strides) {
+  const auto slot = base + block;
+  if (block == 15) {
+    // Store the invariant particle ladder in matrix order, acbd.
+    auto shape = shapes[slot];
+    std::swap(shape[1], shape[2]);
+    ContiguousStrides(shape, strides[slot]);
+    std::swap(strides[slot][1], strides[slot][2]);
+    return slot;
+  }
+  std::array<std::size_t, 4> order{0, 1, 2, 3};
+  const auto virt = [&](auto i) { return (block >> i) & 1UZ; };
+  if (virt(0) < virt(1)) {
+    std::swap(order[0], order[1]);
+  }
+  if (virt(2) < virt(3)) {
+    std::swap(order[2], order[3]);
+  }
+  if (exchange && virt(0) + virt(1) < virt(2) + virt(3)) {
+    std::rotate(order.begin(), order.begin() + 2, order.end());
+  }
+  auto source = base;
+  for (auto i = 0UZ; i < 4; ++i) {
+    source += virt(order[i]) << i;
+  }
+  if (source != slot) {
+    for (auto i = 0UZ; i < 4; ++i) {
+      strides[slot][order[i]] = strides[source][i];
+    }
+  }
+  return source;
+}
+
+// Map a Wick occupied/virtual mask to the corresponding Q slices.
+// A spatial alpha-beta block permits swaps within, never between, pairs.
+template <bool antisymmetric, AO2MOScalar T>
+void ContractFittedCCTile(NDArray<const T, 3> left, NDArray<const T, 3> right,
+                          std::array<std::size_t, 2> occupied, std::size_t mask,
+                          std::array<std::size_t, 4> origin, NDArray<T, 4> tile,
+                          BudgetAllocator<>& budget,
+                          EinsumExecutionPolicy execution, T scale, T beta) {
+  if (!tile.Size()) {
+    return;
+  }
+  const auto range = [&](auto axis) {
+    const auto lo =
+        origin[axis] + (((mask >> axis) & 1) ? occupied[axis / 2] : 0);
+    return NDArraySlice::Range(lo, lo + tile.shape()[axis]);
+  };
+  const auto pair = [&](auto factors, auto i, auto j) {
+    return factors.SliceAxis(1, range(i)).SliceAxis(2, range(j));
+  };
+  if constexpr (antisymmetric) {
+    const auto a = pair(left, 0, 2), b = pair(right, 1, 3),
+               c = pair(left, 0, 3), d = pair(right, 1, 2);
+    const typename WickFactorAntisymmetric<T>::Inputs inputs{
+        a.AsDynamic(), b.AsDynamic(), c.AsDynamic(), d.AsDynamic()};
+    const WickFactorAntisymmetric<T> plan(budget.GetAllocator(), inputs,
+                                          tile.AsDynamic(),
+                                          budget.AvailableBytes(), execution);
+    auto scratch =
+        GtoAllocate<T>(budget.GetAllocator(), plan.WorkspaceElements());
+    plan.Execute(inputs, tile.AsDynamic(), scratch.Span(), scale, beta);
+  } else {
+    const auto a = pair(left, 0, 1), b = pair(right, 2, 3);
+    // Bound transpose staging on the outer leg of a strided ladder.
+    constexpr auto kMaxStagingBytes = 192UZ << 20;
+    const auto rows = tile.shape()[0];
+    const auto span = tile.IsContiguous()
+                          ? rows
+                          : std::max(1UZ, std::min(budget.AvailableBytes() / 2,
+                                                   kMaxStagingBytes) /
+                                              sizeof(T) / (tile.Size() / rows));
+    for (auto start = 0UZ; start < rows;) {
+      const auto stop = start + std::min(rows - start, span);
+      const auto strip = NDArraySlice::Range(start, stop);
+      ContractFittedPairsInto(a.SliceAxis(1, strip), b,
+                              tile.SliceAxis(0, strip), budget, execution,
+                              scale, beta);
+      start = stop;
+    }
+  }
+}
 
 template <class, CCSinglesPolicy, class>
 class OOCCSDMethod;
@@ -125,12 +217,12 @@ static inline EinsumExecutionPolicy CCSDSharedExecution(
 }
 
 template <class Data, class T, std::size_t n_inputs, std::size_t n_outputs,
-          class F>
+          class F, class Apply = std::nullptr_t>
 static bool WithFactoredCCContractions(
     BudgetAllocator<>& phase,
     const std::array<NDArray<const T>, n_inputs>& inputs,
     const std::array<NDArray<T>, n_outputs>& outputs,
-    EinsumExecutionPolicy execution, F&& consume) {
+    EinsumExecutionPolicy execution, F&& consume, Apply apply = nullptr) {
   static_assert(Data::outputs.size() == n_outputs + 1);
   using Program = WickContractionWorkspace<T, Data>;
   const auto allocator = phase.GetAllocator();
@@ -152,8 +244,22 @@ static bool WithFactoredCCContractions(
     }
     return false;
   }
+  typename Program::Repeat repeat;
+  if constexpr (!std::same_as<Data, RestrictedCCSDStreamedContractionData>) {
+    // Each residual block has one corresponding variable amplitude at the
+    // end of the binding list. Keep the streaming memory plan unchanged.
+    static_assert((n_inputs == 22 && n_outputs == 2) ||
+                  (n_inputs == 61 && n_outputs == 5));
+    repeat = program->template PrepareRepeat<[](std::size_t i) {
+      return Data::bindings[i] >= n_inputs - n_outputs;
+    }>(allocator, phase.AvailableBytes());
+  }
   consume([&] {
-    program->Execute(scratch.Span());
+    if constexpr (std::same_as<Apply, std::nullptr_t>) {
+      program->Execute(scratch.Span(), repeat);
+    } else {
+      program->ExecuteExternal(scratch.Span(), apply, &repeat);
+    }
     for (std::size_t b = 0; b < outputs.size(); ++b) {
       PackRangeInto(program->Output(b + 1), 0, outputs[b].Storage());
     }
@@ -416,6 +522,16 @@ class CCSDMethod {
     std::array<std::array<std::size_t, 4>, 22> shapes{};
     std::array<std::array<std::ptrdiff_t, 4>, 22> strides{};
     std::array<std::size_t, 22> ranks{};
+    const bool fitted = molecule.View().coulomb != nullptr;
+    const bool reduced =
+        !streamed && fitted && molecule.View().coulomb->Rank() &&
+        std::same_as<W, RhfWaveFunction> && std::same_as<T, double>;
+    // Keep both parity sectors, the packed input/output and a temporary
+    // pair Gram within the original virtual quartet footprint.
+    const bool compressed =
+        reduced && nv >= WickRealPairLadder::kMinOrbitals && no <= nv / 4;
+    const WickRealPairLadder ladder{compressed ? nv : 0UZ, execution};
+    std::array<std::size_t, 20> sources{};
     TensorMemoryPlan<T, 20> memory;
     for (std::size_t slot = 0; slot < 22; ++slot) {
       const auto arity = (slot < 4 || slot == 20) ? 2UZ : 4UZ;
@@ -439,7 +555,18 @@ class CCSDMethod {
       const auto shape = std::span(shapes[slot]).first(arity);
       ContiguousStrides(shape, std::span(strides[slot]).first(arity));
       if (slot < 20) {
-        memory.Add(shape);
+        sources[slot] = slot;
+        if (reduced && slot >= 4) {
+          sources[slot] = BindRealCCPairBlock(4, block, true, shapes, strides);
+        }
+        if (slot == 19 && compressed) {
+          ranks[slot] = 0;
+          memory.Add(std::array{ladder.Elements(nd)});
+        } else if (sources[slot] == slot) {
+          memory.Add(shape);
+        } else {
+          memory.Add(std::array{0UZ});
+        }
       }
     }
     const auto coefficient = scf.Coefficients();
@@ -460,9 +587,9 @@ class CCSDMethod {
     };
     const auto request = request_for(0, 0);
     const std::array frames{frame, frame, frame, frame};
-    const auto ao_count = ArrayProduct(std::array{n, n, n, n});
     const auto mo_count =
         ArrayProduct(std::array{active, active, active, active});
+    const auto aux = !streamed && fitted ? molecule.View().coulomb->Rank() : 0;
     NDArraySpace<T, double> space(count);
     auto mixing_options = options_.mixing;
     const auto threading =
@@ -478,14 +605,21 @@ class CCSDMethod {
       preparation_bytes = ArraySizeAdd(
           preparation_bytes,
           ArrayMultiply(
-              mo_count,
-              sizeof(T) * (std::same_as<W, GhfWaveFunction> ? 2 : 1)));
-      preparation_bytes = ArraySizeAdd(preparation_bytes,
-                                       ArrayMultiply(ao_count, sizeof(double)));
-      preparation_bytes =
-          ArraySizeAdd(preparation_bytes,
-                       AO2MODenseWorkspace<T>::Query(frames, request).Bytes());
+              aux ? ArrayMultiply(active, active) : mo_count,
+              sizeof(T) *
+                  (std::same_as<W, GhfWaveFunction> && !fitted ? 2 : 1)));
+      if (!fitted) {
+        preparation_bytes =
+            ArraySizeAdd(preparation_bytes,
+                         ArrayMultiply(ArrayProduct(std::array{n, n, n, n}),
+                                       sizeof(double)));
+        preparation_bytes = ArraySizeAdd(
+            preparation_bytes,
+            AO2MODenseWorkspace<T>::Query(frames, request).Bytes());
+      }
     }
+    preparation_bytes = ArraySizeAdd(
+        preparation_bytes, ArrayMultiply(ladder.plus, sizeof(double)));
     const auto iteration_bytes = ArraySizeAdd(
         ArrayMultiply(count, sizeof(T) + sizeof(double)), mixing_plan.Bytes());
     const auto common_bytes =
@@ -503,7 +637,7 @@ class CCSDMethod {
     const auto inputs =
         [&]<std::size_t... slots>(std::index_sequence<slots...>) {
           const auto storage = [&](std::size_t slot) -> std::span<const T> {
-            return slot < 20    ? memory.Bind(packed.Span(), slot)
+            return slot < 20    ? memory.Bind(packed.Span(), sources[slot])
                    : slot == 20 ? amplitudes.Span().first(ns)
                                 : amplitudes.Span().subspan(ns);
           };
@@ -540,50 +674,88 @@ class CCSDMethod {
     }
     ArrayRequire(preparation_bytes <= available(), ArrayErrorCode::kWorkspace);
     if constexpr (!streamed) {
-      auto full = GtoAllocate<T>(phase.GetAllocator(), mo_count);
-      NDArray<T, 4> g(full.Span(), {active, active, active, active});
-      const auto external = WithCorrelatedAOERI(
-          scf, backend_, execution_, phase.GetAllocator(),
-          owner->AvailableBytes(),
-          [&](NDArray<const double, 4> source, AOFrame) {
-            if constexpr (std::same_as<W, RhfWaveFunction>) {
-              AO2MODenseWorkspace<T> transform(frames, request,
-                                               phase.GetAllocator(),
-                                               owner->AvailableBytes());
-              transform.ExecuteInto(source, g, execution);
-            } else {
-              auto temporary = GtoAllocate<T>(phase.GetAllocator(), mo_count);
-              const std::array components{request_for(0, 0), request_for(1, 1)};
-              AO2MODenseWorkspace<T> transform(frames, components[0],
-                                               phase.GetAllocator(),
-                                               owner->AvailableBytes());
-              transform.ExecuteInto(source, components, g, temporary.Span(),
-                                    execution);
+      if (aux) {
+        // Produce each occupied/virtual block directly. No second MO^4
+        // allocation or elementwise reindexing of the full ERI is needed.
+        const AO2MOSelection<T> mo{scf.Frame(), revision, c,
+                                   columns.Span().first(active), 0};
+        auto gram = GtoAllocate<double>(phase.GetAllocator(), ladder.plus);
+        ForEachFittedMOBlock(
+            molecule.View(), mo, 0, aux, phase, execution,
+            [&](auto factors, T beta) {
+              for (auto slot = 4UZ; slot < 20; ++slot) {
+                if (sources[slot] != slot) {
+                  continue;
+                }
+                if constexpr (std::same_as<T, double>) {
+                  if (slot == 19 && compressed) {
+                    ladder.Accumulate(factors, gram.Span(),
+                                      memory.Bind(packed.Span(), slot), phase,
+                                      scale, beta);
+                    continue;
+                  }
+                }
+                const NDArray<T, 4> block(memory.Bind(packed.Span(), slot),
+                                          shapes[slot], strides[slot]);
+                ContractFittedCCTile<std::same_as<W, GhfWaveFunction>>(
+                    factors, factors, {no, no}, slot - 4, {}, block, phase,
+                    execution, T(scale), beta);
+              }
+            });
+        if constexpr (std::same_as<T, double>) {
+          if (compressed) {
+            ladder.Recouple(
+                [&](auto i, auto j) {
+                  return gram.Data()[i * ladder.even + j];
+                },
+                memory.Bind(packed.Span(), 19));
+          }
+        }
+        for (auto slot = 4UZ; slot < 20; ++slot) {
+          auto block = memory.Bind(packed.Span(), slot);
+          if (slot == 19 && compressed) {
+            block = block.first(ladder.Elements(0));
+          }
+          for (const auto value : block) {
+            ArrayRequire(SolverFinite(value), ArrayErrorCode::kNumeric);
+          }
+        }
+      } else {
+        auto full = GtoAllocate<T>(phase.GetAllocator(), mo_count);
+        NDArray<T, 4> g(full.Span(), {active, active, active, active});
+        const auto external = WithCorrelatedMOERI(
+            scf, backend_, execution_, phase.GetAllocator(), execution,
+            [&](const auto& transform) {
+              if constexpr (std::same_as<W, RhfWaveFunction>) {
+                transform(request, g);
+              } else {
+                transform(std::array{request, request_for(1, 1)}, g);
+              }
+            });
+        report.external_payload_bytes = external.first;
+        report.unbounded_external |= external.second;
+        for (std::size_t slot = 4; slot < 20; ++slot) {
+          auto destination = memory.Bind(packed.Span(), slot);
+          for (std::size_t number = 0; number < destination.size(); ++number) {
+            auto code = number;
+            std::array<std::size_t, 4> at{};
+            for (std::size_t axis = 4; axis-- > 0;) {
+              at[axis] = code % shapes[slot][axis] +
+                         (((slot - 4) & (1UZ << axis)) ? no : 0);
+              code /= shapes[slot][axis];
             }
-          });
-      report.external_payload_bytes = external.first;
-      report.unbounded_external |= external.second;
-      for (std::size_t slot = 4; slot < 20; ++slot) {
-        auto destination = memory.Bind(packed.Span(), slot);
-        for (std::size_t number = 0; number < destination.size(); ++number) {
-          auto code = number;
-          std::array<std::size_t, 4> at{};
-          for (std::size_t axis = 4; axis-- > 0;) {
-            at[axis] = code % shapes[slot][axis] +
-                       (((slot - 4) & (1UZ << axis)) ? no : 0);
-            code /= shapes[slot][axis];
+            if constexpr (std::same_as<W, RhfWaveFunction>) {
+              destination[number] = g.At({at[0], at[1], at[2], at[3]}) * scale;
+            } else {
+              destination[number] = (at[0] == at[1] || at[2] == at[3])
+                                        ? T{}
+                                        : (g.At({at[0], at[2], at[1], at[3]}) -
+                                           g.At({at[0], at[3], at[1], at[2]})) *
+                                              scale;
+            }
+            ArrayRequire(SolverFinite(destination[number]),
+                         ArrayErrorCode::kNumeric);
           }
-          if constexpr (std::same_as<W, RhfWaveFunction>) {
-            destination[number] = g.At({at[0], at[1], at[2], at[3]}) * scale;
-          } else {
-            destination[number] = (at[0] == at[1] || at[2] == at[3])
-                                      ? T{}
-                                      : (g.At({at[0], at[2], at[1], at[3]}) -
-                                         g.At({at[0], at[3], at[1], at[2]})) *
-                                            scale;
-          }
-          ArrayRequire(SolverFinite(destination[number]),
-                       ArrayErrorCode::kNumeric);
         }
       }
     }
@@ -734,9 +906,32 @@ class CCSDMethod {
       bool computed = false;
       if constexpr (std::same_as<W, RhfWaveFunction> &&
                     std::is_floating_point_v<T>) {
-        computed = WithFactoredCCContractions<RestrictedCCSDS8ContractionData>(
-            phase, inputs, std::array{r1.AsDynamic(), r2.AsDynamic()},
-            CCSDSharedExecution(execution, CCSDLadderWork(no, nv)), solve);
+        if (compressed) {
+          using Program = WickExternalLadder<RestrictedCCSDS8ContractionData,
+                                             false, 19, 19>;
+          computed = WithFactoredCCContractions<Program>(
+              phase, inputs, std::array{r1.AsDynamic(), r2.AsDynamic()},
+              CCSDSharedExecution(execution, CCSDLadderWork(no, nv)), solve,
+              [&](auto in, auto out, double alpha, double beta) {
+                ladder.Apply(in, out, alpha, beta,
+                             memory.Bind(packed.Span(), 19));
+              });
+          ArrayRequire(computed, ArrayErrorCode::kWorkspace);
+        } else {
+          computed =
+              WithFactoredCCContractions<RestrictedCCSDS8ContractionData>(
+                  phase, inputs, std::array{r1.AsDynamic(), r2.AsDynamic()},
+                  CCSDSharedExecution(execution, CCSDLadderWork(no, nv)),
+                  solve);
+        }
+      } else if constexpr (std::same_as<W, GhfWaveFunction>) {
+        if (fitted) {
+          computed =
+              WithFactoredCCContractions<CanonicalCCSDFactoredContractionData>(
+                  phase, inputs, std::array{r1.AsDynamic(), r2.AsDynamic()},
+                  CCSDSharedExecution(execution, CCSDLadderWork(no, nv)),
+                  solve);
+        }
       }
       if (!computed) {
         const auto a = phase.GetAllocator();
@@ -1105,6 +1300,9 @@ class UnrestrictedCCSDMethod {
     report.spin_virtuals = nv;
     report.occupied = ArraySizeAdd(no[0], no[1]);
     report.virtuals = ArraySizeAdd(nv[0], nv[1]);
+    const bool fitted = molecule.View().coulomb != nullptr;
+    const auto aux = fitted ? molecule.View().coulomb->Rank() : 0;
+    std::array<std::size_t, 56> sources{};
     std::array<std::array<std::size_t, 4>, 61> shapes{};
     std::array<std::array<std::ptrdiff_t, 4>, 61> strides{};
     TensorMemoryPlan<T, 56> memory;
@@ -1116,7 +1314,17 @@ class UnrestrictedCCSDMethod {
       const auto shape = std::span(shapes[slot]).first(arity);
       ContiguousStrides(shape, std::span(strides[slot]).first(arity));
       if (slot < 56) {
-        memory.Add(shape);
+        sources[slot] = slot;
+        if (slot >= 8 && aux && std::same_as<T, double>) {
+          const auto group = (slot - 8) / 16;
+          sources[slot] = BindRealCCPairBlock(8 + 16 * group, (slot - 8) % 16,
+                                              group != 1, shapes, strides);
+        }
+        if (sources[slot] == slot) {
+          memory.Add(shape);
+        } else {
+          memory.Add(std::array{0UZ});
+        }
       } else {
         amplitude_memory.Add(shape);
         amplitude_shapes[slot - 56] = shapes[slot];
@@ -1148,11 +1356,20 @@ class UnrestrictedCCSDMethod {
     };
     const std::array frames{frame, frame, frame, frame};
     std::size_t mo_count = 0, transform_bytes = 0;
-    for (std::size_t block = 0; block < 3; ++block) {
+    if (aux) {
+      // Reserve the minimum Q plane. ForEachFittedMOBlock sizes the actual
+      // panel from the budget remaining after the persistent allocations.
+      mo_count = ArraySizeAdd(ArrayMultiply(active[0], active[0]),
+                              ArrayMultiply(active[1], active[1]));
+    }
+    for (std::size_t block = 0; !aux && block < 3; ++block) {
       const auto left = block == 2 ? 1UZ : 0UZ, right = block ? 1UZ : 0UZ;
       mo_count = std::max(
           mo_count, ArrayProduct(std::array{active[left], active[left],
                                             active[right], active[right]}));
+      if (fitted) {
+        continue;
+      }
       transform_bytes = std::max(
           transform_bytes,
           AO2MODenseWorkspace<T>::Query(frames, request_for(left, right))
@@ -1169,7 +1386,9 @@ class UnrestrictedCCSDMethod {
     const auto preparation_bytes = ArraySizeAdd(
         ArrayMultiply(mo_count, sizeof(T)),
         ArraySizeAdd(
-            ArrayMultiply(ArrayProduct(std::array{n, n, n, n}), sizeof(double)),
+            fitted ? 0
+                   : ArrayMultiply(ArrayProduct(std::array{n, n, n, n}),
+                                   sizeof(double)),
             ArraySizeAdd(transform_bytes,
                          ArrayMultiply(ArraySizeAdd(ArrayMultiply(n, rank),
                                                     ArrayMultiply(rank, rank)),
@@ -1187,7 +1406,7 @@ class UnrestrictedCCSDMethod {
     const auto inputs = [&]<std::size_t... slots>(
                             std::index_sequence<slots...>) {
       const auto storage = [&](std::size_t slot) -> std::span<const T> {
-        return slot < 56 ? memory.Bind(packed.Span(), slot)
+        return slot < 56 ? memory.Bind(packed.Span(), sources[slot])
                          : amplitude_memory.Bind(amplitudes.Span(), slot - 56);
       };
       return std::array{NDArray<const T>(
@@ -1215,23 +1434,44 @@ class UnrestrictedCCSDMethod {
     MixingWorkspace mixing(mixing_plan, space, space, history.Value().Span());
     ArrayRequire(preparation_bytes <= owner->AvailableBytes(),
                  ArrayErrorCode::kWorkspace);
-    {
+    if (aux) {
+      const auto mo = [&](auto spin) {
+        return AO2MOSelection<T>{frame, revision, coefficients[spin],
+                                 selected[spin], spin};
+      };
+      ForEachFittedMOBlock<false>(
+          molecule.View(), std::array{mo(0UZ), mo(1UZ)}, 0, aux, phase,
+          execution, nullptr, [&](const auto& slabs, T beta) {
+            for (auto slot = 8UZ; slot < 56; ++slot) {
+              if (sources[slot] != slot) {
+                continue;
+              }
+              const auto group = (slot - 8) / 16;
+              const auto l = group == 2 ? 1UZ : 0UZ, r = group == 0 ? 0UZ : 1UZ;
+              const NDArray<T, 4> out(memory.Bind(packed.Span(), slot),
+                                      shapes[slot], strides[slot]);
+              ContractFittedCCTile<false>(slabs[l], slabs[r], {no[l], no[r]},
+                                          (slot - 8) % 16, {}, out, phase,
+                                          execution, T(scale), beta);
+            }
+          });
+      for (auto slot = 8UZ; slot < 56; ++slot) {
+        for (auto x : memory.Bind(packed.Span(), slot)) {
+          ArrayRequire(SolverFinite(x), ArrayErrorCode::kNumeric);
+        }
+      }
+    } else {
       auto full = GtoAllocate<T>(phase.GetAllocator(), mo_count);
-      const auto external = WithCorrelatedAOERI(
-          scf, backend_, execution_, phase.GetAllocator(),
-          owner->AvailableBytes(),
-          [&](NDArray<const double, 4> source, AOFrame) {
+      const auto external = WithCorrelatedMOERI(
+          scf, backend_, execution_, phase.GetAllocator(), execution,
+          [&](const auto& transform) {
             for (std::size_t block = 0; block < 3; ++block) {
               const auto left = block == 2 ? 1UZ : 0UZ,
                          right = block ? 1UZ : 0UZ;
               const std::array shape{active[left], active[left], active[right],
                                      active[right]};
               NDArray<T, 4> g(full.Span().first(ArrayProduct(shape)), shape);
-              const auto request = request_for(left, right);
-              AO2MODenseWorkspace<T> transform(frames, request,
-                                               phase.GetAllocator(),
-                                               owner->AvailableBytes());
-              transform.ExecuteInto(source, g, execution);
+              transform(request_for(left, right), g);
               for (std::size_t mask = 0; mask < 16; ++mask) {
                 const auto slot = 8 + 16 * block + mask;
                 auto destination = memory.Bind(packed.Span(), slot);
@@ -1744,30 +1984,26 @@ class RestrictedOpenShellCCSDMethod {
     const auto request =
         GeneralAO2MO(selection, selection, selection, selection);
     const std::array frames{frame, frame, frame, frame};
-    const auto transform_bytes =
-        AO2MODenseWorkspace<T>::Query(frames, request).Bytes();
     const auto g_count = ArrayProduct(std::array{m, m, m, m});
-    ArrayRequire(
-        ArraySizeAdd(
-            ArrayMultiply(g_count, sizeof(T)),
-            ArraySizeAdd(transform_bytes,
-                         ArrayMultiply(ArrayProduct(std::array{n, n, n, n}),
-                                       sizeof(double)))) <=
-            owner->AvailableBytes(),
-        ArrayErrorCode::kWorkspace);
+    const auto transform_bytes =
+        molecule.View().coulomb
+            ? 0
+            : ArraySizeAdd(
+                  AO2MODenseWorkspace<T>::Query(frames, request).Bytes(),
+                  ArrayMultiply(ArrayProduct(std::array{n, n, n, n}),
+                                sizeof(double)));
+    ArrayRequire(ArraySizeAdd(ArrayMultiply(g_count, sizeof(T)),
+                              transform_bytes) <= owner->AvailableBytes(),
+                 ArrayErrorCode::kWorkspace);
     auto eri = GtoAllocate<T>(phase.GetAllocator(), g_count);
     const NDArray<T, 4> g(eri.Span(), {m, m, m, m});
-    const auto external = WithCorrelatedAOERI(
-        scf, backend_, execution_, phase.GetAllocator(),
-        owner->AvailableBytes(), [&](NDArray<const double, 4> source, AOFrame) {
-          AO2MODenseWorkspace<T> transform(
-              frames, request, phase.GetAllocator(), owner->AvailableBytes());
-          transform.ExecuteInto(source, g, execution);
-          for (auto& value : eri.Span()) {
-            value *= scale;
-            ArrayRequire(SolverFinite(value), ArrayErrorCode::kNumeric);
-          }
-        });
+    const auto external = WithCorrelatedMOERI(
+        scf, backend_, execution_, phase.GetAllocator(), execution,
+        [&](const auto& transform) { transform(request, g); });
+    for (auto& value : eri.Span()) {
+      value *= scale;
+      ArrayRequire(SolverFinite(value), ArrayErrorCode::kNumeric);
+    }
     report.external_payload_bytes = external.first;
     report.unbounded_external |= external.second;
     std::array<std::array<std::size_t, 4>, 61> shapes{};

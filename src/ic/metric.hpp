@@ -401,8 +401,9 @@ class ICMetricSpace {
     }
     const auto u = Eigenvectors();
     double max_null = 0.;
-    if (dropped * raw_dim_ >= 32768 && cols <= 16) {
-      constexpr std::size_t kChunk = 256;
+    if (cols <= 16 && rhs.IsContiguous() && !rhs.IsConjugated() &&
+        dropped * raw_dim_ >= 2048 / cols) {
+      constexpr std::size_t kChunk = 64;
       std::array<T, kChunk * 16> proj_buf{};
       std::array<double, 16> col_sq{};
       for (std::size_t off = 0; off < dropped; off += kChunk) {

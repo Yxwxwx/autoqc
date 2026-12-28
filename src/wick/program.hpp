@@ -3,14 +3,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
+#include <complex>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <initializer_list>
 #include <limits>
 #include <memory_resource>
-#include <mutex>
 #include <optional>
 #include <span>
 #include <type_traits>
@@ -54,8 +54,25 @@ struct WickContractionStep {
   double real, imaginary;
   bool first;
 };
+// A real Wick coefficient stays real when permuting a complex tensor.
+// Local and owner-computes plans must use the same scalar arithmetic.
+template <class T>
+static void WickExecuteValueInto(const EinsumPlan<T>& plan,
+                                 std::span<const NDArray<const T>> inputs,
+                                 NDArray<T> output, std::span<T> scratch,
+                                 T coefficient, bool overwrite) {
+  if constexpr (std::same_as<T, std::complex<double>>) {
+    if (inputs.size() == 1 && coefficient.imag() == 0.) {
+      plan.Execute(inputs, output, scratch, coefficient.real(),
+                   overwrite ? 0. : 1.);
+      return;
+    }
+  }
+  plan.Execute(inputs, output, scratch, coefficient, overwrite ? T{} : T{1});
+}
+
 // A thread-confined binding of one compiled contraction sequence. Numeric
-// storage is borrowed; metadata uses the explicit allocator. Every Execute
+// storage is borrowed; metadata uses the explicit allocator. Ordinary Execute
 // recomputes current inputs. Public outputs remain valid until the next call.
 template <ModuleMemoryElement T, class Data>
 class WickContractionWorkspace {
@@ -63,6 +80,54 @@ class WickContractionWorkspace {
   using Input = NDArray<const T>;
   using Binding = WickContractionInput<T, Data::kRank>;
   using CanonicalSpec = WickCanonicalOutputSpec<Data::kRank>;
+  using OutputMask = std::array<bool, Data::outputs.size()>;
+  // Assign whole outputs by operand traffic, including shared dependencies
+  // on each consumer. first_work charges the first worker in scalar elements.
+  static OutputMask PartitionOutputs(std::span<const Binding> inputs,
+                                     int worker, int workers,
+                                     double first_work = 0) {
+    CheckLeaves(inputs);
+    constexpr auto n = Data::outputs.size();
+    ArrayRequire(n && worker >= 0 && worker < workers && workers > 0,
+                 ArrayErrorCode::kThread);
+    ArrayRequire(std::isfinite(first_work) && first_work >= 0,
+                 ArrayErrorCode::kNumeric);
+    std::array<double, Data::kSlots> sizes{};
+    for (auto i = 0UZ; i < Data::kSlots; ++i) {
+      sizes[i] = as<double>(i < Data::kLeaves ? ArrayProduct(inputs[i].shape())
+                                              : SlotElements(inputs, i));
+    }
+    std::array<double, n> weights{}, loads{};
+    std::array<std::size_t, n> order{};
+    for (auto i = 0UZ; i < n; ++i) {
+      OutputMask out{};
+      out[i] = true;
+      const auto live = Dependencies(out);
+      for (const auto& step : Data::steps) {
+        if (live[step.output]) {
+          weights[i] += sizes[step.inputs[0]] + sizes[step.inputs[1]] +
+                        sizes[step.output];
+        }
+      }
+      order[i] = i;
+    }
+    std::ranges::sort(order, [&](auto a, auto b) {
+      return weights[a] != weights[b] ? weights[a] > weights[b] : a < b;
+    });
+    OutputMask assigned{};
+    loads[0] = first_work;
+    auto team = std::span(loads).first(std::min(n, as<std::size_t>(workers)));
+    for (auto i : order) {
+      const auto pos = std::ranges::min_element(team);
+      assigned[i] = pos - team.begin() == worker;
+      *pos += weights[i];
+    }
+    return assigned;
+  }
+  bool HasOutput(std::size_t i) const {
+    ArrayRequire(i < Data::outputs.size(), ArrayErrorCode::kBounds);
+    return retained_[Data::outputs[i]];
+  }
   static std::size_t ShadowElements(std::span<const Input> inputs) {
     CheckLeaves(inputs);
     std::size_t count = 0;
@@ -79,15 +144,18 @@ class WickContractionWorkspace {
   }
   static auto ValueLayout(std::span<const Binding> inputs,
                           std::span<const CanonicalSpec> canonical_outputs = {},
-                          std::size_t min_pack_intermediate_elems = 65536) {
+                          std::size_t min_pack_intermediate_elems = 65536,
+                          std::span<const bool> outputs = {}) {
     return LayoutFor(inputs, WickContractionMode::kValue, canonical_outputs,
-                     min_pack_intermediate_elems);
+                     min_pack_intermediate_elems, outputs);
   }
   static std::size_t ValueElements(
       std::span<const Binding> inputs,
       std::span<const CanonicalSpec> canonical_outputs = {},
-      std::size_t min_pack_intermediate_elems = 65536) {
-    return ValueLayout(inputs, canonical_outputs, min_pack_intermediate_elems)
+      std::size_t min_pack_intermediate_elems = 65536,
+      std::span<const bool> outputs = {}) {
+    return ValueLayout(inputs, canonical_outputs, min_pack_intermediate_elems,
+                       outputs)
                .Bytes() /
            sizeof(T);
   }
@@ -121,7 +189,8 @@ class WickContractionWorkspace {
   WickContractionWorkspace(
       Allocator allocator, std::span<const Binding> inputs, std::span<T> values,
       std::size_t workspace_limit, WickExecutionPolicy policy,
-      std::span<const CanonicalSpec> canonical_outputs = {})
+      std::span<const CanonicalSpec> canonical_outputs = {},
+      std::span<const bool> outputs = {})
       : values_(values),
         retained_(Retained(WickContractionMode::kValue)),
         mode_(WickContractionMode::kValue),
@@ -132,7 +201,8 @@ class WickContractionWorkspace {
     packed_->bindings.resize(Data::kSlots);
     packed_->panels.resize(Data::steps.size());
     packed_->canon_unary.resize(Data::steps.size());
-    Initialize(inputs, workspace_limit, policy.einsum, canonical_outputs);
+    Initialize(inputs, workspace_limit, policy.einsum, canonical_outputs,
+               outputs);
   }
   WickContractionWorkspace(const WickContractionWorkspace&) = delete;
   WickContractionWorkspace& operator=(const WickContractionWorkspace&) = delete;
@@ -192,13 +262,119 @@ class WickContractionWorkspace {
   {
     ExecuteValues<false>(scratch, profile);
   }
+  // Only the last writes crossing from invariant to varying nodes need
+  // storage. The ordinary value arena can still recycle every intermediate.
+  class Repeat {
+   public:
+    explicit operator bool() const noexcept {
+      return values_.Size() != 0;
+    }
+    void Reset() noexcept {
+      ready_ = false;
+    }
+
+   private:
+    friend class WickContractionWorkspace;
+    enum class Step : std::uint8_t { kRun, kSkip, kSave };
+    const WickContractionWorkspace* owner_ = nullptr;
+    const WickContractionWorkspace* alternate_ = nullptr;
+    std::span<const Step> steps_;
+    // One-based offsets in values_. Zero denotes an ordinary arena slot.
+    std::array<std::size_t, Data::kSlots> saved_{};
+    Buffer<T> values_;
+    bool ready_ = false;
+  };
+
+  // Both bindings must agree on invariant leaves. Reset before changing any
+  // of them, even in-place. External maps may vary on every call.
+  template <auto varies>
+  Repeat PrepareRepeat(
+      Allocator allocator, std::size_t budget,
+      const WickContractionWorkspace* alternate = nullptr) const {
+    using Step = typename Repeat::Step;
+    static constexpr auto steps = [] {
+      auto changed = Data::retained;
+      for (auto i = 0UZ; i < Data::kLeaves; ++i) {
+        changed[i] = varies(i);
+      }
+      changed[Data::kLeaves] = false;
+      std::array<std::size_t, Data::kSlots> last{};
+      std::array<Step, Data::steps.size()> out{};
+      for (auto i = 0UZ; i < Data::steps.size(); ++i) {
+        const auto& s = Data::steps[i];
+        last[s.output] = i;
+        if constexpr (requires { Data::ExternalStep(i); }) {
+          changed[s.output] |= Data::ExternalStep(i);
+        }
+        changed[s.output] |= changed[s.inputs[0]] || changed[s.inputs[1]];
+      }
+      for (auto i = 0UZ; i < Data::steps.size(); ++i) {
+        const auto& s = Data::steps[i];
+        if (!changed[s.output]) {
+          out[i] = Step::kSkip;
+        }
+        for (auto in : s.inputs) {
+          if (in > Data::kLeaves && !changed[in]) {
+            // A partial sum consumed before its last write cannot be reused.
+            if (last[in] >= i || Data::steps[last[in]].output != in) {
+              return decltype(out){};
+            }
+            if (changed[s.output]) {
+              out[last[in]] = Step::kSave;
+            }
+          }
+        }
+      }
+      return out;
+    }();
+    if ((std::ranges::find(live_, false) != live_.end()) ||
+        (alternate && std::ranges::find(alternate->live_, false) !=
+                          alternate->live_.end()) ||
+        mode_ != WickContractionMode::kValue ||
+        (alternate && alternate->mode_ != mode_)) {
+      return {};
+    }
+    Repeat batch;
+    std::size_t count = 0;
+    for (auto i = 0UZ; i < steps.size(); ++i) {
+      if (steps[i] == Step::kSave) {
+        const auto slot = Data::steps[i].output;
+        if (alternate &&
+            !std::ranges::equal(Shape(slot), alternate->Shape(slot))) {
+          return {};
+        }
+        const auto size = View(slot).Size();
+        if (size > budget / sizeof(T) - count) {
+          return {};
+        }
+        batch.saved_[slot] = count + 1;
+        count += size;
+      }
+    }
+    if (count) {
+      auto buf = Buffer<T>::CreateForOverwrite(allocator, count);
+      if (buf) {
+        batch.owner_ = this;
+        batch.alternate_ = alternate;
+        batch.values_ = std::move(buf).Value();
+        batch.steps_ = steps;
+      }
+    }
+    return batch;
+  }
+  void Execute(std::span<T> scratch, Repeat& repeat) const
+    requires(!requires { Data::ExternalStep(0UZ); })
+  {
+    ExecuteValues<false>(scratch, nullptr, nullptr, &repeat);
+  }
   // A lowered unary node may consume a caller-owned tiled linear map. The
   // original program still determines its operands, coefficient and lifetime.
   template <class Apply>
-  void ExecuteExternal(std::span<T> scratch, Apply&& apply) const
+  void ExecuteExternal(std::span<T> scratch, Apply&& apply,
+                       Repeat* repeat = nullptr) const
     requires requires { Data::ExternalStep(0UZ); }
   {
-    ExecuteValues<false>(scratch, nullptr, std::forward<Apply>(apply));
+    ExecuteValues<false>(scratch, nullptr, std::forward<Apply>(apply), repeat);
   }
   // Rebind leaf buffers with identical layout/domains/conjugation so compiled
   // einsum plans, panel descriptors, and lookup maps are reused across calls.
@@ -242,6 +418,9 @@ class WickContractionWorkspace {
     packed_->has_explicit_epochs = !leaf_epochs.empty();
     for (std::size_t step = 0; step < Data::steps.size(); ++step) {
       const auto& spec = Data::steps[step];
+      if (!live_[spec.output]) {
+        continue;
+      }
       if (packed_->slot_sym_active[spec.output]) {
         const auto& rule = packed_->sym_rules[step];
         const auto& grp = packed_->bindings[spec.output].Symmetry().group;
@@ -646,10 +825,27 @@ class WickContractionWorkspace {
     }
     return info;
   }
+  static auto Dependencies(std::span<const bool> outputs) {
+    std::array<bool, Data::kSlots> live{};
+    if (outputs.empty()) {
+      live.fill(true);
+    } else {
+      ArrayRequire(outputs.size() == Data::outputs.size(),
+                   ArrayErrorCode::kShape);
+      live[Data::kLeaves] = true;
+      for (auto i = 0UZ; i < outputs.size(); ++i) {
+        live[Data::outputs[i]] = outputs[i];
+      }
+      return WithDependencies(live);
+    }
+    return live;
+  }
   template <class Leaf>
   static auto LayoutFor(std::span<const Leaf> inputs, WickContractionMode mode,
                         std::span<const CanonicalSpec> canonical_outputs = {},
-                        std::size_t min_pack_intermediate_elems = 0) {
+                        std::size_t min_pack_intermediate_elems = 0,
+                        std::span<const bool> outputs = {}) {
+    const auto live = Dependencies(outputs);
     static_assert(ModuleMemoryElement<T>);
     CheckLeaves(inputs);
     const auto info =
@@ -666,20 +862,26 @@ class WickContractionWorkspace {
         last = end;
       }
       requests[slot] = ModuleMemorySlot::For<T>(
-          slot < Data::kLeaves ? 0 : info.counts[slot], first, last,
-          MemoryPurpose::kPhase, alignof(T));
+          slot < Data::kLeaves || !live[slot] ? 0 : info.counts[slot], first,
+          last, MemoryPurpose::kPhase, alignof(T));
     }
     return ModuleMemoryPlan<Data::kSlots>::Prepare(requests);
   }
   template <class Leaf>
   void Initialize(std::span<const Leaf> inputs, std::size_t workspace_limit,
                   EinsumExecutionPolicy execution,
-                  std::span<const CanonicalSpec> canonical_outputs) {
+                  std::span<const CanonicalSpec> canonical_outputs,
+                  std::span<const bool> outputs = {}) {
+    live_ = Dependencies(outputs);
+    for (auto i = 0UZ; i < outputs.size(); ++i) {
+      retained_[Data::outputs[i]] = outputs[i];
+    }
     const std::size_t min_pack = std::is_same_v<Leaf, Binding>
                                      ? policy_.min_pack_intermediate_elems
                                      : 0UZ;
     const auto info = AnalyzeSlots(inputs, canonical_outputs, min_pack);
-    const auto layout = LayoutFor(inputs, mode_, canonical_outputs, min_pack);
+    const auto layout =
+        LayoutFor(inputs, mode_, canonical_outputs, min_pack, outputs);
     ArrayRequire(values_.size() == layout.Bytes() / sizeof(T),
                  ArrayErrorCode::kWorkspace);
     for (const auto input : inputs) {
@@ -691,6 +893,10 @@ class WickContractionWorkspace {
     canonical_root_ = info.is_canon;
     packed_interm_ = info.is_packed_interm;
     for (std::size_t slot = 0; slot < Data::kSlots; ++slot) {
+      if (slot > Data::kLeaves && !live_[slot]) {
+        retained_[slot] = false;
+        continue;
+      }
       const auto arity = Data::slots[slot].arity;
       payload_ranks_[slot] = arity;
       std::size_t size = 1;
@@ -756,6 +962,9 @@ class WickContractionWorkspace {
         std::array<std::size_t, Data::kLeaves> leaf_uses{};
         for (std::size_t step = 0; step < Data::steps.size(); ++step) {
           const auto& spec = Data::steps[step];
+          if (!live_[spec.output]) {
+            continue;
+          }
           if (spec.inputs[0] < Data::kLeaves) {
             ++leaf_uses[spec.inputs[0]];
           }
@@ -855,6 +1064,9 @@ class WickContractionWorkspace {
     }
     for (std::size_t step = 0; step < Data::steps.size(); ++step) {
       const auto& spec = Data::steps[step];
+      if (!live_[spec.output]) {
+        continue;
+      }
       (void)Coefficient(step);
       if constexpr (std::is_same_v<Leaf, Binding>) {
         ArrayRequire(
@@ -981,7 +1193,7 @@ class WickContractionWorkspace {
         }
       }
     }
-    sampleable_ = PrepareSamples();
+    sampleable_ = outputs.empty() && PrepareSamples();
   }
   static std::size_t Root(std::size_t slot) {
     for (std::size_t root = 0; root < Data::outputs.size(); ++root) {
@@ -1193,6 +1405,10 @@ class WickContractionWorkspace {
         }
       }
     }
+    return WithDependencies(needed);
+  }
+  static constexpr auto WithDependencies(
+      std::array<bool, Data::kSlots> needed) {
     for (std::size_t step = Data::steps.size(); step-- > 0;) {
       const auto& spec = Data::steps[step];
       if (needed[spec.output]) {
@@ -1233,7 +1449,8 @@ class WickContractionWorkspace {
         Mutable(Data::steps[step].output), scratch, Coefficient(step));
   }
   void ExecuteStep(std::size_t step, std::span<T> scratch,
-                   WickExecutionProfile* profile = nullptr) const {
+                   WickExecutionProfile* profile = nullptr,
+                   const Repeat* reuse = nullptr) const {
     WickStepProfile local_prof{};
     WickStepProfile* sp = nullptr;
     if (profile) {
@@ -1307,31 +1524,45 @@ class WickContractionWorkspace {
       }
       return;
     }
-    const auto ports = Ports(step);
+    const auto ports = Ports(step, reuse);
+    const auto& spec = Data::steps[step];
+    const auto inputs = std::span<const Input>(ports).first(PortCount(step));
+    const auto output = Mutable(spec.output);
+    const auto execute = [&] {
+      WickExecuteValueInto<T>(*plans_[step], inputs, output, scratch,
+                              Coefficient(step), spec.first);
+    };
     if (profile) {
       const Timer<> te;
-      plans_[step]->Execute(
-          std::span<const Input>(ports).first(PortCount(step)),
-          Mutable(Data::steps[step].output), scratch, Coefficient(step),
-          Data::steps[step].first ? T{} : T{1});
+      execute();
       const double dt = te.Elapsed().wall;
-      sp->inputs = PortCount(step);
-      sp->output_rank = Data::steps[step].output_rank;
+      sp->inputs = inputs.size();
+      sp->output_rank = spec.output_rank;
       sp->used_panels = false;
       sp->total_seconds += dt;
       profile->einsum_steps += 1;
       profile->einsum_total_seconds += dt;
       return;
     }
-    plans_[step]->Execute(std::span<const Input>(ports).first(PortCount(step)),
-                          Mutable(Data::steps[step].output), scratch,
-                          Coefficient(step),
-                          Data::steps[step].first ? T{} : T{1});
+    execute();
   }
   template <bool derivatives_only, class Apply = std::nullptr_t>
   void ExecuteValues(std::span<T> scratch,
                      WickExecutionProfile* profile = nullptr,
-                     Apply&& external = nullptr) const {
+                     Apply&& external = nullptr,
+                     Repeat* repeat = nullptr) const {
+    using Step = typename Repeat::Step;
+    if (repeat && !*repeat) {
+      repeat = nullptr;
+    }
+    ArrayRequire(
+        !repeat || this == repeat->owner_ || this == repeat->alternate_,
+        ArrayErrorCode::kLayout);
+    const bool reuse = repeat && std::exchange(repeat->ready_, false);
+    auto saved = repeat ? repeat->values_.Span() : std::span<T>{};
+    // Dense steps can read the saved data in place. Packed steps also use
+    // their prepared panel bindings and need the original storage.
+    const auto* pinned = reuse && !packed_ ? repeat : nullptr;
     const Timer<> val_timer;
     constexpr auto needed = DerivativeValues();
     ArrayRequire(scratch.size() >= scratch_, ArrayErrorCode::kWorkspace);
@@ -1345,7 +1576,9 @@ class WickContractionWorkspace {
       }
     }
     for (std::size_t step = 0; step < Data::steps.size(); ++step) {
-      ValidateStep(step, scratch);
+      if (live_[Data::steps[step].output]) {
+        ValidateStep(step, scratch);
+      }
     }
     if (profile) {
       profile->validate_seconds += val_timer.Elapsed().wall;
@@ -1379,6 +1612,9 @@ class WickContractionWorkspace {
     state_ = WickContractionState::kUninitialized;
     values_[0] = T{1};
     for (const auto slot : Data::zero_outputs) {
+      if (!live_[slot]) {
+        continue;
+      }
       if constexpr (derivatives_only) {
         if (!needed[slot]) {
           continue;
@@ -1388,6 +1624,9 @@ class WickContractionWorkspace {
       std::fill(output.begin(), output.end(), T{});
     }
     for (std::size_t step = 0; step < Data::steps.size(); ++step) {
+      if (!live_[Data::steps[step].output]) {
+        continue;
+      }
       if constexpr (derivatives_only) {
         if (!needed[Data::steps[step].output]) {
           continue;
@@ -1396,12 +1635,28 @@ class WickContractionWorkspace {
       if constexpr (!std::same_as<std::remove_cvref_t<Apply>, std::nullptr_t>) {
         if (Data::ExternalStep(step)) {
           const auto& spec = Data::steps[step];
-          external(View(spec.inputs[0]), Mutable(spec.output),
+          external(View(spec.inputs[0], pinned), Mutable(spec.output),
                    Coefficient(step), spec.first ? T{} : T{1});
           continue;
         }
       }
-      ExecuteStep(step, scratch, profile);
+      const auto action = repeat ? repeat->steps_[step] : Step::kRun;
+      if (!reuse || action == Step::kRun) {
+        ExecuteStep(step, scratch, profile, pinned);
+      }
+      if (!pinned && action == Step::kSave) {
+        const auto block = Mutable(Data::steps[step].output).Storage();
+        ArrayRequire(saved.size() >= block.size(), ArrayErrorCode::kWorkspace);
+        if (reuse) {
+          std::ranges::copy(saved.first(block.size()), block.begin());
+        } else {
+          std::ranges::copy(block, saved.begin());
+        }
+        saved = saved.subspan(block.size());
+      }
+    }
+    if (repeat) {
+      repeat->ready_ = true;
     }
     if (packed_ && !packed_->has_explicit_epochs) {
       packed_->expanded_valid.fill(false);
@@ -1522,7 +1777,11 @@ class WickContractionWorkspace {
       }
     }
   }
-  Input View(std::size_t slot) const {
+  Input View(std::size_t slot, const Repeat* repeat = nullptr) const {
+    if (repeat && repeat->saved_[slot]) {
+      return bound_[slot]->Rebind(repeat->values_.Span().subspan(
+          repeat->saved_[slot] - 1, bound_[slot]->Size()));
+    }
     return *bound_[slot];
   }
   static std::size_t PortCount(std::size_t step) {
@@ -1594,9 +1853,10 @@ class WickContractionWorkspace {
     return NDArray<T>(values_.subspan(offsets_[slot], bound_[slot]->Size()),
                       Shape(slot), Strides(slot));
   }
-  std::array<Input, 2> Ports(std::size_t step) const {
+  std::array<Input, 2> Ports(std::size_t step,
+                             const Repeat* repeat = nullptr) const {
     const auto& spec = Data::steps[step];
-    auto a = View(spec.inputs[0]), b = View(spec.inputs[1]);
+    auto a = View(spec.inputs[0], repeat), b = View(spec.inputs[1], repeat);
     return {spec.conjugates[0] ? a.Conjugate() : a,
             spec.conjugates[1] ? b.Conjugate() : b};
   }
@@ -1618,7 +1878,7 @@ class WickContractionWorkspace {
   std::array<std::array<std::ptrdiff_t, Data::kRank>, Data::kSlots> strides_{};
   std::array<std::size_t, Data::kSlots> offsets_{}, shadow_offsets_{};
   std::array<std::optional<Input>, Data::kSlots> bound_{};
-  std::array<bool, Data::kSlots> retained_{};
+  std::array<bool, Data::kSlots> retained_{}, live_{};
   const WickContractionMode mode_;
   const WickSampleLayout sample_layout_ = WickSampleLayout::kExcitation;
   mutable WickContractionState state_ = WickContractionState::kUninitialized;
@@ -2252,31 +2512,9 @@ void WickParallelForTasks(std::size_t task_count, WickTaskTeamPlan plan,
     worker_body(0, 1, inner_policy, next_task);
     return;
   }
-  std::mutex err_mu;
-  std::exception_ptr first_err;
-#ifdef _OPENMP
-#pragma omp parallel num_threads(outer)
-#endif
-  {
-#ifdef _OPENMP
-    const int tid = omp_get_thread_num();
-    const int nteams = omp_get_num_threads();
-#else
-    const int tid = 0;
-    const int nteams = 1;
-#endif
-    try {
-      worker_body(tid, nteams, inner_policy, next_task);
-    } catch (...) {
-      const std::lock_guard guard(err_mu);
-      if (!first_err) {
-        first_err = std::current_exception();
-      }
-    }
-  }
-  if (first_err) {
-    std::rethrow_exception(first_err);
-  }
+  ForEachWorker(outer, [&](int tid, int team) {
+    worker_body(tid, team, inner_policy, next_task);
+  });
 }
 
 }  // namespace autoqc

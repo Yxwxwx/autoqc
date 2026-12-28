@@ -112,6 +112,15 @@ TEST(Allocator, AlignmentZeroAndOverAlignedElements) {
       allocator.FreeBytes(result.Value(), alignment);
     }
   }
+  // Large, non-page-sized requests retain their original bounds and alignment.
+  constexpr auto kBytes = (64UZ << 20) + 13;
+  auto large = allocator.AllocBytes(kBytes, 4096);
+  ASSERT_TRUE(large);
+  EXPECT_EQ(large.Value().size(), kBytes);
+  EXPECT_EQ(reinterpret_cast<std::uintptr_t>(large.Value().data()) % 4096, 0UZ);
+  large.Value().back() = std::byte{1};
+  EXPECT_EQ(large.Value().back(), std::byte{1});
+  allocator.FreeBytes(large.Value(), 4096);
   TestBackend state;
   {
     auto result = Buffer<AlignedValue>::Create(state.GetAllocator(), 2, 8);
@@ -248,6 +257,28 @@ TEST(ArenaAllocator, GrowthFailureRetainedReuseAndFreeAll) {
   }
   EXPECT_EQ(backing.Stats().live_bytes, 0);
   EXPECT_EQ(backing.Stats().live_allocations, 0);
+}
+
+TEST(Buffer, ParallelInitializationUsesOneAllocationAndCoversOddTail) {
+  using C = std::complex<double>;
+  constexpr auto count = (1UZ << 16) + 1;
+  constexpr auto bytes = count * sizeof(C);
+  auto storage = Buffer<std::byte>::Create(SystemAllocator(), bytes);
+  ASSERT_TRUE(storage);
+  std::ranges::fill(storage.Value().Span(), std::byte{0xa5});
+  FixedBufferAllocator fixed(storage.Value().Span());
+  BudgetAllocator budget(fixed.GetAllocator(), bytes);
+  {
+    auto data = Buffer<C>::CreateParallel(budget.GetAllocator(), count, 2);
+    ASSERT_TRUE(data);
+    EXPECT_EQ(data.Value().Size(), count);
+    EXPECT_TRUE(
+        std::ranges::all_of(data.Value().Span(), [](C z) { return z == C{}; }));
+    EXPECT_EQ(budget.Stats().allocations, 1U);
+    EXPECT_EQ(budget.Stats().live_bytes, bytes);
+    EXPECT_FALSE(Buffer<C>::CreateParallel(budget.GetAllocator(), 1, 2));
+  }
+  EXPECT_EQ(budget.Stats().live_bytes, 0U);
 }
 
 TEST(Buffer, MoveCloneEmptyAndFailurePreserveOwnership) {

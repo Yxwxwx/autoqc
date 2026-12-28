@@ -985,6 +985,14 @@ static void CheckC1Action(ExecutionContext& context) {
       const auto messages = context.Stats().messages;
       op.ApplyBlock(geometry.ReadOnly(input), output);
       EXPECT_EQ(budget.Stats().allocations, allocations);
+      geometry.WithLocal(output, [&](auto tile) {
+        for (auto i = 0UZ; i < tile.shape()[0]; ++i) {
+          for (auto j = 0UZ; j < kColumns; ++j) {
+            const auto row = colex[geometry.LocalBegin() + i];
+            EXPECT_LT(std::abs(y.At({row, j}) - tile.At({i, j})), 2e-14);
+          }
+        }
+      });
       ApplySparseFixtureBlock(local, ordered.AsConst(), result, allocator);
       geometry.WithLocal(geometry.ReadOnly(input), [&](auto tile) {
         ApplySparseFixtureBlock(op, tile, output, allocator);
@@ -1815,6 +1823,16 @@ TEST(FCISolver, DeterminantsAndSTP) {
                                   .node_memory_bytes = 256UZ * 1024 * 1024}});
   ExecutionContext context(runtime);
   CheckC1Action(context);
+#ifdef _OPENMP
+  if (context.Size() == 1 && context.ThreadLimit() >= 2 &&
+      context.Policy().blas.concurrent_calls == BlasSupport::kSupported) {
+    auto team = context.Local(
+        {.max_threads = 2, .mode = ExecutionMode::kOuterParallel});
+    CheckC1Action(team);
+    EXPECT_EQ(team.Stats().max_threads_observed, 2);
+    team.Close();
+  }
+#endif
   CheckAbelianActions(context);
   CheckSpatialAction(context);
   context.Close();

@@ -297,10 +297,12 @@ struct NodeGroupedPanel {
   std::size_t shared_count;
 };
 
+inline constexpr std::size_t kMPIQueuedSlices = 8;
+
 template <MpiArrayScalar T>
 struct OwnerPreparedPanel {
   static constexpr std::size_t kMetadataWords = 4;
-  static constexpr std::size_t kQueuedSlices = 4;
+  static constexpr std::size_t kQueuedSlices = kMPIQueuedSlices;
   static constexpr std::size_t kLayoutWords = 2 * kQueuedSlices + 1;
 
   std::span<T> values;
@@ -694,19 +696,20 @@ class ExecutionContext {
 #if defined(AUTOQC_USE_MPI)
     if (size_ > 1) {
       const auto start = std::chrono::steady_clock::now();
-      for (std::size_t base = 0; base < values.size();) {
-        const int count = ArrayMpiCount(values.size() - base,
-                                        policy_.transfer_bytes / sizeof(T));
-        Call(MPI_Bcast(values.data() + base, count, ArrayMpiType<T>(), root,
-                       communicator_));
-        const auto bytes = as<std::uint64_t>(count) * sizeof(T);
-        if (rank_ == root) {
-          stats_.sent_bytes += bytes * as<std::uint64_t>(size_ - 1);
-        } else {
-          stats_.received_bytes += bytes;
-        }
-        ++stats_.messages;
-        base += as<std::size_t>(count);
+      const auto type = ArrayMpiType<T>();
+      TransferChunks(values.size(), policy_.transfer_bytes / sizeof(T),
+                     size_ > max_node_size_,
+                     [&](auto base, int count, auto, MPI_Request* request) {
+                       auto* data = values.data() + base;
+                       return request ? MPI_Ibcast(data, count, type, root,
+                                                   communicator_, request)
+                                      : MPI_Bcast(data, count, type, root,
+                                                  communicator_);
+                     });
+      if (rank_ == root) {
+        stats_.sent_bytes += values.size_bytes() * as<std::uint64_t>(size_ - 1);
+      } else {
+        stats_.received_bytes += values.size_bytes();
       }
       stats_.communication_seconds +=
           std::chrono::duration<double>(std::chrono::steady_clock::now() -
@@ -816,8 +819,8 @@ class ExecutionContext {
 
   // Produce the next panel after consuming the previous completed result.
   // Each element starts on one rank at its final position in values.
-  // Requires multiple nodes with contiguous rank groups. On false, no
-  // producer has run.
+  // Across nodes, each shared-memory group must be contiguous. No
+  // producer has run when this returns false.
   template <MpiArrayScalar T, class Produce>
   bool TryGatherOwnedPreparedPanels(std::span<std::uint64_t> ownership,
                                     std::span<int> layout,
@@ -825,7 +828,7 @@ class ExecutionContext {
     Enter(Protocol::kGatherOwnedPreparedPanels,
           {ArrayMpiTypeTag<T>(), policy_.transfer_bytes});
 #if defined(AUTOQC_USE_MPI)
-    if (size_ <= max_node_size_) {
+    if (size_ <= 1) {
       return false;
     }
     const auto ranks = as<std::size_t>(size_);
@@ -857,8 +860,11 @@ class ExecutionContext {
                                      std::chrono::steady_clock::now() - start)
                                      .count();
     };
-    const auto node_first = as<std::size_t>(rank_ - node_rank_);
-    const auto local_ranks = as<std::size_t>(node_size_);
+    // A single host can exchange directly. Each rank is then its own group,
+    // including for small chunks or displacements beyond the MPI int range.
+    const bool flat = max_node_size_ == 1 || size_ == max_node_size_;
+    const auto node_first = as<std::size_t>(flat ? rank_ : rank_ - node_rank_);
+    const auto local_ranks = as<std::size_t>(flat ? 1 : node_size_);
     local[0] = node_first;
     local[1] = local_ranks;
     local[2] = local[3] = 0;
@@ -927,6 +933,41 @@ class ExecutionContext {
         const auto boundary = [&](std::size_t rank) {
           return rank == ranks ? end : as<std::size_t>(metadata(rank)[2]);
         };
+        // For a flat group send one stripe from every owner in each
+        // round, instead of repeatedly broadcasting a single contiguous chunk.
+        if (flat && chunk >= ranks &&
+            end <= as<std::size_t>(std::numeric_limits<int>::max())) {
+          const auto step = chunk / ranks;
+          auto largest = 0UZ;
+          for (auto r = 0UZ; r < ranks; ++r) {
+            largest = std::max(largest, boundary(r + 1) - boundary(r));
+          }
+          TransferChunks(
+              largest, step, true,
+              [&](auto first, int, auto slot, MPI_Request* request) {
+                const auto counts = layout.subspan(2 * slot * ranks, ranks);
+                const auto offsets =
+                    layout.subspan((2 * slot + 1) * ranks, ranks);
+                for (auto r = 0UZ; r < ranks; ++r) {
+                  const auto pos =
+                      std::min(boundary(r + 1), boundary(r) + first);
+                  offsets[r] = as<int>(pos);
+                  counts[r] = ArrayMpiCount(boundary(r + 1) - pos, step);
+                }
+                auto* data = panel->values.data();
+                return request ? MPI_Iallgatherv(MPI_IN_PLACE, 0, type, data,
+                                                 counts.data(), offsets.data(),
+                                                 type, groups.leaders, request)
+                               : MPI_Allgatherv(MPI_IN_PLACE, 0, type, data,
+                                                counts.data(), offsets.data(),
+                                                type, groups.leaders);
+              });
+          stats_.communication_seconds +=
+              std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                            start)
+                  .count();
+          continue;
+        }
         const auto nonleader_begin = boundary(node_first + 1);
         const auto nonleader_end = boundary(node_first + local_ranks);
         std::array<MPI_Request, Panel::kQueuedSlices> requests;
@@ -993,7 +1034,7 @@ class ExecutionContext {
                 .count();
       }
     };
-    if (max_node_size_ == 1) {
+    if (flat) {
       run({MPI_COMM_SELF, communicator_});
     } else {
       WithPanelGroups(-1, run);
@@ -1751,25 +1792,30 @@ class ExecutionContext {
         stats_.messages += SumQueuedOnNodes(
             output, *groups, std::min(output.size(), shared_size));
       } else {
-        for (std::size_t base = 0; base < input.size();) {
-          const int count = ArrayMpiCount(input.size() - base,
-                                          policy_.transfer_bytes / sizeof(T));
-          auto* destination = output.empty() ? nullptr : output.data() + base;
-          const void* source = input.data() + base;
-          if (destination == source) {
-            source = MPI_IN_PLACE;
-          }
-          if (root == -1) {
-            const auto comm = local_node ? groups->node : communicator_;
-            Call(MPI_Allreduce(source, destination, count, ArrayMpiType<T>(),
-                               maximum ? MPI_MAX : MPI_SUM, comm));
-          } else {
-            Call(MPI_Reduce(source, destination, count, ArrayMpiType<T>(),
-                            MPI_SUM, root, communicator_));
-          }
-          ++stats_.messages;
-          base += as<std::size_t>(count);
-        }
+        const auto type = ArrayMpiType<T>();
+        const auto comm = local_node ? groups->node : communicator_;
+        TransferChunks(
+            input.size(), policy_.transfer_bytes / sizeof(T),
+            !local_node && size_ > max_node_size_,
+            [&](auto base, int count, auto, MPI_Request* request) {
+              auto* destination =
+                  output.empty() ? nullptr : output.data() + base;
+              const void* source = input.data() + base;
+              if (source == destination) {
+                source = MPI_IN_PLACE;
+              }
+              if (root == -1) {
+                const auto op = maximum ? MPI_MAX : MPI_SUM;
+                return request ? MPI_Iallreduce(source, destination, count,
+                                                type, op, comm, request)
+                               : MPI_Allreduce(source, destination, count, type,
+                                               op, comm);
+              }
+              return request ? MPI_Ireduce(source, destination, count, type,
+                                           MPI_SUM, root, comm, request)
+                             : MPI_Reduce(source, destination, count, type,
+                                          MPI_SUM, root, comm);
+            });
       }
       stats_.communication_seconds +=
           std::chrono::duration<double>(std::chrono::steady_clock::now() -
@@ -2201,6 +2247,28 @@ class ExecutionContext {
                                                   as<std::size_t>(node_size_));
     }
   }
+  // Keep the configured per-message bound. Each in-flight slice must
+  // retain disjoint payload and any MPI count/displacement arrays.
+  template <class Submit>
+  void TransferChunks(std::size_t size, std::size_t limit, bool overlap,
+                      Submit&& submit) const {
+    std::array<MPI_Request, kMPIQueuedSlices> requests;
+    const bool pipeline = overlap && size > limit;
+    auto pending = 0UZ;
+    for (auto first = 0UZ; first < size;) {
+      const auto count = ArrayMpiCount(size - first, limit);
+      Call(submit(first, count, pending,
+                  pipeline ? &requests[pending] : nullptr));
+      ++stats_.messages;
+      first += as<std::size_t>(count);
+      if (pipeline && (++pending == requests.size() || first == size)) {
+        Call(MPI_Waitall(as<int>(pending), requests.data(),
+                         MPI_STATUSES_IGNORE));
+        pending = 0;
+      }
+    }
+  }
+
   void Call(int status) const {
     if (status != MPI_SUCCESS) {
       MPI_Abort(communicator_, status);

@@ -209,6 +209,11 @@ static void CheckProjectedRoots(MRCIMPSLayout layout, int two_site_sweeps = 0) {
     EXPECT_GT(result.states.Bytes(), 0UZ);
     EXPECT_EQ(result.projected_seeds, 1UZ);
     EXPECT_EQ(result.one_site_sweeps > 0, two_site_sweeps > 0);
+    if (two_site_sweeps > 0) {
+      EXPECT_GE(result.one_site_sweeps, 2UZ);
+      EXPECT_EQ(result.sweeps,
+                as<std::size_t>(two_site_sweeps) + result.one_site_sweeps);
+    }
     ASSERT_EQ(result.reference_overlaps.Size(), 2UZ);
     auto covered = 0UZ;
     for (const auto& cluster : result.Clusters()) {
@@ -424,6 +429,7 @@ TEST(MRCI, NativeProjectedScalarRootsMatchDeterminants) {
 #ifdef _USE_BIG_SITE
 TEST(MRCI, NativeBigSiteSpinorRootsMatchDeterminants) {
   CheckProjectedRoots<std::complex<double>>(MRCIMPSLayout::kBigSite);
+  CheckProjectedRoots<std::complex<double>>(MRCIMPSLayout::kBigSite, 5);
   CheckProjectedRoots<std::complex<double>>(MRCIMPSLayout::kBigSite, 6);
 }
 

@@ -48,6 +48,8 @@ CI projects the accepted model into the shared starting MPS gauge. When the proj
 
 For a new solve, the default is two-site sweeps. Set `options.solver.two_site_sweeps` to a positive count below the total sweep limit to finish with one-site sweeps. The switch requires at least three native sites. A restart begins in the saved sweep layout and direction. `one_site_sweeps` reports how many one-site sweeps ran in the current call.
 
+The one-site phase starts a fresh energy history at the saved MultiMPS center and uses the remaining noise and Davidson schedule. At a BigSite turning point, the solver saves the optimized multi-root center in its current fused form. The return sweep splits it toward the interior. This avoids forming a redundant outer density matrix whose dimension can exceed 65,535 even at moderate bond dimension.
+
 Each CI root reports the largest retained bond dimension after the Ritz rotation. The exact linear combination can grow beyond the bond dimension used during the native sweep.
 
 `reference_overlaps` stores the complex overlaps ⟨model j|CI i⟩ in row-major order. The square norm of each row is the selected-model weight. `Clusters()` groups adjacent Ritz energies whose gap is at most the larger of the sweep tolerance and the sum of the two projected residual norms. Each group gives the combined residual norm and the trace of the selected-model projector in that subspace. These aggregate quantities avoid dependence on individual root rotations within an exactly degenerate eigenspace.

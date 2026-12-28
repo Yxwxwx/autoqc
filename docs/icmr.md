@@ -78,6 +78,19 @@ See runnable single-file examples:
 
 Orbitals are partitioned as `[frozen | inactive (I) | active (A) | external (E)]` while strictly preserving the accepted MCSCF orbital frame, signs, and Kramers partner pairing.
 
+For fitted four-component Dirac–Coulomb references with SSSS, the partition
+contains only the electronic columns selected by the SCF energy projector.
+Their original column numbers survive the projection. Frozen and inactive
+spinors enter the closed density and energy. Only the correlated Fock block
+is transformed and broadcast. A four-component reference with Gaunt, Breit,
+omitted SSSS or no joint RKB fit is rejected at the IC boundary.
+
+The generated spinor RI/CD contraction evaluates one block per ordered
+domain pair on each side of `<pq||rs>`. Ranks reduce these blocks before
+expanding the other domain orders by signed transposes. Exchanging either
+pair changes the sign without conjugation. The returned dense block layouts
+and the set of requested orbital domains are unchanged.
+
 - **Spinor representation** (`T = std::complex<double>`):
   - Antisymmetrized physicists' 2-electron integrals $v_{pqrs} = \langle pq \| rs \rangle = (pr|qs) - (ps|qr)$
   - Core-folded 1-body operator $f^{\text{core}}_{pq} = h_{pq} + \sum_{i \in I} v_{piqi}$
@@ -128,6 +141,13 @@ All three ICMR solvers (`NEVPT2`, `CASPT2`, and `FIC-MRCISD`) execute their gene
 - `time_reversal` (`ICTimeReversalPolicy::{kOff, kAuto, kRdmOnly, kForce}`, default `kAuto`): before reusing any relativistic time-reversal partner orbit, `ICAuditTimeReversal<T>` numerically verifies orbital Kramers pairing ($\Theta^2 = -1$), active 1e/2e Hamiltonian and generalized-Fock $\Theta$-invariance, exact determinant-space monomial state sewing and model-space closure, and SA-weight/density covariance. Only when every invariant passes within tight tolerance does `ICPrepareBundle` evaluate one representative per Kramers pair orbit (`ICEnumerateKramersPairOrbits`) and synthesize exact partner RDMs (`ICTransformRDMTimeReversal<T>`) and active Metric/Dyall/Fock blocks via the method-neutral `WickSemilinearTransform` primitive. Any failed audit automatically falls back to exact full evaluation (`kOff`) under `kAuto`, or throws explicitly under `kForce`.
 - `operand_cache_bytes` and `max_pair_workers`: explicit budgets for bounded cross-step operand expansion caching and outer pair-worker concurrency.
 
+For resident multistate transitions, the CASPT2 full-Fock and MRCISD core
+actions group bras by ket. The generated Wick graph reuses intermediate
+values independent of the transition RDM within one ket and one solver
+vector. The batch resets on every new ket, including the first ket of a new
+action. It uses spare iteration memory after the solver workspace is reserved.
+Single-state, streamed, shared-reverse and low-memory runs retain pair order.
+
 ### Metric Orthogonalization and Effective Hamiltonians
 
 - **Metric (`src/ic/metric.hpp`)**: `ICMetricSpace<T>::Build` performs Hermitian audit, hard negative-eigenvalue gate (`negative_tolerance`), explicit cutoff (`threshold`, default `1e-8` for NEVPT2/CASPT2/MRCI), Gram refinement (`refine_gram = true`; 80-bit `long double` congruence for small blocks `n <= 256` and threaded double-precision BLAS GEMM for large blocks `n > 256` with explicit level-2 warnings if the double-GEMM floor exceeds `gram_refinement_tolerance`), and OpenMP-parallelized null-space RHS diagnostics (`CheckNullSpaceRhs`).
@@ -165,13 +185,24 @@ const auto roots = autoqc::MRCI(hf, casscf).Run(context, ci);
 
 | Resource | Resident and HDF5 execution |
 |---|---|
+| MO frame | A molecular CASPT2 or MRCISD calculation charges its private frame once under input storage and rotates it in place. An MS-SSSR calculation needing separate state frames, or a tiled ladder reading an unrotated four-external block, keeps a separate working copy. Low-level calls always preserve borrowed integrals and charge the copy to the iteration. |
 | Static class matrices | When state and active-generator irreps define independent sectors, each metric and active Fock/Dyall block is diagonalized separately. HDF5 reads the required rows of the directed state-pair tiles. One common absolute cutoff applies to all sectors. The retained transform, sources and primitive channels remain resident. Unavailable or incompatible sectors use the complete-class path. |
-| External integrals | Scalar pair rows follow real chemists’ symmetry. Spinor rows use two strict antisymmetric pairs and Hermitian pair exchange. The molecular producer rotates the required MO columns before the bounded transformation and distributes row production across ranks. Only ranks assigned a transition action retain the packed payload. Resident spinor rows can be contracted in bounded Hermitian pair tiles against packed spectator columns using GEMM. Scalar, disk-backed and low-budget spinor execution retain the exact row kernel. The AO pair matrix, other demand blocks and input reference have separate lifetimes. |
-| CASPT2 | Right-preconditioned GMRES retains Arnoldi vectors and their actual preconditioned images. MS-MR retains root columns for the unshifted Hylleraas effective Hamiltonian. Convergence uses the verified residual of the selected equation, including the squared operator for the imaginary shift. |
+| External integrals | Scalar pair rows follow real chemists’ symmetry. Spinor rows use two strict antisymmetric pairs and Hermitian pair exchange. The molecular producer rotates the external MO columns before transformation. For fitted spinors with at least 48 external pairs, MPI ranks transform the auxiliary factors and the ladder owner forms antisymmetrized rows one leading spinor at a time. Insufficient workspace selects the bounded pair-row transformation. Resident spinor storage may pad the diagonal blocks for direct and adjoint GEMMs against packed spectator columns. Disk storage and tight budgets retain compact triangular rows. |
+| CASPT2 | For a fixed diagonal D, GMRES solves in z = −Dy with right-scaled operator A D⁻¹. RAM and HDF5 each store only V. Unshifted and imaginary-shift solves reuse the physical image from final verification. A real shift calls the unshifted operator once more to avoid cancellation. MS-MR retains root columns for the unshifted Hylleraas effective Hamiltonian. Convergence uses the verified residual of the selected equation, including the squared operator for the imaginary shift. |
 | FIC-MRCISD | Davidson retains trial and sigma vectors in memory or typed HDF5 rows, including thick restarts. A physical reference weight at or below `1e-12` gives an undefined relaxed reference and derived corrections (NaN). `HasReferenceProjection(root)` exposes this convention. Variational energies and Ritz residuals are available independently. |
-| MPI ownership | Solver histories use disjoint contiguous coordinates. Dot products, norms, and projected Hamiltonians are global. The schedule counts both directions of off-diagonal transitions. An idle rank with sufficient resident capacity can borrow a packed transition once and apply its reverse direction. Each direction consumes its own physical amplitudes. The input trial, physical Wick channels, transformed integrals and projected result are staged on each participating rank. |
+| MPI ownership | Solver histories use disjoint contiguous coordinates. Dot products, norms, and projected Hamiltonians are global. The schedule counts both directions of off-diagonal transitions. An idle rank with sufficient resident capacity can borrow a packed transition once and apply its reverse direction. Each direction consumes its own physical amplitudes. Each participating rank stages the trial, physical Wick channels, transformed integrals and a partial image. Solver actions reduce each image tile to its owner. Intermediate products for the imaginary shift and the final CASPT2 energy still use complete images. |
 
 `kAuto` uses the prepared capacities, `kInCore` requires resident storage, and `kOutOfCore` selects HDF5. For spinor CASPT2/MRCISD, automatic placement reserves room for the active Wick pair worker when choosing whether to stream the static class matrices. The hard admission check uses the actual storage choice and the child allocator enforces the byte ceiling. Rank-local scratch is disposable. Keep the scratch directory accessible to every participating process. HDF5 caches, LAPACK internals and process RSS are outside the allocator counters.
+
+For one state, full-Fock CASPT2 and MRCISD with a tiled external ladder can share the single resident transition. Each rank must have room for its copy. The planner assigns each generated Wick output to one rank, estimates work from operand and result sizes, and includes the external ladder cost on rank zero. Each worker prepares just the dependencies of its assigned outputs. Shared intermediates may be computed on several workers. The existing channel reduction combines the disjoint contributions. The external ladder stays on its original owner. A disk-backed transition or a failed copy keeps the original transition assignment.
+
+Cross-node publication of large fitted MO blocks can omit one triangle
+when both pair domains coincide or an individual pair has repeated domains.
+For spinor `<pq||rs>`, pair exchange conjugates the value and an intra-pair
+swap negates it. For real `(pq|rs)` both operations preserve the value.
+A resident real external ladder may also keep both pair-parity matrices
+for repeated applications. `eri_packed_bytes` counts these matrices along
+with the original pair rows. The work columns remain solver scratch.
 
 `result.profile` reports rank-local RDM, active-class, external-integral, root-column and solver-bank traffic in bytes, operator applications, binding and execution time, and the measured child allocator peak. The molecular input construction has separate live and peak counters. `planned_bytes` is the preparation admission estimate, `retained_basis_bytes` accounts for the retained transforms, source columns and spectra, and `solver_live_bytes` is sampled immediately before solver workspace admission. Each class reports raw and retained metric extrema, rank, largest symmetry block, maximum Gram defect and discarded-space source norm. The full-Fock and MRCISD applications still couple distinct excitation classes.
 

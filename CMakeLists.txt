@@ -178,12 +178,30 @@ add_library(autoqc_mole INTERFACE)
 add_library(autoqc::mole ALIAS autoqc_mole)
 set_target_properties(autoqc_mole PROPERTIES EXPORT_NAME mole)
 target_link_libraries(autoqc_mole INTERFACE autoqc::basis)
+option(AUTOQC_BUILD_SDK "Build the fluent facade, offline basis catalog and CLI" ON)
 if(NOT CMAKE_CROSSCOMPILING)
   add_executable(autoqc_wick_codegen tools/wick_codegen.cpp)
   add_executable(autoqc::wick_codegen ALIAS autoqc_wick_codegen)
   set_target_properties(autoqc_wick_codegen PROPERTIES EXPORT_NAME wick_codegen)
   target_link_libraries(autoqc_wick_codegen PRIVATE autoqc::core)
   install(TARGETS autoqc_wick_codegen EXPORT autoqcCoreTargets)
+elseif(AUTOQC_WICK_CODEGEN)
+  add_executable(autoqc_wick_codegen IMPORTED)
+  set_target_properties(autoqc_wick_codegen PROPERTIES IMPORTED_LOCATION "${AUTOQC_WICK_CODEGEN}")
+elseif(AUTOQC_BUILD_SDK)
+  message(FATAL_ERROR "SDK factor generation requires AUTOQC_WICK_CODEGEN built for the host")
+endif()
+if(TARGET autoqc_wick_codegen)
+  set(autoqc_factors_generated "${PROJECT_BINARY_DIR}/generated/autoqc/wick_factors.hpp")
+  add_custom_command(OUTPUT "${autoqc_factors_generated}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${PROJECT_BINARY_DIR}/generated/autoqc"
+    COMMAND $<TARGET_FILE:autoqc_wick_codegen> --factors "${autoqc_factors_generated}.pending"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${autoqc_factors_generated}.pending" "${autoqc_factors_generated}"
+    BYPRODUCTS "${autoqc_factors_generated}.pending"
+    DEPENDS autoqc_wick_codegen src/wick/graph.hpp src/wick/codegen.hpp
+    VERBATIM)
+  add_custom_target(autoqc_factor_kernels ALL DEPENDS "${autoqc_factors_generated}")
+  install(FILES "${autoqc_factors_generated}" DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/autoqc)
   set(autoqc_mp2_generated "${PROJECT_BINARY_DIR}/generated/mp/kernels.hpp")
   set(autoqc_cc_generated "${PROJECT_BINARY_DIR}/generated/cc/kernels.hpp")
   set(autoqc_orbital_generated "${PROJECT_BINARY_DIR}/generated/wick/orbital_kernels.hpp")
@@ -201,13 +219,15 @@ if(NOT CMAKE_CROSSCOMPILING)
     VERBATIM)
   add_custom_target(autoqc_mp2_kernels DEPENDS "${autoqc_mp2_generated}" "${autoqc_cc_generated}" "${autoqc_orbital_generated}")
   set(autoqc_mp_series_generated "${PROJECT_BINARY_DIR}/generated/mp/series_kernels.hpp")
+  set(autoqc_mp_fitted_generated "${PROJECT_BINARY_DIR}/generated/mp/fitted_kernels.hpp")
   set(autoqc_mp_series_order 6)
-  add_custom_command(OUTPUT "${autoqc_mp_series_generated}"
+  add_custom_command(OUTPUT "${autoqc_mp_series_generated}" "${autoqc_mp_fitted_generated}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${PROJECT_BINARY_DIR}/generated/mp"
     COMMAND $<TARGET_FILE:autoqc_wick_codegen> --mp-order ${autoqc_mp_series_order} MPGenerated "${autoqc_mp_series_generated}"
+    COMMAND $<TARGET_FILE:autoqc_wick_codegen> --mp-factor-order ${autoqc_mp_series_order} MPFitted "${autoqc_mp_fitted_generated}"
     DEPENDS autoqc_wick_codegen src/mp/equations.hpp src/cc/equations.hpp src/wick/codegen.hpp
     VERBATIM)
-  add_custom_target(autoqc_mp_series_kernels DEPENDS "${autoqc_mp_series_generated}")
+  add_custom_target(autoqc_mp_series_kernels DEPENDS "${autoqc_mp_series_generated}" "${autoqc_mp_fitted_generated}")
   set(autoqc_cc_hierarchy_generated "${PROJECT_BINARY_DIR}/generated/cc/ccsdt.hpp")
   add_custom_command(OUTPUT "${autoqc_cc_hierarchy_generated}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${PROJECT_BINARY_DIR}/generated/cc"
@@ -267,12 +287,11 @@ if(NOT CMAKE_CROSSCOMPILING)
       -Wall -Wextra -Wpedantic -Werror)
     target_link_libraries(autoqc_mp_autodiff PUBLIC autoqc::autodiff)
     target_include_directories(autoqc_mp_autodiff PRIVATE "${PROJECT_BINARY_DIR}/generated")
-    add_dependencies(autoqc_mp_autodiff autoqc_mp2_kernels)
+    add_dependencies(autoqc_mp_autodiff autoqc_mp2_kernels autoqc_factor_kernels)
     install(TARGETS autoqc_mp_autodiff EXPORT autoqcCoreTargets)
     set(autoqc_mp_autodiff_available ON)
   endif()
 endif()
-option(AUTOQC_BUILD_SDK "Build the fluent facade, offline basis catalog and CLI" ON)
 if(AUTOQC_BUILD_SDK)
   find_package(Threads REQUIRED)
   if(AUTOQC_BASIS_CODEGEN)
@@ -307,7 +326,8 @@ if(AUTOQC_BUILD_SDK)
   set_target_properties(autoqc_sdk PROPERTIES EXPORT_NAME sdk)
   add_dependencies(autoqc_sdk autoqc_catalog)
   if(TARGET autoqc_mp2_kernels)
-    add_dependencies(autoqc_sdk autoqc_mp2_kernels)
+    add_dependencies(autoqc_sdk autoqc_mp2_kernels autoqc_factor_kernels)
+
     add_dependencies(autoqc_sdk autoqc_mp_series_kernels)
     set(mp_distributed_recipes "${PROJECT_BINARY_DIR}/generated/mp/distributed_kernels.hpp")
     add_custom_command(OUTPUT "${mp_distributed_recipes}" "${mp_distributed_recipes}.cpp"
@@ -353,7 +373,7 @@ if(AUTOQC_BUILD_SDK)
     install(FILES "${autoqc_cc_hierarchy_generated}" "${autoqc_cc_quadruples_generated}" ${autoqc_psa_generated}
       DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/cc)
     install(FILES "${autoqc_mp2_generated}" DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/mp)
-    install(FILES "${autoqc_mp_series_generated}" DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/mp)
+    install(FILES "${autoqc_mp_series_generated}" "${autoqc_mp_fitted_generated}" DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/mp)
     install(FILES "${autoqc_cc_generated}" DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/cc)
     install(FILES "${autoqc_orbital_generated}" DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/wick)
   endif()
@@ -370,8 +390,9 @@ if(AUTOQC_BUILD_SDK)
     $<BUILD_INTERFACE:AUTOQC_BASIS_FROM_HEADER="../../basis/">
     $<INSTALL_INTERFACE:AUTOQC_BASIS_FROM_HEADER="${autoqc_basis_from_header}/">)
   install(TARGETS autoqc_sdk EXPORT autoqcCoreTargets)
-  install(FILES src/mol/mole_builder.hpp src/mol/atomic.hpp src/mol/basis_catalog.hpp "${autoqc_catalog_header}"
+  install(FILES src/mol/mole_builder.hpp src/mol/atomic.hpp src/mol/auxiliary.hpp src/mol/basis_catalog.hpp "${autoqc_catalog_header}"
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/mol)
+  install(FILES src/df.hpp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc)
   install(DIRECTORY basis/ DESTINATION ${CMAKE_INSTALL_DATADIR}/autoqc/basis)
   install(FILES "${autoqc_catalog_manifest}" DESTINATION ${CMAKE_INSTALL_DATADIR}/autoqc/basis)
   file(RELATIVE_PATH autoqc_driver_package "/${CMAKE_INSTALL_BINDIR}"
@@ -550,6 +571,10 @@ add_library(autoqc_gto INTERFACE)
 add_library(autoqc::gto ALIAS autoqc_gto)
 set_target_properties(autoqc_gto PROPERTIES EXPORT_NAME gto)
 target_link_libraries(autoqc_gto INTERFACE autoqc::mole)
+if(TARGET autoqc_factor_kernels)
+  add_dependencies(autoqc_gto autoqc_factor_kernels)
+  target_include_directories(autoqc_gto INTERFACE $<BUILD_INTERFACE:${PROJECT_BINARY_DIR}/generated>)
+endif()
 find_package(Threads REQUIRED)
 target_link_libraries(autoqc_gto INTERFACE Threads::Threads)
 set(AUTOQC_GTO_BACKEND "Md" CACHE STRING "Compile-time default GTO provider: None, Libcint, Libint2, Libintx, Md")
@@ -797,7 +822,7 @@ set(autoqc_utils_headers
   src/utils/lapack.hpp src/utils/memory_plan.hpp src/utils/threading.hpp src/utils/parallel.hpp src/utils/affinity.hpp
   src/utils/storage.hpp src/utils/scratch.hpp src/utils/checkpoint.hpp)
 set(autoqc_mol_headers
-  src/mol/df.hpp src/mol/basis.hpp src/mol/mole.hpp src/mol/system.hpp src/mol/symmetry.hpp src/mol/mole_io.hpp src/mol/potential.hpp src/mol/sap.hpp src/mol/gto.hpp src/mol/gto_types.hpp src/mol/gto_backend.hpp)
+  src/mol/df.hpp src/mol/md_df.hpp src/mol/cholesky.hpp src/mol/basis.hpp src/mol/mole.hpp src/mol/system.hpp src/mol/symmetry.hpp src/mol/mole_io.hpp src/mol/potential.hpp src/mol/sap.hpp src/mol/gto.hpp src/mol/gto_types.hpp src/mol/gto_backend.hpp)
 if(AUTOQC_BUILD_SDK)
   list(APPEND autoqc_mol_headers src/mol/selection.hpp)
 endif()
@@ -851,6 +876,9 @@ install(FILES examples/README.md
   examples/09_casci_dmrg.cpp
   examples/10_mcscf_symmetry.cpp
   examples/11_mcscf_relativistic.cpp
+  examples/22_orbital_preparation.cpp
+  examples/23_orbital_preparation_rkb.cpp
+  examples/24_prepared_mcscf.cpp
   DESTINATION ${CMAKE_INSTALL_DATADIR}/autoqc/examples)
 if(TARGET autoqc_icmr_kernels AND AUTOQC_ENABLE_LIBCINT)
   install(FILES examples/12_mr_single_state.cpp
@@ -866,16 +894,18 @@ if(TARGET autoqc_icmr_kernels AND AUTOQC_ENABLE_LIBCINT)
   endif()
 endif()
 install(FILES ${autoqc_mol_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/mol)
-set(autoqc_ao2mo_headers src/ao2mo/factors.hpp src/ao2mo/plan.hpp src/ao2mo/kernels.hpp src/ao2mo/response.hpp src/ao2mo/distributed.hpp src/ao2mo/relativistic.hpp src/ao2mo/gto.hpp src/ao2mo/storage.hpp)
+set(autoqc_ao2mo_headers src/ao2mo/fitting.hpp src/ao2mo/factors.hpp src/ao2mo/plan.hpp src/ao2mo/kernels.hpp src/ao2mo/response.hpp src/ao2mo/distributed.hpp src/ao2mo/relativistic.hpp src/ao2mo/gto.hpp src/ao2mo/storage.hpp)
 install(FILES src/ao2mo.hpp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc)
 install(FILES ${autoqc_ao2mo_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/ao2mo)
 set(autoqc_scf_headers src/scf/openorbitaloptimizer.hpp src/scf/opentrustregion.hpp src/scf/x2csap.hpp src/scf/x2csnso.hpp src/scf/kdiis.hpp src/scf/qed_integrals.hpp src/scf/qed.hpp src/scf/x2cmp.hpp src/scf/x2ccorr.hpp src/scf/x2cmmf.hpp src/scf/x2chf.hpp src/scf/x2camf.hpp src/scf/atomic.hpp src/scf/rkb.hpp src/scf/krhf.hpp src/scf/iteration.hpp src/scf/guess.hpp src/scf/newton.hpp src/scf/response.hpp src/scf/soscf.hpp src/scf/x2c.hpp src/scf/jk.hpp src/scf/dirac.hpp src/scf/dhf.hpp src/scf/driver.hpp src/scf/rhf.hpp src/scf/uhf.hpp src/scf/rohf.hpp src/scf/ghf.hpp src/scf/checkpoint.hpp)
 list(APPEND autoqc_scf_headers src/scf/product.hpp src/scf/functional.hpp src/scf/smh.hpp src/scf/reference.hpp src/scf/mean_field.hpp src/scf/composition.hpp src/scf/dirac_composition.hpp src/scf/symmetry.hpp src/scf/symmetry_state.hpp src/scf/symmetry_orbitals.hpp src/scf/collective.hpp)
-list(APPEND autoqc_scf_headers src/scf/precompiled.hpp)
+list(APPEND autoqc_scf_headers src/scf/atomic_fock.hpp src/scf/atomic_radial.hpp
+  src/scf/precompiled.hpp)
 install(FILES ${autoqc_scf_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/scf)
-set(autoqc_orbitals_headers src/orbitals/uno.hpp src/orbitals/projection.hpp)
+set(autoqc_orbitals_headers src/orbitals/uno.hpp src/orbitals/projection.hpp
+  src/orbitals/avas.hpp src/orbitals/pm.hpp)
 if(AUTOQC_BUILD_SDK)
-  list(APPEND autoqc_orbitals_headers src/orbitals/atomic.hpp)
+  list(APPEND autoqc_orbitals_headers src/orbitals/atomic.hpp src/orbitals/prepared.hpp)
 endif()
 install(FILES ${autoqc_orbitals_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/orbitals)
 install(FILES docs/wick_qc.LICENSE docs/xsimd.LICENSE
@@ -916,7 +946,7 @@ if(AUTOQC_RUNTIME_SIMD)
   list(APPEND autoqc_sdk_sources cmake/IsolateSimd.cmake)
 endif()
 if(AUTOQC_BUILD_SDK)
-  list(APPEND autoqc_sdk_sources src/mol/mole_builder.hpp src/mol/atomic.hpp
+  list(APPEND autoqc_sdk_sources src/mol/mole_builder.hpp src/mol/atomic.hpp src/mol/auxiliary.hpp src/df.hpp
     src/mol/basis_catalog.hpp src/main.cpp cmake/autoqc-driver.conf.in)
 endif()
 foreach(header IN LISTS autoqc_sdk_sources)

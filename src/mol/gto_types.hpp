@@ -5,6 +5,7 @@
 #include <array>
 #include <cmath>
 #include <complex>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -25,9 +26,47 @@
 
 namespace autoqc {
 
+// Raw chemists' factors. Each pair is Hermitian, the product is bilinear.
+// SS factors omit (1/2c)^2, matching the raw GTO kernels.
+struct CoulombFactors {
+  using Complex = std::complex<double>;
+  AOFrame frame{};
+  AoRepresentation representation{};
+  BasisDigest identity{};
+  std::size_t rank = 0;
+  std::span<const double> spatial;
+  std::span<const Complex> large, small, spin_free;
+  // Real spatial LL expansion with time-even SS where present. A partial
+  // trace of joint CD pivots cannot reconstruct the LL spinor row.
+  bool large_from_spatial = false;
+  std::size_t Rank() const {
+    return rank;
+  }
+  NDArray<const double, 3> Real() const {
+    const auto n = frame.dimension;
+    return {spatial, {rank, n, n}};
+  }
+  NDArray<const Complex, 3> Spinor(bool ss = false, bool scalar = false) const {
+    const auto n = ArrayMultiply(2, frame.dimension);
+    const auto values = ss ? (scalar ? spin_free : small) : large;
+    ArrayRequire(!values.empty(), ArrayErrorCode::kLayout);
+    return {values, {rank, n, n}};
+  }
+  template <class F>
+  void CheckDisjoint(F&& check) const {
+    check(spatial);
+    check(large);
+    check(small);
+    check(spin_free);
+  }
+};
+
 template <class T, std::size_t rank>
 void CheckGtoMoleculeOutput(MoleView molecule, NDArray<T, rank> output) {
   const auto disjoint = [&](auto range) { ArrayCheckScratch(range, output); };
+  if (molecule.coulomb) {
+    molecule.coulomb->CheckDisjoint(disjoint);
+  }
   disjoint(molecule.assignments);
   disjoint(molecule.centers);
   disjoint(molecule.bases);
@@ -83,6 +122,38 @@ constexpr SpinorPartner TimeReverseSpinor(std::uint32_t l, std::size_t index,
   return {label.two_mj < 0 ? index + as<std::size_t>(-label.two_mj)
                            : index - as<std::size_t>(label.two_mj),
           (l + index) % 2 == 0 ? -1 : 1};
+}
+
+// Exact check for a prevalidated native or RKB permutation. The same native
+// order may repeat for the large and small rows of a stacked RKB matrix.
+inline bool SpinorHasKramersPartners(
+    NDArray<const std::complex<double>, 2> first,
+    NDArray<const std::complex<double>, 2> second,
+    std::span<const std::size_t> order) {
+  const auto n = order.size();
+  if (!n || n % 2 || first.shape()[0] % n ||
+      !std::ranges::equal(first.shape(), second.shape())) {
+    return false;
+  }
+  for (auto start = 0UZ; start < first.shape()[0]; start += n) {
+    for (auto i = 0UZ; i < n / 2; ++i) {
+      if (order[i] >= n || order[i + n / 2] >= n) {
+        return false;
+      }
+      const auto a = start + order[i], b = start + order[i + n / 2];
+      const auto read = [](const auto& c, auto r, auto j) {
+        return c.Read(as<std::ptrdiff_t>(r) * c.strides()[0] +
+                      as<std::ptrdiff_t>(j) * c.strides()[1]);
+      };
+      for (auto j = 0UZ; j < first.shape()[1]; ++j) {
+        if (read(second, a, j) != -std::conj(read(first, b, j)) ||
+            read(second, b, j) != std::conj(read(first, a, j))) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
 }
 
 // Caller-owned permutation: paired column j is native spinor AO order[j].
@@ -227,6 +298,27 @@ constexpr std::size_t GtoRank(GtoOperator op) {
 #ifdef AUTOQC_GTO_BACKEND
 inline constexpr GtoBackend kGtoBackend = as<GtoBackend>(AUTOQC_GTO_BACKEND);
 #endif
+constexpr bool IsFittedCoulomb(GtoOperator op) {
+  return op == GtoOperator::kCoulomb || op == GtoOperator::kCoulombSSLL ||
+         op == GtoOperator::kCoulombSSSS ||
+         op == GtoOperator::kScalarCoulombSSLL ||
+         op == GtoOperator::kScalarCoulombSSSS;
+}
+
+template <class T>
+auto CoulombPairFactors(const CoulombFactors& f, GtoOperator op) {
+  if constexpr (std::same_as<T, double>) {
+    ArrayRequire(op == GtoOperator::kCoulomb, ArrayErrorCode::kLayout);
+    return std::pair{f.Real(), f.Real()};
+  } else {
+    const bool scalar = op == GtoOperator::kScalarCoulombSSLL ||
+                        op == GtoOperator::kScalarCoulombSSSS;
+    return std::pair{f.Spinor(op != GtoOperator::kCoulomb, scalar),
+                     f.Spinor(op == GtoOperator::kCoulombSSSS ||
+                                  op == GtoOperator::kScalarCoulombSSSS,
+                              scalar)};
+  }
+}
 enum class GtoSupport : std::uint8_t {
   kNative,
   kAdapted,
@@ -407,6 +499,7 @@ class GtoPlan {
   std::unique_ptr<void, CintDeleter> cint_optimizer_;
   std::optional<ModuleMemoryPlan<6>> memory_;
   BasisDigest key_{};
+  std::optional<BasisDigest> fit_;
   GtoExternalMemory external_{};
   std::optional<Whole> whole_;
 };

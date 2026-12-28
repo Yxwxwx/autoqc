@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <complex>
 #include <concepts>
 #include <cstddef>
 #include <limits>
@@ -13,12 +14,57 @@
 #include <type_traits>
 
 #include "ci/integrals.hpp"
+#include "utils/blas.hpp"
 #include "utils/cast.hpp"
+#include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/newton.hpp"
 #include "utils/parallel.hpp"
+#include "utils/symmetry.hpp"
+#include "utils/threading.hpp"
 
 namespace autoqc {
+
+// Complex Coulomb permits pair exchange and simultaneous reversal with
+// conjugation. With one external spinor the same-pair block already suffices.
+struct MCSCFWMKSpinorPairs {
+  using T = std::complex<double>;
+  NDArray<const T, 3> same;   // i,j, triangular(p,q)
+  NDArray<const T, 4> mixed;  // i,j, ket order, triangular(v,w)
+
+  static constexpr TensorMemoryPlan<T, 3> Layout(std::size_t n, std::size_t o) {
+    ArrayRequire(o <= n, ArrayErrorCode::kShape);
+    TensorMemoryPlan<T, 3> plan;
+    plan.Add(std::array{n, n});
+    plan.Add(std::array{o, o, PairCount(n, PairKind::kSymmetric)});
+    plan.Add(std::array{o, o, 2UZ, PairCount(n - o, PairKind::kSymmetric)});
+    return plan;
+  }
+
+  T Same(std::size_t p, std::size_t q, std::size_t i, std::size_t j) const {
+    return p >= q ? same.At({i, j, PairIndex(p, q, PairKind::kSymmetric)})
+                  : std::conj(
+                        same.At({j, i, PairIndex(q, p, PairKind::kSymmetric)}));
+  }
+  T Mixed(std::size_t v, std::size_t i, std::size_t w, std::size_t j,
+          bool reverse) const {
+    const bool swap = v < w;
+    if (swap) {
+      std::swap(v, w);
+      std::swap(i, j);
+    }
+    // Stored bra is (i,v). Exchange of the two pairs reverses the
+    // conjugation only when their orientations differ.
+    const auto value = mixed.At({i, j, as<std::size_t>(reverse),
+                                 PairIndex(v, w, PairKind::kSymmetric)});
+    return swap && reverse ? value : std::conj(value);
+  }
+
+  template <class A>
+  void CheckOutput(A output) const {
+    ArrayCheckOutput(output, same, mixed);
+  }
+};
 
 // Borrowed integrals in the macro orbital frame. The one-body matrix is
 // complete. Every two-body rectangle has exactly two arbitrary legs.
@@ -30,6 +76,7 @@ struct MCSCFWMKIntegrals {
   std::size_t occupied = 0;
   std::span<const std::size_t> electronic_index{};
   bool real_coulomb_pair_symmetry = false;
+  const MCSCFWMKSpinorPairs* packed = nullptr;
 
   T OneBody(std::size_t p, std::size_t q) const {
     return one.At({Electronic(p), Electronic(q)});
@@ -40,8 +87,15 @@ struct MCSCFWMKIntegrals {
   }
 
   std::size_t Bytes() const {
-    auto bytes = ArraySizeAdd(occupied_index.size_bytes(),
-                              electronic_index.size_bytes());
+    auto bytes = occupied_index.size_bytes();
+    if (electronic_index.data() != occupied_index.data() ||
+        electronic_index.size() != occupied_index.size()) {
+      bytes = ArraySizeAdd(bytes, electronic_index.size_bytes());
+    }
+    if (packed) {
+      return ArraySizeAdd(
+          bytes, MCSCFWMKSpinorPairs::Layout(one.shape()[0], occupied).Bytes());
+    }
     for (auto size :
          {one.Bytes(), same.Bytes(), cross.Bytes(), opposite.Bytes()}) {
       bytes = ArraySizeAdd(bytes, size);
@@ -59,6 +113,28 @@ struct MCSCFWMKIntegrals {
                                          occupied_index[r], occupied_index[s]};
     const auto [a, b, c, d] =
         std::array{Electronic(p), Electronic(q), Electronic(r), Electronic(s)};
+    if constexpr (std::same_as<T, std::complex<double>>) {
+      if (packed) {
+        if (k < occupied && l < occupied) {
+          return packed->Same(a, b, k, l);
+        }
+        if (i < occupied && j < occupied) {
+          return packed->Same(c, d, i, j);
+        }
+        if (j < occupied && l < occupied) {
+          return packed->Mixed(i - occupied, j, k - occupied, l, false);
+        }
+        if (i < occupied && k < occupied) {
+          return std::conj(
+              packed->Mixed(j - occupied, i, l - occupied, k, false));
+        }
+        if (j < occupied && k < occupied) {
+          return packed->Mixed(i - occupied, j, l - occupied, k, true);
+        }
+        ArrayRequire(i < occupied && l < occupied, ArrayErrorCode::kLayout);
+        return std::conj(packed->Mixed(j - occupied, i, k - occupied, l, true));
+      }
+    }
     if (k < occupied && l < occupied) {
       return same.At({a, b, k, l});
     }
@@ -186,6 +262,8 @@ template <LapackScalar T>
 struct MCSCFWMKShift {
   NDArray<const T, 2> delta;
   std::span<const std::size_t> occupied, offsets, rows;
+  // A distributed response can own a contiguous part of the free ket.
+  std::size_t first_ket = 0, ket_count = std::dynamic_extent;
 
   std::span<const std::size_t> Rows(std::size_t column) const {
     return rows.subspan(offsets[column], offsets[column + 1] - offsets[column]);
@@ -208,13 +286,18 @@ void MCSCFWMKPolynomialInto(MCSCFWMKIntegrals<T> panels, MCSCFWMKShift<T> shift,
   std::array<std::size_t, rank> shape;
   shape.fill(shift.occupied.size());
   if constexpr (kMixed) {
-    shape[1] = n;
+    shape[1] = shift.ket_count == std::dynamic_extent ? n : shift.ket_count;
+    ArrayRequire(shift.first_ket <= n && shape[1] <= n - shift.first_ket,
+                 ArrayErrorCode::kShape);
   }
   ArrayRequire(std::ranges::equal(shift.delta.shape(), std::array{n, n}) &&
                    std::ranges::equal(target.shape(), shape),
                ArrayErrorCode::kShape);
   ArrayCheckOutput(target, shift.delta, panels.one, panels.same, panels.cross,
                    panels.opposite);
+  if (panels.packed) {
+    panels.packed->CheckOutput(target);
+  }
   ArrayCheckScratch(shift.occupied, target);
   ArrayCheckScratch(shift.offsets, target);
   ArrayCheckScratch(shift.rows, target);
@@ -222,13 +305,14 @@ void MCSCFWMKPolynomialInto(MCSCFWMKIntegrals<T> panels, MCSCFWMKShift<T> shift,
     const auto value = shift.delta.At({p, q});
     return axis % 2 ? value : ArrayConjugate(value);
   };
+  const bool contiguous = target.IsContiguous();
   const auto evaluate = [&](std::size_t row) {
     auto address = row;
     std::array<std::size_t, rank> indices{}, local{};
     for (auto axis = rank; axis-- > 0;) {
       local[axis] = address % shape[axis];
-      indices[axis] =
-          kMixed && axis == 1 ? local[axis] : shift.occupied[local[axis]];
+      indices[axis] = kMixed && axis == 1 ? shift.first_ket + local[axis]
+                                          : shift.occupied[local[axis]];
       address /= shape[axis];
     }
     T value{};
@@ -259,7 +343,8 @@ void MCSCFWMKPolynomialInto(MCSCFWMKIntegrals<T> panels, MCSCFWMKShift<T> shift,
         indices[axis] = original[axis];
       }
     }
-    target.data()[target.LinearOffset(row)] = value;
+    target.data()[contiguous ? as<std::ptrdiff_t>(row)
+                             : target.LinearOffset(row)] = value;
   };
   const auto size = target.Size();
   const auto range = [&](std::size_t begin, std::size_t end) {
@@ -270,7 +355,8 @@ void MCSCFWMKPolynomialInto(MCSCFWMKIntegrals<T> panels, MCSCFWMKShift<T> shift,
         while (begin < end) {
           const auto next =
               begin + std::min(end - begin, width - begin % width);
-          if (panels.IsElectronic((begin / width) % n)) {
+          if (panels.IsElectronic(shift.first_ket +
+                                  (begin / width) % shape[1])) {
             for (auto row = begin; row < next; ++row) {
               evaluate(row);
             }
@@ -306,15 +392,21 @@ template <MCSCFWMKTransform mode, LapackScalar T>
 void MCSCFWMKMixedERIInto(MCSCFWMKIntegrals<T> panels, MCSCFWMKShift<T> shift,
                           NDArray<T, 4> output,
                           ExecutionContext* context = nullptr) {
-  const auto n = panels.occupied_index.size(), o = shift.occupied.size();
+  const auto full = panels.occupied_index.size(), o = shift.occupied.size();
+  const auto n = panels.electronic_index.empty() ? full : panels.one.shape()[0];
+  const auto electronic = [&](std::size_t p) {
+    return panels.electronic_index.empty() ? p : panels.electronic_index[p];
+  };
   const auto oo = ArrayMultiply(o, o);
   ArrayRequire(
-      std::ranges::equal(shift.delta.shape(), std::array{n, n}) &&
-          std::ranges::equal(output.shape(), std::array{o, n, o, o}) &&
+      std::ranges::equal(shift.delta.shape(), std::array{full, full}) &&
+          std::ranges::equal(output.shape(), std::array{o, full, o, o}) &&
           std::ranges::equal(panels.same.shape(), std::array{n, n, o, o}) &&
           std::ranges::equal(panels.cross.shape(), std::array{n, o, n, o}),
       ArrayErrorCode::kShape);
-  ArrayRequire(panels.occupied == o && panels.electronic_index.empty() &&
+  ArrayRequire(panels.occupied == o &&
+                   (panels.electronic_index.empty() ||
+                    panels.electronic_index.size() == full) &&
                    output.IsContiguous() && panels.same.IsContiguous() &&
                    panels.cross.IsContiguous() && !output.IsConjugated() &&
                    !panels.same.IsConjugated() &&
@@ -336,12 +428,14 @@ void MCSCFWMKMixedERIInto(MCSCFWMKIntegrals<T> panels, MCSCFWMKShift<T> shift,
   ArrayCheckScratch(shift.offsets, output);
   ArrayCheckScratch(shift.rows, output);
   ArrayCheckScratch(panels.occupied_index, output);
-  ArrayRequire(
-      std::ranges::all_of(shift.rows, [n](auto row) { return row < n; }),
-      ArrayErrorCode::kBounds);
+  ArrayCheckScratch(panels.electronic_index, output);
+  ArrayRequire(std::ranges::all_of(
+                   shift.rows,
+                   [&](auto row) { return row < full && electronic(row) < n; }),
+               ArrayErrorCode::kBounds);
   for (auto p = 0UZ; p < o; ++p) {
     const auto a = shift.occupied[p];
-    ArrayRequire(a < n && panels.occupied_index[a] == p,
+    ArrayRequire(a < full && electronic(a) < n && panels.occupied_index[a] == p,
                  ArrayErrorCode::kLayout);
   }
   if (!o) {
@@ -352,12 +446,19 @@ void MCSCFWMKMixedERIInto(MCSCFWMKIntegrals<T> panels, MCSCFWMKShift<T> shift,
   const auto* same = panels.same.data();
   const auto* cross = panels.cross.data();
   const auto same_block = [&](std::size_t p, std::size_t q) {
-    return same + (p * n + q) * oo;
+    return same + (electronic(p) * n + electronic(q)) * oo;
   };
   const auto evaluate = [&](std::size_t p) {
     const auto a = shift.occupied[p];
-    for (auto b = 0UZ; b < n; ++b) {
-      auto* dst = output.data() + (p * n + b) * oo;
+    // RKB panels contain only electronic columns. Keep the full chart's
+    // negative-energy rows identically zero, including in the Hessian.
+    for (auto b = 0UZ; b < full; ++b) {
+      auto* dst = output.data() + (p * full + b) * oo;
+      const auto column = electronic(b);
+      if (column >= n) {
+        std::fill_n(dst, oo, T{});
+        continue;
+      }
       if constexpr (mode == MCSCFWMKTransform::kGradient) {
         std::copy_n(same_block(a, b), oo, dst);
       } else {
@@ -372,7 +473,7 @@ void MCSCFWMKMixedERIInto(MCSCFWMKIntegrals<T> panels, MCSCFWMKShift<T> shift,
       }
       const auto j = panels.occupied_index[b];
       const auto* base = same_block(a, b);
-      const auto* crossed = cross + (b * o + p) * n * o;
+      const auto* crossed = cross + (column * o + p) * n * o;
       // Real Coulomb pair symmetry makes the fourth-leg response the
       // transpose of the third-leg response in the last two indices.
       const auto add_third = [&](std::size_t r, std::size_t s, T value) {
@@ -390,8 +491,8 @@ void MCSCFWMKMixedERIInto(MCSCFWMKIntegrals<T> panels, MCSCFWMKShift<T> shift,
           if constexpr (!std::same_as<T, double>) {
             if (k >= o && j >= o) {
               // The remaining occupied bra and ket select the opposite panel.
-              const auto* src =
-                  panels.opposite.data() + (b * o + p) * o * n + t;
+              const auto* src = panels.opposite.data() +
+                                (column * o + p) * o * n + electronic(t);
               for (auto s = 0UZ; s < o; ++s) {
                 dst[r * o + s] += coefficient * ArrayConjugate(src[s * n]);
               }
@@ -399,7 +500,8 @@ void MCSCFWMKMixedERIInto(MCSCFWMKIntegrals<T> panels, MCSCFWMKShift<T> shift,
             }
           }
           if (k < o || j >= o) {
-            const auto* src = k < o ? base + k * o : crossed + t * o;
+            const auto* src =
+                k < o ? base + k * o : crossed + electronic(t) * o;
             for (auto s = 0UZ; s < o; ++s) {
               add_third(r, s, coefficient * src[s]);
             }
@@ -424,7 +526,7 @@ void MCSCFWMKMixedERIInto(MCSCFWMKIntegrals<T> panels, MCSCFWMKShift<T> shift,
               dst[r * o + s] += coefficient * base[r * o + l];
             }
           } else if (j >= o) {
-            const auto* src = crossed + t * o;
+            const auto* src = crossed + electronic(t) * o;
             for (auto r = 0UZ; r < o; ++r) {
               dst[r * o + s] += coefficient * ArrayConjugate(src[r]);
             }
@@ -452,7 +554,8 @@ void MCSCFWMKMixedERIInto(MCSCFWMKIntegrals<T> panels, MCSCFWMKShift<T> shift,
 template <std::size_t rank, LapackScalar T>
 void MCSCFWMKOccupiedLegInto(NDArray<const T, 2> rotation,
                              NDArray<T, rank> dest, NDArray<const T, rank> src,
-                             std::size_t axis) {
+                             std::size_t axis, T beta = T{},
+                             ExecutionContext* context = nullptr) {
   const auto n = rotation.shape()[0];
   ArrayRequire(axis < rank && rotation.shape()[1] == n && src.IsContiguous() &&
                    dest.IsContiguous() && src.shape()[axis] == n &&
@@ -464,13 +567,40 @@ void MCSCFWMKOccupiedLegInto(NDArray<const T, 2> rotation,
   const auto rows = ArrayProduct(src.shape().first(axis));
   const auto columns = ArrayProduct(src.shape().subspan(axis + 1));
   const auto size = ArrayMultiply(n, columns);
-  for (auto p = 0UZ; p < rows; ++p) {
+  const bool parallel = context && src.Size() >= 65536;
+  EinsumExecutionPolicy policy{};
+  if (parallel) {
+    const auto& e = context->Policy();
+    policy = {e.mode == ExecutionMode::kSerial ? 1 : e.max_threads,
+              EinsumThreading::kAuto, e.blas};
+  }
+  // Fuse the row vectors on the last ket index into a single matrix.
+  if (axis % 2 && columns == 1 && rows <= BlasCapabilities::kIntegerLimit &&
+      !src.IsConjugated() && !rotation.IsConjugated()) {
+    MatmulInto(policy, src.template Reshape<2>({rows, n}), rotation,
+               dest.template Reshape<2>({rows, n}), {}, T{1}, beta);
+    return;
+  }
+  if (rows == 1 && parallel && !src.IsConjugated()) {
+    MatmulInto(policy, left, src.template Reshape<2>({n, columns}),
+               dest.template Reshape<2>({n, columns}), {}, T{1}, beta);
+    return;
+  }
+  const auto apply = [&](auto p) {
     MatmulInto(
         left,
         NDArray<const T, 2>(
             src.Storage().subspan(src.Origin() + p * size, size), {n, columns}),
         NDArray<T, 2>(dest.Storage().subspan(dest.Origin() + p * size, size),
-                      {n, columns}));
+                      {n, columns}),
+        {}, T{1}, beta);
+  };
+  if (parallel && ThreadingFor(context->Policy()).outer_threads > 1 &&
+      context->Policy().blas.concurrent_calls == BlasSupport::kSupported) {
+    context->ForEach(rows, [&](auto p, WorkerContext) { apply(p); });
+  } else {
+    for (auto p = 0UZ; p < rows; ++p)
+      apply(p);
   }
 }
 
@@ -489,7 +619,8 @@ inline constexpr auto kMCSCFWMKExtendedLimit = 256UZ;
 
 // Coordinates remain in the macro chart. Resetting the secants also resets
 // the AH basis, because the cached Hessian images then describe another model.
-// The fixed-density action uses replicated data and never enters a collective.
+// Coordinate probes stay rank-local. A common trial direction may use a
+// collective action when the diagonal is supplied independently.
 template <bool real_coordinates, LapackScalar T, class Space, class Evaluate,
           class BaseHessian, class Finish, class Refresh = std::nullptr_t,
           class Diagonal = std::nullptr_t>
@@ -502,14 +633,15 @@ MCSCFWMKReport MCSCFWMKMicroInto(
     Refresh refresh = nullptr, std::span<double> refit_diagonal = {},
     bool reuse_diagonal = false, double energy_noise = 0.,
     Diagonal exact_diagonal = nullptr,
-    EighDriver preferred_eigh = EighDriver::kQr, bool refresh_last = false) {
+    EighDriver preferred_eigh = EighDriver::kQr, bool refresh_last = false,
+    bool check_physical_step = false,
+    std::size_t subspace = kMCSCFWMKSubspace) {
   const auto m = x.Size(), d = space.Dimension();
-  const auto capacity = complete ? d : std::min(d, kMCSCFWMKSubspace);
+  const auto capacity = complete ? d : std::min(d, subspace);
   // A small chart can cheaply seed the AH basis with curvature directions.
   const bool gradient_seed = fixed_ci && d > 4 * capacity;
-  // Reuse the diagonal already computed to seed larger real subspaces.
-  const bool precondition = std::same_as<T, double> && !fixed_ci && !complete &&
-                            d > kMCSCFWMKCompleteLimit;
+  const bool precondition =
+      !fixed_ci && !complete && d > kMCSCFWMKCompleteLimit;
   const auto history = steps ? std::min(steps - 1, 6UZ) : 0;
   std::optional<SolverWorkspacePlan<Space>> plan;
   Buffer<std::byte> backing;
@@ -624,7 +756,11 @@ MCSCFWMKReport MCSCFWMKMicroInto(
         evaluate_column(j);
       }
     };
-    if (context.Size() > 1 && d > kMCSCFWMKCompleteLimit) {
+    const bool split_complex_images = !real_coordinates &&
+                                      !std::same_as<T, double> && complete &&
+                                      d >= 2 * kMCSCFWMKSubspace;
+    if (context.Size() > 1 &&
+        (d > kMCSCFWMKCompleteLimit || split_complex_images)) {
       context.Sum(payload, [&] {
         std::ranges::fill(payload, typename decltype(payload)::value_type{});
         fill(as<std::size_t>(context.Rank()), as<std::size_t>(context.Size()));
@@ -685,16 +821,23 @@ MCSCFWMKReport MCSCFWMKMicroInto(
       }
     } else {
       if (!micro && !reuse_diagonal) {
-        evaluate_columns(diagonal, [&](std::size_t j) {
-          if constexpr (!std::same_as<Diagonal, std::nullptr_t>) {
-            if (const auto value = exact_diagonal(j)) {
-              diagonal[j] = *value;
-              return;
+        bool prepared = false;
+        if constexpr (std::is_invocable_r_v<bool, Diagonal&,
+                                            std::span<double>>) {
+          prepared = exact_diagonal(diagonal);
+        }
+        if (!prepared) {
+          evaluate_columns(diagonal, [&](std::size_t j) {
+            if constexpr (std::is_invocable_v<Diagonal&, std::size_t>) {
+              if (const auto value = exact_diagonal(j)) {
+                diagonal[j] = *value;
+                return;
+              }
             }
-          }
-          base_hessian(candidate.AsConst(), image);
-          diagonal[j] = space.Dotc(candidate, image);
-        });
+            base_hessian(candidate.AsConst(), image);
+            diagonal[j] = space.Dotc(candidate, image);
+          });
+        }
       }
       // The explicit P block uses negative curvature first. The residuals
       // expand its orthogonal complement without forming a dense Q Hessian.
@@ -729,10 +872,17 @@ MCSCFWMKReport MCSCFWMKMicroInto(
         break;
       }
       if (precondition && projected.output_valid) {
-        for (auto j = 0UZ; j < d; ++j) {
-          const auto scale =
-              std::max(1e-3, std::abs(diagonal[j] - projected.eigenvalue));
-          candidate.At({j}) = residual.At({j}) / scale;
+        const auto scaled = [&](std::size_t j) {
+          return component(residual, j) /
+                 std::max(1e-3, std::abs(diagonal[j] - projected.eigenvalue));
+        };
+        for (auto j = 0UZ; j < m; ++j) {
+          if constexpr (!real_coordinates && !std::same_as<T, double>) {
+            // Real and imaginary rotations have independent curvatures.
+            candidate.At({j}) = T{scaled(j), scaled(m + j)};
+          } else {
+            candidate.At({j}) = scaled(j);
+          }
         }
         if (ah.Expand(candidate.AsConst(), hessian).rank) {
           continue;
@@ -743,13 +893,18 @@ MCSCFWMKReport MCSCFWMKMicroInto(
         break;
       }
     }
-    if (!projected.output_valid || space.Dotc(gradient, step) >= 0.) {
+    const bool reuse_image =
+        projected.output_valid && space.Dotc(gradient, step) < 0.;
+    if (!reuse_image) {
       space.Fill(step);
       space.Axpy(-radius / norm, gradient, step);
     }
     const auto length = space.Norm(step);
     if (length > remaining) {
       space.Scale(remaining / length, step);
+      if (reuse_image) {
+        space.Scale(remaining / length, image);
+      }
     }
     bool accepted = false;
     for (auto line = 0UZ; line < 6; ++line) {
@@ -775,7 +930,11 @@ MCSCFWMKReport MCSCFWMKMicroInto(
           space.Axpy(-1., gradient, y);
           // The last correction is defined relative to the retained prefix.
           used = slot;
-          hessian(step.AsConst(), bs);
+          if (reuse_image && !replace) {
+            space.Copy(image, bs);
+          } else {
+            hessian(step.AsConst(), bs);
+          }
           used = slot + as<std::size_t>(replace);
           if (const auto update =
                   PrepareBFGSHessianUpdate(space, step, y, bs)) {
@@ -797,7 +956,24 @@ MCSCFWMKReport MCSCFWMKMicroInto(
         break;
       }
       finish(false);
+      // The two-leg fit omits higher powers of U-I. A downhill AH step
+      // can still lower the physical energy. Discard the model CI and let
+      // the full orbital trial decide, without counting an accepted fit.
+      if (check_physical_step && micro == 0 && line == 0 && reuse_image &&
+          point && std::isfinite(point->energy) &&
+          point->energy > current->energy + slack) {
+        const auto decrease =
+            -space.Dotc(gradient, step) - .5 * space.Dotc(step, image);
+        if (std::isfinite(decrease) && decrease > slack) {
+          space.Copy(step, x);
+          report.reduction = decrease;
+          return report;
+        }
+      }
       space.Scale(.5, step);
+      if (reuse_image) {
+        space.Scale(.5, image);
+      }
     }
     if (!accepted) {
       break;

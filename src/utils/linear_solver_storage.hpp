@@ -12,6 +12,7 @@
 #include <functional>
 #include <optional>
 #include <span>
+#include <type_traits>
 #include <utility>
 
 #include "utils/allocator.hpp"
@@ -35,7 +36,7 @@ inline constexpr auto kGmresFileCacheBytes = kGmresFileCache.chunk_bytes +
                                              kGmresFileCache.metadata_bytes +
                                              kGmresFileCache.sieve_bytes;
 
-// A right-preconditioned Arnoldi basis stores V and Z=P(V) separately.
+// A variable right preconditioner needs both V and Z=P(V).
 // Banks expose rank-local scalar rows; the space owns all global reductions.
 template <class Space, class Operator, class Preconditioner, class Bank>
 SolverReport GmresHistoryInto(const Space& space, Operator&& op,
@@ -57,14 +58,34 @@ SolverReport GmresHistoryInto(const Space& space, Operator&& op,
   const auto vectors = work.Vectors();
   const auto r = space.Column(vectors, 0), base = space.Column(vectors, 1),
              q = space.Column(vectors, 2), z = space.Column(vectors, 3);
-  const auto z0 = ArraySizeAdd(controls.restart, 1);
+  constexpr bool identity =
+      std::same_as<std::remove_cvref_t<Preconditioner>, IdentityPreconditioner>;
+  const auto z0 = identity ? 0UZ : ArraySizeAdd(controls.restart, 1);
+  // Interleave V[j] and Z[j] so short solves stay in memory. With
+  // identity preconditioning both sequences have the same row handles.
+  const auto slot = [&](std::size_t i) {
+    if constexpr (identity) {
+      return 4 + i;
+    }
+    return 4 + (i < z0 ? 2 * i : 2 * (i - z0) + 1);
+  };
   const auto get = [&](std::size_t i, auto v) {
-    SolverLocalPhase(
-        space, [&] { rows.Read(i, 0, std::span<T>(v.data(), v.Size())); });
+    SolverLocalPhase(space, [&] {
+      if (slot(i) < work.Plan().Vectors()) {
+        v = space.Column(vectors, slot(i));
+      } else {
+        rows.Read(i, 0, std::span<T>(v.data(), v.Size()));
+      }
+    });
+    return v;
   };
   const auto put = [&](std::size_t i, auto v) {
     SolverLocalPhase(space, [&] {
-      rows.Write(i, 0, std::span<const T>(v.data(), v.Size()));
+      if (slot(i) < work.Plan().Vectors()) {
+        space.Copy(v, space.Column(vectors, slot(i)));
+      } else {
+        rows.Write(i, 0, std::span<const T>(v.data(), v.Size()));
+      }
     });
   };
   return GmresIterationsInto<true>(
@@ -80,13 +101,16 @@ SolverReport GmresHistoryInto(const Space& space, Operator&& op,
       },
       [&](std::size_t j, auto h, auto tmp,
           SolverReport& status) -> std::optional<OrthogonalizationReport> {
-        get(j, q);
-        if (!SolverPrecondition(space, pre, q, z, {status.iterations},
-                                status)) {
-          return std::nullopt;
+        auto v = get(j, q);
+        if constexpr (!identity) {
+          if (!SolverPrecondition(space, pre, v, z, {status.iterations},
+                                  status)) {
+            return std::nullopt;
+          }
+          put(z0 + j, z);
+          v = z;
         }
-        put(z0 + j, z);
-        if (!SolverApply(space, op, z, r, status, controls.max_matvecs)) {
+        if (!SolverApply(space, op, v, r, status, controls.max_matvecs)) {
           return std::nullopt;
         }
         const SolverTimingScope timing(
@@ -94,14 +118,8 @@ SolverReport GmresHistoryInto(const Space& space, Operator&& op,
         const auto orth = OrthogonalizeProjectionsInto(
             space, r, h, tmp, j + 1, controls.orthogonalization, &status.work,
             [](std::span<C>) { return false; },
-            [&](std::size_t k) {
-              get(k, q);
-              return space.Dotc(q, r);
-            },
-            [&](std::size_t k, C value) {
-              get(k, q);
-              space.Axpy(-value, q, r);
-            });
+            [&](std::size_t k) { return space.Dotc(get(k, q), r); },
+            [&](std::size_t k, C value) { space.Axpy(-value, get(k, q), r); });
         if (orth.rank) {
           put(j + 1, r);
         }
@@ -110,8 +128,7 @@ SolverReport GmresHistoryInto(const Space& space, Operator&& op,
       [&](auto start, std::span<C> y, auto solution) {
         space.Copy(start, solution);
         for (std::size_t j = 0; j < y.size(); ++j) {
-          get(z0 + j, z);
-          space.Axpy(y[j], z, solution);
+          space.Axpy(y[j], get(z0 + j, z), solution);
         }
       });
 }

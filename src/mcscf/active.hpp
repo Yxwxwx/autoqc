@@ -233,6 +233,8 @@ bool WithMCSCFSTPRoots(
   return compact() || wide().value_or(false);
 }
 
+inline constexpr std::size_t kMCSCFDenseSpinorLimit = 64;
+
 // Form the current sector matrix in the RDM solver's address order. Verify the
 // selected roots against a fresh application of the original operator.
 template <bool direct = false, class Op, class Use>
@@ -242,7 +244,8 @@ bool TryMCSCFDenseSpinorRoots(
     const CIHamiltonianView<std::complex<double>>* direct_input = nullptr) {
   using T = std::complex<double>;
   const auto n = op.Dimension();
-  if (context.Size() != 1 || n > 64 || roots == 0 || roots > n) {
+  if (context.Size() != 1 || n > kMCSCFDenseSpinorLimit || roots == 0 ||
+      roots > n) {
     return false;
   }
   std::size_t direct_bytes = 0;
@@ -285,7 +288,7 @@ bool TryMCSCFDenseSpinorRoots(
   auto reports = AllocateSolverBuffer<EigenRootReport>(allocator, roots);
   const auto x = space.Bind(basis), hx = space.Bind(image);
   std::optional<CIDeterminantOperator<T>> determinant;
-  std::array<std::size_t, 64> sector{};
+  std::array<std::size_t, kMCSCFDenseSpinorLimit> sector{};
   const auto visit_columns = [&](auto emit) {
     for (auto from = 0UZ; from < n; ++from) {
       determinant->ForColumn(from, [&](auto to, T value) {
@@ -465,9 +468,15 @@ bool WithMCSCFSpinorSTP(
       Method<decltype(input), SpinorFCI>::Bind(input, resources);
   CISTPOptions options;
   if constexpr (!direct) {
-    if (roots == 1 && modes >= 8 && modes <= 12 && input.electrons <= modes &&
-        input.identity.projection == CIProjection::kNativeSpinor &&
-        CIDeterminantSpace::Dimension(modes, input.electrons) <= 64) {
+    const bool native =
+        input.identity.projection == CIProjection::kNativeSpinor;
+    // Above the dense cutoff every Davidson trial reuses the same links.
+    const bool compact = modes >= 8 && modes <= 16 && input.electrons <= modes;
+    if ((roots > 1 && native) ||
+        (compact && CIDeterminantSpace::Dimension(modes, input.electrons) >
+                        kMCSCFDenseSpinorLimit)) {
+      options.cached_link_bytes = 16UZ << 20;
+    } else if (roots == 1 && native && compact && modes <= 12) {
       options.cached_link_bytes = 1UZ << 20;
     }
   }

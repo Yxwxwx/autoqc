@@ -44,6 +44,7 @@
 
 #include <gtest/gtest.h>
 
+#include "df.hpp"
 #include "mol/mole_builder.hpp"
 #include "scf/checkpoint.hpp"
 #include "scf/collective.hpp"
@@ -532,6 +533,68 @@ TEST(CollectiveSCF, MolecularRunMatchesLocalAndResultOutlivesRuntime) {
       }
       return result;
     };
+    {
+      DF fit(h2);
+      if (context.Size() > 1) {
+        EXPECT_THROW(fit.Build(context, "cc-pvdz-rifit", DFSpace::kRkb,
+                               context.Rank() == 0 ? 1e-10 : 1e-8),
+                     ArrayError);
+        EXPECT_THROW((void)fit.Molecule(), ArrayError);
+      }
+      fit.Build(context, "cc-pvdz-rifit", DFSpace::kRkb);
+      DF local_fit(h2);
+      local_fit.Build("cc-pvdz-rifit", DFSpace::kRkb);
+      EXPECT_EQ(local_fit.Factors().identity, fit.Factors().identity);
+      EXPECT_EQ(local_fit.GetNAux(), fit.GetNAux());
+      const auto& fitted = fit.Molecule();
+      const auto fitted_hf = check(RHF(fitted), NonrelativisticOneBody{});
+      EXPECT_NE(fitted_hf.Identity(), RHF(h2).Run().Identity());
+      check(UHF(fitted), NonrelativisticOneBody{}, JKAlgorithm::kInCore);
+      check(GHF(fitted), NonrelativisticOneBody{});
+      check(X2CHF(fitted), X2C1e<>{});
+      check(X2CHF(fitted), X2CAMF<>{});
+#ifdef AUTOQC_USE_ZQUATEV
+      check(KRHF(fitted), X2C1e<>{});
+      const auto dirac = MakeDiracElectronicHamiltonian<DiracOptions{}>();
+      KRHF kr(fitted);
+      kr.WithBackend(GtoBackend::kLibcint).WithExecution(context.Policy());
+      const auto four =
+          Method<decltype(dirac), KrWaveFunction>::Bind(dirac, kr);
+      const auto reference = four.Run();
+      CompareSCF(four.Run(context), reference);
+#endif
+      DF pivots(li);
+      if (context.Size() > 1) {
+        EXPECT_THROW(pivots.BuildCD(context, context.Rank() ? 1e-9 : 1e-10),
+                     ArrayError);
+        EXPECT_THROW((void)pivots.Molecule(), ArrayError);
+      }
+      pivots.BuildCD(context, 1e-10);
+      EXPECT_LE(pivots.MaxResidual(), 1e-10);
+      check(UHF(pivots.Molecule()), NonrelativisticOneBody{});
+      check(ROHF(pivots.Molecule()), NonrelativisticOneBody{});
+      DF joint(h2), serial(h2);
+      serial.BuildCD(1e-14, DFSpace::kRkb);
+      joint.BuildCD(context, 1e-14, DFSpace::kRkb);
+      ASSERT_EQ(joint.GetNAux(), serial.GetNAux());
+      EXPECT_EQ(joint.Factors().identity, serial.Factors().identity);
+      EXPECT_LE(joint.MaxResidual(), 1e-14);
+      for (bool small : {false, true}) {
+        const auto a = joint.Factors().Spinor(small),
+                   b = serial.Factors().Spinor(small);
+        for (auto i = 0UZ; i < a.Size(); ++i) {
+          EXPECT_LT(std::abs(a.data()[i] - b.data()[i]), 1e-10);
+        }
+      }
+      for (auto algorithm : {JKAlgorithm::kDirect, JKAlgorithm::kInCore}) {
+        DHF dirac(fitted);
+        dirac.WithBackend(GtoBackend::kLibcint)
+            .WithJK(algorithm)
+            .WithExecution(context.Policy());
+        const auto local = dirac.Run();
+        CompareSCF(dirac.Run(context), local);
+      }
+    }
     check(RHF(h2), NonrelativisticOneBody{});
     check(UHF(li), NonrelativisticOneBody{});
     check(ROHF(li), NonrelativisticOneBody{});
@@ -587,11 +650,35 @@ TEST(CollectiveSCF, MolecularRunMatchesLocalAndResultOutlivesRuntime) {
       }
       local.Close();
     }
+    // Only the collective result has the same Kramers orientation on every
+    // rank.
     const std::array odd_input{DensityView<std::complex<double>>{
-        native.Frame(), odd_reference.Density(), DensitySymmetry::kHermitian}};
+        native.Frame(), odd_distributed.Density(),
+        DensitySymmetry::kHermitian}};
     native.WithInitialDensity(odd_input);
     saved = check(native, X2C1e<>{});
     check(X2CHF(h2), X2CAMF<>{});
+    X2CHF spinor(h2);
+    SCFOptions spinor_options;
+    spinor_options.convergence = SCFConvergence::kPySCFSpinor;
+    spinor.WithOptions(spinor_options);
+    const auto spinor_result = check(spinor, X2CAMF<>{});
+    const auto coefficients = spinor_result.Coefficients();
+    const auto f = spinor_result.Fock();
+    double norm = 0;
+    for (auto a = 2UZ; a < spinor_result.Report().rank; ++a) {
+      for (auto i = 0UZ; i < 2; ++i) {
+        std::complex<double> entry{};
+        for (auto p = 0UZ; p < coefficients.shape()[0]; ++p) {
+          for (auto q = 0UZ; q < coefficients.shape()[0]; ++q) {
+            entry += std::conj(coefficients.At({p, a})) * f.At({p, q}) *
+                     coefficients.At({q, i});
+          }
+        }
+        norm = std::hypot(norm, std::abs(entry));
+      }
+    }
+    EXPECT_NEAR(spinor_result.Report().gradient_norm, 2 * norm, 1e-12);
 #ifdef AUTOQC_USE_MD
     check(RHF(h2), NonrelativisticOneBody{}, JKAlgorithm::kDirect,
           GtoBackend::kMd);

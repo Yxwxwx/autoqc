@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <array>
+#include <complex>
+#include <concepts>
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -23,6 +25,7 @@
 extern "C" {
 // Exported by libcint, but absent from its generated cint_funcs.h.
 // NOLINTBEGIN(readability-identifier-naming)
+extern CINTIntegralFunction int3c2e_spinor;
 extern CINTIntegralFunction int2c2e_sph;
 extern CINTIntegralFunction int2c2e_cart;
 // NOLINTEND(readability-identifier-naming)
@@ -53,6 +56,27 @@ class GtoDFWorkspace {
 #ifdef AUTOQC_USE_LIBCINT
     const std::array inputs{primary, auxiliary};
     ValidateGtoInputs(inputs);
+    for (const auto& input : inputs) {
+      const auto loc = input.layout.ao_loc[as<std::size_t>(representation)];
+      ArrayRequire(loc.size() == ArraySizeAdd(input.layout.shells.size(), 1) &&
+                       loc.front() == 0,
+                   ArrayErrorCode::kLayout);
+      std::size_t i = 0;
+      for (const auto instance : input.layout.shells) {
+        const auto shell =
+            input.bases[instance.basis_slot].shells[instance.radial_shell];
+        ArrayRequire(shell.l <= ANG_MAX && shell.nprim <= NPRIM_MAX &&
+                         shell.nctr <= NCTR_MAX,
+                     ArrayErrorCode::kBackend);
+        ArrayRequire(
+            loc[i + 1] ==
+                ArraySizeAdd(loc[i], ArrayMultiply(
+                                         shell.nctr,
+                                         AngularSize(shell.l, representation))),
+            ArrayErrorCode::kLayout);
+        ++i;
+      }
+    }
     const auto resource = budget_.GetAllocator();
     const auto counts = CintPackingCounts(inputs, representation);
     memory_.emplace(
@@ -128,30 +152,31 @@ class GtoDFWorkspace {
       PackCint(inputs, request, *resources_, normalized.Span());
     }
     std::size_t cache = 0, block = 0;
-    // Query every actual shell combination without retaining a task table.
-    for (std::size_t q = 0; q < auxiliary_shells_; ++q) {
-      for (std::size_t r = 0; r < auxiliary_shells_; ++r) {
-        std::array<int, 3> shells{GtoInteger(primary_shells_ + q),
-                                  GtoInteger(primary_shells_ + r), 0};
-        const auto required = Call(false, shells, nullptr, nullptr);
-        ArrayRequire(required > 0, ArrayErrorCode::kBackend);
-        cache = std::max(cache, as<std::size_t>(required));
-        block =
-            std::max(block, ArrayMultiply(a[q + 1] - a[q], a[r + 1] - a[r]));
-      }
-      for (std::size_t i = 0; i < primary_shells_; ++i) {
-        for (std::size_t j = 0; j < primary_shells_; ++j) {
-          std::array<int, 3> shells{GtoInteger(i), GtoInteger(j),
-                                    GtoInteger(primary_shells_ + q)};
-          const auto required = Call(true, shells, nullptr, nullptr);
+    WithShellShapes([&](auto orbitals, auto auxiliary) {
+      for (auto q : auxiliary) {
+        for (auto r : auxiliary) {
+          std::array<int, 3> shells{GtoInteger(primary_shells_ + q),
+                                    GtoInteger(primary_shells_ + r), 0};
+          const auto required = Call(false, shells, nullptr, nullptr);
           ArrayRequire(required > 0, ArrayErrorCode::kBackend);
           cache = std::max(cache, as<std::size_t>(required));
-          block = std::max(
-              block, ArrayProduct(std::array{p[i + 1] - p[i], p[j + 1] - p[j],
-                                             a[q + 1] - a[q]}));
+          block =
+              std::max(block, ArrayMultiply(a[q + 1] - a[q], a[r + 1] - a[r]));
+        }
+        for (auto i : orbitals) {
+          for (auto j : orbitals) {
+            std::array<int, 3> shells{GtoInteger(i), GtoInteger(j),
+                                      GtoInteger(primary_shells_ + q)};
+            const auto required = Call(true, shells, nullptr, nullptr);
+            ArrayRequire(required > 0, ArrayErrorCode::kBackend);
+            cache = std::max(cache, as<std::size_t>(required));
+            block = std::max(
+                block, ArrayProduct(std::array{p[i + 1] - p[i], p[j + 1] - p[j],
+                                               a[q + 1] - a[q]}));
+          }
         }
       }
-    }
+    });
     panel_extent_ = std::min(panel_extent, primary_.dimension);
     std::size_t max_auxiliary = 0;
     for (std::size_t q = 0; q < auxiliary_shells_; ++q) {
@@ -263,54 +288,48 @@ class GtoDFWorkspace {
   // Ordered pair mu*n+nu, raw (P|mu nu), not whitened or pair weighted.
   // A shell intersecting multiple panels is recomputed; no full 3c cache.
   void ReadPairPanelInto(std::size_t first, NDArray<double, 2> output) {
-    const auto n = primary_.dimension, pairs = ArrayMultiply(n, n);
-    ArrayRequire(output.shape()[0] == auxiliary_.dimension,
-                 ArrayErrorCode::kShape);
-    ArrayRequire(first <= pairs && output.shape()[1] <= pairs - first,
-                 ArrayErrorCode::kBounds);
-    CheckOutput(output);
-    if (!output.Size()) {
+    PairPanel(first, output, false);
+  }
+  // Only the orbital pair is spinorial. Keep the spherical auxiliary metric
+  // and its whitening transform shared between the LL and raw SS channels.
+  void PrepareSpinor() {
+    ArrayRequire(representation == AoRepresentation::kSpherical,
+                 ArrayErrorCode::kLayout);
+#ifdef AUTOQC_USE_LIBCINT
+    if (spinor_block_.Size()) {
       return;
     }
-#ifdef AUTOQC_USE_LIBCINT
-    const auto end = first + output.shape()[1];
-    const auto a = AuxiliaryOffsets(), p = PrimaryOffsets();
-    const auto f = resources_->template Get<double>(3);
-    for (std::size_t i = 0; i < primary_shells_; ++i) {
-      for (std::size_t j = 0; j < primary_shells_; ++j) {
-        bool intersects = false;
-        for (std::size_t mu = p[i]; mu < p[i + 1]; ++mu) {
-          intersects |= mu * n + p[j] < end && mu * n + p[j + 1] > first;
-        }
-        if (!intersects) {
-          continue;
-        }
-        for (std::size_t q = 0; q < auxiliary_shells_; ++q) {
-          std::array<int, 3> shells{GtoInteger(i), GtoInteger(j),
-                                    GtoInteger(primary_shells_ + q)};
-          const auto present = Call(true, shells, block_.Data(), cache_.Data());
-          ArrayRequire(present >= 0, ArrayErrorCode::kBackend);
-          for (std::size_t mu = p[i]; mu < p[i + 1]; ++mu) {
-            const auto begin = std::max(first, mu * n + p[j]);
-            const auto stop = std::min(end, mu * n + p[j + 1]);
-            for (std::size_t pair = begin; pair < stop; ++pair) {
-              const auto nu = pair - mu * n;
-              for (std::size_t k = a[q]; k < a[q + 1]; ++k) {
-                const auto index =
-                    mu - p[i] +
-                    (p[i + 1] - p[i]) *
-                        (nu - p[j] + (p[j + 1] - p[j]) * (k - a[q]));
-                output.At({k, pair - first}) =
-                    present ? block_.Span()[index] * f[mu] * f[nu] *
-                                  f[primary_.dimension + k]
-                            : 0.;
-              }
+    std::size_t cache = 0;
+    WithShellShapes([&](auto orbitals, auto auxiliary) {
+      for (auto q : auxiliary) {
+        for (auto i : orbitals) {
+          for (auto j : orbitals) {
+            std::array<int, 3> shells{GtoInteger(i), GtoInteger(j),
+                                      GtoInteger(primary_shells_ + q)};
+            const auto pauli = CallSpinor<true>(shells, true, nullptr, nullptr);
+            ArrayRequire(pauli > 0, ArrayErrorCode::kBackend);
+            cache = std::max(cache, as<std::size_t>(pauli));
+            for (bool small : {false, true}) {
+              const auto required = CallSpinor(shells, small, nullptr, nullptr);
+              ArrayRequire(required > 0, ArrayErrorCode::kBackend);
+              cache = std::max(cache, as<std::size_t>(required));
             }
           }
         }
       }
-    }
+    });
+    spinor_cache_ = GtoAllocate<double>(budget_.GetAllocator(), cache);
+    spinor_block_ = GtoAllocate<std::complex<double>>(
+        budget_.GetAllocator(), ArrayMultiply(4, block_.Size()));
+#else
+    ArrayRequire(false, ArrayErrorCode::kBackend);
 #endif
+  }
+  void ReadSpinorPairPanelInto(std::size_t first,
+                               NDArray<std::complex<double>, 2> output,
+                               bool small) {
+    ArrayRequire(spinor_block_.Size() != 0, ArrayErrorCode::kWorkspace);
+    PairPanel(first, output, small);
   }
   // One auxiliary function and a rectangular AO panel for pair transforms.
   template <class T>
@@ -442,6 +461,129 @@ class GtoDFWorkspace {
   }
 
  private:
+  friend class DF;
+#ifdef AUTOQC_USE_LIBCINT
+  // Libcint's cache query depends on angular/primitive/contraction counts,
+  // including the ordering of the three shells, never their coordinates.
+  template <class F>
+  void WithShellShapes(F&& visit) {
+    const auto basis = resources_->template Get<int>(1);
+    auto indices = GtoAllocate<std::size_t>(
+        budget_.GetAllocator(),
+        ArraySizeAdd(primary_shells_, auxiliary_shells_));
+    const auto unique = [&](std::size_t offset, std::size_t count) {
+      auto slots = indices.Span().subspan(offset, count);
+      std::size_t used = 0;
+      const auto shape = [&](std::size_t i) {
+        const auto s = (offset + i) * BAS_SLOTS;
+        return std::array{basis[s + ANG_OF], basis[s + NPRIM_OF],
+                          basis[s + NCTR_OF], basis[s + KAPPA_OF]};
+      };
+      for (std::size_t i = 0; i < count; ++i) {
+        const auto key = shape(i);
+        if (std::ranges::none_of(slots.first(used),
+                                 [&](auto j) { return key == shape(j); })) {
+          slots[used++] = i;
+        }
+      }
+      return slots.first(used);
+    };
+    visit(unique(0, primary_shells_),
+          unique(primary_shells_, auxiliary_shells_));
+  }
+#endif
+
+  template <class T>
+  void PairPanel(std::size_t first, NDArray<T, 2> output, bool small) {
+    (void)small;
+    constexpr bool spinor = !std::same_as<T, double>;
+    const auto step = spinor ? 2UZ : 1UZ;
+    const auto n = ArrayMultiply(step, primary_.dimension),
+               pairs = ArrayMultiply(n, n);
+    ArrayRequire(output.shape()[0] == auxiliary_.dimension,
+                 ArrayErrorCode::kShape);
+    ArrayRequire(first <= pairs && output.shape()[1] <= pairs - first,
+                 ArrayErrorCode::kBounds);
+    CheckOutput(output);
+    if (!output.Size()) {
+      return;
+    }
+#ifdef AUTOQC_USE_LIBCINT
+    if constexpr (spinor) {
+      ReadPairs(first, n, output, small, spinor_cache_.Data(),
+                spinor_block_.Data());
+    } else {
+      ReadPairs(first, n, output, small, cache_.Data(), block_.Data());
+    }
+#endif
+  }
+#ifdef AUTOQC_USE_LIBCINT
+  template <bool pauli = false, class T>
+  void ReadPairs(std::size_t first, std::size_t n, NDArray<T, 2> output,
+                 bool small, double* cache, T* block) {
+    constexpr bool spinor = !std::same_as<T, double>;
+    constexpr auto step = spinor ? 2UZ : 1UZ;
+    const auto end = first + output.shape()[1];
+    const auto a = AuxiliaryOffsets(), spatial = PrimaryOffsets();
+    static_assert(!pauli || spinor);
+    // The SS panel has one complex row (a,b) per spatial AO pair.
+    constexpr auto kRows = pauli ? 1UZ : step;
+    const auto row = [&](std::size_t shell) { return kRows * spatial[shell]; };
+    const auto col = [&](std::size_t shell) { return step * spatial[shell]; };
+    const auto f = resources_->template Get<double>(3);
+    for (std::size_t i = 0; i < primary_shells_; ++i) {
+      if (row(i + 1) * n <= first || row(i) * n >= end) {
+        continue;
+      }
+      for (std::size_t j = 0; j < primary_shells_ && col(j) < n; ++j) {
+        if ((row(i + 1) - 1) * n + col(j + 1) <= first ||
+            row(i) * n + col(j) >= end) {
+          continue;
+        }
+        for (std::size_t q = 0; q < auxiliary_shells_; ++q) {
+          std::array<int, 3> shells{GtoInteger(i), GtoInteger(j),
+                                    GtoInteger(primary_shells_ + q)};
+          const auto present = [&] {
+            if constexpr (spinor) {
+              return CallSpinor<pauli>(shells, small, block, cache);
+            } else {
+              return Call(true, shells, block, cache);
+            }
+          }();
+          ArrayRequire(present >= 0, ArrayErrorCode::kBackend);
+          const auto ni = row(i + 1) - row(i), nj = row(j + 1) - row(j);
+          for (auto k = a[q]; k < a[q + 1]; ++k) {
+            const auto base = (k - a[q]) * ni * nj;
+            const auto aux = f[primary_.dimension + k];
+            for (auto mu = row(i); mu < row(i + 1); ++mu) {
+              const auto begin = std::max(first, mu * n + col(j));
+              const auto stop = std::min(end, mu * n + col(j + 1));
+              for (auto pair = begin; pair < stop; ++pair) {
+                const auto nu = pair - mu * n;
+                const auto index =
+                    base + ni * ((nu - col(j)) / (step / kRows)) + mu - row(i);
+                if (!present) {
+                  output.At({k, pair - first}) = T{};
+                  continue;
+                }
+                T value;
+                if constexpr (pauli) {
+                  value = GtoPauliAlpha(
+                      reinterpret_cast<const double*>(block) + index,
+                      ni * nj * (a[q + 1] - a[q]), nu % 2 != 0);
+                } else {
+                  value = block[index];
+                }
+                output.At({k, pair - first}) =
+                    value * (f[mu / kRows] * f[nu / step] * aux);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+#endif
   static std::size_t BudgetLimit(MoleView primary, MoleView auxiliary,
                                  std::size_t bytes) {
     bytes = std::min({bytes, MoleMemoryBytes(primary.max_memory),
@@ -457,8 +599,24 @@ class GtoDFWorkspace {
     ArrayCheckScratch(cache_.Span(), output);
     ArrayCheckScratch(block_.Span(), output);
     ArrayCheckScratch(panel_.Span(), output);
+    ArrayCheckScratch(spinor_block_.Span(), output);
+    ArrayCheckScratch(spinor_cache_.Span(), output);
   }
 #ifdef AUTOQC_USE_LIBCINT
+  template <bool pauli = false>
+  CACHE_SIZE_T CallSpinor(std::array<int, 3>& shells, bool small,
+                          std::complex<double>* output, double* cache) {
+    const auto atoms = resources_->template Get<int>(0),
+               basis = resources_->template Get<int>(1);
+    // The scalar Coulomb optimizer has different derivative indices.
+    auto* function = pauli   ? int3c2e_spsp1_sph
+                     : small ? int3c2e_spsp1_spinor
+                             : int3c2e_spinor;
+    return function(reinterpret_cast<double*>(output), nullptr, shells.data(),
+                    atoms.data(), GtoInteger(atoms.size() / ATM_SLOTS),
+                    basis.data(), GtoInteger(basis.size() / BAS_SLOTS),
+                    resources_->template Get<double>(2).data(), nullptr, cache);
+  }
   CACHE_SIZE_T Call(bool three, std::array<int, 3>& indices, double* output,
                     double* cache) {
     const auto atoms = resources_->template Get<int>(0),
@@ -488,7 +646,8 @@ class GtoDFWorkspace {
   std::optional<ModuleMemoryPlan<6>> memory_;
   Buffer<std::byte> backing_;
   Buffer<std::size_t> offsets_;
-  Buffer<double> cache_, block_, panel_;
+  Buffer<double> cache_, block_, panel_, spinor_cache_;
+  Buffer<std::complex<double>> spinor_block_;
   std::size_t panel_extent_ = 0;
   std::array<std::size_t, 5> panel_key_{};
   bool panel_valid_ = false;

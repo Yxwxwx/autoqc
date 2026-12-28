@@ -78,7 +78,8 @@ ICIterationMemory ICPlanActiveIteration(const ICMOIntegrals<T>& ints,
                                         ICIntegralDemand demand,
                                         const ICIterationOptions& opts,
                                         std::size_t limit, Allocator allocator,
-                                        bool full_overlap = false) {
+                                        bool full_overlap = false,
+                                        bool prepaid_frame = false) {
   std::array<std::size_t, ICClassCount<T>()> blocks;
   const bool split =
       opts.use_symmetry && !full_overlap && ref.has_state_symmetry &&
@@ -110,7 +111,7 @@ ICIterationMemory ICPlanActiveIteration(const ICMOIntegrals<T>& ints,
   return ICIterationPreflight<T>(
       ints.dims, ref.n_states, demand,
       ICResolveRDMLayout<T>(opts.rdm_layout, ints.dims.n_active), limit,
-      opts.storage, blocks, scratch, worker);
+      opts.storage, blocks, scratch, worker, prepaid_frame);
 }
 
 // The external tuple multiplies every row by the same character. It does

@@ -66,6 +66,9 @@ singleton 和空轴不参与非重叠判定，极端 stride 不取有符号绝�
 root 节点才不分配临时结果；它所依赖的中间量和每个 worker 的 packing 仍同时计入。
 这不是从通用工作区简单减掉最终结果大小。`PackingBytes()` 报告当前调度所需的最大
 packing 区（包含 worker 副本），已经包含在 WorkspaceBytes 中，不能再次相加。
+若左右输入都需要打包，计划会比较自由指标与缩并指标的长度和步长。
+执行时仅在同一批的起始地址也相同时复用一次打包，通过转置或共轭转置区分操作。
+工作区仍覆盖重新绑定成两个独立输入的情况。
 WorkspaceElements 的单位为 T 元素，WorkspaceBytes/PackingBytes 的单位为字节。
 
 `MakeEinsumPlan` 的最后一个参数也接受输出 stride，用于冻结的编译期路径：
