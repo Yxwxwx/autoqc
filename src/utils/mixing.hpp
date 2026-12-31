@@ -58,8 +58,8 @@ struct MixingReport {
   int backend_info = 0;
 };
 
-static inline std::size_t DistributedMixingFactorElements(std::size_t history,
-                                                          std::size_t ranks) {
+inline std::size_t DistributedMixingFactorElements(std::size_t history,
+                                                   std::size_t ranks) {
   return ArrayMultiply(
       history, ArraySizeAdd(ArrayMultiply(history, ArraySizeAdd(ranks, 3)), 2));
 }
@@ -70,16 +70,16 @@ class MixingWorkspacePlan {
   using Scalar = typename ErrorSpace::Scalar;
   static_assert(std::is_convertible_v<Scalar, typename StateSpace::Scalar>,
                 "The state space must accept the fitted coefficient field");
-  static MixingWorkspacePlan Prepare(
+  static constexpr MixingWorkspacePlan Prepare(
       const StateSpace& states, const ErrorSpace& errors,
       std::size_t history_capacity, std::size_t limit = kMaxAllocation,
       std::size_t resident_history = kMaxAllocation, bool full_fit = true,
-      bool full_candidate = true) {
+      bool full_candidate = true, bool optimal = true) {
     ArrayRequire(history_capacity > 0 &&
                  history_capacity <= BlasCapabilities::kIntegerLimit);
     const auto h = history_capacity;
     const auto resident = std::min(h, resident_history);
-    auto lapack = LeastSquaresWorkspace<Scalar>(h, h, 1);
+    auto lapack = LeastSquaresWorkspace<Scalar>(h, h, 1, optimal);
     if constexpr (std::same_as<Scalar, double> &&
                   std::same_as<typename ErrorSpace::StorageScalar, double> &&
                   requires { errors.Context(); }) {
@@ -111,16 +111,16 @@ class MixingWorkspacePlan {
                                    MemoryPurpose::kPhase)};
     return {ModuleMemoryPlan<10>::Prepare(requests, false, limit), h, resident};
   }
-  const ModuleMemoryPlan<10>& Memory() const {
+  constexpr const ModuleMemoryPlan<10>& Memory() const {
     return memory_;
   }
-  std::size_t Capacity() const {
+  constexpr std::size_t Capacity() const {
     return capacity_;
   }
-  std::size_t ResidentHistory() const {
+  constexpr std::size_t ResidentHistory() const {
     return resident_;
   }
-  std::size_t Bytes() const {
+  constexpr std::size_t Bytes() const {
     return memory_.Bytes();
   }
   MemoryResult<Buffer<std::byte>> Allocate(Allocator allocator) const {
@@ -128,8 +128,8 @@ class MixingWorkspacePlan {
   }
 
  private:
-  MixingWorkspacePlan(ModuleMemoryPlan<10> memory, std::size_t capacity,
-                      std::size_t resident)
+  constexpr MixingWorkspacePlan(ModuleMemoryPlan<10> memory,
+                                std::size_t capacity, std::size_t resident)
       : memory_(memory), capacity_(capacity), resident_(resident) {}
   ModuleMemoryPlan<10> memory_;
   std::size_t capacity_, resident_;
@@ -313,8 +313,8 @@ static MixingHistory CommitMixingHistory(Workspace& workspace,
                                          F error) {
   const auto [index, next] = AdvanceMixingHistory(workspace, history);
   workspace.CheckError(error);
-  ArrayRequire(std::isfinite(workspace.States().Norm(state)) &&
-                   std::isfinite(workspace.Errors().Norm(error)),
+  ArrayRequire(SolverFiniteNorm(workspace.States(), state) &&
+                   SolverFiniteNorm(workspace.Errors(), error),
                ArrayErrorCode::kNumeric);
   workspace.StoreSnapshot(index, state, error);
   return next;
@@ -488,8 +488,9 @@ static MixingReport FitMixingMatrixInto(Workspace& workspace,
 inline std::size_t MixingWorkers(SolverExecutionPolicy policy,
                                  std::size_t panels) {
   if (panels < 2 || policy.blas.concurrent_calls != BlasSupport::kSupported ||
-      !policy.blas.SupportsThreads(1))
+      !policy.blas.SupportsThreads(1)) {
     return 1;
+  }
   return std::min(panels, as<std::size_t>(SolverThreads(policy)));
 }
 
@@ -526,7 +527,7 @@ static MixingReport FitAugmentedDIISInto(Workspace& workspace,
       // Real DIIS coefficients minimize the Euclidean norm of the
       // interleaved real and imaginary components, including for spinors.
       const auto rows =
-          ArrayMultiply(fit.shape()[0], sizeof(T) / sizeof(double));
+          ArrayMultiply(fit.shape()[0], std::same_as<T, double> ? 1UZ : 2UZ);
       if (rows == 0) {
         return;
       }
@@ -831,7 +832,8 @@ MixingReport DIISInto(Workspace& workspace, MixingHistory history,
               std::span(reinterpret_cast<const double*>(storage.data()),
                         ArrayMultiply(history.size, rows)),
               {history.size, rows});
-          const NDArray<const double, 2> c(coefficients, {1, history.size});
+          const NDArray<const typename S::Scalar, 2> c(coefficients,
+                                                       {1, history.size});
           NDArray<double, 2> y(
               std::span(reinterpret_cast<double*>(dst.data()), rows),
               {1, rows});
@@ -868,7 +870,7 @@ MixingReport DIISInto(Workspace& workspace, MixingHistory history,
     report.fitted_residual = errors.Norm(fitted);
   }
   if (!std::isfinite(report.fitted_residual) ||
-      !std::isfinite(states.Norm(candidate))) {
+      !SolverFiniteNorm(states, candidate)) {
     report.status = SolverStatus::kNonfinite;
     return fallback(report);
   }
@@ -896,7 +898,7 @@ MixingReport KDIISInto(MixingWorkspace<Space, Space>& workspace,
           : space.Column(workspace.ErrorStorage(),
                          workspace.Position(history, history.size - 1));
   space.Axpy(Scalar(options.damping), step, output);
-  report.output_valid = std::isfinite(space.Norm(output));
+  report.output_valid = SolverFiniteNorm(space, output);
   if (!report.output_valid) {
     report.status = SolverStatus::kNonfinite;
   }
@@ -958,13 +960,14 @@ MixingReport AndersonInto(MixingWorkspace<Space, Space>& workspace,
       report.extrapolated = true;
     }
   }
-  if (!std::isfinite(space.Norm(candidate)) ||
+  report.output_valid = SolverFiniteNorm(space, candidate);
+  if (!report.output_valid ||
       (report.extrapolated && !std::isfinite(report.fitted_residual))) {
     form_fallback();
     report.status = SolverStatus::kNonfinite;
     report.extrapolated = false;
+    report.output_valid = SolverFiniteNorm(space, candidate);
   }
-  report.output_valid = std::isfinite(space.Norm(candidate));
   space.Copy(candidate, output);
   return report;
 }
@@ -1286,9 +1289,9 @@ MixingHistory PushEnergyDIISHistoryInto(MixingWorkspace<S, E>& workspace,
   static_assert(std::same_as<typename E::Scalar, double>);
   workspace.Validate(history);
   workspace.CheckError(derivative);
-  ArrayRequire(std::isfinite(energy) &&
-                   std::isfinite(workspace.Errors().Norm(derivative)),
-               ArrayErrorCode::kNumeric);
+  ArrayRequire(
+      std::isfinite(energy) && SolverFiniteNorm(workspace.Errors(), derivative),
+      ArrayErrorCode::kNumeric);
   const auto index =
       (history.first + history.size) % workspace.Plan().Capacity();
   const auto result = PushMixingHistoryInto(workspace, history, state, density);
@@ -1406,7 +1409,7 @@ SimplexReport EnergyDIISInto(MixingWorkspace<S, E>& workspace,
         space.Column(workspace.StateStorage(), workspace.Position(history, i)),
         candidate);
   }
-  ArrayRequire(std::isfinite(space.Norm(candidate)), ArrayErrorCode::kNumeric);
+  ArrayRequire(SolverFiniteNorm(space, candidate), ArrayErrorCode::kNumeric);
   space.Copy(candidate, output);
   return report;
 }

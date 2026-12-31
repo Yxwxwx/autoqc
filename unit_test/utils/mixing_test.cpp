@@ -5,6 +5,7 @@
 #include <cmath>
 #include <complex>
 #include <cstddef>
+#include <limits>
 #include <span>
 
 #include <gtest/gtest.h>
@@ -12,7 +13,11 @@
 #include "utils/allocator.hpp"
 #include "utils/cast.hpp"
 #include "utils/ndarray.hpp"
+#include "utils/parallel.hpp"
+#include "utils/scratch.hpp"
 #include "utils/solver.hpp"
+#include "utils/storage.hpp"
+#include "utils/threading.hpp"
 #if defined(AUTOQC_USE_HDF5)
 #include "utils/mixing_storage.hpp"
 #endif
@@ -36,6 +41,18 @@ TEST(Mixing, TallSpinorHistoryUsesRealCoefficients) {
   auto storage = AllocateSolverBuffer<C>(SystemAllocator(), n);
   const NDArray<C, 1> error(storage.Span(), {n});
   FillInto(error, C{});
+  constexpr auto max = std::numeric_limits<double>::max();
+  error.At({0}) = max;
+  EXPECT_TRUE(SolverFiniteNorm(errors, error));
+  error.At({n - 1}) = C{0, max};
+  EXPECT_FALSE(SolverFiniteNorm(errors, error.AsConst()));
+  error.At({0}) = 0.;
+  error.At({n - 1}) = C{0, std::numeric_limits<double>::quiet_NaN()};
+  EXPECT_FALSE(SolverFiniteNorm(errors, error));
+  EXPECT_FALSE(SolverFiniteNorm(
+      errors, NDArray<const C, 1>(storage.Span(), {n}, {-1}, n - 1)));
+  EXPECT_THROW(SolverFiniteNorm(NDArraySpace<C>(n - 1), error), ArrayError);
+  error.At({n - 1}) = 0.;
   std::array<double, 1> state{1.}, result{};
   const NDArray<double, 1> x(state, {1}), out(result, {1});
   MixingHistory history;
@@ -241,8 +258,10 @@ static void CheckBlockedDIIS() {
         [&](auto& disk) {
           MixingHistory a, b;
           for (std::size_t step = 1; step <= 16; ++step) {
+            const auto error_step = (step + 1) / 2;
             for (std::size_t i = 0; i < n; ++i) {
-              const double x = (i + 1) * step, e = (i + 1) * ((step + 1) / 2);
+              const auto x = as<double>((i + 1) * step);
+              const auto e = as<double>((i + 1) * error_step);
               states[i] = from_parts(std::sin(.0013 * x), std::cos(.0015 * x));
               errors[i] = from_parts(std::cos(.0017 * e), std::sin(.0011 * e));
             }

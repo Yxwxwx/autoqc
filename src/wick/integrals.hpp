@@ -4,22 +4,24 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
-#include <functional>
 #include <span>
 #include <type_traits>
 #include <utility>
 
 #include "ao2mo/fitting.hpp"
 #include "ao2mo/kernels.hpp"
+#include "ao2mo/plan.hpp"
 #include "autoqc/wick_factors.hpp"
+#include "mol/basis.hpp"
 #include "mol/gto.hpp"
+#include "mol/mole.hpp"
 #include "scf/iteration.hpp"
 #include "utils/allocator.hpp"
 #include "utils/cast.hpp"
+#include "utils/combinatorics.hpp"
 #include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
-#include "utils/symmetry.hpp"
 #include "utils/threading.hpp"
 
 namespace autoqc {
@@ -167,6 +169,47 @@ struct WickRealPairLadder {
     });
   }
 
+  constexpr std::size_t Representatives() const {
+    return PairCount(even, PairKind::kSymmetric);
+  }
+  constexpr bool FitsDense(std::size_t columns) const {
+    const auto square = ArrayMultiply(n, n);
+    return Elements(ArrayMultiply(columns, square)) <=
+           ArrayMultiply(square, square) - Representatives();
+  }
+
+  // Consume an owned chemists' s1 block with eightfold symmetry. The s8
+  // representatives precede the two recoupled matrices and trial panels.
+  // Capacity is checked before overwriting any integral.
+  std::span<double> RecoupleInPlace(std::span<double> eri,
+                                    std::size_t columns) const {
+    const auto square = ArrayMultiply(n, n);
+    ArrayRequire(eri.size() == ArrayMultiply(square, square),
+                 ArrayErrorCode::kShape);
+    ArrayRequire(FitsDense(columns), ArrayErrorCode::kWorkspace);
+    // Lower triangles in lexicographic order never overwrite an unread entry.
+    auto pos = 0UZ;
+    for (auto a = 0UZ; a < n; ++a) {
+      for (auto b = 0UZ; b <= a; ++b) {
+        const auto* row = eri.data() + (a * n + b) * square;
+        for (auto c = 0UZ; c <= a; ++c) {
+          const auto last = c == a ? b : c;
+          for (auto d = 0UZ; d <= last; ++d) {
+            eri[pos++] = row[c * n + d];
+          }
+        }
+      }
+    }
+    auto work = eri.subspan(Representatives());
+    Recouple(
+        [&](auto p, auto q) {
+          return eri[PairIndex(std::max(p, q), std::min(p, q),
+                               PairKind::kSymmetric)];
+        },
+        work);
+    return work;
+  }
+
   void Apply(NDArray<const double> in, NDArray<double> out, double alpha,
              double beta, std::span<double> storage) const {
     ArrayRequire(in.Rank() == 4 && in.shape()[0] == n && in.shape()[1] == n &&
@@ -268,12 +311,7 @@ std::pair<std::size_t, bool> WithCorrelatedAOERI(
     const auto factors = fit->Real();
     const WickFactorERI<double>::Inputs inputs{factors.AsDynamic(),
                                                factors.AsDynamic()};
-    const EinsumExecutionPolicy policy{
-        execution.max_threads,
-        execution.mode == ExecutionMode::kSerial      ? EinsumThreading::kSerial
-        : execution.mode == ExecutionMode::kInnerBlas ? EinsumThreading::kGemm
-                                                      : EinsumThreading::kAuto,
-        execution.blas};
+    const auto policy = EinsumPolicyFor(execution);
     BudgetAllocator budget(allocator, byte_limit - values.Bytes());
     const WickFactorERI<double> product(budget.GetAllocator(), inputs,
                                         source.AsDynamic(),

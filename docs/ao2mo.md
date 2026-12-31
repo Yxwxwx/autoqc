@@ -175,6 +175,13 @@ the workspace object. Source/output and third-party BLAS memory are separate.
 This is an incore strategy. It does not restore the full AO s1 tensor or infer
 symmetry between different MO coefficient sets.
 
+Independent row blocks can run on an outer OpenMP team when the backend
+allows concurrent calls. Each worker has its own unpack panel and einsum
+scratch. A barrier separates the two passes over the common half transform.
+Only the last output block uses the tail buffer. Preparation reserves the
+first panel before admitting extra workers, so tight budgets can keep the
+single-panel plan. The block order within each contraction stays fixed.
+
 Each execution rereads source values; no numerical cache is keyed by an address.
 Plan policy is frozen at preparation. Calls allocate no AutoQC memory, overwrite
 the entire output, and reject layout/frame/alias errors before writes. Empty AO

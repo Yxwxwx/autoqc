@@ -8,8 +8,9 @@ native 回退。`BlasGemm` 本身不分配工作区、不改变线程设置；�
 HERK，并用共轭转置补齐另一半。β 为零时不读旧输出。β 非零时，只有原矩阵
 逐元素严格 Hermitian 才能这样做，否则使用通用 GEMM。
 
-`NDArraySpace::Axpy` 对长度至少为 4096、连续、互不重叠且无共轭标记的向量，
-在系数非零且长度满足 ABI 时调用 CBLAS DAXPY/ZAXPY。其他情况和 Native 后端
+`NDArraySpace::Axpy` 在实双精度向量长度至少为 4096 时调用 CBLAS DAXPY，
+复双精度向量长度至少为 128 时调用 ZAXPY。两者都要求系数非零、长度满足 ABI、
+向量连续、互不重叠且无共轭标记。其他情况和 Native 后端
 沿用 `CopyInto`，保留别名检查、步长和复共轭语义。
 
 Clang/GCC 的 x86 OpenBLAS 路径在 GEMM 返回后、CPU/OS 支持 AVX 时清理上半寄存器，

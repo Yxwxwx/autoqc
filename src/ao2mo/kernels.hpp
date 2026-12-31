@@ -21,10 +21,10 @@
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
 #include "utils/cast.hpp"
+#include "utils/combinatorics.hpp"
 #include "utils/einsum.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
-#include "utils/symmetry.hpp"
 #include "utils/threading.hpp"
 
 namespace autoqc {
@@ -641,6 +641,25 @@ class AO2MORealPackedWorkspace {
     const auto& second = second_ ? *second_ : *first_;
     scratch_ = Allocate(
         std::max(first_->WorkspaceElements(), second.WorkspaceElements()));
+    // Preserve the single-panel admission threshold. Independent rows
+    // can share the plans and half transform, but never overwrite scratch.
+    if (execution.AllowsOuter() && execution.max_threads > 1 && rows_ >= 8 &&
+        largest >= 32) {
+      const auto lane = ArraySizeAdd(memory_.counts[4], scratch_.Size());
+      const auto blocks = std::max(padded / rows_, bra / rows_);
+      const auto team = TaskTeamPlan::Prepare(
+          blocks, execution.max_threads,
+          1 + budget_.AvailableBytes() / sizeof(double) / lane, 0, 0);
+      if (team.outer_workers > 1) {
+        auto extra = Buffer<double>::CreateForOverwrite(
+            budget_.GetAllocator(),
+            ArrayMultiply(as<std::size_t>(team.outer_workers - 1), lane));
+        if (extra) {
+          extra_ = std::move(extra).Value();
+          workers_ = team.outer_workers;
+        }
+      }
+    }
   }
   std::size_t Bytes() const {
     return ArraySizeAdd(sizeof(*this), budget_.Stats().live_bytes);
@@ -649,6 +668,15 @@ class AO2MORealPackedWorkspace {
     return shape_;
   }
   void ExecuteInto(const Source& source, NDArray<double, 4> output) {
+    ExecuteWithHalfInto(source, output, [](auto, auto compute) { compute(); });
+  }
+
+  // The callback borrows [AO pair, p, q] for its duration. It must either
+  // invoke compute() or fill the entire half transform from equivalent
+  // integrals and coefficient columns. No numerical cache survives the call.
+  template <class Prepare>
+  void ExecuteWithHalfInto(const Source& source, NDArray<double, 4> output,
+                           Prepare&& prepare) {
     const auto payload = source.Payload();
     ArrayRequire(source.Frames() == frames_, ArrayErrorCode::kLayout);
     ArrayRequire(payload.IsContiguous() && output.IsContiguous() &&
@@ -658,6 +686,7 @@ class AO2MORealPackedWorkspace {
     ArrayCheckOutput(output, payload);
     ArrayCheckScratch(values_.Span(), payload, output);
     ArrayCheckScratch(scratch_.Span(), payload, output);
+    ArrayCheckScratch(extra_.Span(), payload, output);
     ArrayCheckScratch(std::span(this, 1), payload, output);
     if (output.Size() == 0) {
       return;
@@ -670,44 +699,53 @@ class AO2MORealPackedWorkspace {
     const auto pairs = PairCount(k, PairKind::kSymmetric),
                bra = shape_[0] * shape_[1];
     auto half = memory_.Bind(values_.Span(), 5);
-    const auto inputs = [&](std::size_t slot) {
-      // Fixed-rank views own the metadata borrowed during this call.
-      return std::array<NDArray<const double, 2>, 2>{Coefficient(slot),
-                                                     Coefficient(slot + 1)};
+    const auto pass = [&](const auto& plan, std::size_t slot, const double* src,
+                          std::size_t width, std::size_t columns,
+                          std::size_t total, std::span<double> dst,
+                          std::size_t origin) {
+      const auto stride = shape_[slot] * shape_[slot + 1];
+      const auto panel = memory_.Bind(values_.Span(), 4);
+      // Dynamic views borrow the fixed-rank metadata for the entire team.
+      const auto x = Coefficient(slot), y = Coefficient(slot + 1);
+      ForEachWorker(workers_, [&](int id, int team) {
+        auto area = panel, scratch = scratch_.Span();
+        if (id) {
+          const auto lane = panel.size() + scratch.size();
+          auto space =
+              extra_.Span().subspan(as<std::size_t>(id - 1) * lane, lane);
+          area = space.first(panel.size());
+          scratch = space.subspan(panel.size());
+        }
+        const NDArray<const double, 3> block(area, {width, width, rows_});
+        const std::array<EinsumPlan<double>::Input, 3> inputs{
+            block.AsDynamic(), x.AsDynamic(), y.AsDynamic()};
+        for (auto begin = as<std::size_t>(id) * rows_; begin < total;
+             begin += as<std::size_t>(team) * rows_) {
+          const auto count = std::min(rows_, total - begin);
+          Load(src, width, columns, begin, count,
+               area.first(width * width * rows_));
+          // The half transform has padded rows. Only the unique final output
+          // tail needs staging, so the workers share that slot.
+          const bool tail = slot != 0 && count != rows_;
+          const NDArray<double, 3> dest(
+              tail ? memory_.Bind(values_.Span(), 6) : dst,
+              {rows_, shape_[slot], shape_[slot + 1]},
+              {as<std::ptrdiff_t>(stride), as<std::ptrdiff_t>(shape_[slot + 1]),
+               1},
+              tail ? 0 : origin + begin * stride);
+          plan.Execute(inputs, dest.AsDynamic(), scratch);
+          if (tail) {
+            std::copy_n(dest.data(), count * stride,
+                        dst.data() + origin + begin * stride);
+          }
+        }
+      });
     };
-    const auto execute = [&](const auto& plan, std::size_t slot,
-                             std::span<double> target, std::size_t origin) {
-      const auto width = frames_[slot].dimension;
-      const NDArray<const double, 3> panel(memory_.Bind(values_.Span(), 4),
-                                           {width, width, rows_});
-      const auto c = inputs(slot);
-      const std::array<EinsumPlan<double>::Input, 3> bound{
-          panel.AsDynamic(), c[0].AsDynamic(), c[1].AsDynamic()};
-      const NDArray<double, 3> destination(
-          target, {rows_, shape_[slot], shape_[slot + 1]},
-          {as<std::ptrdiff_t>(shape_[slot] * shape_[slot + 1]),
-           as<std::ptrdiff_t>(shape_[slot + 1]), 1},
-          origin);
-      plan.Execute(bound, destination.AsDynamic(), scratch_.Span());
-    };
-    for (std::size_t begin = 0; begin < pairs; begin += rows_) {
-      Load(payload.data(), n, pairs, begin, std::min(rows_, pairs - begin));
-      execute(*first_, 0, half, begin * bra);
-    }
-    const auto& second = second_ ? *second_ : *first_;
-    const auto stride = shape_[2] * shape_[3];
-    for (std::size_t begin = 0; begin < bra; begin += rows_) {
-      const auto count = std::min(rows_, bra - begin);
-      Load(half.data(), k, bra, begin, count);
-      if (count == rows_) {
-        execute(second, 2, output.Storage(), output.Origin() + begin * stride);
-      } else {
-        const auto tail = memory_.Bind(values_.Span(), 6);
-        execute(second, 2, tail, 0);
-        std::copy_n(tail.data(), count * stride,
-                    output.data() + begin * stride);
-      }
-    }
+    prepare(NDArray<double, 3>(half, {pairs, shape_[0], shape_[1]}), [&] {
+      pass(*first_, 0, payload.data(), n, pairs, pairs, half, 0);
+    });
+    pass(second_ ? *second_ : *first_, 2, half.data(), k, bra, bra,
+         output.Storage(), output.Origin());
   }
 
  private:
@@ -729,8 +767,8 @@ class AO2MORealPackedWorkspace {
             {frames_[slot].dimension, shape_[slot]}};
   }
   void Load(const double* source, std::size_t n, std::size_t columns,
-            std::size_t begin, std::size_t count) {
-    auto panel = memory_.Bind(values_.Span(), 4).first(n * n * rows_);
+            std::size_t begin, std::size_t count,
+            std::span<double> panel) const {
     if (count != rows_) {
       std::fill(panel.begin(), panel.end(), 0.);
     }
@@ -753,7 +791,8 @@ class AO2MORealPackedWorkspace {
   TensorMemoryPlan<double, 7> memory_;
   Buffer<double> values_;
   std::optional<EinsumPlan<double>> first_, second_;
-  Buffer<double> scratch_;
+  int workers_ = 1;
+  Buffer<double> scratch_, extra_;
 };
 
 // Two single-index contractions: H[row,k,l] -> G[row,r,s]. The reader supplies

@@ -17,6 +17,19 @@
 
 namespace autoqc {
 
+enum class MCSCFActiveBackend : std::uint8_t { kSTP, kFCI, kDMRG, kCASSCF };
+enum class MCSCFCIBasis : std::uint8_t { kSU2, kSz, kSpinor };
+enum class MCSCFStatus : std::uint8_t {
+  kConverged,
+  kIterationLimit,
+  kStepRejected
+};
+
+struct MCSCFWMKReport {
+  std::size_t microsteps = 0, solves = 0, updates = 0, actions = 0;
+  double reduction = 0.;
+};
+
 struct MCSCFRoot {
   std::uint16_t irrep;
   std::size_t index;

@@ -280,6 +280,7 @@ struct ArrayEinsumStaticResource {
 template <class T, std::size_t n_inputs = 0, std::size_t n_axes = 0>
 class EinsumPlan {
   static_assert(n_inputs <= 12);
+  using Origin = std::conditional_t<n_inputs == 0, Allocator, std::nullptr_t>;
   using Resource =
       std::conditional_t<n_inputs == 0, PmrResource, ArrayEinsumStaticResource>;
   template <class U, std::size_t capacity = n_axes>
@@ -315,14 +316,13 @@ class EinsumPlan {
   }
   // Frozen numeric recipes can vary in arity without instantiating one C++
   // path type per term. Missing steps never request a new path search.
-  EinsumPlan(Allocator allocator, std::span<const std::span<const int>> labels,
+  EinsumPlan(Origin allocator, std::span<const std::span<const int>> labels,
              std::span<const int> output,
              std::span<const std::pair<std::size_t, std::size_t>> order,
              std::span<const Input> inputs,
              std::size_t workspace_limit = kMaxAllocation,
              EinsumExecutionPolicy execution = {},
              std::optional<std::span<const std::ptrdiff_t>> output_strides = {})
-    requires(n_inputs == 0)
       : EinsumPlan(allocator, inputs, execution) {
     ArrayRequire(inputs.size() <= std::numeric_limits<std::size_t>::digits,
                  ArrayErrorCode::kOverflow);
@@ -508,7 +508,7 @@ class EinsumPlan {
     const auto backend = ValidateExecution(inputs, output, workspace, alpha);
     const auto& root = nodes_[root_];
     bool keep_root = root_ >= inputs_ && output.Size() && alpha != T{} &&
-                     !std::ranges::equal(output.strides(), output_strides_);
+                     !InStorageOrder(output.strides());
     // The root may reuse scratch from earlier nodes during a single execution.
     for (std::size_t i = inputs_; keep_root && i < root_; ++i) {
       const auto& node = nodes_[i];
@@ -567,8 +567,7 @@ class EinsumPlan {
       CopyInto(output, output, T{}, beta);
       return;
     }
-    const bool direct = root_ >= inputs_ &&
-                        std::ranges::equal(output.strides(), output_strides_);
+    const bool direct = root_ >= inputs_ && InStorageOrder(output.strides());
     const auto workspace_at = [&](std::size_t offset) {
       return offset ? workspace.data() + offset : workspace.data();
     };
@@ -615,6 +614,20 @@ class EinsumPlan {
           const T* pa = a + Offset(node, 0, node.batch_end, batch, false);
           const T* pb = b + Offset(node, 0, node.batch_end, batch, true);
           auto la = node.la, lb = node.lb;
+          if (node.reduce_slices) {
+            const auto& axis = node.axes[node.n_end];
+            const auto width = node.k / axis.extent;
+            for (auto i = 0UZ; i < axis.extent; ++i) {
+              const auto shift = as<std::ptrdiff_t>(i);
+              if (!gemm(BlasOperation::kNone, lb.operation, node.m, node.n,
+                        width, scale, pa + shift * axis.a, width,
+                        pb + shift * axis.b, lb.leading, i ? T{1} : accumulate,
+                        result + batch * node.m * node.n, node.n)) {
+                return false;
+              }
+            }
+            return true;
+          }
           const bool same = node.shared_pack && pa == pb;
           if (!la.leading) {
             Pack(node, pa, scratch, false, nodes_[node.a].conjugated,
@@ -650,7 +663,7 @@ class EinsumPlan {
             BlasThreadScope serial_blas(backend.local_thread_override ? 1 : 0);
             T* scratch =
                 workspace_at(capacity_ + as<std::size_t>(omp_get_thread_num()) *
-                                             node.packing);
+                                             node.Packing());
 #pragma omp for schedule(static)
             for (std::size_t batch = 0; batch < node.batches; ++batch) {
               ok &= run_batch(batch, scratch, 1);
@@ -705,7 +718,7 @@ class EinsumPlan {
                              : execution_.max_threads);
   }
 
-  EinsumPlan(Allocator allocator, std::span<const Input> inputs,
+  EinsumPlan(Origin allocator, std::span<const Input> inputs,
              EinsumExecutionPolicy execution)
       : EinsumPlan(allocator, execution) {
     Init(inputs.size());
@@ -718,7 +731,6 @@ class EinsumPlan {
       node.conjugated = inputs[i].IsConjugated();
     }
   }
-  template <class Origin>
   constexpr EinsumPlan(Origin origin, EinsumExecutionPolicy execution)
       : resource_(origin),
         nodes_(&resource_),
@@ -736,12 +748,23 @@ class EinsumPlan {
       bound_output_strides_.assign(strides->begin(), strides->end());
     }
   }
+  // A length-one axis has just one address. SliceAxis may give it
+  // stride zero, while the computed root carries a dense stride.
+  constexpr bool InStorageOrder(std::span<const std::ptrdiff_t> strides) const {
+    for (auto i = 0UZ; i < output_.size(); ++i) {
+      if (output_shape_[i] > 1 && strides[i] != output_strides_[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
   constexpr bool CanWriteOutput(std::size_t root) const {
     if (!output_bound_ || root == kNone || root < inputs_) {
       return false;
     }
     for (std::size_t axis = 0; axis < output_.size(); ++axis) {
-      if (Stride(nodes_[root], output_[axis]) != bound_output_strides_[axis]) {
+      if (output_shape_[axis] > 1 &&
+          Stride(nodes_[root], output_[axis]) != bound_output_strides_[axis]) {
         return false;
       }
     }
@@ -799,6 +822,11 @@ class EinsumPlan {
     MatrixLayout la{}, lb{};
     std::size_t packing = 0;
     EinsumSchedule schedule{};
+    // Response kernels still use the full packed reduction domain.
+    bool reduce_slices = false;
+    constexpr std::size_t Packing() const {
+      return reduce_slices ? 0 : packing;
+    }
     bool shared_pack = false;
     bool conjugated = false;
   };
@@ -998,7 +1026,7 @@ class EinsumPlan {
     const auto mode = execution_.threading;
     const auto backend = BackendCapabilities();
     const long double work = 2.L * node.m * node.n * node.k;
-    const long double pack = 4.L * node.packing;
+    const long double pack = 4.L * node.Packing();
     bool supported = backend.SupportsThreads(1);
     long double cost = supported ? node.batches * (work + pack)
                                  : std::numeric_limits<long double>::infinity();
@@ -1011,7 +1039,7 @@ class EinsumPlan {
             return;
           }
           if (kind == EinsumThreading::kBatch &&
-              node.packing > available / threads) {
+              node.Packing() > available / threads) {
             return;
           }
           if (predicted < cost || (mode == kind && threads > best.threads)) {
@@ -1348,7 +1376,7 @@ class EinsumPlan {
       const auto copies = node.schedule.threading == EinsumThreading::kBatch
                               ? node.schedule.threads
                               : 1;
-      packing_ = std::max(packing_, ArrayMultiply(node.packing, copies));
+      packing_ = std::max(packing_, ArrayMultiply(node.Packing(), copies));
     }
     ArrayRequire(WorkspaceBytes() <= workspace_limit,
                  ArrayErrorCode::kWorkspace);
@@ -1414,7 +1442,8 @@ class EinsumPlan {
         std::size_t stride = 1;
         bool dense = true;
         for (auto axis = output.size(); axis-- > 0;) {
-          dense &= bound_output_strides_[axis] == as<std::ptrdiff_t>(stride);
+          dense &= output_shape_[axis] <= 1 ||
+                   bound_output_strides_[axis] == as<std::ptrdiff_t>(stride);
           stride *= output_shape_[axis];
         }
         if (dense &&
@@ -1494,6 +1523,32 @@ class EinsumPlan {
         std::swap(first, last);
       }
     }
+    // Leading free axes of A have zero stride in B. Splitting them off as
+    // batches exposes a direct GEMM for layouts such as ikpq,kj->ipqj.
+    if (!node.la.leading && node.lb.leading && node.m && node.n && node.k &&
+        node.batches) {
+      const auto begin = node.batch_end, rows = node.m;
+      // Keep thin suffixes packed when a batch cannot amortize a GEMM call.
+      constexpr auto min_panel = 32768UZ / sizeof(T);
+      const auto min_rows = std::max(node.n, 1 + (min_panel - 1) / node.k);
+      for (auto cut = begin + 1; cut < node.m_end; ++cut) {
+        const auto suffix = Count(node, cut, node.m_end);
+        if (suffix < min_rows) {
+          break;
+        }
+        node.batch_end = cut;
+        node.m = suffix;
+        const auto left = Layout(node, false, nodes_[node.a].conjugated);
+        if (left.leading &&
+            left.leading <= as<std::size_t>(std::numeric_limits<int>::max())) {
+          node.la = left;
+          node.batches = ArrayMultiply(node.batches, rows / suffix);
+          break;
+        }
+        node.batch_end = begin;
+        node.m = rows;
+      }
+    }
     for (auto leading : {node.la.leading, node.lb.leading}) {
       ArrayRequire(leading <= as<std::size_t>(std::numeric_limits<int>::max()),
                    ArrayErrorCode::kOverflow);
@@ -1510,12 +1565,25 @@ class EinsumPlan {
         const auto& y = node.axes[node.m_end + i - node.batch_end];
         node.shared_pack &= x.extent == y.extent && x.a == y.b;
       }
-      for (auto i = node.n_end; i < node.axes.size(); ++i)
+      for (auto i = node.n_end; i < node.axes.size(); ++i) {
         node.shared_pack &= node.axes[i].a == node.axes[i].b;
+      }
     }
     const auto pack_b = node.lb.leading ? 0 : ArrayMultiply(node.n, node.k);
     node.packing = ArraySizeAdd(pack_a, pack_b);
-    packing_ = std::max(packing_, node.packing);
+    // ikpq,ipqj->kj: consume contiguous k-by-pq strips without a copy.
+    if (pack_a && !pack_b && node.n && node.axes.size() > node.n_end + 1 &&
+        !nodes_[node.a].conjugated) {
+      const auto chunks = node.axes[node.n_end].extent;
+      const auto width = node.k / chunks;
+      node.reduce_slices =
+          chunks > 1 && width >= node.n &&
+          pack_a / chunks >= 32768 / sizeof(T) &&
+          Fold(node, node.batch_end, node.m_end, false) ==
+              as<std::ptrdiff_t>(width) &&
+          Fold(node, node.n_end + 1, node.axes.size(), false) == 1;
+    }
+    packing_ = std::max(packing_, node.Packing());
     operations_ += 2.L * node.batches * node.m * node.n * node.k;
     active[i] = index;
     active.erase(active.begin() + j);

@@ -12,10 +12,8 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <exception>
 #include <limits>
-#include <memory>
 #include <new>
 #include <optional>
 #include <span>
@@ -33,9 +31,19 @@
 #endif
 #if defined(AUTOQC_USE_MPI)
 #include <mpi.h>
+
+#include <memory>
 #endif
 
 namespace autoqc {
+
+// Prefix of a balanced block decomposition. The first remainder ranks
+// receive one extra element. Multiplication cannot exceed count.
+constexpr std::size_t PartitionOffset(std::size_t count, std::size_t ranks,
+                                      std::size_t boundary) {
+  ArrayRequire(ranks && boundary <= ranks, ArrayErrorCode::kBounds);
+  return count / ranks * boundary + std::min(boundary, count % ranks);
+}
 
 struct RuntimeCapabilities {
   bool mpi = false;
@@ -54,6 +62,23 @@ struct MpiTopology {
   int max_ranks_per_node = 1;
   int node_threads = 0;
   std::size_t node_memory_bytes = 0;
+
+  struct Limits {
+    int threads;
+    std::size_t memory_bytes;
+  };
+  constexpr Limits PerRank(int local_ranks) const {
+    ArrayRequire(local_ranks > 0 && local_ranks <= max_ranks_per_node &&
+                     node_threads >= 0 && node_memory_bytes <= kMaxAllocation &&
+                     (max_ranks_per_node == 1 ||
+                      (node_threads >= local_ranks &&
+                       node_memory_bytes >= as<std::size_t>(local_ranks))),
+                 ArrayErrorCode::kTopology);
+    return {node_threads ? node_threads / local_ranks
+                         : std::numeric_limits<int>::max(),
+            node_memory_bytes ? node_memory_bytes / as<std::size_t>(local_ranks)
+                              : kMaxAllocation};
+  }
 };
 struct RuntimeOptions {
   bool use_mpi = false;
@@ -317,7 +342,11 @@ class ExecutionContext {
     MPI_Comm node = MPI_COMM_NULL, leaders = MPI_COMM_NULL;
 #endif
   };
-  enum class PreparedPanelTransport { kFlat, kNodeSum, kNodeReduce };
+  enum class PreparedPanelTransport : std::uint8_t {
+    kFlat,
+    kNodeSum,
+    kNodeReduce
+  };
   struct SparsePanelSupport {
     std::size_t used = 0, limit = 0;
   };
@@ -351,7 +380,8 @@ class ExecutionContext {
     kMaxSpan,
     kReduceNodeGroupedPreparedPanels,
     kGatherOwnedPreparedPanels,
-    kPublishArrayLocalWrites
+    kPublishArrayLocalWrites,
+    kMinCount
   };
 
  public:
@@ -589,6 +619,19 @@ class ExecutionContext {
       Equal(std::span(dims).first(count));
     }
   }
+  // Allocation stays on the caller. Only first touch uses the local team.
+  template <AllocatorElement T,
+            BufferInitialization init = BufferInitialization::kValue>
+  [[nodiscard]] Buffer<T> AllocateBuffer(Allocator allocator,
+                                         std::size_t count) const {
+    CheckThread();
+    auto memory = Buffer<T>::template CreateParallel<init>(
+        allocator, count, ThreadingFor(policy_).outer_threads);
+    if (!memory) {
+      throw std::bad_alloc();
+    }
+    return std::move(memory).Value();
+  }
   // Local; callbacks may use scratch but cannot enter this context recursively.
   // A worker failure can leave partial output; it never crosses an OMP block.
   template <class F>
@@ -819,14 +862,17 @@ class ExecutionContext {
 
   // Produce the next panel after consuming the previous completed result.
   // Each element starts on one rank at its final position in values.
+  // With repeated rows, values ends at the last logical element. All rows
+  // use the same [first,first+count) coverage and may have trailing padding.
   // Across nodes, each shared-memory group must be contiguous. No
   // producer has run when this returns false.
   template <MpiArrayScalar T, class Produce>
   bool TryGatherOwnedPreparedPanels(std::span<std::uint64_t> ownership,
-                                    std::span<int> layout,
-                                    Produce&& produce) const {
+                                    std::span<int> layout, Produce&& produce,
+                                    std::size_t rows = 1,
+                                    std::size_t stride = 0) const {
     Enter(Protocol::kGatherOwnedPreparedPanels,
-          {ArrayMpiTypeTag<T>(), policy_.transfer_bytes});
+          {ArrayMpiTypeTag<T>(), policy_.transfer_bytes, rows, stride});
 #if defined(AUTOQC_USE_MPI)
     if (size_ <= 1) {
       return false;
@@ -891,15 +937,21 @@ class ExecutionContext {
       const bool leader = groups.leaders != MPI_COMM_NULL;
       const auto type = ArrayMpiType<T>();
       const auto chunk = policy_.transfer_bytes / sizeof(T);
+      const auto step = flat && ranks > 1 ? chunk / ranks : 0UZ;
       for (;;) {
         std::optional<OwnerPreparedPanel<T>> panel;
+        auto width = 0UZ;
         const auto error = LocalValidationError([&] {
           panel = produce();
           if (panel) {
             const auto [values, first, count] = *panel;
-            ArrayRequire(
-                first <= values.size() && count <= values.size() - first,
-                ArrayErrorCode::kShape);
+            ArrayRequire(rows > 0, ArrayErrorCode::kShape);
+            const auto prefix = ArrayMultiply(rows - 1, stride);
+            ArrayRequire(prefix <= values.size(), ArrayErrorCode::kShape);
+            width = values.size() - prefix;
+            ArrayRequire((rows == 1 || (stride && width <= stride)) &&
+                             first <= width && count <= width - first,
+                         ArrayErrorCode::kShape);
             ArrayRequire(chunk != 0, ArrayErrorCode::kWorkspace);
             (void)ArrayMultiply(values.size(), sizeof(T));
             check_distinct(ownership, values);
@@ -928,23 +980,23 @@ class ExecutionContext {
         if (!panel) {
           return;
         }
-        ArrayRequire(end == panel->values.size(), ArrayErrorCode::kShape);
+        ArrayRequire(end == width, ArrayErrorCode::kShape);
         const auto start = std::chrono::steady_clock::now();
         const auto boundary = [&](std::size_t rank) {
           return rank == ranks ? end : as<std::size_t>(metadata(rank)[2]);
         };
         // For a flat group send one stripe from every owner in each
         // round, instead of repeatedly broadcasting a single contiguous chunk.
-        if (flat && chunk >= ranks &&
-            end <= as<std::size_t>(std::numeric_limits<int>::max())) {
-          const auto step = chunk / ranks;
+        if (step && end <= as<std::size_t>(std::numeric_limits<int>::max())) {
           auto largest = 0UZ;
           for (auto r = 0UZ; r < ranks; ++r) {
             largest = std::max(largest, boundary(r + 1) - boundary(r));
           }
+          const auto stripes = largest ? 1 + (largest - 1) / step : 0UZ;
           TransferChunks(
-              largest, step, true,
-              [&](auto first, int, auto slot, MPI_Request* request) {
+              ArrayMultiply(rows, stripes), 1, true,
+              [&](auto stripe, int, auto slot, MPI_Request* request) {
+                const auto first = (stripe % stripes) * step;
                 const auto counts = layout.subspan(2 * slot * ranks, ranks);
                 const auto offsets =
                     layout.subspan((2 * slot + 1) * ranks, ranks);
@@ -954,7 +1006,7 @@ class ExecutionContext {
                   offsets[r] = as<int>(pos);
                   counts[r] = ArrayMpiCount(boundary(r + 1) - pos, step);
                 }
-                auto* data = panel->values.data();
+                auto* data = panel->values.data() + (stripe / stripes) * stride;
                 return request ? MPI_Iallgatherv(MPI_IN_PLACE, 0, type, data,
                                                  counts.data(), offsets.data(),
                                                  type, groups.leaders, request)
@@ -971,62 +1023,64 @@ class ExecutionContext {
         const auto nonleader_begin = boundary(node_first + 1);
         const auto nonleader_end = boundary(node_first + local_ranks);
         std::array<MPI_Request, Panel::kQueuedSlices> requests;
-        for (auto first = 0UZ; first < end;) {
-          const auto batch = first;
-          auto queued = 0UZ;
-          while (first < end && queued < requests.size()) {
-            const auto counts = layout.subspan(2 * queued * ranks, ranks);
-            const auto offsets =
-                layout.subspan((2 * queued + 1) * ranks, ranks);
-            const auto length =
-                as<std::size_t>(ArrayMpiCount(end - first, chunk));
-            const auto place = [&](std::size_t slot, std::size_t begin,
-                                   std::size_t last) {
-              begin = std::clamp(begin, first, first + length);
-              last = std::clamp(last, first, first + length);
-              counts[slot] = static_cast<int>(last - begin);
-              offsets[slot] = static_cast<int>(begin - first);
-            };
-            auto* const slice = panel->values.data() + first;
-            if (std::max(first, nonleader_begin) <
-                std::min(first + length, nonleader_end)) {
-              for (auto rank = 0UZ; rank < local_ranks; ++rank) {
-                place(rank, boundary(node_first + rank),
-                      boundary(node_first + rank + 1));
+        for (auto row = 0UZ; row < rows; ++row) {
+          auto* data = panel->values.data() + row * stride;
+          for (auto first = 0UZ; first < end;) {
+            const auto batch = first;
+            auto queued = 0UZ;
+            while (first < end && queued < requests.size()) {
+              const auto counts = layout.subspan(2 * queued * ranks, ranks);
+              const auto offsets =
+                  layout.subspan((2 * queued + 1) * ranks, ranks);
+              const auto length =
+                  as<std::size_t>(ArrayMpiCount(end - first, chunk));
+              const auto place = [&](std::size_t slot, std::size_t begin,
+                                     std::size_t last) {
+                begin = std::clamp(begin, first, first + length);
+                last = std::clamp(last, first, first + length);
+                counts[slot] = static_cast<int>(last - begin);
+                offsets[slot] = static_cast<int>(begin - first);
+              };
+              auto* const slice = data + first;
+              if (std::max(first, nonleader_begin) <
+                  std::min(first + length, nonleader_end)) {
+                for (auto rank = 0UZ; rank < local_ranks; ++rank) {
+                  place(rank, boundary(node_first + rank),
+                        boundary(node_first + rank + 1));
+                }
+                const auto own = as<std::size_t>(node_rank_);
+                Call(MPI_Gatherv(leader ? MPI_IN_PLACE : slice + offsets[own],
+                                 counts[own], type, leader ? slice : nullptr,
+                                 counts.data(), offsets.data(), type, 0,
+                                 groups.node));
               }
-              const auto own = as<std::size_t>(node_rank_);
-              Call(MPI_Gatherv(leader ? MPI_IN_PLACE : slice + offsets[own],
-                               counts[own], type, leader ? slice : nullptr,
-                               counts.data(), offsets.data(), type, 0,
-                               groups.node));
+              if (leader) {
+                auto node_begin = 0UZ;
+                for (auto node = 0UZ; node < nodes; ++node) {
+                  const auto node_end = as<std::size_t>(node_ends[node]);
+                  place(node, boundary(node_begin), boundary(node_end));
+                  node_begin = node_end;
+                }
+                Call(MPI_Iallgatherv(MPI_IN_PLACE, 0, type, slice,
+                                     counts.data(), offsets.data(), type,
+                                     groups.leaders, &requests[queued]));
+              }
+              ++queued;
+              first += length;
             }
             if (leader) {
-              auto node_begin = 0UZ;
-              for (auto node = 0UZ; node < nodes; ++node) {
-                const auto node_end = as<std::size_t>(node_ends[node]);
-                place(node, boundary(node_begin), boundary(node_end));
-                node_begin = node_end;
+              Call(MPI_Waitall(static_cast<int>(queued), requests.data(),
+                               MPI_STATUSES_IGNORE));
+            }
+            if (local_ranks > 1) {
+              for (auto at = batch; at < first;) {
+                const int length = ArrayMpiCount(first - at, chunk);
+                Call(MPI_Bcast(data + at, length, type, 0, groups.node));
+                at += as<std::size_t>(length);
               }
-              Call(MPI_Iallgatherv(MPI_IN_PLACE, 0, type, slice, counts.data(),
-                                   offsets.data(), type, groups.leaders,
-                                   &requests[queued]));
             }
-            ++queued;
-            first += length;
+            stats_.messages += queued;
           }
-          if (leader) {
-            Call(MPI_Waitall(static_cast<int>(queued), requests.data(),
-                             MPI_STATUSES_IGNORE));
-          }
-          if (local_ranks > 1) {
-            for (auto at = batch; at < first;) {
-              const int length = ArrayMpiCount(first - at, chunk);
-              Call(MPI_Bcast(panel->values.data() + at, length, type, 0,
-                             groups.node));
-              at += as<std::size_t>(length);
-            }
-          }
-          stats_.messages += queued;
         }
         stats_.communication_seconds +=
             std::chrono::duration<double>(std::chrono::steady_clock::now() -
@@ -1112,7 +1166,7 @@ class ExecutionContext {
     }
 #endif
     // OR preserves the complementary halves of a unique label.
-    const auto tag = (std::uint64_t{label} << 32) | std::uint32_t(~label);
+    const auto tag = (std::uint64_t{label} << 32) | ~label;
     ValidatePhase([&] {
       ArrayRequire(workspace.size() == owners.size(), ArrayErrorCode::kShape);
       ArrayRequire(policy_.transfer_bytes >= sizeof(std::uint64_t),
@@ -1148,7 +1202,8 @@ class ExecutionContext {
     bool can_omit = false;
     for (std::size_t i = 0; i < workspace.size(); ++i) {
       const auto bits = workspace[i];
-      const bool unique = std::uint32_t(bits >> 32) == std::uint32_t(~bits);
+      const bool unique =
+          as<std::uint32_t>(bits >> 32) == as<std::uint32_t>(~bits);
       owners[i] = bits == tag       ? PanelOwnership::kNode
                   : !bits || unique ? PanelOwnership::kNone
                                     : PanelOwnership::kShared;
@@ -1190,7 +1245,7 @@ class ExecutionContext {
       auto used = 0UZ;
       while (used < words.size() && next < pages.size()) {
         for (auto bit = 0UZ; bit < 64 && next < pages.size(); ++bit) {
-          words[used] |= std::uint64_t(pages[next++] == PanelScope::kShared)
+          words[used] |= as<std::uint64_t>(pages[next++] == PanelScope::kShared)
                          << bit;
         }
         ++used;
@@ -1219,7 +1274,7 @@ class ExecutionContext {
         policy_.transfer_bytes < sizeof(T) ||
         capacity > std::min(kMaxAllocation,
                             std::size_t{std::numeric_limits<MPI_Aint>::max()}) /
-                       (std::size_t(size_) + 1) / sizeof(T)) {
+                       (as<std::size_t>(size_) + 1) / sizeof(T)) {
       return false;
     }
     const auto bytes = capacity * sizeof(T);
@@ -1233,18 +1288,20 @@ class ExecutionContext {
     MPI_Win window = MPI_WIN_NULL;
     void* address = nullptr;
     Call(MPI_Win_allocate_shared(as<MPI_Aint>(local_bytes), sizeof(T),
-                                 MPI_INFO_NULL, communicator_, &address,
-                                 &window));
+                                 MPI_INFO_NULL, communicator_,
+                                 static_cast<void*>(&address), &window));
     const int* model = nullptr;
     int available = 0;
-    Call(MPI_Win_get_attr(window, MPI_WIN_MODEL, &model, &available));
+    Call(MPI_Win_get_attr(window, MPI_WIN_MODEL, static_cast<void*>(&model),
+                          &available));
     bool compatible = available && *model == MPI_WIN_UNIFIED;
     auto peer = peers.Value().Span();
     for (int r = 0; compatible && r < size_; ++r) {
       MPI_Aint extent = 0;
       int displacement = 0;
       void* base = nullptr;
-      Call(MPI_Win_shared_query(window, r, &extent, &displacement, &base));
+      Call(MPI_Win_shared_query(window, r, &extent, &displacement,
+                                static_cast<void*>(&base)));
       compatible = base &&
                    reinterpret_cast<std::uintptr_t>(base) % alignof(T) == 0 &&
                    extent >= as<MPI_Aint>(r == 0 ? 2 * bytes : bytes);
@@ -1255,17 +1312,20 @@ class ExecutionContext {
       return false;
     }
     auto* const local = static_cast<T*>(address);
-    auto* const total = peer[0] + capacity;
     std::uninitialized_default_construct_n(local, local_bytes / sizeof(T));
     Call(MPI_Win_lock_all(0, window));
     const auto close = [&] {
       Call(MPI_Win_unlock_all(window));
       Call(MPI_Win_free(&window));
     };
-    const std::span<T> staging(local, capacity);
     std::span<const T> previous;
     try {
       for (;;) {
+        // Sum in place over rank zero's contribution. Its other half keeps
+        // the previous result live until every producer has finished reading.
+        auto* const total =
+            previous.data() == peer[0] ? peer[0] + capacity : peer[0];
+        const std::span<T> staging(rank_ == 0 ? total : local, capacity);
         std::optional<std::size_t> count;
         std::size_t width = 1;
         const auto error = LocalValidationError([&] {
@@ -1297,7 +1357,6 @@ class ExecutionContext {
         const auto row_count = *count / width;
         const auto first = (row_count * rank_ / size_) * width;
         const auto last = (row_count * (rank_ + 1) / size_) * width;
-        std::memcpy(total + first, peer[0] + first, (last - first) * sizeof(T));
         for (int r = 1; r < size_; ++r) {
           for (auto i = first; i < last; ++i) {
             total[i] += peer[r][i];
@@ -1378,6 +1437,14 @@ class ExecutionContext {
     const auto maximum = Enter(Protocol::kMaxCount, {}, value);
     ArrayRequire(maximum <= kMaxAllocation, ArrayErrorCode::kOverflow);
     return as<std::size_t>(maximum);
+  }
+  std::size_t MinCount(std::size_t value) const {
+    // Reverse valid counts so an invalid one still wins the collective.
+    const auto reversed =
+        Enter(Protocol::kMinCount, {},
+              value <= kMaxAllocation ? kMaxAllocation - value : value);
+    ArrayRequire(reversed <= kMaxAllocation, ArrayErrorCode::kOverflow);
+    return kMaxAllocation - as<std::size_t>(reversed);
   }
   void Close() {
     ArrayRequire(!validating_ && (!runtime_ || !runtime_->validating_),
@@ -1832,12 +1899,10 @@ class ExecutionContext {
     }
   }
   void ValidatePolicy() {
-    ArrayRequire(
-        topology_.max_ranks_per_node > 0 && topology_.node_threads >= 0 &&
-            topology_.node_memory_bytes <= kMaxAllocation &&
-            (topology_.max_ranks_per_node == 1 ||
-             (topology_.node_threads > 0 && topology_.node_memory_bytes > 0)),
-        ArrayErrorCode::kTopology);
+    // Local and split contexts inherit their parent's tighter ceiling.
+    const auto limits = topology_.PerRank(node_size_);
+    thread_limit_ = std::min(thread_limit_, limits.threads);
+    memory_limit_ = std::min(memory_limit_, limits.memory_bytes);
     ArrayRequire(policy_.max_threads <= thread_limit_,
                  ArrayErrorCode::kTopology);
     ArrayRequire(policy_.mode <= ExecutionMode::kInnerBlas &&
@@ -2238,14 +2303,6 @@ class ExecutionContext {
     } else {
       Coordinate(error);
     }
-    if (topology_.node_threads > 0) {
-      thread_limit_ =
-          std::min(thread_limit_, topology_.node_threads / node_size_);
-    }
-    if (topology_.node_memory_bytes > 0) {
-      memory_limit_ = std::min(memory_limit_, topology_.node_memory_bytes /
-                                                  as<std::size_t>(node_size_));
-    }
   }
   // Keep the configured per-message bound. Each in-flight slice must
   // retain disjoint payload and any MPI count/displacement arrays.
@@ -2318,8 +2375,12 @@ class MpiPanelExchange {
   MpiPanelExchange& operator=(const MpiPanelExchange&) = delete;
   ~MpiPanelExchange() {
     if (comm_ != MPI_COMM_NULL) {
-      context_.CheckThread();
-      context_.CheckTransport(MPI_Comm_free(&comm_));
+      try {
+        context_.CheckThread();
+        context_.CheckTransport(MPI_Comm_free(&comm_));
+      } catch (...) {
+        context_.Abort();
+      }
     }
   }
 

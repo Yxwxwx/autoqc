@@ -1,32 +1,43 @@
 // Spin-free hybrid MPS-NEVPT2 on an accepted water DMRG-SCF reference.
 #include <array>
+#include <complex>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
+#include <string>
 
+#include "ci/dmrg.hpp"
 #include "ic/dmrg_reference.hpp"
+#include "ic/spaces.hpp"
+#include "mcscf/mcscf.hpp"
+#include "mcscf/orbital.hpp"
+#include "mcscf/states.hpp"
+#include "mol/gto_types.hpp"
 #include "mol/mole_builder.hpp"
+#include "nevpt2/mps_response.hpp"
 #include "nevpt2/nevpt2.hpp"
+#include "nevpt2/plan.hpp"
 #include "scf/rhf.hpp"
 #include "utils/msg.hpp"
 #include "utils/parallel.hpp"
 
-int main() {
-  using namespace autoqc;
-
+namespace autoqc {
+static void RunMPSNevpt2Example() {
   Runtime runtime(
       RuntimeOptions{.use_mpi = std::getenv("AUTOQC_DMRG_MPI") != nullptr,
                      .topology = {.max_ranks_per_node = 4,
                                   .node_threads = 8,
                                   .node_memory_bytes = 4UZ << 30}});
   ExecutionContext context(runtime);
-  const auto mol = Mole::Create()
-                       .Atom("O", 0., 0., 0.)
-                       .Atom("H", .758, 0., .504)
-                       .Atom("H", -.746, .1, .514)
-                       .Angstrom()
-                       .Basis("sto-3g")
-                       .MaxMemory(512)
-                       .Build();
+  constexpr auto mol_plan = Mole::Create()
+                                .Atom("O", 0., 0., 0.)
+                                .Atom("H", .758, 0., .504)
+                                .Atom("H", -.746, .1, .514)
+                                .Angstrom()
+                                .Basis("sto-3g")
+                                .MaxMemory(512)
+                                .Prepare();
+  const auto mol = mol_plan.Build();
   RHF hf(mol);
   hf.WithBackend(GtoBackend::kLibcint);
   const auto scf = hf.Run(context);
@@ -64,8 +75,7 @@ int main() {
 
     constexpr std::array active{3UZ, 4UZ, 5UZ};
     constexpr std::array inactive{0UZ, 1UZ, 2UZ};
-    const MCSCF dmrg(hf, scf, MCSCFOrbitals{active, inactive},
-                     MCSCFDMRG{solver});
+    const DMRGSCF dmrg(hf, scf, MCSCFOrbitals{active, inactive}, solver);
     const auto cas =
         dmrg.Run(context, States(Root(0, 0, 0)), MCSCFAlgorithm::kWMK,
                  {.integrals = GtoBackend::kLibcint});
@@ -95,4 +105,16 @@ int main() {
 
   context.Close();
   runtime.Shutdown();
+}
+}  // namespace autoqc
+
+int main() try {
+  const auto run = &autoqc::RunMPSNevpt2Example;
+  run();
+} catch (const std::exception& error) {
+  autoqc::msg::ReportError(error.what());
+  return 1;
+} catch (...) {
+  autoqc::msg::ReportError("Unexpected non-standard exception");
+  return 1;
 }

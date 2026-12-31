@@ -3,21 +3,27 @@
 
 #include <array>
 #include <cmath>
+#include <concepts>
 #include <cstddef>
-#include <cstdint>
 #include <limits>
 #include <span>
 
 #include "ic/integrals.hpp"
 #include "ic/mps_integrals.hpp"
 #include "ic/spaces.hpp"
+#include "nevpt2/plan.hpp"
 #include "utils/allocator.hpp"
+#include "utils/lapack.hpp"
+#include "utils/msg.hpp"
 #include "utils/ndarray.hpp"
+#include "wick/multireference.hpp"
 
 #if defined(AUTOQC_USE_BLOCK2) && AUTOQC_USE_BLOCK2
 #include <algorithm>
 #include <block2.hpp>
-#include <complex>
+#ifdef _USE_BIG_SITE
+#include <big_site/sweep_algorithm_big_site.hpp>
+#endif
 #include <exception>
 #include <functional>
 #include <memory>
@@ -29,8 +35,24 @@
 #include <utility>
 #include <vector>
 
+#include <core/allocator.hpp>
+#include <core/integral_general.hpp>
+#include <core/rule.hpp>
+#include <core/state_info.hpp>
+#include <core/utils.hpp>
+#include <dmrg/effective_hamiltonian.hpp>
+#include <dmrg/general_hamiltonian.hpp>
+#include <dmrg/general_mpo.hpp>
+#include <dmrg/mpo.hpp>
+#include <dmrg/mpo_simplification.hpp>
+#include <dmrg/mps.hpp>
+#include <dmrg/parallel_mpo.hpp>
+#include <dmrg/qc_mpo.hpp>
+#include <dmrg/sweep_algorithm.hpp>
+
 #include "ci/dmrg_big_site.hpp"
 #include "ci/dmrg_mps_norm.hpp"
+#include "ci/dmrg_occupation.hpp"
 #include "ci/dmrg_response.hpp"
 #include "ic/reference.hpp"
 #include "utils/cast.hpp"
@@ -39,12 +61,6 @@
 #endif
 
 namespace autoqc {
-
-enum class NEVPT2SemiInternalSolver : std::uint8_t {
-  kInternalContraction,
-  kMPS,
-  kBigSiteMPS,
-};
 
 constexpr bool NEVPT2HasMPSBackend(NEVPT2SemiInternalSolver solver) noexcept {
 #if defined(AUTOQC_USE_BLOCK2) && AUTOQC_USE_BLOCK2
@@ -59,31 +75,6 @@ constexpr bool NEVPT2HasMPSBackend(NEVPT2SemiInternalSolver solver) noexcept {
   return false;
 #endif
 }
-
-struct NEVPT2MPSResponseOptions {
-  std::size_t bond_dimension = 0;  // Use the accepted solver's cap.
-  int sweeps = 12;
-  int local_iterations = 400;
-  double cutoff = 0.;
-  double local_relative_tolerance = 2e-13;
-  double residual_absolute_tolerance = 5e-13;
-  double residual_relative_tolerance = 1e-8;
-  int two_site_sweeps = 0;  // Zero keeps all sweeps two-site.
-
-  void Validate() const {
-    ArrayRequire(sweeps > 0 && two_site_sweeps >= 0 &&
-                     two_site_sweeps < sweeps && local_iterations > 0 &&
-                     local_iterations < std::numeric_limits<int>::max() &&
-                     std::isfinite(cutoff) && cutoff >= 0. &&
-                     std::isfinite(local_relative_tolerance) &&
-                     local_relative_tolerance > 0. &&
-                     std::isfinite(residual_absolute_tolerance) &&
-                     residual_absolute_tolerance >= 0. &&
-                     std::isfinite(residual_relative_tolerance) &&
-                     residual_relative_tolerance > 0.,
-                 ArrayErrorCode::kNumeric);
-  }
-};
 
 struct NEVPT2MPSColumnReport {
   std::size_t bond_dimension, sweeps;
@@ -114,35 +105,6 @@ template <LapackScalar T>
 using NEVPT2MPSResults = std::array<NEVPT2MPSClassResult<T>, 2>;
 
 inline constexpr std::array kNEVPT2MPSClasses{ICSector::kAAAV, ICSector::kCAAA};
-
-template <LapackScalar T>
-std::size_t NEVPT2ResponseReservation(std::size_t active,
-                                      std::size_t spectators, std::size_t bond,
-                                      bool fused) {
-  if (!spectators) {
-    return 0;
-  }
-  const auto square = ArrayMultiply(active, active);
-  const auto terms = ArraySizeAdd(
-      ArrayMultiply(square, square),
-      ArrayMultiply(spectators,
-                    ArraySizeAdd(active, ArrayMultiply(square, active))));
-  const auto ordinary =
-      ArraySizeAdd(ArrayMultiply(terms, 256UZ),
-                   ArrayMultiply(32 * sizeof(T), ArrayMultiply(bond, bond)));
-  if (!fused) {
-    return ordinary;
-  }
-  // Endpoint identity/Dyall blocks are square in the local basis. The
-  // source channels change the endpoint charge and have a product-state
-  // bra or ket. Reserve both successive fusion buffers and the audit MPO.
-  const auto width = ArraySizeAdd(spectators, 1UZ);
-  const auto channels = ArraySizeAdd(active, ArrayMultiply(square, active));
-  return ArraySizeAdd(
-      ordinary,
-      ArrayMultiply(16 * sizeof(T),
-                    ArrayMultiply(width, ArraySizeAdd(width, channels))));
-}
 
 // Operators in the [I,A] or [A,E] chain, with g in the existing ICMO
 // convention. Four indices are in creation, creation, annihilation,
@@ -910,6 +872,9 @@ NEVPT2MPSClassResult<T> NEVPT2NativeMPSClass(
       response = session.template Make<MPS>(sites, 0, 2);
       if (group.Rank() == 0) {
         struct RandomRestore {
+          RandomRestore() = default;
+          RandomRestore(const RandomRestore&) = delete;
+          RandomRestore& operator=(const RandomRestore&) = delete;
           std::mt19937 saved = block2::Random::rng();
           ~RandomRestore() {
             block2::Random::rng() = saved;
@@ -1099,6 +1064,9 @@ NEVPT2MPSClassResult<T> NEVPT2NativeMPSClass(
     try {
       auto local = context.Local(context.Policy());
       struct RestoreWrites {
+        explicit RestoreWrites(bool& target) : flag(target), saved(target) {}
+        RestoreWrites(const RestoreWrites&) = delete;
+        RestoreWrites& operator=(const RestoreWrites&) = delete;
         bool& flag;
         bool saved;
         ~RestoreWrites() {
@@ -1106,7 +1074,7 @@ NEVPT2MPSClassResult<T> NEVPT2NativeMPSClass(
         }
       };
       auto& flag = block2::frame_<double>()->prefix_can_write;
-      const RestoreWrites restore{flag, flag};
+      const RestoreWrites restore(flag);
       flag = true;
       for (auto i = rank; i < columns.size(); i += ranks) {
         solve_column(columns[i], local);

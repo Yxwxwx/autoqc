@@ -21,10 +21,12 @@
 #include "method.hpp"
 #include "utils/allocator.hpp"
 #include "utils/cast.hpp"
+#include "utils/combinatorics.hpp"
 #include "utils/double_group.hpp"
 #include "utils/group_action.hpp"
+#include "utils/lapack.hpp"
+#include "utils/point_group.hpp"
 #include "utils/solver.hpp"
-#include "utils/symmetry.hpp"
 
 namespace autoqc {
 
@@ -70,7 +72,10 @@ struct CIDoubleGroupSelection {
   std::span<const std::uint16_t> active_doublets;
   std::uint16_t irrep = 0;
   unsigned row = 0;
-  std::span<const std::uint16_t> frozen_doublets = {};
+  // Preserve partial aggregate initialization under
+  // -Wmissing-field-initializers.
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  std::span<const std::uint16_t> frozen_doublets{};
 };
 
 struct CIDoubleGroupKramersSelection {
@@ -137,7 +142,7 @@ void ForCIStreamedPairCovariance(const CIPairRowsView<T>& rows,
   }
 }
 
-enum class CICovarianceRoundoff { kStrict, kNative };
+enum class CICovarianceRoundoff : std::uint8_t { kStrict, kNative };
 
 template <LapackScalar T>
 bool CICovarianceEqual(T a, T b, CICovarianceRoundoff roundoff) {
@@ -301,7 +306,7 @@ class CIDoubleGroupDeterminantSpace {
   static constexpr double kNormalizedPair = 0.707106781186547524400844362104849;
   static constexpr Word kEven = 0x5555555555555555ULL;
 
-  enum class Occupation { kFirst, kFixed, kSecond };
+  enum class Occupation : std::uint8_t { kFirst, kFixed, kSecond };
 
   static Occupation PartnerOrder(std::span<const Word> bits) {
     for (auto word : std::views::reverse(bits)) {

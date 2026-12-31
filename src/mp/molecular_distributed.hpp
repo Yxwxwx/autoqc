@@ -5,6 +5,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <numeric>
@@ -13,18 +14,38 @@
 #include <tuple>
 #include <type_traits>
 #include <utility>
+#include <variant>
 
+#include "ao2mo/plan.hpp"
 #include "ao2mo/storage.hpp"
+#include "mol/basis.hpp"
+#include "mol/gto_types.hpp"
+#include "mol/mole.hpp"
+#include "mol/mole_builder.hpp"
 #include "mol/mole_io.hpp"
-#include "mp/distributed_kernels.hpp"
+#include "mp/distributed_kernels.hpp"  // IWYU pragma: export
 #include "mp/distributed_series.hpp"
+#include "mp/mp.hpp"
+#include "mp/response.hpp"
 #include "mp/series.hpp"
 #include "scf/collective.hpp"
+#include "scf/iteration.hpp"
 #include "scf/jk.hpp"
 #include "scf/mean_field.hpp"
 #include "scf/soscf.hpp"
+#include "utils/allocator.hpp"
+#include "utils/blas.hpp"
 #include "utils/cast.hpp"
+#include "utils/combinatorics.hpp"
+#include "utils/ga.hpp"
+#include "utils/lapack.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/parallel.hpp"
 #include "utils/resources.hpp"
+#include "utils/scratch.hpp"
+#include "utils/storage.hpp"
+#include "utils/threading.hpp"
+#include "wavefunction.hpp"
 
 namespace autoqc {
 
@@ -321,6 +342,392 @@ static void AddMPOrbitalSeed(NDArray<const T, 2> rotation,
   }
 }
 
+// Each phase borrows the same rank-local budget and releases its scratch before
+// the next.
+template <std::size_t order, class Ref>
+struct MPSeriesMethod<order, Ref>::CollectiveWorkspace {
+  const MPSeriesMethod& method;
+  ExecutionContext& context;
+  ScratchSession* scratch;
+  BudgetAllocator<>& phase;
+  const MoleOwner& owner;
+  const AOFrame& spatial;
+  const EinsumExecutionPolicy& execution;
+  MP2Report& report;
+  double scale;
+
+  std::size_t Available() const {
+    return std::min(phase.AvailableBytes(),
+                    owner.AvailableBytes(context.MemoryLimit()));
+  }
+  template <bool second_order>
+  void MatchTrialFrame(AO2MODataVersion& revision,
+                       std::span<const T> coordinates,
+                       const OrbitalHessian* hessian) const {
+    BasisHash hash;
+    for (const auto byte : revision.identity) {
+      hash.Byte(byte);
+    }
+    for (const auto value : coordinates) {
+      for (const auto word : GlobalArrayScalarWords(value)) {
+        hash.Word(word);
+      }
+    }
+    if constexpr (second_order) {
+      for (const auto value : hessian->direction) {
+        for (const auto word : GlobalArrayScalarWords(value)) {
+          hash.Word(word);
+        }
+      }
+    }
+    revision.identity = hash.Finish();
+    std::array<std::uint64_t, 4> coordinate_digest{};
+    EncodeMoleDigest(revision.identity, coordinate_digest);
+    context.MatchWords(coordinate_digest);
+  }
+
+  void BuildTrialFock(NDArray<T, 2> delta, NDArray<T, 2> ao_fock,
+                      Buffer<T>& jk_values, double& energy) const {
+    const auto& scf = method.reference_.SCF();
+    const auto& mol = scf.Molecule();
+    const auto allocator = phase.GetAllocator();
+    const auto n = spatial.dimension;
+    constexpr bool spin_mixed = std::same_as<W, GhfWaveFunction>;
+    constexpr bool rhf = std::same_as<W, RhfWaveFunction>;
+    using Closure = DeterminantJKClosure<
+        std::conditional_t<spin_mixed, GeneralSpinor, CollinearUnrestricted>,
+        SpatialAo>;
+    constexpr auto rhs = Closure::kJKChannels;
+    using Work = JKWorkspace<double, T>;
+    auto local = context.Local(method.execution_);
+    std::optional<JKPlan<double>> jk_plan;
+    std::optional<Work> jk;
+    std::optional<decltype(owner.ReserveExternalBytes(0))> reserve;
+    const auto limit = Available();
+    context.Validate([&] {
+      auto request = GtoRequest(method.backend_, GtoOperator::kCoulomb,
+                                spatial.representation);
+      request.memory_mode = GtoMemoryMode::kAllowExternal;
+      jk_plan.emplace(mol.View(), request, JKAlgorithm::kDirect,
+                      GtoSymmetry::kS8, allocator, local, limit);
+      jk.emplace(*jk_plan, rhs, allocator, EinsumExecutionPolicy{},
+                 JKIntegralOrder::kNative, &local);
+      report.external_payload_bytes = jk->ExternalPayloadBytes();
+      reserve.emplace(
+          owner.ReserveExternalBytes(report.external_payload_bytes));
+    });
+    SCFJKService<T, Work> service(context, spatial, rhs, *jk, allocator, limit);
+    service.Run([&](auto& server) {
+      std::array<DensityView<T>, rhs> density;
+      std::array<JKOutput<T>, rhs> outputs;
+      const auto block = ArrayMultiply(n, n);
+      for (std::size_t s = 0; s < rhs; ++s) {
+        const auto p = spin_mixed ? s / 2 : s;
+        const auto q = spin_mixed ? s % 2 : s;
+        density[s] = {
+            spatial, SpinorBlock(delta.AsConst(), p, q),
+            p == q ? DensitySymmetry::kHermitian : DensitySymmetry::kGeneral};
+        const auto storage = jk_values.Span().subspan(2 * s * block, 2 * block);
+        outputs[s] = {{storage.first(block), {n, n}},
+                      {storage.last(block), {n, n}}};
+      }
+      server.Compute(density, outputs);
+      std::array<NDArray<T, 2>, Closure::kChannels> response;
+      if constexpr (spin_mixed) {
+        response[0] = ao_fock;
+      } else {
+        response = {SpinorBlock(ao_fock, 0, 0), SpinorBlock(ao_fock, 1, 1)};
+      }
+      Closure::AccumulateInto(scale, std::span<const JKOutput<T>>(outputs),
+                              std::span<const NDArray<T, 2>>(response));
+      for (std::size_t spin = 0; spin < response.size(); ++spin) {
+        const auto field = response[spin];
+        const auto original = scf.Fock(rhf ? 0 : spin);
+        const auto difference =
+            spin_mixed ? delta : SpinorBlock(delta, spin, spin);
+        for (std::size_t p = 0; p < field.shape()[0]; ++p) {
+          for (std::size_t q = 0; q < field.shape()[1]; ++q) {
+            auto& value = field.At({p, q});
+            const auto baseline = original.At({p, q});
+            energy +=
+                std::real((baseline + T{.5} * value) * difference.At({q, p}));
+            value += baseline;
+          }
+        }
+      }
+    });
+    local.Close();
+  }
+
+  void TransformIntegrals(NDArray<const T, 2> c, AO2MODataVersion revision,
+                          std::span<const std::size_t> columns,
+                          std::size_t width, auto& two) const {
+    const auto& mol = method.reference_.SCF().Molecule();
+    const auto allocator = phase.GetAllocator();
+    const auto n = spatial.dimension, m = c.shape()[1];
+    const auto occupied = report.occupied;
+    using Transform = AO2MOGtoOutcoreWorkspace<T, 2>;
+    std::array<typename Transform::Request, 2> requests;
+    for (std::size_t s = 0; s < requests.size(); ++s) {
+      const AO2MOSelection<T> sel{
+          spatial, revision,
+          c.SliceAxis(0, NDArraySlice::Range(s * n, (s + 1) * n)), columns, s};
+      requests[s] = GeneralAO2MO(sel, sel, sel, sel);
+    }
+    std::optional<GtoPlan> src;
+    context.Validate([&] {
+      auto req = GtoRequest(method.backend_, GtoOperator::kCoulomb,
+                            spatial.representation);
+      req.memory_mode = GtoMemoryMode::kAllowExternal;
+      src.emplace(req, mol.View(), GtoSymmetry::kS1, allocator, Available());
+    });
+    const auto pairs = PairCount(n, PairKind::kSymmetric);
+    const auto ranks = as<std::size_t>(context.Size());
+    AO2MOGtoOutcoreOptions schedule{
+        .ao_panel = std::min(128UZ, pairs / ranks + (pairs % ranks != 0)),
+        .row_tile = ArrayMultiply(m, width),
+        .allow_spill = false,
+        .fixed_row_tile = true};
+    const auto counts = [&](const Transform::Layout& layout) {
+      if (!layout.local_rows) {
+        return std::array<std::size_t, 3>{};
+      }
+      return std::array{ArrayMultiply(layout.local_rows, layout.pairs),
+                        ArrayProduct(std::array{
+                            width, m, m, std::min(m, layout.options.tile)}),
+                        ArrayProduct(std::array{width, width, width, width})};
+    };
+    const auto extra = [&](const Transform::Layout& layout) {
+      const auto [half, panel, tile] = counts(layout);
+      return ArrayMultiply(ArraySizeAdd(layout.options.allow_spill ? 0UZ : half,
+                                        ArraySizeAdd(panel, tile)),
+                           sizeof(T));
+    };
+    const auto limit = Available();
+#if defined(AUTOQC_USE_HDF5)
+    if (scratch) {
+      auto resident = schedule;
+      for (;;) {
+        bool fits = false;
+        context.Validate([&] {
+          const auto layout =
+              Transform::Query(context, *src, mol.View(), requests, resident);
+          fits = ArraySizeAdd(extra(layout),
+                              ArraySizeAdd(layout.controlled_bytes,
+                                           layout.external_bytes)) <= limit;
+        });
+        if (!context.MaxCount(!fits)) {
+          schedule = resident;
+          break;
+        }
+        if (resident.tile == width && resident.ao_panel == 1) {
+          schedule.allow_spill = true;
+          schedule.io_bytes = 64UZ << 10;
+          schedule.cache = {.chunk_bytes = 1, .metadata_bytes = 64UZ << 10};
+          break;
+        }
+        resident.tile = std::max(width, resident.tile / 2);
+        resident.ao_panel = std::max(1UZ, resident.ao_panel / 2);
+      }
+    }
+#endif
+    const auto path_bytes = schedule.allow_spill ? sizeof(ScratchPath) : 0UZ;
+    context.Require(limit >= path_bytes, ArrayErrorCode::kWorkspace);
+    Transform transform(context, *src, mol.View(), requests, allocator,
+                        limit - path_bytes, schedule, extra, 0, execution);
+    Buffer<T> half, panel, tile;
+    std::optional<decltype(owner.ReserveExternalBytes(0))> reservation;
+    context.Validate([&] {
+      const auto& layout = transform.Memory();
+      report.external_payload_bytes =
+          std::max(report.external_payload_bytes, layout.external_bytes);
+      report.unbounded_external |= layout.unbounded_external;
+      reservation.emplace(owner.ReserveExternalBytes(
+          ArraySizeAdd(layout.external_bytes, sizeof(Transform))));
+      const auto sizes = counts(layout);
+      panel = GtoAllocate<T>(allocator, sizes[1]);
+      tile = GtoAllocate<T>(allocator, sizes[2]);
+      const auto room = Available();
+      ArrayRequire(room >= path_bytes, ArrayErrorCode::kWorkspace);
+      const auto row_bytes = ArrayMultiply(layout.pairs, sizeof(T));
+      const auto kept =
+          std::min(layout.local_rows, (room - path_bytes) / row_bytes);
+      ArrayRequire(schedule.allow_spill || kept == layout.local_rows,
+                   ArrayErrorCode::kWorkspace);
+      half = GtoAllocate<T>(allocator, ArrayMultiply(kept, layout.pairs));
+      report.integral_resident_bytes = half.Bytes();
+      report.integral_spill_bytes =
+          ArrayMultiply(layout.local_rows - kept, row_bytes);
+    });
+    const auto publish = [&](auto first, auto q, auto s, auto block) {
+      PublishAntisymmetricAO2MOTiles(two, occupied, m, width, first, q, s,
+                                     block, T(scale), panel.Span(),
+                                     tile.Span());
+    };
+#if defined(AUTOQC_USE_HDF5)
+    if (schedule.allow_spill && context.MaxCount(report.integral_spill_bytes)) {
+      const auto file = scratch->Register("mp_series_half");
+      context.Require(
+          transform.Execute(*scratch, file, 1, publish, nullptr, half.Span())
+              .complete,
+          ArrayErrorCode::kLayout);
+      const auto io = transform.IO().Stats();
+      report.integral_io_read_bytes = io.read_bytes;
+      report.integral_io_written_bytes = io.written_bytes;
+      report.integral_io_seconds = io.io_seconds;
+      scratch->Remove(file);
+    } else
+#endif
+    {
+      context.Require(
+          transform.ExecuteResident(1, publish, half.Span()).complete,
+          ArrayErrorCode::kLayout);
+    }
+  }
+
+#if defined(AUTOQC_USE_HDF5)
+  bool ShouldSpillLambda(std::size_t left_bytes, const auto& field_layout,
+                         const auto& one, const auto& two) const {
+    if (!scratch) {
+      return false;
+    }
+    std::size_t needed = 0;
+    context.Validate([&] {
+      needed = ArrayMultiply(2, left_bytes);
+      const auto add = [&]<std::size_t axes>(const auto& blocks) {
+        for (auto s = 0UZ; s < blocks.size(); ++s) {
+          const auto layout = field_layout.template operator()<axes>(s);
+          const auto bytes =
+              GlobalArray<T, axes>::Query(context, layout).TotalBytes();
+          needed = ArraySizeAdd(needed, ArrayMultiply(2, bytes));
+        }
+      };
+      add.template operator()<2>(one);
+      add.template operator()<4>(two);
+    });
+    return context.MaxCount(report.integral_spill_bytes != 0 ||
+                            needed > Available()) != 0;
+  }
+
+  template <class Provider>
+  void WithSpilledLambda(
+      DistributedMPSeriesResult<order, Ref, Provider>& result, auto& lambda,
+      const auto& close, const auto& apply_response) const {
+    using Result = DistributedMPSeriesResult<order, Ref, Provider>;
+    const auto& mol = method.reference_.SCF().Molecule();
+    const auto allocator = phase.GetAllocator();
+    const auto occupied = report.occupied, virtuals = report.virtuals;
+    std::array<std::size_t, Result::kBlocks + 1> offsets{};
+    constexpr HdfCacheLimits caches{8192, 16384, 16384};
+    constexpr auto external =
+        caches.chunk_bytes + caches.metadata_bytes + caches.sieve_bytes;
+    std::optional<BudgetAllocator<>::Reservation> phase_hold;
+    std::optional<decltype(owner.ReserveExternalBytes(0))> owner_hold;
+    context.Validate([&] {
+      for (std::size_t b = 0; b < lambda.size(); ++b) {
+        offsets[b + 1] = ArraySizeAdd(
+            offsets[b],
+            std::visit(
+                [](auto view) {
+                  return view.IsBound()
+                             ? view.Descriptor().LocalStorage().size()
+                             : 0UZ;
+                },
+                lambda[b]));
+      }
+      ArrayRequire(Available() >= external, ArrayErrorCode::kWorkspace);
+      auto reservation = phase.ReserveBytes(external);
+      ArrayRequire(as<bool>(reservation), ArrayErrorCode::kWorkspace);
+      phase_hold.emplace(std::move(reservation).Value());
+      owner_hold.emplace(owner.ReserveExternalBytes(external));
+    });
+    report.external_payload_bytes =
+        std::max(report.external_payload_bytes, external);
+    ScratchSession response_files(
+        context, allocator, scratch->Directory(), "mp-series-response",
+        "lambda", {.scope = StorageScope::kRankLocal, .max_files = 1});
+    try {
+      IOPlan<T, 2> io(context, allocator, 4UZ << 10);
+      const auto id = response_files.Register("base");
+      struct Writer {
+        Writer(ScratchSession& scratch, ScratchFileId id, HdfCacheLimits limits,
+               std::size_t count)
+            : file(scratch.Open(id, HdfFileMode::kCreateExclusive, 1, limits)),
+              data(file.template Create<T, 2>("lambda", {{1, count}})) {}
+        ScratchFile file;
+        HdfDataset<T, 2> data;
+      };
+      std::optional<Writer> writer;
+      CollectivePhase(context, [&] {
+        writer.emplace(response_files, id, caches, offsets.back());
+        for (std::size_t b = 0; b < lambda.size(); ++b) {
+          std::visit(
+              [&](auto view) {
+                if (view.IsBound()) {
+                  const auto values = view.Descriptor().LocalStorage();
+                  writer->data.WriteBlock(
+                      {0, offsets[b]},
+                      NDArray<const T, 2>(values, {1, values.size()}), io);
+                }
+              },
+              lambda[b]);
+        }
+      });
+      for (auto& view : lambda) {
+        std::visit(close, view);
+        view = {};
+      }
+      result.left_ = {};
+      const auto read = [&](std::size_t b, std::size_t offset,
+                            std::span<T> values) {
+        ArrayRequire(offset <= offsets[b + 1] - offsets[b] &&
+                         values.size() <= offsets[b + 1] - offsets[b] - offset,
+                     ArrayErrorCode::kLayout);
+        writer->data.ReadBlockInto({0, offsets[b] + offset},
+                                   NDArray<T, 2>(values, {1, values.size()}),
+                                   io);
+      };
+      apply_response(read);
+      [&]<std::size_t... b>(std::index_sequence<b...>) {
+        (
+            [&] {
+              if (std::get<b>(result.blocks_)) {
+                constexpr auto r = Provider::kAmplitudeOrders[b][1];
+                auto view = std::get<b>(result.left_)
+                                .emplace(context, mol.GetAllocator(),
+                                         DistributedMPAmplitudeLayout<r>(
+                                             occupied, virtuals),
+                                         Available())
+                                .Handle();
+                CollectivePhase(context, [&] {
+                  const auto& d = view.Descriptor();
+                  std::size_t offset = 0;
+                  for (std::size_t t = 0; t < d.LocalTileCount(); ++t) {
+                    const auto lease = view.WriteLocalTile(d.LocalTileId(t));
+                    const auto values = lease.View().Storage();
+                    read(b, offset, values);
+                    offset += values.size();
+                  }
+                });
+              }
+            }(),
+            ...);
+      }(std::make_index_sequence<Result::kBlocks>{});
+      report.response_io_read_bytes = io.Stats().read_bytes;
+      report.response_io_written_bytes = io.Stats().written_bytes;
+      CollectivePhase(context, [&] {
+        writer->data.Close();
+        writer->file.Close();
+      });
+    } catch (...) {
+      response_files.Finish(false);
+      throw;
+    }
+    response_files.Finish(true);
+  }
+#endif
+};
+
 template <std::size_t order, class Ref>
 template <class Provider, bool differentiate, bool second_order, class Archive>
 DistributedMPSeriesResult<order, Ref, Provider>
@@ -337,30 +744,15 @@ MPSeriesMethod<order, Ref>::RunCollective(ExecutionContext& context,
   constexpr auto spins = spin_mixed ? 1UZ : 2UZ;
   using Result = DistributedMPSeriesResult<order, Ref, Provider>;
   using Equations = DistributedMPSeriesPlan<order, T, Provider, differentiate>;
-  using Transform = AO2MOGtoOutcoreWorkspace<T, 2>;
 
   const auto& scf = reference_.SCF();
   const auto& mol = scf.Molecule();
   const auto owner = mol.ResourceOwner();
-  const auto process = AcquireDefaultResources();
-  const auto context_room = [&] {
-    const auto used = process->Limit() - process->AvailableBytes();
-    return context.MemoryLimit() - std::min(context.MemoryLimit(), used);
-  };
   context.Require(bool(owner), ArrayErrorCode::kWorkspace);
   BudgetAllocator phase(mol.GetAllocator(),
-                        std::min(owner->AvailableBytes(), context_room()));
+                        owner->AvailableBytes(context.MemoryLimit()));
   const auto allocator = phase.GetAllocator();
-  const auto available = [&] {
-    return std::min(
-        {phase.AvailableBytes(), owner->AvailableBytes(), context_room()});
-  };
-  const EinsumExecutionPolicy execution{
-      execution_.max_threads,
-      execution_.mode == ExecutionMode::kSerial      ? EinsumThreading::kSerial
-      : execution_.mode == ExecutionMode::kInnerBlas ? EinsumThreading::kGemm
-                                                     : EinsumThreading::kAuto,
-      execution_.blas};
+  const auto execution = EinsumPolicyFor(execution_);
   const auto spatial = MakeAOFrame(mol.View(), AoRepresentation::kSpherical);
   const auto spinor = MakeAOFrame(mol.View(), spatial.representation,
                                   AOFrameLayout::kSpinStacked);
@@ -375,6 +767,9 @@ MPSeriesMethod<order, Ref>::RunCollective(ExecutionContext& context,
 #endif
   result.corrections_[0] = T(energy);
   auto& report = result.report_;
+  const CollectiveWorkspace workspace{*this,     context, scratch,
+                                      phase,     *owner,  spatial,
+                                      execution, report,  scale};
   const auto complete = [&](std::size_t persistent, std::size_t inline_bytes) {
     T correlation{};
     for (std::size_t i = 2; i <= order; ++i) {
@@ -415,8 +810,8 @@ MPSeriesMethod<order, Ref>::RunCollective(ExecutionContext& context,
     if constexpr (!rohf) {
       if (context.Rank() == 0) {
         for (std::size_t s = 0; s < channels; ++s) {
-          ValidateCanonicalCorrelatedOrbitals(scf, allocator, available(),
-                                              execution, s);
+          ValidateCanonicalCorrelatedOrbitals(
+              scf, allocator, workspace.Available(), execution, s);
         }
       }
     }
@@ -473,7 +868,7 @@ MPSeriesMethod<order, Ref>::RunCollective(ExecutionContext& context,
     m = ArraySizeAdd(report.occupied, report.virtuals);
     const auto payload =
         ArrayMultiply(ArrayMultiply(spinor.dimension, m), sizeof(T));
-    ArrayRequire(payload <= available(), ArrayErrorCode::kWorkspace);
+    ArrayRequire(payload <= workspace.Available(), ArrayErrorCode::kWorkspace);
     result.coefficients_ =
         GtoAllocate<T>(mol.GetAllocator(), payload / sizeof(T));
     energies = GtoAllocate<double>(allocator, m);
@@ -543,7 +938,7 @@ MPSeriesMethod<order, Ref>::RunCollective(ExecutionContext& context,
         original[s] = selected.Span().subspan(s * rank, active);
       }
       PrepareRohfMP2OrbitalsInto(scf, original, no, rotated, levels, fov,
-                                 allocator, available(), execution);
+                                 allocator, workspace.Available(), execution);
       for (std::size_t s = 0; s < spins; ++s) {
         pack(s, rotated[s].AsConst(), [&](std::size_t i) {
           return std::pair{i, std::real(eps[s].Span()[i])};
@@ -603,26 +998,8 @@ MPSeriesMethod<order, Ref>::RunCollective(ExecutionContext& context,
   };
   if constexpr (differentiate && kDistributedOrbitalTrial) {
     if (coordinates) {
-      BasisHash hash;
-      for (const auto byte : revision.identity) {
-        hash.Byte(byte);
-      }
-      for (const auto value : *coordinates) {
-        for (const auto word : GlobalArrayScalarWords(value)) {
-          hash.Word(word);
-        }
-      }
-      if constexpr (second_order) {
-        for (const auto value : hessian->direction) {
-          for (const auto word : GlobalArrayScalarWords(value)) {
-            hash.Word(word);
-          }
-        }
-      }
-      revision.identity = hash.Finish();
-      std::array<std::uint64_t, 4> coordinate_digest{};
-      EncodeMoleDigest(revision.identity, coordinate_digest);
-      context.MatchWords(coordinate_digest);
+      workspace.template MatchTrialFrame<second_order>(revision, *coordinates,
+                                                       hessian);
       if (chart_count) {
         const auto rows = spinor.dimension;
         const auto square = ArrayMultiply(m, m);
@@ -667,7 +1044,8 @@ MPSeriesMethod<order, Ref>::RunCollective(ExecutionContext& context,
           }
           chart.emplace(NDArray<const double, 2>(
                             occupations.Span(), {occupation_rows, chart_modes}),
-                        allocator, std::span<const std::uint8_t>{}, available(),
+                        allocator, std::span<const std::uint8_t>{},
+                        workspace.Available(),
                         [&](std::size_t p, std::size_t q) {
                           if constexpr (spin_mixed || rohf) {
                             return true;
@@ -720,71 +1098,7 @@ MPSeriesMethod<order, Ref>::RunCollective(ExecutionContext& context,
           MatmulInto(execution, base_o, base_o.Adjoint(), delta, {}, T{-1},
                      T{1});
         });
-        {
-          using Work = JKWorkspace<double, T>;
-          auto local = context.Local(execution_);
-          std::optional<JKPlan<double>> jk_plan;
-          std::optional<Work> jk;
-          std::optional<decltype(owner->ReserveExternalBytes(0))> reserve;
-          const auto limit = available();
-          context.Validate([&] {
-            auto request = GtoRequest(backend_, GtoOperator::kCoulomb,
-                                      spatial.representation);
-            request.memory_mode = GtoMemoryMode::kAllowExternal;
-            jk_plan.emplace(mol.View(), request, JKAlgorithm::kDirect,
-                            GtoSymmetry::kS8, allocator, local, limit);
-            jk.emplace(*jk_plan, rhs, allocator, EinsumExecutionPolicy{},
-                       JKIntegralOrder::kNative, &local);
-            report.external_payload_bytes = jk->ExternalPayloadBytes();
-            reserve.emplace(
-                owner->ReserveExternalBytes(report.external_payload_bytes));
-          });
-          SCFJKService<T, Work> service(context, spatial, rhs, *jk, allocator,
-                                        limit);
-          service.Run([&](auto& server) {
-            std::array<DensityView<T>, rhs> density;
-            std::array<JKOutput<T>, rhs> outputs;
-            const auto block = ArrayMultiply(n, n);
-            for (std::size_t s = 0; s < rhs; ++s) {
-              const auto p = spin_mixed ? s / 2 : s;
-              const auto q = spin_mixed ? s % 2 : s;
-              density[s] = {spatial, SpinorBlock(delta.AsConst(), p, q),
-                            p == q ? DensitySymmetry::kHermitian
-                                   : DensitySymmetry::kGeneral};
-              const auto storage =
-                  jk_values.Span().subspan(2 * s * block, 2 * block);
-              outputs[s] = {{storage.first(block), {n, n}},
-                            {storage.last(block), {n, n}}};
-            }
-            server.Compute(density, outputs);
-            std::array<NDArray<T, 2>, Closure::kChannels> response;
-            if constexpr (spin_mixed) {
-              response[0] = ao_fock;
-            } else {
-              response = {SpinorBlock(ao_fock, 0, 0),
-                          SpinorBlock(ao_fock, 1, 1)};
-            }
-            Closure::AccumulateInto(scale,
-                                    std::span<const JKOutput<T>>(outputs),
-                                    std::span<const NDArray<T, 2>>(response));
-            for (std::size_t spin = 0; spin < response.size(); ++spin) {
-              const auto field = response[spin];
-              const auto original = scf.Fock(rhf ? 0 : spin);
-              const auto difference =
-                  spin_mixed ? delta : SpinorBlock(delta, spin, spin);
-              for (std::size_t p = 0; p < field.shape()[0]; ++p) {
-                for (std::size_t q = 0; q < field.shape()[1]; ++q) {
-                  auto& value = field.At({p, q});
-                  const auto baseline = original.At({p, q});
-                  energy += std::real((baseline + T{.5} * value) *
-                                      difference.At({q, p}));
-                  value += baseline;
-                }
-              }
-            }
-          });
-          local.Close();
-        }
+        workspace.BuildTrialFock(delta, ao_fock, jk_values, energy);
         jk_values = {};
         delta_store = {};
         context.Validate([&] {
@@ -863,11 +1177,11 @@ MPSeriesMethod<order, Ref>::RunCollective(ExecutionContext& context,
   std::array<std::optional<GlobalArray<T, 2>>, 4> one;
   std::array<std::optional<GlobalArray<T, 4>>, 16> two;
   for (std::size_t slot = 0; slot < one.size(); ++slot) {
-    const auto out =
-        one[slot]
-            .emplace(context, allocator,
-                     field_layout.template operator()<2>(slot), available())
-            .Handle();
+    const auto out = one[slot]
+                         .emplace(context, allocator,
+                                  field_layout.template operator()<2>(slot),
+                                  workspace.Available())
+                         .Handle();
     MapTiles(context, out, [&](auto origin, auto tile, WorkerContext&) {
       for (std::size_t p = 0; p < tile.shape()[0]; ++p) {
         for (std::size_t q = 0; q < tile.shape()[1]; ++q) {
@@ -886,7 +1200,8 @@ MPSeriesMethod<order, Ref>::RunCollective(ExecutionContext& context,
     inputs[one.size() + slot] =
         two[slot]
             .emplace(context, allocator,
-                     field_layout.template operator()<4>(slot), available())
+                     field_layout.template operator()<4>(slot),
+                     workspace.Available())
             .Handle()
             .AsConst();
   }
@@ -905,127 +1220,8 @@ MPSeriesMethod<order, Ref>::RunCollective(ExecutionContext& context,
     for (const auto& block : two) {
       open(block->Handle());
     }
-    {
-      std::array<typename Transform::Request, 2> requests;
-      for (std::size_t s = 0; s < requests.size(); ++s) {
-        const AO2MOSelection<T> sel{
-            spatial, revision,
-            c.AsConst().SliceAxis(0, NDArraySlice::Range(s * n, (s + 1) * n)),
-            columns.Span(), s};
-        requests[s] = GeneralAO2MO(sel, sel, sel, sel);
-      }
-      std::optional<GtoPlan> src;
-      context.Validate([&] {
-        auto req =
-            GtoRequest(backend_, GtoOperator::kCoulomb, spatial.representation);
-        req.memory_mode = GtoMemoryMode::kAllowExternal;
-        src.emplace(req, mol.View(), GtoSymmetry::kS1, allocator, available());
-      });
-      const auto pairs = PairCount(n, PairKind::kSymmetric);
-      const auto ranks = as<std::size_t>(context.Size());
-      AO2MOGtoOutcoreOptions schedule{
-          .ao_panel = std::min(128UZ, pairs / ranks + (pairs % ranks != 0)),
-          .row_tile = ArrayMultiply(m, width),
-          .allow_spill = false,
-          .fixed_row_tile = true};
-      const auto counts = [&](const Transform::Layout& layout) {
-        if (!layout.local_rows) {
-          return std::array<std::size_t, 3>{};
-        }
-        return std::array{ArrayMultiply(layout.local_rows, layout.pairs),
-                          ArrayProduct(std::array{
-                              width, m, m, std::min(m, layout.options.tile)}),
-                          ArrayProduct(std::array{width, width, width, width})};
-      };
-      const auto extra = [&](const Transform::Layout& layout) {
-        const auto [half, panel, tile] = counts(layout);
-        return ArrayMultiply(
-            ArraySizeAdd(layout.options.allow_spill ? 0UZ : half,
-                         ArraySizeAdd(panel, tile)),
-            sizeof(T));
-      };
-      const auto limit = available();
-#if defined(AUTOQC_USE_HDF5)
-      if (scratch) {
-        auto resident = schedule;
-        for (;;) {
-          bool fits = false;
-          context.Validate([&] {
-            const auto layout =
-                Transform::Query(context, *src, mol.View(), requests, resident);
-            fits = ArraySizeAdd(extra(layout),
-                                ArraySizeAdd(layout.controlled_bytes,
-                                             layout.external_bytes)) <= limit;
-          });
-          if (!context.MaxCount(!fits)) {
-            schedule = resident;
-            break;
-          }
-          if (resident.tile == width && resident.ao_panel == 1) {
-            schedule.allow_spill = true;
-            schedule.io_bytes = 64UZ << 10;
-            schedule.cache = {.chunk_bytes = 1, .metadata_bytes = 64UZ << 10};
-            break;
-          }
-          resident.tile = std::max(width, resident.tile / 2);
-          resident.ao_panel = std::max(1UZ, resident.ao_panel / 2);
-        }
-      }
-#endif
-      const auto path_bytes = schedule.allow_spill ? sizeof(ScratchPath) : 0UZ;
-      context.Require(limit >= path_bytes, ArrayErrorCode::kWorkspace);
-      Transform transform(context, *src, mol.View(), requests, allocator,
-                          limit - path_bytes, schedule, extra, 0, execution);
-      Buffer<T> half, panel, tile;
-      std::optional<decltype(owner->ReserveExternalBytes(0))> reservation;
-      context.Validate([&] {
-        const auto& layout = transform.Memory();
-        report.external_payload_bytes =
-            std::max(report.external_payload_bytes, layout.external_bytes);
-        report.unbounded_external |= layout.unbounded_external;
-        reservation.emplace(owner->ReserveExternalBytes(
-            ArraySizeAdd(layout.external_bytes, sizeof(Transform))));
-        const auto sizes = counts(layout);
-        panel = GtoAllocate<T>(allocator, sizes[1]);
-        tile = GtoAllocate<T>(allocator, sizes[2]);
-        const auto room = available();
-        ArrayRequire(room >= path_bytes, ArrayErrorCode::kWorkspace);
-        const auto row_bytes = ArrayMultiply(layout.pairs, sizeof(T));
-        const auto kept =
-            std::min(layout.local_rows, (room - path_bytes) / row_bytes);
-        ArrayRequire(schedule.allow_spill || kept == layout.local_rows,
-                     ArrayErrorCode::kWorkspace);
-        half = GtoAllocate<T>(allocator, ArrayMultiply(kept, layout.pairs));
-        report.integral_resident_bytes = half.Bytes();
-        report.integral_spill_bytes =
-            ArrayMultiply(layout.local_rows - kept, row_bytes);
-      });
-      const auto publish = [&](auto first, auto q, auto s, auto block) {
-        PublishAntisymmetricAO2MOTiles(two, occupied, m, width, first, q, s,
-                                       block, T(scale), panel.Span(),
-                                       tile.Span());
-      };
-#if defined(AUTOQC_USE_HDF5)
-      if (schedule.allow_spill &&
-          context.MaxCount(report.integral_spill_bytes)) {
-        const auto file = scratch->Register("mp_series_half");
-        context.Require(
-            transform.Execute(*scratch, file, 1, publish, nullptr, half.Span())
-                .complete,
-            ArrayErrorCode::kLayout);
-        const auto io = transform.IO().Stats();
-        report.integral_io_read_bytes = io.read_bytes;
-        report.integral_io_written_bytes = io.written_bytes;
-        report.integral_io_seconds = io.io_seconds;
-        scratch->Remove(file);
-      } else
-#endif
-      {
-        context.Require(
-            transform.ExecuteResident(1, publish, half.Span()).complete,
-            ArrayErrorCode::kLayout);
-      }
-    }
+    workspace.TransformIntegrals(c.AsConst(), revision, columns.Span(), width,
+                                 two);
     columns = {};
     for (const auto& block : two) {
       if (context.Size() > 1) {
@@ -1045,15 +1241,17 @@ MPSeriesMethod<order, Ref>::RunCollective(ExecutionContext& context,
     }
     if constexpr (!std::same_as<Archive, std::nullptr_t>) {
       static_assert(!differentiate);
-      archive(result, inputs, spectrum, spin_labels, execution, phase,
-              available, complete, [&] {
-                for (auto& slot : inputs) {
-                  std::visit(close, slot);
-                  slot = {};
-                }
-                one = {};
-                two = {};
-              });
+      archive(
+          result, inputs, spectrum, spin_labels, execution, phase,
+          [&] { return workspace.Available(); }, complete,
+          [&] {
+            for (auto& slot : inputs) {
+              std::visit(close, slot);
+              slot = {};
+            }
+            one = {};
+            two = {};
+          });
       return result;
     }
     typename Equations::Residuals amplitudes{};
@@ -1067,10 +1265,10 @@ MPSeriesMethod<order, Ref>::RunCollective(ExecutionContext& context,
                   DistributedMPAmplitudeLayout<r>(occupied, virtuals);
               const auto bound =
                   GlobalArray<T, 2 * r>::Query(context, spec).TotalBytes();
-              auto output =
-                  std::get<b>(result.blocks_)
-                      .emplace(context, mol.GetAllocator(), spec, available())
-                      .Handle();
+              auto output = std::get<b>(result.blocks_)
+                                .emplace(context, mol.GetAllocator(), spec,
+                                         workspace.Available())
+                                .Handle();
               persistent = ArraySizeAdd(persistent, bound);
               inputs[20 + b] = output.AsConst();
               amplitudes[b] = output;
@@ -1079,7 +1277,8 @@ MPSeriesMethod<order, Ref>::RunCollective(ExecutionContext& context,
           }(),
           ...);
     }(std::make_index_sequence<Result::kBlocks>{});
-    Equations equations(context, allocator, inputs, available(), execution);
+    Equations equations(context, allocator, inputs, workspace.Available(),
+                        execution);
     result.corrections_ = equations.SolveCanonicalInto(T(energy), spectrum,
                                                        amplitudes, spin_labels);
     if constexpr (differentiate) {
@@ -1102,7 +1301,8 @@ MPSeriesMethod<order, Ref>::RunCollective(ExecutionContext& context,
       });
       const auto prepare_field = [&](auto& array, std::size_t slot, auto spec) {
         const auto view =
-            array.emplace(context, allocator, spec, available()).Handle();
+            array.emplace(context, allocator, spec, workspace.Available())
+                .Handle();
         bars[slot] = view;
         field_bars[slot] = view;
         Fill(context, view, T{});
@@ -1143,9 +1343,10 @@ MPSeriesMethod<order, Ref>::RunCollective(ExecutionContext& context,
                     persistent = ArraySizeAdd(persistent, bytes);
                     left_bytes = ArraySizeAdd(left_bytes, bytes);
                   }
-                  const auto view =
-                      target.emplace(context, resource, spec, available())
-                          .Handle();
+                  const auto view = target
+                                        .emplace(context, resource, spec,
+                                                 workspace.Available())
+                                        .Handle();
                   lambda[b] = view;
                   open(view);
                 }
@@ -1255,16 +1456,17 @@ MPSeriesMethod<order, Ref>::RunCollective(ExecutionContext& context,
                   }
                 };
                 try {
-                  equations.PrepareAdjointResponse(available());
+                  equations.PrepareAdjointResponse(workspace.Available());
                   const auto prepare = [&](auto& values, auto& bars,
                                            std::size_t slot, auto spec) {
-                    directions[slot] =
-                        values.emplace(context, allocator, spec, available())
-                            .Handle()
-                            .AsConst();
-                    const auto handle =
-                        bars.emplace(context, allocator, spec, available())
-                            .Handle();
+                    directions[slot] = values
+                                           .emplace(context, allocator, spec,
+                                                    workspace.Available())
+                                           .Handle()
+                                           .AsConst();
+                    const auto handle = bars.emplace(context, allocator, spec,
+                                                     workspace.Available())
+                                            .Handle();
                     typed_bars[slot] = handle;
                     bar_directions[slot] = handle;
                     Fill(context, handle, T{});
@@ -1299,10 +1501,11 @@ MPSeriesMethod<order, Ref>::RunCollective(ExecutionContext& context,
                                       .AsConst();
                             }
                             for (std::size_t i = 0; i < bank.size(); ++i) {
-                              const auto view = std::get<b>(storage[i])
-                                                    .emplace(context, allocator,
-                                                             spec, available())
-                                                    .Handle();
+                              const auto view =
+                                  std::get<b>(storage[i])
+                                      .emplace(context, allocator, spec,
+                                               workspace.Available())
+                                      .Handle();
                               bank[i][b] = view;
                               if (i == 0) {
                                 open(view);
@@ -1355,155 +1558,10 @@ MPSeriesMethod<order, Ref>::RunCollective(ExecutionContext& context,
                 release_direction();
               };
 #if defined(AUTOQC_USE_HDF5)
-              bool spill_lambda = false;
-              if (scratch) {
-                std::size_t needed = 0;
-                context.Validate([&] {
-                  needed = ArrayMultiply(2, left_bytes);
-                  for (std::size_t s = 0; s < one.size(); ++s) {
-                    needed = ArraySizeAdd(
-                        needed,
-                        ArrayMultiply(
-                            2,
-                            GlobalArray<T, 2>::Query(
-                                context, field_layout.template operator()<2>(s))
-                                .TotalBytes()));
-                  }
-                  for (std::size_t s = 0; s < two.size(); ++s) {
-                    needed = ArraySizeAdd(
-                        needed,
-                        ArrayMultiply(
-                            2,
-                            GlobalArray<T, 4>::Query(
-                                context, field_layout.template operator()<4>(s))
-                                .TotalBytes()));
-                  }
-                });
-                spill_lambda = context.MaxCount(
-                    report.integral_spill_bytes != 0 || needed > available());
-              }
-              if (spill_lambda) {
-                std::array<std::size_t, Result::kBlocks + 1> offsets{};
-                constexpr HdfCacheLimits caches{8192, 16384, 16384};
-                constexpr auto external = caches.chunk_bytes +
-                                          caches.metadata_bytes +
-                                          caches.sieve_bytes;
-                std::optional<BudgetAllocator<>::Reservation> phase_hold;
-                std::optional<decltype(owner->ReserveExternalBytes(0))>
-                    owner_hold;
-                context.Validate([&] {
-                  for (std::size_t b = 0; b < lambda.size(); ++b) {
-                    offsets[b + 1] = ArraySizeAdd(
-                        offsets[b], std::visit(
-                                        [](auto view) {
-                                          return view.IsBound()
-                                                     ? view.Descriptor()
-                                                           .LocalStorage()
-                                                           .size()
-                                                     : 0UZ;
-                                        },
-                                        lambda[b]));
-                  }
-                  ArrayRequire(available() >= external,
-                               ArrayErrorCode::kWorkspace);
-                  auto reservation = phase.ReserveBytes(external);
-                  ArrayRequire(bool(reservation), ArrayErrorCode::kWorkspace);
-                  phase_hold.emplace(std::move(reservation).Value());
-                  owner_hold.emplace(owner->ReserveExternalBytes(external));
-                });
-                report.external_payload_bytes =
-                    std::max(report.external_payload_bytes, external);
-                ScratchSession response_files(
-                    context, allocator, scratch->Directory(),
-                    "mp-series-response", "lambda",
-                    {.scope = StorageScope::kRankLocal, .max_files = 1});
-                try {
-                  IOPlan<T, 2> io(context, allocator, 4UZ << 10);
-                  const auto id = response_files.Register("base");
-                  struct Writer {
-                    Writer(ScratchSession& scratch, ScratchFileId id,
-                           HdfCacheLimits limits, std::size_t count)
-                        : file(scratch.Open(id, HdfFileMode::kCreateExclusive,
-                                            1, limits)),
-                          data(file.template Create<T, 2>("lambda",
-                                                          {{1, count}})) {}
-                    ScratchFile file;
-                    HdfDataset<T, 2> data;
-                  };
-                  std::optional<Writer> writer;
-                  CollectivePhase(context, [&] {
-                    writer.emplace(response_files, id, caches, offsets.back());
-                    for (std::size_t b = 0; b < lambda.size(); ++b) {
-                      std::visit(
-                          [&](auto view) {
-                            if (view.IsBound()) {
-                              const auto values =
-                                  view.Descriptor().LocalStorage();
-                              writer->data.WriteBlock(
-                                  {0, offsets[b]},
-                                  NDArray<const T, 2>(values,
-                                                      {1, values.size()}),
-                                  io);
-                            }
-                          },
-                          lambda[b]);
-                    }
-                  });
-                  for (auto& view : lambda) {
-                    std::visit(close, view);
-                    view = {};
-                  }
-                  result.left_ = {};
-                  const auto read = [&](std::size_t b, std::size_t offset,
-                                        std::span<T> values) {
-                    ArrayRequire(offset <= offsets[b + 1] - offsets[b] &&
-                                     values.size() <=
-                                         offsets[b + 1] - offsets[b] - offset,
-                                 ArrayErrorCode::kLayout);
-                    writer->data.ReadBlockInto(
-                        {0, offsets[b] + offset},
-                        NDArray<T, 2>(values, {1, values.size()}), io);
-                  };
-                  apply_response(read);
-                  [&]<std::size_t... b>(std::index_sequence<b...>) {
-                    (
-                        [&] {
-                          if (std::get<b>(result.blocks_)) {
-                            constexpr auto r = Provider::kAmplitudeOrders[b][1];
-                            auto view =
-                                std::get<b>(result.left_)
-                                    .emplace(context, mol.GetAllocator(),
-                                             DistributedMPAmplitudeLayout<r>(
-                                                 occupied, virtuals),
-                                             available())
-                                    .Handle();
-                            CollectivePhase(context, [&] {
-                              const auto& d = view.Descriptor();
-                              std::size_t offset = 0;
-                              for (std::size_t t = 0; t < d.LocalTileCount();
-                                   ++t) {
-                                const auto lease =
-                                    view.WriteLocalTile(d.LocalTileId(t));
-                                const auto values = lease.View().Storage();
-                                read(b, offset, values);
-                                offset += values.size();
-                              }
-                            });
-                          }
-                        }(),
-                        ...);
-                  }(std::make_index_sequence<Result::kBlocks>{});
-                  report.response_io_read_bytes = io.Stats().read_bytes;
-                  report.response_io_written_bytes = io.Stats().written_bytes;
-                  CollectivePhase(context, [&] {
-                    writer->data.Close();
-                    writer->file.Close();
-                  });
-                } catch (...) {
-                  response_files.Finish(false);
-                  throw;
-                }
-                response_files.Finish(true);
+              if (workspace.ShouldSpillLambda(left_bytes, field_layout, one,
+                                              two)) {
+                workspace.WithSpilledLambda(result, lambda, close,
+                                            apply_response);
               } else
 #endif
               {

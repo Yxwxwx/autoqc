@@ -10,7 +10,6 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
-#include <new>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -274,7 +273,12 @@ TEST(SCFPointGroup, BrokenOperatorsAndRequestsPreserveTheLastAcceptedResult) {
   ASSERT_GT(remaining, 1024U);
   const auto reservation =
       GtoAllocate<std::byte>(mol.GetAllocator(), remaining - 1024);
-  EXPECT_THROW(bound.Run(), std::bad_alloc);
+  try {
+    (void)bound.Run();
+    FAIL();
+  } catch (const ArrayError& error) {
+    EXPECT_EQ(error.Code(), ArrayErrorCode::kWorkspace);
+  }
   EXPECT_EQ(mf.LatestResult().Density().StorageBegin(), retained);
 }
 

@@ -44,7 +44,7 @@ RHF 要求偶数电子和零自旋。`WithOptions(SCFOptions)` 设置循环上�
 `kCore` 为显式的一电子初猜；显式 `kMinao` 对齐 PySCF 2.14 的 ANO 参考与
 NRSRHF 占据，通过运行期跨基组 overlap 和保留秩度量逆投影，不做全局电子数重标定。
 原子占据和 ANO 列映射为 constexpr 数据；数值积分、投影、对角化仍在运行期执行。
-现有 `basis/ano-rcc.0.nw` 的占据列已逐元素匹配 H–Cm 的参考 ANO 数据，加载时检查 catalog 身份。
+SDK 预编译 `basis/ano-rcc.0.nw`，其占据列已逐元素匹配 H–Cm 的参考 ANO 数据。MINAO 和 AVAS 绑定时核对目录身份。
 
 `kAtom` 使用 `mol/atomic.hpp` 的 `BuildAtomicProblem` 构造中性孤立原子，保留该中心的
 基组和核模型；`MakeAtomicReference` 复用 SCF/DIIS，按角动量平均磁分量、求解径向广义
@@ -67,9 +67,9 @@ alpha/beta 反向旋转。angle 单位为弧度，范围 `[0, pi/4]`，省略参
 
 `kSAP` 从原子拟合势叠加构造 `Hguess=T+Vnuc+Ve`，在分子 AO 的 S 度量中
 对角化、按电子数占据得到初始密度。它不运行原子 HF 或 DFT，不需要交换关联泛函
-或数值积分网格；正式迭代的 Hamiltonian 和 JK 不变。拟合固定为
+或数值积分网格；正式迭代的 Hamiltonian 和 JK 不变。拟合使用 SDK 预编译的
 `sap_grasp_large.1.nw`，原始系数 `c` 生成权重 `-c` 的单位电荷高斯势，
-不按轨道基组归一化；数据身份加载时校验。只请求势积分，跳过不需要的动量势核。
+不按轨道基组归一化；绑定时校验数据身份。只请求势积分，跳过不需要的动量势核。
 这与 SAP-X2C 是不同功能，二者只共用拟合数据和势积分。
 
 ```cpp
@@ -188,6 +188,11 @@ PySCF 2.14 的 GHF 初猜行为，帮助离开封闭壳层驻点。S 的非对�
 维护回归覆盖 O2/cc-pVDZ1：未扰动 GHF 可停在较高闭壳层解，默认混合得到
 与独立 PySCF 相同的较低解。He/H2/H2O/CH2/O2/C/F/F- 的合法四类 HF ×
 in-core/direct 亦有单线程外部数值对照；困难非共线体系和完整性能矩阵仍待验收。
+
+已知矩阵维度、通道数和历史长度时，`SCFWorkspace<T>::Plan` 可在编译期计算
+迭代工作区的偏移与 `Bytes()`。该值含混合算法、矩阵和本征求解缓冲区。
+J/K 积分、返回结果和后端内部工作区单独计费。准备时仍按实际保留秩和可用
+容量选择本征求解配置。
 
 `SCFWorkspace<T>::Run(problem, filling, state, build_fock, initial_density, orbitals)`
 是共享专家内核。最后两个参数可省略，默认独立优化各通道；ROHF 通过静态轨道更新策略合并残差与占据。`build_fock(state, effective)` 填写真实 Fock 与迭代 Fock，
@@ -770,7 +775,14 @@ spinor AO，且球谐 AO 数不小于 worker 数。额外工作区仅在准备�
 子工作区的已知外部 payload；内部未界定分配仍须单列。组合计划使用保守预检上界，
 极紧预算可能在构造 binding 前被拒绝，不保证达到仅用 native 路径的最小预算。
 
-已准备上述路径的 `JKWorkspace<complex<double>>` 可显式调用
+二分量 X2CHF 和 KRHF 的单 RHS 原生 SCF 与响应在满足上述条件时，
+`InCore` 直接在 `JKWorkspace` 中保存实球谐 s8，计入工作区预算。
+这条路径无需同时保存复数 s1 或直接积分的逐线程工作区。
+独立构造 `JKPlan` 时，最后一个可选参数 `native_rhs` 默认为 0，
+保留原始积分视图。显式指定 1 且 `SphericalCache()` 为真时，
+只能使用相同布局的单 RHS 工作区，`IntegralView()` 会拒绝访问。
+
+已准备上述球谐变换的 `Direct` 工作区 `JKWorkspace<complex<double>>` 可显式调用
 `CacheCoulomb(byte_limit)`，保存实球谐原始 s8 ERI；复 spinor 积分本身仍是 s1。
 返回值及 `byte_limit` 仅指 ERI payload 字节，元数据、工作区、旧/新 binding 同时
 存活的准备峰值仍受原 allocator 和 plan 总预算约束。准备失败保留原工作区；
@@ -1147,6 +1159,14 @@ const auto result = autoqc::DHF<autoqc::DiracOptions{
 autoqc::msg::println("E = {:.12f} Eh", result.Report().energy);
 const auto electronic = autoqc::ElectronicOrbitals(result);
 ```
+
+可直接用 `constexpr` 分子规格构造 `DHF(mol)`。若还要在编译期检查电子数、
+AO 维数或分子内存，先定义 `constexpr auto plan = mol.Prepare();`，
+再用 `DHF(plan)`。两种写法都由驱动在运行期取得分子存储。
+本地线程数取自进程资源设置，`MaxMemory` 仍受进程内存上限约束。
+见 [HBr 四分量输入](../examples/25_hbr_4c_nevpt2.cpp)，其中
+`DHF(mol).DensityFit("cc-pvtz-jkfit")` 让后续 CASSCF 和 NEVPT2
+共享同一套 LL、SS 拟合因子。
 
 模板参数固定光速、DC/DC+Gaunt/DC+Breit 和 SSSS；默认构造 `DHF(mol)`
 仍选择完整 Dirac–Coulomb。不同物理配置构造不同类型，不再提供运行期

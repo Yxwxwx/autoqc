@@ -6,24 +6,35 @@
 #include <bit>
 #include <cmath>
 #include <complex>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
-#include <tuple>
-#include <type_traits>
 #include <utility>
 
+#include "ao2mo/plan.hpp"
 #include "ao2mo/storage.hpp"
+#include "mol/basis.hpp"
+#include "mol/gto_types.hpp"
+#include "mol/mole.hpp"
 #include "mp/mp.hpp"
+#include "scf/iteration.hpp"
 #include "utils/cast.hpp"
+#include "utils/combinatorics.hpp"
 #include "utils/ga.hpp"
+#include "utils/lapack.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/parallel.hpp"
 #include "utils/scratch.hpp"
+#include "utils/storage.hpp"
+#include "utils/threading.hpp"
+#include "wavefunction.hpp"
 
 namespace autoqc {
 
-static constexpr GlobalArraySpec<2> RestrictedMP2AmplitudeLayout(
-    std::size_t no, std::size_t nv) {
+constexpr GlobalArraySpec<2> RestrictedMP2AmplitudeLayout(std::size_t no,
+                                                          std::size_t nv) {
   const auto pairs = ArrayMultiply(no, nv);
   // Balance complete occupied groups; virtual exchange stays owner-local.
   return {.shape = {pairs, pairs},
@@ -33,6 +44,7 @@ static constexpr GlobalArraySpec<2> RestrictedMP2AmplitudeLayout(
 template <LapackScalar T>
 class DistributedMP2Result {
  public:
+  ~DistributedMP2Result() = default;
   DistributedMP2Result(const DistributedMP2Result&) = delete;
   DistributedMP2Result& operator=(const DistributedMP2Result&) = delete;
   DistributedMP2Result(DistributedMP2Result&&) = default;
@@ -104,17 +116,7 @@ RestrictedMP2Method<Reference>::RunDistributed(
   const auto rank = scf.Report().rank;
   const auto coefficient = scf.Coefficients();
   const auto eps = scf.Energies();
-  const auto process = AcquireDefaultResources();
-  const auto context_room = [&] {
-    const auto used = process->Limit() - process->AvailableBytes();
-    return context.MemoryLimit() - std::min(context.MemoryLimit(), used);
-  };
-  const EinsumExecutionPolicy execution{
-      execution_.max_threads,
-      execution_.mode == ExecutionMode::kSerial      ? EinsumThreading::kSerial
-      : execution_.mode == ExecutionMode::kInnerBlas ? EinsumThreading::kGemm
-                                                     : EinsumThreading::kAuto,
-      execution_.blas};
+  const auto execution = EinsumPolicyFor(execution_);
   double scale = 0.;
   context.Validate([&] {
     reference_.Validate();
@@ -132,16 +134,16 @@ RestrictedMP2Method<Reference>::RunDistributed(
   });
   context.MatchWords(std::array<std::uint64_t, 4>{
       as<std::uint64_t>(backend_), frozen_core_,
-      std::uint64_t(bool(scratch)) | (std::uint64_t(gradient) << 1),
+      as<std::uint64_t>(as<bool>(scratch)) | (as<std::uint64_t>(gradient) << 1),
       std::bit_cast<std::uint64_t>(scale)});
   if constexpr (gradient) {
     std::get<0> (*differentiate)();
   }
   BudgetAllocator phase(molecule.GetAllocator(),
-                        std::min(owner->AvailableBytes(), context_room()));
+                        owner->AvailableBytes(context.MemoryLimit()));
   const auto available = [&] {
-    return std::min(
-        {phase.AvailableBytes(), owner->AvailableBytes(), context_room()});
+    return std::min(phase.AvailableBytes(),
+                    owner->AvailableBytes(context.MemoryLimit()));
   };
   const auto allocator = phase.GetAllocator();
   MP2Report report;
@@ -171,11 +173,7 @@ RestrictedMP2Method<Reference>::RunDistributed(
         hash.Word(column);
         hash.Word(std::bit_cast<std::uint64_t>(eps[column]));
         for (std::size_t i = 0; i < frame.dimension; ++i) {
-          const auto value = c.At({i, column});
-          hash.Word(std::bit_cast<std::uint64_t>(std::real(value)));
-          if constexpr (!std::same_as<T, double>) {
-            hash.Word(std::bit_cast<std::uint64_t>(std::imag(value)));
-          }
+          hash.Scalar(c.At({i, column}));
         }
       }
       revision.identity = hash.Finish();
@@ -213,8 +211,9 @@ RestrictedMP2Method<Reference>::RunDistributed(
     std::optional<GtoPlan> plan;
     Buffer<T> integral;
     const auto ao_pairs = PairCount(frame.dimension, PairKind::kSymmetric);
-    const auto producers =
-        context.Size() == 1 ? 1UZ : std::max(4UZ, std::size_t(context.Size()));
+    const auto producers = context.Size() == 1
+                               ? 1UZ
+                               : std::max(4UZ, as<std::size_t>(context.Size()));
     // Avoid splitting large ket shells into narrow producer windows.
     const auto ao_panel =
         std::min(256UZ, ao_pairs / producers + (ao_pairs % producers != 0));
@@ -400,8 +399,8 @@ RestrictedMP2Method<Reference>::RunDistributed(
   return DistributedMP2Result<T>(scf, std::move(amplitudes), report, scale);
 }
 
-static inline GlobalArraySpec<4> SpinMP2AmplitudeLayout(const MP2Report& report,
-                                                        std::size_t block) {
+inline GlobalArraySpec<4> SpinMP2AmplitudeLayout(const MP2Report& report,
+                                                 std::size_t block) {
   const auto left = block == 2 ? 1UZ : 0UZ, right = block ? 1UZ : 0UZ;
   const auto no = report.spin_occupied[left], nj = report.spin_occupied[right];
   const auto nv = report.spin_virtuals[left], nb = report.spin_virtuals[right];
@@ -509,18 +508,8 @@ SpinMP2Method<Reference>::RunDistributed(ExecutionContext& context,
   const auto& scf = reference_.SCF();
   const auto& molecule = scf.Molecule();
   const auto owner = molecule.ResourceOwner();
-  const auto process = AcquireDefaultResources();
-  const auto context_room = [&] {
-    const auto used = process->Limit() - process->AvailableBytes();
-    return context.MemoryLimit() - std::min(context.MemoryLimit(), used);
-  };
   const auto frame = MakeAOFrame(molecule.View(), AoRepresentation::kSpherical);
-  const EinsumExecutionPolicy execution{
-      execution_.max_threads,
-      execution_.mode == ExecutionMode::kSerial      ? EinsumThreading::kSerial
-      : execution_.mode == ExecutionMode::kInnerBlas ? EinsumThreading::kGemm
-                                                     : EinsumThreading::kAuto,
-      execution_.blas};
+  const auto execution = EinsumPolicyFor(execution_);
   const auto scale = reference_.HamiltonianModel().CoulombScale();
   context.Validate([&] {
     reference_.Validate();
@@ -547,11 +536,11 @@ SpinMP2Method<Reference>::RunDistributed(ExecutionContext& context,
       std::array<std::uint64_t, 2>{scratch != nullptr, gradient});
   const auto allocator = molecule.GetAllocator();
   BudgetAllocator phase(allocator,
-                        std::min(owner->AvailableBytes(), context_room()));
+                        owner->AvailableBytes(context.MemoryLimit()));
   const auto p = phase.GetAllocator();
   const auto available = [&] {
-    return std::min(
-        {phase.AvailableBytes(), owner->AvailableBytes(), context_room()});
+    return std::min(phase.AvailableBytes(),
+                    owner->AvailableBytes(context.MemoryLimit()));
   };
   DistributedSpinMP2Result<W, T> result(scf);
   result.coulomb_scale_ = scale;
@@ -653,8 +642,9 @@ SpinMP2Method<Reference>::RunDistributed(ExecutionContext& context,
     const auto output = result.blocks_[block]->Handle();
     Buffer<T> integrals;
     const auto ao_pairs = PairCount(frame.dimension, PairKind::kSymmetric);
-    const auto producers =
-        context.Size() == 1 ? 1UZ : std::max(4UZ, std::size_t(context.Size()));
+    const auto producers = context.Size() == 1
+                               ? 1UZ
+                               : std::max(4UZ, as<std::size_t>(context.Size()));
     AO2MOGtoOutcoreOptions options{
         .ao_panel = std::min(256UZ, (ao_pairs - 1) / producers + 1),
         .row_tile = nv,

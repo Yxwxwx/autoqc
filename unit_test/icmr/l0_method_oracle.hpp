@@ -20,6 +20,7 @@
 #include "utils/cast.hpp"
 #include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
+#include "utils/orthogonalization.hpp"
 #include "utils/parallel.hpp"
 #include "utils/solver.hpp"
 #include "wick/multireference.hpp"
@@ -270,22 +271,45 @@ std::vector<std::vector<T>> L0OrthonormalizeSpan(
     return {};
   }
   const auto dim = vecs[0].size();
-  std::vector<T> gram(m * m, T{});
-  for (std::size_t i = 0; i < m; ++i) {
-    for (std::size_t j = i; j < m; ++j) {
-      const T v = L0DeterminantSpace::Inner(vecs[i], vecs[j]);
-      gram[i * m + j] = v;
-      if (i != j) {
-        gram[j * m + i] = ArrayConjugate(v);
-      }
+  // V has one determinant vector per column. VV† and V†V have the same
+  // nonzero spectrum. On the smaller Hilbert side U already spans the range.
+  const auto n = std::min(dim, m);
+  if (!n) {
+    return {};
+  }
+  auto columns = AllocateSolverBuffer<T>(allocator, ArrayMultiply(dim, m));
+  for (auto j = 0UZ; j < m; ++j) {
+    ArrayRequire(vecs[j].size() == dim, ArrayErrorCode::kShape);
+    for (auto i = 0UZ; i < dim; ++i) {
+      columns.Data()[i * m + j] = vecs[j][i];
     }
   }
+  const auto v = NDArray<const T, 2>(columns.Span(), {dim, m});
+  auto data = AllocateSolverBuffer<T>(allocator, ArrayMultiply(n, n));
+  NDArray<T, 2> gram(data.Span(), {n, n});
+  if (dim < m) {
+    MatmulInto(v, v.Adjoint(), gram);
+    const auto [values, u] =
+        HermitianPartEigenpairs(gram.AsConst(), allocator, allocator);
+    ArrayRequire(values.Span().front() >= -1e-9, ArrayErrorCode::kNumeric);
+    const auto first =
+        as<std::size_t>(std::ranges::upper_bound(values.Span(), threshold) -
+                        values.Span().begin());
+    std::vector<std::vector<T>> basis(n - first, std::vector<T>(dim));
+    for (auto i = 0UZ; i < basis.size(); ++i) {
+      for (auto j = 0UZ; j < n; ++j) {
+        basis[i][j] = u.Data()[j * n + first + i];
+      }
+    }
+    return basis;
+  }
+  MatmulInto(v.Adjoint(), v, gram);
   ICMetricOptions mo;
   mo.threshold = threshold;
   mo.negative_tolerance = 1e-9;
   mo.refine_gram = true;
-  const auto ms = ICMetricSpace<T>::Build(NDArray<const T, 2>(gram, {m, m}),
-                                          allocator, allocator, mo);
+  const auto ms =
+      ICMetricSpace<T>::Build(gram.AsConst(), allocator, allocator, mo);
   const auto r = ms.KeptDimension();
   const auto x = ms.Transform();
   std::vector<std::vector<T>> basis(r, std::vector<T>(dim, T{}));

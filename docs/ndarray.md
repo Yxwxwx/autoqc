@@ -54,6 +54,8 @@ singleton 和空轴不参与非重叠判定，极端 stride 不取有符号绝�
 计划的保守工作区。绑定参数仅描述输出布局；shape 从表达式/输入尺寸推导，Prepare
 会复制 stride 元数据，计划不借用传入 span、不拥有输出。数据地址与 origin 可在执行
 时重新绑定。所有执行仍检查输入布局、输出形状及 alias。
+判断是否需要转存时，长度为 1 的轴只有一个地址，即使切片步长为零也可直写。
+调用方仍须提供绑定时的步长，包括这些轴。
 
     auto strides = output.strides();
     autoqc::EinsumPlan<double> plan(allocator, "ik,kj->ij", inputs,
@@ -199,7 +201,9 @@ limit, execution, output_strides)` 导入紧凑的冻结路径，避免为每一
 析构不通信；尚有 lease/plan 或开放的 RMA 窗口时析构 fail-fast。普通 raw view 的存活由调用者保证。
 外部 ModuleResources payload 必须在同一有效 phase 内使用；它不是自动延长寿命的 slot lease。
 
-`Query` 本地、无分配：`bytes` 是本 rank payload，`metadata_bytes` 包含稳定描述符和边界/offset 容量，
+`GlobalArray<T,R>::Query(spec, ranks, process)` 可在编译期计算指定 rank 的本地容量。
+准备期的 `Query(context, spec)` 使用同一算法，两者都不分配或通信。
+`bytes` 是本 rank payload，`metadata_bytes` 包含稳定描述符和边界/offset 容量，
 `TotalBytes()` 是两者之和。构造的 byte limit 包含两者并受 context 的 rank 内存上限限制；借用 payload 仍计入活跃容量，
 但不会再次分配。实际 PMR 分配受 BudgetAllocator 限制。方法的总预算还须合并所有同时存活对象、worker scratch 和通信 panels；
 不能把单个 GA 的检查理解为整个方法已自动完成总量 admission。MPI/BLAS 内部内存另计。

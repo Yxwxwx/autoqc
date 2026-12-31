@@ -2,7 +2,6 @@
 #define AUTOQC_WICK_PROGRAM_HPP
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cmath>
 #include <complex>
 #include <concepts>
@@ -19,7 +18,9 @@
 
 #include "utils/allocator.hpp"
 #include "utils/autodiff.hpp"
+#include "utils/blas.hpp"
 #include "utils/cast.hpp"
+#include "utils/combinatorics.hpp"
 #include "utils/einsum.hpp"
 #include "utils/einsum_response.hpp"
 #include "utils/lapack.hpp"
@@ -54,6 +55,88 @@ struct WickContractionStep {
   double real, imaginary;
   bool first;
 };
+// Storage lifetime and reads depend only on the emitted graph. Reverse mode
+// retains both primals of each binary contraction.
+template <class Data>
+inline constexpr auto kWickSlotUses = [] {
+  struct Uses {
+    std::array<bool, Data::kSlots> read{}, derivative{};
+    std::size_t end = 0;
+  };
+  Uses uses{.derivative = Data::retained};
+  for (const auto& life : Data::lifetimes) {
+    ArrayRequire(life.first < life.second, ArrayErrorCode::kExpression);
+    uses.end = std::max(uses.end, life.second);
+  }
+  auto step = 0UZ;
+  for (const auto& spec : Data::steps) {
+    const auto valid = [&](std::size_t slot, std::size_t rank) {
+      return slot < Data::kSlots && Data::slots[slot].arity == rank &&
+             Data::lifetimes[slot].first <= step &&
+             step < Data::lifetimes[slot].second;
+    };
+    ArrayRequire(spec.output > Data::kLeaves &&
+                     valid(spec.output, spec.output_rank) &&
+                     spec.ranks[0] <= Data::kAxes &&
+                     spec.ranks[1] <= Data::kAxes - spec.ranks[0] &&
+                     spec.output_rank <= spec.ranks[0] + spec.ranks[1],
+                 ArrayErrorCode::kExpression);
+    const bool binary = spec.inputs[1] != Data::kLeaves;
+    for (auto p = 0UZ; p < (binary ? 2UZ : 1UZ); ++p) {
+      const auto input = spec.inputs[p];
+      ArrayRequire(valid(input, spec.ranks[p]), ArrayErrorCode::kExpression);
+      uses.read[input] = true;
+      if (binary) {
+        uses.derivative[input] = true;
+      }
+    }
+    ++step;
+  }
+  return uses;
+}();
+
+// A single worker owns all images of both swaps, including diagonals.
+template <class T>
+static void WickPairedPermutation(const T* x, T* y, std::size_t m,
+                                  std::size_t n, std::array<std::size_t, 4> a,
+                                  std::array<std::size_t, 4> b, int threads,
+                                  double sign, bool first) {
+  ForEachWorker(threads, [&](int worker, int team) {
+    const auto write = [&](std::size_t off, T z0, T z1, T z2, T z3) {
+      auto v = z0;
+      if (!first) {
+        v += y[off];
+      }
+      v -= z1;
+      v -= z2;
+      y[off] = v + z3;
+    };
+    for (auto id = as<std::size_t>(worker);
+         id < PairCount(m, PairKind::kSymmetric); id += as<std::size_t>(team)) {
+      const auto [i, j] = PairCoordinates(id, m, PairKind::kSymmetric);
+      const auto u = i * a[0] + j * a[1], v = j * a[0] + i * a[1];
+      const auto r = i * b[0] + j * b[1], s = j * b[0] + i * b[1];
+      for (auto k = 0UZ; k < n; ++k) {
+        for (auto l = 0UZ; l <= k; ++l) {
+          const auto p = k * a[2] + l * a[3], q = l * a[2] + k * a[3];
+          const auto h = k * b[2] + l * b[3], g = l * b[2] + k * b[3];
+          const T x0 = sign * x[u + p], x1 = sign * x[u + q],
+                  x2 = sign * x[v + p], x3 = sign * x[v + q];
+          write(r + h, x0, x1, x2, x3);
+          if (l < k) {
+            write(r + g, x1, x0, x3, x2);
+          }
+          if (j < i) {
+            write(s + h, x2, x3, x0, x1);
+            if (l < k) {
+              write(s + g, x3, x2, x1, x0);
+            }
+          }
+        }
+      }
+    }
+  });
+}
 // A real Wick coefficient stays real when permuting a complex tensor.
 // Local and owner-computes plans must use the same scalar arithmetic.
 template <class T>
@@ -81,22 +164,31 @@ class WickContractionWorkspace {
   using Binding = WickContractionInput<T, Data::kRank>;
   using CanonicalSpec = WickCanonicalOutputSpec<Data::kRank>;
   using OutputMask = std::array<bool, Data::outputs.size()>;
+  using LeafShapes = std::array<std::span<const std::size_t>, Data::kLeaves>;
+  // No storage or strides are needed to place the dense intermediate slots.
+  static constexpr auto DenseLayout(
+      const LeafShapes& shapes,
+      WickContractionMode mode = WickContractionMode::kValue,
+      std::span<const bool> outputs = {}) {
+    return LayoutFor(DenseCounts(shapes), mode, Dependencies(outputs));
+  }
   // Assign whole outputs by operand traffic, including shared dependencies
   // on each consumer. first_work charges the first worker in scalar elements.
   static OutputMask PartitionOutputs(std::span<const Binding> inputs,
                                      int worker, int workers,
                                      double first_work = 0) {
-    CheckLeaves(inputs);
+    return PartitionOutputs(ShapesOf(inputs), worker, workers, first_work);
+  }
+  static constexpr OutputMask PartitionOutputs(const LeafShapes& shapes,
+                                               int worker, int workers,
+                                               double first_work = 0) {
+    const auto counts = DenseCounts(shapes);
     constexpr auto n = Data::outputs.size();
     ArrayRequire(n && worker >= 0 && worker < workers && workers > 0,
                  ArrayErrorCode::kThread);
     ArrayRequire(std::isfinite(first_work) && first_work >= 0,
                  ArrayErrorCode::kNumeric);
-    std::array<double, Data::kSlots> sizes{};
-    for (auto i = 0UZ; i < Data::kSlots; ++i) {
-      sizes[i] = as<double>(i < Data::kLeaves ? ArrayProduct(inputs[i].shape())
-                                              : SlotElements(inputs, i));
-    }
+    const auto size = [&](auto i) { return as<double>(counts[i]); };
     std::array<double, n> weights{}, loads{};
     std::array<std::size_t, n> order{};
     for (auto i = 0UZ; i < n; ++i) {
@@ -105,8 +197,8 @@ class WickContractionWorkspace {
       const auto live = Dependencies(out);
       for (const auto& step : Data::steps) {
         if (live[step.output]) {
-          weights[i] += sizes[step.inputs[0]] + sizes[step.inputs[1]] +
-                        sizes[step.output];
+          weights[i] +=
+              size(step.inputs[0]) + size(step.inputs[1]) + size(step.output);
         }
       }
       order[i] = i;
@@ -129,25 +221,33 @@ class WickContractionWorkspace {
     return retained_[Data::outputs[i]];
   }
   static std::size_t ShadowElements(std::span<const Input> inputs) {
-    CheckLeaves(inputs);
+    const auto counts = DenseCounts(ShapesOf(inputs));
     std::size_t count = 0;
     for (std::size_t slot = 0; slot < Data::kSlots; ++slot) {
-      count = ArraySizeAdd(count, SlotElements(inputs, slot));
+      count = ArraySizeAdd(count, slot < Data::kLeaves
+                                      ? inputs[slot].Storage().size()
+                                      : counts[slot]);
     }
     (void)ArrayMultiply(count, sizeof(T));
     return count;
   }
-  static auto ValueLayout(
+  static constexpr auto ValueLayout(
       std::span<const Input> inputs,
       WickContractionMode mode = WickContractionMode::kValue) {
-    return LayoutFor(inputs, mode, {}, 0);
+    return DenseLayout(ShapesOf(inputs), mode);
   }
   static auto ValueLayout(std::span<const Binding> inputs,
                           std::span<const CanonicalSpec> canonical_outputs = {},
                           std::size_t min_pack_intermediate_elems = 65536,
                           std::span<const bool> outputs = {}) {
-    return LayoutFor(inputs, WickContractionMode::kValue, canonical_outputs,
-                     min_pack_intermediate_elems, outputs);
+    if (canonical_outputs.empty()) {
+      return DenseLayout(ShapesOf(inputs), WickContractionMode::kValue,
+                         outputs);
+    }
+    const auto info =
+        AnalyzeSlots(inputs, canonical_outputs, min_pack_intermediate_elems);
+    return LayoutFor(info.counts, WickContractionMode::kValue,
+                     Dependencies(outputs));
   }
   static std::size_t ValueElements(
       std::span<const Binding> inputs,
@@ -159,7 +259,7 @@ class WickContractionWorkspace {
                .Bytes() /
            sizeof(T);
   }
-  static std::size_t ValueElements(
+  static constexpr std::size_t ValueElements(
       std::span<const Input> inputs,
       WickContractionMode mode = WickContractionMode::kValue) {
     return ValueLayout(inputs, mode).Bytes() / sizeof(T);
@@ -173,7 +273,8 @@ class WickContractionWorkspace {
         retained_(Retained(mode)),
         mode_(mode),
         sample_layout_(sample_layout),
-        metadata_(allocator, 64UZ * 1024) {
+        metadata_(allocator, 64UZ * 1024),
+        policy_{.einsum = execution} {
     ArrayRequire(sample_layout <= WickSampleLayout::kJointExchange,
                  ArrayErrorCode::kLayout);
     Initialize(inputs, workspace_limit, execution, {});
@@ -198,9 +299,6 @@ class WickContractionWorkspace {
         policy_(policy) {
     ArrayRequire(Data::kSlots > Data::kLeaves, ArrayErrorCode::kLayout);
     packed_.emplace(metadata_.GetAllocator(), allocator);
-    packed_->bindings.resize(Data::kSlots);
-    packed_->panels.resize(Data::steps.size());
-    packed_->canon_unary.resize(Data::steps.size());
     Initialize(inputs, workspace_limit, policy.einsum, canonical_outputs,
                outputs);
   }
@@ -292,7 +390,7 @@ class WickContractionWorkspace {
       Allocator allocator, std::size_t budget,
       const WickContractionWorkspace* alternate = nullptr) const {
     using Step = typename Repeat::Step;
-    static constexpr auto steps = [] {
+    static constexpr auto kSteps = [] {
       auto changed = Data::retained;
       for (auto i = 0UZ; i < Data::kLeaves; ++i) {
         changed[i] = varies(i);
@@ -336,8 +434,8 @@ class WickContractionWorkspace {
     }
     Repeat batch;
     std::size_t count = 0;
-    for (auto i = 0UZ; i < steps.size(); ++i) {
-      if (steps[i] == Step::kSave) {
+    for (auto i = 0UZ; i < kSteps.size(); ++i) {
+      if (kSteps[i] == Step::kSave) {
         const auto slot = Data::steps[i].output;
         if (alternate &&
             !std::ranges::equal(Shape(slot), alternate->Shape(slot))) {
@@ -357,7 +455,7 @@ class WickContractionWorkspace {
         batch.owner_ = this;
         batch.alternate_ = alternate;
         batch.values_ = std::move(buf).Value();
-        batch.steps_ = steps;
+        batch.steps_ = kSteps;
       }
     }
     return batch;
@@ -432,7 +530,7 @@ class WickContractionWorkspace {
         const auto new_sec = rule.EvalSector(grp, sa, sb);
         if (spec.first) {
           packed_->bindings[spec.output].SetSymmetrySector(new_sec);
-        } else if (packed_->slot_is_read[spec.output]) {
+        } else if (kWickSlotUses<Data>.read[spec.output]) {
           ArrayRequire(
               packed_->bindings[spec.output].Symmetry().sector == new_sec,
               ArrayErrorCode::kLayout);
@@ -692,13 +790,12 @@ class WickContractionWorkspace {
   struct SlotAnalysis {
     std::array<std::size_t, Data::kSlots> counts{};
     std::array<bool, Data::kSlots> is_canon{};
-    std::array<CanonicalSpec, Data::kSlots> canon_specs{};
     std::array<bool, Data::kSlots> is_packed_interm{};
     std::array<std::size_t, Data::kSlots> packed_gcnt{};
     std::array<std::array<std::size_t, Data::kRank>, Data::kSlots>
-        packed_groups{}, packed_shape{};
+        packed_shape{};
   };
-  static bool IsBijectiveUnaryStep(std::size_t step) noexcept {
+  static constexpr bool IsBijectiveUnaryStep(std::size_t step) noexcept {
     const auto& spec = Data::steps[step];
     if (PortCount(step) != 1 || spec.ranks[0] != spec.output_rank ||
         spec.output_rank == 0) {
@@ -724,16 +821,8 @@ class WickContractionWorkspace {
       std::span<const CanonicalSpec> canonical_outputs,
       std::size_t min_pack_intermediate_elems) {
     SlotAnalysis info{};
-    std::array<std::array<std::size_t, Data::kRank>, Data::kSlots> full_sh{};
-    for (std::size_t slot = 0; slot < Data::kSlots; ++slot) {
-      std::size_t count = 1;
-      for (std::size_t axis = 0; axis < Data::slots[slot].arity; ++axis) {
-        const auto [leaf, at] = Data::slots[slot].witnesses[axis];
-        full_sh[slot][axis] = inputs[leaf].shape()[at];
-        count = ArrayMultiply(count, full_sh[slot][axis]);
-      }
-      info.counts[slot] = count;
-    }
+    const auto shapes = ShapesOf(inputs);
+    info.counts = DenseCounts(shapes);
     if constexpr (std::is_same_v<Leaf, Binding>) {
       ArrayRequire(canonical_outputs.empty() ||
                        canonical_outputs.size() == Data::outputs.size(),
@@ -745,23 +834,13 @@ class WickContractionWorkspace {
         const auto slot = Data::outputs[r];
         ArrayRequire(slot > Data::kLeaves && Root(slot) == r,
                      ArrayErrorCode::kLayout);
-        // Ensure no step reads from a canonical root output slot.
-        bool read_by_step = false;
-        for (std::size_t step = 0; step < Data::steps.size(); ++step) {
-          const auto& sp = Data::steps[step];
-          if (sp.inputs[0] == slot ||
-              (PortCount(step) == 2 && sp.inputs[1] == slot)) {
-            read_by_step = true;
-            break;
-          }
-        }
-        ArrayRequire(!read_by_step, ArrayErrorCode::kLayout);
+        ArrayRequire(!kWickSlotUses<Data>.read[slot], ArrayErrorCode::kLayout);
         info.is_canon[slot] = true;
-        info.canon_specs[slot] = canonical_outputs[r];
+        const auto shape = SlotShape(shapes, slot);
         info.counts[slot] = canonical_outputs[r].ElementCount(
-            std::span(full_sh[slot]).first(Data::slots[slot].arity));
+            std::span(shape).first(Data::slots[slot].arity));
       }
-      if (min_pack_intermediate_elems > 0) {
+      if (!canonical_outputs.empty() && min_pack_intermediate_elems > 0) {
         std::array<std::size_t, Data::kSlots> writers{}, first_w{};
         std::array<bool, Data::kSlots> all_cons_canon_unary{};
         all_cons_canon_unary.fill(true);
@@ -815,7 +894,6 @@ class WickContractionWorkspace {
             if (pcount < info.counts[slot]) {
               info.is_packed_interm[slot] = true;
               info.packed_gcnt[slot] = pgc;
-              info.packed_groups[slot] = pg;
               info.packed_shape[slot] = ps;
               info.counts[slot] = pcount;
             }
@@ -825,7 +903,7 @@ class WickContractionWorkspace {
     }
     return info;
   }
-  static auto Dependencies(std::span<const bool> outputs) {
+  static constexpr auto Dependencies(std::span<const bool> outputs) {
     std::array<bool, Data::kSlots> live{};
     if (outputs.empty()) {
       live.fill(true);
@@ -840,30 +918,20 @@ class WickContractionWorkspace {
     }
     return live;
   }
-  template <class Leaf>
-  static auto LayoutFor(std::span<const Leaf> inputs, WickContractionMode mode,
-                        std::span<const CanonicalSpec> canonical_outputs = {},
-                        std::size_t min_pack_intermediate_elems = 0,
-                        std::span<const bool> outputs = {}) {
-    const auto live = Dependencies(outputs);
+  static constexpr auto LayoutFor(
+      const std::array<std::size_t, Data::kSlots>& counts,
+      WickContractionMode mode, const std::array<bool, Data::kSlots>& live) {
     static_assert(ModuleMemoryElement<T>);
-    CheckLeaves(inputs);
-    const auto info =
-        AnalyzeSlots(inputs, canonical_outputs, min_pack_intermediate_elems);
     const auto retained = Retained(mode);
-    std::size_t end = 0;
-    for (const auto& life : Data::lifetimes) {
-      end = std::max(end, life.second);
-    }
     std::array<ModuleMemorySlot, Data::kSlots> requests{};
     for (std::size_t slot = 0; slot < Data::kSlots; ++slot) {
       auto [first, last] = Data::lifetimes[slot];
       if (retained[slot]) {
-        last = end;
+        last = kWickSlotUses<Data>.end;
       }
       requests[slot] = ModuleMemorySlot::For<T>(
-          slot < Data::kLeaves || !live[slot] ? 0 : info.counts[slot], first,
-          last, MemoryPurpose::kPhase, alignof(T));
+          slot < Data::kLeaves || !live[slot] ? 0 : counts[slot], first, last,
+          MemoryPurpose::kPhase, alignof(T));
     }
     return ModuleMemoryPlan<Data::kSlots>::Prepare(requests);
   }
@@ -880,8 +948,7 @@ class WickContractionWorkspace {
                                      ? policy_.min_pack_intermediate_elems
                                      : 0UZ;
     const auto info = AnalyzeSlots(inputs, canonical_outputs, min_pack);
-    const auto layout =
-        LayoutFor(inputs, mode_, canonical_outputs, min_pack, outputs);
+    const auto layout = LayoutFor(info.counts, mode_, live_);
     ArrayRequire(values_.size() == layout.Bytes() / sizeof(T),
                  ArrayErrorCode::kWorkspace);
     for (const auto input : inputs) {
@@ -889,6 +956,11 @@ class WickContractionWorkspace {
                                        input.Storage().data(),
                                        input.Storage().size_bytes()),
                    ArrayErrorCode::kAliasing);
+    }
+    if constexpr (std::same_as<Leaf, Binding>) {
+      packed_->bindings.resize(Data::kSlots);
+      packed_->panels.resize(Data::steps.size());
+      packed_->canon_unary.resize(Data::steps.size());
     }
     canonical_root_ = info.is_canon;
     packed_interm_ = info.is_packed_interm;
@@ -1006,7 +1078,9 @@ class WickContractionWorkspace {
     if (HasDerivatives()) {
       for (std::size_t slot = 0; slot < Data::kSlots; ++slot) {
         shadow_offsets_[slot] = shadow_count_;
-        shadow_count_ = ArraySizeAdd(shadow_count_, SlotElements(inputs, slot));
+        shadow_count_ = ArraySizeAdd(
+            shadow_count_, slot < Data::kLeaves ? inputs[slot].Storage().size()
+                                                : info.counts[slot]);
       }
       (void)ArrayMultiply(shadow_count_, sizeof(T));
     }
@@ -1019,13 +1093,6 @@ class WickContractionWorkspace {
       for (std::size_t leaf = 0; leaf < Data::kLeaves; ++leaf) {
         slot_sym[leaf] = inputs[leaf].Symmetry();
         packed_->slot_sym_active[leaf] = slot_sym[leaf].IsActive();
-      }
-      for (std::size_t step = 0; step < Data::steps.size(); ++step) {
-        const auto& spec = Data::steps[step];
-        packed_->slot_is_read[spec.inputs[0]] = true;
-        if (PortCount(step) == 2) {
-          packed_->slot_is_read[spec.inputs[1]] = true;
-        }
       }
       for (std::size_t step = 0; step < Data::steps.size(); ++step) {
         const auto& spec = Data::steps[step];
@@ -1103,14 +1170,14 @@ class WickContractionWorkspace {
                 uowner(&packed_->resource);
             packed_->canon_unary[step] = uowner.template new_object<
                 WickCanonicalUnaryKernel<T, Data::kRank>>(
-                spec, a, info.canon_specs[spec.output], execution,
+                spec, a, canonical_outputs[Root(spec.output)], execution,
                 &packed_->resource);
             continue;
           }
           WickContractionPanels<T, Data::kRank> panel(
               spec, a, b, PortCount(step), workspace_limit, execution,
               &packed_->resource);
-          panel.SetCanonicalOutput(info.canon_specs[spec.output]);
+          panel.SetCanonicalOutput(canonical_outputs[Root(spec.output)]);
           std::pmr::polymorphic_allocator<WickContractionPanels<T, Data::kRank>>
               owner(&packed_->resource);
           packed_->panels[step] =
@@ -1161,17 +1228,18 @@ class WickContractionWorkspace {
         bind(std::span(domains).first(spec.output_rank));
       }
       auto ports = Ports(step);
-      const auto width = spec.ranks[0] + spec.ranks[1];
-      const bool prepared =
-          [&]<std::size_t... axis>(std::index_sequence<axis...>) {
-            return ((width == axis
-                         ? (Prepare<axis>(step, metadata_.GetAllocator(), ports,
-                                          workspace_limit, execution),
-                            true)
-                         : false) ||
-                    ...);
-          }(std::make_index_sequence<Data::kAxes + 1>{});
-      ArrayRequire(prepared, ArrayErrorCode::kExpression);
+      const auto count = PortCount(step);
+      const auto axes = std::span(spec.labels);
+      const std::array<std::span<const int>, 2> labels{
+          axes.first(spec.ranks[0]),
+          axes.subspan(spec.ranks[0], spec.ranks[1])};
+      constexpr std::array order{std::pair{1UZ, 2UZ}};
+      plans_[step].emplace(metadata_.GetAllocator(),
+                           std::span(labels).first(count),
+                           std::span(spec.free_labels).first(spec.output_rank),
+                           std::span(order).first(count - 1),
+                           std::span<const Input>(ports).first(count),
+                           workspace_limit, execution, Strides(spec.output));
       scratch_ = std::max(scratch_, plans_[step]->WorkspaceElements());
       if constexpr (DerivativeScalar<T>) {
         if (HasDerivatives()) {
@@ -1383,19 +1451,6 @@ class WickContractionWorkspace {
       }
     }
   }
-  template <class Leaf>
-  static std::size_t SlotElements(std::span<const Leaf> inputs,
-                                  std::size_t slot) {
-    if (slot < Data::kLeaves) {
-      return inputs[slot].Storage().size();
-    }
-    std::size_t count = 1;
-    for (std::size_t axis = 0; axis < Data::slots[slot].arity; ++axis) {
-      const auto [leaf, at] = Data::slots[slot].witnesses[axis];
-      count = ArrayMultiply(count, inputs[leaf].shape()[at]);
-    }
-    return count;
-  }
   static constexpr auto DerivativeValues() {
     std::array<bool, Data::kSlots> needed{};
     for (const auto& step : Data::steps) {
@@ -1448,6 +1503,131 @@ class WickContractionWorkspace {
         std::span<const Input>(ports).first(PortCount(step)),
         Mutable(Data::steps[step].output), scratch, Coefficient(step));
   }
+  // Pairs exchanged by (1-P)(1-Q), in the order of the four actual
+  // summands. Layout or equal dimensions alone cannot justify this shortcut.
+  static consteval auto ExchangeAxes() {
+    std::array<std::array<std::uint8_t, 4>, Data::steps.size()> groups{};
+    for (auto i = 0UZ; i + 3 < Data::steps.size(); ++i) {
+      const auto& s = Data::steps[i];
+      if (s.inputs[1] != Data::kLeaves || s.ranks[0] != 4 ||
+          s.output_rank != 4 || s.conjugates[0] || s.imaginary != 0 ||
+          (s.real != 1 && s.real != -1 && s.real != .5 && s.real != -.5)) {
+        continue;
+      }
+      bool valid = true;
+      for (auto j = 0UZ; j < 4; ++j) {
+        const auto& t = Data::steps[i + j];
+        if (t.output != s.output || t.inputs != s.inputs ||
+            t.ranks != s.ranks || t.output_rank != 4 || t.conjugates[0] ||
+            t.imaginary != 0 ||
+            t.real != (j == 1 || j == 2 ? -s.real : s.real) || (j && t.first) ||
+            t.labels != s.labels) {
+          valid = false;
+        }
+      }
+      if (!valid || !IsBijectiveUnaryStep(i)) {
+        continue;
+      }
+      // The second and third terms swap disjoint pairs. Verify the
+      // combined term as well, even if all four axes have the same size.
+      std::array<std::uint8_t, 4> order{0, 1, 2, 3};
+      const auto mid =
+          std::partition(order.begin(), order.end(), [&](auto axis) {
+            return s.free_labels[axis] != Data::steps[i + 2].free_labels[axis];
+          });
+      if (mid != order.begin() + 2) {
+        continue;
+      }
+      auto labels = s.free_labels;
+      std::swap(labels[order[0]], labels[order[1]]);
+      if (labels != Data::steps[i + 2].free_labels) {
+        continue;
+      }
+      std::swap(labels[order[2]], labels[order[3]]);
+      if (labels != Data::steps[i + 3].free_labels) {
+        continue;
+      }
+      std::swap(labels[order[0]], labels[order[1]]);
+      if (labels != Data::steps[i + 1].free_labels) {
+        continue;
+      }
+      groups[i] = order;
+      i += 3;
+    }
+    return groups;
+  }
+  // A scalar multiple of (1-P)(1-Q) remains odd in the last two
+  // axes if one of the two swaps acts exactly on those axes.
+  static consteval auto OddSpectators() {
+    constexpr auto swaps = ExchangeAxes();
+    std::array<bool, Data::steps.size()> odd{};
+    for (auto i = 5UZ; i < odd.size(); ++i) {
+      if (!Data::ExternalStep(i)) {
+        continue;
+      }
+      const auto& axes = swaps[i - 5];
+      const auto& exchange = Data::steps[i - 5];
+      const auto& scale = Data::steps[i - 1];
+      if (axes[0] == axes[1] || (axes[0] < 2) != (axes[1] < 2) ||
+          !exchange.first || !scale.first ||
+          scale.ranks != std::array{0UZ, 4UZ} || scale.output_rank != 4 ||
+          scale.inputs[1] != exchange.output ||
+          Data::steps[i].inputs[0] != scale.output) {
+        continue;
+      }
+      odd[i] = true;
+      for (auto k = 0UZ; k < 4; ++k) {
+        odd[i] &=
+            scale.labels[k] == as<int>(k) && scale.free_labels[k] == as<int>(k);
+      }
+    }
+    return odd;
+  }
+  bool ExecuteExchange(std::size_t step) const {
+    if constexpr (Data::kAxes >= 4 && Data::steps.size() >= 4 &&
+                  (std::same_as<T, double> ||
+                   std::same_as<T, std::complex<double>>)) {
+      static constexpr auto kGroups = ExchangeAxes();
+      const auto& axes = kGroups[step];
+      if (axes[0] == axes[1] || mode_ != WickContractionMode::kValue) {
+        return false;
+      }
+      for (auto i = step; i <= step + 3; ++i) {
+        if (!plans_[i]) {
+          return false;
+        }
+        if constexpr (requires { Data::ExternalStep(i); }) {
+          if (Data::ExternalStep(i)) {
+            return false;
+          }
+        }
+      }
+      const auto& s = Data::steps[step];
+      const auto in = View(s.inputs[0]);
+      if (in.Size() < 32768 || !in.IsContiguous() || in.IsConjugated()) {
+        return false;
+      }
+      const auto out = Mutable(s.output);
+      std::array<std::size_t, 4> a{}, b{};
+      for (auto i = 0UZ; i < 4; ++i) {
+        const auto j = axes[i];
+        auto k = 0UZ;
+        while (s.labels[k] != s.free_labels[j]) {
+          ++k;
+        }
+        a[i] = as<std::size_t>(in.strides()[k]);
+        b[i] = as<std::size_t>(out.strides()[j]);
+      }
+      const auto& policy = policy_.einsum;
+      WickPairedPermutation(
+          in.data(), out.data(), out.shape()[axes[0]], out.shape()[axes[2]], a,
+          b,
+          policy.threading == EinsumThreading::kSerial ? 1 : policy.max_threads,
+          s.real, s.first);
+      return true;
+    }
+    return false;
+  }
   void ExecuteStep(std::size_t step, std::span<T> scratch,
                    WickExecutionProfile* profile = nullptr,
                    const Repeat* reuse = nullptr) const {
@@ -1460,9 +1640,7 @@ class WickContractionWorkspace {
     }
     if (packed_ && packed_->canon_unary[step]) {
       const auto& spec = Data::steps[step];
-      const double prev_total = sp ? sp->total_seconds : 0.0;
-      const auto prev_es = sp ? sp->executed_sym_blocks : 0ULL;
-      const auto prev_ss = sp ? sp->skipped_sym_blocks : 0ULL;
+      const auto before = sp ? *sp : WickStepProfile{};
       const auto in_slot = spec.inputs[0];
       const auto dst =
           values_.subspan(offsets_[spec.output], canonical_sizes_[spec.output]);
@@ -1471,27 +1649,18 @@ class WickContractionWorkspace {
                                           spec.first ? T{} : T{1}, sp);
       if (profile) {
         profile->einsum_steps += 1;
-        profile->einsum_total_seconds += (sp->total_seconds - prev_total);
-        profile->executed_sym_blocks += (sp->executed_sym_blocks - prev_es);
-        profile->skipped_sym_blocks += (sp->skipped_sym_blocks - prev_ss);
+        profile->einsum_total_seconds +=
+            (sp->total_seconds - before.total_seconds);
+        profile->executed_sym_blocks +=
+            (sp->executed_sym_blocks - before.executed_sym_blocks);
+        profile->skipped_sym_blocks +=
+            (sp->skipped_sym_blocks - before.skipped_sym_blocks);
       }
       return;
     }
     if (packed_ && packed_->panels[step]) {
       const auto& spec = Data::steps[step];
-      const double prev_total = sp ? sp->total_seconds : 0.0;
-      const double prev_dec = sp ? sp->decode_seconds : 0.0;
-      const double prev_pa = sp ? sp->pack_a_seconds : 0.0;
-      const double prev_pb = sp ? sp->pack_b_seconds : 0.0;
-      const double prev_g = sp ? sp->gemm_seconds : 0.0;
-      const double prev_sc = sp ? sp->scatter_seconds : 0.0;
-      const auto prev_gc = sp ? sp->gemm_calls : 0ULL;
-      const auto prev_pae = sp ? sp->pack_a_elements : 0ULL;
-      const auto prev_pbe = sp ? sp->pack_b_elements : 0ULL;
-      const auto prev_sce = sp ? sp->scatter_elements : 0ULL;
-      const auto prev_es = sp ? sp->executed_sym_blocks : 0ULL;
-      const auto prev_ss = sp ? sp->skipped_sym_blocks : 0ULL;
-      const auto prev_am = sp ? sp->actual_gemm_muls : 0ULL;
+      const auto before = sp ? *sp : WickStepProfile{};
       packed_->panels[step]->Execute(
           EffectiveBinding(spec.inputs[0]),
           PortCount(step) == 2 ? EffectiveBinding(spec.inputs[1])
@@ -1506,21 +1675,29 @@ class WickContractionWorkspace {
         if (sp->has_free_groups) {
           profile->free_reduced_steps += 1;
         }
-        profile->panel_total_seconds += (sp->total_seconds - prev_total);
-        profile->decode_seconds += (sp->decode_seconds - prev_dec);
-        profile->pack_a_seconds += (sp->pack_a_seconds - prev_pa);
-        profile->pack_b_seconds += (sp->pack_b_seconds - prev_pb);
-        profile->gemm_seconds += (sp->gemm_seconds - prev_g);
-        profile->scatter_seconds += (sp->scatter_seconds - prev_sc);
-        profile->gemm_calls += (sp->gemm_calls - prev_gc);
-        profile->pack_a_elements += (sp->pack_a_elements - prev_pae);
-        profile->pack_b_elements += (sp->pack_b_elements - prev_pbe);
-        profile->scatter_elements += (sp->scatter_elements - prev_sce);
-        profile->executed_sym_blocks += (sp->executed_sym_blocks - prev_es);
-        profile->skipped_sym_blocks += (sp->skipped_sym_blocks - prev_ss);
+        profile->panel_total_seconds +=
+            (sp->total_seconds - before.total_seconds);
+        profile->decode_seconds += (sp->decode_seconds - before.decode_seconds);
+        profile->pack_a_seconds += (sp->pack_a_seconds - before.pack_a_seconds);
+        profile->pack_b_seconds += (sp->pack_b_seconds - before.pack_b_seconds);
+        profile->gemm_seconds += (sp->gemm_seconds - before.gemm_seconds);
+        profile->scatter_seconds +=
+            (sp->scatter_seconds - before.scatter_seconds);
+        profile->gemm_calls += (sp->gemm_calls - before.gemm_calls);
+        profile->pack_a_elements +=
+            (sp->pack_a_elements - before.pack_a_elements);
+        profile->pack_b_elements +=
+            (sp->pack_b_elements - before.pack_b_elements);
+        profile->scatter_elements +=
+            (sp->scatter_elements - before.scatter_elements);
+        profile->executed_sym_blocks +=
+            (sp->executed_sym_blocks - before.executed_sym_blocks);
+        profile->skipped_sym_blocks +=
+            (sp->skipped_sym_blocks - before.skipped_sym_blocks);
         profile->nominal_gemm_muls += as<std::uint64_t>(sp->batch_size) *
                                       sp->m_full * sp->n_full * sp->k_full;
-        profile->actual_gemm_muls += (sp->actual_gemm_muls - prev_am);
+        profile->actual_gemm_muls +=
+            (sp->actual_gemm_muls - before.actual_gemm_muls);
       }
       return;
     }
@@ -1635,10 +1812,21 @@ class WickContractionWorkspace {
       if constexpr (!std::same_as<std::remove_cvref_t<Apply>, std::nullptr_t>) {
         if (Data::ExternalStep(step)) {
           const auto& spec = Data::steps[step];
-          external(View(spec.inputs[0], pinned), Mutable(spec.output),
-                   Coefficient(step), spec.first ? T{} : T{1});
+          const auto in = View(spec.inputs[0], pinned);
+          const auto out = Mutable(spec.output);
+          const auto beta = spec.first ? T{} : T{1};
+          if constexpr (std::invocable<Apply&, Input, NDArray<T>, T, T>) {
+            external(in, out, Coefficient(step), beta);
+          } else {
+            static constexpr auto kOdd = OddSpectators();
+            external(in, out, Coefficient(step), beta, kOdd[step]);
+          }
           continue;
         }
+      }
+      if (!repeat && !profile && ExecuteExchange(step)) {
+        step += 3;
+        continue;
       }
       const auto action = repeat ? repeat->steps_[step] : Step::kRun;
       if (!reuse || action == Step::kRun) {
@@ -1664,22 +1852,14 @@ class WickContractionWorkspace {
     state_ = derivatives_only ? WickContractionState::kDerivativeReady
                               : WickContractionState::kReady;
   }
-  static auto Retained(WickContractionMode mode) {
+  static constexpr auto Retained(WickContractionMode mode) {
     ArrayRequire(
         mode == WickContractionMode::kValue ||
             (mode == WickContractionMode::kDerivative && DerivativeScalar<T>),
         ArrayErrorCode::kLayout);
-    auto result = Data::retained;
-    if (mode == WickContractionMode::kDerivative) {
-      for (const auto& step : Data::steps) {
-        if (step.inputs[1] != Data::kLeaves) {
-          for (const auto input : step.inputs) {
-            result[input] = true;
-          }
-        }
-      }
-    }
-    return result;
+    return mode == WickContractionMode::kDerivative
+               ? kWickSlotUses<Data>.derivative
+               : Data::retained;
   }
   template <class V>
   void CheckBank(std::span<V> bank, std::span<T> scratch) const {
@@ -1784,64 +1964,42 @@ class WickContractionWorkspace {
     }
     return *bound_[slot];
   }
-  static std::size_t PortCount(std::size_t step) {
+  static constexpr std::size_t PortCount(std::size_t step) {
     return Data::steps[step].inputs[1] == Data::kLeaves ? 1 : 2;
   }
-  template <std::size_t axes, std::size_t n>
-  void PreparePorts(std::size_t step, Allocator allocator,
-                    const std::array<Input, 2>& ports, std::size_t limit,
-                    EinsumExecutionPolicy execution) {
-    const auto& spec = Data::steps[step];
-    ArrayRequire(spec.output_rank <= axes, ArrayErrorCode::kExpression);
-    StaticEinsumPath<T, n, axes> path;
-    std::copy_n(spec.ranks.begin(), n, path.ranks.begin());
-    path.output_rank = spec.output_rank;
-    std::copy_n(spec.labels.begin(), axes, path.labels.begin());
-    std::copy_n(spec.free_labels.begin(), spec.output_rank,
-                path.output.begin());
-    if constexpr (n == 2) {
-      path.order[0] = {1, 2};
-    }
-    std::size_t at = 0;
-    for (std::size_t i = 0; i < n; ++i) {
-      for (const auto size : ports[i].shape()) {
-        path.shapes[at++] = size;
-      }
-    }
-    plans_[step].emplace(allocator, path,
-                         std::span<const Input>(ports).first(n), limit,
-                         execution, Strides(spec.output));
-  }
-  template <std::size_t axes>
-  void Prepare(std::size_t step, Allocator allocator,
-               const std::array<Input, 2>& ports, std::size_t limit,
-               EinsumExecutionPolicy execution) {
-    if (PortCount(step) == 1) {
-      PreparePorts<axes, 1>(step, allocator, ports, limit, execution);
-    } else {
-      PreparePorts<axes, 2>(step, allocator, ports, limit, execution);
-    }
-  }
   template <class Leaf>
-  static void CheckLeaves(std::span<const Leaf> inputs) {
+  static constexpr LeafShapes ShapesOf(std::span<const Leaf> inputs) {
     ArrayRequire(inputs.size() == Data::kLeaves, ArrayErrorCode::kShape);
-    for (const auto& slot : Data::slots) {
-      ArrayRequire(slot.arity <= Data::kRank, ArrayErrorCode::kShape);
-      for (std::size_t axis = 0; axis < slot.arity; ++axis) {
-        const auto [leaf, at] = slot.witnesses[axis];
-        ArrayRequire(leaf < Data::kLeaves && at < Data::slots[leaf].arity,
-                     ArrayErrorCode::kShape);
-      }
+    LeafShapes shapes{};
+    for (auto i = 0UZ; i < inputs.size(); ++i) {
+      shapes[i] = inputs[i].shape();
     }
-    for (std::size_t leaf = 0; leaf < inputs.size(); ++leaf) {
-      ArrayRequire(inputs[leaf].Rank() == Data::slots[leaf].arity,
+    return shapes;
+  }
+  static constexpr auto SlotShape(const LeafShapes& shapes, std::size_t i) {
+    std::array<std::size_t, Data::kRank> shape{};
+    const auto& slot = Data::slots[i];
+    ArrayRequire(slot.arity <= Data::kRank, ArrayErrorCode::kShape);
+    for (auto axis = 0UZ; axis < slot.arity; ++axis) {
+      const auto [leaf, at] = slot.witnesses[axis];
+      ArrayRequire(leaf < Data::kLeaves && at < shapes[leaf].size(),
                    ArrayErrorCode::kShape);
-      for (std::size_t axis = 0; axis < inputs[leaf].Rank(); ++axis) {
-        const auto [other, at] = Data::slots[leaf].witnesses[axis];
-        ArrayRequire(inputs[leaf].shape()[axis] == inputs[other].shape()[at],
+      shape[axis] = shapes[leaf][at];
+    }
+    return shape;
+  }
+  static constexpr auto DenseCounts(const LeafShapes& shapes) {
+    std::array<std::size_t, Data::kSlots> counts{};
+    for (auto i = 0UZ; i < Data::kSlots; ++i) {
+      const auto shape = SlotShape(shapes, i);
+      const auto axes = std::span(shape).first(Data::slots[i].arity);
+      if (i < Data::kLeaves) {
+        ArrayRequire(std::ranges::equal(shapes[i], axes),
                      ArrayErrorCode::kShape);
       }
+      counts[i] = ArrayProduct(axes);
     }
+    return counts;
   }
   std::span<const std::size_t> Shape(std::size_t slot) const {
     return std::span(shapes_[slot]).first(payload_ranks_[slot]);
@@ -1922,7 +2080,6 @@ class WickContractionWorkspace {
     std::array<std::uint64_t, Data::kLeaves> external_epochs{};
     std::array<WickSymPropRule, Data::steps.size()> sym_rules{};
     std::array<bool, Data::kSlots> slot_sym_active{};
-    std::array<bool, Data::kSlots> slot_is_read{};
     std::size_t expanded_bytes = 0;
     bool has_explicit_epochs = false;
   };
@@ -1944,6 +2101,15 @@ struct WickEquationStep {
 
 template <LapackScalar T, class Data>
 class WickEquationPlan {
+  // The RI recipes know their arity and order; only the strides and
+  // extents vary. Bound short plans without inlining large CC expansions.
+  static constexpr bool kFixed =
+      Data::terms.size() == 1 && Data::uses.size() == Data::kMaxInputs &&
+      Data::kMaxInputs <= 3 && Data::labels.size() <= 8;
+  using Step = std::optional<EinsumPlan<T, kFixed ? Data::kMaxInputs : 0,
+                                        kFixed ? Data::labels.size() : 0>>;
+  using Steps =
+      std::conditional_t<kFixed, std::array<Step, 1>, std::pmr::vector<Step>>;
   static constexpr bool kTiled = requires { Data::free_axes; };
   struct TileState {
     std::array<std::size_t, Data::kDomains> domains{};
@@ -2011,13 +2177,24 @@ class WickEquationPlan {
             return NoTileState{};
           }
         }()),
-        metadata_(
-            allocator,
-            std::max(64UZ * 1024,
-                     ArrayMultiply(Data::terms.size(),
-                                   sizeof(std::optional<EinsumPlan<T>>)))),
+        metadata_(allocator,
+                  std::max(64UZ * 1024,
+                           ArrayMultiply(Data::terms.size(), sizeof(Step)))),
         plan_resource_(metadata_.GetAllocator()),
-        plans_(Data::terms.size(), &plan_resource_) {
+        plans_([&]() -> Steps {
+          if constexpr (kFixed) {
+            return {};
+          } else {
+            return Steps(Data::terms.size(), &plan_resource_);
+          }
+        }()) {
+    const auto origin_allocator = [&] {
+      if constexpr (kFixed) {
+        return nullptr;
+      } else {
+        return metadata_.GetAllocator();
+      }
+    }();
     for (std::size_t step = 0; step < Data::terms.size(); ++step) {
       const auto& spec = Data::terms[step];
       ArrayRequire(
@@ -2041,7 +2218,7 @@ class WickEquationPlan {
         offset += rank;
       }
       plans_[step].emplace(
-          metadata_.GetAllocator(), std::span(labels).first(spec.inputs),
+          origin_allocator, std::span(labels).first(spec.inputs),
           std::span(Data::output_labels)
               .subspan(step * Data::output_domains.size(),
                        Data::output_domains.size()),
@@ -2131,7 +2308,7 @@ class WickEquationPlan {
     Each(
         inputs,
         [&](auto, const auto& plan, auto selected) {
-          EinsumDerivative<T, 0, 0>{plan, selected}.CheckBuffers(
+          EinsumDerivative{plan, selected}.CheckBuffers(
               directions, writes, std::as_bytes(std::span(&directions, 1)));
         },
         origin);
@@ -2411,10 +2588,10 @@ class WickEquationPlan {
         inputs,
         [&](auto, const auto& plan, auto selected) {
           if constexpr (directional) {
-            EinsumDerivative<T, 0, 0>{plan, selected}.CheckBuffers(
+            EinsumDerivative{plan, selected}.CheckBuffers(
                 directions, writes, std::as_bytes(std::span(&adjoints, 1)));
           }
-          EinsumDerivative<T, 0, 0>{plan, selected}.CheckBuffers(
+          EinsumDerivative{plan, selected}.CheckBuffers(
               std::array{seed, seed_direction}, writes,
               std::as_bytes(std::span(&directions, 1)));
         },
@@ -2443,78 +2620,28 @@ class WickEquationPlan {
       tile_;
   ArenaAllocator metadata_;
   PmrResource plan_resource_;
-  std::pmr::vector<std::optional<EinsumPlan<T>>> plans_;
+  Steps plans_;
   std::size_t workspace_ = 0;
 };
 
-// Method-neutral outer/inner thread partitioning for independent contraction
-// tasks with explicit memory-budget admission and zero CPU oversubscription.
-struct WickTaskTeamPlan {
-  int outer_workers = 1;
-  int inner_threads = 1;
-};
+// Wick's optional pair parallelism budget is an estimate. Serial workspace
+// admission remains with the contraction plan.
+using WickTaskTeamPlan = TaskTeamPlan;
 
-inline WickTaskTeamPlan WickComputeOuterWorkers(
-    std::size_t task_count, int max_threads, std::size_t max_concurrent_workers,
-    std::size_t per_worker_bytes, std::size_t available_budget_bytes) noexcept {
-  const int threads = std::max(1, max_threads);
-  if (task_count <= 1 || threads <= 1 || max_concurrent_workers == 1) {
-    return {1, threads};
-  }
-#ifdef _OPENMP
-  if (omp_get_level() > 0) {
-    return {1, 1};
-  }
-#else
-  return {1, threads};
-#endif
-  std::size_t cap = std::min<std::size_t>(task_count, as<std::size_t>(threads));
-  if (max_concurrent_workers > 0) {
-    cap = std::min(cap, max_concurrent_workers);
-  }
-  if (per_worker_bytes > 0) {
-    const std::size_t by_mem = available_budget_bytes / per_worker_bytes;
-    cap = std::min(cap, std::max<std::size_t>(1, by_mem));
-  }
-  // Avoid starving cores when tight memory caps outer concurrency below half
-  // the thread budget; prefer 1 outer worker with full inner parallelism.
-  if (cap < 2 || (threads >= 4 && cap < as<std::size_t>((threads + 1) / 2))) {
-    return {1, threads};
-  }
-  const int outer = as<int>(cap);
-  const int inner = std::max(1, threads / outer);
-  return {outer, inner};
+constexpr WickTaskTeamPlan WickComputeOuterWorkers(std::size_t tasks,
+                                                   int threads,
+                                                   std::size_t worker_limit,
+                                                   std::size_t worker_bytes,
+                                                   std::size_t available) {
+  return TaskTeamPlan::Prepare(tasks, std::max(1, threads), worker_limit,
+                               worker_bytes, std::max(worker_bytes, available));
 }
 
-// Execute `task_count` independent tasks across `plan.outer_workers` OpenMP
-// workers. `worker_body(int worker_id, int outer_workers, EinsumExecutionPolicy
-// inner_policy, auto&& next_task)` lets each worker construct private reusable
-// workspaces once and dynamically claim task indices via `next_task()`.
 template <class WorkerBody>
-void WickParallelForTasks(std::size_t task_count, WickTaskTeamPlan plan,
-                          WorkerBody&& worker_body) {
-  if (task_count == 0) {
-    return;
-  }
-  const int outer = std::max(1, plan.outer_workers);
-  const int inner = std::max(1, plan.inner_threads);
-  const EinsumExecutionPolicy inner_policy{
-      inner, inner > 1 ? EinsumThreading::kAuto : EinsumThreading::kSerial};
-  std::atomic<std::size_t> cursor{0};
-  auto next_task = [&]() -> std::optional<std::size_t> {
-    const auto idx = cursor.fetch_add(1, std::memory_order_relaxed);
-    if (idx >= task_count) {
-      return std::nullopt;
-    }
-    return idx;
-  };
-  if (outer <= 1) {
-    worker_body(0, 1, inner_policy, next_task);
-    return;
-  }
-  ForEachWorker(outer, [&](int tid, int team) {
-    worker_body(tid, team, inner_policy, next_task);
-  });
+void WickParallelForTasks(std::size_t tasks, WickTaskTeamPlan plan,
+                          WorkerBody&& body) {
+  ParallelForTasks(tasks, plan, ConfiguredBlasCapabilities(),
+                   std::forward<WorkerBody>(body));
 }
 
 }  // namespace autoqc

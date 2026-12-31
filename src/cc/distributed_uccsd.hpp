@@ -6,6 +6,7 @@
 #include <bit>
 #include <cmath>
 #include <complex>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <new>
@@ -17,19 +18,42 @@
 #include <utility>
 #include <variant>
 
+#include "ao2mo/kernels.hpp"
+#include "ao2mo/plan.hpp"
 #include "ao2mo/storage.hpp"
 #include "cc/cc.hpp"
 #include "cc/distributed_ccsd.hpp"
+#include "cc/iteration.hpp"
+#include "cc/kernels.hpp"
 #include "cc/uccsd_storage.hpp"
+#include "method.hpp"
+#include "mol/basis.hpp"
+#include "mol/gto_backend.hpp"
+#include "mol/gto_types.hpp"
 #include "mol/mole_io.hpp"
+#include "scf/iteration.hpp"
 #include "scf/soscf.hpp"
+#include "utils/allocator.hpp"
 #include "utils/cast.hpp"
+#include "utils/combinatorics.hpp"
+#include "utils/ga.hpp"
 #include "utils/ga_solver.hpp"
+#include "utils/lapack.hpp"
+#include "utils/linear_solver.hpp"
+#include "utils/linear_solver_storage.hpp"
+#include "utils/memory_plan.hpp"
+#include "utils/mixing.hpp"
 #include "utils/mixing_storage.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/parallel.hpp"
 #include "utils/scratch.hpp"
+#include "utils/solver.hpp"
 #include "utils/storage.hpp"
+#include "utils/threading.hpp"
 #include "wick/distributed.hpp"
+#if defined(AUTOQC_USE_MPI)
 #include "wick/distributed_program.hpp"
+#endif
 
 namespace autoqc {
 
@@ -289,7 +313,7 @@ static SolverReport UnrestrictedCCSDFieldAdjointInto(
       std::optional<decltype(owner.ReserveExternalBytes(0))> external;
       context.Validate([&] {
         auto reservation = scratch.ReserveBytes(kGmresFileCacheBytes);
-        ArrayRequire(bool(reservation), ArrayErrorCode::kWorkspace);
+        ArrayRequire(as<bool>(reservation), ArrayErrorCode::kWorkspace);
         held.emplace(std::move(reservation).Value());
         external.emplace(owner.ReserveExternalBytes(kGmresFileCacheBytes));
       });
@@ -393,6 +417,11 @@ static void UnrestrictedCCSDOrbitalGradient(
 template <LapackScalar T>
 class DistributedUnrestrictedCCSDResult {
  public:
+  ~DistributedUnrestrictedCCSDResult() = default;
+  DistributedUnrestrictedCCSDResult(const DistributedUnrestrictedCCSDResult&) =
+      delete;
+  DistributedUnrestrictedCCSDResult& operator=(
+      const DistributedUnrestrictedCCSDResult&) = delete;
   DistributedUnrestrictedCCSDResult(DistributedUnrestrictedCCSDResult&&) =
       default;
   DistributedUnrestrictedCCSDResult& operator=(
@@ -615,8 +644,8 @@ static void PublishUCCSDSameSpinResidual(
         const auto storage = buffer.first(panel.Size());
         for (unsigned ij = 0; ij <= unsigned(at[0] != at[1]); ++ij) {
           for (unsigned ab = 0; ab <= unsigned(at[2] != at[3]); ++ab) {
-            const std::array<int, 4> order{int(ij), int(1 - ij), int(2 + ab),
-                                           int(3 - ab)};
+            const std::array<int, 4> order{as<int>(ij), as<int>(1 - ij),
+                                           as<int>(2 + ab), as<int>(3 - ab)};
             std::array<std::size_t, 4> shape{}, target{};
             std::array<std::ptrdiff_t, 4> strides{};
             for (std::size_t axis = 0; axis < order.size(); ++axis) {
@@ -989,6 +1018,587 @@ UnrestrictedCCSDMethod<Reference>::RunWithOrbitalGradientInto(
 
 #endif
 
+template <std::size_t n_fields, class... Recipe>
+consteval auto UCCSDUsedFields(std::type_identity<std::tuple<Recipe...>>) {
+  std::array<bool, n_fields> used{};
+  const auto add = [&](const auto& uses) {
+    for (const auto use : uses) {
+      if (use.binding < used.size()) {
+        used[use.binding] = true;
+      }
+    }
+  };
+  (add(Recipe::uses), ...);
+  return used;
+}
+
+template <class Reference>
+template <class Recipes, std::size_t n_fields>
+void UnrestrictedCCSDMethod<Reference>::IterateCollective(
+    ExecutionContext& context, ScratchSession* scratch,
+    BudgetAllocator<>& phase, const auto& owner, const CCSDOptions& options,
+    const EinsumExecutionPolicy& execution,
+    DistributedUnrestrictedCCSDResult<T>& result, const auto& layout,
+    const auto& eps, const auto& fields, const auto& apply, std::size_t width,
+    bool selected_fields, bool seeded) {
+  using Result = DistributedUnrestrictedCCSDResult<T>;
+  auto& report = result.report_;
+  const auto& no = report.spin_occupied;
+  [[maybe_unused]] const auto& nv = report.spin_virtuals;
+  const auto& plan = layout.memory;
+  const auto all = std::span<const DistributedWickInput<T>>(fields);
+  const auto p = phase.GetAllocator();
+  const auto room = [&] {
+    return std::min(phase.AvailableBytes(),
+                    owner->AvailableBytes(context.MemoryLimit()));
+  };
+  Buffer<double> gaps;
+  context.Validate([&] {
+    ArrayRequire(ArrayMultiply(plan.elements, sizeof(double)) <= room(),
+                 ArrayErrorCode::kWorkspace);
+    gaps = GtoAllocate<double>(p, plan.elements);
+    std::ranges::fill(gaps.Span(), 1.);
+  });
+
+  CollectivePhase(context, [&] {
+    const auto panel = width * width * width * width;
+    const auto needed = seeded ? 0UZ : 2 * panel;
+    ArrayRequire(needed * sizeof(T) <= room(), ArrayErrorCode::kWorkspace);
+    auto buffer = GtoAllocate<T>(p, needed);
+    for (std::size_t block = 0; block < 5; ++block) {
+      const auto [arity, virtual_mask, spin_mask] =
+          kUnrestrictedCCSDSlots[n_fields + block];
+      (void)arity;
+      const auto init = [&]<std::size_t r>(GlobalArrayView<T, r> handle,
+                                           auto source) {
+        const bool same = r == 4 && block != 3;
+        const auto& descriptor = handle.Descriptor();
+        const auto load = [&](std::array<std::size_t, r> coords,
+                              std::size_t lane) {
+          const auto id = source.Descriptor().TileId(coords);
+          const auto extents = source.Descriptor().TileShape(id);
+          const auto slab =
+              buffer.Span().subspan(lane * panel, ArrayProduct(extents));
+          source.ReadTileInto(id, slab);
+          return NDArray<const T, r>(slab, extents);
+        };
+        for (std::size_t k = 0; k < descriptor.LocalTileCount(); ++k) {
+          const auto id = descriptor.LocalTileId(k);
+          const auto origin = descriptor.TileOrigin(id),
+                     coords = descriptor.Coordinates(id);
+          const auto lease = handle.WriteLocalTile(id);
+          const auto view = lease.View();
+          NDArray<const T, r> direct, exchange;
+          if (!seeded) {
+            if constexpr (r == 2) {
+              direct = load({coords[1], coords[0]}, 0);
+            } else {
+              direct = load({coords[0], coords[2], coords[1], coords[3]}, 0);
+              if (same) {
+                exchange =
+                    coords[2] == coords[3]
+                        ? direct
+                        : load({coords[0], coords[3], coords[1], coords[2]}, 1);
+              }
+            }
+          }
+          const auto offset =
+              as<std::size_t>(view.data() - result.right_.values.Span().data());
+          for (std::size_t i = 0; i < view.Size(); ++i) {
+            std::array<std::size_t, r> at{};
+            auto n = i;
+            for (std::size_t j = at.size(); j-- > 0;) {
+              at[j] = n % view.shape()[j];
+              n /= view.shape()[j];
+            }
+            if constexpr (r == 4) {
+              if (same && (origin[0] + at[0] == origin[1] + at[1] ||
+                           origin[2] + at[2] == origin[3] + at[3])) {
+                continue;
+              }
+            }
+            double gap = 0.;
+            for (std::size_t j = 0; j < at.size(); ++j) {
+              const auto spin = (spin_mask >> j) & 1UZ;
+              const bool vir = ((virtual_mask >> j) & 1UZ) != 0;
+              gap += (vir ? 1. : -1.) *
+                     eps[spin][origin[j] + at[j] + (vir ? no[spin] : 0)];
+            }
+            ArrayRequire(std::isfinite(gap) && gap != 0.,
+                         ArrayErrorCode::kNumeric);
+            gaps.Span()[offset + i] = gap;
+            if (seeded) {
+              continue;
+            }
+            if constexpr (r == 2) {
+              view.Storage()[i] = -direct.At({at[1], at[0]}) / gap;
+            } else {
+              const auto j = direct.At({at[0], at[2], at[1], at[3]});
+              const auto k =
+                  same ? exchange.At({at[0], at[3], at[1], at[2]}) : T{};
+              view.Storage()[i] = -ArrayConjugate(j - k) / gap;
+            }
+          }
+        }
+      };
+      if (block < 2) {
+        init(result.right_.singles[block]->Handle(),
+             std::get<GlobalArrayView<const T, 2>>(fields[4 * block + 1]));
+      } else {
+        init(result.right_.doubles[block - 2]->Handle(),
+             std::get<GlobalArrayView<const T, 4>>(
+                 fields[8 + 16 * (block - 2) + 10]));
+      }
+    }
+  });
+  const auto padding =
+      plan.elements - result.SinglesAlpha().Descriptor().LocalStorage().size() -
+      result.SinglesBeta().Descriptor().LocalStorage().size() -
+      result.DoublesAA().Descriptor().LocalStorage().size() -
+      result.DoublesAB().Descriptor().LocalStorage().size() -
+      result.DoublesBB().Descriptor().LocalStorage().size();
+  const auto space = GlobalArraySolverSpace<T, double>::Prepare(
+      context, padding, result.SinglesAlpha(), result.SinglesBeta(),
+      result.DoublesAA(), result.DoublesAB(), result.DoublesBB());
+  using Space = std::remove_cvref_t<decltype(space)>;
+  std::optional<MixingWorkspacePlan<Space, Space>> mixing_plan;
+  std::optional<Buffer<std::byte>> history;
+  context.Validate([&] {
+    mixing_plan.emplace(DIISWorkspace(space, space, options.mixing));
+    const auto needed = ArraySizeAdd(mixing_plan->Bytes(), layout.Bytes());
+    if (scratch && needed > room()) {
+      return;
+    }
+    ArrayRequire(needed <= room(), ArrayErrorCode::kWorkspace);
+    auto h = mixing_plan->Allocate(p);
+    ArrayRequire(bool(h), ArrayErrorCode::kWorkspace);
+    history.emplace(std::move(h).Value());
+  });
+#if defined(AUTOQC_USE_MPI)
+  if constexpr (std::same_as<T, double>) {
+    if (selected_fields && width > Result::kWidth && history) {
+      using Data = UnrestrictedCCSDCoulombContractionData;
+      using Program = DistributedWickValueProgram<Data, n_fields>;
+      typename Program::Shapes shapes{};
+      context.Validate([&] {
+        for (std::size_t i = 0; i < shapes.size(); ++i) {
+          shapes[i] = std::visit([](const auto view) { return view.shape(); },
+                                 fields[Data::bindings[i]]);
+        }
+      });
+      typename Result::State residual;
+      std::optional<Program> program;
+      try {
+        residual.Allocate(context, p, layout, room());
+        const auto ladder_work = std::max(CCSDLadderWork(no[0], nv[0]),
+                                          CCSDLadderWork(no[1], nv[1]));
+        program.emplace(context, p, shapes, width, room(),
+                        CCSDSharedExecution(execution, ladder_work));
+      } catch (const ArrayError& error) {
+        if (error.Code() != ArrayErrorCode::kWorkspace) {
+          throw;
+        }
+      }
+      if (program) {
+        CollectivePhase(context, [&] { program->Load(fields, false); });
+        program->Open();
+        try {
+          MixingWorkspace mixing(*mixing_plan, space, space, history->Span());
+          report.diis_history_resident_bytes =
+              ArrayMultiply(ArrayMultiply(2, mixing_plan->Capacity()),
+                            ArrayMultiply(plan.elements, sizeof(T)));
+          const auto before = phase.Stats().allocations;
+          CCSDIterateInto<T>(
+              result.right_.values.Span(), residual.values.Span(), gaps.Span(),
+              options, options.mixing, mixing, report, [&] {
+                CollectivePhase(context, [&] { program->Load(fields, true); });
+                program->Evaluate();
+                CollectivePhase(context, [&] {
+                  for (std::size_t spin = 0; spin < 2; ++spin) {
+                    program->Store(spin + 1, residual.singles[spin]->Handle());
+                  }
+                  for (std::size_t b = 0; b < 3; ++b) {
+                    program->Store(b + 3, residual.doubles[b]->Handle());
+                  }
+                  ZeroCCSDRepeatedDoubles(residual.doubles[0]->Handle());
+                  ZeroCCSDRepeatedDoubles(residual.doubles[2]->Handle());
+                });
+                return program->Energy();
+              });
+          report.hot_controlled_allocations =
+              phase.Stats().allocations - before;
+        } catch (...) {
+          program->Close();
+          throw;
+        }
+        program->Close();
+        return;
+      }
+    }
+  }
+#endif
+  if (context.Size() > 1) {
+    apply(all.subspan(n_fields), [](auto x) { x.OpenRemoteAccess(); });
+  }
+  const auto prepare = [&]<std::size_t index>() {
+    using Plan =
+        DistributedWickEquationPlan<T, std::tuple_element_t<index, Recipes>>;
+    std::array<std::size_t, (index == 0 ? 0 : index < 3 ? 2 : 4)> extent{};
+    std::span<const std::size_t> exact;
+    if constexpr (index != 0) {
+      if (selected_fields && width > Result::kWidth) {
+        const auto& out = [&]() -> const auto& {
+          if constexpr (index < 3) {
+            return result.right_.singles[index - 1]->Descriptor();
+          } else {
+            return result.right_.doubles[index - 3]->Descriptor();
+          }
+        }();
+        if (out.LocalTileCount()) {
+          extent = out.TileShape(out.LocalTileId(0));
+          exact = extent;
+          for (std::size_t i = 1; i < out.LocalTileCount(); ++i) {
+            if (out.TileShape(out.LocalTileId(i)) != extent) {
+              exact = {};
+              break;
+            }
+          }
+        }
+      }
+    }
+    return Plan(context, p, fields, room(), execution, {},
+                selected_fields ? Plan::Bindings::kStructuralZeros
+                                : Plan::Bindings::kAll,
+                exact);
+  };
+  auto energy = prepare.template operator()<0>();
+  auto sa = prepare.template operator()<1>();
+  auto sb = prepare.template operator()<2>();
+  auto aa = prepare.template operator()<3>();
+  auto ab = prepare.template operator()<4>();
+  auto bb = prepare.template operator()<5>();
+  using RemoteScratch = DistributedWickRemoteScratch<T>;
+  Buffer<typename RemoteScratch::Key> shared_keys;
+  const auto shared_stride = width * width * width * width;
+  Buffer<T> tile_error;
+  const auto solve = [&](auto& mixing) {
+    using Mixing = std::remove_cvref_t<decltype(mixing)>;
+    typename Result::State residual;
+    std::array<bool, 2> fold_same{};
+    Buffer<T> mirror;
+    if constexpr (!Mixing::kExternalHistory) {
+      residual.Allocate(context, p, layout, room());
+      if (selected_fields) {
+        for (std::size_t spin = 0; spin < fold_same.size(); ++spin) {
+          const auto& spec = layout.doubles[2 * spin];
+          fold_same[spin] = ArrayProduct(spec.shape) != 0 &&
+                            (spec.tile_shape[0] < spec.shape[0] ||
+                             spec.tile_shape[2] < spec.shape[2]);
+        }
+        if (fold_same[0] || fold_same[1]) {
+          context.Validate([&] {
+            if (shared_stride * sizeof(T) <= room()) {
+              auto storage = Buffer<T>::CreateForOverwrite(p, shared_stride);
+              if (storage) {
+                mirror = std::move(storage).Value();
+              }
+            }
+          });
+          if (context.MaxCount(!mirror.Size())) {
+            mirror = {};
+            fold_same.fill(false);
+          }
+        }
+      }
+    }
+    auto scratch_values = [&] {
+      if constexpr (requires { mixing.PrimalScratch(); }) {
+        return mixing.PrimalScratch();
+      } else if constexpr (Mixing::kBlockedFit) {
+        return std::span<T>{};
+      } else {
+        return mixing.FitStorage().Storage();
+      }
+    }();
+    // Admit the solver before using spare capacity for optional RMA panels.
+    aa.PrepareRemotePanelCache(room(), n_fields);
+    ab.PrepareRemotePanelCache(room(), n_fields);
+    bb.PrepareRemotePanelCache(room(), n_fields);
+    sa.PrepareRemotePanelCache(room(), n_fields);
+    sb.PrepareRemotePanelCache(room(), n_fields);
+    energy.PrepareRemotePanelCache(room(), n_fields);
+    const auto fixed_inputs = all.first(n_fields);
+    const auto dynamic_inputs = all.subspan(n_fields);
+    Buffer<T> cached_tiles;
+    if constexpr (!Mixing::kExternalHistory) {
+      if (context.Size() > 1) {
+        using Key = typename RemoteScratch::Key;
+        std::size_t tiles = 0;
+        apply(all, [&](auto x) {
+          const auto& d = x.Descriptor();
+          tiles = ArraySizeAdd(tiles, d.TileCount() - d.LocalTileCount());
+        });
+        const auto tile_bytes = shared_stride * sizeof(T);
+        const auto slots =
+            std::min({768UZ, tiles, room() / (sizeof(Key) + tile_bytes)});
+        if (slots) {
+          auto keys = Buffer<Key>::CreateForOverwrite(p, slots);
+          auto values = Buffer<T>::CreateForOverwrite(
+              p, ArrayMultiply(slots, shared_stride));
+          if (keys && values) {
+            shared_keys = std::move(keys).Value();
+            cached_tiles = std::move(values).Value();
+            scratch_values = cached_tiles.Span();
+          }
+        }
+      }
+    }
+    using Scope = typename RemoteScratch::Scope;
+    RemoteScratch shared(context, shared_keys.Span(), scratch_values,
+                         shared_stride,
+                         Mixing::kExternalHistory ? Scope::kRemoteAndExternal
+                                                  : Scope::kPrepared);
+    bool refresh = false;
+    auto* remote = shared_keys.Size() ? &shared : nullptr;
+    if constexpr (!Mixing::kExternalHistory) {
+      if (context.Size() > 1) {
+        bool has_dynamic_tiles = false;
+        CollectivePhase(context, [&] {
+          if (!remote) {
+            return;
+          }
+          const auto add = [&](std::size_t first) {
+            energy.AddRemoteInputs(shared, first);
+            sa.AddRemoteInputs(shared, first, residual.singles[0]->Handle());
+            sb.AddRemoteInputs(shared, first, residual.singles[1]->Handle());
+            aa.AddRemoteInputs(shared, first, residual.doubles[0]->Handle());
+            ab.AddRemoteInputs(shared, first, residual.doubles[1]->Handle());
+            bb.AddRemoteInputs(shared, first, residual.doubles[2]->Handle());
+          };
+          // Keep space for the per-iteration inputs before adding fields
+          // that are already eligible for the ordinary equation caches.
+          add(n_fields);
+          has_dynamic_tiles = shared.HasPreparedTiles();
+          add(0);
+          shared.Seal();
+          shared.Refresh(fixed_inputs);
+        });
+        remote = shared.HasPreparedTiles() ? &shared : nullptr;
+        refresh = context.MaxCount(has_dynamic_tiles) != 0;
+      }
+    }
+    bool first = true;
+    const auto start_iteration = [&] {
+      if (!std::exchange(first, false) && context.Size() > 1) {
+        apply(dynamic_inputs, [](auto x) { x.Sync(); });
+      }
+      if constexpr (Mixing::kExternalHistory) {
+        if (remote) {
+          shared.Reset();
+        }
+      } else if (refresh) {
+        CollectivePhase(context, [&] { shared.Refresh(dynamic_inputs); });
+      }
+      return energy.Value(remote);
+    };
+    const auto before = phase.Stats().allocations;
+    if constexpr (Mixing::kExternalHistory) {
+      const auto amplitudes = result.right_.values.Span();
+      CCSDIterateResidualTiles<T>(
+          amplitudes, gaps.Span(), options, options.mixing, mixing, report,
+          [&](std::size_t slot, std::span<T> candidate) {
+            const auto e = start_iteration();
+            double norm = 0., step_norm = 0.;
+            const auto emit = [&]<std::size_t r>(
+                                  auto& recipe,
+                                  GlobalArrayView<const T, r> model,
+                                  bool same) {
+              const auto& array = model.Descriptor();
+              recipe.ForEachResidualTile(
+                  model,
+                  [&](std::size_t tile, auto sub) {
+                    const auto lease = model.LocalTile(tile);
+                    const auto offset = as<std::size_t>(lease.View().data() -
+                                                        amplitudes.data());
+                    auto step = tile_error.Span().first(sub.Size());
+                    const auto origin = array.TileOrigin(tile);
+                    for (std::size_t i = 0; i < step.size(); ++i) {
+                      auto value = sub.Read(sub.LinearOffset(i));
+                      if constexpr (r == 4) {
+                        if (same) {
+                          const auto n = sub.shape();
+                          auto j = i;
+                          std::array<std::size_t, r> at{};
+                          for (std::size_t k = r; k-- > 0;) {
+                            at[k] = origin[k] + j % n[k];
+                            j /= n[k];
+                          }
+                          if (at[0] == at[1] || at[2] == at[3]) {
+                            value = T{};
+                          }
+                        }
+                      }
+                      ArrayRequire(SolverFinite(value),
+                                   ArrayErrorCode::kNumeric);
+                      norm = std::hypot(norm, std::abs(value));
+                      step[i] = -value / gaps.Span()[offset + i];
+                      step_norm = std::hypot(step_norm, std::abs(step[i]));
+                      candidate[offset + i] = amplitudes[offset + i] + step[i];
+                    }
+                    mixing.StoreErrorBlock(slot, offset, step);
+                  },
+                  remote);
+            };
+            emit(sa, result.SinglesAlpha(), false);
+            emit(sb, result.SinglesBeta(), false);
+            emit(aa, result.DoublesAA(), true);
+            emit(ab, result.DoublesAB(), false);
+            emit(bb, result.DoublesBB(), true);
+            context.Validate([&] {
+              for (std::size_t i = 1; i < plan.used; ++i) {
+                const auto end = plan.offsets[i - 1] + plan.counts[i - 1];
+                auto pad = candidate.subspan(end, plan.offsets[i] - end);
+                std::ranges::fill(pad, T{});
+                mixing.StoreErrorBlock(slot, end, pad);
+              }
+            });
+            return std::tuple{e, space.ReduceLocalNorm(norm),
+                              space.ReduceLocalNorm(step_norm)};
+          });
+    } else {
+      const std::array same{residual.doubles[0]->Handle(),
+                            residual.doubles[2]->Handle()};
+      const auto close_mirrors = [&] {
+        for (const auto x : same) {
+          if (x.Descriptor().RemoteAccessOpen()) {
+            x.CloseRemoteAccess();
+          }
+        }
+      };
+      try {
+        for (std::size_t spin = 0; spin < same.size(); ++spin) {
+          if (fold_same[spin]) {
+            same[spin].OpenRemoteAccess();
+          }
+        }
+        CCSDIterateInto<T>(
+            result.right_.values.Span(), residual.values.Span(), gaps.Span(),
+            options, options.mixing, mixing, report, [&] {
+              const auto e = start_iteration();
+              sa.ResidualInto(residual.singles[0]->Handle(), remote);
+              sb.ResidualInto(residual.singles[1]->Handle(), remote);
+              const auto same_spin = [&](auto& recipe, std::size_t spin) {
+                if (fold_same[spin]) {
+                  PublishUCCSDSameSpinResidual(recipe, same[spin],
+                                               mirror.Span(), remote, spin);
+                } else {
+                  recipe.ResidualInto(same[spin], remote);
+                }
+              };
+              same_spin(aa, 0);
+              ab.ResidualInto(residual.doubles[1]->Handle(), remote);
+              same_spin(bb, 1);
+              for (std::size_t spin = 0; spin < same.size(); ++spin) {
+                if (fold_same[spin]) {
+                  same[spin].Sync();
+                }
+              }
+              CollectivePhase(context, [&] {
+                ZeroCCSDRepeatedDoubles(residual.doubles[0]->Handle());
+                ZeroCCSDRepeatedDoubles(residual.doubles[2]->Handle());
+              });
+              return e;
+            });
+      } catch (...) {
+        close_mirrors();
+        throw;
+      }
+      close_mirrors();
+    }
+    report.hot_controlled_allocations = phase.Stats().allocations - before;
+  };
+#if defined(AUTOQC_USE_HDF5)
+  if (scratch && context.MaxCount(!history.has_value())) {
+    history.reset();
+    constexpr auto cache = DiskDIISWorkspace<T, Space>::kCache;
+    constexpr auto external =
+        cache.chunk_bytes + cache.metadata_bytes + cache.sieve_bytes;
+    std::optional<BudgetAllocator<>::Reservation> tracked;
+    std::optional<decltype(owner->ReserveExternalBytes(0))> reserved;
+    context.Validate([&] {
+      auto bytes = phase.ReserveBytes(external);
+      ArrayRequire(bool(bytes), ArrayErrorCode::kWorkspace);
+      tracked.emplace(std::move(bytes).Value());
+      reserved.emplace(owner->ReserveExternalBytes(external));
+      ArrayRequire(ArrayMultiply(shared_stride, sizeof(T)) <= room(),
+                   ArrayErrorCode::kWorkspace);
+      tile_error = GtoAllocate<T>(p, shared_stride);
+    });
+    std::size_t full_fit_minimum = 0;
+    context.Validate([&] {
+      full_fit_minimum =
+          DiskDIISWorkspace<T, Space>::MinimumBytes(space, *mixing_plan);
+    });
+    const bool blocked_fit = context.MaxCount(full_fit_minimum > room()) != 0;
+    if (context.NodeSize() < context.Size()) {
+      // Keep enough for the disk solver before admitting remote panels.
+      // Reloading small DIIS snapshots avoids repeated cross-node gets.
+      std::size_t cache_room = 0;
+      context.Validate([&] {
+        const auto minimum =
+            blocked_fit ? DiskDIISWorkspace<T, Space, true>::MinimumBytes(
+                              space, *mixing_plan)
+                        : full_fit_minimum;
+        const auto available = room();
+        cache_room = available - std::min(available, minimum);
+      });
+      using Key = typename RemoteScratch::Key;
+      const auto scratch_elements =
+          blocked_fit
+              ? (std::same_as<T, double>
+                     ? DiskDIISWorkspace<T, Space, true>::FactorElements(
+                           options.mixing.history)
+                     : 0UZ)
+              : space.StorageElements(options.mixing.history + 1);
+      const auto slots = std::min(
+          {256UZ, cache_room / sizeof(Key), scratch_elements / shared_stride});
+      if (slots) {
+        auto keys = Buffer<Key>::CreateForOverwrite(p, slots);
+        if (keys) {
+          shared_keys = std::move(keys).Value();
+        }
+      }
+      const auto lane = (cache_room - shared_keys.Bytes()) / 6;
+      aa.PrepareRemotePanelCache(lane, n_fields);
+      ab.PrepareRemotePanelCache(lane, n_fields);
+      bb.PrepareRemotePanelCache(lane, n_fields);
+      sa.PrepareRemotePanelCache(lane, n_fields);
+      sb.PrepareRemotePanelCache(lane, n_fields);
+      energy.PrepareRemotePanelCache(lane, n_fields);
+    }
+    report.blocked_diis = blocked_fit;
+    const auto stats =
+        blocked_fit
+            ? WithDiskDIISWorkspace<T, true>(space, options.mixing, *scratch,
+                                             "uccsd_half", p, room(), solve)
+            : WithDiskDIISWorkspace<T>(space, options.mixing, *scratch,
+                                       "uccsd_half", p, room(), solve);
+    report.external_payload_bytes =
+        std::max(report.external_payload_bytes, external);
+    report.diis_history_resident_bytes = stats.resident_bytes;
+    report.diis_history_spill_bytes = stats.written_bytes;
+    report.diis_history_reload_bytes = stats.read_bytes;
+  } else
+#endif
+  {
+    MixingWorkspace mixing(*mixing_plan, space, space, history->Span());
+    report.diis_history_resident_bytes =
+        ArrayMultiply(ArrayMultiply(2, mixing_plan->Capacity()),
+                      ArrayMultiply(plan.elements, sizeof(T)));
+    solve(mixing);
+  }
+}
+
 template <class Reference>
 DistributedUnrestrictedCCSDResult<typename UnrestrictedCCSDMethod<Reference>::T>
 UnrestrictedCCSDMethod<Reference>::RunCollective(
@@ -1000,27 +1610,17 @@ UnrestrictedCCSDMethod<Reference>::RunCollective(
   const auto& mol = scf.Molecule();
   const bool retain = orbital && orbital->coefficients;
   const auto owner = mol.ResourceOwner();
-  const auto process = AcquireDefaultResources();
   context.Require(bool(owner), ArrayErrorCode::kWorkspace);
-  const auto context_room = [&] {
-    const auto used = process->Limit() - process->AvailableBytes();
-    return context.MemoryLimit() - std::min(context.MemoryLimit(), used);
-  };
   auto a = mol.GetAllocator();
-  BudgetAllocator phase(a, std::min(owner->AvailableBytes(), context_room()));
+  BudgetAllocator phase(a, owner->AvailableBytes(context.MemoryLimit()));
   const auto p = phase.GetAllocator();
   const auto room = [&] {
-    return std::min(
-        {phase.AvailableBytes(), owner->AvailableBytes(), context_room()});
+    return std::min(phase.AvailableBytes(),
+                    owner->AvailableBytes(context.MemoryLimit()));
   };
   const auto frame = scf.Frame();
   const auto rank = scf.Report().rank, nao = frame.dimension;
-  const auto execution = EinsumExecutionPolicy{
-      execution_.max_threads,
-      execution_.mode == ExecutionMode::kSerial      ? EinsumThreading::kSerial
-      : execution_.mode == ExecutionMode::kInnerBlas ? EinsumThreading::kGemm
-                                                     : EinsumThreading::kAuto,
-      execution_.blas};
+  const auto execution = EinsumPolicyFor(execution_);
   auto options = options_;
   const auto scale = reference_.HamiltonianModel().CoulombScale();
   std::array<std::size_t, 2> no{}, nv{};
@@ -1073,18 +1673,8 @@ UnrestrictedCCSDMethod<Reference>::RunCollective(
                  CompactUnrestrictedCCSDDoublesAAPlanRecipeData,
                  CompactUnrestrictedCCSDDoublesABPlanRecipeData,
                  CompactUnrestrictedCCSDDoublesBBPlanRecipeData>>;
-  constexpr auto used_fields = []<class... Recipe>(std::tuple<Recipe...>*) {
-    std::array<bool, n_fields> used{};
-    const auto add = [&](const auto& uses) {
-      for (const auto use : uses) {
-        if (use.binding < used.size()) {
-          used[use.binding] = true;
-        }
-      }
-    };
-    (add(Recipe::uses), ...);
-    return used;
-  }(static_cast<Recipes*>(nullptr));
+  constexpr auto used_fields =
+      UCCSDUsedFields<n_fields>(std::type_identity<Recipes>{});
   const bool selected_fields =
       real && context.Size() > 1 && !orbital && !scratch;
   const auto shape = [&]<std::size_t r>(std::size_t slot) {
@@ -1096,7 +1686,7 @@ UnrestrictedCCSDMethod<Reference>::RunCollective(
   report.frozen_core = frozen_core_;
   if (storage == UCCSDAmplitudeStorage::kAuto && !orbital && !restart &&
       !checkpoint_layout && context.Size() == 1 &&
-      context_room() >= owner->AvailableBytes()) {
+      owner->AvailableBytes(context.MemoryLimit()) >= owner->AvailableBytes()) {
     std::optional<UnrestrictedCCSDResult<T>> local;
     try {
       local.emplace(Run());
@@ -1105,7 +1695,7 @@ UnrestrictedCCSDMethod<Reference>::RunCollective(
         throw;
       }
     } catch (const std::bad_alloc&) {
-      // Integral panels can fit without the full local AO/MO arrays.
+      local.reset();
     }
     if (local) {
       no = local->Report().spin_occupied;
@@ -2014,571 +2604,9 @@ UnrestrictedCCSDMethod<Reference>::RunCollective(
     for (std::size_t b = 0; b < result.right_.doubles.size(); ++b) {
       fields[n_fields + 2 + b] = result.right_.doubles[b]->Handle().AsConst();
     }
-    {
-      Buffer<double> gaps;
-      context.Validate([&] {
-        ArrayRequire(ArrayMultiply(plan.elements, sizeof(double)) <= room(),
-                     ArrayErrorCode::kWorkspace);
-        gaps = GtoAllocate<double>(p, plan.elements);
-        std::ranges::fill(gaps.Span(), 1.);
-      });
-
-      CollectivePhase(context, [&] {
-        const auto panel = width * width * width * width;
-        const auto needed = seed ? 0UZ : 2 * panel;
-        ArrayRequire(needed * sizeof(T) <= room(), ArrayErrorCode::kWorkspace);
-        auto buffer = GtoAllocate<T>(p, needed);
-        for (std::size_t block = 0; block < 5; ++block) {
-          const auto [arity, virtual_mask, spin_mask] =
-              kUnrestrictedCCSDSlots[n_fields + block];
-          (void)arity;
-          const auto init = [&]<std::size_t r>(GlobalArrayView<T, r> handle,
-                                               auto source) {
-            const bool same = r == 4 && block != 3;
-            const auto& descriptor = handle.Descriptor();
-            const auto load = [&](std::array<std::size_t, r> coords,
-                                  std::size_t lane) {
-              const auto id = source.Descriptor().TileId(coords);
-              const auto extents = source.Descriptor().TileShape(id);
-              const auto slab =
-                  buffer.Span().subspan(lane * panel, ArrayProduct(extents));
-              source.ReadTileInto(id, slab);
-              return NDArray<const T, r>(slab, extents);
-            };
-            for (std::size_t k = 0; k < descriptor.LocalTileCount(); ++k) {
-              const auto id = descriptor.LocalTileId(k);
-              const auto origin = descriptor.TileOrigin(id),
-                         coords = descriptor.Coordinates(id);
-              const auto lease = handle.WriteLocalTile(id);
-              const auto view = lease.View();
-              NDArray<const T, r> direct, exchange;
-              if (!seed) {
-                if constexpr (r == 2) {
-                  direct = load({coords[1], coords[0]}, 0);
-                } else {
-                  direct =
-                      load({coords[0], coords[2], coords[1], coords[3]}, 0);
-                  if (same) {
-                    exchange =
-                        coords[2] == coords[3]
-                            ? direct
-                            : load({coords[0], coords[3], coords[1], coords[2]},
-                                   1);
-                  }
-                }
-              }
-              const auto offset = as<std::size_t>(
-                  view.data() - result.right_.values.Span().data());
-              for (std::size_t i = 0; i < view.Size(); ++i) {
-                std::array<std::size_t, r> at{};
-                auto n = i;
-                for (std::size_t j = at.size(); j-- > 0;) {
-                  at[j] = n % view.shape()[j];
-                  n /= view.shape()[j];
-                }
-                if constexpr (r == 4) {
-                  if (same && (origin[0] + at[0] == origin[1] + at[1] ||
-                               origin[2] + at[2] == origin[3] + at[3])) {
-                    continue;
-                  }
-                }
-                double gap = 0.;
-                for (std::size_t j = 0; j < at.size(); ++j) {
-                  const auto spin = (spin_mask >> j) & 1UZ;
-                  const bool vir = ((virtual_mask >> j) & 1UZ) != 0;
-                  gap += (vir ? 1. : -1.) *
-                         eps[spin][origin[j] + at[j] + (vir ? no[spin] : 0)];
-                }
-                ArrayRequire(std::isfinite(gap) && gap != 0.,
-                             ArrayErrorCode::kNumeric);
-                gaps.Span()[offset + i] = gap;
-                if (seed) {
-                  continue;
-                }
-                if constexpr (r == 2) {
-                  view.Storage()[i] = -direct.At({at[1], at[0]}) / gap;
-                } else {
-                  const auto j = direct.At({at[0], at[2], at[1], at[3]});
-                  const auto k =
-                      same ? exchange.At({at[0], at[3], at[1], at[2]}) : T{};
-                  view.Storage()[i] = -ArrayConjugate(j - k) / gap;
-                }
-              }
-            }
-          };
-          if (block < 2) {
-            init(result.right_.singles[block]->Handle(),
-                 focks[4 * block + 1]->Handle().AsConst());
-          } else {
-            init(result.right_.doubles[block - 2]->Handle(),
-                 integrals[block - 2][10]->Handle().AsConst());
-          }
-        }
-      });
-      const auto padding =
-          plan.elements -
-          result.SinglesAlpha().Descriptor().LocalStorage().size() -
-          result.SinglesBeta().Descriptor().LocalStorage().size() -
-          result.DoublesAA().Descriptor().LocalStorage().size() -
-          result.DoublesAB().Descriptor().LocalStorage().size() -
-          result.DoublesBB().Descriptor().LocalStorage().size();
-      const auto space = GlobalArraySolverSpace<T, double>::Prepare(
-          context, padding, result.SinglesAlpha(), result.SinglesBeta(),
-          result.DoublesAA(), result.DoublesAB(), result.DoublesBB());
-      using Space = std::remove_cvref_t<decltype(space)>;
-      std::optional<MixingWorkspacePlan<Space, Space>> mixing_plan;
-      std::optional<Buffer<std::byte>> history;
-      context.Validate([&] {
-        mixing_plan.emplace(DIISWorkspace(space, space, options.mixing));
-        const auto needed = ArraySizeAdd(mixing_plan->Bytes(), layout->Bytes());
-        if (scratch && needed > room()) {
-          return;
-        }
-        ArrayRequire(needed <= room(), ArrayErrorCode::kWorkspace);
-        auto h = mixing_plan->Allocate(p);
-        ArrayRequire(bool(h), ArrayErrorCode::kWorkspace);
-        history.emplace(std::move(h).Value());
-      });
-#if defined(AUTOQC_USE_MPI)
-      if constexpr (std::same_as<T, double>) {
-        if (selected_fields && width > Result::kWidth && history) {
-          using Data = UnrestrictedCCSDCoulombContractionData;
-          using Program = DistributedWickValueProgram<Data, n_fields>;
-          Program::Shapes shapes{};
-          context.Validate([&] {
-            for (std::size_t i = 0; i < shapes.size(); ++i) {
-              shapes[i] =
-                  std::visit([](const auto view) { return view.shape(); },
-                             fields[Data::bindings[i]]);
-            }
-          });
-          typename Result::State residual;
-          std::optional<Program> program;
-          try {
-            residual.Allocate(context, p, *layout, room());
-            const auto ladder_work = std::max(CCSDLadderWork(no[0], nv[0]),
-                                              CCSDLadderWork(no[1], nv[1]));
-            program.emplace(context, p, shapes, width, room(),
-                            CCSDSharedExecution(execution, ladder_work));
-          } catch (const ArrayError& error) {
-            if (error.Code() != ArrayErrorCode::kWorkspace) {
-              throw;
-            }
-          }
-          if (program) {
-            CollectivePhase(context, [&] { program->Load(fields, false); });
-            program->Open();
-            try {
-              MixingWorkspace mixing(*mixing_plan, space, space,
-                                     history->Span());
-              report.diis_history_resident_bytes =
-                  ArrayMultiply(ArrayMultiply(2, mixing_plan->Capacity()),
-                                ArrayMultiply(plan.elements, sizeof(T)));
-              const auto before = phase.Stats().allocations;
-              CCSDIterateInto<T>(
-                  result.right_.values.Span(), residual.values.Span(),
-                  gaps.Span(), options, options.mixing, mixing, report, [&] {
-                    CollectivePhase(context,
-                                    [&] { program->Load(fields, true); });
-                    program->Evaluate();
-                    CollectivePhase(context, [&] {
-                      for (std::size_t spin = 0; spin < 2; ++spin) {
-                        program->Store(spin + 1,
-                                       residual.singles[spin]->Handle());
-                      }
-                      for (std::size_t b = 0; b < 3; ++b) {
-                        program->Store(b + 3, residual.doubles[b]->Handle());
-                      }
-                      ZeroCCSDRepeatedDoubles(residual.doubles[0]->Handle());
-                      ZeroCCSDRepeatedDoubles(residual.doubles[2]->Handle());
-                    });
-                    return program->Energy();
-                  });
-              report.hot_controlled_allocations =
-                  phase.Stats().allocations - before;
-            } catch (...) {
-              program->Close();
-              throw;
-            }
-            program->Close();
-            close();
-            account_peak();
-            return result;
-          }
-        }
-      }
-#endif
-      if (context.Size() > 1) {
-        apply(all.subspan(n_fields), [](auto x) { x.OpenRemoteAccess(); });
-      }
-      const auto prepare = [&]<std::size_t index>() {
-        using Plan =
-            DistributedWickEquationPlan<T,
-                                        std::tuple_element_t<index, Recipes>>;
-        std::array < std::size_t, index == 0 ? 0 : index<3 ? 2 : 4> extent{};
-        std::span<const std::size_t> exact;
-        if constexpr (index != 0) {
-          if (selected_fields && width > Result::kWidth) {
-            const auto& out = [&]() -> const auto& {
-              if constexpr (index < 3) {
-                return result.right_.singles[index - 1]->Descriptor();
-              } else {
-                return result.right_.doubles[index - 3]->Descriptor();
-              }
-            }();
-            if (out.LocalTileCount()) {
-              extent = out.TileShape(out.LocalTileId(0));
-              exact = extent;
-              for (std::size_t i = 1; i < out.LocalTileCount(); ++i) {
-                if (out.TileShape(out.LocalTileId(i)) != extent) {
-                  exact = {};
-                  break;
-                }
-              }
-            }
-          }
-        }
-        return Plan(context, p, fields, room(), execution, {},
-                    selected_fields ? Plan::Bindings::kStructuralZeros
-                                    : Plan::Bindings::kAll,
-                    exact);
-      };
-      auto energy = prepare.template operator()<0>();
-      auto sa = prepare.template operator()<1>();
-      auto sb = prepare.template operator()<2>();
-      auto aa = prepare.template operator()<3>();
-      auto ab = prepare.template operator()<4>();
-      auto bb = prepare.template operator()<5>();
-      using RemoteScratch = DistributedWickRemoteScratch<T>;
-      Buffer<typename RemoteScratch::Key> shared_keys;
-      const auto shared_stride = width * width * width * width;
-      Buffer<T> tile_error;
-      const auto solve = [&](auto& mixing) {
-        using Mixing = std::remove_cvref_t<decltype(mixing)>;
-        typename Result::State residual;
-        std::array<bool, 2> fold_same{};
-        Buffer<T> mirror;
-        if constexpr (!Mixing::kExternalHistory) {
-          residual.Allocate(context, p, *layout, room());
-          if (selected_fields) {
-            for (std::size_t spin = 0; spin < fold_same.size(); ++spin) {
-              const auto& spec = layout->doubles[2 * spin];
-              fold_same[spin] = ArrayProduct(spec.shape) != 0 &&
-                                (spec.tile_shape[0] < spec.shape[0] ||
-                                 spec.tile_shape[2] < spec.shape[2]);
-            }
-            if (fold_same[0] || fold_same[1]) {
-              context.Validate([&] {
-                if (shared_stride * sizeof(T) <= room()) {
-                  auto storage =
-                      Buffer<T>::CreateForOverwrite(p, shared_stride);
-                  if (storage) {
-                    mirror = std::move(storage).Value();
-                  }
-                }
-              });
-              if (context.MaxCount(!mirror.Size())) {
-                mirror = {};
-                fold_same.fill(false);
-              }
-            }
-          }
-        }
-        auto scratch_values = [&] {
-          if constexpr (requires { mixing.PrimalScratch(); }) {
-            return mixing.PrimalScratch();
-          } else if constexpr (Mixing::kBlockedFit) {
-            return std::span<T>{};
-          } else {
-            return mixing.FitStorage().Storage();
-          }
-        }();
-        // Admit the solver before using spare capacity for optional RMA panels.
-        aa.PrepareRemotePanelCache(room(), n_fields);
-        ab.PrepareRemotePanelCache(room(), n_fields);
-        bb.PrepareRemotePanelCache(room(), n_fields);
-        sa.PrepareRemotePanelCache(room(), n_fields);
-        sb.PrepareRemotePanelCache(room(), n_fields);
-        energy.PrepareRemotePanelCache(room(), n_fields);
-        const auto fixed_inputs = all.first(n_fields);
-        const auto dynamic_inputs = all.subspan(n_fields);
-        Buffer<T> cached_tiles;
-        if constexpr (!Mixing::kExternalHistory) {
-          if (context.Size() > 1) {
-            using Key = typename RemoteScratch::Key;
-            std::size_t tiles = 0;
-            apply(all, [&](auto x) {
-              const auto& d = x.Descriptor();
-              tiles = ArraySizeAdd(tiles, d.TileCount() - d.LocalTileCount());
-            });
-            const auto tile_bytes = shared_stride * sizeof(T);
-            const auto slots =
-                std::min({768UZ, tiles, room() / (sizeof(Key) + tile_bytes)});
-            if (slots) {
-              auto keys = Buffer<Key>::CreateForOverwrite(p, slots);
-              auto values = Buffer<T>::CreateForOverwrite(
-                  p, ArrayMultiply(slots, shared_stride));
-              if (keys && values) {
-                shared_keys = std::move(keys).Value();
-                cached_tiles = std::move(values).Value();
-                scratch_values = cached_tiles.Span();
-              }
-            }
-          }
-        }
-        using Scope = typename RemoteScratch::Scope;
-        RemoteScratch shared(
-            context, shared_keys.Span(), scratch_values, shared_stride,
-            Mixing::kExternalHistory ? Scope::kRemoteAndExternal
-                                     : Scope::kPrepared);
-        bool refresh = false;
-        auto* remote = shared_keys.Size() ? &shared : nullptr;
-        if constexpr (!Mixing::kExternalHistory) {
-          if (context.Size() > 1) {
-            bool has_dynamic_tiles = false;
-            CollectivePhase(context, [&] {
-              if (!remote) {
-                return;
-              }
-              const auto add = [&](std::size_t first) {
-                energy.AddRemoteInputs(shared, first);
-                sa.AddRemoteInputs(shared, first,
-                                   residual.singles[0]->Handle());
-                sb.AddRemoteInputs(shared, first,
-                                   residual.singles[1]->Handle());
-                aa.AddRemoteInputs(shared, first,
-                                   residual.doubles[0]->Handle());
-                ab.AddRemoteInputs(shared, first,
-                                   residual.doubles[1]->Handle());
-                bb.AddRemoteInputs(shared, first,
-                                   residual.doubles[2]->Handle());
-              };
-              // Keep space for the per-iteration inputs before adding fields
-              // that are already eligible for the ordinary equation caches.
-              add(n_fields);
-              has_dynamic_tiles = shared.HasPreparedTiles();
-              add(0);
-              shared.Seal();
-              shared.Refresh(fixed_inputs);
-            });
-            remote = shared.HasPreparedTiles() ? &shared : nullptr;
-            refresh = context.MaxCount(has_dynamic_tiles) != 0;
-          }
-        }
-        bool first = true;
-        const auto start_iteration = [&] {
-          if (!std::exchange(first, false) && context.Size() > 1) {
-            apply(dynamic_inputs, [](auto x) { x.Sync(); });
-          }
-          if constexpr (Mixing::kExternalHistory) {
-            if (remote) {
-              shared.Reset();
-            }
-          } else if (refresh) {
-            CollectivePhase(context, [&] { shared.Refresh(dynamic_inputs); });
-          }
-          return energy.Value(remote);
-        };
-        const auto before = phase.Stats().allocations;
-        if constexpr (Mixing::kExternalHistory) {
-          const auto amplitudes = result.right_.values.Span();
-          CCSDIterateResidualTiles<T>(
-              amplitudes, gaps.Span(), options, options.mixing, mixing, report,
-              [&](std::size_t slot, std::span<T> candidate) {
-                const auto e = start_iteration();
-                double norm = 0., step_norm = 0.;
-                const auto emit = [&]<std::size_t r>(
-                                      auto& recipe,
-                                      GlobalArrayView<const T, r> model,
-                                      bool same) {
-                  const auto& array = model.Descriptor();
-                  recipe.ForEachResidualTile(
-                      model,
-                      [&](std::size_t tile, auto sub) {
-                        const auto lease = model.LocalTile(tile);
-                        const auto offset = as<std::size_t>(
-                            lease.View().data() - amplitudes.data());
-                        auto step = tile_error.Span().first(sub.Size());
-                        const auto origin = array.TileOrigin(tile);
-                        for (std::size_t i = 0; i < step.size(); ++i) {
-                          auto value = sub.Read(sub.LinearOffset(i));
-                          if constexpr (r == 4) {
-                            if (same) {
-                              const auto n = sub.shape();
-                              auto j = i;
-                              std::array<std::size_t, r> at{};
-                              for (std::size_t k = r; k-- > 0;) {
-                                at[k] = origin[k] + j % n[k];
-                                j /= n[k];
-                              }
-                              if (at[0] == at[1] || at[2] == at[3]) {
-                                value = T{};
-                              }
-                            }
-                          }
-                          ArrayRequire(SolverFinite(value),
-                                       ArrayErrorCode::kNumeric);
-                          norm = std::hypot(norm, std::abs(value));
-                          step[i] = -value / gaps.Span()[offset + i];
-                          step_norm = std::hypot(step_norm, std::abs(step[i]));
-                          candidate[offset + i] =
-                              amplitudes[offset + i] + step[i];
-                        }
-                        mixing.StoreErrorBlock(slot, offset, step);
-                      },
-                      remote);
-                };
-                emit(sa, result.SinglesAlpha(), false);
-                emit(sb, result.SinglesBeta(), false);
-                emit(aa, result.DoublesAA(), true);
-                emit(ab, result.DoublesAB(), false);
-                emit(bb, result.DoublesBB(), true);
-                context.Validate([&] {
-                  for (std::size_t i = 1; i < plan.used; ++i) {
-                    const auto end = plan.offsets[i - 1] + plan.counts[i - 1];
-                    auto pad = candidate.subspan(end, plan.offsets[i] - end);
-                    std::ranges::fill(pad, T{});
-                    mixing.StoreErrorBlock(slot, end, pad);
-                  }
-                });
-                return std::tuple{e, space.ReduceLocalNorm(norm),
-                                  space.ReduceLocalNorm(step_norm)};
-              });
-        } else {
-          const std::array same{residual.doubles[0]->Handle(),
-                                residual.doubles[2]->Handle()};
-          const auto close_mirrors = [&] {
-            for (const auto x : same) {
-              if (x.Descriptor().RemoteAccessOpen()) {
-                x.CloseRemoteAccess();
-              }
-            }
-          };
-          try {
-            for (std::size_t spin = 0; spin < same.size(); ++spin) {
-              if (fold_same[spin]) {
-                same[spin].OpenRemoteAccess();
-              }
-            }
-            CCSDIterateInto<T>(
-                result.right_.values.Span(), residual.values.Span(),
-                gaps.Span(), options, options.mixing, mixing, report, [&] {
-                  const auto e = start_iteration();
-                  sa.ResidualInto(residual.singles[0]->Handle(), remote);
-                  sb.ResidualInto(residual.singles[1]->Handle(), remote);
-                  const auto same_spin = [&](auto& recipe, std::size_t spin) {
-                    if (fold_same[spin]) {
-                      PublishUCCSDSameSpinResidual(recipe, same[spin],
-                                                   mirror.Span(), remote, spin);
-                    } else {
-                      recipe.ResidualInto(same[spin], remote);
-                    }
-                  };
-                  same_spin(aa, 0);
-                  ab.ResidualInto(residual.doubles[1]->Handle(), remote);
-                  same_spin(bb, 1);
-                  for (std::size_t spin = 0; spin < same.size(); ++spin) {
-                    if (fold_same[spin]) {
-                      same[spin].Sync();
-                    }
-                  }
-                  CollectivePhase(context, [&] {
-                    ZeroCCSDRepeatedDoubles(residual.doubles[0]->Handle());
-                    ZeroCCSDRepeatedDoubles(residual.doubles[2]->Handle());
-                  });
-                  return e;
-                });
-          } catch (...) {
-            close_mirrors();
-            throw;
-          }
-          close_mirrors();
-        }
-        report.hot_controlled_allocations = phase.Stats().allocations - before;
-      };
-#if defined(AUTOQC_USE_HDF5)
-      if (scratch && context.MaxCount(!history.has_value())) {
-        history.reset();
-        constexpr auto cache = DiskDIISWorkspace<T, Space>::kCache;
-        constexpr auto external =
-            cache.chunk_bytes + cache.metadata_bytes + cache.sieve_bytes;
-        std::optional<BudgetAllocator<>::Reservation> tracked;
-        std::optional<decltype(owner->ReserveExternalBytes(0))> reserved;
-        context.Validate([&] {
-          auto bytes = phase.ReserveBytes(external);
-          ArrayRequire(bool(bytes), ArrayErrorCode::kWorkspace);
-          tracked.emplace(std::move(bytes).Value());
-          reserved.emplace(owner->ReserveExternalBytes(external));
-          ArrayRequire(ArrayMultiply(shared_stride, sizeof(T)) <= room(),
-                       ArrayErrorCode::kWorkspace);
-          tile_error = GtoAllocate<T>(p, shared_stride);
-        });
-        std::size_t full_fit_minimum = 0;
-        context.Validate([&] {
-          full_fit_minimum =
-              DiskDIISWorkspace<T, Space>::MinimumBytes(space, *mixing_plan);
-        });
-        const bool blocked_fit =
-            context.MaxCount(full_fit_minimum > room()) != 0;
-        if (context.NodeSize() < context.Size()) {
-          // Keep enough for the disk solver before admitting remote panels.
-          // Reloading small DIIS snapshots avoids repeated cross-node gets.
-          std::size_t cache_room = 0;
-          context.Validate([&] {
-            const auto minimum =
-                blocked_fit ? DiskDIISWorkspace<T, Space, true>::MinimumBytes(
-                                  space, *mixing_plan)
-                            : full_fit_minimum;
-            const auto available = room();
-            cache_room = available - std::min(available, minimum);
-          });
-          using Key = typename RemoteScratch::Key;
-          const auto scratch_elements =
-              blocked_fit
-                  ? (std::same_as<T, double>
-                         ? DiskDIISWorkspace<T, Space, true>::FactorElements(
-                               options.mixing.history)
-                         : 0UZ)
-                  : space.StorageElements(options.mixing.history + 1);
-          const auto slots = std::min({256UZ, cache_room / sizeof(Key),
-                                       scratch_elements / shared_stride});
-          if (slots) {
-            auto keys = Buffer<Key>::CreateForOverwrite(p, slots);
-            if (keys) {
-              shared_keys = std::move(keys).Value();
-            }
-          }
-          const auto lane = (cache_room - shared_keys.Bytes()) / 6;
-          aa.PrepareRemotePanelCache(lane, n_fields);
-          ab.PrepareRemotePanelCache(lane, n_fields);
-          bb.PrepareRemotePanelCache(lane, n_fields);
-          sa.PrepareRemotePanelCache(lane, n_fields);
-          sb.PrepareRemotePanelCache(lane, n_fields);
-          energy.PrepareRemotePanelCache(lane, n_fields);
-        }
-        report.blocked_diis = blocked_fit;
-        const auto stats =
-            blocked_fit
-                ? WithDiskDIISWorkspace<T, true>(space, options.mixing,
-                                                 *scratch, "uccsd_half", p,
-                                                 room(), solve)
-                : WithDiskDIISWorkspace<T>(space, options.mixing, *scratch,
-                                           "uccsd_half", p, room(), solve);
-        report.external_payload_bytes =
-            std::max(report.external_payload_bytes, external);
-        report.diis_history_resident_bytes = stats.resident_bytes;
-        report.diis_history_spill_bytes = stats.written_bytes;
-        report.diis_history_reload_bytes = stats.read_bytes;
-      } else
-#endif
-      {
-        MixingWorkspace mixing(*mixing_plan, space, space, history->Span());
-        report.diis_history_resident_bytes =
-            ArrayMultiply(ArrayMultiply(2, mixing_plan->Capacity()),
-                          ArrayMultiply(plan.elements, sizeof(T)));
-        solve(mixing);
-      }
-    }
+    IterateCollective<Recipes, n_fields>(
+        context, scratch, phase, owner, options, execution, result, *layout,
+        eps, fields, apply, width, selected_fields, seed != nullptr);
     if (orbital) {
       context.Require(retain || result.Converged(), ArrayErrorCode::kNumeric);
       if (result.Converged()) {

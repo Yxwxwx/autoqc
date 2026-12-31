@@ -11,19 +11,35 @@
 #include <new>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <utility>
 #include <variant>
 
 #include "cc/cc.hpp"
+#include "cc/iteration.hpp"
+#include "cc/kernels.hpp"
 #include "cc/response.hpp"
+#include "cc/rocc.hpp"
+#include "method.hpp"
+#include "mol/basis.hpp"
+#include "mol/gto_types.hpp"
+#include "scf/soscf.hpp"
 #include "utils/allocator.hpp"
+#include "utils/blas.hpp"
 #include "utils/cast.hpp"
+#include "utils/combinatorics.hpp"
 #include "utils/linear_solver.hpp"
 #include "utils/memory_plan.hpp"
+#include "utils/mixing.hpp"
 #include "utils/ndarray.hpp"
+#include "utils/parallel.hpp"
+#include "utils/resources.hpp"
+#include "utils/solver.hpp"
 #include "utils/symmetry.hpp"
+#include "utils/threading.hpp"
+#include "wavefunction.hpp"
 #include "wick/oo.hpp"
 #include "wick/orbital.hpp"
 #include "wick/program.hpp"
@@ -710,18 +726,9 @@ class CCSDOrbitalWorkspace {
     occupied_[s] = target.first(o.size());
     virtuals_[s] = target.subspan(rank_, v.size());
   }
-  static std::array<std::size_t, 3> Port(std::size_t slot) {
-    if constexpr (kChannels == 2) {
-      return kUnrestrictedCCSDSlots[slot];
-    } else {
-      if (slot < 20) {
-        return {slot < 4 ? 2UZ : 4UZ, slot < 4 ? slot : slot - 4, 0};
-      }
-      return {slot == 20 ? 2UZ : 4UZ, slot == 20 ? 2UZ : 12UZ, 0};
-    }
-  }
+
   static std::size_t Spin(std::size_t b, std::size_t axis) {
-    const auto description = Port(kParameters + b);
+    const auto description = CCSDPorts<kChannels>()[kParameters + b];
     return (description[2] >> axis) & 1UZ;
   }
   void Prepare() {
@@ -755,7 +762,7 @@ class CCSDOrbitalWorkspace {
       dov_ = {d, o, v};
     }
     for (std::size_t slot = 0; slot < kPorts; ++slot) {
-      const auto [arity, mask, spins] = Port(slot);
+      const auto [arity, mask, spins] = CCSDPorts<kChannels>()[slot];
       ranks_[slot] = arity;
       for (std::size_t a = 0; a < arity; ++a) {
         const auto s = (spins >> a) & 1UZ;
@@ -878,7 +885,7 @@ class CCSDOrbitalWorkspace {
       }
     };
     for (std::size_t slot = 0; slot < kParameters; ++slot) {
-      const auto [arity, mask, spins] = Port(slot);
+      const auto [arity, mask, spins] = CCSDPorts<kChannels>()[slot];
       const auto shape = Shape(slot);
       const auto count = memory_.counts[slot];
       for (std::size_t n = 0; n < count; ++n) {
@@ -1254,11 +1261,11 @@ class OOCCSDResult : public CorrelatedOrbitalResult<Reference, OOCCSDReport> {
   OOCCSDResult& operator=(OOCCSDResult&&) = delete;
   ~OOCCSDResult() = default;
   NDArray<const T> Amplitude(std::size_t block) const& {
-    return Block(this->amplitudes_, block);
+    return Block(this->amplitude_buffer, block);
   }
   NDArray<const T> Amplitude(std::size_t) const&& = delete;
   NDArray<const T> Adjoint(std::size_t block) const& {
-    return Block(this->lambda_, block);
+    return Block(this->lambda_buffer, block);
   }
   NDArray<const T> Adjoint(std::size_t) const&& = delete;
   std::span<const std::size_t> Occupied(std::size_t channel = 0) const& {
@@ -1281,7 +1288,7 @@ class OOCCSDResult : public CorrelatedOrbitalResult<Reference, OOCCSDReport> {
   friend class OOCCSDMethod;
   explicit OOCCSDResult(Reference reference) : Base(std::move(reference)) {}
   NDArray<const T> Block(const Buffer<T>& values, std::size_t b) const {
-    ArrayRequire(this->report_.output_valid, ArrayErrorCode::kNumeric);
+    ArrayRequire(this->orbital_report.output_valid, ArrayErrorCode::kNumeric);
     ArrayRequire(b < kBlocks, ArrayErrorCode::kBounds);
     return {values.Span().subspan(block_offsets_[b], counts_[b]),
             std::span(shapes_[b]).first(ranks_[b]),
@@ -1490,17 +1497,12 @@ class OOCCSDMethod {
     const auto owner = scf.Molecule().ResourceOwner();
     ArrayRequire(static_cast<bool>(owner), ArrayErrorCode::kWorkspace);
     const auto allocator = scf.Molecule().GetAllocator();
-    const EinsumExecutionPolicy execution{
-        execution_.max_threads,
-        execution_.mode == ExecutionMode::kSerial ? EinsumThreading::kSerial
-        : execution_.mode == ExecutionMode::kInnerBlas ? EinsumThreading::kGemm
-                                                       : EinsumThreading::kAuto,
-        execution_.blas};
+    const auto execution = EinsumPolicyFor(execution_);
     using Physical = CorrelatedOrbitalWorkspace<Reference>;
     constexpr auto sets = Physical::kCoefficientSets,
                    channels = Physical::kFockChannels;
     OOCCSDResult<Reference, singles, Work> result(reference_);
-    auto& report = result.report_;
+    auto& report = result.orbital_report;
     report.singles_policy = singles;
     report.frozen_core = frozen_core_;
     report.fixed_metadata_bytes = ArraySizeAdd(
@@ -1535,64 +1537,11 @@ class OOCCSDMethod {
           typename Physical::Adjoints cbars{};
           std::size_t chart_scratch_count = 0;
           for (std::size_t s = 0; s < sets; ++s) {
-            ArrayRequire(!base[s].IsConjugated() && base[s].IsNonOverlapping(),
-                         ArrayErrorCode::kLayout);
-            // Check only the metric, not a canonical Fock gauge (ROHF differs).
-            auto sc = allocate(ArrayMultiply(rows, rank));
-            auto gram = allocate(ArrayMultiply(rank, rank));
-            NDArray<T, 2> product(sc.Span(), {rows, rank}),
-                metric(gram.Span(), {rank, rank});
-            ArrayRequire(
-                MatmulWorkspace(scf.Overlap(), base[s], product) == 0 &&
-                    MatmulWorkspace(base[s].Adjoint(), product.AsConst(),
-                                    metric) == 0,
-                ArrayErrorCode::kWorkspace);
-            MatmulInto(execution, scf.Overlap(), base[s], product);
-            MatmulInto(execution, base[s].Adjoint(), product.AsConst(), metric);
-            for (std::size_t p = 0; p < rank; ++p) {
-              for (std::size_t q = 0; q < rank; ++q) {
-                ArrayRequire(
-                    SolverFinite(metric.At({p, q})) &&
-                        std::abs(metric.At({p, q}) - T(p == q)) <= 1e-8,
-                    ArrayErrorCode::kNumeric);
-              }
-            }
-            constexpr auto occupation_rows = sets == 2 ? 1 : channels;
-            auto occupations = AllocateSolverBuffer<double>(
-                phase.GetAllocator(), ArrayMultiply(occupation_rows, rank));
-            auto active =
-                AllocateSolverBuffer<std::uint8_t>(phase.GetAllocator(), rank);
-            std::fill(active.Span().begin(), active.Span().end(),
-                      std::uint8_t{1});
-            for (std::size_t h = 0; h < occupation_rows; ++h) {
-              const auto spin = sets == 2 ? s : h;
-              for (std::size_t p = 0; p < rank; ++p) {
-                const auto n = scf.Occupations(spin)[p];
-                occupations.Span()[h * rank + p] = n;
-                const auto selected_spin = std::same_as<W, RohfWaveFunction>
-                                               ? spin ^ method.MajoritySpin()
-                                               : spin;
-                const auto o = method.Occupied()[selected_spin];
-                if (n > 0 && std::find(o.begin(), o.end(), p) == o.end()) {
-                  active.Span()[p] = 0;
-                }
-              }
-            }
-            charts[s].emplace(NDArray<const double, 2>(occupations.Span(),
-                                                       {occupation_rows, rank}),
-                              phase.GetAllocator(), active.Span(),
-                              owner->AvailableBytes());
-            const auto count = charts[s]->Coordinates();
-            result.offsets_[s + 1] = ArraySizeAdd(result.offsets_[s], count);
-            report.coordinates[s] = count;
-            result.pairs_[s] =
-                AllocateSolverBuffer<SCFOrbitalChart::Pair>(allocator, count);
-            std::ranges::copy(charts[s]->Pairs(),
-                              result.pairs_[s].Span().begin());
-            result.coefficients_[s] =
-                AllocateSolverBuffer<T>(allocator, base[s].Storage().size());
-            std::ranges::copy(base[s].Storage(),
-                              result.coefficients_[s].Span().begin());
+            result.PrepareChart(s, charts[s], base[s], method.Occupied(),
+                                execution, phase.GetAllocator(),
+                                std::same_as<W, RohfWaveFunction>
+                                    ? method.MajoritySpin()
+                                    : 0UZ);
             cb[s] = allocate(base[s].Storage().size());
             cbars[s] = cb[s].Span();
             chart_scratch_count =
@@ -1600,14 +1549,8 @@ class OOCCSDMethod {
                          charts[s]->RotateVjpWorkspaceElements(rows));
           }
           const auto count = method.AmplitudeElements(),
-                     coordinates = result.offsets_.back();
-          ArrayRequire(
-              initial_point.empty() || initial_point.size() == coordinates,
-              ArrayErrorCode::kShape);
-          result.amplitudes_ = AllocateSolverBuffer<T>(allocator, count);
-          result.lambda_ = AllocateSolverBuffer<T>(allocator, count);
-          result.point_ = AllocateSolverBuffer<T>(allocator, coordinates);
-          result.gradient_ = AllocateSolverBuffer<T>(allocator, coordinates);
+                     coordinates = result.coordinate_offsets.back();
+          result.PrepareVariables(count, initial_point);
           result.rank_ = rank;
           result.majority_ = method.MajoritySpin();
           result.columns_ = AllocateSolverBuffer<std::size_t>(
@@ -1622,7 +1565,8 @@ class OOCCSDMethod {
           }
           std::size_t coordinate_offset = 0;
           for (std::size_t b = 0; b < Work::kBlocks; ++b) {
-            const auto view = method.Amplitude(result.amplitudes_.Span(), b);
+            const auto view =
+                method.Amplitude(result.amplitude_buffer.Span(), b);
             result.block_offsets_[b] = coordinate_offset;
             coordinate_offset = ArraySizeAdd(coordinate_offset, view.Size());
             result.counts_[b] = view.Size();
@@ -1631,15 +1575,16 @@ class OOCCSDMethod {
             std::ranges::copy(view.strides(), result.strides_[b].begin());
           }
           ArrayRequire(coordinate_offset == count, ArrayErrorCode::kShape);
-          auto point = result.point_.Span(), gradient = result.gradient_.Span();
+          auto point = result.point_buffer.Span(),
+               gradient = result.gradient_buffer.Span();
           std::fill(point.begin(), point.end(), T{});
           if (!initial_point.empty()) {
             std::ranges::copy(initial_point, point.begin());
           }
-          std::fill(result.amplitudes_.Span().begin(),
-                    result.amplitudes_.Span().end(), T{});
-          std::fill(result.lambda_.Span().begin(), result.lambda_.Span().end(),
-                    T{});
+          std::fill(result.amplitude_buffer.Span().begin(),
+                    result.amplitude_buffer.Span().end(), T{});
+          std::fill(result.lambda_buffer.Span().begin(),
+                    result.lambda_buffer.Span().end(), T{});
           auto q_work = allocate(count), z_work = allocate(count);
           auto q = q_work.Span(), z = z_work.Span();
           auto r = allocate(count), candidate = allocate(count),
@@ -1711,23 +1656,13 @@ class OOCCSDMethod {
           const auto evaluate = [&](std::span<const T> x) {
             ++report.evaluations;
             Evaluation value;
-            typename Physical::Coefficients c = base;
-            for (std::size_t s = 0; s < sets; ++s) {
-              const auto out = result.CoefficientView(s);
-              NDArray<T, 2> target(result.coefficients_[s].Span(), {rows, rank},
-                                   {out.strides()[0], out.strides()[1]},
-                                   out.Origin());
-              const auto xs =
-                  x.subspan(result.offsets_[s], report.coordinates[s]);
-              charts[s]->RotateInto(base[s], vector(xs), target);
-              c[s] = target.AsConst();
-            }
+            const auto c = result.Rotate(charts, base, x);
             physical.Update(c);
             method.Update();
             value.reference =
                 std::real(physical.ReferenceEnergy(physical.Values()));
-            std::ranges::copy(result.amplitudes_.Span(), q.begin());
-            std::ranges::copy(result.lambda_.Span(), z.begin());
+            std::ranges::copy(result.amplitude_buffer.Span(), q.begin());
+            std::ranges::copy(result.lambda_buffer.Span(), z.begin());
             try {
               method.GapsInto(gaps.Span());
               const auto reference_energy =
@@ -1832,12 +1767,13 @@ class OOCCSDMethod {
                 double distance = 0;
                 for (std::size_t k = 0; k < count; ++k) {
                   distance = std::hypot(
-                      distance, std::abs(q[k] - result.amplitudes_.Span()[k]));
+                      distance,
+                      std::abs(q[k] - result.amplitude_buffer.Span()[k]));
                 }
                 if (distance >
                     options_.max_root_step *
-                        std::max(1., inner.Norm(
-                                         vector(result.amplitudes_.Span())))) {
+                        std::max(1., inner.Norm(vector(
+                                         result.amplitude_buffer.Span())))) {
                   value.status = SolverStatus::kInvalidAssumption;
                   ++report.root_rejections;
                   return value;
@@ -1865,19 +1801,8 @@ class OOCCSDMethod {
               zero(bar);
             }
             physical.VjpInto(c, fields.Span(), cbars, physical_scratch.Span());
-            zero(gradient);
-            for (std::size_t s = 0; s < sets; ++s) {
-              const auto cs = c[s];
-              const NDArray<const T, 2> bar(cbars[s], {rows, rank},
-                                            {cs.strides()[0], cs.strides()[1]},
-                                            cs.Origin());
-              const auto xs =
-                  x.subspan(result.offsets_[s], report.coordinates[s]);
-              charts[s]->RotateVjpInto(
-                  base[s], vector(xs), bar,
-                  gradient.subspan(result.offsets_[s], report.coordinates[s]),
-                  chart_scratch.Span());
-            }
+            result.RotationGradient(charts, base, x, cbars,
+                                    chart_scratch.Span());
             value.norm = outer.Norm(vector(gradient));
             if (!std::isfinite(value.norm)) {
               value.status = SolverStatus::kNonfinite;
@@ -1885,15 +1810,8 @@ class OOCCSDMethod {
             }
             return value;
           };
-          auto result_bytes = ArraySizeAdd(
-              ArraySizeAdd(result.amplitudes_.Bytes(), result.lambda_.Bytes()),
-              ArraySizeAdd(result.point_.Bytes(), result.gradient_.Bytes()));
-          for (std::size_t s = 0; s < sets; ++s) {
-            result_bytes = ArraySizeAdd(
-                result_bytes, ArraySizeAdd(result.coefficients_[s].Bytes(),
-                                           result.pairs_[s].Bytes()));
-          }
-          result_bytes = ArraySizeAdd(result_bytes, result.columns_.Bytes());
+          const auto result_bytes = ArraySizeAdd(result.OrbitalResultBytes(),
+                                                 result.columns_.Bytes());
           report.result_bytes = result_bytes;
           const auto n = scf.Molecule().NumAOs(scf.Frame().representation);
           if constexpr (requires { method.PrepareExecution(); }) {
@@ -1912,8 +1830,8 @@ class OOCCSDMethod {
                    physical.Allocations();
           };
           const auto accept = [&] {
-            std::ranges::copy(q, result.amplitudes_.Span().begin());
-            std::ranges::copy(z, result.lambda_.Span().begin());
+            std::ranges::copy(q, result.amplitude_buffer.Span().begin());
+            std::ranges::copy(z, result.lambda_buffer.Span().begin());
           };
           const auto optimize = [&](auto&& newton) {
             const auto allocations = allocation_count();
@@ -1931,9 +1849,9 @@ class OOCCSDMethod {
           if constexpr (stationary) {
             const auto initial_bytes = phase.Stats().live_bytes;
             WithCorrelatedHessianAction(
-                result, physical, method, charts, result.offsets_, phase,
-                inner_options, krylov, 1e-10, std::as_bytes(std::span(this, 1)),
-                [&](auto& hessian) {
+                result, physical, method, charts, result.coordinate_offsets,
+                phase, inner_options, krylov, 1e-10,
+                std::as_bytes(std::span(this, 1)), [&](auto& hessian) {
                   report.resident_allocation_bytes =
                       ArraySizeAdd(report.resident_allocation_bytes,
                                    phase.Stats().peak_bytes - initial_bytes);

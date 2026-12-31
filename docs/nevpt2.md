@@ -6,9 +6,42 @@ The default eight-class internally contracted methods use **exact normal-ordered
 
 For the broader ICMR suite (`CASPT2` and `FIC-MRCISD`), see [`docs/icmr.md`](icmr.md).
 
+For a converged single-state reference, `NEVPT2(mc).Run(FIC{})` and
+`NEVPT2(mc).Run(context, FIC{})` carry the contraction choice into the driver.
+Runtime options remain available. The [memory preflight](memory_plan.md)
+checks the MO blocks and one required RDM pair before transforming integrals.
+The symmetry blocks and the final storage plan depend on the reference.
+
+The native MPS tests honor `AUTOQC_DMRG_TEST_SCRATCH`, like CASCI. A
+job-private local directory is suitable on one node. Across nodes every
+rank needs the same shared directory. This setting only affects tests.
+
 ---
 
 ## 1. Public C++23 SDK (Orthogonal Options & Shared Preparation)
+
+For a single C1 ground state, see the [complete HBr input](../examples/25_hbr_4c_nevpt2.cpp).
+
+```cpp
+auto mf = DHF(mol).DensityFit("cc-pvtz-jkfit");
+mf.Run();
+const auto active = AVAS(mf, {"H 1s", "Br 4p"});
+auto mc = CASSCF(mf, active);
+mc.Run(WMK{});
+const auto result = NEVPT2(mc).Run(FIC{});
+```
+
+`DHF` accepts a constexpr molecule specification or its prepared plan.
+Call `DensityFit` on a newly constructed DHF driver to build shared Dirac
+LL and SS factors before setting other SCF options. The short form uses
+local execution, including in MPI builds. Keep `mf`, `active` and `mc` alive
+through the perturbation calculation. CASSCF borrows the entire rotated
+AVAS frame and retains the accepted result. The example uses WMK with
+[BinSim](fcisolver.md#exact-solver-selection) for the spinor CI.
+For explicit STP use `STPCASSCF(mf, active)` with the same downstream calls.
+`NEVPT2(mc)` borrows this result and defaults to single-state FIC.
+For distributed work pass the same execution context to
+`DensityFit(context, "cc-pvtz-jkfit")` and each `Run(context)` call.
 
 Users construct NEVPT2 directly from an accepted `HF` + `MCSCFResult`, from a `DMRGReference(solver, cas)`, or from explicit `ICMOIntegrals<T>` + `ICReference<T>`. Call a distributed calculation in the same order on every rank of its execution context.
 
@@ -184,13 +217,25 @@ For relativistic multistate calculations with Kramers-paired orbitals and states
 > ```
 > alongside `Mole::Create()...MaxMemory(MB)` and (optionally) `NEVPT2Options::memory_budget_bytes`.
 
-Before allocating large active metric/Dyall matrices, `NEVPT2EstimatePlan<T>` computes exact estimates from build-time manifest metadata (`ICScalarActiveDyallMeta` / `ICSpinorActiveDyallMeta`):
-- `rdm_pair_bytes` (1 streamed `(b, k)` pair in the selected layout)
-- `resident_bundle_bytes` (in-core metric + Dyall + source bundle)
-- `irreducible_eigh_bytes` (largest symmetry-block `Eigh` working set)
-- `outcore_resident_bytes` (HDF5 out-of-core working set)
+Include `nevpt2/plan.hpp` to call `NEVPT2EstimatePlan<T>` without instantiating the solver.
+With fixed spaces, class selection, model size and options, the query works in
+a constant expression. Pass actual symmetry block sizes when known. Execution
+checks the retained model, live allocations and the common rank budget again.
 
-Under `storage = NEVPT2Storage::kAuto`, AutoQC executes **in-core with zero disk spill** when `resident_bundle_bytes + irreducible_eigh_bytes <= 0.85 * effective_budget_bytes`, and automatically switches to **HDF5 out-of-core** (`RunFICOrMSFICNEVPT2OutOfCore`) when the in-core footprint exceeds the budget while `outcore_resident_bytes` fits. If `kInCore` is requested above budget (or the irreducible single-block `Eigh` exceeds budget even out-of-core), preflight rejects immediately with `ArrayErrorCode::kWorkspace` before allocation.
+- `incore_resident_bytes` includes the active bundle, tuple table and the
+  larger of the streamed RDM pair and the class solver workspace.
+- `outcore_resident_bytes` includes the sources, tuples, a bounded I/O buffer
+  (64 KiB to 4 MiB) and the larger of the solve and restore workspaces.
+- The FIC block accounts for metric whitening, diagonalization and four
+  bounded multi-RHS panels. SC charges its row workspace separately.
+
+With `NEVPT2Storage::kAuto`, the in-core plan has priority. Each candidate must
+fit together with its response workspace requirement as encoded by
+`fits_in_core` or `fits_out_of_core`. The planner uses 85% of a finite budget.
+When streaming is needed, it keeps the smallest complete classes together up
+to the remaining capacity. An explicit in-core request above budget or an
+irreducible block that cannot fit in either mode fails with
+`ArrayErrorCode::kWorkspace`.
 
 ### HDF5 Out-of-Core Execution (`ScratchSession` + `IOPlan`)
 

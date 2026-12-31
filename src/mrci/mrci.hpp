@@ -26,7 +26,7 @@
 #include "ic/mrcisd_kernels.hpp"
 #include "ic/reference.hpp"
 #include "ic/spaces.hpp"
-#include "mcscf/mcscf.hpp"
+#include "mcscf/reference.hpp"
 #include "mol/gto_types.hpp"
 #include "mol/mole.hpp"
 #include "mrci/external_integrals.hpp"
@@ -41,6 +41,7 @@
 #include "utils/solver.hpp"
 #include "utils/threading.hpp"
 #include "utils/timer.hpp"
+#include "wick/integrals.hpp"
 #include "wick/multireference.hpp"
 #include "wick/packed.hpp"
 
@@ -361,15 +362,36 @@ MRCIResult<T> RunMRCIWithFrame(ICMOIntegrals<T>&& molecular,
   using TiledEEEE = ICTiledExternalProgram<EeeeData, kSpinor>;
   std::variant<ICMRProgramRunner<T, EeeeData>, ICMRProgramRunner<T, TiledEEEE>>
       eeee_runner;
-  if (tiled) {
-    eeee_runner.template emplace<1>();
-  }
   std::optional<ICIterationChannels<T>> channels;
 
   const WickExecutionPolicy wick_policy{
-      .einsum = {DefaultThreadLimit(), EinsumThreading::kAuto},
+      .einsum = context ? EinsumPolicyFor(context->Policy())
+                        : EinsumExecutionPolicy{DefaultThreadLimit()},
       .operand_cache_bytes = options.execution.operand_cache_bytes / 2};
-  const bool distribute = n_ext && tiled && transitions.ShareSingle();
+  bool paired = tiled;
+  std::span<double> recoupled;
+  if constexpr (!kSpinor) {
+    if (!tiled && reuse && ints.symmetric_blocks &&
+        ne >= WickRealPairLadder::kMinOrbitals) {
+      const auto width = std::max(na, ints.dims.n_inactive);
+      const auto plan = WickRealPairLadder(ne, wick_policy.einsum);
+      const auto columns = ArrayMultiply(width, width);
+      paired = plan.FitsDense(columns);
+      // All ranks select the same generated program. Only owners need the
+      // pair values, even when idle ranks later share the core contraction.
+      if (paired && transitions.HasLocalPairs()) {
+        recoupled =
+            plan.RecoupleInPlace(ints.eri_blocks[eeee_slot].Span(), columns);
+        ints.has_eri[eeee_slot] = false;
+        res.profile.eri_packed_bytes = ArrayMultiply(
+            ArraySizeAdd(plan.Representatives(), plan.Elements(0)), sizeof(T));
+      }
+    }
+  }
+  if (paired) {
+    eeee_runner.template emplace<1>();
+  }
+  const bool distribute = n_ext && paired && transitions.ShareSingle();
   if (distribute) {
     // Charge the ladder owner for three pair-matrix reads and their
     // GEMMs. The throughput estimate affects placement only.
@@ -397,7 +419,7 @@ MRCIResult<T> RunMRCIWithFrame(ICMOIntegrals<T>&& molecular,
             const auto gather = [&](const auto& ws) {
               channels->template Gather<EeeeMeta>(b, ws);
             };
-            if (ladder) {
+            if (paired) {
               std::get<1>(eeee_runner)
                   .template Run<prepare_only>(
                       ints, rdm, amplitudes, allocator, options.workspace_limit,
@@ -405,8 +427,15 @@ MRCIResult<T> RunMRCIWithFrame(ICMOIntegrals<T>&& molecular,
                       &res.profile.wick_action_seconds, wick_policy, epoch, {},
                       options.execution.use_symmetry,
                       transitions.HasStateSymmetry(), sector,
-                      [&](auto in, auto out, T alpha, T beta) {
-                        ladder->Apply(in, out, alpha, beta);
+                      [&](auto in, auto out, T alpha, T beta, bool odd_rhs) {
+                        if constexpr (!kSpinor) {
+                          if (!tiled) {
+                            WickRealPairLadder(ne, wick_policy.einsum)
+                                .Apply(in, out, alpha, beta, recoupled);
+                            return;
+                          }
+                        }
+                        ladder->Apply(in, out, alpha, beta, kSpinor && odd_rhs);
                       });
             } else {
               std::get<0>(eeee_runner)
@@ -423,7 +452,7 @@ MRCIResult<T> RunMRCIWithFrame(ICMOIntegrals<T>&& molecular,
   };
   CollectivePhase(context, [&] {
     if (n_ext && transitions.HasLocalPairs()) {
-      channels.emplace(ints, bases, n_m, allocator);
+      channels.emplace(ints, bases, n_m, allocator, context);
       run_terms.template operator()<true>();
     }
   });
@@ -487,6 +516,9 @@ MRCIResult<T> RunMRCIWithFrame(ICMOIntegrals<T>&& molecular,
 
   // Configure and invoke AutoQC's native multiroot DavidsonInto!
   EigenSolverOptions d_opts;
+  if (context) {
+    d_opts.execution = ICSolverPolicy(context, n_total);
+  }
   d_opts.nroots = n_roots;
   d_opts.block_size = (options.block_size == 0) ? n_roots : options.block_size;
   d_opts.max_subspace = max_subspace;
@@ -643,6 +675,12 @@ MRCIResult<T> RunMRCIWithFrame(ICMOIntegrals<T>&& molecular,
             core_runner.PrepareKet(
                 allocator, std::min(options.workspace_limit,
                                     res.iteration_owner->AvailableBytes()));
+          } else if constexpr (!kSpinor) {
+            if (n_m == 1 && !transitions.OnDisk()) {
+              core_runner.PrepareSigma(
+                  allocator, std::min(options.workspace_limit,
+                                      res.iteration_owner->AvailableBytes()));
+            }
           }
           res.solver_report = solve(vec_op);
           core_runner.KetBatch() = {};
@@ -794,21 +832,12 @@ class MRCI {
     options.Validate();
     const auto native_reservation = reference_.ReserveNative(context);
     const auto& mol = mcscf_.reference.Molecule();
-    const auto owner = mol.ResourceOwner();
-    const auto available =
-        owner ? owner->AvailableBytes() : mol.MaxMemoryBytes();
-    const auto native_bytes =
-        reference_.factory ? mcscf_.native_reservation_bytes : 0UZ;
-    const auto cap = ICIterationLimit(options.execution, &context);
-    if (reference_.factory) {
-      context.Require(native_bytes < cap, ArrayErrorCode::kWorkspace);
-    }
-    const auto limit =
-        ICCommonCapacity(&context, std::min(cap - native_bytes, available));
+    const auto limit = reference_.AvailableBytes(
+        context, options.execution.memory_budget_bytes);
     BudgetAllocator<true> input_memory(mol.GetAllocator(), limit);
     const auto allocator = input_memory.GetAllocator();
     const auto partition =
-        ICOrbitalPartition::FromMCSCF(mcscf_, allocator, options.extra_frozen);
+        reference_.Partition(context, input_memory, options.extra_frozen);
     // In the fitted spinor path rotate the factors, never the full
     // four-index tensor, when a pair panel fits the external space.
     const bool fitted_panels =
@@ -822,16 +851,7 @@ class MRCI {
                 MRCIStreamExternal<T>(partition.n_external, options, limit)
             ? ICIntegralDemand::kMRCISDNoEEEE
             : ICIntegralDemand::kMRCISDFull;
-    std::size_t physical_states = 0;
-    for (const auto& root : mcscf_.roots) {
-      physical_states = ArraySizeAdd(
-          physical_states,
-          std::same_as<T, double>
-              ? 1UZ
-              : std::max(1UZ, as<std::size_t>(root.level.multiplicity)));
-    }
-    const auto selected =
-        (model_subset.empty() ? physical_states : model_subset.size());
+    const auto selected = reference_.ModelSize(model_subset);
     ICCheckIterationInputs<T>(partition.Dims(), selected, demand,
                               options.execution, limit);
     const Timer<> input_timer;
@@ -850,14 +870,8 @@ class MRCI {
     }
     const double reference_time = input_timer.Elapsed().wall - ao2mo;
     auto controls = options;
-    controls.execution.memory_budget_bytes = ICCommonCapacity(
-        &context,
-        input_memory.AvailableBytes() -
-            std::min(
-                input_memory.AvailableBytes(),
-                full_ref.source ? full_ref.source->CacheUnspentBytes() : 0UZ));
-    ArrayRequire(controls.execution.memory_budget_bytes > 0,
-                 ArrayErrorCode::kWorkspace);
+    controls.execution.memory_budget_bytes =
+        full_ref.SolverLimit(context, input_memory.AvailableBytes());
     const auto publish = [&](ICExternalLadder<T>& out,
                              std::span<const T> rotation, Allocator resource) {
       const auto& reference = mcscf_.reference;
@@ -876,7 +890,7 @@ class MRCI {
     result.profile.reference_seconds = reference_time;
     result.profile.memory.input_live_bytes = live;
     result.profile.memory.input_peak_bytes = input_memory.Stats().peak_bytes;
-    result.resource_owner = owner;
+    result.resource_owner = mol.ResourceOwner();
     return result;
   }
 

@@ -9,6 +9,7 @@
 #include <block2.hpp>
 #include <cmath>
 #include <complex>
+#include <concepts>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -16,7 +17,6 @@
 #include <functional>
 #include <limits>
 #include <memory>
-#include <memory_resource>
 #include <mutex>
 #include <numeric>
 #include <optional>
@@ -29,18 +29,42 @@
 #include <utility>
 #include <vector>
 
+#include <core/allocator.hpp>
+#include <core/expr.hpp>
+#include <core/operator_functions.hpp>
+#include <core/rule.hpp>
+#include <core/sparse_matrix.hpp>
+#include <core/state_info.hpp>
+#include <core/threading.hpp>
+#include <dmrg/effective_hamiltonian.hpp>
+#include <dmrg/mpo.hpp>
+#include <dmrg/mpo_simplification.hpp>
+#include <dmrg/parallel_mpo.hpp>
+#include <dmrg/qc_hamiltonian.hpp>
+#include <dmrg/qc_mpo.hpp>
+#include <dmrg/qc_parallel_rule.hpp>
+#include <dmrg/qc_rule.hpp>
+#include <dmrg/state_averaged.hpp>
+#include <dmrg/sweep_algorithm.hpp>
+
 #include "ci/dmrg_big_site.hpp"
 #include "ci/dmrg_mps_norm.hpp"
 #include "ci/dmrg_occupation.hpp"
 #include "ci/dmrg_response.hpp"
 #include "ic/effective.hpp"
+#include "ic/integrals.hpp"
+#include "ic/iteration.hpp"
 #include "ic/mps_integrals.hpp"
 #include "ic/reference.hpp"
+#include "ic/spaces.hpp"
 #include "mol/basis.hpp"
+#include "mol/gto_types.hpp"
+#include "mol/mole_builder.hpp"
 #include "mrci/external_integrals.hpp"
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
 #include "utils/cast.hpp"
+#include "utils/lapack.hpp"
 #include "utils/msg.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
@@ -392,11 +416,7 @@ MRCIMPSResult MRCISolveProjectedMPS(
   const auto model_shape = model_coefficients.shape();
   for (auto i = 0UZ; i < model_shape[0]; ++i) {
     for (auto j = 0UZ; j < model_shape[1]; ++j) {
-      const auto value = model_coefficients.At({i, j});
-      binding.Word(std::bit_cast<std::uint64_t>(std::real(value)));
-      if constexpr (!std::same_as<T, double>) {
-        binding.Word(std::bit_cast<std::uint64_t>(std::imag(value)));
-      }
+      binding.Scalar(model_coefficients.At({i, j}));
     }
   }
   const auto reference_identity =
@@ -1063,19 +1083,14 @@ class BigSiteMRCISD {
     const auto& mcscf = reference_.result;
     const auto& mol = mcscf.reference.Molecule();
     const auto owner = mol.ResourceOwner();
-    context.Require(
-        owner && mcscf.native_reservation_bytes < context.MemoryLimit(),
-        ArrayErrorCode::kWorkspace);
+    context.Require(owner != nullptr, ArrayErrorCode::kWorkspace);
     const auto reservation = reference_.ReserveNative(context);
     const auto parent = mol.GetAllocator();
-    const auto cap = ICCommonCapacity(
-        &context,
-        std::min(owner->AvailableBytes(),
-                 context.MemoryLimit() - mcscf.native_reservation_bytes));
+    const auto cap = reference_.AvailableBytes(context, 0);
     BudgetAllocator<true> budget(parent, cap);
     const auto allocator = budget.GetAllocator();
     const auto partition =
-        ICOrbitalPartition::FromMCSCF(mcscf, allocator, options.extra_frozen);
+        reference_.Partition(context, budget, options.extra_frozen);
     const Timer<> timer;
     const auto ints = ICMOIntegrals<T>::FromMCSCF(
         context, hf_, mcscf, partition, ICIntegralDemand::kMRCISDNoEEEE,
@@ -1151,11 +1166,7 @@ class BigSiteMRCISD {
     for (const auto col : partition.mo_order.Span()) {
       binding.Word(col);
       for (auto ao = 0UZ; ao < c.shape()[0]; ++ao) {
-        const auto value = c.At({ao, col});
-        binding.Word(std::bit_cast<std::uint64_t>(std::real(value)));
-        if constexpr (!std::same_as<T, double>) {
-          binding.Word(std::bit_cast<std::uint64_t>(std::imag(value)));
-        }
+        binding.Scalar(c.At({ao, col}));
       }
     }
     const auto available = ICCommonCapacity(&context, budget.AvailableBytes());

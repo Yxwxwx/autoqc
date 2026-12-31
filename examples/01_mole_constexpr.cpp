@@ -3,12 +3,14 @@
 // Cartesian, and spinor representations, mixed per-atom basis sets, and
 // explicit memory budgets before any runtime allocation occurs.
 
+#include <exception>
+
+#include "mol/gto_types.hpp"
 #include "mol/mole_builder.hpp"
 #include "utils/msg.hpp"
 
-int main() {
-  using namespace autoqc;
-
+namespace autoqc {
+static void RunMoleConstexprExample() {
   // 1. Standard molecule checked entirely at compile time.
   constexpr auto water = Mole::Create()
                              .Atom("O", 0.0, 0.0, 0.0)
@@ -32,7 +34,16 @@ int main() {
                 water.NumAOs(AoRepresentation::kSpherical));
 
   // Build immutable runtime Mole objects from the compile-time specs.
-  const auto mol = water.Build();
+  constexpr auto plan = water.Prepare();
+  static_assert(plan.NumElectrons() == 10);
+  static_assert(plan.PeakBytes() <= water.MaxMemoryBytes());
+  constexpr GtoRequest eri{GtoBackend::kMd, GtoOperator::kCoulomb,
+                           AoRepresentation::kSpherical};
+  constexpr auto s8 =
+      GtoPlan::Describe(eri, plan.Memory().layout, GtoSymmetry::kS8);
+  static_assert(s8.count == 406 && s8.stored_blocks == 28);
+  static_assert(s8.component_bytes == 45150 * sizeof(double));
+  const auto mol = plan.Build();
   const auto mol_mixed = mixed.Build();
 
   msg::println(
@@ -43,4 +54,12 @@ int main() {
   msg::println("H2O / mixed aug-O  : sph={} AOs, memory limit = {} MB",
                mol_mixed.NumAOs(AoRepresentation::kSpherical),
                mixed.MaxMemory());
+}
+}  // namespace autoqc
+
+int main() try {
+  autoqc::RunMoleConstexprExample();
+} catch (const std::exception& error) {
+  autoqc::msg::ReportError(error.what());
+  return 1;
 }

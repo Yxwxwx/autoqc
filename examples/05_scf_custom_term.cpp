@@ -3,16 +3,21 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <tuple>
 
 #include "hamiltonian.hpp"
 #include "method.hpp"
+#include "mol/gto_types.hpp"
 #include "mol/mole_builder.hpp"
 #include "scf/composition.hpp"
+#include "scf/mean_field.hpp"
 #include "scf/rhf.hpp"
+#include "scf/soscf.hpp"
 #include "utils/allocator.hpp"
 #include "utils/msg.hpp"
 #include "utils/ndarray.hpp"
+#include "utils/parallel.hpp"
 #include "wavefunction.hpp"
 
 namespace autoqc {
@@ -54,19 +59,16 @@ struct TermEvaluator<ExternalAOPotential,
   }
 };
 
-}  // namespace autoqc
-
-int main() {
-  using namespace autoqc;
-
-  const auto mol = Mole::Create()
-                       .Atom("O", 0.0, 0.0, 0.0)
-                       .Atom("H", 0.0, 0.757, 0.587)
-                       .Atom("H", 0.0, -0.757, 0.587)
-                       .Angstrom()
-                       .Basis("sto-3g")
-                       .MaxMemory(64)
-                       .Build();
+static void RunSCFCustomTermExample() {
+  constexpr auto mol_plan = Mole::Create()
+                                .Atom("O", 0.0, 0.0, 0.0)
+                                .Atom("H", 0.0, 0.757, 0.587)
+                                .Atom("H", 0.0, -0.757, 0.587)
+                                .Angstrom()
+                                .Basis("sto-3g")
+                                .MaxMemory(64)
+                                .Prepare();
+  const auto mol = mol_plan.Build();
 
   const RHF mf(mol);
   const auto ref = mf.Run();
@@ -90,4 +92,12 @@ int main() {
   msg::println("H2O / sto-3g perturbed   = {:.12f} Eh  (shift = {:+.6f} Eh)",
                perturbed.Report().energy,
                perturbed.Report().energy - ref.Report().energy);
+}
+}  // namespace autoqc
+
+int main() try {
+  autoqc::RunSCFCustomTermExample();
+} catch (const std::exception& error) {
+  autoqc::msg::ReportError(error.what());
+  return 1;
 }

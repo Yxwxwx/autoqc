@@ -18,6 +18,7 @@
 
 #include "cc/equations.hpp"
 #include "ic/equations.hpp"
+#include "ic/spaces.hpp"
 #include "mp/equations.hpp"
 #include "utils/allocator.hpp"
 #include "utils/cast.hpp"
@@ -949,7 +950,9 @@ static void EmitICMRProgram(std::FILE* header, std::FILE* manifest,
                             std::span<const std::string_view> names,
                             const ICMRBindingTable& bindings,
                             std::pmr::memory_resource* resource,
-                            std::span<const bool> selected = {}) {
+                            std::span<const bool> selected = {},
+                            WickContractionProgram::AxisOrder axes_policy =
+                                WickContractionProgram::AxisOrder::kPreserve) {
   ArrayRequire(equations.size() == names.size() && !equations.empty() &&
                    (selected.empty() || selected.size() == equations.size()),
                ArrayErrorCode::kExpression);
@@ -1001,7 +1004,7 @@ static void EmitICMRProgram(std::FILE* header, std::FILE* manifest,
   std::size_t binary_steps = 0, original_steps = 0, shared_hits = 0;
   if (!non_empty.empty()) {
     const auto program =
-        WickContractionProgram::BuildFactored(non_empty, resource);
+        WickContractionProgram::BuildFactored(non_empty, resource, axes_policy);
     EmitContractionProgram(header, program, data_symbol, bindings.uses,
                            resource);
     binary_steps = program.Stats().binary_steps;
@@ -1168,7 +1171,8 @@ static void EmitICMRProvider(std::string_view suite, const char* filename,
             const auto eqs = MakeICSpinorMRCISDEquations(
                 ICMRCISDPart::kCoreNoEEEE, resource);
             EmitICMRProgram(header, manifest, "ICSpinorMRCISDSigma", eqs,
-                            spinor_ch_names, spinor_bindings, resource);
+                            spinor_ch_names, spinor_bindings, resource, {},
+                            WickContractionProgram::AxisOrder::kFlexible);
           }
           {
             const auto eqs = MakeICSpinorMRCISDEquations(
@@ -1181,7 +1185,8 @@ static void EmitICMRProvider(std::string_view suite, const char* filename,
             const auto eqs = MakeICScalarMRCISDEquations(
                 ICMRCISDPart::kCoreNoEEEE, resource);
             EmitICMRProgram(header, manifest, "ICScalarMRCISDSigma", eqs,
-                            scalar_ch_names, scalar_bindings, resource);
+                            scalar_ch_names, scalar_bindings, resource, {},
+                            WickContractionProgram::AxisOrder::kFlexible);
           }
           {
             const auto eqs = MakeICScalarMRCISDEquations(
@@ -1736,29 +1741,38 @@ int main(int argc, char** argv) {
     std::pmr::vector<autoqc::WickTensorUse> u_bindings(&resource);
     u_axes.reserve(61);
     u_bindings.reserve(61);
-    autoqc::msg::print<0>(
-        cc_output.get(),
-        "inline constexpr std::array<std::array<std::size_t,3>,61> "
-        "kUnrestrictedCCSDSlots{{{{\n");
     for (std::size_t slot = 0; slot < 61; ++slot) {
       const auto description = autoqc::DescribeUnrestrictedCCSDSlot(slot);
       auto& axes =
           u_axes.emplace_back(description.indices.begin(),
                               description.indices.begin() + description.arity);
       u_bindings.push_back({description.tensor, axes});
-      std::size_t virtuals = 0, spins = 0;
-      for (std::size_t axis = 0; axis < axes.size(); ++axis) {
-        virtuals |= autoqc::as<std::size_t>(axes[axis].occupation ==
-                                            autoqc::WickOccupation::kVirtual)
-                    << axis;
-        spins |=
-            autoqc::as<std::size_t>(axes[axis].spin == autoqc::WickSpin::kBeta)
-            << axis;
-      }
-      autoqc::msg::print<0>(cc_output.get(), "{{{{{},{},{}}}}},\n",
-                            description.arity, virtuals, spins);
     }
-    autoqc::msg::print<0>(cc_output.get(), "}}}};\n");
+    // The local and orbital solvers use the same slot order as the Wick graphs.
+    const auto emit_slots = [&](std::string_view name,
+                                std::span<const autoqc::WickTensorUse> inputs) {
+      autoqc::msg::print<0>(
+          cc_output.get(),
+          "inline constexpr std::array<std::array<std::size_t,3>,{}> {}{{{{\n",
+          inputs.size(), name);
+      for (const auto& input : inputs) {
+        std::size_t virtuals = 0, spins = 0;
+        for (auto axis = 0UZ; axis < input.indices.size(); ++axis) {
+          const auto& index = input.indices[axis];
+          virtuals |= autoqc::as<std::size_t>(index.occupation ==
+                                              autoqc::WickOccupation::kVirtual)
+                      << axis;
+          spins |=
+              autoqc::as<std::size_t>(index.spin == autoqc::WickSpin::kBeta)
+              << axis;
+        }
+        autoqc::msg::print<0>(cc_output.get(), "{{{{{},{},{}}}}},\n",
+                              input.indices.size(), virtuals, spins);
+      }
+      autoqc::msg::print<0>(cc_output.get(), "}}}};\n");
+    };
+    emit_slots("kCanonicalCCSDSlots", full_bindings);
+    emit_slots("kUnrestrictedCCSDSlots", u_bindings);
     const auto alpha = autoqc::WickSpin::kAlpha, beta = autoqc::WickSpin::kBeta;
     const std::array<autoqc::WickSpin, 0> energy_spins{};
     const std::array sa{alpha, alpha}, sb{beta, beta};

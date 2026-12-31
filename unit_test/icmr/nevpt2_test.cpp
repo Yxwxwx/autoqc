@@ -3,9 +3,9 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <chrono>
 #include <cmath>
 #include <complex>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -15,17 +15,25 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
 
+#include "ci/dmrg.hpp"
+#include "ci/dmrg_response.hpp"
+#include "ci/integrals.hpp"
 #include "ci/rdm.hpp"
+#include "ci/rdm_layout.hpp"
 #include "ci/space.hpp"
+#include "df.hpp"
 #include "hamiltonian.hpp"
 #include "ic/driver.hpp"
 #include "ic/effective.hpp"
 #include "ic/integrals.hpp"
+#include "ic/iteration.hpp"
+#include "ic/mps_integrals.hpp"
 #include "ic/nevpt2_kernels.hpp"
 #include "ic/reference.hpp"
 #include "ic/spaces.hpp"
@@ -38,8 +46,14 @@
 #include "mol/gto_types.hpp"
 #include "mol/mole_builder.hpp"
 #include "mrci/external_integrals.hpp"
+#include "nevpt2/mps_response.hpp"
+#include "nevpt2/plan.hpp"
+#include "orbitals/prepared.hpp"
+#include "scf/dhf.hpp"
 #include "scf/guess.hpp"
+#include "scf/iteration.hpp"
 #include "scf/rhf.hpp"
+#include "scf/rkb.hpp"
 #include "scf/symmetry.hpp"  // IWYU pragma: keep (method binding traits)
 #include "scf/x2c.hpp"
 #include "scf/x2chf.hpp"
@@ -47,10 +61,13 @@
 #include "utils/cast.hpp"
 #include "utils/double_group.hpp"
 #include "utils/lapack.hpp"
+#include "utils/memory_plan.hpp"
+#include "utils/mixing.hpp"
 #include "utils/msg.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
 #include "utils/point_group.hpp"
+#include "utils/resources.hpp"
 #include "utils/solver.hpp"
 #include "wavefunction.hpp"
 #include "wick/multireference.hpp"
@@ -508,6 +525,60 @@ L0FullMatrixOracleResult<T> L0SolveMSFICFullMatrixOracle(
 // ============================================================================
 
 TEST(NEVPT2N0, OptionsValidationAndEdgeCaseRejections) {
+  // Scalar plus channels admit equal pairs, minus and spinor channels do not.
+  constexpr ICSpaceDimensions dims{2, 3, 4};
+  constexpr auto real = NEVPT2EstimatePlan<double>(dims, 2, 1, {});
+  constexpr auto spinor =
+      NEVPT2EstimatePlan<std::complex<double>>(dims, 2, 1, {});
+  static_assert(real.tuple_bytes == 118 * sizeof(ICExternalTuple));
+  static_assert(real.resident_bundle_bytes ==
+                4UZ * (4578 + 611) * sizeof(double));
+  static_assert(spinor.tuple_bytes == 43 * sizeof(ICExternalTuple));
+  static_assert(spinor.resident_bundle_bytes ==
+                4UZ * (850 + 227) * sizeof(std::complex<double>));
+  static_assert(
+      NEVPT2EstimatePlan<double>(dims, 2, 8, {}).irreducible_eigh_bytes ==
+      real.irreducible_eigh_bytes);
+  constexpr auto qd = NEVPT2EstimatePlan<std::complex<double>>(
+      dims, 2, 1, {.method = NEVPT2Method::kQD});
+  static_assert(qd.irreducible_eigh_bytes == 0 && qd.sc_row_bytes > 0);
+  static_assert(qd.resident_bundle_bytes ==
+                3UZ * 850 * sizeof(std::complex<double>));
+  constexpr ICSpaceDimensions larger{2, 6, 4};
+  constexpr auto core = NEVPT2EstimatePlan<double>(larger, 3, 1, {});
+  constexpr auto limit = (core.incore_resident_bytes * 20 + 16) / 17;
+  constexpr auto at = [](std::size_t budget) {
+    return NEVPT2EstimatePlan<double>({2, 6, 4}, 3, 1,
+                                      {.memory_budget_bytes = budget});
+  };
+  static_assert(at(limit).fits_in_core);
+  static_assert(!at(limit - 1).fits_in_core);
+  static_assert(at(limit - 1).selected_storage == NEVPT2Storage::kOutOfCore);
+  static_assert(at(limit - 1).fits_out_of_core);
+  static_assert(at(limit - 1).outcore_resident_bytes <=
+                at(limit - 1).UsableBytes());
+  static_assert(!at(1).fits_out_of_core);
+  static_assert(at(kMaxAllocation - 1).UsableBytes() > kMaxAllocation / 2);
+  EXPECT_THROW(NEVPT2EstimatePlan<double>(dims, 0, 1, {}), ArrayError);
+  EXPECT_THROW(NEVPT2EstimatePlan<double>(dims, kMaxAllocation, 1, {}),
+               ArrayError);
+  EXPECT_THROW(NEVPT2EstimatePlan<double>({kMaxAllocation, 3, 4}, 1, 1, {}),
+               ArrayError);
+  {
+    PmrResource memory(SystemAllocator());
+    const auto pairs = ICEnumerateStatePairs(3, &memory);
+    ASSERT_EQ(pairs.size(), 6UZ);
+    EXPECT_EQ(pairs[0], std::make_pair(0UZ, 1UZ));
+    EXPECT_EQ(pairs[3], std::make_pair(0UZ, 0UZ));
+    EXPECT_EQ(
+        ICEnumerateKramersPairOrbits(4, std::array{1UZ, 0UZ, 3UZ, 2UZ}, &memory)
+            .size(),
+        6UZ);
+    EXPECT_THROW(ICEnumerateKramersPairOrbits(2, std::array{1UZ, 1UZ}, &memory),
+                 ArrayError);
+    EXPECT_THROW(ICEnumerateKramersPairOrbits(2, std::array{1UZ, 2UZ}, &memory),
+                 ArrayError);
+  }
   {
     const std::array<std::array<std::uint8_t, 8>, 8> products{};
     const std::array<std::uint8_t, 8> duals{};
@@ -520,6 +591,17 @@ TEST(NEVPT2N0, OptionsValidationAndEdgeCaseRejections) {
                      SystemAllocator(), 2, products, duals, irreps),
                  ArrayError);
     EXPECT_EQ(rdm[0], 7.0);
+  }
+  {
+    using C = std::complex<double>;
+    constexpr ICSpaceDimensions dims{1, 8, 3};
+    constexpr auto full = NEVPT2MemoryPlan::MinimumMemory<C>(
+        dims, ICClassSelection::kAll, RDMLayoutPolicy::kPacked);
+    constexpr auto hybrid = NEVPT2MemoryPlan::MinimumMemory<C>(
+        dims, ICClassSelection::kWithoutSemiInternal, RDMLayoutPolicy::kPacked);
+    static_assert(full.resident == hybrid.resident && hybrid.peak < full.peak);
+    EXPECT_THROW(full.Require(full.peak - 1), ArrayError);
+    hybrid.Require(full.peak - 1);
   }
   // Default options resolve cleanly to SS-FIC.
   {
@@ -641,6 +723,25 @@ TEST(NEVPT2N0, OptionsValidationAndEdgeCaseRejections) {
   // Duplicate root rejection in Subset.
   const std::array dup{0UZ, 0UZ};
   EXPECT_THROW((void)ref2.Subset(dup, ints, alloc, nullptr), ArrayError);
+
+  {
+    const auto before = budget.Stats().allocations;
+    NEVPT2Result<C> incomplete;
+    incomplete.n_states = 2;
+    const std::array<C, 4> matrix{};
+    EXPECT_THROW(
+        NEVPT2FinalizeFIC<C>(incomplete, matrix, {}, matrix, {}, alloc),
+        ArrayError);
+    const auto dimension = ref2.ci_dim;
+    ref2.ci_dim = dimension + 1;
+    EXPECT_THROW((void)ref2.Coordinates(1), ArrayError);
+    ref2.ci_dim = dimension;
+    ICPreparedClass<C> huge;
+    huge.n_model = 2;
+    huge.d_act = ~std::size_t{};
+    EXPECT_THROW((void)huge.TotalActDim(), ArrayError);
+    EXPECT_EQ(budget.Stats().allocations, before);
+  }
 
   // Non-semicanonical Fock rejected when semicanonicalize=false.
   {
@@ -915,6 +1016,22 @@ TEST(NEVPT2N0, SpinorNonzeroRDM4FullMatrixOracle) {
       ints, ref3,
       NEVPT2Options{.method = NEVPT2Method::kQD, .qd_type = QDType::kVanVleck},
       alloc, ctx);
+
+#if defined(AUTOQC_USE_HDF5)
+  const auto qd_disk =
+      RunNEVPT2<C>(ints, ref3,
+                   NEVPT2Options{.method = NEVPT2Method::kQD,
+                                 .storage = NEVPT2Storage::kOutOfCore},
+                   alloc, ctx);
+  EXPECT_EQ(qd_disk.profile.storage_used, NEVPT2Storage::kOutOfCore);
+  EXPECT_GT(qd_disk.profile.spill_bytes_written, 0UZ);
+  EXPECT_GT(qd_disk.profile.spill_bytes_read, 0UZ);
+  EXPECT_EQ(qd_disk.profile.rdm_generation_count, 6UZ);
+  for (auto i = 0UZ; i < 9; ++i) {
+    EXPECT_NEAR(std::abs(qd_disk.h_eff.Data()[i] - qd_vv_oracle.h_eff[i]), 0.,
+                1e-10);
+  }
+#endif
 
   // Compare FULL COMPLEX 3x3 Bloch and Van Vleck H_eff matrices!
   double max_offdiag = 0.0;
@@ -1255,6 +1372,65 @@ TEST(NEVPT2N0, ScalarNonzeroRDM4FullMatrixOracle) {
   runtime.Shutdown();
 }
 
+#if defined(AUTOQC_GTO_BACKEND) && \
+    (AUTOQC_GTO_BACKEND == 0 || AUTOQC_GTO_BACKEND == 1)
+TEST(NEVPT2, PreparedDiracGroundState) {
+  constexpr auto spec = Mole::Create()
+                            .Atom("H", 0, 0, 0)
+                            .Atom("H", 0, 0, 1.4)
+                            .Bohr()
+                            .Basis("cc-pvdz")
+                            .MaxMemory(256);
+  constexpr auto plan = spec.Prepare();
+  constexpr DFPlan<spec.NumShells()> fit(spec, "cc-pvtz-jkfit",
+                                         DFSpace::kDirac);
+  using C = std::complex<double>;
+  using Macro = MCSCFMacroPlan<C>;
+  constexpr auto n = plan.NumAOs(AoRepresentation::kSpinor);
+  constexpr auto roots = MCSCFLevels<NoSymmetry, false>(States(Root(0, 0)), 2);
+  constexpr auto orbitals = Macro::Prepare({2 * n, 4, 4, 0, 0}, WMK{}, false);
+  constexpr auto memory =
+      MemoryFootprint{plan.ResidentBytes(), plan.PeakBytes()}
+          .Then(fit.Memory(1))
+          .Then(SCFResult<C>::MinimumMemory(2 * n, 1, MixingOptions{}.history))
+          .Then(orbitals.Memory(Macro::Determinants(4, 2, roots)))
+          .Then(NEVPT2MemoryPlan::MinimumMemory<C>({0, 4, n - 4, 0, 2}));
+  static_assert(memory.peak <= spec.MaxMemoryBytes());
+  static_assert(fit.CommunicationBytes(1, 1) == 0);
+  static_assert(fit.CommunicationBytes(1, 2) ==
+                sizeof(std::size_t) +
+                    (fit.AuxiliaryCount() + 5 * fit.Rows().back()) *
+                        sizeof(double));
+  static_assert(plan.NumElectrons() == 2);
+  Runtime runtime(RuntimeOptions{.use_mpi = NEVPT2TestUseMpi(),
+                                 .topology = {.max_ranks_per_node = 2,
+                                              .node_threads = 4,
+                                              .node_memory_bytes = 1UZ << 30}});
+  ExecutionContext context(runtime);
+  const auto calculate = [&] {
+    auto mf = DHF(plan).DensityFit(context, fit);
+    EXPECT_TRUE(mf.Run(context).Report().converged);
+    const auto active = AVAS(mf, {"H 1s"});
+    EXPECT_EQ(active.Selection().active_electrons, 2U);
+    EXPECT_EQ(active.Selection().active_orbitals, 4U);
+    auto mc = CASSCF(mf, active);
+    EXPECT_THROW((void)NEVPT2(mc), ArrayError);
+    const auto& cas = mc.Run(context, WMK{});
+    EXPECT_TRUE(cas.Converged());
+    EXPECT_EQ(cas.light_speed, DiracOptions{}.light_speed);
+    auto pt = NEVPT2(mc).Run(context, FIC{});
+    EXPECT_EQ(pt.contraction, NEVPT2Contraction::kFIC);
+    EXPECT_NEAR(pt.ref_energies.Span().front(), cas.energy, 1e-9);
+    EXPECT_LT(pt.total_energies.Span().front(), cas.energy);
+    return pt;
+  };
+  const auto result = calculate();
+  context.Close();
+  runtime.Shutdown();
+  EXPECT_TRUE(std::isfinite(result.total_energies.Span().front()));
+}
+#endif
+
 #if defined(AUTOQC_USE_LIBCINT)
 // ============================================================================
 // 4. Mandatory Exact Scalar -> Spinor Limit Verification (LiH STO-3G CAS(2,2)
@@ -1507,9 +1683,19 @@ TEST(NEVPT2N0, ScalarSpinorExactLimitLiHAndH2OAndComplexGauge) {
     {
       const NEVPT2Options ms_opts{.method = NEVPT2Method::kMS,
                                   .integral_backend = GtoBackend::kLibcint};
+      auto tiny = ms_opts;
+      tiny.memory_budget_bytes = 1;
+      EXPECT_THROW((void)NEVPT2(hf, cas2).Run(ctx, tiny), ArrayError);
+      EXPECT_THROW((void)NEVPT2(hf, cas2).Prepare(ctx, tiny), ArrayError);
       const auto prep = NEVPT2(hf, cas2).Prepare(ctx, ms_opts);
+      EXPECT_THROW((void)prep.Run(ctx, tiny), ArrayError);
       const auto direct_joint = NEVPT2(hf, cas2).Run(ctx, ms_opts);
       const auto prep_joint = prep.Run(ctx, ms_opts);
+      ASSERT_TRUE(direct_joint.iteration_owner);
+      ASSERT_TRUE(prep_joint.iteration_owner);
+      EXPECT_LE(direct_joint.iteration_owner->Stats().peak_bytes,
+                direct_joint.iteration_owner->Limit());
+      EXPECT_GT(prep_joint.iteration_owner->Stats().live_bytes, 0UZ);
       const std::array<std::size_t, 1> sub0{0};
       const auto direct_sub = NEVPT2(hf, cas2).Run(ctx, ms_opts, sub0);
       const auto prep_sub = prep.Run(ctx, ms_opts, sub0);
@@ -1726,6 +1912,40 @@ TEST(NEVPT2, PointGroupAndDoubleGroupSymmetryEquivalence) {
     EXPECT_EQ(res_sym.profile.storage_used, NEVPT2Storage::kInCore);
     EXPECT_EQ(res_sym.profile.rdm_generation_count, 1UZ);
 
+    // A symmetry-breaking matrix invalidates the smaller sector budget.
+    {
+      auto frame = ints.Clone(alloc);
+      const auto na = frame.dims.n_active;
+      Buffer<double> ei, ee;
+      ICPrepareFockAndOrbitals<double>(frame, {ref.sa_rdm1.Span(), {na, na}},
+                                       true, alloc, ei, ee, &ctx);
+      ICPrepareFlags flags;
+      flags.need_dyall = true;
+      auto bundle = ICPrepareBundle<double>(frame, ref, flags, ei.Span(),
+                                            ee.Span(), alloc, &ctx);
+      auto& block = bundle.classes[as<std::size_t>(ICScalarFamily::kAAAV)];
+      const auto n = block.TotalActDim();
+      ASSERT_GT(n, 0UZ);
+      for (auto i = 0UZ; i < n; ++i) {
+        block.dyall_active.Data()[i] = block.dyall_active.Data()[i * n] = 1.;
+      }
+      const NEVPT2Options options{.method = NEVPT2Method::kSS,
+                                  .contraction = NEVPT2Contraction::kFIC};
+      const auto bytes = NEVPT2MemoryPlan::FICBlockBytes<double>(
+          n, 1, block.n_tuples, options.metric.refine_gram, false);
+      BudgetAllocator limited(alloc, bytes - 1);
+      try {
+        (void)SolveFICOrMSFICFromPrepared<double>(
+            frame, bundle, ei.Span(), ee.Span(), options,
+            limited.GetAllocator(), nullptr);
+        FAIL() << "full class accepted with insufficient budget";
+      } catch (const ArrayError& error) {
+        EXPECT_EQ(error.Code(), ArrayErrorCode::kWorkspace);
+      }
+      EXPECT_LT(limited.Stats().peak_bytes, n * n * sizeof(double));
+      EXPECT_EQ(limited.Stats().live_bytes, 0UZ);
+    }
+
     // Preflight admission rejections under impossibly small budgets.
     {
       NEVPT2Options tiny_ic{.method = NEVPT2Method::kSS,
@@ -1837,6 +2057,16 @@ TEST(NEVPT2, PointGroupAndDoubleGroupSymmetryEquivalence) {
           GtoBackend::kLibcint);
       EXPECT_TRUE(ints.symmetry.is_double_group);
       EXPECT_EQ(ints.symmetry.irrep_count, 8U);
+      const auto active_only = ICMOIntegrals<C>::FromMCSCF(
+          ctx, hf, cas, part, ICIntegralDemand::kActiveOnly, alloc,
+          GtoBackend::kLibcint);
+      EXPECT_NEAR(active_only.e_closed, ints.e_closed, 1e-10);
+      double max_delta = 0.;
+      for (auto i = 0UZ; i < ints.f_core.Size(); ++i) {
+        max_delta = std::max(max_delta, std::abs(active_only.f_core.Span()[i] -
+                                                 ints.f_core.Span()[i]));
+      }
+      EXPECT_LT(max_delta, 1e-10);
       const auto ref = ICReference<C>::FromMCSCF(cas, ints, alloc, &ctx);
       EXPECT_TRUE(ref.has_state_symmetry);
     }
@@ -1860,6 +2090,21 @@ TEST(NEVPT2, PointGroupAndDoubleGroupSymmetryEquivalence) {
       EXPECT_EQ(
           r_nosym.class_reports[as<std::size_t>(ICSector::kAAAV)].n_blocks,
           1UZ);
+      for (const auto sec : {ICSector::kAAAV, ICSector::kCAAA}) {
+        const auto c = as<std::size_t>(sec);
+        const auto& a = r_sym.class_reports[c];
+        const auto& b = r_nosym.class_reports[c];
+        EXPECT_EQ(a.kept_active_dim, b.kept_active_dim);
+        EXPECT_NEAR(a.energy, b.energy, 1e-10);
+        EXPECT_NEAR(a.min_retained_eigenvalue, b.min_retained_eigenvalue,
+                    1e-10);
+        EXPECT_NEAR(a.max_eigenvalue, b.max_eigenvalue, 1e-10);
+        for (auto i = 0UZ; i < 36; ++i) {
+          EXPECT_LE(std::abs(r_sym.sector_heff[c].Data()[i] -
+                             r_nosym.sector_heff[c].Data()[i]),
+                    1e-10);
+        }
+      }
       double max_e_diff = 0.0;
       for (std::size_t s = 0; s < 6; ++s) {
         max_e_diff =
@@ -2543,11 +2788,7 @@ static void CheckNativeFourElectronResponse(
                                               .node_threads = 4,
                                               .node_memory_bytes = 2UZ << 30}});
   ExecutionContext context(runtime);
-  auto id = as<std::uint64_t>(
-      std::chrono::steady_clock::now().time_since_epoch().count());
-  context.Broadcast(std::span(&id, 1), 0);
-  const auto scratch = std::filesystem::path(AUTOQC_TEST_TMP_DIR) /
-                       ("nevpt2-native-" + std::to_string(id));
+  const auto scratch = ICMRTestScratch(context, "nevpt2-native-");
   const auto shared = scratch / "mps";
   const auto local = scratch / ("operators-" + std::to_string(context.Rank()));
   context.Validate([&] {
@@ -2840,11 +3081,7 @@ static void CheckNativeScalarUncontracted(NEVPT2SemiInternalSolver layout,
                                               .node_threads = 4,
                                               .node_memory_bytes = 1UZ << 30}});
   ExecutionContext context(runtime);
-  auto id = as<std::uint64_t>(
-      std::chrono::steady_clock::now().time_since_epoch().count());
-  context.Broadcast(std::span(&id, 1), 0);
-  const auto scratch = std::filesystem::path(AUTOQC_TEST_TMP_DIR) /
-                       ("nevpt2-scalar-native-" + std::to_string(id));
+  const auto scratch = ICMRTestScratch(context, "nevpt2-scalar-native-");
   const auto shared = scratch / "mps";
   const auto local = scratch / ("operators-" + std::to_string(context.Rank()));
   context.Validate([&] {

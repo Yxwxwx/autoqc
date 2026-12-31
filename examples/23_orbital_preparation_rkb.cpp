@@ -1,6 +1,7 @@
 #include <array>
 #include <complex>
 #include <cstddef>
+#include <exception>
 
 #include "ci/casci.hpp"
 #include "hamiltonian.hpp"
@@ -8,19 +9,22 @@
 #include "mol/mole_builder.hpp"
 #include "orbitals/prepared.hpp"
 #include "scf/dhf.hpp"
-#include "scf/dirac_composition.hpp"
+#include "scf/dirac_composition.hpp"  // IWYU pragma: keep
+#include "scf/guess.hpp"
 #include "utils/msg.hpp"
 #include "utils/parallel.hpp"
+#include "wavefunction.hpp"
 
-int main() {
-  using namespace autoqc;
-  const auto mol = Mole::Create()
-                       .Atom("H", 0, 0, 0)
-                       .Atom("H", 0, 0, 1.4)
-                       .Bohr()
-                       .Basis("sto-3g")
-                       .MaxMemory(64)
-                       .Build();
+namespace autoqc {
+static void RunOrbitalPreparationRKBExample() {
+  constexpr auto mol_plan = Mole::Create()
+                                .Atom("H", 0, 0, 0)
+                                .Atom("H", 0, 0, 1.4)
+                                .Bohr()
+                                .Basis("sto-3g")
+                                .MaxMemory(64)
+                                .Prepare();
+  const auto mol = mol_plan.Build();
   auto dhf = DHF(mol);
   dhf.WithInitialGuess(InitialGuessKind::kCore);
   const auto h =
@@ -60,4 +64,12 @@ int main() {
                energy(original), energy(rotated));
   ctx.Close();
   runtime.Shutdown();
+}
+}  // namespace autoqc
+
+int main() try {
+  autoqc::RunOrbitalPreparationRKBExample();
+} catch (const std::exception& error) {
+  autoqc::msg::ReportError(error.what());
+  return 1;
 }

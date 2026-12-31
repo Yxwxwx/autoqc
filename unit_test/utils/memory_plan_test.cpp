@@ -33,6 +33,12 @@ static_assert(kPhasePlan.BudgetReport().purpose_peak_bytes[0] == 24);
 static_assert(kPhasePlan.BudgetReport().purpose_peak_bytes[1] == 32);
 
 TEST(TensorMemoryPlan, CompileTimeOffsetsAndRuntimeBudget) {
+  constexpr auto sequence = MemoryFootprint{12, 36}.Then({8, 21}).Then({7, 23});
+  static_assert(sequence.resident == 27 && sequence.peak == 43);
+  sequence.Require(43);
+  EXPECT_THROW(sequence.Require(42), ArrayError);
+  EXPECT_THROW((void)sequence.Then({2, 1}), ArrayError);
+  EXPECT_THROW((void)sequence.Then({0, kMaxAllocation}), ArrayError);
   constexpr auto plan = [] {
     TensorMemoryPlan<double, 2> result;
     result.Add(std::array<std::size_t, 2>{2, 3});
@@ -42,6 +48,15 @@ TEST(TensorMemoryPlan, CompileTimeOffsetsAndRuntimeBudget) {
   static_assert(plan.offsets[0] == 0 && plan.offsets[1] == 8);
   static_assert(plan.Bytes() == 160);
   BudgetAllocator budget(SystemAllocator(), plan.Bytes());
+  auto invalid = plan;
+  ++invalid.used;
+  EXPECT_THROW((void)invalid.Allocate(budget.GetAllocator()), ArrayError);
+  invalid = plan;
+  invalid.offsets[1] = invalid.elements;
+  EXPECT_THROW((void)invalid.Allocate(budget.GetAllocator()), ArrayError);
+  invalid.offsets[1] = 1;
+  EXPECT_THROW((void)invalid.Allocate(budget.GetAllocator()), ArrayError);
+  EXPECT_EQ(budget.Stats().allocations, 0UZ);
   {
     auto created = plan.Allocate(budget.GetAllocator());
     ASSERT_TRUE(created);

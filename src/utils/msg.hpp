@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <format>
+#include <initializer_list>
 #include <iostream>
 #include <iterator>
 #include <string_view>
@@ -105,6 +106,15 @@ struct Msg {
   static std::size_t write(std::FILE* output, std::string_view bytes) {
     return bytes.empty() ? 0
                          : std::fwrite(bytes.data(), 1, bytes.size(), output);
+  }
+
+  // Exception handlers cannot safely invoke the potentially throwing formatter.
+  static void ReportError(std::string_view message) noexcept {
+    for (const auto part : {message, std::string_view{"\n"}}) {
+      if (write(stderr, part) != part.size()) {
+        return;
+      }
+    }
   }
 
  private:

@@ -13,18 +13,33 @@
 #include <type_traits>
 #include <utility>
 
+#include "ci/abelian_space.hpp"
+#include "ci/double_group_space.hpp"
 #include "ci/fcisolver.hpp"
+#include "ci/integrals.hpp"
 #include "ci/relativistic.hpp"
+#include "ci/sigma.hpp"
+#include "ci/space.hpp"
+#include "ci/spatial_space.hpp"
+#include "ci/stp_sigma.hpp"
 #include "mcscf/states.hpp"
+#include "method.hpp"
+#include "scf/symmetry_state.hpp"
+#include "utils/allocator.hpp"
 #include "utils/cast.hpp"
+#include "utils/combinatorics.hpp"
 #include "utils/eigensolver.hpp"
+#include "utils/group_action.hpp"
+#include "utils/lapack.hpp"
 #include "utils/memory_plan.hpp"
+#include "utils/ndarray.hpp"
 #include "utils/orthogonalization.hpp"
 #include "utils/parallel.hpp"
+#include "utils/solver.hpp"
+#include "wavefunction.hpp"
 
 namespace autoqc {
 
-enum class MCSCFActiveBackend { kSTP, kFCI, kDMRG };
 enum class MCSCFCISearch : std::uint8_t { kCompact, kWide };
 
 template <LapackScalar T>
@@ -92,8 +107,8 @@ inline EigenSolverOptions MCSCFSTPOptions(std::size_t roots) {
   return options;
 }
 
-// One sector in a single orbital model. The determinant or CSF row order
-// stays fixed throughout the model, while its Hamiltonian changes at each step.
+// A Ritz vector is only an initial guess. Use it while the determinant or
+// CSF ordering is unchanged, even if the orbitals and Hamiltonian change.
 template <LapackScalar T>
 class MCSCFModelRitz {
  public:
@@ -164,7 +179,8 @@ bool WithMCSCFSTPRoots(
   const auto options =
       MCSCFSTPOptions(roots + std::min(guard_roots, op.Dimension() - roots));
   const auto attempt = [&](const auto& settings, auto&& publish) {
-    if (ritz && ritz->Ready()) {
+    // After an owner-local fit only one rank may have an accepted vector.
+    if (ritz) {
       const auto& space = op.DistributedSpace();
       const auto guess =
           ritz->Guess(space.LocalBegin(), space.LocalRows(), settings.nroots);
@@ -173,7 +189,16 @@ bool WithMCSCFSTPRoots(
           geometry.WithLocal(initial, [&](auto view) {
             // Include a small full-space component so the old Ritz subspace
             // does not exclude newly accessible roots.
-            const auto noise = 1e-4 / std::sqrt(geometry.Dimension());
+            double scale = 1e-4;
+            if constexpr (requires { op.Action() == CIAction::kGraph; }) {
+              // shortcut: calibrated through the full CAS(10,10) singlet
+              // graph. Keep the larger seed for untested larger spaces.
+              if (op.Action() == CIAction::kGraph && settings.nroots == 1 &&
+                  geometry.Dimension() <= 19404) {
+                scale = 1e-7;
+              }
+            }
+            const auto noise = scale / std::sqrt(geometry.Dimension());
             for (auto i = 0UZ; i < view.shape()[0]; ++i) {
               for (auto j = 0UZ; j < view.shape()[1]; ++j) {
                 view.At({i, j}) =
@@ -419,13 +444,18 @@ bool WithMCSCFPreparedSTP(Prepare&& prepare, CISTPOptions options,
   return solve(options);
 }
 
-template <class Group, bool direct = false, LapackScalar T, class Use>
+template <class Group, bool direct = false,
+          MCSCFActiveBackend backend = MCSCFActiveBackend::kCASSCF,
+          class Spin = FixedTotalSpin, LapackScalar T, class Use>
 bool WithMCSCFSpatialSTP(
-    CIHamiltonianView<T> input, CISpinCSFSelection selection, std::size_t roots,
-    CILocalBackend resources, ExecutionContext& context, Use&& use,
-    std::size_t guard_roots = 0, MCSCFCISearch* search = nullptr,
+    CIHamiltonianView<T> input,
+    std::conditional_t<std::same_as<Spin, FixedSz>, CISpatialSectorSelection,
+                       CISpinCSFSelection>
+        selection,
+    std::size_t roots, CILocalBackend resources, ExecutionContext& context,
+    Use&& use, std::size_t guard_roots = 0, MCSCFCISearch* search = nullptr,
     const MCSCFModelRitz<std::type_identity_t<T>>* ritz = nullptr) {
-  using S = SymmetrySpec<Group, FixedTotalSpin>;
+  using S = SymmetrySpec<Group, Spin>;
   if constexpr (Group::kOrder == 1) {
     context.Validate([&] {
       const auto identity = [](auto label) {
@@ -439,29 +469,36 @@ bool WithMCSCFSpatialSTP(
     selection.symmetry.active_labels = {};
     selection.symmetry.frozen_labels = {};
   }
-  const auto solver =
-      Method<decltype(input), SpinCSFFCI, S>::Bind(input, resources);
-  CISTPOptions options{.csf_sigma = CISpinCSFSigma::kGraph};
-  if constexpr (!direct) {
+  const auto solver = CISolver(input, resources, S{});
+  CISTPOptions options;
+  if constexpr (!direct && backend == MCSCFActiveBackend::kSTP) {
     const auto active = input.one_body.shape()[0];
-    if (roots == 1 && active >= 6 && active <= 8) {
+    if (roots == 1 && active >= 5 && active <= 8) {
       options.cached_link_bytes = 1UZ << 20;
     }
+  } else if constexpr (!direct && std::same_as<Spin, FixedTotalSpin>) {
+    options.cached_link_bytes = kMaxAllocation;
   }
   return WithMCSCFPreparedSTP<direct>(
       [&](auto settings) {
-        return solver.PrepareSTP(selection, settings, &context);
+        if constexpr (backend == MCSCFActiveBackend::kSTP) {
+          return solver.PrepareSTP(selection, settings, &context);
+        } else {
+          return solver.Prepare(selection, settings, &context);
+        }
       },
       options, roots, guard_roots, resources, context, std::forward<Use>(use),
       search, ritz);
 }
 
-template <bool direct = false, class Use>
+template <bool direct = false,
+          MCSCFActiveBackend backend = MCSCFActiveBackend::kSTP, class Use>
 bool WithMCSCFSpinorSTP(
     CIHamiltonianView<std::complex<double>> input, std::size_t roots,
     CILocalBackend resources, ExecutionContext& context, Use&& use,
     std::size_t guard_roots, MCSCFCISearch* search = nullptr,
-    const MCSCFModelRitz<std::complex<double>>* ritz = nullptr) {
+    const MCSCFModelRitz<std::complex<double>>* ritz = nullptr,
+    bool dense_pair = false) {
   const auto modes = input.Modes();
   const std::array widths{modes / 2, modes - modes / 2};
   const auto solver =
@@ -472,9 +509,11 @@ bool WithMCSCFSpinorSTP(
         input.identity.projection == CIProjection::kNativeSpinor;
     // Above the dense cutoff every Davidson trial reuses the same links.
     const bool compact = modes >= 8 && modes <= 16 && input.electrons <= modes;
-    if ((roots > 1 && native) ||
+    if ((roots > 1 && (native || dense_pair)) ||
         (compact && CIDeterminantSpace::Dimension(modes, input.electrons) >
                         kMCSCFDenseSpinorLimit)) {
+      // Page buffers need only the requested roots and their homing guards.
+      options.roots = std::min(options.roots, ArraySizeAdd(roots, guard_roots));
       options.cached_link_bytes = 16UZ << 20;
     } else if (roots == 1 && native && compact && modes <= 12) {
       options.cached_link_bytes = 1UZ << 20;
@@ -482,12 +521,15 @@ bool WithMCSCFSpinorSTP(
   }
   return WithMCSCFPreparedSTP<direct, !direct>(
       [&](auto settings) {
-        return solver.PrepareSTP(
+        constexpr auto action = backend == MCSCFActiveBackend::kCASSCF
+                                    ? CIAction::kBinSim
+                                    : CIAction::kSTP;
+        return solver.template Prepare<action>(
             std::span(widths).last(std::min(modes, widths.size())), settings,
             &context);
       },
       options, roots, guard_roots, resources, context, std::forward<Use>(use),
-      search, ritz);
+      search, ritz, backend == MCSCFActiveBackend::kCASSCF);
 }
 
 // The exact derivative still uses raw mixed ERIs. Prepare the parent-group
@@ -751,7 +793,11 @@ class MCSCFSpinorSectors {
     constexpr bool kDense = kKramers && Group::kOrder == 2;
     return WithMCSCFPreparedSTP<direct, kDense>(
         [&](auto options) {
-          return solver.PrepareSTP(widths, selection, options, &context);
+          constexpr auto action = backend == MCSCFActiveBackend::kCASSCF
+                                      ? CIAction::kBinSim
+                                      : CIAction::kSTP;
+          return solver.template Prepare<action>(widths, selection, options,
+                                                 &context);
         },
         {}, roots, guard, resources, context, std::forward<Use>(use), search,
         ritz, kDense && roots == 2 && Group::CentralSign(irrep) == -1,

@@ -3,28 +3,38 @@
 
 #include <algorithm>
 #include <array>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <memory_resource>
 #include <span>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
-#include "ci/integrals.hpp"
 #include "method.hpp"
+#include "mol/mole.hpp"
 #include "scf/dirac.hpp"
+#include "scf/iteration.hpp"
+#include "scf/soscf.hpp"
 #include "scf/symmetry_orbitals.hpp"
-#include "scf/symmetry_state.hpp"
 #include "utils/allocator.hpp"
+#include "utils/blas.hpp"
+#include "utils/cast.hpp"
+#include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
+#include "utils/parallel.hpp"
 #include "utils/solver.hpp"
+#include "utils/symmetry_basis.hpp"
+#include "utils/threading.hpp"
 
 namespace autoqc {
 
 struct MCSCFOrbitals {
   std::span<const std::size_t> active;
+  // Preserve partial aggregate initialization under
+  // -Wmissing-field-initializers.
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::span<const std::size_t> inactive{};
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::span<const std::size_t> frozen{};
 };
 
@@ -159,7 +169,8 @@ template <bool spatial, LapackScalar T>
 void MCSCFGeneralizedFockInto(NDArray<const T, 2> h, NDArray<const T, 4> g,
                               NDArray<const T, 2> d1, NDArray<const T, 4> d2,
                               NDArray<T, 2> f, std::span<T> scratch = {},
-                              bool sparse_response = false) {
+                              bool sparse_response = false,
+                              ExecutionContext* context = nullptr) {
   const auto o = h.shape()[0], n = h.shape()[1], a = d1.shape()[0];
   ArrayRequire(a <= o && d1.shape()[1] == a &&
                std::ranges::equal(d2.shape(), std::array{a, a, a, a}) &&
@@ -188,13 +199,14 @@ void MCSCFGeneralizedFockInto(NDArray<const T, 2> h, NDArray<const T, 4> g,
     return [input, s0 = strides[0], s1 = strides[1], s2 = strides[2],
             s3 = strides[3]](std::size_t i, std::size_t j, std::size_t k,
                              std::size_t l) {
-      return input.Read(std::ptrdiff_t(i) * s0 + std::ptrdiff_t(j) * s1 +
-                        std::ptrdiff_t(k) * s2 + std::ptrdiff_t(l) * s3);
+      return input.Read(
+          as<std::ptrdiff_t>(i) * s0 + as<std::ptrdiff_t>(j) * s1 +
+          as<std::ptrdiff_t>(k) * s2 + as<std::ptrdiff_t>(l) * s3);
     };
   };
   const auto eri_at = reader(g), density_at = reader(d2);
   constexpr auto kFilling = spatial ? 2. : 1.;
-  for (auto b = 0UZ; b < n; ++b) {
+  const auto row = [&](std::size_t b) {
     for (auto p = 0UZ; p < o; ++p) {
       T value = h.At({p, b});
       for (auto i = 0UZ; i < c; ++i) {
@@ -216,7 +228,7 @@ void MCSCFGeneralizedFockInto(NDArray<const T, 2> h, NDArray<const T, 4> g,
       }
     }
     if (packed) {
-      continue;
+      return;
     }
     for (auto p = 0UZ; p < a; ++p) {
       for (auto r = 0UZ; r < a; ++r) {
@@ -230,6 +242,14 @@ void MCSCFGeneralizedFockInto(NDArray<const T, 2> h, NDArray<const T, 4> g,
           }
         }
       }
+    }
+  };
+  if (context && g.Size() >= 65'536 &&
+      ThreadingFor(context->Policy()).outer_threads > 1) {
+    context->ForEach(n, [&](auto b, WorkerContext) { row(b); });
+  } else {
+    for (auto b = 0UZ; b < n; ++b) {
+      row(b);
     }
   }
   if (packed && n && a) {

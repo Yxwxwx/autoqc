@@ -20,15 +20,17 @@
 #include <vector>
 
 #include "mol/gto.hpp"
+#include "mol/gto_backend.hpp"
 #include "mol/gto_types.hpp"
 #include "mol/mole.hpp"
 #include "mol/mole_builder.hpp"
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
 #include "utils/cast.hpp"
+#include "utils/combinatorics.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
-#include "utils/symmetry.hpp"
+#include "utils/threading.hpp"
 
 namespace autoqc {
 
@@ -152,8 +154,9 @@ class BasicCoulombCholesky {
         const auto workers =
             context ? ThreadingFor(context->Policy()).outer_threads : 1;
         auto result = Buffer<T>::CreateParallel(resource, size, workers);
-        if (!result)
+        if (!result) {
           throw std::bad_alloc();
+        }
         return std::move(result).Value();
       };
       large_ = allocate();
@@ -189,8 +192,9 @@ class BasicCoulombCholesky {
         context->ForEach(rank_,
                          [&](std::size_t p, WorkerContext&) { unpack(p); });
       } else {
-        for (auto p = 0UZ; p < rank_; ++p)
+        for (auto p = 0UZ; p < rank_; ++p) {
           unpack(p);
+        }
       }
     });
   }
@@ -256,8 +260,9 @@ class BasicCoulombCholesky {
 
       workers.emplace(lanes, &memory);
       for (auto& worker : *workers) {
-        for (std::size_t op = 0; op < (include_small_ ? 3UZ : 1UZ); ++op)
+        for (std::size_t op = 0; op < (include_small_ ? 3UZ : 1UZ); ++op) {
           worker.engines[op].emplace(*plans[op], inputs, resource);
+        }
         worker.direct = GtoAllocate<T>(resource, max_size);
       }
       if constexpr (kSpinor) {
@@ -289,8 +294,9 @@ class BasicCoulombCholesky {
           std::ranges::fill(values, 0.);
           work();
         });
-      } else
+      } else {
         work();
+      }
     };
     const auto read = [&](Worker& worker, Pair row, Pair pivot,
                           std::span<T> output) {
@@ -445,8 +451,9 @@ class BasicCoulombCholesky {
       });
       if (ranks > 1) {
         std::array<std::uint64_t, kBlock + 1> pivots{rank_};
-        for (auto p = 0UZ; p < used; ++p)
+        for (auto p = 0UZ; p < used; ++p) {
           pivots[1 + p] = candidates[p].index;
+        }
         context->MatchWords(std::span(pivots).first(used + 1));
       }
       // Each quartet and previous column block contributes on exactly one
@@ -470,15 +477,17 @@ class BasicCoulombCholesky {
             }
           });
         });
-        if (!rank_)
+        if (!rank_) {
           return;
+        }
         // Partition the previous-column correction by disjoint AO pair
         // intervals.
         parallel([&](std::size_t lane) {
           const auto start = width * lane / lanes;
           const auto size = width * (lane + 1) / lanes - start;
-          if (!size)
+          if (!size) {
             return;
+          }
           std::array<double, kBlock * kBlock> coefficients;
           for (std::size_t first = owner * kBlock; first < rank_;
                first += ranks * kBlock) {

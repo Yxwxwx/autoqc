@@ -6,6 +6,7 @@
 #include <complex>
 #include <concepts>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <span>
@@ -42,20 +43,31 @@ template <AoRepresentation representation = AoRepresentation::kSpherical>
 class GtoDFWorkspace {
  public:
   // Optional parent admission runs before libcint acquires optimizer memory.
-  template <class Reserve = std::nullptr_t>
-  GtoDFWorkspace(MoleView primary, MoleView auxiliary, Allocator allocator,
-                 std::size_t byte_limit, std::size_t panel_extent = 0,
+  template <class Reserve = std::nullptr_t, class Primary = MoleView,
+            class Auxiliary = MoleView>
+  GtoDFWorkspace(const Primary& primary, const Auxiliary& auxiliary,
+                 Allocator allocator, std::size_t byte_limit,
+                 std::size_t panel_extent = 0,
                  Reserve&& reserve_external = nullptr)
-      : budget_(allocator, BudgetLimit(primary, auxiliary, byte_limit)),
-        primary_(MakeAOFrame(primary, representation)),
-        auxiliary_(MakeAOFrame(auxiliary, representation)) {
+      : GtoDFWorkspace(
+            std::array{CheckedGtoView(primary), CheckedGtoView(auxiliary)},
+            allocator, byte_limit, panel_extent,
+            std::forward<Reserve>(reserve_external)) {}
+
+ private:
+  template <class Reserve>
+  GtoDFWorkspace(const std::array<MoleView, 2>& inputs, Allocator allocator,
+                 std::size_t byte_limit, std::size_t panel_extent,
+                 Reserve&& reserve_external)
+      : budget_(allocator, BudgetLimit(inputs[0], inputs[1], byte_limit)),
+        primary_(MakeAOFrame(inputs[0], representation)),
+        auxiliary_(MakeAOFrame(inputs[1], representation)) {
     ArrayRequire(byte_limit >= sizeof(*this), ArrayErrorCode::kWorkspace);
     ArrayRequire(representation == AoRepresentation::kSpherical ||
                      representation == AoRepresentation::kCartesian,
                  ArrayErrorCode::kLayout);
 #ifdef AUTOQC_USE_LIBCINT
-    const std::array inputs{primary, auxiliary};
-    ValidateGtoInputs(inputs);
+    const auto& [primary, auxiliary] = inputs;
     for (const auto& input : inputs) {
       const auto loc = input.layout.ao_loc[as<std::size_t>(representation)];
       ArrayRequire(loc.size() == ArraySizeAdd(input.layout.shells.size(), 1) &&
@@ -206,13 +218,13 @@ class GtoDFWorkspace {
     ArrayRequire(optimizer != nullptr, ArrayErrorCode::kBackend);
 
 #else
-    (void)primary;
-    (void)auxiliary;
     (void)panel_extent;
     (void)reserve_external;
     ArrayRequire(false, ArrayErrorCode::kBackend);
 #endif
   }
+
+ public:
   GtoDFWorkspace(const GtoDFWorkspace&) = delete;
   GtoDFWorkspace& operator=(const GtoDFWorkspace&) = delete;
   ~GtoDFWorkspace() = default;
@@ -248,40 +260,17 @@ class GtoDFWorkspace {
                      output.shape()[1] == a[q + 1] - a[q],
                  ArrayErrorCode::kShape);
     CheckOutput(output);
-#ifdef AUTOQC_USE_LIBCINT
-    std::array<int, 3> shells{GtoInteger(primary_shells_ + p),
-                              GtoInteger(primary_shells_ + q), 0};
-    const auto present = Call(false, shells, block_.Data(), cache_.Data());
-    ArrayRequire(present >= 0, ArrayErrorCode::kBackend);
-    const auto factors = resources_->template Get<double>(3);
-    const auto base = primary_.dimension;
-    for (std::size_t i = 0; i < output.shape()[0]; ++i) {
-      for (std::size_t j = 0; j < output.shape()[1]; ++j) {
-        output.At({i, j}) = present ? block_.Span()[i + output.shape()[0] * j] *
-                                          factors[base + a[p] + i] *
-                                          factors[base + a[q] + j]
-                                    : 0.;
-      }
-    }
-#endif
+    MetricBlock(p, q, output, false);
   }
-  // Explicit full metric output; workspace remains bounded by one shell block.
+  // Only one real Coulomb shell triangle is needed; diagonal blocks are full.
   void MetricInto(NDArray<double, 2> output) {
     const auto n = auxiliary_.dimension;
     ArrayRequire(output.shape()[0] == n && output.shape()[1] == n,
                  ArrayErrorCode::kShape);
     CheckOutput(output);
-    const auto a = AuxiliaryOffsets();
     for (std::size_t p = 0; p < auxiliary_shells_; ++p) {
-      for (std::size_t q = 0; q < auxiliary_shells_; ++q) {
-        const auto origin =
-            as<std::size_t>(ArrayAdd(as<std::ptrdiff_t>(output.Origin()),
-                                     output.Offset(std::array{a[p], a[q]})));
-        MetricShellInto(p, q,
-                        {output.Storage(),
-                         {a[p + 1] - a[p], a[q + 1] - a[q]},
-                         {output.strides()[0], output.strides()[1]},
-                         origin});
+      for (std::size_t q = 0; q <= p; ++q) {
+        MetricBlock(p, q, output, true);
       }
     }
   }
@@ -318,9 +307,15 @@ class GtoDFWorkspace {
         }
       }
     });
-    spinor_cache_ = GtoAllocate<double>(budget_.GetAllocator(), cache);
-    spinor_block_ = GtoAllocate<std::complex<double>>(
-        budget_.GetAllocator(), ArrayMultiply(4, block_.Size()));
+    const auto count = ArrayMultiply(4, block_.Size());
+    const auto bytes =
+        ArraySizeAdd(ArrayMultiply(count, sizeof(std::complex<double>)),
+                     ArrayMultiply(cache, sizeof(double)));
+    ArrayRequire(bytes <= budget_.AvailableBytes(), ArrayErrorCode::kWorkspace);
+    auto scratch = GtoAllocate<double>(budget_.GetAllocator(), cache);
+    spinor_block_ =
+        GtoAllocate<std::complex<double>>(budget_.GetAllocator(), count);
+    spinor_cache_ = std::move(scratch);
 #else
     ArrayRequire(false, ArrayErrorCode::kBackend);
 #endif
@@ -602,12 +597,68 @@ class GtoDFWorkspace {
     ArrayCheckScratch(spinor_block_.Span(), output);
     ArrayCheckScratch(spinor_cache_.Span(), output);
   }
+  void MetricBlock(std::size_t p, std::size_t q, NDArray<double, 2> output,
+                   bool full) {
 #ifdef AUTOQC_USE_LIBCINT
+    std::array<int, 3> shells{GtoInteger(primary_shells_ + p),
+                              GtoInteger(primary_shells_ + q), 0};
+    const auto present = Call(false, shells, block_.Data(), cache_.Data());
+    ArrayRequire(present >= 0, ArrayErrorCode::kBackend);
+    const auto factors = resources_->template Get<double>(3);
+    const auto base = primary_.dimension;
+    const auto a = AuxiliaryOffsets();
+    const auto height = a[p + 1] - a[p], width = a[q + 1] - a[q];
+    for (auto i = 0UZ; i < height; ++i) {
+      for (auto j = 0UZ; j < width; ++j) {
+        const auto x = i + a[p], y = j + a[q];
+        const auto value = present ? block_.Span()[i + height * j] *
+                                         factors[base + x] * factors[base + y]
+                                   : 0.;
+        if (full) {
+          output.At({x, y}) = value;
+          if (p != q) {
+            output.At({y, x}) = value;
+          }
+        } else {
+          output.At({i, j}) = value;
+        }
+      }
+    }
+#else
+    (void)p;
+    (void)q;
+    (void)output;
+    (void)full;
+#endif
+  }
+#ifdef AUTOQC_USE_LIBCINT
+  bool SkipTriple(const std::array<int, 3>& shells, std::span<const int> atoms,
+                  std::span<const int> basis) const {
+    const auto shell = [&](std::size_t i) {
+      return as<std::size_t>(shells[i]) * BAS_SLOTS;
+    };
+    const auto l = [&](std::size_t i) {
+      return as<std::uint32_t>(basis[shell(i) + ANG_OF]);
+    };
+    if (!GtoOddTriple(l(0), l(1), l(2))) {
+      return false;
+    }
+    const auto env = resources_->template Get<double>(2);
+    const auto center = [&](std::size_t i) {
+      const auto atom = as<std::size_t>(basis[shell(i) + ATOM_OF]);
+      return env.data() + atoms[atom * ATM_SLOTS + PTR_COORD];
+    };
+    const auto* a = center(0);
+    return std::equal(a, a + 3, center(1)) && std::equal(a, a + 3, center(2));
+  }
   template <bool pauli = false>
   CACHE_SIZE_T CallSpinor(std::array<int, 3>& shells, bool small,
                           std::complex<double>* output, double* cache) {
     const auto atoms = resources_->template Get<int>(0),
                basis = resources_->template Get<int>(1);
+    if (output && SkipTriple(shells, atoms, basis)) {
+      return 0;
+    }
     // The scalar Coulomb optimizer has different derivative indices.
     auto* function = pauli   ? int3c2e_spsp1_sph
                      : small ? int3c2e_spsp1_spinor
@@ -621,6 +672,9 @@ class GtoDFWorkspace {
                     double* cache) {
     const auto atoms = resources_->template Get<int>(0),
                shells = resources_->template Get<int>(1);
+    if (output && three && SkipTriple(indices, atoms, shells)) {
+      return 0;
+    }
     auto* function =
         three ? (representation == AoRepresentation::kSpherical ? int3c2e_sph
                                                                 : int3c2e_cart)

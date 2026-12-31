@@ -6,9 +6,11 @@
 #include <bit>
 #include <cmath>
 #include <complex>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <new>
 #include <numbers>
 #include <numeric>
 #include <optional>
@@ -25,17 +27,21 @@
 #include "ci/sigma.hpp"
 #include "ci/space.hpp"
 #include "ci/spatial_space.hpp"
+#include "ci/spinor_binsim.hpp"
 #include "ci/stp_space.hpp"
+#include "method.hpp"
 #include "mol/basis.hpp"
 #include "utils/allocator.hpp"
+#include "utils/blas.hpp"
 #include "utils/cast.hpp"
+#include "utils/combinatorics.hpp"
 #include "utils/eigensolver.hpp"
 #include "utils/ga_space.hpp"
 #include "utils/group_action.hpp"
+#include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
 #include "utils/solver.hpp"
-#include "utils/symmetry.hpp"
 #include "utils/threading.hpp"
 
 #ifdef _OPENMP
@@ -45,6 +51,7 @@
 namespace autoqc {
 
 enum class CISpinCSFPreconditioner : std::uint8_t { kDiagonal, kPSpace };
+enum class CIAction : std::uint8_t { kSTP, kBinSim, kGraph };
 
 struct CISTPOptions {
   std::size_t spectators = 32;
@@ -53,6 +60,8 @@ struct CISTPOptions {
   std::size_t cached_link_bytes = 0;
   CISpinCSFSigma csf_sigma = CISpinCSFSigma::kHybrid;
   std::size_t csf_page_link_bytes = 0;
+  CIAction action = CIAction::kSTP;
+  int threads = 0;
 };
 
 // Borrowed compressed columns in a prepared operator's address order.
@@ -64,22 +73,10 @@ struct CISparseBlockView {
   std::span<const T> values;
 };
 
-struct CISTPSectorSelection {
-  // Each label describes one mode in the supplied orbital frame.
-  std::span<const std::uint16_t> active_labels;
-  std::uint16_t total_irrep;
-  std::span<const std::uint16_t> frozen_labels = {};
-};
-
 struct CIAbelianKramersSelection {
   CISTPSectorSelection sector;
   MonomialAntiunitaryAction active;
   MonomialAntiunitaryAction frozen{{}, {}, -1};
-};
-
-struct CISpatialSectorSelection {
-  std::size_t alpha_electrons;
-  CISTPSectorSelection symmetry{};
 };
 
 struct CISpinCSFSelection {
@@ -111,10 +108,6 @@ class CISTPOperator {
   static constexpr bool kRealTR = kCoupled && std::is_same_v<T, double>;
   static constexpr bool kSpatial =
       std::is_same_v<H, CISpatialHamiltonianView<T>>;
-  // Mixed determinant diagonals can make a signed correction parallel to
-  // the starting vector. Use the same lowest-root shift in both entry points.
-  static constexpr auto kDavidsonShift =
-      kSpatial ? DiagonalShiftMode::kSigned : DiagonalShiftMode::kPositive;
   static constexpr bool kAbelianReal =
       !kCoupled && CIComplexAbelianDoubleGroup<Group> &&
       std::is_same_v<T, double> &&
@@ -165,6 +158,11 @@ class CISTPOperator {
   using DensityScalar =
       std::conditional_t<kAbelianReal, std::complex<double>, T>;
 
+ private:
+  using ProductAction =
+      CIProductBinSim<DensityScalar, Group, kCoupled || kAbelianReal>;
+
+ public:
   struct SparseEntry {
     std::size_t group, spectator, channel, column;
     // Buffer's trivial raw-storage contract also applies to complex entries.
@@ -175,7 +173,7 @@ class CISTPOperator {
   };
   struct SparseTrialWorkspace {
     std::span<SparseImageColumn> columns{};
-    std::span<std::size_t> rows{};
+    std::span<std::size_t> rows;
     std::span<T> values{};
     std::size_t dense_slots = std::dynamic_extent;
   };
@@ -185,6 +183,9 @@ class CISTPOperator {
     std::span<T> values;
     std::span<SparseEntry> removals;
     std::span<SparseImageColumn> image_columns{};
+    // Preserve partial aggregate initialization under
+    // -Wmissing-field-initializers.
+    // NOLINTNEXTLINE(readability-redundant-member-init)
     std::span<std::size_t> image_rows{};
     std::span<T> image_values{};
     std::size_t dense_image_slots = std::dynamic_extent;
@@ -270,7 +271,7 @@ class CISTPOperator {
                 std::size_t memory_limit, ExecutionContext* context,
                 CIDoubleGroupSelection coupled = {},
                 const CIDoubleGroupKramersSelection* time_reversal = nullptr,
-                const CIAbelianKramersSelection* abelian_reversal = nullptr)
+                const CIAbelianKramersSelection* abelian_reversal = nullptr) try
       : h_(hamiltonian),
         options_(options),
         context_(context),
@@ -291,16 +292,31 @@ class CISTPOperator {
                                 : unsigned(h_.pair_integrals.has_value());
         }
       }();
-      context_->MatchWords(std::array<std::uint64_t, 7>{
+      context_->MatchWords(std::array<std::uint64_t, 8>{
           options_.spectators, options_.pair_rows, options_.roots,
           options_.cached_link_bytes, pair_input,
-          as<std::uint64_t>(options_.csf_sigma), options_.csf_page_link_bytes});
+          as<std::uint64_t>(options_.csf_sigma), options_.csf_page_link_bytes,
+          as<std::uint64_t>(options_.action)});
       basis_identity_ =
           BasisIdentity(widths, selection, alpha_electrons, coupled);
       geometry_.emplace(*context_, Dimension(), basis_identity_,
                         budget_.GetAllocator(), budget_.AvailableBytes());
     }
     if constexpr (!kCSF) {
+      if (options_.action == CIAction::kBinSim) {
+        Phase([&] {
+          if constexpr (kCacheCoefficientBlocks && !kSpatial) {
+            // Streamed rows defer the exact forbidden-charge checks to this
+            // pass.
+            PrepareReadyCoefficientBlocks();
+          }
+          PrepareBinSim(widths, selection);
+        });
+        if (context_ && context_->Size() > 1) {
+          binsim_->AgreeBatch(*context_);
+        }
+        return;
+      }
       Phase([&] { PrepareCachedLinks(); });
       if constexpr (!kSpatial) {
         PrepareLiftedPairBlocks();
@@ -328,8 +344,7 @@ class CISTPOperator {
                             std::min(used, options_.cached_link_bytes),
                         budget_.AvailableBytes(), kMaxAllocation});
           // All ranks must select the same panel boundaries.
-          const auto allowance =
-              kMaxAllocation - context_->MaxCount(kMaxAllocation - local);
+          const auto allowance = context_->MinCount(local);
           if (!context_->AgreePrepared(
                   [&] { return PrepareRowPackets(allowance); })) {
             row_packets_ = {};
@@ -354,6 +369,14 @@ class CISTPOperator {
         }
       }
     } else if (graph_) {
+      // An automatic graph cache leaves room for Ritz vectors and RDMs.
+      // All ranks must agree on whether cached panel collectives can run.
+      if (options_.cached_link_bytes == kMaxAllocation) {
+        const auto bytes = budget_.AvailableBytes() / 2;
+        options_.cached_link_bytes = context_ && context_->Size() > 1
+                                         ? context_->MinCount(bytes)
+                                         : bytes;
+      }
       Phase([&] {
         graph_->PrepareOwner(
             geometry_ ? geometry_->LocalBegin() : 0,
@@ -378,9 +401,17 @@ class CISTPOperator {
       }
       Phase([&] {
         graph_->PrepareContraction(budget_.AvailableBytes(),
-                                   budget_.GetAllocator());
+                                   budget_.GetAllocator(), context_);
       });
     }
+  } catch (const std::bad_alloc&) {
+    // CSF Graph is selected by csf_sigma even though action still says STP.
+    // Only explicit STP retains its allocator failure contract.
+    if (options.action == CIAction::kSTP &&
+        options.csf_sigma != CISpinCSFSigma::kGraph) {
+      throw;
+    }
+    throw ArrayError(ArrayErrorCode::kWorkspace);
   }
 
   static H RestrictedCSF(CIHamiltonianView<T> h, ExecutionContext* context)
@@ -591,9 +622,14 @@ class CISTPOperator {
   template <class F>
   void ForBasisDeterminants(std::size_t row,
                             std::span<CIDeterminantSpace::Word> bits, F&& use)
-    requires kCSF
+    requires kSpatial
   {
-    csf_space_->ForDeterminants(row, bits, std::forward<F>(use));
+    if constexpr (kCSF) {
+      csf_space_->ForDeterminants(row, bits, std::forward<F>(use));
+    } else {
+      UnrankInto(row, bits);
+      use(bits, 1.);
+    }
   }
   // Local graph metadata operation, also for distributed operators. Rows
   // passed to the callback are global addresses in the destination sector.
@@ -639,6 +675,17 @@ class CISTPOperator {
   std::size_t Bytes() const {
     return budget_.Stats().live_bytes;
   }
+  std::size_t PeakBytes() const {
+    return budget_.Stats().peak_bytes;
+  }
+  CIAction Action() const {
+    if constexpr (kCSF) {
+      if (graph_) {
+        return CIAction::kGraph;
+      }
+    }
+    return options_.action;
+  }
   std::size_t CachedLinkBytes() const {
     if constexpr (kCSF) {
       if (graph_) {
@@ -652,7 +699,7 @@ class CISTPOperator {
   std::size_t SparseWorkspaceEntries(CISparseBlockView<T> input) {
     const auto first = geometry_ ? geometry_->LocalBegin() : 0;
     CheckSparseBlock(input, geometry_ ? geometry_->LocalRows() : Dimension());
-    if (!h_.electrons) {
+    if (!h_.electrons || Action() == CIAction::kBinSim) {
       return 0;
     }
     if constexpr (kCSF) {
@@ -805,9 +852,8 @@ class CISTPOperator {
                      NDArray<const T, 1> ket,
                      NDArray<DensityScalar, 2> output) {
     ArrayRequire(!context_, ArrayErrorCode::kLayout);
-    PackedDensityInto<degree>(
-        bra, ket_operator, ket, output, 0, 0, 0,
-        this == &ket_operator && SameDensityView(bra, ket));
+    GramDensityInto<degree>(bra, ket_operator, ket, output, 0, 0, 0,
+                            this == &ket_operator && SameDensityView(bra, ket));
   }
   template <std::size_t degree>
   void PackedRDMInto(typename Geometry::ConstVector bra,
@@ -823,9 +869,9 @@ class CISTPOperator {
     WithDensityVectors(bra, ket_operator, ket, 16 + degree, root,
                        [&](auto left, auto right, auto first_left,
                            auto first_right, bool share) {
-                         PackedDensityInto<degree>(left, ket_operator, right,
-                                                   output, first_left,
-                                                   first_right, root, share);
+                         GramDensityInto<degree>(left, ket_operator, right,
+                                                 output, first_left,
+                                                 first_right, root, share);
                        });
   }
 
@@ -967,6 +1013,24 @@ class CISTPOperator {
     Phase([&] {
       ArrayRequire(output.Size() == rows, ArrayErrorCode::kShape);
       CheckOutput(output);
+      if constexpr (!kCSF) {
+        if (binsim_ && binsim_->CopyDiagonal(output, *this)) {
+          return;
+        }
+      }
+      if constexpr (kCSF) {
+        if (graph_ && rows >= 1024 && csf_space_->Orbitals() <= 64) {
+          ForEachWorker(CIThreads(), [&](int worker, int team) {
+            std::array<CISpinStep, 64> steps;
+            auto path = std::span(steps).first(csf_space_->Orbitals());
+            auto end = PartitionOffset(rows, team, worker + 1);
+            for (auto i = PartitionOffset(rows, team, worker); i < end; ++i) {
+              output.At({i}) = csf_space_->Diagonal(h_, first + i, path);
+            }
+          });
+          return;
+        }
+      }
       auto bits = bits_.Span();
       for (std::size_t i = 0; i < rows; ++i) {
         if constexpr (kCSF) {
@@ -1379,7 +1443,7 @@ class CISTPOperator {
 
   // The initial bank is scratch with one column per requested root. Choose the
   // lowest diagonals in this sector, breaking ties by global CSF address.
-  template <class Space>
+  template <class Space, auto tail = nullptr>
     requires(kCSF && (std::same_as<Space, NDArraySpace<T>> ||
                       std::same_as<Space, Geometry>))
   EigenSolverReport SolveWithCSFGuessInto(
@@ -1421,7 +1485,7 @@ class CISTPOperator {
     const auto diagonal = PrepareDavidsonDiagonal(
         space, initial, out, values, roots, workspace, owner_diagonal, &floor);
     if (method == CISpinCSFPreconditioner::kDiagonal) {
-      PrepareCSFGuess(space, selected, owner_diagonal, initial, method);
+      PrepareCSFGuess<tail>(space, selected, owner_diagonal, initial, method);
       return SolveWithDiagonal(space, diagonal, space.ReadOnly(initial), values,
                                out, roots, options, workspace);
     }
@@ -1603,7 +1667,7 @@ class CISTPOperator {
     return bytes;
   }
 
-  template <class Space>
+  template <auto tail = nullptr, class Space>
   CSFGuess PrepareCSFGuess(const Space& space, std::size_t selected,
                            std::span<const double> diagonal,
                            typename Space::Block initial,
@@ -1707,7 +1771,17 @@ class CISTPOperator {
     }
     ArrayRequire(info == 0, ArrayErrorCode::kBackend);
     const auto embed = [&](auto output) {
-      FillInto(output, T{});
+      if constexpr (tail == nullptr) {
+        FillInto(output, T{});
+      } else {
+        // A diagonal guess can be confined to an undeclared symmetry sector.
+        const auto scale = 1e-3 / std::sqrt(Dimension());
+        for (auto i = 0UZ; i < output.shape()[0]; ++i) {
+          for (auto j = 0UZ; j < output.shape()[1]; ++j) {
+            output.At({i, j}) = scale * tail(begin + i, j);
+          }
+        }
+      }
       const auto first = std::ranges::lower_bound(addresses, begin);
       const auto last =
           std::ranges::lower_bound(addresses, begin + diagonal.size());
@@ -1840,16 +1914,31 @@ class CISTPOperator {
                                       std::span<EigenRootReport> roots,
                                       const EigenSolverOptions& options,
                                       SolverWorkspace<Space>& workspace) {
-    const auto precondition = [&](auto r, auto z, SolverStep step) {
-      if constexpr (std::same_as<Space, Geometry>) {
-        space.WithLocal(r, [&](auto residual) {
-          space.WithLocal(
-              z, [&](auto direction) { diagonal(residual, direction, step); });
+    struct Correction {
+      const DiagonalPreconditioner& inverse;
+      bool graph;
+      bool use_residual = false;
+
+      // For diagonal H the signed correction can reproduce the Ritz vector.
+      bool RelaxDirections() {
+        use_residual = graph;
+        return use_residual;
+      }
+
+      void operator()(const Space& geometry, typename Space::ConstVector r,
+                      typename Space::Vector z, SolverStep step) {
+        if (std::exchange(use_residual, false)) {
+          geometry.Copy(r, z);
+          return;
+        }
+        WithDavidsonLocal(geometry, r, [&](auto residual) {
+          WithDavidsonLocal(geometry, z, [&](auto direction) {
+            inverse(residual, direction, step);
+          });
         });
-      } else {
-        diagonal(r, z, step);
       }
     };
+    Correction precondition{diagonal, kCSF && Action() == CIAction::kGraph};
     return DavidsonInto(space, *this, precondition, initial, values, out, roots,
                         options, workspace);
   }
@@ -1882,15 +1971,18 @@ class CISTPOperator {
     if (context_ && context_->Size() > 1) {
       scale = context_->Max(scale);
     }
+    // A signed correction from a mixed start can be parallel to the seed
+    // and miss the lowest root. Only CSF Graph uses a projected CI guess.
+    const bool graph = kCSF && Action() == CIAction::kGraph;
     constexpr double kLowestRootFloorEh = .01;
-    const auto absolute = kDavidsonShift == DiagonalShiftMode::kPositive
-                              ? kLowestRootFloorEh
-                              : 1e-12;
-    const auto cutoff = std::max(absolute, 1e-8 * scale);
+    const auto cutoff =
+        std::max(graph ? 1e-12 : kLowestRootFloorEh, 1e-8 * scale);
     if (floor) {
       *floor = cutoff;
     }
-    return DiagonalPreconditioner(owner_diagonal, cutoff, 1e-8, kDavidsonShift);
+    return DiagonalPreconditioner(
+        owner_diagonal, cutoff, 1e-8,
+        graph ? DiagonalShiftMode::kSigned : DiagonalShiftMode::kPositive);
   }
 
   template <class Space, class Initial>
@@ -2943,6 +3035,46 @@ class CISTPOperator {
     }
   }
 
+  int CIThreads() const {
+    int threads = options_.threads;
+    if (context_) {
+      const auto limit = ThreadingFor(context_->Policy()).outer_threads;
+      threads = threads ? std::min(threads, limit) : limit;
+    }
+#ifdef _OPENMP
+    if (!threads) {
+      threads = omp_get_max_threads();
+    }
+#endif
+    return std::max(1, threads);
+  }
+
+  void PrepareBinSim(std::span<const std::size_t> widths,
+                     CISTPSectorSelection selection)
+    requires(!kCSF)
+  {
+    const auto decode = [&](std::size_t row, auto emit) {
+      if constexpr (kCoupled || kAbelianReal) {
+        const auto w =
+            BasisComponentsInto(row, bits_.Span(), scratch_bits_.Span());
+        emit(bits_.Span(), w[0]);
+        emit(scratch_bits_.Span(), w[1]);
+      } else {
+        UnrankInto(row, bits_.Span());
+        emit(bits_.Span(), 1.);
+      }
+    };
+    const int threads = CIThreads();
+    const bool ordered =
+        kSpatial || (!kSymmetric && widths.size() == 2 &&
+                     widths[0] == modes_ / 2 && h_.electrons <= modes_ / 2);
+    binsim_.emplace(h_, labels_.Span(), active_irrep_,
+                    geometry_ ? geometry_->LocalBegin() : 0,
+                    geometry_ ? geometry_->LocalRows() : Dimension(), decode,
+                    CISpatialSectorSelection{alpha_electrons_, selection},
+                    ordered, options_.roots, std::max(1, threads),
+                    context_ && context_->Size() > 1, budget_);
+  }
   void Prepare(std::span<const std::size_t> widths,
                CISTPSectorSelection selection, std::size_t alpha_electrons,
                CIDoubleGroupSelection coupled,
@@ -2950,6 +3082,10 @@ class CISTPOperator {
                const CIAbelianKramersSelection* abelian_reversal) {
     h_.Validate();
     modes_ = h_.Modes();
+    ArrayRequire(options_.threads >= 0 &&
+                     (options_.action == CIAction::kSTP ||
+                      (!kCSF && options_.action == CIAction::kBinSim)),
+                 ArrayErrorCode::kLayout);
     if constexpr (!kSpatial) {
       ArrayRequire(CIStringProductSpace::ValidateWidths(widths) == modes_,
                    ArrayErrorCode::kLayout);
@@ -2988,7 +3124,7 @@ class CISTPOperator {
         if (options_.csf_sigma == CISpinCSFSigma::kGraph) {
           graph_.emplace(h_, *csf_space_, labels, active_irrep_, twice_spin,
                          options_.spectators, options_.pair_rows,
-                         options_.roots, allocator);
+                         options_.roots, allocator, CIThreads());
         }
         alpha_electrons = h_.electrons - (h_.electrons - twice_spin) / 2;
       }
@@ -4334,6 +4470,28 @@ class CISTPOperator {
 
   void PreparePanelOwners() {
     Buffer<std::uint64_t> workspace;
+    const auto mark_owners = [&](std::span<std::uint64_t> tags,
+                                 std::uint64_t tag) {
+      for (std::size_t degree = FirstSigmaDegree(); degree <= bins_.size();
+           ++degree) {
+        for (std::size_t group = 0; group < kBins; ++group) {
+          const auto& bin = bins_[degree - 1][group];
+          for (auto first = 0UZ; first < bin.spectators;) {
+            const auto count =
+                std::min(options_.spectators, bin.spectators - first);
+            const auto page =
+                GetLinks(degree, group, first, count, geometry_->LocalBegin(),
+                         geometry_->LocalRows());
+            auto* const base = tags.data() + bin.owner_offset + first;
+            for (std::size_t c = 0; c < bin.channels; ++c) {
+              Visit(page, c,
+                    [&](const auto& link) { base[link.spectator] = tag; });
+            }
+            first += count;
+          }
+        }
+      }
+    };
     if (!context_->AgreePrepared([&] {
           auto count = 0UZ, pages = 0UZ;
           for (auto& bins : std::span(bins_).subspan(FirstSigmaDegree() - 1)) {
@@ -4374,30 +4532,8 @@ class CISTPOperator {
           owner_schedule_ = std::move(schedule.Value());
           return true;
         }) ||
-        !context_->ResolvePanelOwnership(
-            workspace.Span(), panel_owners_.Span(),
-            [&](std::span<std::uint64_t> tags, std::uint64_t tag) {
-              for (std::size_t degree = FirstSigmaDegree();
-                   degree <= bins_.size(); ++degree) {
-                for (std::size_t group = 0; group < kBins; ++group) {
-                  const auto& bin = bins_[degree - 1][group];
-                  for (auto first = 0UZ; first < bin.spectators;) {
-                    const auto count =
-                        std::min(options_.spectators, bin.spectators - first);
-                    const auto page = GetLinks(degree, group, first, count,
-                                               geometry_->LocalBegin(),
-                                               geometry_->LocalRows());
-                    auto* const base = tags.data() + bin.owner_offset + first;
-                    for (std::size_t c = 0; c < bin.channels; ++c) {
-                      Visit(page, c, [&](const auto& link) {
-                        base[link.spectator] = tag;
-                      });
-                    }
-                    first += count;
-                  }
-                }
-              }
-            })) {
+        !context_->ResolvePanelOwnership(workspace.Span(), panel_owners_.Span(),
+                                         mark_owners)) {
       panel_owners_ = {};
       owner_staging_ = {};
       owner_schedule_ = {};
@@ -4442,8 +4578,7 @@ class CISTPOperator {
     const auto local_pages = std::min(
         {kMaxOwnerPacketPages, pages.size(),
          (allowance - std::min(allowance, schedule_bytes)) / staging_bytes});
-    const auto width = kMaxOwnerPacketPages -
-                       context_->MaxCount(kMaxOwnerPacketPages - local_pages);
+    const auto width = context_->MinCount(local_pages);
     if (width < 2) {
       return;
     }
@@ -4826,13 +4961,14 @@ class CISTPOperator {
                        });
   }
 
-  template <std::size_t degree>
-  void PackedDensityInto(NDArray<const T, 1> bra, CISTPOperator& ket_operator,
-                         NDArray<const T, 1> ket,
-                         NDArray<DensityScalar, 2> output,
-                         std::size_t first_bra, std::size_t first_ket, int root,
-                         bool share) {
+  template <std::size_t degree, std::size_t rank>
+  void GramDensityInto(NDArray<const T, 1> bra, CISTPOperator& ket_operator,
+                       NDArray<const T, 1> ket,
+                       NDArray<DensityScalar, rank> output,
+                       std::size_t first_bra, std::size_t first_ket, int root,
+                       bool share) {
     static_assert(degree >= 1 && degree <= 4);
+    static_assert(rank == 2 || (degree >= 3 && rank == 2 * degree));
     Phase([&] {
       if (this != &ket_operator) {
         CheckDensityFrame(ket_operator);
@@ -4846,6 +4982,11 @@ class CISTPOperator {
           bra.Size() == rows(*this) && ket.Size() == rows(ket_operator),
           ArrayErrorCode::kShape);
       if (!context_ || context_->Rank() == root) {
+        if constexpr (rank != 2) {
+          ArrayRequire(std::ranges::all_of(output.shape(),
+                                           [&](auto n) { return n == modes_; }),
+                       ArrayErrorCode::kShape);
+        }
         CheckOutput(output, bra, ket);
         if (this != &ket_operator) {
           ket_operator.CheckOutput(output);
@@ -4883,11 +5024,18 @@ class CISTPOperator {
         }
       }
     };
-    CIPackedRDMInto<degree>(
-        modes_, h_.electrons,
-        std::min(options_.spectators, ket_operator.options_.spectators), share,
-        budget_.GetAllocator(), context_, root, emit,
-        [&](auto&& work) { Phase(work); }, output);
+    const auto page_rows =
+        std::min(options_.spectators, ket_operator.options_.spectators);
+    const auto phase = [&](auto&& work) { Phase(work); };
+    if constexpr (rank == 2) {
+      CIPackedRDMInto<degree>(modes_, h_.electrons, page_rows, share,
+                              budget_.GetAllocator(), context_, root, emit,
+                              phase, output);
+    } else {
+      CIRawHighRDMInto<degree>(modes_, h_.electrons, page_rows, share,
+                               budget_.GetAllocator(), context_, root, emit,
+                               phase, output);
+    }
   }
 
   template <std::size_t degree>
@@ -4904,64 +5052,8 @@ class CISTPOperator {
       DensityInto(bra, ket_operator, ket, output.TransposeView({3, 2, 0, 1}),
                   first_bra, first_ket, root, share);
     } else {
-      Phase([&] {
-        if (this != &ket_operator) {
-          CheckDensityFrame(ket_operator);
-        }
-        ArrayRequire(!context_ || (0 <= root && root < context_->Size()),
-                     ArrayErrorCode::kLayout);
-        const auto rows = [](const CISTPOperator& op) {
-          return op.geometry_ ? op.geometry_->LocalRows() : op.Dimension();
-        };
-        ArrayRequire(
-            bra.Size() == rows(*this) && ket.Size() == rows(ket_operator),
-            ArrayErrorCode::kShape);
-        if (!context_ || context_->Rank() == root) {
-          ArrayRequire(std::ranges::all_of(output.shape(),
-                                           [&](auto n) { return n == modes_; }),
-                       ArrayErrorCode::kShape);
-          CheckOutput(output, bra, ket);
-          if (this != &ket_operator) {
-            ket_operator.CheckOutput(output);
-          }
-        } else {
-          ArrayRequire(!output.Size(), ArrayErrorCode::kShape);
-        }
-      });
-      const auto emit = [&](bool left, auto&& use) {
-        auto& op = left ? *this : ket_operator;
-        const auto amplitudes = left ? bra : ket;
-        const auto first = left ? first_bra : first_ket;
-        for (auto i = 0UZ; i < amplitudes.Size(); ++i) {
-          const auto amplitude = DensityScalar(amplitudes.At({i}));
-          if (amplitude == DensityScalar{}) {
-            continue;
-          }
-          const auto row = first + i;
-          const auto bits = op.bits_.Span();
-          const auto component = [&](auto occupation, auto weight) {
-            use(occupation, amplitude * DensityScalar(weight));
-          };
-          if constexpr (kCSF) {
-            op.ForBasisDeterminants(row, bits, component);
-          } else if constexpr (kCoupled || kAbelianReal) {
-            const auto partner = op.scratch_bits_.Span();
-            const auto weights = op.BasisComponentsInto(row, bits, partner);
-            component(bits, weights[0]);
-            if (std::abs(weights[1]) != 0.) {
-              component(partner, weights[1]);
-            }
-          } else {
-            op.UnrankInto(row, bits);
-            component(bits, 1);
-          }
-        }
-      };
-      CIRawHighRDMInto<degree>(
-          modes_, h_.electrons,
-          std::min(options_.spectators, ket_operator.options_.spectators),
-          share, budget_.GetAllocator(), context_, root, emit,
-          [&](auto&& work) { Phase(work); }, output);
+      GramDensityInto<degree>(bra, ket_operator, ket, output, first_bra,
+                              first_ket, root, share);
     }
   }
 
@@ -5445,6 +5537,9 @@ class CISTPOperator {
       ArrayCheckScratch(input.column_offsets, output, workspace);
       ArrayCheckScratch(input.rows, output, workspace);
       ArrayCheckScratch(input.values, output, workspace);
+      if (Action() == CIAction::kBinSim) {
+        return;
+      }
       if constexpr (kCSF) {
         if (graph_) {
           return;
@@ -5481,6 +5576,21 @@ class CISTPOperator {
         std::ranges::sort(page, {}, key);
       }
     });
+    const auto lookup = [&](std::size_t row, std::size_t root) {
+      const auto begin = input.column_offsets[root];
+      const auto entries =
+          input.rows.subspan(begin, input.column_offsets[root + 1] - begin);
+      const auto it = std::ranges::lower_bound(entries, row);
+      return it != entries.end() && *it == row
+                 ? input.values[begin + (it - entries.begin())]
+                 : T{};
+    };
+    if constexpr (!kCSF) {
+      if (binsim_) {
+        binsim_->Apply(lookup, output, context_);
+        return;
+      }
+    }
     FillInto(output, T{});
     for (std::size_t j = 0; j < output.shape()[1]; ++j) {
       for (auto i = input.column_offsets[j]; i < input.column_offsets[j + 1];
@@ -5495,18 +5605,7 @@ class CISTPOperator {
                                 input.values, context_);
           return;
         }
-        graph_->AddInto(
-            output,
-            [&](std::size_t row, std::size_t root) {
-              const auto begin = input.column_offsets[root];
-              const auto entries = input.rows.subspan(
-                  begin, input.column_offsets[root + 1] - begin);
-              const auto it = std::ranges::lower_bound(entries, row);
-              return it != entries.end() && *it == row
-                         ? input.values[begin + (it - entries.begin())]
-                         : T{};
-            },
-            context_, budget_);
+        graph_->AddInto(output, lookup, context_, budget_);
         return;
       }
     }
@@ -5682,7 +5781,8 @@ class CISTPOperator {
             Visit(links, r, [&](const auto& link) {
               for (auto j = 0UZ; j < roots; ++j) {
                 tmp.At({link.row, j}) +=
-                    T(link.weight) * result.At({r, link.spectator * roots + j});
+                    as<double>(link.weight) *
+                    result.At({r, link.spectator * roots + j});
               }
             });
           }
@@ -5704,6 +5804,12 @@ class CISTPOperator {
 
   void ApplyOwnerBlock(NDArray<const T, 2> x, NDArray<T, 2> y,
                        std::size_t first_row) {
+    if constexpr (!kCSF) {
+      if (binsim_) {
+        binsim_->ApplyBlock(x, y, context_);
+        return;
+      }
+    }
     if constexpr (kCSF) {
       if (graph_) {
         Phase([&] { CopyInto(x, y, T(h_.core_energy), T{}); });
@@ -6281,7 +6387,7 @@ class CISTPOperator {
       VisitPanelCSFs(
           first_row, x.shape()[0], [&](auto det, auto row, double weight) {
             for (std::size_t j = 0; j < roots; ++j) {
-              transformed.At({det, j}) += T(weight) * x.At({row, root + j});
+              transformed.At({det, j}) += weight * x.At({row, root + j});
             }
           });
       x = transformed.AsConst();
@@ -6306,8 +6412,7 @@ class CISTPOperator {
         } else {
           for (std::size_t j = 0; j < roots; ++j) {
             packed.At({channel, link.spectator * roots + j}) =
-                std::conditional_t<kCoupled, double, T>(link.weight) *
-                x.At({link.row, root + j});
+                as<double>(link.weight) * x.At({link.row, root + j});
           }
         }
       });
@@ -6517,19 +6622,18 @@ class CISTPOperator {
               return imaginary ? value.imag() : value.real();
             });
           } else {
-            add(std::conditional_t<kCoupled, double, T>(link.weight),
-                [](auto value) { return value; });
+            add(as<double>(link.weight), [](auto value) { return value; });
           }
         });
       }
     }
     if constexpr (kCSF) {
-      VisitPanelCSFs(
-          first_row, y.shape()[0], [&](auto det, auto row, double weight) {
-            for (std::size_t j = 0; j < roots; ++j) {
-              y.At({row, root + j}) += T(weight) * target.At({det, j});
-            }
-          });
+      VisitPanelCSFs(first_row, y.shape()[0],
+                     [&](auto det, auto row, double weight) {
+                       for (std::size_t j = 0; j < roots; ++j) {
+                         y.At({row, root + j}) += weight * target.At({det, j});
+                       }
+                     });
     }
   }
 
@@ -6537,6 +6641,8 @@ class CISTPOperator {
   CISTPOptions options_;
   ExecutionContext* context_;
   BudgetAllocator<true> budget_;
+  [[no_unique_address]] std::conditional_t<
+      kCSF, NoCSFSpace, std::optional<ProductAction>> binsim_{};
   std::size_t modes_ = 0;
   std::size_t alpha_electrons_ = 0;
   std::uint16_t active_irrep_ = Group::kIdentity;

@@ -1,14 +1,15 @@
 #ifndef AUTOQC_WICK_DISTRIBUTED_PROGRAM_HPP
 #define AUTOQC_WICK_DISTRIBUTED_PROGRAM_HPP
 
+#if defined(AUTOQC_USE_MPI)
+#include <mpi.h>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <compare>
 #include <cstddef>
 #include <limits>
 #include <map>
-#include <memory_resource>
 #include <numeric>
 #include <optional>
 #include <span>
@@ -19,13 +20,15 @@
 #include <vector>
 
 #include "utils/allocator.hpp"
+#include "utils/blas.hpp"
 #include "utils/cast.hpp"
 #include "utils/einsum.hpp"
 #include "utils/ga.hpp"
+#include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
+#include "utils/threading.hpp"
 #include "wick/program.hpp"
 
-#if defined(AUTOQC_USE_MPI)
 namespace autoqc {
 
 // Prepared owner-computes execution of an AOT Wick program. Source and
@@ -164,8 +167,10 @@ class DistributedWickValueProgram {
       remote_ = Allocate(remote_count_);
     });
     const GlobalArraySpec<1> spec{{ArrayMultiply(stride_, ranks_)}, {stride_}};
+    // The descriptor limit includes the borrowed payload already charged to
+    // budget_.
     arena_.emplace(context_, budget_.GetAllocator(), spec, local_.Span(),
-                   budget_.AvailableBytes());
+                   ArraySizeAdd(budget_.AvailableBytes(), local_.Bytes()));
     context_.Validate([&] { PrepareContractions(execution); });
   }
 

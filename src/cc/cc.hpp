@@ -8,7 +8,6 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <memory>
 #include <new>
 #include <optional>
@@ -25,9 +24,13 @@
 #include "cc/kernels.hpp"
 #include "cc/rocc.hpp"
 #include "method.hpp"
+#include "mol/basis.hpp"
 #include "mol/gto.hpp"
+#include "mol/mole.hpp"
+#include "scf/iteration.hpp"
 #include "utils/allocator.hpp"
 #include "utils/cast.hpp"
+#include "utils/lapack.hpp"
 #include "utils/linear_solver.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/mixing.hpp"
@@ -46,7 +49,7 @@ namespace autoqc {
 // Real Coulomb bindings store virtual axes first. Pair exchange is
 // available for one MO frame only, never across alpha and beta.
 template <std::size_t slots>
-std::size_t BindRealCCPairBlock(
+constexpr std::size_t BindRealCCPairBlock(
     std::size_t base, std::size_t block, bool exchange,
     const std::array<std::array<std::size_t, 4>, slots>& shapes,
     std::array<std::array<std::ptrdiff_t, 4>, slots>& strides) {
@@ -81,6 +84,117 @@ std::size_t BindRealCCPairBlock(
   }
   return source;
 }
+
+template <std::size_t channels>
+constexpr const auto& CCSDPorts() {
+  static_assert(channels == 1 || channels == 2);
+  if constexpr (channels == 1) {
+    return kCanonicalCCSDSlots;
+  } else {
+    return kUnrestrictedCCSDSlots;
+  }
+}
+
+template <std::size_t channels>
+constexpr auto CCSDShape(std::size_t slot,
+                         const std::array<std::size_t, channels>& no,
+                         const std::array<std::size_t, channels>& nv) {
+  ArrayRequire(slot < CCSDPorts<channels>().size(), ArrayErrorCode::kBounds);
+  const auto [arity, virtuals, spins] = CCSDPorts<channels>()[slot];
+  std::array<std::size_t, 4> shape{};
+  for (auto axis = 0UZ; axis < arity; ++axis) {
+    const auto spin = (spins >> axis) & 1UZ;
+    shape[axis] = ((virtuals >> axis) & 1UZ) ? nv[spin] : no[spin];
+  }
+  return shape;
+}
+
+// Same physical slot indices as the generated Wick expressions. A real
+// pair representative may be shared only within a coefficient set.
+template <LapackScalar T, std::size_t channels, bool streamed = false>
+struct CCSDLayout {
+  static_assert(!streamed || channels == 1);
+  static constexpr auto kInputs = CCSDPorts<channels>().size();
+  static constexpr auto kFields = channels == 1 ? 20UZ : 56UZ;
+  std::array<std::array<std::size_t, 4>, kInputs> shapes{};
+  std::array<std::array<std::ptrdiff_t, 4>, kInputs> strides{};
+  std::array<std::size_t, kInputs> ranks{};
+  std::array<std::size_t, kFields> sources{};
+  TensorMemoryPlan<T, kFields> memory;
+  TensorMemoryPlan<T, kInputs - kFields> amplitudes;
+
+  constexpr CCSDLayout(std::array<std::size_t, channels> no,
+                       std::array<std::size_t, channels> nv,
+                       bool real_pairs = false,
+                       const WickRealPairLadder* ladder = nullptr) {
+    ArrayRequire(!real_pairs || (!streamed && std::same_as<T, double>),
+                 ArrayErrorCode::kLayout);
+    ArrayRequire(!ladder || (real_pairs && channels == 1 && ladder->n &&
+                             ladder->n == nv[0]),
+                 ArrayErrorCode::kLayout);
+    for (auto slot = 0UZ; slot < kInputs; ++slot) {
+      ranks[slot] = CCSDPorts<channels>()[slot][0];
+      shapes[slot] = CCSDShape(slot, no, nv);
+      if constexpr (streamed) {
+        constexpr auto& bindings =
+            RestrictedCCSDStreamedContractionData::bindings;
+        static_assert(std::ranges::find(bindings, 19) == bindings.end() &&
+                      std::ranges::find(bindings, 1) != bindings.end() &&
+                      std::ranges::find(bindings, 9) != bindings.end());
+        if (slot < kFields &&
+            std::ranges::find(bindings, slot) == bindings.end()) {
+          shapes[slot][0] = 0;
+        }
+      }
+      const auto shape = std::span(shapes[slot]).first(ranks[slot]);
+      ContiguousStrides(shape, std::span(strides[slot]).first(ranks[slot]));
+      if (slot >= kFields) {
+        // The restricted and spin-orbital t1,t2 checkpoint is unpadded.
+        amplitudes.Add(shape, channels == 1 ? alignof(T) : kDefaultAlignment);
+        continue;
+      }
+      sources[slot] = slot;
+      if (real_pairs && slot >= 4 * channels) {
+        const auto group = (slot - 4 * channels) / 16;
+        const auto base = 4 * channels + 16 * group;
+        sources[slot] =
+            BindRealCCPairBlock(base, slot - base, group != 1, shapes, strides);
+      }
+      if (slot == 19 && ladder) {
+        ranks[slot] = 0;
+        const auto singles = ArrayMultiply(no[0], nv[0]);
+        memory.Add(
+            std::array{ladder->Elements(ArrayMultiply(singles, singles))});
+      } else if (sources[slot] == slot) {
+        memory.Add(shape);
+      } else {
+        memory.Add(std::array{0UZ});
+      }
+    }
+  }
+
+  // A full residual and the integral fields survive both phases. The
+  // independent output amplitudes have already been admitted by their owner.
+  constexpr std::size_t WorkingBytes(std::size_t prepare,
+                                     std::size_t iterate) const {
+    return ArraySizeAdd(ArraySizeAdd(memory.Bytes(), amplitudes.Bytes()),
+                        std::max(prepare, iterate));
+  }
+
+  // Dynamic-rank views borrow their descriptors from this layout.
+  auto Inputs(std::span<T>, std::span<T>) const&& = delete;
+  auto Inputs(std::span<T> packed, std::span<T> state) const& {
+    const auto storage = [&](auto slot) -> std::span<const T> {
+      return slot < kFields ? memory.Bind(packed, sources[slot])
+                            : amplitudes.Bind(state, slot - kFields);
+    };
+    return [&]<std::size_t... slots>(std::index_sequence<slots...>) {
+      return std::array{NDArray<const T>(
+          storage(slots), std::span(shapes[slots]).first(ranks[slots]),
+          std::span(strides[slots]).first(ranks[slots]))...};
+    }(std::make_index_sequence<kInputs>{});
+  }
+};
 
 // Map a Wick occupied/virtual mask to the corresponding Q slices.
 // A spatial alpha-beta block permits swaps within, never between, pairs.
@@ -200,12 +314,12 @@ class CCSDResult {
   double coulomb_scale_;
 };
 
-static constexpr std::size_t CCSDLadderWork(std::size_t no, std::size_t nv) {
+constexpr std::size_t CCSDLadderWork(std::size_t no, std::size_t nv) {
   return ArrayMultiply(ArrayMultiply(no, nv), std::max(no, nv));
 }
 
-static inline EinsumExecutionPolicy CCSDSharedExecution(
-    EinsumExecutionPolicy policy, std::size_t ladder_work) {
+inline EinsumExecutionPolicy CCSDSharedExecution(EinsumExecutionPolicy policy,
+                                                 std::size_t ladder_work) {
   // Small factored graphs cannot amortize repeated inner teams. The square of
   // this estimate is the leading particle or hole ladder cost.
   constexpr std::size_t kSerialLadderWork = 2048;
@@ -224,6 +338,9 @@ static bool WithFactoredCCContractions(
     const std::array<NDArray<T>, n_outputs>& outputs,
     EinsumExecutionPolicy execution, F&& consume, Apply apply = nullptr) {
   static_assert(Data::outputs.size() == n_outputs + 1);
+  static_assert(Data::bindings.size() == Data::kLeaves &&
+                std::ranges::all_of(Data::bindings,
+                                    [](auto port) { return port < n_inputs; }));
   using Program = WickContractionWorkspace<T, Data>;
   const auto allocator = phase.GetAllocator();
   const auto leaves = [&]<std::size_t... i>(std::index_sequence<i...>) {
@@ -427,6 +544,8 @@ class CCSDMethod {
   };
   using OrbitalResponse = OrbitalResponseFor<CollectiveResult>;
   struct CollectiveCheckpoint;
+  template <class Result, bool differentiate, bool hessian>
+  struct CollectiveRun;
   template <class Result = CollectiveResult, bool differentiate = true,
             bool hessian = false>
   Result RunCollective(
@@ -480,12 +599,7 @@ class CCSDMethod {
       return bytes;
     };
     BudgetAllocator phase(allocator, available());
-    const EinsumExecutionPolicy execution{
-        execution_.max_threads,
-        execution_.mode == ExecutionMode::kSerial ? EinsumThreading::kSerial
-        : execution_.mode == ExecutionMode::kInnerBlas ? EinsumThreading::kGemm
-                                                       : EinsumThreading::kAuto,
-        execution_.blas};
+    const auto execution = EinsumPolicyFor(execution_);
     ValidateCanonicalCorrelatedOrbitals(scf, phase.GetAllocator(), available(),
                                         execution);
     const auto rank = scf.Report().rank, n = frame.dimension,
@@ -494,9 +608,8 @@ class CCSDMethod {
     const auto [no, nv] =
         SelectCorrelatedColumns(scf.Occupations(), frozen_core_, columns.Span(),
                                 std::same_as<W, RhfWaveFunction> ? 2 : 1);
-    const auto active = ArraySizeAdd(no, nv), ns = ArrayMultiply(no, nv),
-               nd = ArrayMultiply(ns, ns);
-    const auto count = ArraySizeAdd(ns, nd);
+    const auto active = ArraySizeAdd(no, nv), ns = ArrayMultiply(no, nv);
+    const auto count = ArraySizeAdd(ns, ArrayMultiply(ns, ns));
     CCSDReport report;
     report.reference_energy = scf.Report().energy;
     report.occupied = no;
@@ -519,9 +632,7 @@ class CCSDMethod {
       report.controlled_peak_upper_bound_bytes = phase.Stats().peak_bytes;
       return CCSDResult<T>(scf, std::move(amplitudes), report, scale);
     }
-    std::array<std::array<std::size_t, 4>, 22> shapes{};
-    std::array<std::array<std::ptrdiff_t, 4>, 22> strides{};
-    std::array<std::size_t, 22> ranks{};
+
     const bool fitted = molecule.View().coulomb != nullptr;
     const bool reduced =
         !streamed && fitted && molecule.View().coulomb->Rank() &&
@@ -531,44 +642,12 @@ class CCSDMethod {
     const bool compressed =
         reduced && nv >= WickRealPairLadder::kMinOrbitals && no <= nv / 4;
     const WickRealPairLadder ladder{compressed ? nv : 0UZ, execution};
-    std::array<std::size_t, 20> sources{};
-    TensorMemoryPlan<T, 20> memory;
-    for (std::size_t slot = 0; slot < 22; ++slot) {
-      const auto arity = (slot < 4 || slot == 20) ? 2UZ : 4UZ;
-      ranks[slot] = arity;
-      const auto block = slot < 4 ? slot : slot - 4;
-      for (std::size_t axis = 0; axis < arity; ++axis) {
-        const bool virtual_axis =
-            slot < 20 ? (block & (1UZ << axis)) != 0 : axis >= arity / 2;
-        shapes[slot][axis] = virtual_axis ? nv : no;
-      }
-      if constexpr (streamed) {
-        constexpr auto bindings =
-            RestrictedCCSDStreamedContractionData::bindings;
-        static_assert(std::ranges::find(bindings, 19) == bindings.end());
-        static_assert(std::ranges::find(bindings, 1) != bindings.end() &&
-                      std::ranges::find(bindings, 9) != bindings.end());
-        if (slot < 20 && std::ranges::find(bindings, slot) == bindings.end()) {
-          shapes[slot][0] = 0;
-        }
-      }
-      const auto shape = std::span(shapes[slot]).first(arity);
-      ContiguousStrides(shape, std::span(strides[slot]).first(arity));
-      if (slot < 20) {
-        sources[slot] = slot;
-        if (reduced && slot >= 4) {
-          sources[slot] = BindRealCCPairBlock(4, block, true, shapes, strides);
-        }
-        if (slot == 19 && compressed) {
-          ranks[slot] = 0;
-          memory.Add(std::array{ladder.Elements(nd)});
-        } else if (sources[slot] == slot) {
-          memory.Add(shape);
-        } else {
-          memory.Add(std::array{0UZ});
-        }
-      }
-    }
+    const CCSDLayout<T, 1, streamed> layout({no}, {nv}, reduced,
+                                            compressed ? &ladder : nullptr);
+    const auto& shapes = layout.shapes;
+    const auto& strides = layout.strides;
+    const auto& memory = layout.memory;
+    const auto& sources = layout.sources;
     const auto coefficient = scf.Coefficients();
     const NDArray<const T, 2> c(
         coefficient.Storage(), {rows, rank},
@@ -598,66 +677,42 @@ class CCSDMethod {
     mixing_options.execution = {threading.blas_threads, execution_.blas};
     const auto mixing_plan =
         DIISWorkspace(space, space, mixing_options, available());
-    auto preparation_bytes = ArrayMultiply(
+    const auto fock_bytes = ArrayMultiply(
         ArraySizeAdd(ArrayMultiply(rows, rank), ArrayMultiply(rank, rank)),
         sizeof(T));
+    std::size_t integral_bytes = 0;
     if constexpr (!streamed) {
-      preparation_bytes = ArraySizeAdd(
-          preparation_bytes,
-          ArrayMultiply(
-              aux ? ArrayMultiply(active, active) : mo_count,
-              sizeof(T) *
-                  (std::same_as<W, GhfWaveFunction> && !fitted ? 2 : 1)));
+      integral_bytes = ArrayMultiply(
+          aux ? ArrayMultiply(active, active) : mo_count,
+          sizeof(T) * (std::same_as<W, GhfWaveFunction> && !fitted ? 2 : 1));
       if (!fitted) {
-        preparation_bytes =
-            ArraySizeAdd(preparation_bytes,
-                         ArrayMultiply(ArrayProduct(std::array{n, n, n, n}),
-                                       sizeof(double)));
-        preparation_bytes = ArraySizeAdd(
-            preparation_bytes,
+        integral_bytes = ArraySizeAdd(
+            integral_bytes, ArrayMultiply(ArrayProduct(std::array{n, n, n, n}),
+                                          sizeof(double)));
+        integral_bytes = ArraySizeAdd(
+            integral_bytes,
             AO2MODenseWorkspace<T>::Query(frames, request).Bytes());
       }
     }
-    preparation_bytes = ArraySizeAdd(
-        preparation_bytes, ArrayMultiply(ladder.plus, sizeof(double)));
+    integral_bytes = ArraySizeAdd(integral_bytes,
+                                  ArrayMultiply(ladder.plus, sizeof(double)));
+    const auto preparation_bytes = std::max(fock_bytes, integral_bytes);
     const auto iteration_bytes = ArraySizeAdd(
         ArrayMultiply(count, sizeof(T) + sizeof(double)), mixing_plan.Bytes());
-    const auto common_bytes =
-        ArraySizeAdd(memory.Bytes(), ArrayMultiply(count, sizeof(T)));
-    const auto known_bytes = ArraySizeAdd(
-        common_bytes, streamed
-                          ? std::max(preparation_bytes, iteration_bytes)
-                          : ArraySizeAdd(preparation_bytes, iteration_bytes));
-    ArrayRequire(known_bytes <= available(), ArrayErrorCode::kWorkspace);
+    ArrayRequire(
+        layout.WorkingBytes(preparation_bytes, iteration_bytes) <= available(),
+        ArrayErrorCode::kWorkspace);
     auto packed_result = memory.Allocate(phase.GetAllocator());
     if (!packed_result) {
       throw std::bad_alloc();
     }
     auto& packed = packed_result.Value();
-    const auto inputs =
-        [&]<std::size_t... slots>(std::index_sequence<slots...>) {
-          const auto storage = [&](std::size_t slot) -> std::span<const T> {
-            return slot < 20    ? memory.Bind(packed.Span(), sources[slot])
-                   : slot == 20 ? amplitudes.Span().first(ns)
-                                : amplitudes.Span().subspan(ns);
-          };
-          return std::array{NDArray<const T>(
-              storage(slots), std::span(shapes[slots]).first(ranks[slots]),
-              std::span(strides[slots]).first(ranks[slots]))...};
-        }(std::make_index_sequence<22>{});
+    const auto inputs = layout.Inputs(packed.Span(), amplitudes.Span());
     auto residual = GtoAllocate<T>(phase.GetAllocator(), count);
     Buffer<T> candidate;
     Buffer<double> gaps;
     Buffer<std::byte> history;
-    const auto prepare_iteration = [&] {
-      candidate = GtoAllocate<T>(phase.GetAllocator(), count);
-      gaps = GtoAllocate<double>(phase.GetAllocator(), count);
-      auto allocated = mixing_plan.Allocate(phase.GetAllocator());
-      if (!allocated) {
-        throw std::bad_alloc();
-      }
-      history = std::move(allocated).Value();
-    };
+
     const NDArray<T, 2> r1(residual.Span().first(ns), {no, nv});
     const NDArray<T, 4> r2(residual.Span().subspan(ns), {no, no, nv, nv});
     using EPlan = std::conditional_t<std::same_as<W, RhfWaveFunction>,
@@ -669,9 +724,7 @@ class CCSDMethod {
     using DPlan = std::conditional_t<std::same_as<W, RhfWaveFunction>,
                                      RestrictedCCSDDoublesPlan<T>,
                                      CanonicalCCSDDoublesPlan<T>>;
-    if constexpr (!streamed) {
-      prepare_iteration();
-    }
+
     ArrayRequire(preparation_bytes <= available(), ArrayErrorCode::kWorkspace);
     if constexpr (!streamed) {
       if (aux) {
@@ -785,6 +838,13 @@ class CCSDMethod {
       }
     }
     const auto initialize = [&] {
+      candidate = GtoAllocate<T>(phase.GetAllocator(), count);
+      gaps = GtoAllocate<double>(phase.GetAllocator(), count);
+      auto allocated = mixing_plan.Allocate(phase.GetAllocator());
+      if (!allocated) {
+        throw std::bad_alloc();
+      }
+      history = std::move(allocated).Value();
       for (std::size_t i = 0; i < no; ++i) {
         for (std::size_t a = 0; a < nv; ++a) {
           const auto at = i * nv + a;
@@ -888,7 +948,6 @@ class CCSDMethod {
           molecule, NDArray<const T, 2>(amplitudes.Span().first(ns), {no, nv}),
           NDArray<const T, 4>(amplitudes.Span().subspan(ns), {no, no, nv, nv}),
           r2, scale, phase, execution, [&](auto&& add_ladder) {
-            prepare_iteration();
             initialize();
             const auto computed = WithFactoredCCContractions<
                 RestrictedCCSDStreamedContractionData>(
@@ -1050,16 +1109,10 @@ class UnrestrictedCCSDResult {
   double coulomb_scale_;
 };
 
-static constexpr auto UnrestrictedCCSDShape(
-    std::size_t slot, const std::array<std::size_t, 2>& no,
-    const std::array<std::size_t, 2>& nv) {
-  const auto [arity, virtual_mask, spin_mask] = kUnrestrictedCCSDSlots[slot];
-  std::array<std::size_t, 4> shape{};
-  for (std::size_t axis = 0; axis < arity; ++axis) {
-    const auto spin = (spin_mask >> axis) & 1UZ;
-    shape[axis] = ((virtual_mask >> axis) & 1UZ) ? nv[spin] : no[spin];
-  }
-  return shape;
+constexpr auto UnrestrictedCCSDShape(std::size_t slot,
+                                     const std::array<std::size_t, 2>& no,
+                                     const std::array<std::size_t, 2>& nv) {
+  return CCSDShape(slot, no, nv);
 }
 
 template <LapackScalar T, std::size_t blocks>
@@ -1242,6 +1295,14 @@ class UnrestrictedCCSDMethod {
   struct OrbitalResponse;
   template <class, CCSinglesPolicy, class>
   friend class OOCCSDMethod;
+  template <class Recipes, std::size_t n_fields>
+  static void IterateCollective(
+      ExecutionContext& context, ScratchSession* scratch,
+      BudgetAllocator<>& phase, const auto& owner, const CCSDOptions& options,
+      const EinsumExecutionPolicy& execution,
+      DistributedUnrestrictedCCSDResult<T>& result, const auto& layout,
+      const auto& eps, const auto& fields, const auto& apply, std::size_t width,
+      bool selected_fields, bool seeded);
   DistributedUnrestrictedCCSDResult<T> RunCollective(
       ExecutionContext& context, ScratchSession* scratch,
       OrbitalResponse* orbital = nullptr,
@@ -1268,12 +1329,7 @@ class UnrestrictedCCSDMethod {
         ArrayErrorCode::kLayout);
     const auto allocator = molecule.GetAllocator();
     BudgetAllocator phase(allocator, owner->AvailableBytes());
-    const EinsumExecutionPolicy execution{
-        execution_.max_threads,
-        execution_.mode == ExecutionMode::kSerial ? EinsumThreading::kSerial
-        : execution_.mode == ExecutionMode::kInnerBlas ? EinsumThreading::kGemm
-                                                       : EinsumThreading::kAuto,
-        execution_.blas};
+    const auto execution = EinsumPolicyFor(execution_);
     const auto rank = scf.Report().rank, n = frame.dimension;
     auto columns =
         GtoAllocate<std::size_t>(phase.GetAllocator(), ArrayMultiply(2, rank));
@@ -1302,34 +1358,15 @@ class UnrestrictedCCSDMethod {
     report.virtuals = ArraySizeAdd(nv[0], nv[1]);
     const bool fitted = molecule.View().coulomb != nullptr;
     const auto aux = fitted ? molecule.View().coulomb->Rank() : 0;
-    std::array<std::size_t, 56> sources{};
-    std::array<std::array<std::size_t, 4>, 61> shapes{};
-    std::array<std::array<std::ptrdiff_t, 4>, 61> strides{};
-    TensorMemoryPlan<T, 56> memory;
-    TensorMemoryPlan<T, 5> amplitude_memory;
+    const CCSDLayout<T, 2> layout(no, nv, aux && std::same_as<T, double>);
+    const auto& shapes = layout.shapes;
+    const auto& strides = layout.strides;
+    const auto& sources = layout.sources;
+    const auto& memory = layout.memory;
+    const auto& amplitude_memory = layout.amplitudes;
     std::array<std::array<std::size_t, 4>, 5> amplitude_shapes{};
-    for (std::size_t slot = 0; slot < 61; ++slot) {
-      const auto arity = kUnrestrictedCCSDSlots[slot][0];
-      shapes[slot] = UnrestrictedCCSDShape(slot, no, nv);
-      const auto shape = std::span(shapes[slot]).first(arity);
-      ContiguousStrides(shape, std::span(strides[slot]).first(arity));
-      if (slot < 56) {
-        sources[slot] = slot;
-        if (slot >= 8 && aux && std::same_as<T, double>) {
-          const auto group = (slot - 8) / 16;
-          sources[slot] = BindRealCCPairBlock(8 + 16 * group, (slot - 8) % 16,
-                                              group != 1, shapes, strides);
-        }
-        if (sources[slot] == slot) {
-          memory.Add(shape);
-        } else {
-          memory.Add(std::array{0UZ});
-        }
-      } else {
-        amplitude_memory.Add(shape);
-        amplitude_shapes[slot - 56] = shapes[slot];
-      }
-    }
+    std::copy_n(shapes.begin() + 56, amplitude_shapes.size(),
+                amplitude_shapes.begin());
     auto amplitudes = InitializeCCSDStorage(amplitude_memory, allocator,
                                             owner->AvailableBytes(), restart);
     const auto count = amplitudes.Size();
@@ -1383,55 +1420,29 @@ class UnrestrictedCCSDMethod {
     const NDArraySpace<T, double> space(count);
     const auto mixing_plan =
         DIISWorkspace(space, space, mixing_options, owner->AvailableBytes());
-    const auto preparation_bytes = ArraySizeAdd(
+    const auto integral_bytes = ArraySizeAdd(
         ArrayMultiply(mo_count, sizeof(T)),
-        ArraySizeAdd(
-            fitted ? 0
-                   : ArrayMultiply(ArrayProduct(std::array{n, n, n, n}),
-                                   sizeof(double)),
-            ArraySizeAdd(transform_bytes,
-                         ArrayMultiply(ArraySizeAdd(ArrayMultiply(n, rank),
-                                                    ArrayMultiply(rank, rank)),
-                                       sizeof(T)))));
-    auto known = ArraySizeAdd(memory.Bytes(), preparation_bytes);
-    known = ArraySizeAdd(known,
-                         ArrayMultiply(count, 2 * sizeof(T) + sizeof(double)));
-    known = ArraySizeAdd(known, mixing_plan.Bytes());
-    ArrayRequire(known <= owner->AvailableBytes(), ArrayErrorCode::kWorkspace);
+        ArraySizeAdd(transform_bytes,
+                     fitted
+                         ? 0
+                         : ArrayMultiply(ArrayProduct(std::array{n, n, n, n}),
+                                         sizeof(double))));
+    const auto fock_bytes = ArrayMultiply(
+        ArraySizeAdd(ArrayMultiply(n, rank), ArrayMultiply(rank, rank)),
+        sizeof(T));
+    const auto preparation_bytes = std::max(integral_bytes, fock_bytes);
+    const auto iteration_bytes = ArraySizeAdd(
+        ArrayMultiply(count, sizeof(T) + sizeof(double)), mixing_plan.Bytes());
+    ArrayRequire(layout.WorkingBytes(preparation_bytes, iteration_bytes) <=
+                     owner->AvailableBytes(),
+                 ArrayErrorCode::kWorkspace);
     auto packed_result = memory.Allocate(phase.GetAllocator());
     if (!packed_result) {
       throw std::bad_alloc();
     }
     auto& packed = packed_result.Value();
-    const auto inputs = [&]<std::size_t... slots>(
-                            std::index_sequence<slots...>) {
-      const auto storage = [&](std::size_t slot) -> std::span<const T> {
-        return slot < 56 ? memory.Bind(packed.Span(), sources[slot])
-                         : amplitude_memory.Bind(amplitudes.Span(), slot - 56);
-      };
-      return std::array{NDArray<const T>(
-          storage(slots),
-          std::span(shapes[slots]).first(kUnrestrictedCCSDSlots[slots][0]),
-          std::span(strides[slots])
-              .first(kUnrestrictedCCSDSlots[slots][0]))...};
-    }(std::make_index_sequence<61>{});
+    const auto inputs = layout.Inputs(packed.Span(), amplitudes.Span());
     auto residual = GtoAllocate<T>(phase.GetAllocator(), count);
-    auto candidate = GtoAllocate<T>(phase.GetAllocator(), count);
-    auto gaps = GtoAllocate<double>(phase.GetAllocator(), count);
-    std::fill(residual.Span().begin(), residual.Span().end(), T{});
-    std::fill(gaps.Span().begin(), gaps.Span().end(), 1.);
-    const auto outputs = [&]<std::size_t... b>(std::index_sequence<b...>) {
-      return std::array{NDArray<T>(
-          amplitude_memory.Bind(residual.Span(), b),
-          std::span(shapes[56 + b]).first(kUnrestrictedCCSDSlots[56 + b][0]),
-          std::span(strides[56 + b])
-              .first(kUnrestrictedCCSDSlots[56 + b][0]))...};
-    }(std::make_index_sequence<5>{});
-    auto history = mixing_plan.Allocate(phase.GetAllocator());
-    if (!history) {
-      throw std::bad_alloc();
-    }
-    MixingWorkspace mixing(mixing_plan, space, space, history.Value().Span());
     ArrayRequire(preparation_bytes <= owner->AvailableBytes(),
                  ArrayErrorCode::kWorkspace);
     if (aux) {
@@ -1523,6 +1534,22 @@ class UnrestrictedCCSDMethod {
         }
       }
     }
+    auto candidate = GtoAllocate<T>(phase.GetAllocator(), count);
+    auto gaps = GtoAllocate<double>(phase.GetAllocator(), count);
+    std::fill(residual.Span().begin(), residual.Span().end(), T{});
+    std::fill(gaps.Span().begin(), gaps.Span().end(), 1.);
+    const auto outputs = [&]<std::size_t... b>(std::index_sequence<b...>) {
+      return std::array{NDArray<T>(
+          amplitude_memory.Bind(residual.Span(), b),
+          std::span(shapes[56 + b]).first(kUnrestrictedCCSDSlots[56 + b][0]),
+          std::span(strides[56 + b])
+              .first(kUnrestrictedCCSDSlots[56 + b][0]))...};
+    }(std::make_index_sequence<5>{});
+    auto history = mixing_plan.Allocate(phase.GetAllocator());
+    if (!history) {
+      throw std::bad_alloc();
+    }
+    MixingWorkspace mixing(mixing_plan, space, space, history.Value().Span());
     for (std::size_t spin = 0; spin < 2; ++spin) {
       auto t = amplitude_memory.Bind(amplitudes.Span(), spin);
       auto delta = gaps.Span().subspan(amplitude_memory.offsets[spin],
@@ -1955,12 +1982,7 @@ class RestrictedOpenShellCCSDMethod {
               scale};
     }
     BudgetAllocator phase(allocator, owner->AvailableBytes());
-    const EinsumExecutionPolicy execution{
-        execution_.max_threads,
-        execution_.mode == ExecutionMode::kSerial ? EinsumThreading::kSerial
-        : execution_.mode == ExecutionMode::kInnerBlas ? EinsumThreading::kGemm
-                                                       : EinsumThreading::kAuto,
-        execution_.blas};
+    const auto execution = EinsumPolicyFor(execution_);
     const auto c =
         scf.Coefficients().SliceAxis(1, NDArraySlice::Range(0, rank));
     const auto fock_count = ArrayMultiply(2, ArrayMultiply(m, m));
@@ -2013,10 +2035,9 @@ class RestrictedOpenShellCCSDMethod {
     for (std::size_t slot = 0; slot < 61; ++slot) {
       const auto [arity, virtual_mask, spin_mask] =
           kUnrestrictedCCSDSlots[slot];
+      shapes[slot] = CCSDShape(slot, no, nv);
       for (std::size_t axis = 0; axis < arity; ++axis) {
         const auto spin = (spin_mask >> axis) & 1UZ;
-        shapes[slot][axis] =
-            (virtual_mask & (1UZ << axis)) ? nv[spin] : no[spin];
         if (slot < 56) {
           strides[slot][axis] =
               slot < 8 ? fock(0).strides()[axis] : g.strides()[axis];

@@ -36,12 +36,10 @@ void WithAO2MOStreamWorkspace(
   std::size_t limit = 0;
   context.Validate([&] {
     ArrayRequire(static_cast<bool>(owner), ArrayErrorCode::kWorkspace);
-    const auto process = AcquireDefaultResources();
-    const auto used = process->Limit() - process->AvailableBytes();
     const auto ceiling =
         std::min(molecule.MaxMemoryBytes(), context.MemoryLimit());
-    ArrayRequire(used <= ceiling, ArrayErrorCode::kWorkspace);
-    limit = std::min(owner->AvailableBytes(), ceiling - used);
+    limit = owner->AvailableBytes(ceiling);
+    ArrayRequire(limit > 0, ArrayErrorCode::kWorkspace);
     reservation.emplace(owner->ReserveExternalBytes(
         ArraySizeAdd(additional_controlled_bytes, external_bytes)));
   });

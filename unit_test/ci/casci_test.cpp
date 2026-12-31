@@ -5,6 +5,7 @@
 #include <bit>
 #include <cmath>
 #include <complex>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -12,40 +13,85 @@
 #include <numeric>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 
 #include <gtest/gtest.h>
 
+#include "ao2mo/fitting.hpp"
+#include "ao2mo/plan.hpp"
+#include "ci/abelian_space.hpp"
 #include "ci/dmrg.hpp"
+#include "ci/double_group_space.hpp"
+#include "ci/fcisolver.hpp"
+#include "ci/integrals.hpp"
+#include "ci/orbital_frame.hpp"
+#include "ci/sigma.hpp"
+#include "ci/space.hpp"
+#include "ci/spatial_space.hpp"
+#include "ci/stp_sigma.hpp"
 #include "df.hpp"
+#include "hamiltonian.hpp"
 #include "mcscf/active.hpp"
+#include "mcscf/checkpoint.hpp"
 #include "mcscf/integrals.hpp"
 #include "mcscf/mcscf.hpp"
 #include "mcscf/orbital.hpp"
+#include "mcscf/reference.hpp"
+#include "mcscf/root_overlap.hpp"
 #include "mcscf/states.hpp"
 #include "mcscf/superci.hpp"
 #include "mcscf/wmk.hpp"
+#include "method.hpp"
+#include "mol/gto_types.hpp"
 #include "mol/mole_builder.hpp"
+#include "orbitals/avas.hpp"
 #include "orbitals/prepared.hpp"
+#include "orbitals/uno.hpp"
 #include "scf/dhf.hpp"
+#include "scf/dirac.hpp"
 #include "scf/dirac_composition.hpp"
 #include "scf/ghf.hpp"
+#include "scf/guess.hpp"
+#include "scf/iteration.hpp"
+#include "scf/jk.hpp"
 #include "scf/rhf.hpp"
+#include "scf/rkb.hpp"
 #include "scf/rohf.hpp"
-#include "scf/symmetry.hpp"
+#include "scf/soscf.hpp"
+#include "scf/symmetry.hpp"  // IWYU pragma: keep
+#include "scf/symmetry_orbitals.hpp"
 #include "scf/symmetry_state.hpp"
 #include "scf/uhf.hpp"
 #include "scf/x2c.hpp"
 #include "scf/x2chf.hpp"
 #include "utils/cast.hpp"
+#include "utils/checkpoint.hpp"
+#include "utils/combinatorics.hpp"
+#include "utils/double_group.hpp"
+#include "utils/eigensolver.hpp"
+#include "utils/group_action.hpp"
+#include "utils/lapack.hpp"
 #include "utils/msg.hpp"
+#include "utils/ndarray.hpp"
 #include "utils/newton.hpp"
+#include "utils/parallel.hpp"
+#include "utils/point_group.hpp"
+#include "utils/scratch.hpp"
+#include "utils/solver.hpp"
+#include "utils/storage.hpp"
+#include "utils/symmetry_basis.hpp"
+#include "utils/threading.hpp"
+#include "wavefunction.hpp"
 
 #if defined(AUTOQC_USE_BLOCK2) && AUTOQC_USE_BLOCK2
 #include <chrono>
 #include <filesystem>
 #include <string>
+
+#include <core/integral_general.hpp>
+#include <core/state_info.hpp>
 #endif
 
 namespace autoqc {
@@ -110,7 +156,11 @@ static double CASCIGround(Operator& op, std::size_t n, Allocator allocator,
       EighInto(matrix.AsConst(), NDArray<double, 1>(values.Span(), {n}),
                space.Bind(vectors.Span(), n), work.Lapack()) == 0,
       ArrayErrorCode::kNumeric);
-  if constexpr (!std::same_as<Use, std::nullptr_t>) {
+  if constexpr (std::invocable<Use, std::span<const double>,
+                               NDArray<const T, 2>>) {
+    use(std::span<const double>(values.Span()),
+        space.Bind(vectors.Span(), n).AsConst());
+  } else if constexpr (!std::same_as<Use, std::nullptr_t>) {
     use(space.Column(space.Bind(vectors.Span(), n).AsConst(), 0));
   }
   return values.Span().front();
@@ -125,12 +175,14 @@ static double CheckCASCI(const CASCI<HF, use_uno>& casci,
     if constexpr (!use_uno && std::same_as<typename HF::WaveFunctionType,
                                            UhfWaveFunction>) {
       const CISpatialSectorSelection sector{casci.ActiveElectrons(0)};
-      auto distributed = solver.PrepareSTP(sector, {}, &context);
+      auto distributed = solver.Prepare(sector, {}, &context);
       EXPECT_EQ(distributed.Dimension(), casci.ActiveSpaceDimension());
-      auto op = solver.PrepareSTP(sector);
+      auto op = solver.Prepare(sector);
+      EXPECT_EQ(op.Action(), CIAction::kBinSim);
       energy = CASCIGround<T>(op, op.Dimension(), allocator);
     } else {
-      auto op = solver.PrepareOperator();
+      auto op = solver.Prepare();
+      EXPECT_EQ(op.Action(), CIAction::kBinSim);
       EXPECT_EQ(solver.Dimension(), casci.ActiveSpaceDimension());
       energy = CASCIGround<T>(op, solver.Dimension(), allocator);
     }
@@ -140,7 +192,7 @@ static double CheckCASCI(const CASCI<HF, use_uno>& casci,
 
 #if defined(AUTOQC_USE_BLOCK2) && AUTOQC_USE_BLOCK2
 static std::filesystem::path CASCIScratch(ExecutionContext& context) {
-  auto tag = std::uint64_t(
+  auto tag = as<std::uint64_t>(
       std::chrono::steady_clock::now().time_since_epoch().count());
   context.Broadcast(std::span(&tag, 1), 0);
   const auto* directory = std::getenv("AUTOQC_DMRG_TEST_SCRATCH");
@@ -516,6 +568,183 @@ static void CheckNonrelativisticReferences(ExecutionContext& context) {
 #endif
 }
 
+template <class Group>
+static void CheckBinSimRoots(CIHamiltonianView<double> input,
+                             CILocalBackend& backend,
+                             CISpatialSectorSelection sector,
+                             ExecutionContext& ctx) {
+  const auto h = CISpatialHamiltonianView<double>::Restricted(input);
+  const auto solver =
+      Method<decltype(h), SpatialFCI, SymmetrySpec<Group, FixedSz>>::Bind(
+          h, backend);
+  auto op = solver.PrepareBinSim(sector, {.threads = 2});
+  const auto n = op.Dimension();
+  if (ctx.Size() > 1) {
+    auto dist = solver.PrepareSTP(sector, {}, &ctx);
+    const auto& space = dist.DistributedSpace();
+    auto bank = space.MakeBank(1, backend.molecule.GetAllocator());
+    auto buffer =
+        AllocateSolverBuffer<double>(backend.molecule.GetAllocator(), n);
+    space.WithLocal(space.Bind(bank), [&](auto local) {
+      ASSERT_LT(local.shape()[0], n);
+      EXPECT_THROW(op.ApplyBlock(local.AsConst(),
+                                 {buffer.Span(), {local.shape()[0], 1}}),
+                   ArrayError);
+    });
+    return;
+  }
+  auto stp = solver.PrepareSTP(sector);
+  ASSERT_EQ(stp.Dimension(), n);
+  ASSERT_GE(n, 3UZ);
+  const NDArraySpace<double> space(n);
+  const auto alloc = backend.molecule.GetAllocator();
+  const auto block = space.StorageElements(3);
+  auto store = AllocateSolverBuffer<double>(alloc, ArrayMultiply(3, block));
+  CASCIGround<double>(
+      stp, n, alloc, [&](std::span<const double> exact, auto basis) {
+        for (auto roots : {1UZ, 3UZ}) {
+          EigenSolverOptions options{};
+          options.nroots = options.block_size = roots;
+          options.max_subspace = 64;
+          options.tolerance = {.absolute = 1e-11, .relative = 0};
+          const auto result = solver.Solve(op, options);
+          ASSERT_EQ(result.report.converged_roots, roots);
+          auto image = space.Bind(store.Span().first(n * roots), roots);
+          stp.ApplyBlock(result.Vectors(), image);
+          if (roots == 3) {
+            const NDArray<double, 2> x(store.Span().subspan(block, block),
+                                       {n, roots});
+            const NDArray<double, 2> y(store.Span().last(block), {n, roots});
+            CopyInto(result.Vectors(), x);
+            op.ApplyBlock(x.AsConst(), y);
+            for (auto i = 0UZ; i < n; ++i) {
+              for (auto j = 0UZ; j < roots; ++j) {
+                EXPECT_NEAR(y.At({i, j}), image.At({i, j}), 1e-12);
+              }
+            }
+          }
+          double max_energy = 0, max_norm = 0, max_orth = 0, max_outside = 0;
+          for (auto r = 0UZ; r < roots; ++r) {
+            const auto c = result.State(r);
+            const double energy = result.Values()[r];
+            ASSERT_TRUE(std::isfinite(energy));
+            max_energy = std::max(max_energy, std::abs(energy - exact[r]));
+            auto residual = space.Column(image, r);
+            space.Axpy(-energy, c, residual);
+            const double norm = space.Norm(residual);
+            ASSERT_TRUE(std::isfinite(norm));
+            max_norm = std::max(max_norm, norm);
+            for (auto j = 0UZ; j < roots; ++j) {
+              max_orth =
+                  std::max(max_orth, std::abs(space.Dotc(c, result.State(j)) -
+                                              (r == j ? 1. : 0.)));
+            }
+            // At a multiplet boundary the returned basis within the cluster is
+            // arbitrary.
+            double outside = 0;
+            for (auto j = 0UZ; j < n; ++j) {
+              if (std::abs(exact[j] - exact[r]) > 1e-9) {
+                const auto overlap = space.Dotc(c, space.Column(basis, j));
+                outside += overlap * overlap;
+              }
+            }
+            max_outside = std::max(max_outside, std::sqrt(outside));
+          }
+          EXPECT_LE(max_energy, 1e-10);
+          EXPECT_LE(max_norm, 1e-9);
+          EXPECT_LE(max_orth, 1e-12);
+          EXPECT_LE(max_outside, 1e-7);
+          msg::println(
+              "BinSim D={} irrep={} roots={} |dE|={:.3e} residual={:.3e} "
+              "orth={:.3e} outside={:.3e}",
+              n, op.ActiveIrrep(), roots, max_energy, max_norm, max_orth,
+              max_outside);
+        }
+      });
+}
+
+static void CheckBinSimNitrogen(ExecutionContext& ctx) {
+  using D2h = PointGroupTable<PointGroup::kD2h>;
+  const auto mol = Mole::Create()
+                       .Atom("N", 0., 0., -.55)
+                       .Atom("N", 0., 0., .55)
+                       .Angstrom()
+                       .Basis("sto-3g")
+                       .MaxMemory(256)
+                       .Build();
+  const auto h =
+      Hamiltonian{OneBody<ElectronSpecies, NonrelativisticModel>{},
+                  SameSpeciesCoulomb<ElectronSpecies>{}, ClampedNucleiEnergy{}};
+  RHF rhf(mol);
+  rhf.WithBackend(GtoBackend::kLibcint);
+  const auto hf =
+      Method<decltype(h), RhfWaveFunction, SymmetrySpec<D2h>>::Bind(h, rhf);
+  const auto ref = hf.Run(ctx);
+  ASSERT_TRUE(ref.Report().converged);
+  std::array<std::size_t, 10> order{};
+  std::iota(order.begin(), order.end(), 0UZ);
+  std::ranges::sort(order, {}, [&](auto i) { return ref.Energies()[i]; });
+  const auto frozen = std::span(order).first<4>();
+  const auto active = std::span(order).last<6>();
+  const auto irreps = ref.PointGroupState().Irreps(0);
+  auto spin_labels = [&]<class T, std::size_t n>(std::span<T, n> orbitals) {
+    std::array<std::uint16_t, 2 * n> labels{};
+    for (auto i = 0UZ; i < n; ++i) {
+      labels[i] = labels[i + n] = irreps[orbitals[i]];
+    }
+    return labels;
+  };
+  const auto labels = spin_labels(active);
+  const auto core = spin_labels(frozen);
+  CILocalBackend backend{mol, ctx.MemoryLimit()};
+  const CASCI casci(hf, ref, CASCIOrbitals{active, frozen});
+  casci.WithFCISolver<SymmetrySpec<D2h, FixedSz>>(ctx, [&](const auto& solver) {
+    const CISpatialSectorSelection sector{3, {labels, 4, core}};
+    const auto op = solver.Prepare(sector, {}, &ctx);
+    EXPECT_EQ(op.Action(), CIAction::kBinSim);
+    EXPECT_EQ(op.Dimension(), 56U);
+  });
+  casci.WithHamiltonian<SymmetrySpec<D2h>>(ctx, [&](auto ci) {
+    CheckBinSimRoots<NoSymmetry::GroupType>(ci, backend, {3}, ctx);
+    CheckBinSimRoots<D2h>(ci, backend, {3, {labels, D2h::kIdentity, core}},
+                          ctx);
+    CheckBinSimRoots<D2h>(ci, backend, {3, {labels, 4, core}}, ctx);
+  });
+}
+
+// The separated Li 1s shell can trap a mixed Davidson start at a higher
+// doublet with a small residual. Check the root index by full diagonalization.
+static void CheckOpenShellLowestRoot(ExecutionContext& context) {
+  const auto mol =
+      Mole::Create().Atom("Li", 0, 0, 0).Basis("6-31g").MaxMemory(128).Build();
+  ROHF hf(mol);
+  hf.WithSpin(1)
+      .WithBackend(GtoBackend::kLibcint)
+      .WithInitialGuess(InitialGuessKind::kCore);
+  const auto reference = hf.Run(context);
+  ASSERT_TRUE(reference.Report().converged);
+  constexpr std::array active{0UZ, 1UZ, 2UZ, 3UZ, 4UZ};
+  const CASCI cas(hf, reference, CASCIOrbitals{active});
+  const CILocalBackend backend{mol, context.MemoryLimit()};
+  cas.WithHamiltonian(context, [&](auto ci) {
+    const auto sz = CISolver(ci, backend, FixedSz{});
+    const auto su2 = CISolver(ci, backend, FixedTotalSpin{});
+    auto exact = sz.PrepareSTP({2});
+    const auto ground =
+        CASCIGround<double>(exact, exact.Dimension(), mol.GetAllocator());
+    const auto check = [&](auto&& op) {
+      WithCISTPEigenstates(op, backend, context, MCSCFSTPOptions(3),
+                           [&](auto&, auto, auto energies, auto) {
+                             EXPECT_NEAR(energies.front(), ground, 1e-10);
+                           });
+    };
+    check(sz.Prepare({2}, {}, &context));
+    check(sz.PrepareSTP({2}, {}, &context));
+    check(su2.Prepare({1}, {}, &context));
+    check(su2.PrepareSTP({1}, {}, &context));
+  });
+}
+
 static void CheckScalarX2CReferences(ExecutionContext& context) {
   const auto molecule = Mole::Create()
                             .Atom("Li", 0, 0, 0)
@@ -558,6 +787,12 @@ static void CheckScalarX2CReferences(ExecutionContext& context) {
   EXPECT_EQ(ro_frozen.ActiveElectrons(), 1UZ);
   EXPECT_EQ(uno_full.ActiveElectrons(), 3UZ);
   EXPECT_EQ(uno_frozen.ActiveElectrons(), 1UZ);
+  {
+    CILocalBackend backend{molecule, context.MemoryLimit()};
+    ro_full.WithHamiltonian(context, [&](auto ci) {
+      CheckBinSimRoots<NoSymmetry::GroupType>(ci, backend, {2}, context);
+    });
+  }
   const auto full = CheckCASCI(ro_full, context, allocator);
   const auto frozen = CheckCASCI(ro_frozen, context, allocator);
   EXPECT_NEAR(frozen, ro_result.Report().energy, 3e-10);
@@ -748,6 +983,15 @@ static void CheckPackedSpinorMixedFrame(ExecutionContext& context) {
       }
       for (auto k = 0UZ; k < m; ++k) {
         EXPECT_LT(std::abs(vector(1).At({k}) - vector(3).At({k})), 1e-10);
+        EXPECT_LT(std::abs(vector(2).At({k}) - vector(4).At({k})), 1e-10);
+      }
+      decltype(model) serial(chart, panels, occupied, allocator);
+      EXPECT_FALSE(
+          serial.TryPrepareMixedGemm(allocator, context.MemoryLimit()));
+      EXPECT_NEAR(serial.Active(vector(0).AsConst(), .5, ah, ag), expected_core,
+                  1e-11);
+      serial.Gradient(vector(0).AsConst(), d1, d2, vector(2));
+      for (auto k = 0UZ; k < m; ++k) {
         EXPECT_LT(std::abs(vector(2).At({k}) - vector(4).At({k})), 1e-10);
       }
       ASSERT_TRUE(model.ReleaseFockContraction());
@@ -955,6 +1199,32 @@ static void CheckSpinorX2CReference(ExecutionContext& context) {
     const CITrialOrbitals rotated(result, rotation.AsConst(),
                                   context.MemoryLimit());
     check_panels(driver, result, rotated);
+
+    // The ion has 70 determinants and both internal and external rotations.
+    constexpr std::array shell{4UZ, 5UZ, 6UZ, 7UZ, 8UZ, 9UZ, 10UZ, 11UZ};
+    const MCSCF ion(driver, result,
+                    MCSCFOrbitals{shell, std::span(core).first(4)},
+                    MCSCFSTP<>{});
+    const auto anchored = ion.Run(context, States(0), MCSCFAlgorithm::kWMK,
+                                  {.max_cycles = 1,
+                                   .integrals = GtoBackend::kLibcint,
+                                   .fixed_projector_electrons = 8});
+    EXPECT_EQ(anchored.active_electrons, 4UZ);
+    EXPECT_EQ(anchored.wmk_internal_steps, 1UZ);
+    EXPECT_GT(anchored.wmk.solves, 0UZ);
+    EXPECT_LT(anchored.roots[0].residual, 1e-9);
+    const auto pair = ion.Run(context, States(0, 0).Weights(std::array{1., 1.}),
+                              MCSCFAlgorithm::kWMK,
+                              {.max_cycles = 1,
+                               .integrals = GtoBackend::kLibcint,
+                               .fixed_projector_electrons = 9});
+    EXPECT_EQ(pair.active_electrons, 5UZ);
+    EXPECT_GT(pair.wmk.solves, 0UZ);
+    for (const auto& root : pair.roots) {
+      EXPECT_LT(root.residual, 1e-9);
+    }
+    EXPECT_NEAR(pair.energy, .5 * (pair.roots[0].energy + pair.roots[1].energy),
+                1e-12);
   }
   casci.WithHamiltonian(context, [&](const auto& initial) {
     casci.WithHamiltonian(
@@ -1025,8 +1295,7 @@ static void CheckSpinorX2CReference(ExecutionContext& context) {
   const CASCI subspace(method, reference, CASCIOrbitals{optimized, core});
   const auto initial_energy =
       CheckCASCI(subspace, context, molecule.GetAllocator());
-  const MCSCF mc(method, reference, MCSCFOrbitals{optimized, core},
-                 MCSCFSTP<>{});
+  const MCSCF mc(method, reference, MCSCFOrbitals{optimized, core});
   constexpr auto targets = States(0);
   {
     std::array<OrbitalPartitionRole, n> roles{};
@@ -1217,95 +1486,86 @@ static void CheckMCSCFMPSCheckpoint(ExecutionContext& context, const Driver& mc,
 }
 #endif
 
-static void CheckMCSCFCurrentStates(ExecutionContext& context) {
-  const auto molecule = Mole::Create()
-                            .Atom("H", 0., 0., -.45)
-                            .Atom("H", 0., 0., .45)
-                            .Basis("cc-pvdz")
-                            .MaxMemory(96)
-                            .Build();
-  RHF rhf(molecule);
-  rhf.WithBackend(GtoBackend::kLibcint)
-      .WithInitialGuess(InitialGuessKind::kCore);
-  const auto reference = rhf.Run(context);
-  constexpr std::array active_columns{0UZ, 1UZ};
-  constexpr std::array<std::uint16_t, 2> labels{};
-  constexpr auto targets = States(0, 0).Weights(std::array{3., 1.});
-  constexpr auto weights = targets.MemberWeights({1, 1});
-  const CASCI casci(rhf, reference, CASCIOrbitals{active_columns});
-  using D2h = SymmetrySpec<PointGroupTable<PointGroup::kD2h>>;
-  EXPECT_THROW(casci.WithHamiltonian<D2h>(context, [](auto) {}), ArrayError);
-  std::array<double, 4> ensemble_one{};
-  std::array<double, 16> ensemble_two{};
-  std::array<std::array<double, 4>, 2> member_one{};
-  const auto check = [&](const CITrialOrbitals<double>* trial,
-                         bool keep_density = false) {
-    double weighted = 0.;
-    casci.WithHamiltonian(
-        context,
-        [&](auto input) {
-          const CILocalBackend resources{molecule, context.MemoryLimit()};
-          const auto selection =
-              CISpinCSFSelection{0, {labels, targets.Targets()[0].irrep}};
-          const auto completed = WithMCSCFSpatialSTP<NoSymmetry::GroupType>(
-              input, selection, targets.Targets().size(), resources, context,
-              [&](auto& op, auto vectors, auto values, auto reports) {
-                const auto& space = op.DistributedSpace();
-                std::array<double, 4> d1_values{};
-                std::array<double, 16> d2_values{};
-                const bool root = context.Rank() == 0;
-                const auto d1 = root ? NDArray<double, 2>(d1_values, {2, 2})
-                                     : NDArray<double, 2>{};
-                const auto d2 =
-                    root ? NDArray<double, 4>(d2_values, {2, 2, 2, 2})
-                         : NDArray<double, 4>{};
-                for (auto i = 0UZ; i < values.size(); ++i) {
-                  const auto state = space.Column(vectors, i);
-                  op.SpinFreeRDMInto(state, state, d1, d2);
-                  context.Validate([&] {
-                    if (!root) {
-                      return;
-                    }
-                    auto energy = input.core_energy;
-                    auto trace = 0.;
-                    for (auto p = 0UZ; p < 2; ++p) {
-                      trace += d1.At({p, p});
-                      for (auto q = 0UZ; q < 2; ++q) {
-                        energy += input.one_body.At({p, q}) * d1.At({q, p});
-                        auto contracted = 0.;
-                        for (auto r = 0UZ; r < 2; ++r) {
-                          contracted += d2.At({p, r, q, r});
-                          for (auto s = 0UZ; s < 2; ++s) {
-                            energy += .5 * input.chemists.At({p, q, r, s}) *
-                                      d2.At({q, s, p, r});
-                          }
-                        }
-                        EXPECT_NEAR(contracted, d1.At({p, q}), 1e-12);
-                      }
-                    }
-                    EXPECT_NEAR(trace, 2., 1e-12);
-                    EXPECT_NEAR(energy, values[i], 1e-10);
-                    EXPECT_LT(reports[i].residual, 1e-10);
-                    if (keep_density) {
-                      member_one[i] = d1_values;
-                      for (auto j = 0UZ; j < ensemble_one.size(); ++j) {
-                        ensemble_one[j] += weights[i] * d1_values[j];
-                      }
-                      for (auto j = 0UZ; j < ensemble_two.size(); ++j) {
-                        ensemble_two[j] += weights[i] * d2_values[j];
-                      }
-                    }
-                  });
-                  weighted += weights[i] * values[i];
-                }
-              });
-          EXPECT_TRUE(completed);
-        },
-        trial);
-    return weighted;
-  };
-  const auto initial = check(nullptr, true);
-  EXPECT_NEAR(initial, -1.00461419064278, 1e-9);
+#if defined(AUTOQC_USE_HDF5) && defined(AUTOQC_TEST_TMP_DIR)
+static void CheckMCSCFStateCheckpoint(
+    ExecutionContext& context, const Mole& molecule, RHF& rhf,
+    const SCFResult<double>& reference,
+    std::span<const std::size_t> active_columns, const MCSCFStates<2>& targets,
+    const auto& driver, const MCSCFOptions& options,
+    const MCSCFResult<2>& optimized) {
+  if (CheckpointWriteAvailable()) {
+    auto controls = options;
+    controls.max_cycles = 1;
+    const auto partial =
+        driver.Run(context, targets, MCSCFAlgorithm::kSuperCI, controls);
+    EXPECT_FALSE(partial.Converged());
+    EXPECT_EQ(partial.iterations, 1UZ);
+    ScratchFaults faults;
+    constexpr auto checkpoint = "states.chk";
+    const bool shared = context.Size() > 1;
+    ScratchSession session(
+        context, molecule.GetAllocator(), AUTOQC_TEST_TMP_DIR,
+        "mcscf-checkpoint", "states",
+        {.scope = shared ? StorageScope::kShared : StorageScope::kSerial,
+         .retention = ScratchRetention::kDelete,
+         .shared_path = shared},
+        &faults);
+    try {
+      const auto path = SaveMCSCFCheckpoint(session, partial, checkpoint);
+      faults.fail_before_replace = true;
+      EXPECT_THROW(SaveMCSCFCheckpoint(session, optimized, checkpoint, 2),
+                   ArrayError);
+      faults.fail_before_replace = false;
+      auto resume = options;
+      resume.restart_checkpoint = path.View();
+      EXPECT_THROW(driver.Run(context, targets.Weights(std::array{1., 1.}),
+                              MCSCFAlgorithm::kSuperCI, resume),
+                   ArrayError);
+      const std::array reversed{active_columns[1], active_columns[0]};
+      const MCSCF reordered(rhf, reference, MCSCFOrbitals{reversed},
+                            MCSCFSTP<>{});
+      EXPECT_THROW(
+          reordered.Run(context, targets, MCSCFAlgorithm::kSuperCI, resume),
+          ArrayError);
+      // A checkpoint from the former default keeps its exact basis.
+      const MCSCF automatic(rhf, reference, MCSCFOrbitals{active_columns});
+      const auto restored =
+          automatic.Run(context, targets, MCSCFAlgorithm::kSuperCI, resume);
+      EXPECT_EQ(restored.active_backend, MCSCFActiveBackend::kCASSCF);
+      EXPECT_TRUE(restored.Converged());
+      EXPECT_NEAR(restored.energy, optimized.energy, 2e-10);
+      EXPECT_GT(restored.iterations, 0UZ);
+      for (auto i = 0UZ; i < restored.roots.size(); ++i) {
+        EXPECT_NEAR(restored.roots[i].energy, optimized.roots[i].energy, 1e-7);
+      }
+      if (shared) {
+        auto single = context.Split(context.Rank(), 0);
+        try {
+          const auto replay =
+              driver.Run(single, targets, MCSCFAlgorithm::kSuperCI, resume);
+          EXPECT_TRUE(replay.Converged());
+          EXPECT_NEAR(replay.energy, optimized.energy, 2e-10);
+          single.Close();
+        } catch (...) {
+          single.Close();
+          throw;
+        }
+      }
+      session.Remove(session.Register(checkpoint, ScratchUse::kCheckpoint));
+      session.Finish(true);
+    } catch (...) {
+      session.Finish(false);
+      throw;
+    }
+  }
+}
+#endif
+
+static void CheckMCSCFStateOptimizers(
+    ExecutionContext& context, const Mole& molecule, RHF& rhf,
+    const SCFResult<double>& reference,
+    std::span<const std::size_t> active_columns, const MCSCFStates<2>& targets,
+    [[maybe_unused]] const CASCI<RHF>& casci) {
   const MCSCF driver(rhf, reference, MCSCFOrbitals{active_columns},
                      MCSCFSTP<>{}, targets);
   static_assert(requires { driver.Run(); });
@@ -1314,9 +1574,28 @@ static void CheckMCSCFCurrentStates(ExecutionContext& context) {
   options.fixed_ci_restart_gradient = 0.;
   auto initial_options = options;
   initial_options.gradient_tolerance = 100.;
+  const MCSCFOrbitals partition{active_columns};
+  const CASSCF graph(rhf, reference, partition);
+  const auto singlet = graph.Run(context, States(0), WMK{}, initial_options);
+  EXPECT_EQ(singlet.ci_basis, MCSCFCIBasis::kSU2);
+  const auto check_ground = [&](const auto& mc, MCSCFActiveBackend backend) {
+    const auto result = mc.Run(context, States(0), WMK{}, initial_options);
+    EXPECT_TRUE(result.Converged());
+    EXPECT_EQ(result.ci_basis, MCSCFCIBasis::kSz);
+    EXPECT_EQ(result.active_backend, backend);
+    EXPECT_NEAR(result.energy, singlet.energy, 1e-10);
+    EXPECT_NEAR(result.gradient_max, singlet.gradient_max, 1e-9);
+  };
+  check_ground(CASSCF(rhf, reference, partition, FixedSz{}),
+               MCSCFActiveBackend::kCASSCF);
+  check_ground(STPCASSCF(rhf, reference, partition, FixedSz{}),
+               MCSCFActiveBackend::kSTP);
   const auto equal = driver.Run(context, MCSCFAlgorithm::kWMK, initial_options);
   ASSERT_TRUE(equal.Converged());
   EXPECT_EQ(equal.iterations, 0UZ);
+  EXPECT_EQ(equal.active_backend, MCSCFActiveBackend::kSTP);
+  EXPECT_EQ(equal.ci_basis, MCSCFCIBasis::kSU2);
+  EXPECT_NEAR(equal.roots[0].energy, singlet.energy, 1e-11);
   EXPECT_EQ(equal.roots[0].level.target.index, 0UZ);
   EXPECT_EQ(equal.roots[1].level.target.index, 1UZ);
   EXPECT_DOUBLE_EQ(equal.roots[0].level.member_weight, .5);
@@ -1401,6 +1680,7 @@ static void CheckMCSCFCurrentStates(ExecutionContext& context) {
   }
 #if defined(AUTOQC_USE_BLOCK2) && AUTOQC_USE_BLOCK2
   {
+    constexpr std::array<std::uint16_t, 2> labels{};
     const auto scratch = CASCIScratch(context);
     const auto shared = (scratch / "mps").string();
     const auto local = (scratch / std::to_string(context.Rank())).string();
@@ -1424,8 +1704,7 @@ static void CheckMCSCFCurrentStates(ExecutionContext& context) {
                          .two_site_only = true,
                          .mps_directory = shared},
                         &context);
-      const MCSCF mc(rhf, reference, MCSCFOrbitals{active_columns},
-                     MCSCFDMRG{solver});
+      const DMRGSCF mc(rhf, reference, partition, solver);
       const auto dmrg = mc.Run(context, targets, MCSCFAlgorithm::kWMK, options);
       EXPECT_TRUE(dmrg.Converged());
       EXPECT_GT(dmrg.wall_seconds, 0.);
@@ -1512,9 +1791,8 @@ static void CheckMCSCFCurrentStates(ExecutionContext& context) {
       check_restart(mc.Run(context, targets, MCSCFAlgorithm::kWMK, restart),
                     dmrg, "DMRG");
 #if defined(AUTOQC_USE_HDF5) && defined(AUTOQC_TEST_TMP_DIR)
-      constexpr std::array reversed{active_columns[1], active_columns[0]};
-      const MCSCF reordered(rhf, reference, MCSCFOrbitals{reversed},
-                            MCSCFDMRG{solver});
+      const std::array reversed{active_columns[1], active_columns[0]};
+      const DMRGSCF reordered(rhf, reference, MCSCFOrbitals{reversed}, solver);
       CheckMCSCFMPSCheckpoint(context, mc, solver, targets, optimized,
                               MCSCFAlgorithm::kSuperCI, options, &reordered);
 #endif
@@ -1527,9 +1805,33 @@ static void CheckMCSCFCurrentStates(ExecutionContext& context) {
             dmrg.native_reservation_bytes);
       }
     }
+    {
+      const auto sz_local =
+          (scratch / ("sz-" + std::to_string(context.Rank()))).string();
+      const auto sz_shared = (scratch / "sz-mps").string();
+      context.Validate([&] {
+        if (!context.Rank()) {
+          ArrayRequire(std::filesystem::create_directories(sz_shared));
+        }
+        ArrayRequire(std::filesystem::create_directories(sz_local));
+      });
+      DMRGSolver<block2::ElemOpTypes::SZ> solver(
+          sz_local, molecule.GetAllocator(), context.MemoryLimit(),
+          {.stack_bytes = 32UZ * 1024 * 1024,
+           .bond_dimension = 16,
+           .sweeps = 4,
+           .energy_tolerance = 1e-10,
+           .davidson_tolerance = 1e-12,
+           .two_site_only = true,
+           .mps_directory = sz_shared},
+          &context);
+      check_ground(DMRGSCF(rhf, reference, partition, solver),
+                   MCSCFActiveBackend::kDMRG);
+    }
     context.Validate([&] {
-      if (context.Rank() == 0)
+      if (context.Rank() == 0) {
         std::filesystem::remove_all(scratch);
+      }
     });
   }
 #endif
@@ -1545,68 +1847,8 @@ static void CheckMCSCFCurrentStates(ExecutionContext& context) {
   check_restart(direct.Run(context, targets, MCSCFAlgorithm::kSuperCI, restart),
                 fci, "FCI");
 #if defined(AUTOQC_USE_HDF5) && defined(AUTOQC_TEST_TMP_DIR)
-  if (CheckpointWriteAvailable()) {
-    auto controls = options;
-    controls.max_cycles = 1;
-    const auto partial =
-        driver.Run(context, targets, MCSCFAlgorithm::kSuperCI, controls);
-    EXPECT_FALSE(partial.Converged());
-    EXPECT_EQ(partial.iterations, 1UZ);
-    ScratchFaults faults;
-    constexpr auto checkpoint = "states.chk";
-    const bool shared = context.Size() > 1;
-    ScratchSession session(
-        context, molecule.GetAllocator(), AUTOQC_TEST_TMP_DIR,
-        "mcscf-checkpoint", "states",
-        {.scope = shared ? StorageScope::kShared : StorageScope::kSerial,
-         .retention = ScratchRetention::kDelete,
-         .shared_path = shared},
-        &faults);
-    try {
-      const auto path = SaveMCSCFCheckpoint(session, partial, checkpoint);
-      faults.fail_before_replace = true;
-      EXPECT_THROW(SaveMCSCFCheckpoint(session, optimized, checkpoint, 2),
-                   ArrayError);
-      faults.fail_before_replace = false;
-      auto resume = options;
-      resume.restart_checkpoint = path.View();
-      EXPECT_THROW(driver.Run(context, targets.Weights(std::array{1., 1.}),
-                              MCSCFAlgorithm::kSuperCI, resume),
-                   ArrayError);
-      constexpr std::array reversed{active_columns[1], active_columns[0]};
-      const MCSCF reordered(rhf, reference, MCSCFOrbitals{reversed},
-                            MCSCFSTP<>{});
-      EXPECT_THROW(
-          reordered.Run(context, targets, MCSCFAlgorithm::kSuperCI, resume),
-          ArrayError);
-      const auto restored =
-          driver.Run(context, targets, MCSCFAlgorithm::kSuperCI, resume);
-      EXPECT_TRUE(restored.Converged());
-      EXPECT_NEAR(restored.energy, optimized.energy, 2e-10);
-      EXPECT_GT(restored.iterations, 0UZ);
-      for (auto i = 0UZ; i < restored.roots.size(); ++i) {
-        EXPECT_NEAR(restored.roots[i].energy, optimized.roots[i].energy, 1e-7);
-      }
-      if (shared) {
-        auto single = context.Split(context.Rank(), 0);
-        try {
-          const auto replay =
-              driver.Run(single, targets, MCSCFAlgorithm::kSuperCI, resume);
-          EXPECT_TRUE(replay.Converged());
-          EXPECT_NEAR(replay.energy, optimized.energy, 2e-10);
-          single.Close();
-        } catch (...) {
-          single.Close();
-          throw;
-        }
-      }
-      session.Remove(session.Register(checkpoint, ScratchUse::kCheckpoint));
-      session.Finish(true);
-    } catch (...) {
-      session.Finish(false);
-      throw;
-    }
-  }
+  CheckMCSCFStateCheckpoint(context, molecule, rhf, reference, active_columns,
+                            targets, driver, options, optimized);
 #endif
   EXPECT_GT(fci.iterations, 0UZ);
   EXPECT_NEAR(fci.energy, optimized.energy, 2e-10);
@@ -1614,6 +1856,114 @@ static void CheckMCSCFCurrentStates(ExecutionContext& context) {
     EXPECT_NEAR(fci.roots[i].energy, optimized.roots[i].energy, 2e-8);
     EXPECT_LT(fci.roots[i].residual, 1e-9);
   }
+}
+
+static void CheckMCSCFCurrentStates(ExecutionContext& context) {
+  const auto molecule = Mole::Create()
+                            .Atom("H", 0., 0., -.45)
+                            .Atom("H", 0., 0., .45)
+                            .Basis("cc-pvdz")
+                            .MaxMemory(96)
+                            .Build();
+  RHF rhf(molecule);
+  rhf.WithBackend(GtoBackend::kLibcint)
+      .WithInitialGuess(InitialGuessKind::kCore);
+  const auto reference = rhf.Run(context);
+  constexpr std::array active_columns{0UZ, 1UZ};
+  constexpr std::array<std::uint16_t, 2> labels{};
+  constexpr auto targets = States(0, 0).Weights(std::array{3., 1.});
+  constexpr auto weights = targets.MemberWeights({1, 1});
+  const CASCI casci(rhf, reference, CASCIOrbitals{active_columns});
+  using D2h = SymmetrySpec<PointGroupTable<PointGroup::kD2h>>;
+  EXPECT_THROW(casci.WithHamiltonian<D2h>(context, [](auto) {}), ArrayError);
+  EXPECT_THROW(casci.WithFCISolver<D2h>(context, [](const auto&) {}),
+               ArrayError);
+  std::array<double, 4> ensemble_one{};
+  std::array<double, 16> ensemble_two{};
+  std::array<std::array<double, 4>, 2> member_one{};
+  const auto check = [&](const CITrialOrbitals<double>* trial,
+                         bool keep_density = false) {
+    double weighted = 0.;
+    casci.WithHamiltonian(
+        context,
+        [&](auto input) {
+          const CILocalBackend resources{molecule, context.MemoryLimit()};
+          const auto selection =
+              CISpinCSFSelection{0, {labels, targets.Targets()[0].irrep}};
+          const auto completed = WithMCSCFSpatialSTP<NoSymmetry::GroupType>(
+              input, selection, targets.Targets().size(), resources, context,
+              [&](auto& op, auto vectors, auto values, auto reports) {
+                const auto& space = op.DistributedSpace();
+                std::array<double, 4> d1_values{};
+                std::array<double, 16> d2_values{};
+                const bool root = context.Rank() == 0;
+                const auto d1 = root ? NDArray<double, 2>(d1_values, {2, 2})
+                                     : NDArray<double, 2>{};
+                const auto d2 =
+                    root ? NDArray<double, 4>(d2_values, {2, 2, 2, 2})
+                         : NDArray<double, 4>{};
+                for (auto i = 0UZ; i < values.size(); ++i) {
+                  const auto state = space.Column(vectors, i);
+                  op.SpinFreeRDMInto(state, state, d1, d2);
+                  context.Validate([&] {
+                    if (!root) {
+                      return;
+                    }
+                    auto energy = input.core_energy;
+                    auto trace = 0.;
+                    for (auto p = 0UZ; p < 2; ++p) {
+                      trace += d1.At({p, p});
+                      for (auto q = 0UZ; q < 2; ++q) {
+                        energy += input.one_body.At({p, q}) * d1.At({q, p});
+                        auto contracted = 0.;
+                        for (auto r = 0UZ; r < 2; ++r) {
+                          contracted += d2.At({p, r, q, r});
+                          for (auto s = 0UZ; s < 2; ++s) {
+                            energy += .5 * input.chemists.At({p, q, r, s}) *
+                                      d2.At({q, s, p, r});
+                          }
+                        }
+                        EXPECT_NEAR(contracted, d1.At({p, q}), 1e-12);
+                      }
+                    }
+                    EXPECT_NEAR(trace, 2., 1e-12);
+                    EXPECT_NEAR(energy, values[i], 1e-10);
+                    EXPECT_LT(reports[i].residual, 1e-10);
+                    if (keep_density) {
+                      member_one[i] = d1_values;
+                      for (auto j = 0UZ; j < ensemble_one.size(); ++j) {
+                        ensemble_one[j] += weights[i] * d1_values[j];
+                      }
+                      for (auto j = 0UZ; j < ensemble_two.size(); ++j) {
+                        ensemble_two[j] += weights[i] * d2_values[j];
+                      }
+                    }
+                  });
+                  weighted += weights[i] * values[i];
+                }
+              });
+          EXPECT_TRUE(completed);
+        },
+        trial);
+    return weighted;
+  };
+  casci.WithFCISolver<FixedSz>(context, [&](const auto& solver) {
+    const CISpatialSectorSelection sector{1};
+    EXPECT_EQ(solver.Prepare(sector).Action(), CIAction::kBinSim);
+    EXPECT_EQ(solver.PrepareSTP(sector).Action(), CIAction::kSTP);
+  });
+  casci.WithFCISolver<FixedTotalSpin>(context, [&](const auto& solver) {
+    const CISpinCSFSelection sector{0};
+    const auto graph = solver.Prepare(sector);
+    EXPECT_EQ(graph.Action(), CIAction::kGraph);
+    EXPECT_GT(graph.CachedLinkBytes(), 0UZ);
+    EXPECT_EQ(solver.Prepare(sector, {}).CachedLinkBytes(), 0UZ);
+    EXPECT_EQ(solver.PrepareSTP(sector).Action(), CIAction::kSTP);
+  });
+  const auto initial = check(nullptr, true);
+  EXPECT_NEAR(initial, -1.00461419064278, 1e-9);
+  CheckMCSCFStateOptimizers(context, molecule, rhf, reference, active_columns,
+                            targets, casci);
   constexpr auto n = 10UZ;
   ASSERT_EQ(reference.Report().rank, n);
   std::array<double, n * n> values{};
@@ -1827,8 +2177,7 @@ static void CheckMCSCFKramersDoublets(ExecutionContext& context) {
       }
     }
   }
-  const MCSCF mc(method, reference, MCSCFOrbitals{active},
-                 MCSCFSTP<Group, RequireTimeReversal>{});
+  const CASSCF mc(method, reference, MCSCFOrbitals{active});
   const auto result = mc.Run(
       context, targets, MCSCFAlgorithm::kSuperCIPT,
       {.integrals = GtoBackend::kLibcint, .fixed_projector_electrons = 1});
@@ -2076,11 +2425,12 @@ static void CheckMCSCFSameIrrepKramers(ExecutionContext& context) {
     WithMCSCFOrbitalChart<S>(
         reference, MCSCFOrbitals{a, inactive}, allocator, mol.MaxMemoryBytes(),
         [&](const auto& chart, auto partition) {
-          constexpr auto I = MCSCFOrbital::kInactive;
-          constexpr auto A = MCSCFOrbital::kActive;
-          constexpr auto V = MCSCFOrbital::kExternal;
-          constexpr std::array blocks{std::pair{I, A}, std::pair{I, V},
-                                      std::pair{A, V}};
+          constexpr auto kInactive = MCSCFOrbital::kInactive;
+          constexpr auto kActive = MCSCFOrbital::kActive;
+          constexpr auto kExternal = MCSCFOrbital::kExternal;
+          constexpr std::array blocks{std::pair{kInactive, kActive},
+                                      std::pair{kInactive, kExternal},
+                                      std::pair{kActive, kExternal}};
           std::array<std::size_t, blocks.size()> counts{};
           for (const auto [p, q] : chart.Pairs()) {
             const auto roles = std::minmax(partition[p], partition[q]);
@@ -2264,6 +2614,360 @@ static void CheckMCSCFSameIrrepKramers(ExecutionContext& context) {
 #endif
 }
 
+// A six-function auxiliary basis fits the spare RKB panel even for LiH.
+static void CheckFittedWMKTrial(const Mole& mol,
+                                const SCFResult<std::complex<double>>& ref,
+                                std::span<const std::size_t> electronic,
+                                ExecutionContext& context) {
+  using T = std::complex<double>;
+  using Model = MCSCFWMKModel<false, T, SCFOrbitalChart>;
+  constexpr auto n = 12UZ, o = 7UZ, a = 2UZ;
+  constexpr double scale = .75;
+  static_assert(Model::FittedWorkspace(n, o, a, 6).elements <= o * n * o * o);
+  const auto alloc = mol.GetAllocator();
+  DF df(mol);
+  const bool rkb = ref.Frame().layout == AOFrameLayout::kRkb;
+  const auto extent = rkb ? 2 * n : n;
+  ASSERT_EQ(ref.Report().rank, extent);
+  df.Build(mol.View(), rkb ? DFSpace::kRkb : DFSpace::kSpinor);
+  const auto view = df.Molecule().View();
+  const AO2MOSelection<T> all{ref.Frame(),
+                              MCSCFMixedVersion(ref, ref.Coefficients()),
+                              ref.Coefficients(), electronic};
+  std::array<std::size_t, o> occupied{};
+  std::array<std::size_t, 2 * n> rows{}, columns{};
+  rows.fill(o);
+  columns.fill(n);
+  for (auto i = 0UZ; i < n; ++i) {
+    columns[electronic[i]] = i;
+  }
+  for (auto i = 0UZ; i < o; ++i) {
+    occupied[i] = electronic[o - 1 - i];
+    rows[occupied[i]] = i;
+  }
+  constexpr auto size = n * n * o * o;
+  auto block = AllocateSolverBuffer<T>(alloc, 3 * size);
+  const T poison{std::numeric_limits<double>::quiet_NaN()};
+  std::ranges::fill(block.Span(), poison);
+  const NDArray<T, 4> same(block.Span().first(size), {n, n, o, o}),
+      cross(block.Span().subspan(size, size), {n, o, n, o}),
+      opposite(block.Span().last(size), {n, o, o, n});
+  BudgetAllocator budget(alloc, alloc.AvailableBytes());
+  MCSCFWMKFittedInto(context, view, all, occupied, scale, same, cross, opposite,
+                     budget);
+  const auto finite = [](T z) {
+    return std::isfinite(z.real()) && std::isfinite(z.imag());
+  };
+  ASSERT_TRUE(std::ranges::all_of(block.Span(), finite));
+  if (!rkb) {
+    constexpr auto c = o - a, count = o * o * o * n;
+    auto mixed = AllocateSolverBuffer<T>(alloc, 2 * count);
+    std::ranges::fill(mixed.Span(), poison);
+    const NDArray<T, 4> full(mixed.Span().first(count), {o, o, o, n}),
+        trace(mixed.Span().last(count), {o, o, o, n});
+    ASSERT_TRUE(TryMCSCFMixedFittedInto(context, view, occupied, all, scale,
+                                        full, budget));
+    ASSERT_TRUE(TryMCSCFMixedFittedInto(context, view, occupied, all, scale,
+                                        trace, budget, c));
+    ASSERT_TRUE(std::ranges::all_of(mixed.Span(), finite));
+    // Every Coulomb, exchange and active 2-RDM term in the physical Fock.
+    double error = 0.;
+    for (auto j = 0UZ; j < o; ++j) {
+      for (auto k = 0UZ; k < o; ++k) {
+        for (auto i = 0UZ; i < o; ++i) {
+          if (j == k || i == k || (k >= c && (i >= c || j >= c))) {
+            for (auto b = 0UZ; b < n; ++b) {
+              error = std::max(error, std::abs(trace.At({j, k, i, b}) -
+                                               full.At({j, k, i, b})));
+            }
+          }
+        }
+      }
+    }
+    EXPECT_LT(error, 1e-11);
+  } else {
+    // Include a prefix and a gap. Check both layouts against complex Q dots.
+    constexpr auto m = 2 * n, d = 16UZ, length = m * m * d * d;
+    std::array<std::size_t, m> orbitals{};
+    std::iota(orbitals.begin(), orbitals.end(), 0UZ);
+    auto space = all;
+    space.columns = orbitals;
+    const auto aux = view.coulomb->Rank();
+    auto buf = AllocateSolverBuffer<T>(alloc, 3 * length + aux * m * m);
+    std::ranges::fill(buf.Span().first(3 * length), poison);
+    const NDArray<T, 4> pqij(buf.Span().first(length), {m, m, d, d}),
+        piqj(buf.Span().subspan(length, length), {m, d, m, d}),
+        pijq(buf.Span().subspan(2 * length, length), {m, d, d, m});
+    const NDArray<T, 3> factors(buf.Span().subspan(3 * length), {aux, m, m});
+    AO2MOFactorsInto(view, space, space, factors, alloc,
+                     budget.AvailableBytes());
+    std::array<std::size_t, d> occ{};
+    std::iota(occ.begin(), occ.end(), 0UZ);
+    occ.back() = m - 1;
+    MCSCFWMKFittedInto(context, view, space, occ, scale, pqij, piqj, pijq,
+                       budget);
+    ASSERT_TRUE(std::ranges::all_of(buf.Span().first(3 * length), finite));
+    double error = 0.;
+    for (auto p = 0UZ; p < m; ++p) {
+      for (auto i = 0UZ; i < d; ++i) {
+        for (auto q = 0UZ; q < m; ++q) {
+          for (auto j = 0UZ; j < d; ++j) {
+            T direct{}, reverse{};
+            for (auto l = 0UZ; l < aux; ++l) {
+              const auto x = scale * factors.At({l, p, occ[i]});
+              direct += x * factors.At({l, q, occ[j]});
+              reverse += x * factors.At({l, occ[j], q});
+            }
+            error = std::max({error, std::abs(piqj.At({p, i, q, j}) - direct),
+                              std::abs(pijq.At({p, i, j, q}) - reverse)});
+          }
+        }
+      }
+    }
+    EXPECT_LT(error, 1e-11);
+  }
+  std::array<T, n * n> h{};
+  const MCSCFWMKIntegrals<T> panels{{h, {n, n}},
+                                    same.AsConst(),
+                                    cross.AsConst(),
+                                    opposite.AsConst(),
+                                    std::span(rows).first(extent),
+                                    o,
+                                    std::span(columns).first(rkb ? extent : 0)};
+  std::array<double, 2 * n> tags{};
+  std::array<std::uint8_t, 2 * n> allowed{};
+  allowed[occupied.front()] = allowed[occupied.back()] =
+      allowed[electronic.back()] = 1;
+  tags[occupied.front()] = 2.;
+  tags[occupied.back()] = 1.;
+  const SCFOrbitalChart chart({std::span(tags).first(extent), {1, extent}},
+                              alloc, std::span(allowed).first(extent));
+  ASSERT_EQ(chart.Coordinates(), 3UZ);
+  Model model(chart, panels, occupied, alloc, &context);
+  const std::array<T, 3> step{T{.12, -.04}, T{-.03, .08}, T{.01, .11}};
+  const NDArray<const T, 1> x(step, {3});
+  const auto trial = [&](auto& fit, NDArray<const T, 1> angles, bool split) {
+    std::array<T, 24> values{};
+    auto span = std::span<T>(values);
+    const NDArray<T, 2> one(span.first(4), {a, a});
+    const NDArray<T, 4> two(span.subspan(4, 16), {a, a, a, a});
+    const NDArray<T, 1> gradient(span.subspan(20, 3), {3});
+    values.back() = fit.Active(angles, .5, one, two, split);
+    if (split) {
+      context.Sum(span);
+    }
+    fit.Gradient(angles, one.AsConst(), two.AsConst(), gradient);
+    if (split) {
+      context.Sum(gradient.Storage());
+    }
+    return values;
+  };
+  const auto expected = trial(model, x, false);
+  ASSERT_TRUE(model.TryPrepareActivePairs(alloc, mol.MaxMemoryBytes()));
+  const auto bytes = view.coulomb->Rank() * n * n * sizeof(T);
+  EXPECT_FALSE(model.TryPrepareFittedActive(context, view, all, a, scale, alloc,
+                                            bytes - 1));
+  for (bool use : {false, true}) {
+    if (use) {
+      ASSERT_TRUE(model.TryPrepareFittedActive(context, view, all, a, scale,
+                                               alloc, alloc.AvailableBytes()));
+    }
+    const auto actual = trial(model, x, model.CanSplitActive());
+    for (auto i = 0UZ; i < actual.size(); ++i) {
+      EXPECT_LT(std::abs(expected[i] - actual[i]), 1e-10) << i;
+    }
+  }
+
+  // A nearly external occupied column must retain the displacement model.
+  MCSCFWMKModel<false, T, SCFOrbitalChart, true> exact(chart, panels, occupied,
+                                                       alloc, &context);
+  std::array<T, 3> large{};
+  for (auto k = 0UZ; k < large.size(); ++k) {
+    const auto [p, q] = chart.Pairs()[k];
+    if (p == electronic.back() || q == electronic.back()) {
+      large[k] = 1.4;
+      break;
+    }
+  }
+  const NDArray<const T, 1> far(large, {3});
+  const auto fallback = trial(exact, far, false);
+  ASSERT_TRUE(exact.TryPrepareActivePairs(alloc, alloc.AvailableBytes()));
+  const auto packed = trial(exact, far, exact.CanSplitActive());
+  for (auto i = 0UZ; i < packed.size(); ++i) {
+    EXPECT_LT(std::abs(packed[i] - fallback[i]), 1e-10) << i;
+  }
+
+  // The determinant trace uses all four legs for DF and up to two
+  // external legs for mixed panels. Test an active hole as well.
+  const auto aux = view.coulomb->Rank();
+  auto data = AllocateSolverBuffer<T>(alloc, aux * n * n);
+  const NDArray<T, 3> factors(data.Span(), {aux, n, n});
+  AO2MOFactorsInto(view, all, all, factors, alloc, budget.AvailableBytes());
+  const auto energy = [&](const auto& angles, bool fitted, std::size_t filled) {
+    std::array<T, 4 * n * n> id{}, rotation{};
+    const NDArray<T, 2> identity(id, {extent, extent}),
+        u(rotation, {extent, extent});
+    for (auto i = 0UZ; i < extent; ++i) {
+      identity.At({i, i}) = 1.;
+    }
+    chart.RotateInto(identity.AsConst(), NDArray<const T, 1>(angles, {3}), u);
+    std::array<T, n * n> elements{};
+    const NDArray<T, 2> d(elements, {n, n});
+    for (auto i = 0UZ; i < n; ++i) {
+      for (auto j = 0UZ; j < n; ++j) {
+        for (auto p : std::span(occupied).first(filled)) {
+          d.At({i, j}) +=
+              u.At({electronic[i], p}) * std::conj(u.At({electronic[j], p}));
+        }
+      }
+    }
+    T e{.5};
+    for (auto i = 0UZ; i < n; ++i) {
+      for (auto j = 0UZ; j < n; ++j) {
+        for (auto k = 0UZ; k < n; ++k) {
+          for (auto l = 0UZ; l < n; ++l) {
+            if (!fitted && (i >= o) + (j >= o) + (k >= o) + (l >= o) > 2) {
+              continue;
+            }
+            T eri{};
+            for (auto q = 0UZ; q < aux; ++q) {
+              eri += factors.At({q, i, j}) * factors.At({q, k, l});
+            }
+            e += .5 * scale * eri *
+                 (d.At({j, i}) * d.At({l, k}) - d.At({l, i}) * d.At({j, k}));
+          }
+        }
+      }
+    }
+    return std::real(e);
+  };
+  std::array<T, 4> h1{};
+  std::array<T, 16> h2{}, pair{};
+  const NDArray<T, 2> one(h1, {a, a});
+  const NDArray<T, 4> two(h2, {a, a, a, a});
+  const NDArray<const T, 4> d2(pair, {a, a, a, a});
+  for (bool fitted : {false, true}) {
+    if (fitted) {
+      ASSERT_TRUE(exact.TryPrepareFittedActive(context, view, all, a, scale,
+                                               alloc, alloc.AvailableBytes()));
+    }
+    for (auto filled : {o - 1, o}) {
+      const T last = filled == o ? 1. : 0.;
+      const std::array<T, 4> density{1., 0., 0., last};
+      const NDArray<const T, 2> d1(density, {a, a});
+      pair[5] = pair[10] = last;
+      pair[6] = pair[9] = -last;
+      std::array<T, 3> gradient{};
+      const bool split = exact.CanSplitActive();
+      double core = exact.Active(x, .5, one, two, split);
+      exact.Gradient(x, d1, d2, {gradient, {3}});
+      if (split) {
+        context.Sum(std::span(&core, 1));
+        context.Sum(one.Storage());
+        context.Sum(two.Storage());
+        context.Sum(std::span<T>(gradient));
+      }
+      EXPECT_NEAR(
+          MCSCFWMKExpectation(core, one.AsConst(), two.AsConst(), d1, d2),
+          energy(step, fitted, filled), 1e-11);
+      constexpr double dt = 1e-5;
+      for (auto k = 0UZ; k < step.size(); ++k) {
+        for (T z : {T{1.}, T{0., 1.}}) {
+          auto plus = step, minus = step;
+          plus[k] += dt * z;
+          minus[k] -= dt * z;
+          EXPECT_NEAR(
+              std::real(std::conj(z) * gradient[k]),
+              (energy(plus, fitted, filled) - energy(minus, fitted, filled)) /
+                  (2 * dt),
+              1e-8);
+        }
+      }
+    }
+  }
+}
+
+// A single Hermitian factor supplies consistent direct and exchange panels.
+// The inactive determinant is large enough to use the sparse response.
+static void CheckInactiveWMKResponse(Allocator alloc,
+                                     ExecutionContext& context) {
+  using T = std::complex<double>;
+  constexpr auto n = 17UZ, a = 8UZ, size = n * n * n * n;
+  std::array<std::size_t, 2 * n> ids{};
+  std::iota(ids.begin(), ids.end(), 0UZ);
+  auto buffer = AllocateSolverBuffer<T>(alloc, size);
+  const NDArray<T, 4> eri(buffer.Span(), {n, n, n, n});
+  const auto factor = [](auto i, auto j) {
+    return T(as<double>(i + j + 1), as<double>(i) - as<double>(j)) / 64.;
+  };
+  for (auto i = 0UZ; i < n; ++i) {
+    for (auto j = 0UZ; j < n; ++j) {
+      for (auto k = 0UZ; k < n; ++k) {
+        for (auto l = 0UZ; l < n; ++l) {
+          eri.At({i, j, k, l}) = factor(i, j) * factor(k, l);
+        }
+      }
+    }
+  }
+  std::array<T, n * n> h{};
+  const MCSCFWMKIntegrals<T> panels{
+      {h, {n, n}}, eri.AsConst(), eri.AsConst(), eri.AsConst(), ids, n, ids};
+  std::array<double, 2 * n> tags{};
+  std::array<std::uint8_t, 2 * n> allowed{};
+  for (auto i = 0UZ; i < n; ++i) {
+    tags[i] = i < n - a ? 2. : 1.;
+    allowed[i] = 1;
+  }
+  for (const auto extent : {n, 2 * n}) {
+    const SCFOrbitalChart chart({std::span(tags).first(extent), {1, extent}},
+                                alloc, std::span(allowed).first(extent));
+    auto frame = panels;
+    frame.occupied_index = std::span(ids).first(extent);
+    frame.electronic_index = std::span(ids).first(extent == n ? 0 : extent);
+    MCSCFWMKModel<false, T, SCFOrbitalChart> model(
+        chart, frame, std::span(ids).first(n), alloc, &context);
+    constexpr auto m = (n - a) * a;
+    ASSERT_EQ(chart.Coordinates(), m);
+    std::array<T, m> direction{}, expected{}, actual{};
+    const NDArray<T, 1> step(direction, {m});
+    for (auto i = 0UZ; i < m; ++i) {
+      step.At({i}) = std::polar(.01, as<double>(i));
+    }
+    std::array<T, a * a> d{};
+    std::array<T, a * a * a * a> gamma{};
+    const NDArray<T, 2> d1(d, {a, a});
+    const NDArray<T, 4> d2(gamma, {a, a, a, a});
+    for (auto i = 0UZ; i < a; ++i) {
+      for (auto j = 0UZ; j < a; ++j) {
+        d1.At({i, j}) = (i == j ? 1. : 0.) - 1. / a;
+      }
+    }
+    d1.At({0, 1}) += T{0., .12};
+    d1.At({1, 0}) = std::conj(d1.At({0, 1}));
+    d2.At({0, 1, 0, 1}) = d2.At({1, 0, 1, 0}) = .375;
+    d2.At({0, 1, 1, 0}) = d2.At({1, 0, 0, 1}) = -.375;
+    // Exercise the last packed row and an imaginary response on both charts.
+    d2.At({a - 1, 2, 0, 1}) = d2.At({2, a - 1, 1, 0}) = T{0., .25};
+    d2.At({a - 1, 2, 1, 0}) = d2.At({2, a - 1, 0, 1}) = T{0., -.25};
+    ASSERT_TRUE(model.TryPrepareActivePairs(alloc, alloc.AvailableBytes()));
+    const auto apply = [&](auto& out) {
+      model.Freeze(d1.AsConst(), d2.AsConst());
+      model.Hessian(step.AsConst(), d1.AsConst(), d2.AsConst(), {out, {m}},
+                    &context);
+    };
+    for (auto diagonal : {0., .3}) {
+      gamma.front() = diagonal;
+      apply(expected);
+      ASSERT_TRUE(model.TryPrepareMixedGemm(alloc, alloc.AvailableBytes()));
+      apply(actual);
+      for (auto i = 0UZ; i < m; ++i) {
+        EXPECT_LT(std::abs(actual[i] - expected[i]), 1e-11) << i;
+      }
+      ASSERT_TRUE(model.ReleaseMixedGemm());
+    }
+  }
+}
+
 static void CheckFittedDiracPanels(const Mole& mol, ExecutionContext& context) {
   using T = std::complex<double>;
   constexpr DiracOptions dc{};
@@ -2282,12 +2986,27 @@ static void CheckFittedDiracPanels(const Mole& mol, ExecutionContext& context) {
   RkbSCFOrbitals::ElectronicColumnsInto(ref.Energies(), dc.light_speed,
                                         electronic);
   ASSERT_GT(electronic.front(), 0UZ);
+  CheckFittedWMKTrial(mol, ref, electronic, context);
+  {
+    constexpr X2COneBodyOptions x2c{.uncontract = false};
+    const auto h2 = Hamiltonian{OneBody<ElectronSpecies, X2C1e<x2c>>{},
+                                SameSpeciesCoulomb<ElectronSpecies>{},
+                                ClampedNucleiEnergy{}};
+    X2CHF method(mol);
+    method.WithBackend(backend).WithInitialGuess(InitialGuessKind::kCore);
+    const auto spinor =
+        Method<decltype(h2), GhfWaveFunction>::Bind(h2, method).Run(context);
+    ASSERT_TRUE(spinor.Report().converged);
+    std::array<std::size_t, 12> indices{};
+    std::iota(indices.begin(), indices.end(), 0UZ);
+    CheckFittedWMKTrial(mol, spinor, indices, context);
+  }
   const std::array ids{electronic[3], electronic[0], electronic[6],
                        electronic[1], 0UZ};
   const auto occupied = std::span(ids).first<2>();
   // Independently stream the LL/SS quartets, including a negative-energy ket.
-  std::array<T, 24 * 5> coefficients{};
-  std::array<T, 5 * 5 * 5 * 5> values{};
+  std::array<T, 24UZ * 5> coefficients{};
+  std::array<T, 5UZ * 5 * 5 * 5> values{};
   const NDArray<T, 2> c(coefficients, {24, 5});
   const NDArray<T, 4> eri(values, {5, 5, 5, 5});
   for (auto i = 0UZ; i < 24; ++i) {
@@ -2309,7 +3028,7 @@ static void CheckFittedDiracPanels(const Mole& mol, ExecutionContext& context) {
         EXPECT_FALSE(panels.IsElectronic(ids.back()));
         // Compare the compact electronic rows to the full chart polynomial,
         // including virtual shifts, occupied shifts and zero negative rows.
-        std::array<T, 24 * 24> delta{};
+        std::array<T, 24UZ * 24> delta{};
         constexpr std::array offsets{0UZ, 2UZ, 4UZ};
         const std::array rows{ids[1], ids[2], ids[0], ids[3]};
         const NDArray<T, 2> shift(delta, {24, 24});
@@ -2319,7 +3038,7 @@ static void CheckFittedDiracPanels(const Mole& mol, ExecutionContext& context) {
         }
         const MCSCFWMKShift<T> trial{shift.AsConst(), occupied, offsets, rows};
         const auto check = [&]<MCSCFWMKTransform mode>() {
-          std::array<T, 2 * 24 * 2 * 2> actual{}, expected{};
+          std::array<T, 2UZ * 24 * 2 * 2> actual{}, expected{};
           const std::array shape{2UZ, 24UZ, 2UZ, 2UZ};
           MCSCFWMKPolynomialInto<mode>(
               panels, trial, [&](auto p) { return panels.ERI(p); },
@@ -2382,6 +3101,12 @@ static void CheckFittedDiracPanels(const Mole& mol, ExecutionContext& context) {
           return y;
         };
         const auto alternating = response(T{}), general = response(T{.2});
+        const auto trial_step = step;
+        step = {T{1}, T{}, T{}, T{}};
+        const auto real_column = response(T{});
+        step = {T{}, T{}, T{0, -1}, T{}};
+        const auto imaginary_column = response(T{});
+        step = trial_step;
         ASSERT_TRUE(model.TryPrepareActivePairs(alloc, mol.MaxMemoryBytes()));
         EXPECT_EQ(model.CanSplitActive(), context.Size() > 1);
         // Four permitted rotations, 24 possible electronic/occupied entries.
@@ -2389,9 +3114,17 @@ static void CheckFittedDiracPanels(const Mole& mol, ExecutionContext& context) {
         EXPECT_FALSE(model.TryPrepareMixedGemm(alloc, 1));
         ASSERT_TRUE(model.TryPrepareMixedGemm(alloc, 1024));
         const auto compact = response(T{}), full = response(T{.2});
+        step = {T{1}, T{}, T{}, T{}};
+        const auto real_compact = response(T{});
+        step = {T{}, T{}, T{0, -1}, T{}};
+        const auto imaginary_compact = response(T{});
+        step = trial_step;
         for (auto i = 0UZ; i < action.size(); ++i) {
           EXPECT_LT(std::abs(compact[i] - alternating[i]), 1e-11);
           EXPECT_LT(std::abs(full[i] - general[i]), 1e-11);
+          EXPECT_LT(std::abs(real_compact[i] - real_column[i]), 1e-11);
+          EXPECT_LT(std::abs(imaginary_compact[i] - imaginary_column[i]),
+                    1e-11);
         }
         evaluate(context.Size() > 1);
         for (auto i = 0UZ; i < 4; ++i) {
@@ -2443,6 +3176,7 @@ static void CheckDiracSinglesFock(ExecutionContext& context) {
                        .MaxMemory(128)
                        .Build();
   CheckFittedDiracPanels(mol, context);
+  CheckInactiveWMKResponse(mol.GetAllocator(), context);
   constexpr DiracOptions physical{.interaction = DiracInteraction::kBreit};
   const auto h = MakeDiracElectronicHamiltonian<physical>();
   DHF<physical> dhf(mol);
@@ -2512,8 +3246,8 @@ static void CheckWMKDistributedHessian(ExecutionContext& context) {
     }
     return MCSCFWMKPoint{energy, 0.};
   };
-  const auto ranks = std::size_t(context.Size());
-  const auto rank = std::size_t(context.Rank());
+  const auto ranks = as<std::size_t>(context.Size());
+  const auto rank = as<std::size_t>(context.Rank());
   const auto owned = (n + ranks - rank - 1) / ranks;
   std::array<double, n> refit_diagonal{};
   for (auto pass = 0UZ; pass < 3; ++pass) {
@@ -2618,22 +3352,16 @@ static void CheckPackedSpatialPairExchange(const Mole& molecule,
                                            ExecutionContext& context) {
   const auto frame = MakeAOFrame(molecule.View(), AoRepresentation::kSpherical);
   ASSERT_EQ(frame.dimension, 2UZ);
-  constexpr std::array coefficients{.7, -.4, .2, .9};
-  const NDArray<const double, 2> c(coefficients, {2, 2});
-  constexpr std::array columns{1UZ, 0UZ};
+  constexpr std::array coefficients{.7, -.4, .6, .2, .9, -.5};
+  const NDArray<const double, 2> c(coefficients, {2, 3});
+  constexpr std::array columns{1UZ, 0UZ, 2UZ};
+  constexpr std::array selected{2UZ, 1UZ};
   const AO2MODataVersion version{frame.identity, 1};
-  const AO2MOSelection<double> all{frame, version, c, columns},
-      occupied{frame, version, c, std::span(columns).first(1)};
+  const AO2MOSelection<double> all{frame, version, c, columns};
   constexpr std::array payload{.3, .1, -.2, .1, .8, .4, -.2, .4, .9};
   constexpr std::array<std::array<std::size_t, 2>, 2> pair{{{0, 1}, {1, 2}}};
   constexpr double kScale = .7;
-  std::array<double, 4> same_values{}, cross_values{};
-  const NDArray<double, 4> same(same_values, {2, 2, 1, 1}),
-      cross(cross_values, {2, 1, 2, 1});
   BudgetAllocator budget(molecule.GetAllocator(), context.MemoryLimit());
-  ASSERT_TRUE(TryMCSCFSpatialPackedCoulombInto(
-      molecule, GtoBackend::kMd, kScale, all, all, occupied, same, cross,
-      budget, context, payload));
   const auto reference = [&](std::size_t p, std::size_t q, std::size_t r,
                              std::size_t s) {
     double value = 0.;
@@ -2649,14 +3377,34 @@ static void CheckPackedSpatialPairExchange(const Mole& molecule,
     }
     return kScale * value;
   };
-  for (auto p = 0UZ; p < columns.size(); ++p) {
-    for (auto q = 0UZ; q < columns.size(); ++q) {
-      EXPECT_NEAR(same.At({p, q, 0, 0}),
-                  reference(columns[p], columns[q], columns[0], columns[0]),
-                  1e-13);
-      EXPECT_NEAR(cross.At({p, 0, q, 0}),
-                  reference(columns[p], columns[0], columns[q], columns[0]),
-                  1e-13);
+  // Empty owners and non-contiguous occupied rows on different ranks.
+  for (auto o : {1UZ, 2UZ}) {
+    const AO2MOSelection<double> occupied{frame, version, c,
+                                          std::span(selected).first(o)};
+    std::array<double, 36> same_values{}, cross_values{};
+    same_values.fill(-7.);
+    cross_values.fill(3.);
+    const NDArray<double, 4> same(same_values, {3, 3, o, o}),
+        cross(cross_values, {3, o, 3, o});
+    ASSERT_TRUE(TryMCSCFSpatialPackedCoulombInto(
+        molecule, GtoBackend::kMd, kScale, all, all, occupied, same, cross,
+        budget, context, payload, true));
+    EXPECT_EQ(budget.Stats().live_bytes, 0UZ);
+    for (auto p = 0UZ; p < columns.size(); ++p) {
+      for (auto q = 0UZ; q < columns.size(); ++q) {
+        for (auto i = 0UZ; i < o; ++i) {
+          for (auto j = 0UZ; j < o; ++j) {
+            EXPECT_NEAR(
+                same.At({p, q, i, j}),
+                reference(columns[p], columns[q], selected[i], selected[j]),
+                1e-13);
+            EXPECT_NEAR(
+                cross.At({p, i, q, j}),
+                reference(columns[p], selected[i], columns[q], selected[j]),
+                1e-13);
+          }
+        }
+      }
     }
   }
 }
@@ -2670,6 +3418,10 @@ TEST(CASCI, References) {
   ExecutionContext context(runtime);
   CheckWMKDistributedHessian(context);
   CheckNonrelativisticReferences(context);
+  if (context.Size() == 1) {
+    CheckBinSimNitrogen(context);
+  }
+  CheckOpenShellLowestRoot(context);
   CheckScalarX2CReferences(context);
   CheckSpinorX2CReference(context);
   CheckPackedSpinorMixedFrame(context);
@@ -2687,6 +3439,49 @@ TEST(CASCI, References) {
   CheckMCSCFRootCrossing(molecule, context);
   context.Close();
   runtime.Shutdown();
+}
+
+TEST(MCSCF, MacroWorkspace) {
+  using Plan = MCSCFMacroPlan<double>;
+  constexpr auto scalar =
+      MCSCFLevels<NoSymmetry, true>(States(Root(0, 0, 1)), 3);
+  constexpr auto spinor = MCSCFLevels<NoSymmetry, false>(States(Root(0, 0)), 8);
+  static_assert(Plan::Determinants(5, 3, scalar)[0] == 50);
+  static_assert(Plan::Determinants(10, 8, spinor)[0] == 45);
+  EXPECT_THROW((void)Plan::Determinants(5, 4, scalar), ArrayError);
+  constexpr auto wmk =
+      Plan::Prepare({8, 4, 2, 3, 3}, MCSCFAlgorithm::kWMK, true);
+  static_assert(Plan::Prepare({8, 4, 2, 3, 3}, WMK{}, true).peak == wmk.peak);
+  static_assert(wmk.Memory({50}).peak == wmk.peak + 100 * sizeof(double));
+  static_assert(wmk.values.elements == 2 * 64 + 6 * 3 && wmk.indices == 8 + 3);
+  static_assert(wmk.bytes == sizeof(double) * (2 * 64 + 6 * 3) +
+                                 11 * sizeof(std::size_t) +
+                                 3 * (sizeof(MCSCFSingles) + sizeof(int)));
+  constexpr auto reduced = MCSCFMacroPlan<std::complex<double>>::Prepare(
+      {8, 4, 2, 3, 7, 2}, MCSCFAlgorithm::kSuperCI, false);
+  static_assert(reduced.qn.has_value() &&
+                reduced.values.elements == 9 * 64 + 6 * 3 + 7);
+  constexpr auto diis =
+      Plan::Prepare({8, 4, 2, 3, 3}, MCSCFAlgorithm::kSuperCIPT, false);
+  static_assert(!diis.model.elements && !diis.fock && !reduced.model.elements);
+  static_assert(wmk.fock == 32 && !wmk.model.elements &&
+                wmk.restart.elements > 0);
+  static_assert(
+      Plan::Prepare({8, 4, 3, 3, 3}, MCSCFAlgorithm::kWMK, false).fock == 0);
+  static_assert(diis.diis.has_value() &&
+                diis.values.elements == 5 * 64 + 6 * 3);
+  static_assert(Plan::Prepare({1, 1, 1, 0, 0}, MCSCFAlgorithm::kSuperCI, false)
+                    .values.elements == 2);
+  for (auto method : {MCSCFAlgorithm::kSuperCI, MCSCFAlgorithm::kSuperCIPT,
+                      MCSCFAlgorithm::kWMK}) {
+    const auto bound = Plan::Prepare({8, 4, 2, 3, 3}, method, true, {}).peak;
+    EXPECT_NO_THROW(Plan::Prepare({8, 4, 2, 3, 3}, method, true, {}, bound));
+    EXPECT_THROW(Plan::Prepare({8, 4, 2, 3, 3}, method, true, {}, bound - 1),
+                 ArrayError);
+  }
+  EXPECT_THROW(
+      Plan::Prepare({kMaxAllocation, 1, 1, 0, 0}, MCSCFAlgorithm::kWMK, false),
+      ArrayError);
 }
 
 TEST(MCSCF, PhysicalMemberWeights) {
@@ -2837,6 +3632,11 @@ TEST(MCSCF, RealActiveERIKeepsChemistsSymmetry) {
   const auto within_tolerance = values;
   MCSCFProjectRealERI(g);
   EXPECT_EQ(values, within_tolerance);
+  g.At({0, 1, 0, 1}) = g.At({1, 0, 1, 0}) = .25;
+  MCSCFProjectRealERI(g, true);
+  EXPECT_EQ(g.At({1, 0, 1, 1}), g.At({0, 1, 1, 1}));
+  EXPECT_EQ(g.At({0, 1, 0, 1}), .25);
+  EXPECT_EQ(g.At({1, 0, 0, 1}), 0.);
   g.At({1, 0, 1, 1}) += 1e-8;
   EXPECT_THROW(MCSCFProjectRealERI(g), ArrayError);
 }
@@ -2890,10 +3690,21 @@ TEST(MCSCF, SuperCIMetricNullSpace) {
   const std::array b{3., 0., 0., 100.};
   const std::array g{.1, 1e-6};
   std::array<double, 2> result{};
-  const auto report = MCSCFSuperCIStepInto(
-      NDArray<const double, 2>(s, {2, 2}), NDArray<const double, 2>(b, {2, 2}),
-      NDArray<const double, 1>(g, {2}), NDArray<double, 1>(result, {2}),
-      SystemAllocator(), 65536, 0.2);
+  constexpr auto bytes = MCSCFSuperCIWorkspace<double>(2).Bytes();
+  BudgetAllocator budget(SystemAllocator(), bytes);
+  const auto solve = [&](auto limit) {
+    return MCSCFSuperCIStepInto(
+        NDArray<const double, 2>(s, {2, 2}),
+        NDArray<const double, 2>(b, {2, 2}), NDArray<const double, 1>(g, {2}),
+        NDArray<double, 1>(result, {2}), budget.GetAllocator(), limit, 0.2);
+  };
+  result[0] = -.25;
+  EXPECT_THROW(solve(bytes - 1), ArrayError);
+  EXPECT_EQ(result[0], -.25);
+  EXPECT_EQ(budget.Stats().allocations, 0UZ);
+  const auto report = solve(bytes);
+  EXPECT_EQ(budget.Stats().allocations, 1UZ);
+  EXPECT_EQ(budget.Stats().peak_bytes, bytes);
   const double root = (.0 + 1.5 - std::sqrt(2.25 + .02)) / 2.;
   EXPECT_EQ(report.metric_rank, 1UZ);
   EXPECT_NEAR(report.model_energy_change, root, 1e-15);
@@ -3002,6 +3813,39 @@ TEST(MCSCF, SuperCIPTDyallBlocksMatchComplexDeterminants) {
   }
 }
 
+TEST(MCSCF, WMKFullValenceCarbonDimerFindsLowestSinglet) {
+  Runtime runtime;
+  ExecutionContext context(runtime);
+  constexpr auto spec = Mole::Create()
+                            .Atom("C", 0, 0, -.62125)
+                            .Atom("C", 0, 0, .62125)
+                            .Angstrom()
+                            .Basis("cc-pvdz")
+                            .MaxMemory(1800)
+                            .Prepare();
+  const auto mol = spec.Build();
+  auto hf = RHF(mol);
+  const auto ref = hf.Run(context);
+  ASSERT_TRUE(ref.Report().converged);
+  const auto active =
+      AVAS(hf, ref, {"C 2s", "C 2p"}, {.threshold = .3, .ncore = 2});
+  ASSERT_EQ(active.Selection().active_electrons, 8U);
+  ASSERT_EQ(active.Selection().active_orbitals, 8U);
+  CASSCF mc(hf, active);
+  MCSCFOptions options;
+  options.progress = [](std::size_t macro, double energy, double, double) {
+    if (!macro) {
+      // Full determinant diagonalization in the initial AVAS frame. The
+      // lowest diagonal CSF belongs to a different invariant subspace.
+      EXPECT_NEAR(energy, -75.615472839182, 1e-9);
+    }
+  };
+  const auto& result = mc.Run(context, WMK{}, options);
+  ASSERT_TRUE(result.Converged());
+  EXPECT_NEAR(result.energy, -75.623144271177, 1e-9);
+  EXPECT_LE(result.roots[0].residual, 1e-10);
+}
+
 TEST(MCSCF, WMKRitzKeepsAcceptedSeedUnderRejectionAndMemoryPressure) {
   Runtime runtime;
   ExecutionContext context(runtime);
@@ -3037,6 +3881,17 @@ TEST(MCSCF, WMKRitzKeepsAcceptedSeedUnderRejectionAndMemoryPressure) {
   bank.Stage(b, 3, resource, 0, context);
   bank.Finish(true);
   verify(second);
+  MCSCFCSFExpansion expansion;
+  expansion.count = 2;
+  constexpr auto limit = 2UZ * 64 * sizeof(MCSCFCSFExpansion::Term);
+  expansion.Prepare(resource, limit, context);
+  EXPECT_EQ(expansion.terms.Size(), 0U);
+  bank = {};
+  expansion.Prepare(resource, limit - 1, context);
+  EXPECT_EQ(expansion.terms.Size(), 0U);
+  expansion.Prepare(resource, limit, context);
+  EXPECT_EQ(expansion.terms.Size(), 2U);
+  EXPECT_FALSE(expansion.ready);
 }
 
 TEST(MCSCF, SmallSpinorCIChecksDenseRootsAndWorkspace) {
@@ -3061,7 +3916,7 @@ TEST(MCSCF, SmallSpinorCIChecksDenseRootsAndWorkspace) {
   h.At({2, 2}) = -.7;
   h.At({3, 3}) = -.4;
   for (auto i = 4UZ; i < n; ++i) {
-    h.At({i, i}) = .3 * double(i);
+    h.At({i, i}) = .3 * as<double>(i);
   }
   const AO2MODataVersion version{BasisDigest{1}, 1};
   const auto molecule = mol.View();
@@ -3213,23 +4068,53 @@ TEST(MCSCF, WMKRoundoffRequiresGradientImprovement) {
   EXPECT_NEAR(storage[0], 1e-7, 1e-9);
 }
 
+TEST(MCSCF, WMKRejectedCurvatureReusesProjectedHessian) {
+  std::array<double, 2> x{};
+  const NDArraySpace<double> space(2);
+  Runtime runtime;
+  ExecutionContext context(runtime);
+  const auto evaluate = [](auto v, auto gradient) {
+    // The negative-curvature axis has a small linear term and a steep
+    // quartic wall. Simply scaling the first AH vector misses the minimum.
+    const auto a = v.At({0}), b = v.At({1});
+    gradient.At({0}) = 1e-5 - a + 4800 * a * a * a;
+    gradient.At({1}) = .1 + 4 * b;
+    return std::optional(MCSCFWMKPoint{
+        1e-5 * a - .5 * a * a + 1200 * a * a * a * a + .1 * b + 2 * b * b, 0.});
+  };
+  const auto hessian = [](auto v, auto image) {
+    image.At({0}) = -v.At({0});
+    image.At({1}) = 4 * v.At({1});
+  };
+  const auto fit = MCSCFWMKMicroInto<true>(
+      space, evaluate, hessian, [](bool) {}, NDArray<double, 1>(x, {2}), 1.2,
+      1e-12, 1, SystemAllocator(), kMaxAllocation, context, false, true);
+  EXPECT_EQ(fit.microsteps, 1UZ);
+  EXPECT_GT(fit.solves, 2UZ);
+  EXPECT_EQ(fit.actions, 2UZ);
+  EXPECT_LT(x[1], -.01);
+  EXPECT_GT(fit.reduction, 1e-4);
+}
+
 TEST(MCSCF, WMKRefreshesLastCurvaturePair) {
   constexpr auto n = 8UZ;
   const NDArraySpace<double> space(n);
   Runtime runtime;
   ExecutionContext context(runtime);
-  const auto evaluate = [](auto x, auto gradient) {
-    double energy = 0.;
-    for (auto i = 0UZ; i < n; ++i) {
-      const auto weight = as<double>(i + 1);
-      const auto delta = x.At({i}) - .06 * weight;
-      gradient.At({i}) = weight * delta;
-      energy += .5 * weight * delta * delta;
-    }
-    return std::optional(MCSCFWMKPoint{energy, 0.});
-  };
-  const auto hessian = [](auto x, auto image) { CopyInto(x, image, 10.); };
-  const auto fit = [&](bool refresh_last, bool rebuild = false) {
+  const auto fit = [&](bool refresh_last, bool rebuild = false,
+                       bool near = false) {
+    const auto scale = near ? .001 : 1.;
+    const auto evaluate = [scale](auto x, auto gradient) {
+      double energy = 0.;
+      for (auto i = 0UZ; i < n; ++i) {
+        const auto weight = as<double>(i + 1);
+        const auto delta = x.At({i}) - scale * .06 * weight;
+        gradient.At({i}) = weight * delta;
+        energy += .5 * weight * delta * delta;
+      }
+      return std::optional(MCSCFWMKPoint{energy, 0.});
+    };
+    const auto hessian = [](auto x, auto image) { CopyInto(x, image, 10.); };
     std::array<double, n> values{};
     auto refreshes = 0UZ;
     const auto refresh = [&](auto, double) {
@@ -3240,8 +4125,9 @@ TEST(MCSCF, WMKRefreshesLastCurvaturePair) {
         space, evaluate, hessian, [](bool) {}, NDArray<double, 1>(values, {n}),
         1.4, 1e-15, 12, SystemAllocator(), kMaxAllocation, context, false, true,
         std::numeric_limits<double>::infinity(), refresh, {}, false, 0.,
-        nullptr, EighDriver::kQr, refresh_last);
-    EXPECT_GT(report.reduction, 1.);
+        nullptr, EighDriver::kQr, refresh_last, false, kMCSCFWMKSubspace, .8,
+        near);
+    EXPECT_GT(report.reduction, scale * scale);
     EXPECT_EQ(refreshes, rebuild ? 1UZ : 0UZ);
     EXPECT_EQ(report.actions, rebuild ? 2 * n : n);
     return report.updates;
@@ -3249,11 +4135,16 @@ TEST(MCSCF, WMKRefreshesLastCurvaturePair) {
   EXPECT_EQ(fit(false), 6UZ);
   EXPECT_GT(fit(true), 6UZ);
   EXPECT_GT(fit(false, true), 0UZ);
+  EXPECT_GT(fit(false, false, true), 6UZ);
 }
 
 TEST(MCSCF, WMKCompleteFitRetainsQRUnderMemoryPressure) {
   constexpr auto n = 32UZ;
-  const NDArraySpace<double> space(n);
+  constexpr NDArraySpace<double> space(n);
+  constexpr auto minimum =
+      MCSCFWMKMicroPlan<NDArraySpace<double>>::Prepare(space, 1, false, true);
+  static_assert(minimum.images == n * n && minimum.vectors == 7 * n &&
+                !minimum.diagonal);
   const auto qr = CoiterativeAHWorkspace(space, n);
   const auto divide = CoiterativeAHWorkspace(space, n, kMaxAllocation, true,
                                              EighDriver::kDivideConquer);
@@ -3264,7 +4155,7 @@ TEST(MCSCF, WMKCompleteFitRetainsQRUnderMemoryPressure) {
   const auto evaluate = [](auto x, auto g) -> std::optional<MCSCFWMKPoint> {
     double energy = 0.;
     for (auto i = 0UZ; i < n; ++i) {
-      const auto delta = x.At({i}) - .001 * double(i + 1);
+      const auto delta = x.At({i}) - .001 * as<double>(i + 1);
       g.At({i}) = delta;
       energy += .5 * delta * delta;
     }
@@ -3283,6 +4174,11 @@ TEST(MCSCF, WMKCompleteFitRetainsQRUnderMemoryPressure) {
     return result;
   };
   const auto expected = fit(EighDriver::kQr, auxiliary + qr.Bytes());
+  EXPECT_THROW((void)fit(EighDriver::kQr, minimum.Bytes() - 1), ArrayError);
+  const auto small = fit(EighDriver::kQr, minimum.Bytes());
+  for (auto i = 0UZ; i < n; ++i) {
+    EXPECT_NEAR(small[i], expected[i], 5e-15);
+  }
   EXPECT_EQ(fit(EighDriver::kDivideConquer, auxiliary + qr.Bytes()), expected);
   const auto full = fit(EighDriver::kDivideConquer, auxiliary + divide.Bytes());
   for (auto i = 0UZ; i < n; ++i) {
@@ -3307,12 +4203,12 @@ static void CheckWMKMixedRows() {
     }
   };
   for (auto i = 0UZ; i < same.size(); ++i) {
-    same[i] = value(double(i + 1));
-    cross[i] = value(.31 * double(i + 1));
-    opposite[i] = value(.27 * double(i + 1));
+    same[i] = value(as<double>(i + 1));
+    cross[i] = value(.31 * as<double>(i + 1));
+    opposite[i] = value(.27 * as<double>(i + 1));
   }
   for (auto i = 0UZ; i < delta.size(); ++i) {
-    delta[i] = value(.17 * double(i + 1));
+    delta[i] = value(.17 * as<double>(i + 1));
   }
   const auto eri = [&](const std::array<std::size_t, 4>& p) {
     const auto pair = [](auto i, auto j) {
@@ -3393,12 +4289,19 @@ static void CheckWMKMixedRows() {
     frame.one = NDArray<const T, 2>(one, {n, n});
     const auto allocator = SystemAllocator();
     const SCFOrbitalChart chart({occupations, {1, n}}, allocator);
-    MCSCFWMKModel<true, T, SCFOrbitalChart> model(chart, frame, occupied,
-                                                  allocator);
+    using Model = MCSCFWMKModel<true, T, SCFOrbitalChart>;
+    const auto bytes = Model::Workspace(chart, n, o, n).Bytes();
+    BudgetAllocator tight(allocator, bytes - 1);
+    EXPECT_THROW((void)Model(chart, frame, occupied, tight.GetAllocator()),
+                 ArrayError);
+    EXPECT_EQ(tight.Stats().allocations, 0UZ);
+    BudgetAllocator exact(allocator, bytes);
+    Model model(chart, frame, occupied, exact.GetAllocator());
+    EXPECT_EQ(exact.Stats().live_bytes, bytes);
     std::array<T, n*(n - 1) / 2> point{};
     const auto size = chart.Coordinates();
     for (auto i = 0UZ; i < size; ++i) {
-      point[i] = std::sin(.4 * double(i + 1)) / 10;
+      point[i] = std::sin(.4 * as<double>(i + 1)) / 10;
     }
     const NDArray<const T, 1> x(std::span(point).first(size), {size});
     std::array<T, o * o> h{};
@@ -3480,7 +4383,7 @@ TEST(MCSCF, RealWMKOriginDiagonalMatchesFullAction) {
   std::array<double, a * a * a * a> d2{};
   const auto fill = [](auto& data, double phase) {
     for (auto i = 0UZ; i < data.size(); ++i) {
-      data[i] = std::sin(phase * double(i + 1));
+      data[i] = std::sin(phase * as<double>(i + 1));
     }
   };
   fill(one, .13);
@@ -3538,9 +4441,9 @@ TEST(MCSCF, WMKTwoLegIntegralExpansion) {
   constexpr std::array occupied{2UZ, 0UZ};
   const auto source = [](const std::array<std::size_t, 4>& p) {
     const auto [a, b, c, d] = p;
-    const auto magnitude = 1. / (1. + (a + b + 1) * (c + d + 1));
-    const auto angle =
-        .21 * (double(b) - double(a)) + .21 * (double(d) - double(c));
+    const auto magnitude = 1. / (1. + as<double>((a + b + 1) * (c + d + 1)));
+    const auto angle = .21 * (as<double>(b) - as<double>(a)) +
+                       .21 * (as<double>(d) - as<double>(c));
     return std::polar(magnitude, angle);
   };
   const auto defect = [&](double t) {
@@ -3550,7 +4453,7 @@ TEST(MCSCF, WMKTwoLegIntegralExpansion) {
       u.At({i, i}) = 1.;
     }
     for (auto [p, q] : {std::array{0UZ, 1UZ}, {1UZ, 2UZ}, {2UZ, 3UZ}}) {
-      const auto phase = std::polar(std::sin(t), .7 * double(p + 1));
+      const auto phase = std::polar(std::sin(t), .7 * as<double>(p + 1));
       for (auto i = 0UZ; i < n; ++i) {
         const auto a = u.At({i, p}), b = u.At({i, q});
         u.At({i, p}) = std::cos(t) * a + phase * b;
@@ -3598,8 +4501,8 @@ TEST(MCSCF, WMKTwoLegIntegralExpansion) {
 
   std::array<T, n * n> delta{}, direction{}, trial{};
   for (auto i = 0UZ; i < n * n; ++i) {
-    delta[i] = std::polar(.03, .31 * i);
-    direction[i] = std::polar(.11, -.17 * i);
+    delta[i] = std::polar(.03, .31 * as<double>(i));
+    direction[i] = std::polar(.11, -.17 * as<double>(i));
   }
   constexpr auto size = o * o * o * o;
   std::array<T, size> gradient{}, lower{}, upper{};
@@ -3639,7 +4542,8 @@ TEST(MCSCF, WMKDressedCIChangesRelaxedGradient) {
   };
   for (auto p = 0UZ; p < n; ++p) {
     for (auto q = 0UZ; q < n; ++q) {
-      one.At({p, q}) = p == q ? T(-1.4 + .37 * p) : 1.8 * charge(p, q);
+      one.At({p, q}) =
+          p == q ? T(-1.4 + .37 * as<double>(p)) : 1.8 * charge(p, q);
       for (auto r = 0UZ; r < o; ++r) {
         for (auto s = 0UZ; s < o; ++s) {
           same_pair.At({p, q, r, s}) =
@@ -3941,8 +4845,9 @@ TEST(MCSCF, ComplexExteriorOverlapMatchesDeterminantMinors) {
   const NDArray<T, 2> factors(factors_values, {n, n});
   for (auto i = 0UZ; i < n; ++i) {
     for (auto j = 0UZ; j < n; ++j) {
-      cross.At({i, j}) = T(i == j ? .65 : 0.) +
-                         std::polar(.13 / (1 + i + j), .27 * (1 + i * j));
+      cross.At({i, j}) =
+          T(i == j ? .65 : 0.) + std::polar(.13 / as<double>((1 + i + j)),
+                                            .27 * as<double>((1 + i * j)));
     }
     std::swap(cross.At({i, 0}), cross.At({i, 1}));
     std::swap(cross.At({i, 2}), cross.At({i, 5}));
@@ -3954,7 +4859,7 @@ TEST(MCSCF, ComplexExteriorOverlapMatchesDeterminantMinors) {
   std::array<CIDeterminantSpace::Word, 1> bits{};
   const NDArray<T, 2> matrix(overlaps, {d, d});
   for (auto i = 0UZ; i < d; ++i) {
-    inputs[i] = std::polar(.33, .73 * i);
+    inputs[i] = std::polar(.33, .73 * as<double>(i));
   }
   MCSCFDeterminantOverlapsInto(active, closed, cross.AsConst(), matrix,
                                NDArray<T, 2>(minor_values, {5, 5}), rows,
@@ -3975,6 +4880,23 @@ TEST(MCSCF, ComplexExteriorOverlapMatchesDeterminantMinors) {
   }
   CopyInto(cross.AsConst(), factors, T(.1));
   EXPECT_FALSE(MCSCFFactorClosedOverlapInto(factors, closed));
+  std::array<T, d * d> identity{};
+  for (auto i = 0UZ; i < d; ++i) {
+    identity[i * d + i] = 1.;
+  }
+  const NDArray<const T, 2> unit(identity, {d, d});
+  ASSERT_TRUE(MCSCFExteriorOverlapInto(active, closed, cross.Adjoint(), unit,
+                                       active_matrix, factors, pivots, bits));
+  for (auto i = 0UZ; i < overlaps.size(); ++i) {
+    EXPECT_NEAR(std::abs(overlaps[i] - active_overlaps[i]), 0., 2e-14);
+  }
+  const auto lifted = active_overlaps;
+  auto weak = cross_values;
+  weak[0] = weak[n] = .01;
+  EXPECT_FALSE(MCSCFExteriorOverlapInto(active, closed,
+                                        NDArray<const T, 2>(weak, {n, n}), unit,
+                                        active_matrix, factors, pivots, bits));
+  EXPECT_EQ(lifted, active_overlaps);
   const NDArray<T, 1> actual(outputs, {d});
   const NDArray<const T, 1> state(inputs, {d});
   ASSERT_TRUE(MCSCFExteriorOverlapInto(active, closed, cross.AsConst(), state,
@@ -4094,10 +5016,12 @@ TEST(MCSCF, ComplexFrozenCoreOrbitalDerivative) {
   };
   for (auto p = 0UZ; p < n; ++p) {
     for (auto q = 0UZ; q < n; ++q) {
-      h.At({p, q}) = std::polar(1. / (1. + p + q), phase(p, q));
+      h.At({p, q}) =
+          std::polar(1. / (1. + as<double>(p) + as<double>(q)), phase(p, q));
       for (auto r = 0UZ; r < n; ++r) {
         for (auto s = 0UZ; s < n; ++s) {
-          const double amplitude = .17 / (1. + (p + q + 1) * (r + s + 1));
+          const double amplitude =
+              .17 / (1. + as<double>((p + q + 1) * (r + s + 1)));
           g.At({p, q, r, s}) = std::polar(amplitude, phase(p, q) + phase(r, s));
         }
       }
@@ -4167,6 +5091,25 @@ TEST(MCSCF, ComplexFrozenCoreOrbitalDerivative) {
       density_backing.SliceAxis(2, reverse).Conjugate(), f);
   for (auto i = 0UZ; i < f_values.size(); ++i) {
     EXPECT_NEAR(std::abs(f_values[i] - reference_fock[i]), 0., 1e-14);
+  }
+  {
+    // Broadcast one physical ket across a threaded panel with a short tail.
+    constexpr auto columns = 1025UZ;
+    Runtime runtime;
+    ExecutionContext team(
+        runtime, {.max_threads = 2, .mode = ExecutionMode::kOuterParallel});
+    auto store = AllocateSolverBuffer<T>(owner, columns * o);
+    const NDArray<T, 2> rows(store.Span(), {columns, o},
+                             ArrayOrder::kColumnMajor);
+    MCSCFGeneralizedFockInto<false, T>(
+        {h_data, {o, columns}, {n, 0}},
+        {g_data, {o, columns, o, o}, {n * n * n, 0, n, 1}}, d1.AsConst(),
+        d2.AsConst(), rows, {}, false, &team);
+    for (auto b = 0UZ; b < columns; ++b) {
+      for (auto q = 0UZ; q < o; ++q) {
+        ASSERT_NEAR(std::abs(rows.At({b, q}) - direct.At({0, q})), 0., 1e-14);
+      }
+    }
   }
 
   constexpr std::array pairs{SCFOrbitalChart::Pair{0UZ, 2UZ},

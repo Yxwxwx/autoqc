@@ -21,6 +21,7 @@
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
 #include "utils/cast.hpp"
+#include "utils/combinatorics.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/symmetry.hpp"
@@ -117,53 +118,13 @@ struct WickExecutionProfile {
   std::uint64_t skipped_sym_blocks = 0;
 };
 
-// Bounds below keep each intermediate product representable on 32- and
-// 64-bit targets. Larger indices use the checked general implementation.
 constexpr std::size_t WickFastBinomial(std::size_t n, std::size_t k) {
-  static constexpr auto kLut = [] {
-    constexpr std::size_t kMaxN = 260;
-    std::array<std::array<std::size_t, 3>, kMaxN> t{};
-    for (std::size_t m = 0; m < kMaxN; ++m) {
-      t[m][0] = m >= 2 ? (m * (m - 1)) / 2 : 0;
-      t[m][1] = m >= 3 ? (m * (m - 1) * (m - 2)) / 6 : 0;
-      t[m][2] = m >= 4 ? (m * (m - 1) * (m - 2) * (m - 3)) / 24 : 0;
-    }
-    return t;
-  }();
-  if (k == 0) {
-    return 1;
-  }
-  if (n < k) {
-    return 0;
-  }
-  if (k == 1) {
-    return n;
-  }
-  if (k <= 4 && n < kLut.size()) {
-    return kLut[n][k - 2];
-  }
-  constexpr bool kWide = std::numeric_limits<std::size_t>::digits >= 64;
-  if (k == 2 && n <= (kWide ? 4294967296ULL : 65536ULL)) {
-    return (n * (n - 1)) / 2;
-  }
-  if (k == 3 && n <= (kWide ? 2000000UZ : 1625UZ)) {
-    return (n * (n - 1) * (n - 2)) / 6;
-  }
-  if (k == 4 && n <= (kWide ? 10000UZ : 256UZ)) {
-    return (n * (n - 1) * (n - 2) * (n - 3)) / 24;
-  }
-  return WickCombinationCount(n, k);
+  return CombinationCount(n, k);
 }
 
 constexpr std::size_t WickMultisetCombinationCount(std::size_t n,
                                                    std::size_t k) {
-  if (k == 0) {
-    return 1;
-  }
-  if (n == 0) {
-    return 0;
-  }
-  return WickCombinationCount(ArraySizeAdd(n, k - 1), k);
+  return MultisetCombinationCount(n, k);
 }
 
 // Lexicographic rank of strictly increasing tuple 0 <= t[0] < ... < t[w-1] < n.
@@ -827,24 +788,8 @@ class WickContractionInput {
               const auto c2_raw = tr ? (q2 * n + p2) : (p2 * n + q2);
               auto* out012 = out01 + q2 * n;
               for (std::size_t q3 = 0; q3 < n; ++q3) {
-                auto a = a0, b = b0;
-                auto c = c2_raw;
-                auto d = tr ? (q3 * n + p3) : (p3 * n + q3);
-                if (c > d) {
-                  std::swap(c, d);
-                }
-                if (a > c) {
-                  std::swap(a, c);
-                }
-                if (b > d) {
-                  std::swap(b, d);
-                }
-                if (b > c) {
-                  std::swap(b, c);
-                }
-                const auto code = a + WickFastBinomial(b + 1, 2) +
-                                  WickFastBinomial(c + 2, 3) +
-                                  WickFastBinomial(d + 3, 4);
+                const auto d = tr ? (q3 * n + p3) : (p3 * n + q3);
+                const auto code = MultisetColex4(a0, b0, c2_raw, d);
                 auto val = src_base[as<std::ptrdiff_t>(code) * s0];
                 out012[q3] = do_conj ? ArrayConjugate(val) : val;
               }
@@ -956,49 +901,6 @@ class WickContractionInput {
   friend class WickCanonicalUnaryKernel;
   template <ModuleMemoryElement U, class Data>
   friend class WickContractionWorkspace;
-  static std::size_t MultisetColexAddress(std::span<std::size_t> values) {
-    if (values.size() == 4) {
-      auto a = values[0], b = values[1], c = values[2], d = values[3];
-      if (a > b) {
-        std::swap(a, b);
-      }
-      if (c > d) {
-        std::swap(c, d);
-      }
-      if (a > c) {
-        std::swap(a, c);
-      }
-      if (b > d) {
-        std::swap(b, d);
-      }
-      if (b > c) {
-        std::swap(b, c);
-      }
-      return a + WickFastBinomial(b + 1, 2) + WickFastBinomial(c + 2, 3) +
-             WickFastBinomial(d + 3, 4);
-    }
-    if (values.size() == 2) {
-      auto a = values[0], b = values[1];
-      if (a > b) {
-        std::swap(a, b);
-      }
-      return a + WickFastBinomial(b + 1, 2);
-    }
-    for (std::size_t i = 1; i < values.size(); ++i) {
-      const auto v = values[i];
-      auto j = i;
-      while (j > 0 && values[j - 1] > v) {
-        values[j] = values[j - 1];
-        --j;
-      }
-      values[j] = v;
-    }
-    std::size_t code = 0;
-    for (std::size_t i = 0; i < values.size(); ++i) {
-      code += WickFastBinomial(values[i] + i, i + 1);
-    }
-    return code;
-  }
   T ReadCoordinates(std::span<const std::size_t> coordinates) const {
     std::ptrdiff_t offset = 0;
     if (!packed_) {
@@ -1020,7 +922,7 @@ class WickContractionInput {
           pairs[m] = coordinates[k + m] * n_q + coordinates[m];
         }
       }
-      const auto code = MultisetColexAddress(std::span(pairs).first(k));
+      const auto code = MultisetColexIndex(std::span(pairs).first(k));
       return ReadPayload(as<std::ptrdiff_t>(code) * strides_[0]);
     }
     if (packing_kind_ == WickPackingKind::kSplitPairs) {
@@ -1044,8 +946,8 @@ class WickContractionInput {
           right[m] = coordinates[k + kl + m] * n_q + coordinates[kl + m];
         }
       }
-      const auto cl = MultisetColexAddress(std::span(left).first(kl));
-      const auto cr = MultisetColexAddress(std::span(right).first(kr));
+      const auto cl = MultisetColexIndex(std::span(left).first(kl));
+      const auto cr = MultisetColexIndex(std::span(right).first(kr));
       return ReadPayload(as<std::ptrdiff_t>(cl) * strides_[0] +
                          as<std::ptrdiff_t>(cr) * strides_[1]);
     }
@@ -2818,28 +2720,9 @@ class WickContractionPanels {
           const auto r0 = row_c[0][i], r1 = row_c[1][i], r2 = row_c[2][i],
                      r3 = row_c[3][i];
           for (std::size_t j = 0; j < cols; ++j) {
-            auto a = r0 + col_c[0][j];
-            auto b = r1 + col_c[1][j];
-            auto c = r2 + col_c[2][j];
-            auto d = r3 + col_c[3][j];
-            if (a > b) {
-              std::swap(a, b);
-            }
-            if (c > d) {
-              std::swap(c, d);
-            }
-            if (a > c) {
-              std::swap(a, c);
-            }
-            if (b > d) {
-              std::swap(b, d);
-            }
-            if (b > c) {
-              std::swap(b, c);
-            }
-            const auto code = a + WickFastBinomial(b + 1, 2) +
-                              WickFastBinomial(c + 2, 3) +
-                              WickFastBinomial(d + 3, 4);
+            const auto code =
+                MultisetColex4(r0 + col_c[0][j], r1 + col_c[1][j],
+                               r2 + col_c[2][j], r3 + col_c[3][j]);
             auto val = src_base[as<std::ptrdiff_t>(code) * s0];
             drow[j] = do_conj ? ArrayConjugate(val) : val;
           }
@@ -2879,15 +2762,13 @@ class WickContractionPanels {
           for (std::size_t m = 0; m < kl; ++m) {
             tmp_l[m] = row_c[m][i] + col_c[m][j];
           }
-          const auto cl =
-              Input::MultisetColexAddress(std::span(tmp_l).first(kl));
+          const auto cl = MultisetColexIndex(std::span(tmp_l).first(kl));
           std::ptrdiff_t off = as<std::ptrdiff_t>(cl) * s0;
           if (kr > 0) {
             for (std::size_t m = 0; m < kr; ++m) {
               tmp_r[m] = row_c[kl + m][i] + col_c[kl + m][j];
             }
-            const auto cr =
-                Input::MultisetColexAddress(std::span(tmp_r).first(kr));
+            const auto cr = MultisetColexIndex(std::span(tmp_r).first(kr));
             off += as<std::ptrdiff_t>(cr) * s1;
           }
           auto val = src_base[off];

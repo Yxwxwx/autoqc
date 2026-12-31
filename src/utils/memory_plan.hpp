@@ -18,6 +18,23 @@
 
 namespace autoqc {
 
+// A stage releases its scratch before the next stage starts. Retained output
+// stays live, including during construction of the next output.
+struct MemoryFootprint {
+  std::size_t resident = 0, peak = 0;
+
+  constexpr MemoryFootprint Then(MemoryFootprint next) const {
+    ArrayRequire(resident <= peak && next.resident <= next.peak,
+                 ArrayErrorCode::kLayout);
+    return {ArraySizeAdd(resident, next.resident),
+            std::max(peak, ArraySizeAdd(resident, next.peak))};
+  }
+  constexpr void Require(std::size_t available) const {
+    ArrayRequire(resident <= peak && peak <= available,
+                 ArrayErrorCode::kWorkspace);
+  }
+};
+
 // capacity and offsets are constexpr when dimensions are known; the same plan
 // accepts runtime basis dimensions. Payload allocation stays explicit/runtime.
 template <AllocatorElement T, std::size_t slots>
@@ -43,11 +60,20 @@ struct TensorMemoryPlan {
     return used++;
   }
   constexpr std::size_t Bytes() const {
-    return elements * sizeof(T);
+    return ArrayMultiply(elements, sizeof(T));
   }
   MemoryResult<Buffer<T>> Allocate(Allocator allocator) const {
+    ArrayRequire(used <= slots, ArrayErrorCode::kBounds);
     std::size_t alignment = alignof(T);
     for (std::size_t slot = 0; slot < used; ++slot) {
+      ArrayRequire(
+          offsets[slot] <= elements && counts[slot] <= elements - offsets[slot],
+          ArrayErrorCode::kBounds);
+      ArrayRequire(
+          ValidAlignment(alignments[slot]) && alignments[slot] >= alignof(T) &&
+              (!counts[slot] ||
+               ArrayMultiply(offsets[slot], sizeof(T)) % alignments[slot] == 0),
+          ArrayErrorCode::kLayout);
       alignment = std::max(alignment, alignments[slot]);
     }
     return Buffer<T>::Create(allocator, elements, alignment);

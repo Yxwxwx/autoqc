@@ -1,16 +1,32 @@
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <initializer_list>
+#include <string_view>
+#include <utility>
 
 #include <gtest/gtest.h>
 
+#include "mcscf/orbital.hpp"
+#include "mcscf/states.hpp"
+#include "mol/gto_types.hpp"
+#include "mol/selection.hpp"
+#include "orbitals/atomic.hpp"
 #include "orbitals/avas.hpp"
 #include "orbitals/pm.hpp"
+#include "scf/guess.hpp"
+#include "scf/symmetry.hpp"  // IWYU pragma: keep
+#include "scf/x2c.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/ndarray.hpp"
+#include "utils/point_group.hpp"
+#include "utils/storage.hpp"
+#include "wavefunction.hpp"
 
 #if defined(AUTOQC_TEST_SDK)
 #include "ci/casci.hpp"
@@ -22,7 +38,6 @@
 #include "scf/dhf.hpp"
 #include "scf/rhf.hpp"
 #include "scf/rohf.hpp"
-#include "scf/symmetry.hpp"
 #include "scf/x2chf.hpp"
 #include "utils/double_group.hpp"
 #include "utils/parallel.hpp"
@@ -113,13 +128,17 @@ static RuntimeOptions OrbitalPreparationRuntimeOptions() {
 }
 
 TEST(AVAS, MolecularSpatialTargetsPrepareAnIndependentFrame) {
-  const auto mol = Mole::Create()
-                       .Atom("H", 0, 0, 0)
-                       .Atom("H", 0, 0, 1.4)
-                       .Bohr()
-                       .Basis("sto-3g")
-                       .MaxMemory(32)
-                       .Build();
+  constexpr AVASLabel bromine("Br 4p");
+  static_assert(bromine.element == 35 && bromine.shell == 4 && bromine.l == 1);
+  constexpr auto spec = Mole::Create()
+                            .Atom("H", 0, 0, 0)
+                            .Atom("H", 0, 0, 1.4)
+                            .Bohr()
+                            .Basis("sto-3g")
+                            .MaxMemory(32);
+  static_assert(AVASLabel("H 1s").Count(spec) == 2);
+  EXPECT_THROW((void)bromine.Count(spec), ArrayError);
+  const auto mol = spec.Build();
   auto hf = RHF(mol);
   hf.WithInitialGuess(InitialGuessKind::kCore);
   const auto ref = hf.Run();
@@ -154,6 +173,8 @@ TEST(AVAS, MolecularSpatialTargetsPrepareAnIndependentFrame) {
     }
   }
   EXPECT_THROW(AVAS(hf, ref, {"H 2p"}), ArrayError);
+  const std::initializer_list<std::string_view> invalid{"H 1p"};
+  EXPECT_THROW(AVAS(hf, ref, invalid), ArrayError);
   Runtime runtime(OrbitalPreparationRuntimeOptions());
   ExecutionContext context(runtime);
   EXPECT_EQ(context.Size(), OrbitalPreparationRuntimeOptions().use_mpi ? 2 : 1);
@@ -381,6 +402,7 @@ TEST(AVAS, ExplicitRkbTargetUsesTheElectronicBranchAndFullMetric) {
   auto hf = DHF(mol);
   hf.WithBackend(GtoBackend::kLibcint)
       .WithInitialGuess(InitialGuessKind::kCore);
+  EXPECT_THROW(AVAS(hf, {"H 1s"}), ArrayError);
   const auto ref = hf.Run();
   ASSERT_TRUE(ref.Report().converged);
   std::array<T, 32> seed{};
@@ -396,6 +418,19 @@ TEST(AVAS, ExplicitRkbTargetUsesTheElectronicBranchAndFullMetric) {
             ElectronicOrbitals(ref).identity);
   EXPECT_EQ(chosen.Selection().active_electrons, 2U);
   ASSERT_EQ(chosen.Selection().active_orbitals, 4U);
+  // In this minimal basis the two atomic 1s pairs span the entire
+  // large-component space, just like the four explicit columns above.
+  const auto automatic = AVAS(hf, {"H 1s"}, {.canonicalize = false});
+  EXPECT_EQ(automatic.NoPairIdentity(), chosen.NoPairIdentity());
+  EXPECT_EQ(automatic.AtomicTargets().labels.size(), 4U);
+  EXPECT_EQ(automatic.Selection().active_electrons, 2U);
+  EXPECT_TRUE(std::ranges::equal(automatic.Roles(), chosen.Roles()));
+  for (const auto i : chosen.ActiveOrbitals()) {
+    EXPECT_NEAR(automatic.SelectionWeights()[i], chosen.SelectionWeights()[i],
+                1e-11);
+  }
+  EXPECT_THROW(AVAS(hf, ref, {"H 1s"}, {}, ref.Bytes()), ArrayError);
+  EXPECT_THROW(AVAS(hf, {"Br 4p"}), ArrayError);
   const auto c = chosen.Coefficients();
   const auto s = ref.Overlap();
   double small_component = 0;

@@ -9,7 +9,6 @@
 
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
-#include "utils/cast.hpp"
 
 namespace autoqc {
 
@@ -282,12 +281,8 @@ extern "C" void EnzymeReverse(void*, ...) asm("__enzyme_autodiff");
 #if defined(AUTOQC_AUTODIFF_COMPILE)
 
 #include <algorithm>
-#include <array>
-#include <complex>
-#include <cstddef>
-#include <span>
-#include <type_traits>
 
+#include "utils/cast.hpp"
 #include "utils/ndarray.hpp"
 
 namespace autoqc {

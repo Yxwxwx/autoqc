@@ -9,8 +9,11 @@
 #include <span>
 #include <type_traits>
 
+#include "ci/integrals.hpp"
 #include "mcscf/orbital.hpp"
+#include "utils/allocator.hpp"
 #include "utils/cast.hpp"
+#include "utils/lapack.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/solver.hpp"
@@ -220,6 +223,41 @@ struct MCSCFSuperCIReport {
   double step_norm = 0.;
 };
 
+// Two persistent squares (the whitened metric basis and the projected
+// Hamiltonian). LAPACK's packed matrix holds U, then B*white, then the
+// projected eigenvectors. Only the perturbative solve retains a gradient.
+template <LapackScalar T, bool perturbative = false>
+constexpr auto MCSCFSuperCIWorkspace(std::size_t m,
+                                     std::size_t limit = kMaxAllocation,
+                                     bool optimal = false) {
+  const auto n = m && !perturbative ? ArraySizeAdd(m, 1) : m;
+  const auto size =
+      ArraySizeAdd(ArraySizeAdd(ArrayMultiply(m, m), ArrayMultiply(n, n)),
+                   perturbative ? m : 0UZ);
+  const auto plan = [&](bool tune) {
+    return SolverWorkspacePlan<NDArraySpace<T>>::Prepare(
+        NDArraySpace<T>(n), 0, size, 0, 0, EighWorkspace<T>(n, tune));
+  };
+  if (optimal) {
+    auto tuned = plan(true);
+    if (tuned.Bytes() <= limit) {
+      return tuned;
+    }
+  }
+  auto minimum = plan(false);
+  ArrayRequire(minimum.Bytes() <= limit, ArrayErrorCode::kWorkspace);
+  return minimum;
+}
+
+constexpr TensorMemoryPlan<double, 4> MCSCFReducedSinglesLayout(std::size_t n) {
+  TensorMemoryPlan<double, 4> layout;
+  layout.Add(std::array{n, n});
+  layout.Add(std::array{n, n});
+  layout.Add(std::array{n});
+  layout.Add(std::array{n});
+  return layout;
+}
+
 // The supplied coupling is half the derivative in the singles coordinates.
 // Discard unsupported metric directions before selecting a Ritz vector with
 // nonzero reference overlap. A clipped step must still have downhill slope.
@@ -232,7 +270,7 @@ MCSCFSuperCIReport MCSCFSuperCIStepInto(NDArray<const T, 2> metric,
                                         double metric_cutoff = 1e-9,
                                         double denominator_cutoff = 1e-9) {
   const auto m = coupling.Size();
-  const auto max_dimension = ArraySizeAdd(m, 1);
+  const auto max_dimension = ArraySizeAdd(m, perturbative ? 0 : 1);
   ArrayRequire(std::ranges::equal(metric.shape(), std::array{m, m}) &&
                    std::ranges::equal(block.shape(), std::array{m, m}) &&
                    step.Size() == m,
@@ -247,31 +285,17 @@ MCSCFSuperCIReport MCSCFSuperCIStepInto(NDArray<const T, 2> metric,
   if (!m) {
     return {};
   }
-  TensorMemoryPlan<T, 5> layout;
-  for (auto k = 0UZ; k < 3; ++k) {
-    layout.Add(std::array{m, m});
-  }
-  for (auto k = 0UZ; k < 2; ++k) {
-    layout.Add(std::array{max_dimension, max_dimension});
-  }
-  const auto local_bytes = ArraySizeAdd(
-      layout.Bytes(), ArrayMultiply(max_dimension, sizeof(double)));
-  ArrayRequire(local_bytes <= limit, ArrayErrorCode::kWorkspace);
   const NDArraySpace<T> space(max_dimension);
-  const auto plan = SolverWorkspacePlan<NDArraySpace<T>>::Prepare(
-      space, 0, 0, 0, 0, EighWorkspace<T>(max_dimension), limit - local_bytes);
+  const auto plan = MCSCFSuperCIWorkspace<T, perturbative>(
+      m, std::min(limit, allocator.AvailableBytes()), true);
   auto work = plan.Allocate(allocator);
   ArrayRequire(bool(work), ArrayErrorCode::kWorkspace);
   SolverWorkspace workspace(plan, space, work.Value().Span());
-  auto numbers = AllocateSolverBuffer<double>(allocator, max_dimension);
-  auto storage = AllocateSolverBuffer<T>(allocator, layout.elements);
-  const auto eigenvalues = [&](std::size_t n) {
-    return NDArray<double, 1>(numbers.Span(), {n});
-  };
-  const auto u = ArrayColumnMatrix(layout.Bind(storage.Span(), 0), m, m);
-  ArrayRequire(EighInto(metric, eigenvalues(m), u, workspace.Lapack()) == 0,
-               ArrayErrorCode::kNumeric);
-  const auto eigen = numbers.Span().first(m);
+  const auto lapack = workspace.Lapack();
+  const auto numbers = lapack.real;
+  ArrayRequire(ArrayEighPacked(metric, lapack) == 0, ArrayErrorCode::kNumeric);
+  const auto u = ArrayColumnMatrix(lapack.scalar, m, m);
+  const auto eigen = numbers.first(m);
   ArrayRequire(eigen.front() >= -metric_cutoff, ArrayErrorCode::kNumeric);
   const auto first =
       std::ranges::upper_bound(eigen, metric_cutoff) - eigen.begin();
@@ -281,20 +305,22 @@ MCSCFSuperCIReport MCSCFSuperCIStepInto(NDArray<const T, 2> metric,
     FillInto(step, T{});
     return report;
   }
-  const NDArray<T, 2> white(layout.Bind(storage.Span(), 1), {m, rank});
+  const auto square = ArrayMultiply(m, m);
+  const NDArray<T, 2> white(workspace.Small().first(square), {m, rank});
   for (auto i = 0UZ; i < m; ++i) {
     for (auto j = 0UZ; j < rank; ++j) {
       white.At({i, j}) = u.At({i, first + j}) / std::sqrt(eigen[first + j]);
     }
   }
-  const NDArray<T, 2> product(layout.Bind(storage.Span(), 2), {m, rank});
+  const NDArray<T, 2> product(lapack.scalar.first(square), {m, rank});
   MatmulInto(block, white.AsConst(), product);
   const auto n = ArraySizeAdd(rank, perturbative ? 0 : 1);
-  const NDArray<T, 2> projected(layout.Bind(storage.Span(), 3), {n, n});
+  const NDArray<T, 2> projected(
+      workspace.Small().subspan(square, ArrayMultiply(n, n)), {n, n});
   const auto rest = NDArraySlice::Range(perturbative ? 0 : 1, n);
   MatmulInto(white.Adjoint(), product.AsConst(),
              projected.SliceAxis(0, rest).SliceAxis(1, rest));
-  const auto gradient = layout.Bind(storage.Span(), 0).first(rank);
+  const auto gradient = workspace.Small().last(perturbative ? rank : 0UZ);
   if constexpr (!perturbative) {
     projected.At({0, 0}) = T{};
   }
@@ -303,24 +329,23 @@ MCSCFSuperCIReport MCSCFSuperCIStepInto(NDArray<const T, 2> metric,
     for (auto j = 0UZ; j < m; ++j) {
       value += ArrayConjugate(white.At({j, i})) * coupling.At({j});
     }
-    gradient[i] = value;
-    if constexpr (!perturbative) {
+    if constexpr (perturbative) {
+      gradient[i] = value;
+    } else {
       projected.At({i + 1, 0}) = value;
       projected.At({0, i + 1}) = ArrayConjugate(value);
     }
   }
-  const auto eigenvectors =
-      ArrayColumnMatrix(layout.Bind(storage.Span(), 4), n, n);
-  ArrayRequire(EighInto(projected.AsConst(), eigenvalues(n), eigenvectors,
-                        workspace.Lapack()) == 0,
+  ArrayRequire(ArrayEighPacked(projected.AsConst(), lapack) == 0,
                ArrayErrorCode::kNumeric);
+  const auto eigenvectors = ArrayColumnMatrix(lapack.scalar, n, n);
   if constexpr (perturbative) {
     // Solve the common weighted contracted Dyall equation in the support
     // of the metric, discarding isolated near-zero energy denominators.
-    auto amplitudes = layout.Bind(storage.Span(), 2).first(rank);
+    auto amplitudes = projected.Storage().first(rank);
     std::ranges::fill(amplitudes, T{});
     for (auto i = 0UZ; i < rank; ++i) {
-      const auto denom = numbers.Span()[i];
+      const auto denom = numbers[i];
       if (std::abs(denom) <= denominator_cutoff) {
         continue;
       }
@@ -351,7 +376,7 @@ MCSCFSuperCIReport MCSCFSuperCIStepInto(NDArray<const T, 2> metric,
     report.step_norm = std::min(radius, norm);
     return report;
   }
-  for (auto root = 0UZ; root < n && numbers.Span()[root] < 0.; ++root) {
+  for (auto root = 0UZ; root < n && numbers[root] < 0.; ++root) {
     const auto reference = eigenvectors.At({0, root});
     if (std::abs(reference) < 1e-8) {
       continue;
@@ -375,7 +400,7 @@ MCSCFSuperCIReport MCSCFSuperCIStepInto(NDArray<const T, 2> metric,
       }
     }
     report.reference_norm = std::abs(reference);
-    report.model_energy_change = numbers.Span()[root];
+    report.model_energy_change = numbers[root];
     report.step_norm = std::min(radius, norm);
     return report;
   }
@@ -399,12 +424,10 @@ void MCSCFReducedSuperCIStepInto(NDArray<const std::complex<double>, 2> metric,
                ArrayErrorCode::kShape);
   const auto axes = real_coordinates ? 1UZ : 2UZ;
   const auto n = ArrayMultiply(coordinates, axes);
-  TensorMemoryPlan<double, 4> layout;
-  layout.Add(std::array{n, n});
-  layout.Add(std::array{n, n});
-  layout.Add(std::array{n});
-  layout.Add(std::array{n});
+  const auto layout = MCSCFReducedSinglesLayout(n);
+  limit = std::min(limit, allocator.AvailableBytes());
   ArrayRequire(layout.Bytes() <= limit, ArrayErrorCode::kWorkspace);
+  (void)MCSCFSuperCIWorkspace<double, perturbative>(n, limit - layout.Bytes());
   auto values = AllocateSolverBuffer<double>(allocator, layout.elements);
   const NDArray<double, 2> s(layout.Bind(values.Span(), 0), {n, n});
   const NDArray<double, 2> a(layout.Bind(values.Span(), 1), {n, n});

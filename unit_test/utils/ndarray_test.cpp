@@ -1,7 +1,12 @@
+#include <bit>
+#include <cstdint>
+
 #include "utils/cast.hpp"
+#include "utils/combinatorics.hpp"
 
 #if defined(AUTOQC_TEST_MPI)
 #include <span>
+#include <utility>
 
 #include "utils/allocator.hpp"
 #include "utils/threading.hpp"
@@ -269,11 +274,11 @@ static void CheckCopyAffineLayouts() {
         std::array<T, 256> input{}, output{}, expected{}, initial{};
         for (std::size_t p = 0; p < input.size(); ++p) {
           input[p] = alpha == T{} ? scalar(nan)
-                                  : scalar(.03 * double(p % 19 + 1),
-                                           .02 * double(p % 13 + 1));
+                                  : scalar(.03 * as<double>(p % 19 + 1),
+                                           .02 * as<double>(p % 13 + 1));
           initial[p] = beta == T{} ? scalar(nan)
-                                   : scalar(.04 * double(p % 17 + 1),
-                                            .01 * double(p % 11 + 1));
+                                   : scalar(.04 * as<double>(p % 17 + 1),
+                                            .01 * as<double>(p % 11 + 1));
         }
         if (alpha != T{}) {
           input[3] = scalar(-0., 0.);
@@ -370,8 +375,9 @@ TEST(NDArray, CopyOuterCarriesPreserveHighRankStridesAndSplitRanges) {
     auto data = Buffer<double>::Create(SystemAllocator(), 2 * m * n);
     ASSERT_TRUE(data);
     const auto buf = data.Value().Span();
-    for (auto i = 0UZ; i < m * n; ++i)
+    for (auto i = 0UZ; i < m * n; ++i) {
       buf[i] = as<double>(i);
+    }
     const auto source = NDArray<const double, 2>(buf.first(m * n), {n, m})
                             .TransposeView({1, 0});
     const NDArray<double, 2> out(buf.last(m * n), {m, n});
@@ -420,8 +426,9 @@ TEST(NDArray, CopyOuterCarriesPreserveHighRankStridesAndSplitRanges) {
               std::pair{T{}, scalar(-.5)}}) {
           std::array<T, 256> input{}, output{}, initial{}, expected{};
           for (std::size_t i = 0; i < input.size(); ++i) {
-            input[i] = scalar(std::sin(double(i)), .2 * std::cos(double(i)));
-            initial[i] = scalar(-.2 * double(i), .03 * double(i));
+            input[i] =
+                scalar(std::sin(as<double>(i)), .2 * std::cos(as<double>(i)));
+            initial[i] = scalar(-.2 * as<double>(i), .03 * as<double>(i));
           }
           output = expected = initial;
           for (std::size_t i = 0; i < test.shape[0]; ++i) {
@@ -897,6 +904,66 @@ TEST(Einsum, CompiledAoMoUsesOnlyDimensionsUntilExecution) {
   CheckCompiledAoMo<std::complex<double>>();
 }
 
+TEST(Einsum, ReusedRightMatrixAndAdjointSlicesNeedNoPacking) {
+  using T = std::complex<double>;
+  constexpr std::array<std::size_t, 4> shape{3, 17, 16, 9};
+  constexpr std::array<std::size_t, 2> right{17, 5};
+  constexpr auto path = MakeEinsumPath<T>("ikpq,kj->ipqj", shape, right);
+  constexpr std::array<std::ptrdiff_t, 4> strides{720, 45, 5, 1};
+  constexpr auto plan = MakeEinsumPlan(path, {2, EinsumThreading::kBatch}, 0,
+                                       {}, {true, false}, strides);
+  static_assert(plan.WorkspaceBytes() == 0 && plan.PackingBytes() == 0);
+  std::array<T, 3UZ * 17 * 16 * 9> aa{};
+  std::array<T, 17UZ * 5> bb{};
+  std::array<T, 3UZ * 16 * 9 * 5> result{};
+  for (auto i = 0UZ; i < aa.size(); ++i) {
+    aa[i] = {as<double>(i % 11), -.5};
+  }
+  for (auto i = 0UZ; i < bb.size(); ++i) {
+    bb[i] = {as<double>(i % 7), .25};
+  }
+  result.fill(T{1, -1});
+  const NDArray<const T, 4> a(aa, shape);
+  const NDArray<const T, 2> b(bb, right);
+  const NDArray<T, 4> y(result, {3, 16, 9, 5});
+  const std::array inputs{a.AsDynamic().Conjugate(), b.AsDynamic()};
+  plan.Execute(inputs, y, {}, T{.5}, T{2});
+  for (auto i = 0UZ; i < 3; ++i) {
+    for (auto pq = 0UZ; pq < 144; ++pq) {
+      for (auto j = 0UZ; j < 5; ++j) {
+        T expected{2, -2};
+        for (auto k = 0UZ; k < 17; ++k) {
+          expected +=
+              .5 * std::conj(aa[(i * 17 + k) * 144 + pq]) * bb[k * 5 + j];
+        }
+        EXPECT_EQ(y.At({i, pq / 9, pq % 9, j}), expected);
+      }
+    }
+  }
+  // Reduce the same slices in the reverse contraction. Only the first
+  // product of the reduction may apply beta to the existing output.
+  constexpr std::array<std::size_t, 4> other{3, 16, 9, 5};
+  constexpr auto reverse = MakeEinsumPath<T>("ikpq,ipqj->kj", shape, other);
+  constexpr std::array<std::ptrdiff_t, 2> row_major{5, 1};
+  constexpr auto back = MakeEinsumPlan(reverse, {}, 0, {}, {}, row_major);
+  static_assert(back.WorkspaceBytes() == 0 && back.PackingBytes() == 0);
+  const std::array operands{a.AsDynamic(), y.AsDynamic().AsConst()};
+  const NDArray<T, 2> product(bb, right);
+  back.Execute(operands, product, {}, T{.5}, T{2});
+  for (auto k = 0UZ; k < 17; ++k) {
+    for (auto j = 0UZ; j < 5; ++j) {
+      T expected{2. * as<double>((k * 5 + j) % 7), .5};
+      for (auto i = 0UZ; i < 3; ++i) {
+        for (auto pq = 0UZ; pq < 144; ++pq) {
+          expected +=
+              .5 * aa[(i * 17 + k) * 144 + pq] * result[(i * 144 + pq) * 5 + j];
+        }
+      }
+      EXPECT_EQ(product.At({k, j}), expected);
+    }
+  }
+}
+
 TEST(Einsum, OutputBindingIncludesEveryWorkersPacking) {
   using T = std::complex<double>;
   constexpr std::array<std::ptrdiff_t, 6> strides{56, 7, -1, 42, 6, 1};
@@ -981,6 +1048,24 @@ TEST(Einsum, OutputBindingIncludesEveryWorkersPacking) {
   std::array<double, 4> result{2, 2, 2, 2};
   transposed.Execute(operands, NDArray<double, 2>(result, {2, 2}), {}, .5, .25);
   EXPECT_EQ(result, (std::array{29.5, 70., 32.5, 77.5}));
+
+  for (auto stride : {0, -17}) {
+    const NDArray<const double, 3> a1(left, {1, 2, 3}), b1(right, {1, 3, 2});
+    const std::array batch{a1.AsDynamic(), b1.AsDynamic()};
+    const NDArray<double, 3> singleton(result, {1, 2, 2}, {stride, 2, 1});
+    const EinsumPlan<double> plan(budget.GetAllocator(), "bik,bkj->bij", batch,
+                                  0, EinsumOptimize::kAuto, {},
+                                  singleton.strides());
+    EXPECT_EQ(plan.WorkspaceBytes(), 0U);
+    result.fill(2.);
+    plan.Execute(batch, singleton, {}, .5, .25);
+    int calls = 0;
+    plan.AccumulateRepeated(batch, singleton, {}, .5,
+                            [&] { return ++calls <= 2; });
+    EXPECT_EQ(result, (std::array{87.5, 96.5, 209., 231.5}));
+    EXPECT_THROW(plan.Execute(batch, NDArray<double, 3>(result, {1, 2, 2}), {}),
+                 ArrayError);
+  }
 
   {
     constexpr std::array<std::ptrdiff_t, 2> column_major{1, 2};
@@ -1283,24 +1368,25 @@ static void CheckSymmetryTransport(ArraySymmetry symmetry,
           destination_count ? 2 + 3 * (destination_count - 1) : 2;
       const bool conjugated = kComplex && layout != 0;
       const auto address = [&](std::size_t i) {
-        return std::size_t(std::ptrdiff_t(origin) + std::ptrdiff_t(i) * step);
+        return as<std::size_t>(as<std::ptrdiff_t>(origin) +
+                               as<std::ptrdiff_t>(i) * step);
       };
       std::array<std::ptrdiff_t, 4> ss{}, ds{};
       std::size_t stride = 1;
       for (std::size_t a = source_rank; a-- > 0;) {
-        ss[a] = std::ptrdiff_t(stride) * step;
+        ss[a] = as<std::ptrdiff_t>(stride) * step;
         stride *= source_shape[a];
       }
       stride = 1;
       for (std::size_t a = destination_rank; a-- > 0;) {
-        ds[a] = -3 * std::ptrdiff_t(stride);
+        ds[a] = -3 * as<std::ptrdiff_t>(stride);
         stride *= destination_shape[a];
       }
       for (std::size_t i = 0; i < source_size; ++i) {
-        source[i] =
-            scalar(double(int(i % 13) - 6) / 32, double(int(i % 7) - 3) / 64);
-        direction[i] =
-            scalar(double(int(i % 11) - 5) / 128, double(int(i % 5) - 2) / 64);
+        source[i] = scalar(as<double>(as<int>(i % 13) - 6) / 32,
+                           as<double>(as<int>(i % 7) - 3) / 64);
+        direction[i] = scalar(as<double>(as<int>(i % 11) - 5) / 128,
+                              as<double>(as<int>(i % 5) - 2) / 64);
       }
       const auto expand = [&](const auto& raw, bool packed) {
         std::array<T, 256> dense{};
@@ -1374,8 +1460,8 @@ static void CheckSymmetryTransport(ArraySymmetry symmetry,
       destination.fill(scalar(9, -2));
       adjoint.fill(scalar(.25, -.125));
       for (std::size_t i = 0; i < destination_count; ++i) {
-        seed[i] =
-            scalar(double(int(i % 9) - 4) / 64, double(int(i % 7) - 3) / 32);
+        seed[i] = scalar(as<double>(as<int>(i % 9) - 4) / 64,
+                         as<double>(as<int>(i % 7) - 3) / 32);
       }
       ConvertSymmetryInto(src, dst, mode);
       ConvertSymmetryJvpInto(src, dst.AsConst(),
@@ -1512,11 +1598,13 @@ TEST(SymmetryArray, ComplexIndependentCoordinatesAndLinearPullbacks) {
   const auto saved_dense_bar = dense_bar;
   EXPECT_THROW(ConvertSymmetryJvpInto(raw, p, dense, tangent), ArrayError);
   EXPECT_THROW(ConvertSymmetryVjpInto(raw, p, one, dense_bar), ArrayError);
+  constexpr auto kInvalidSymmetryConversion =
+      std::bit_cast<SymmetryConversion>(std::uint8_t{99});
   EXPECT_THROW(ConvertSymmetryJvpInto(raw, p, dense, tangent,
-                                      as<SymmetryConversion>(99)),
+                                      kInvalidSymmetryConversion),
                ArrayError);
   EXPECT_THROW(ConvertSymmetryVjpInto(raw, p, one, dense_bar,
-                                      as<SymmetryConversion>(99)),
+                                      kInvalidSymmetryConversion),
                ArrayError);
   const std::array other_spaces{o, o, IndexSpace{8, 1, 2}, IndexSpace{8, 1, 2}};
   const auto other_domain = SymmetryView<const double>::Trusted(
@@ -1681,8 +1769,8 @@ TEST(SymmetryEinsum, ComplexSameSpinLadderUsesTransposeAndBoundedPanels) {
   const std::array td{o, o, v, v}, wd{v, v, v, v};
   std::array<C, 9> t{}, w{}, reversed_t{}, reversed_w{}, result{}, other{};
   for (std::size_t k = 0; k < 9; ++k) {
-    t[k] = C(.1 * double(k + 1), -.03 * double(k + 2));
-    w[k] = C(.04 * double(k + 3), .02 * double(k + 1));
+    t[k] = C(.1 * as<double>(k + 1), -.03 * as<double>(k + 2));
+    w[k] = C(.04 * as<double>(k + 3), .02 * as<double>(k + 1));
     reversed_t[8 - k] = std::conj(t[k]);
     reversed_w[8 - k] = std::conj(w[k]);
   }
@@ -1738,7 +1826,7 @@ TEST(SymmetryEinsum, ComplexSameSpinLadderUsesTransposeAndBoundedPanels) {
     for (std::size_t p = 0; p < a; ++p) {
       right += p;
     }
-    return double(sign) * data[(left + j) * 3 + right + b];
+    return as<double>(sign) * data[(left + j) * 3 + right + b];
   };
   for (std::size_t i = 0; i < 3; ++i) {
     for (std::size_t j = 0; j < 3; ++j) {

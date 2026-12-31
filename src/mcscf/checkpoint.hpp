@@ -1,6 +1,7 @@
 #ifndef AUTOQC_MCSCF_CHECKPOINT_HPP
 #define AUTOQC_MCSCF_CHECKPOINT_HPP
 
+#include "mol/basis.hpp"
 #include "utils/cast.hpp"
 
 #if defined(AUTOQC_USE_HDF5)
@@ -9,22 +10,36 @@
 #include <bit>
 #include <charconv>
 #include <cmath>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <ios>
 #include <limits>
 #include <optional>
 #include <span>
 #include <string_view>
 #include <type_traits>
+#include <utility>
+
+#if (defined(__unix__) || defined(__APPLE__)) && !defined(__EMSCRIPTEN__) && \
+    !defined(__wasm__)
+#include <stdlib.h>
+#include <unistd.h>
+#endif
 
 #include "mcscf/states.hpp"
 #include "scf/iteration.hpp"
 #include "scf/symmetry_state.hpp"
 #include "utils/checkpoint.hpp"
+#include "utils/lapack.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/parallel.hpp"
+#include "utils/scratch.hpp"
 #include "utils/solver.hpp"
+#include "utils/storage.hpp"
 
 namespace autoqc {
 
@@ -106,10 +121,9 @@ auto MCSCFCheckpointIdentity(const SCFResult<T>& reference) {
   }
   const auto feed = [&](auto values) {
     for (auto x : values) {
-      hash.Word(std::bit_cast<std::uint64_t>(std::real(x)));
-      if constexpr (!std::same_as<T, double>) {
-        hash.Word(std::bit_cast<std::uint64_t>(std::imag(x)));
-      }
+      // This schema encodes even the energies and occupations in the MO scalar
+      // type.
+      hash.Scalar(as<T>(x));
     }
   };
   feed(reference.Hcore().Storage());
@@ -128,12 +142,12 @@ auto MCSCFCheckpointIdentity(const SCFResult<T>& reference) {
 template <class Result>
 auto MCSCFCheckpointHeader(const Result& result) {
   return std::array<std::uint64_t, 8>{
-      0x4151434d43534346,
-      1,
-      result.closed,
-      result.frozen,
+      0x4151434d43534346, 1, result.closed, result.frozen,
       result.active_electrons,
-      as<std::uint64_t>(result.active_backend),
+      // Preserve old SU(2) and spinor records. A projection is not a total
+      // spin.
+      as<std::uint64_t>(result.active_backend) |
+          (as<std::uint64_t>(result.ci_basis == MCSCFCIBasis::kSz) << 32),
       as<std::uint64_t>(result.integral_backend),
       std::bit_cast<std::uint64_t>(result.light_speed)};
 }
@@ -208,6 +222,12 @@ void TransferMCSCFCheckpoint(Result& result,
   all("point_group", group.Span());
   transfer("targets", NDArray<std::uint64_t, 2>(saved_targets, {n, 6}));
   if constexpr (restore) {
+    // The former STP default used the same determinant addresses.
+    if (result.ci_basis != MCSCFCIBasis::kSz &&
+        result.active_backend == MCSCFActiveBackend::kCASSCF &&
+        saved_header[5] == as<std::uint64_t>(MCSCFActiveBackend::kSTP)) {
+      saved_header[5] = header[5];
+    }
     context.Require(
         saved_header == header && saved_identity == identity &&
             saved_targets == targets &&
@@ -319,14 +339,14 @@ ScratchPath SaveMCSCFCheckpoint(ScratchSession& session,
     context.Validate([&] {
       if (!context.Rank()) {
         output.open(spool->Path(), std::ios::binary | std::ios::trunc);
-        ArrayRequire(bool(output), ArrayErrorCode::kBackend);
+        ArrayRequire(as<bool>(output), ArrayErrorCode::kBackend);
       }
     });
     solver->SaveAcceptedMPS(output, buffer.Span());
     context.Validate([&] {
       if (!context.Rank()) {
         output.close();
-        ArrayRequire(bool(output), ArrayErrorCode::kBackend);
+        ArrayRequire(as<bool>(output), ArrayErrorCode::kBackend);
         mps.open(spool->Path(), std::ios::binary | std::ios::ate);
         const auto bytes = as<std::streamoff>(mps.tellg());
         ArrayRequire(bytes > 0 && std::in_range<std::size_t>(bytes),
@@ -356,9 +376,10 @@ ScratchPath SaveMCSCFCheckpoint(ScratchSession& session,
       writer.WriteByteStream(
           "mps", std::as_writable_bytes(buffer.Span()), io, [&](auto bytes) {
             mps.read(reinterpret_cast<char*>(bytes.data()), bytes.size());
-            ArrayRequire(bool(mps), ArrayErrorCode::kBackend);
-            for (auto byte : bytes)
+            ArrayRequire(as<bool>(mps), ArrayErrorCode::kBackend);
+            for (auto byte : bytes) {
               hash.Byte(std::to_integer<std::uint8_t>(byte));
+            }
           });
       const auto digest = SCFOrbitalDigestWords(hash.Finish());
       write("mps-digest",
@@ -423,7 +444,7 @@ void LoadMCSCFCheckpoint(std::string_view path, MCSCFResult<n, T>& result,
         buffer = AllocateSolverBuffer<char>(resource, kBytes);
         if (!context.Rank()) {
           output.open(spool.Path(), std::ios::binary | std::ios::trunc);
-          ArrayRequire(bool(output), ArrayErrorCode::kBackend);
+          ArrayRequire(as<bool>(output), ArrayErrorCode::kBackend);
         }
       });
       IOPlan<std::byte, 1> io(context, resource, kBytes);
@@ -432,16 +453,17 @@ void LoadMCSCFCheckpoint(std::string_view path, MCSCFResult<n, T>& result,
           "mps", std::as_writable_bytes(buffer.Span()), io, [&](auto bytes) {
             output.write(reinterpret_cast<const char*>(bytes.data()),
                          bytes.size());
-            ArrayRequire(bool(output), ArrayErrorCode::kBackend);
-            for (auto byte : bytes)
+            ArrayRequire(as<bool>(output), ArrayErrorCode::kBackend);
+            for (auto byte : bytes) {
               hash.Byte(std::to_integer<std::uint8_t>(byte));
+            }
           });
       context.Validate([&] {
         if (!context.Rank()) {
           output.close();
-          ArrayRequire(
-              bool(output) && SCFOrbitalDigestWords(hash.Finish()) == digest,
-              ArrayErrorCode::kBackend);
+          ArrayRequire(as<bool>(output) &&
+                           SCFOrbitalDigestWords(hash.Finish()) == digest,
+                       ArrayErrorCode::kBackend);
         }
       });
       std::ifstream mps(spool.Path(), std::ios::binary);

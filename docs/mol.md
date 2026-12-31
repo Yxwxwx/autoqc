@@ -28,9 +28,22 @@ Cartesian / spherical / 完整 spinor AO 数分别是 25 / 24 / 48。
 constexpr auto mixed = autoqc::Mole::Create()
     .Atom("O", 0, 0, 0).Atom("H", 0, .757, .587).Atom("H", 0, -.757, .587)
     .BasisForAtom(2, "sto-3g").Basis("cc-pvdz", 1);
-static_assert(mixed.NumAOs(autoqc::AoRepresentation::kSpherical) == 20);
-const auto mol = mixed.Build();
+constexpr auto plan = mixed.Prepare();
+static_assert(plan.NumAOs(autoqc::AoRepresentation::kSpherical) == 20);
+static_assert(plan.CompiledBytes() > 0);
+static_assert(plan.PeakBytes() <= mixed.MaxMemoryBytes());
+const auto mol = plan.Build();
 ```
+
+SDK 为每套目录基组保存分元素的壳顺序、径向和 AO 偏移、归一化系数。
+基组分配完整后，`constexpr` 规格可直接记录布局计数和电子数。上例的计划还冻结
+中心分配、Bohr 坐标和容量。`Build()` 在运行时核对额度、创建 owner，用各中心的
+起始偏移组装 AO 映射。它借用已编译的只读数组，无需打开或解析基组文件。
+`DHF(spec)` 可直接使用规格，`DHF(plan)` 可复用显式计划。
+
+`ResidentBytes()` 和 `PeakBytes()` 都已包含 `CompiledBytes()`。这些静态数组计入分子和
+进程的可用容量，既不重复分配，也不计入分配器的 `LiveBytes()`。多个独立 Build 共享
+同一组静态地址，各自保守预留容量。同一分子的几何快照复用原有预留。
 
 `.BasisFile(path)` 在 Build 的准备期解析自定义 NWChem 文件；这条路径不提供
 编译期 AO 查询。高级开发者也可 `.Basis(BasisView)` 或逐中心传入 BasisView，Build
@@ -77,21 +90,18 @@ Build 的基组解析、数值 payload 和元数据使用同一个分子预算�
 
 ## 基组目录和身份
 
-打包时用同一个 C++ parser/canonicalizer 读取 `basis/*.版本.nw`，生成紧凑的 constexpr
-名字/版本索引、元素索引、去重 shell topology 和身份摘要。指数及收缩系数不进入公共
-头文件，也不强制链接全库数值 payload。安装目录保留原始文件及 `catalog.json` 的
-SHA-256 快照，运行期仅解析本次选中的文件，每个 Build 内相同选择只加载一次。
-当前未保留跨 Build 的数值缓存；反复改几何可复用现有 Mole 的 WithGeometry。
+构建 SDK 时，`autoqc_basis_codegen` 用同一个 NWChem 解析器生成目录和只读数值。
+每个受支持版本独立编译为静态库的一个成员，含 `constexpr` 壳层、指数、收缩系数和身份。
+浮点字面量使用十六进制，保留 binary64 位模式。链接 `autoqc::sdk` 即可，用户的翻译单元
+只需目录和数据声明。命名基组的维数、布局和容量可用于 `static_assert`，具体浮点数组在
+SDK 的翻译单元中定义。MINAO 和 AVAS 复用已编译的 ANO-RCC，SAP 使用已编译的拟合势。
 
-当前本地目录有 924 个版本，815 个由现有解析器完整支持，109 个保留拒绝原因。
-ECP/REL 等未支持内容不会被静默丢弃。默认版本若不受支持会明确拒绝，不自动退到
-旧版本。Build 同时校验已编译目录、source/value/layout hashes、representation
-及逐 shell topology。修改安装数据后会报错，不能静默得到另一套数值。
-这证明本地快照一致性，不表示已经核验远端 BSE 的最新内容或来源签名。
+运行期构造的规格仍按头文件相对路径读取所选版本，核对源文本、数值、布局摘要和
+AO 表示。安装目录保留原始文件及 `catalog.json`。修改原始文件不影响已绑定的静态数据，
+更新内置基组需要重新构建 SDK 和用户程序。显式自定义文件仍用 `BasisFile`。
 
-Mole、Basis 和默认资源均为头文件实现。命名基组位置由头文件位置和 CMake 导出的相对路径
-确定，不再依赖共享 SDK 库。安装包可先移动再编译消费者；已编译程序记录了当时的头文件位置，
-移动该安装包后需重新编译，或显式使用 `BasisFile`。
+本地快照共 924 个版本，815 个受支持，109 个保留拒绝原因。默认版本不受支持时直接
+报错，即使存在可用旧版本。目录核验只保证本地快照一致性。
 
 ## 低层接口与静态注册
 
@@ -142,6 +152,8 @@ SDK、目录生成和命令行入口不依赖 Python。资源预算及冻结语�
 有额外 target 编译选项，或在源码包含头文件前设置配置宏的输入，应关闭 PCH；更改影响
 ABI/实现的宏时同时关闭预编译 SCF。未预编译的 Hamiltonian/方法继续正常实例化。
 PCH 不支持交叉编译或多配置生成器；不兼容时保留普通头文件路径。
+支持内容校验的 Clang 在生成和使用 PCH 时都启用该选项。节点间头文件时间戳
+不同时，内容一致仍可复用。若依赖内容已变，需重建 SDK 或关闭 PCH 后重新配置。
 
 
 综合测试见 `unit_test/mol/mole_test.cpp`，覆盖解析、constexpr 布局、fluent/低层构建、

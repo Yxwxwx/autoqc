@@ -1,12 +1,12 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <chrono>
 #include <complex>
 #include <concepts>
 #include <cstddef>
 #include <cstdlib>
 #include <filesystem>
+#include <memory>
 #include <numeric>
 #include <span>
 #include <string>
@@ -14,10 +14,30 @@
 
 #include <gtest/gtest.h>
 
+#include "ci/dmrg.hpp"
+#include "ci/dmrg_mps_norm.hpp"
+#include "ci/dmrg_response.hpp"
+#include "ci/integrals.hpp"
+#include "ic/integrals.hpp"
+#include "ic/mps_integrals.hpp"
+#include "ic/spaces.hpp"
 #include "icmr/l0_oracle.hpp"
+#include "mol/basis.hpp"
 #include "mrci/mps.hpp"
 #include "mrci/mps_checkpoint.hpp"
+#include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/msg.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/parallel.hpp"
+#include "utils/point_group.hpp"
+#include "utils/scratch.hpp"
+#include "utils/storage.hpp"
+#include "wick/multireference.hpp"
+
+#if defined(AUTOQC_USE_BLOCK2) && AUTOQC_USE_BLOCK2
+#include <core/symmetry.hpp>
+#endif
 
 namespace autoqc {
 
@@ -99,11 +119,7 @@ static void CheckProjectedRoots(MRCIMPSLayout layout, int two_site_sweeps = 0) {
                                               .node_threads = 4,
                                               .node_memory_bytes = 2UZ << 30}});
   ExecutionContext context(runtime);
-  auto id = as<std::uint64_t>(
-      std::chrono::steady_clock::now().time_since_epoch().count());
-  context.Broadcast(std::span(&id, 1), 0);
-  const auto scratch = std::filesystem::path(AUTOQC_TEST_TMP_DIR) /
-                       ("mrci-native-" + std::to_string(id));
+  const auto scratch = ICMRTestScratch(context, "mrci-native-");
   const auto shared = scratch / "mps";
   const auto local = scratch / ("rank-" + std::to_string(context.Rank()));
   context.Validate([&] {

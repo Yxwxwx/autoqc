@@ -4,20 +4,24 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 
 #include "hamiltonian.hpp"
 #include "mcscf/mcscf.hpp"
+#include "mcscf/orbital.hpp"
+#include "mcscf/states.hpp"
 #include "method.hpp"
+#include "mol/gto_types.hpp"
 #include "mol/mole_builder.hpp"
 #include "scf/rhf.hpp"
-#include "scf/symmetry.hpp"
+#include "scf/symmetry.hpp"  // IWYU pragma: keep
 #include "utils/msg.hpp"
 #include "utils/parallel.hpp"
 #include "utils/point_group.hpp"
+#include "wavefunction.hpp"
 
-int main() {
-  using namespace autoqc;
-
+namespace autoqc {
+static void RunMCSCFSymmetryExample() {
   Runtime runtime;
   ExecutionContext ctx(runtime);
 
@@ -25,13 +29,14 @@ int main() {
   constexpr std::uint16_t kAg = D2h::kIdentity;
   constexpr std::uint16_t kB1u = 4;  // odd sigma_u orbital
 
-  const auto mol = Mole::Create()
-                       .Atom("H", 0.0, 0.0, -0.45)
-                       .Atom("H", 0.0, 0.0, 0.45)
-                       .Angstrom()
-                       .Basis("cc-pvdz")
-                       .MaxMemory(128)
-                       .Build();
+  constexpr auto mol_plan = Mole::Create()
+                                .Atom("H", 0.0, 0.0, -0.45)
+                                .Atom("H", 0.0, 0.0, 0.45)
+                                .Angstrom()
+                                .Basis("cc-pvdz")
+                                .MaxMemory(128)
+                                .Prepare();
+  const auto mol = mol_plan.Build();
   const auto h =
       Hamiltonian{OneBody<ElectronSpecies, NonrelativisticModel>{},
                   SameSpeciesCoulomb<ElectronSpecies>{}, ClampedNucleiEnergy{}};
@@ -52,7 +57,7 @@ int main() {
   }
 
   constexpr auto targets = States(kAg, kB1u).Weights(std::array{3.0, 1.0});
-  const MCSCF mc(hf, ref, MCSCFOrbitals{active}, MCSCFSTP<D2h>{});
+  const CASSCF mc(hf, ref, MCSCFOrbitals{active});
   const auto res = mc.Run(ctx, targets, MCSCFAlgorithm::kWMK,
                           MCSCFOptions{.integrals = GtoBackend::kLibcint});
 
@@ -66,4 +71,16 @@ int main() {
 
   ctx.Close();
   runtime.Shutdown();
+}
+}  // namespace autoqc
+
+int main() try {
+  const auto run = &autoqc::RunMCSCFSymmetryExample;
+  run();
+} catch (const std::exception& error) {
+  autoqc::msg::ReportError(error.what());
+  return 1;
+} catch (...) {
+  autoqc::msg::ReportError("Unexpected non-standard exception");
+  return 1;
 }

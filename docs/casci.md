@@ -22,10 +22,18 @@ the frozen orbital count. These spatial pathways also accept a bound
 spin-free `SFX2C1e` Hamiltonian.
 
 `WithFCISolver(context, callback)` provides an `FCISolver` for the duration
-of the callback. The symmetry template argument can select a certified
-relativistic double group. `SolveInto(context, solver, energies)` passes the
-complete chemists' integrals to an active-space solver such as
-`DMRGSolver`. Spatial references
+of the callback. With common spatial orbitals, use
+`WithFCISolver<FixedSz>` for the α/β determinant basis or
+`WithFCISolver<FixedTotalSpin>` for spin-adapted CSFs. The unqualified
+entry preserves the full interleaved total-N basis for RHF and ROHF.
+Independent UHF orbitals use fixed Sz. With a point-group RHF or ROHF
+reference, `WithFCISolver<SymmetrySpec<Group, FixedSz>>` and
+`WithFCISolver<SymmetrySpec<Group, FixedTotalSpin>>` apply the same
+certified integral projection as `WithHamiltonian`. A symmetry specification
+can also select a certified relativistic double group.
+
+`SolveInto(context, solver, energies)` passes the complete chemists'
+integrals to an active-space solver such as `DMRGSolver`. Spatial references
 use the SCF Coulomb and exchange response for frozen-core contributions and
 transform the active ERIs with the libcint shell provider. The root's
 active integrals are broadcast to the ranks of the execution context.
@@ -36,8 +44,11 @@ For a symmetry-adapted RHF or ROHF reference,
 integrals in the certified point group. Pass the same `Group` used for
 the reference. Forbidden entries within the integral roundoff tolerance
 are set to exact zero, and a larger violation fails validation. The
-callback can prepare several CSF/STP symmetry sectors from this same
-Hamiltonian and evaluate their transition densities. Pass the final
+callback can prepare several sectors from this same Hamiltonian and
+evaluate transition densities. Use `solver.Prepare` to select CSF Graph
+for fixed total spin or BinSim for determinant sectors. See
+[exact CI selection](fcisolver.md#exact-solver-selection) for explicit STP
+and distributed jobs. Pass the final
 `CITrialOrbitals` from MCSCF to use its accepted orbital frame. Omitting
 the symmetry template argument retains the ordinary unfiltered integral
 interface.

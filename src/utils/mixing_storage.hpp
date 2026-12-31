@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <complex>
+#include <concepts>
 #include <cstddef>
 #include <optional>
 #include <span>
@@ -11,8 +12,15 @@
 #include <type_traits>
 #include <utility>
 
+#include "utils/allocator.hpp"
+#include "utils/blas.hpp"
+#include "utils/lapack.hpp"
 #include "utils/mixing.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/parallel.hpp"
 #include "utils/scratch.hpp"
+#include "utils/solver.hpp"
+#include "utils/storage.hpp"
 
 #if defined(AUTOQC_USE_HDF5)
 namespace autoqc {
@@ -484,7 +492,7 @@ static DiskDIISStats WithDiskDIISWorkspace(const Space& space,
         ArrayMultiply(ArrayMultiply(2, plan->ResidentHistory()),
                       ArrayMultiply(count, sizeof(T)));
   });
-  const auto io_bytes = maximum_io - context.MaxCount(maximum_io - local_io);
+  const auto io_bytes = context.MinCount(local_io);
   const auto file = scratch.Register(file_name);
   try {
     Workspace history(*plan, space, memory.Span(), staging.Span(),

@@ -5,6 +5,7 @@
 #include <array>
 #include <cmath>
 #include <complex>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -17,18 +18,32 @@
 #include <utility>
 
 #include "ao2mo/fitting.hpp"
+#include "ao2mo/plan.hpp"
 #include "method.hpp"
+#include "mol/gto_types.hpp"
+#include "mol/mole.hpp"
 #include "mp/fitted_kernels.hpp"
 #include "mp/mp.hpp"
 #include "mp/response.hpp"
 #include "mp/series_kernels.hpp"
+#include "scf/iteration.hpp"
+#include "utils/autodiff.hpp"
+#include "utils/blas.hpp"
 #include "utils/cast.hpp"
 #include "utils/einsum_response.hpp"
+#include "utils/lapack.hpp"
 #include "utils/linear_solver.hpp"
 #include "utils/memory_plan.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/parallel.hpp"
 #include "utils/resources.hpp"
+#include "utils/solver.hpp"
+#include "utils/threading.hpp"
+#include "wavefunction.hpp"
 #include "wick/contraction.hpp"
 #include "wick/orbital.hpp"
+#include "wick/orbital_kernels.hpp"
+#include "wick/reference.hpp"
 
 namespace autoqc {
 
@@ -73,6 +88,20 @@ class MPSeriesResidualWorkspace {
                 MPSeriesDerivativeProfile<order, T>);
   static constexpr std::size_t kBlocks = (order / 2) * (order / 2 + 3) / 2;
   static constexpr std::size_t kAllBlocks = Kernels::kAmplitudeOrders.size();
+  // The residual uses a prefix of the provider, ordered by grade, then rank.
+  static_assert([] {
+    auto block = 0UZ;
+    for (auto grade = 1UZ; grade <= order / 2; ++grade) {
+      for (auto rank = 1UZ; rank <= grade + 1; ++rank) {
+        if (block >= kAllBlocks ||
+            Kernels::kAmplitudeOrders[block] != std::array{grade, rank}) {
+          return false;
+        }
+        ++block;
+      }
+    }
+    return block == kBlocks;
+  }());
   static constexpr std::size_t kPorts = 20 + kAllBlocks;
   static constexpr std::size_t kAxes =
       2 * (Kernels::kPerturbationOrder / 2 + 1);
@@ -1247,12 +1276,7 @@ class MPSeriesMethod {
       }
       return std::move(out).Value();
     };
-    const EinsumExecutionPolicy execution{
-        execution_.max_threads,
-        execution_.mode == ExecutionMode::kSerial ? EinsumThreading::kSerial
-        : execution_.mode == ExecutionMode::kInnerBlas ? EinsumThreading::kGemm
-                                                       : EinsumThreading::kAuto,
-        execution_.blas};
+    const auto execution = EinsumPolicyFor(execution_);
     constexpr auto spins = std::same_as<W, GhfWaveFunction> ? 1UZ : 2UZ;
     constexpr auto channels = CorrelatedOrbitalWorkspace<Ref>::kFockChannels;
     const auto rank = scf.Report().rank;
@@ -1968,6 +1992,7 @@ class MPSeriesMethod {
       ExecutionContext& context, std::string_view path,
       std::uint64_t generation, CheckpointChart<T>* chart) const;
 #endif
+  struct CollectiveWorkspace;
   struct OrbitalHessian {
     std::span<const T> direction;
     std::span<T> output;

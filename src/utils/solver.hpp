@@ -18,10 +18,12 @@
 
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
+#include "utils/cast.hpp"
 #include "utils/lapack.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/resources.hpp"
+#include "utils/simd.hpp"
 #include "utils/timer.hpp"
 
 #if defined(_OPENMP)
@@ -70,21 +72,56 @@ double SolverNorm(const Space& space, Vector vector,
   return space.Norm(vector);
 }
 
+template <class Space, class Vector>
+bool SolverFiniteNorm(const Space& space, const Vector& vector) {
+  return std::isfinite(space.Norm(vector));
+}
+
+#if !defined(XSIMD_NO_SUPPORTED_ARCHITECTURE)
+template <class T, class C, class U, std::size_t rank>
+  requires(std::same_as<T, double> || std::same_as<T, std::complex<double>>)
+bool SolverFiniteNorm(const NDArraySpace<T, C>& space,
+                      NDArray<U, rank> vector) {
+  using V = SimdBatch<double>;
+  if (vector.Size() >= V::size && vector.IsContiguous()) {
+    space.Validate(vector);
+    const auto n =
+        ArrayMultiply(vector.Size(), std::same_as<T, double> ? 1UZ : 2UZ);
+    // ||x||_2 <= n max |x_i|. Keep the scaled norm for possible overflow.
+    const auto* x = reinterpret_cast<const double*>(vector.data());
+    const auto limit = std::numeric_limits<double>::max() / as<double>(n);
+    auto valid = xsimd::abs(V::load_unaligned(x)) <= V(limit);
+    auto i = V::size;
+    for (; i + V::size <= n; i += V::size) {
+      valid &= xsimd::abs(V::load_unaligned(x + i)) <= V(limit);
+    }
+    if (xsimd::all(valid) && std::all_of(x + i, x + n, [&](double v) {
+          return std::abs(v) <= limit;
+        })) {
+      return true;
+    }
+  }
+  return std::isfinite(space.Norm(vector));
+}
+#endif
+
 struct SolverExecutionPolicy {
   int max_threads = 1;
   BlasCapabilities blas = ConfiguredBlasCapabilities();
 };
-inline int SolverThreads(SolverExecutionPolicy policy) {
+constexpr int SolverThreads(SolverExecutionPolicy policy) {
   ArrayRequire(policy.max_threads > 0, ArrayErrorCode::kThread);
   ArrayRequire(BlasCapabilitiesCompatible(policy.blas),
                ArrayErrorCode::kBackend);
   int threads = policy.max_threads;
 #if defined(_OPENMP)
-  if (omp_get_level() > 0) {
-    threads = 1;
-    ArrayRequire(omp_get_num_threads() == 1 ||
-                     policy.blas.concurrent_calls == BlasSupport::kSupported,
-                 ArrayErrorCode::kBackend);
+  if !consteval {
+    if (omp_get_level() > 0) {
+      threads = 1;
+      ArrayRequire(omp_get_num_threads() == 1 ||
+                       policy.blas.concurrent_calls == BlasSupport::kSupported,
+                   ArrayErrorCode::kBackend);
+    }
   }
 #endif
   ArrayRequire(policy.blas.SupportsThreads(threads), ArrayErrorCode::kBackend);
@@ -93,7 +130,7 @@ inline int SolverThreads(SolverExecutionPolicy policy) {
 
 struct SolverTolerance {
   double absolute = 1e-12, relative = 1e-10;
-  void Validate() const {
+  constexpr void Validate() const {
     ArrayRequire(std::isfinite(absolute) && absolute >= 0 &&
                      std::isfinite(relative) && relative >= 0,
                  ArrayErrorCode::kNumeric);
@@ -357,12 +394,10 @@ class SolverWorkspacePlan {
  public:
   using Storage = typename Space::StorageScalar;
   using Scalar = typename Space::Scalar;
-  static SolverWorkspacePlan Prepare(const Space& space, std::size_t vectors,
-                                     std::size_t coefficients,
-                                     std::size_t real = 0,
-                                     std::size_t integer = 0,
-                                     LapackWorkspaceSize lapack = {},
-                                     std::size_t limit = kMaxAllocation) {
+  static constexpr SolverWorkspacePlan Prepare(
+      const Space& space, std::size_t vectors, std::size_t coefficients,
+      std::size_t real = 0, std::size_t integer = 0,
+      LapackWorkspaceSize lapack = {}, std::size_t limit = kMaxAllocation) {
     ArrayRequire(lapack.info == 0, ArrayErrorCode::kBackend);
     const std::array requests{
         ModuleMemorySlot::For<Storage>(space.StorageElements(vectors), 0, 1,
@@ -378,13 +413,13 @@ class SolverWorkspacePlan {
                                    MemoryPurpose::kPhase)};
     return {ModuleMemoryPlan<7>::Prepare(requests, false, limit), vectors};
   }
-  const ModuleMemoryPlan<7>& Memory() const {
+  constexpr const ModuleMemoryPlan<7>& Memory() const {
     return memory_;
   }
-  std::size_t Bytes() const {
+  constexpr std::size_t Bytes() const {
     return memory_.Bytes();
   }
-  std::size_t Vectors() const {
+  constexpr std::size_t Vectors() const {
     return vectors_;
   }
   MemoryResult<Buffer<std::byte>> Allocate(Allocator allocator) const {
@@ -392,7 +427,7 @@ class SolverWorkspacePlan {
   }
 
  private:
-  SolverWorkspacePlan(ModuleMemoryPlan<7> memory, std::size_t vectors)
+  constexpr SolverWorkspacePlan(ModuleMemoryPlan<7> memory, std::size_t vectors)
       : memory_(memory), vectors_(vectors) {}
   ModuleMemoryPlan<7> memory_;
   std::size_t vectors_;

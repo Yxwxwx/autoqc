@@ -305,22 +305,37 @@ if(AUTOQC_BUILD_SDK)
   endif()
   file(GLOB autoqc_catalog_inputs CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/basis/*.nw")
   set(autoqc_catalog_header "${PROJECT_BINARY_DIR}/generated/mol/basis_catalog_data.hpp")
+  set(autoqc_autoaux_header "${PROJECT_BINARY_DIR}/generated/mol/autoaux_data.hpp")
   set(autoqc_catalog_manifest "${PROJECT_BINARY_DIR}/${CMAKE_INSTALL_DATADIR}/autoqc/basis/catalog.json")
   set(autoqc_catalog_names)
+  set(autoqc_payload_dir "${PROJECT_BINARY_DIR}/generated/mol/payloads")
+  set(autoqc_basis_objects)
   foreach(input IN LISTS autoqc_catalog_inputs)
     get_filename_component(name "${input}" NAME)
     string(APPEND autoqc_catalog_names "${name}\n")
+    list(LENGTH autoqc_basis_objects index)
+    list(APPEND autoqc_basis_objects "${autoqc_payload_dir}/${index}.cpp")
   endforeach()
+  list(APPEND autoqc_basis_objects "${autoqc_payload_dir}/spinor.cpp" "${autoqc_payload_dir}/atomic.cpp")
   file(GENERATE OUTPUT "${PROJECT_BINARY_DIR}/catalog-inputs.txt" CONTENT "${autoqc_catalog_names}")
-  add_custom_command(OUTPUT "${autoqc_catalog_header}" "${autoqc_catalog_manifest}"
+  add_custom_command(OUTPUT "${autoqc_catalog_header}" "${autoqc_catalog_manifest}" "${autoqc_autoaux_header}"
+    BYPRODUCTS ${autoqc_basis_objects}
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${PROJECT_SOURCE_DIR}/basis"
       "${PROJECT_BINARY_DIR}/${CMAKE_INSTALL_DATADIR}/autoqc/basis"
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${PROJECT_BINARY_DIR}/generated/mol"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${autoqc_payload_dir}"
     COMMAND ${autoqc_catalog_command} --catalog "${PROJECT_BINARY_DIR}/catalog-inputs.txt"
-      "${PROJECT_SOURCE_DIR}/basis" "${autoqc_catalog_header}" "${autoqc_catalog_manifest}"
+      "${PROJECT_SOURCE_DIR}/basis" "${autoqc_catalog_header}" "${autoqc_catalog_manifest}" "${autoqc_autoaux_header}" "${autoqc_payload_dir}"
     DEPENDS ${autoqc_catalog_generator} ${autoqc_catalog_inputs} "${PROJECT_BINARY_DIR}/catalog-inputs.txt"
     VERBATIM)
-  add_custom_target(autoqc_catalog DEPENDS "${autoqc_catalog_header}" "${autoqc_catalog_manifest}")
+  add_custom_target(autoqc_catalog DEPENDS "${autoqc_catalog_header}" "${autoqc_catalog_manifest}" "${autoqc_autoaux_header}")
+  # One archive member per version, so a literal links only the selected data.
+  add_library(autoqc_basis_payloads STATIC ${autoqc_basis_objects})
+  add_dependencies(autoqc_basis_payloads autoqc_catalog)
+  set_target_properties(autoqc_basis_payloads PROPERTIES EXPORT_NAME basis_payloads POSITION_INDEPENDENT_CODE ON UNITY_BUILD OFF)
+  target_precompile_headers(autoqc_basis_payloads PRIVATE <mol/basis.hpp>)
+  target_link_libraries(autoqc_basis_payloads PRIVATE autoqc::basis)
+  target_compile_definitions(autoqc_basis_payloads PUBLIC AUTOQC_SDK_ANGULAR=1)
+  install(TARGETS autoqc_basis_payloads EXPORT autoqcCoreTargets)
   add_library(autoqc_sdk INTERFACE)
   add_library(autoqc::sdk ALIAS autoqc_sdk)
   set_target_properties(autoqc_sdk PROPERTIES EXPORT_NAME sdk)
@@ -377,7 +392,7 @@ if(AUTOQC_BUILD_SDK)
     install(FILES "${autoqc_cc_generated}" DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/cc)
     install(FILES "${autoqc_orbital_generated}" DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/wick)
   endif()
-  target_link_libraries(autoqc_sdk INTERFACE autoqc::mole Threads::Threads)
+  target_link_libraries(autoqc_sdk INTERFACE autoqc::mole autoqc_basis_payloads Threads::Threads)
   if(TARGET autoqc_mp_autodiff)
     target_link_libraries(autoqc_sdk INTERFACE autoqc::mp_autodiff)
   elseif(AUTOQC_ENABLE_AUTODIFF)
@@ -390,7 +405,7 @@ if(AUTOQC_BUILD_SDK)
     $<BUILD_INTERFACE:AUTOQC_BASIS_FROM_HEADER="../../basis/">
     $<INSTALL_INTERFACE:AUTOQC_BASIS_FROM_HEADER="${autoqc_basis_from_header}/">)
   install(TARGETS autoqc_sdk EXPORT autoqcCoreTargets)
-  install(FILES src/mol/mole_builder.hpp src/mol/atomic.hpp src/mol/auxiliary.hpp src/mol/basis_catalog.hpp "${autoqc_catalog_header}"
+  install(FILES src/mol/mole_builder.hpp src/mol/atomic.hpp src/mol/auxiliary.hpp src/mol/autoaux.hpp src/mol/basis_catalog.hpp "${autoqc_catalog_header}" "${autoqc_autoaux_header}"
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/mol)
   install(FILES src/df.hpp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc)
   install(DIRECTORY basis/ DESTINATION ${CMAKE_INSTALL_DATADIR}/autoqc/basis)
@@ -795,6 +810,17 @@ if(AUTOQC_BUILD_PCH AND (NOT AUTOQC_BUILD_SDK OR NOT AUTOQC_ENABLE_NUMERICS OR
    NOT CMAKE_BUILD_TYPE OR NOT UNIX))
   message(FATAL_ERROR "SDK PCH requires a native Clang single-config numerical SDK")
 endif()
+if(AUTOQC_BUILD_PCH OR (TARGET autoqc_basis_payloads AND CMAKE_CXX_COMPILER_ID MATCHES "Clang"))
+  # Cluster nodes may package identical headers with different timestamps.
+  include(CheckCXXCompilerFlag)
+  set(autoqc_pch_validation -fpch-validate-input-files-content)
+  check_cxx_compiler_flag("${autoqc_pch_validation}" AUTOQC_HAS_PCH_CONTENT_VALIDATION)
+  if(NOT AUTOQC_HAS_PCH_CONTENT_VALIDATION)
+    unset(autoqc_pch_validation)
+  elseif(TARGET autoqc_basis_payloads)
+    target_compile_options(autoqc_basis_payloads PRIVATE "${autoqc_pch_validation}")
+  endif()
+endif()
 file(RELATIVE_PATH autoqc_precompile_from_module "/${CMAKE_INSTALL_LIBDIR}/cmake/autoqc" "/")
 get_filename_component(autoqc_precompile_compiler "${CMAKE_CXX_COMPILER}" REALPATH)
 file(SIZE "${autoqc_precompile_compiler}" autoqc_precompile_compiler_size)
@@ -812,7 +838,7 @@ write_basic_package_version_file(${CMAKE_CURRENT_BINARY_DIR}/autoqcConfigVersion
   COMPATIBILITY SameMajorVersion)
 set(autoqc_utils_headers
   src/utils/allocator.hpp src/utils/cast.hpp src/utils/ndarray.hpp src/utils/einsum.hpp
-  src/utils/symmetry.hpp src/utils/point_group.hpp src/utils/double_group.hpp src/utils/group_action.hpp src/utils/symmetry_basis.hpp src/utils/ga.hpp src/utils/blas.hpp src/utils/simd.hpp
+  src/utils/combinatorics.hpp src/utils/symmetry.hpp src/utils/point_group.hpp src/utils/double_group.hpp src/utils/group_action.hpp src/utils/symmetry_basis.hpp src/utils/ga.hpp src/utils/blas.hpp src/utils/simd.hpp
   src/utils/timer.hpp src/utils/resources.hpp src/utils/solver.hpp
   src/utils/orthogonalization.hpp src/utils/linear_solver.hpp src/utils/ga_solver.hpp src/utils/linear_solver_storage.hpp
   src/utils/eigensolver.hpp src/utils/eigensolver_storage.hpp src/utils/ga_space.hpp src/utils/kramers.hpp src/utils/mixing.hpp src/utils/mixing_storage.hpp src/utils/mixing_lbfgs.hpp src/utils/newton.hpp
@@ -841,9 +867,9 @@ if(TARGET autoqc_icmr_kernels)
       DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/${method})
     list(APPEND autoqc_ic_headers src/${method}/${method}.hpp)
   endforeach()
-  install(FILES src/nevpt2/mps_response.hpp src/nevpt2/uncontracted.hpp
+  install(FILES src/nevpt2/plan.hpp src/nevpt2/mps_response.hpp src/nevpt2/uncontracted.hpp
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/nevpt2)
-  list(APPEND autoqc_ic_headers src/nevpt2/mps_response.hpp src/nevpt2/uncontracted.hpp)
+  list(APPEND autoqc_ic_headers src/nevpt2/plan.hpp src/nevpt2/mps_response.hpp src/nevpt2/uncontracted.hpp)
 endif()
 set(autoqc_cc_headers src/cc/quadruples.hpp src/cc/hierarchy_orbital.hpp src/cc/hierarchy.hpp src/cc/coupling.hpp src/cc/equations.hpp src/cc/cc.hpp src/cc/rocc.hpp src/cc/response.hpp src/cc/distributed_rocc.hpp src/cc/orbital.hpp src/cc/storage.hpp src/cc/checkpoint.hpp src/cc/distributed.hpp src/cc/distributed_ccsd.hpp src/cc/distributed_uccsd.hpp src/cc/distributed_hierarchy.hpp src/cc/distributed_coupling.hpp src/cc/distributed_psa.hpp src/cc/distributed_psa_response.hpp src/cc/uccsd_storage.hpp src/cc/molecular_distributed.hpp src/cc/distributed_orbital.hpp src/cc/iteration.hpp)
 list(APPEND autoqc_cc_headers src/cc/iteration_storage.hpp)
@@ -855,13 +881,13 @@ set(autoqc_ci_headers src/ci/fcisolver.hpp src/ci/integrals.hpp src/ci/sigma.hpp
   src/ci/dmrg.hpp src/ci/dmrg_rdm.hpp src/ci/rdm_layout.hpp src/ci/casci.hpp src/ci/orbital_frame.hpp
   src/ci/dmrg_partner.hpp src/ci/dmrg_response.hpp src/ci/dmrg_mps_norm.hpp src/ci/dmrg_big_site.hpp src/ci/dmrg_occupation.hpp
   src/ci/space.hpp src/ci/abelian_space.hpp src/ci/relativistic.hpp src/ci/stp_space.hpp
-  src/ci/stp_sigma.hpp src/ci/spatial_space.hpp src/ci/double_group_space.hpp
+  src/ci/stp_sigma.hpp src/ci/binsim.hpp src/ci/spinor_binsim.hpp src/ci/spatial_space.hpp src/ci/double_group_space.hpp
   src/ci/csf_space.hpp src/ci/csf_sigma.hpp src/ci/pair_storage.hpp
   src/ci/checkpoint.hpp src/ci/relativistic_eri.hpp)
 install(FILES ${autoqc_ci_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/ci)
 set(autoqc_mcscf_headers src/mcscf/active.hpp src/mcscf/checkpoint.hpp src/mcscf/integrals.hpp
-  src/mcscf/mcscf.hpp src/mcscf/orbital.hpp src/mcscf/root_overlap.hpp
-  src/mcscf/states.hpp src/mcscf/superci.hpp src/mcscf/wmk.hpp)
+  src/mcscf/mcscf.hpp src/mcscf/orbital.hpp src/mcscf/reference.hpp src/mcscf/root_overlap.hpp
+  src/mcscf/states.hpp src/mcscf/superci.hpp src/mcscf/wmk.hpp src/mcscf/wmk_model.hpp)
 install(FILES ${autoqc_mcscf_headers}
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/mcscf)
 install(FILES examples/README.md
@@ -880,6 +906,10 @@ install(FILES examples/README.md
   examples/23_orbital_preparation_rkb.cpp
   examples/24_prepared_mcscf.cpp
   DESTINATION ${CMAKE_INSTALL_DATADIR}/autoqc/examples)
+if(TARGET autoqc_icmr_kernels AND AUTOQC_GTO_BACKEND MATCHES "^(Md|Libcint)$")
+  install(FILES examples/25_hbr_4c_nevpt2.cpp
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/autoqc/examples)
+endif()
 if(TARGET autoqc_icmr_kernels AND AUTOQC_ENABLE_LIBCINT)
   install(FILES examples/12_mr_single_state.cpp
     examples/13_mr_multistate.cpp
@@ -946,7 +976,7 @@ if(AUTOQC_RUNTIME_SIMD)
   list(APPEND autoqc_sdk_sources cmake/IsolateSimd.cmake)
 endif()
 if(AUTOQC_BUILD_SDK)
-  list(APPEND autoqc_sdk_sources src/mol/mole_builder.hpp src/mol/atomic.hpp src/mol/auxiliary.hpp src/df.hpp
+  list(APPEND autoqc_sdk_sources src/mol/mole_builder.hpp src/mol/atomic.hpp src/mol/auxiliary.hpp src/mol/autoaux.hpp src/df.hpp
     src/mol/basis_catalog.hpp src/main.cpp cmake/autoqc-driver.conf.in)
 endif()
 foreach(header IN LISTS autoqc_sdk_sources)

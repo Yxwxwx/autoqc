@@ -21,6 +21,7 @@
 #include "mol/mole.hpp"
 #include "utils/allocator.hpp"
 #include "utils/cast.hpp"
+#include "utils/combinatorics.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
 
@@ -260,6 +261,12 @@ void SphericalToSpinorInto(std::uint32_t l,
                            NDArray<std::complex<double>, 2> output,
                            int kappa = 0);
 
+// Under inversion about the common center an SS pair gains two
+// additional minus signs, so the same rule holds for LL and SS.
+constexpr bool GtoOddTriple(std::uint32_t a, std::uint32_t b, std::uint32_t q) {
+  return ((a + b + q) & 1U) != 0;
+}
+
 enum class GtoBackend : std::uint8_t { kLibcint, kMd, kLibintx, kLibint2 };
 enum class GtoOperator : std::uint8_t {
   kOverlap,
@@ -390,6 +397,63 @@ class GtoPlan {
   GtoPlan(GtoRequest request, std::span<const MoleView> inputs,
           std::span<const GtoTask> tasks, Allocator planner_allocator,
           std::size_t execution_limit = kMaxAllocation);
+  // Logical shell tasks and physical storage for one component. Backend
+  // availability, numerical screening and worker scratch are separate.
+  struct Layout {
+    std::array<std::size_t, 4> shape{};
+    std::size_t rank{}, count{}, stored_blocks{}, component_bytes{};
+    GtoSymmetry symmetry{};
+    bool compact{}, symmetric{};
+    constexpr std::span<const std::size_t> Shape() const& {
+      ArrayRequire(rank <= shape.size(), ArrayErrorCode::kLayout);
+      return std::span(shape).first(rank);
+    }
+    constexpr std::span<const std::size_t> Shape() const&& = delete;
+  };
+  static constexpr Layout Describe(GtoRequest request,
+                                   const BasisLayoutCounts& basis,
+                                   GtoSymmetry symmetry) {
+    const auto rep = request.representation;
+    ArrayRequire(rep <= AoRepresentation::kSpinor &&
+                     request.op <= GtoOperator::kP1VXP1 &&
+                     request.backend <= GtoBackend::kLibint2,
+                 ArrayErrorCode::kLayout);
+    Layout out;
+    out.symmetric =
+        request.op == GtoOperator::kCoulomb && rep != AoRepresentation::kSpinor;
+    ArrayRequire(symmetry <= GtoSymmetry::kS8 &&
+                     (symmetry == GtoSymmetry::kS1 || out.symmetric),
+                 ArrayErrorCode::kLayout);
+    out.symmetry = symmetry;
+    const auto n = basis.nao[as<std::size_t>(rep)], shells = basis.shells;
+    const auto pairs = [](std::size_t size) {
+      return PairCount(size, PairKind::kSymmetric);
+    };
+    const auto arity = GtoRank(request.op);
+    if (symmetry == GtoSymmetry::kS1) {
+      out.rank = arity;
+      std::fill_n(out.shape.begin(), arity, n);
+    } else if (symmetry == GtoSymmetry::kS4) {
+      out.rank = 2;
+      out.shape[0] = out.shape[1] = pairs(n);
+    } else {
+      out.rank = 1;
+      out.shape[0] = pairs(pairs(n));
+    }
+    out.component_bytes = ArrayMultiply(ArrayProduct(out.Shape()),
+                                        rep == AoRepresentation::kSpinor
+                                            ? sizeof(std::complex<double>)
+                                            : sizeof(double));
+    const auto rows =
+        out.symmetric ? pairs(shells) : ArrayMultiply(shells, shells);
+    out.count = arity == 2      ? rows
+                : out.symmetric ? pairs(rows)
+                                : ArrayMultiply(rows, rows);
+    out.compact = arity == 4 && (request.backend == GtoBackend::kMd ||
+                                 request.backend == GtoBackend::kLibcint);
+    out.stored_blocks = out.compact ? rows : out.count;
+    return out;
+  }
   // Whole-molecule output, or explicit shell tasks via the constructor above.
   // Native Md and libcint two-electron plans store shell pairs;
   // quartets are generated in bounded batches.
@@ -467,12 +531,6 @@ class GtoPlan {
     std::array<int, 4> shells;
     std::array<std::size_t, 4> shape, factors;
   };
-  struct Whole {
-    std::array<std::size_t, 4> shape;
-    std::size_t rank, count;
-    GtoSymmetry symmetry;
-    bool compact;
-  };
   GtoPlan(const GtoPlan& source, Allocator allocator);
   void Prepare(std::span<const MoleView> inputs, std::span<const GtoTask> tasks,
                Allocator allocator, std::size_t execution_limit);
@@ -501,7 +559,7 @@ class GtoPlan {
   BasisDigest key_{};
   std::optional<BasisDigest> fit_;
   GtoExternalMemory external_{};
-  std::optional<Whole> whole_;
+  std::optional<Layout> whole_;
 };
 
 // One binding per worker; no concurrent calls on the same engine. Plan must
@@ -596,10 +654,13 @@ inline void NormalizeRadialCoefficientsInto(BasisView basis,
                                             std::size_t shell_index,
                                             std::span<double> output) {
   ArrayRequire(shell_index < basis.shells.size(), ArrayErrorCode::kBounds);
-  auto selected = basis;
-  selected.shells = basis.shells.subspan(shell_index, 1);
-  ValidateBasis(selected);
-  const auto& shell = selected.shells[0];
+  const auto& shell = basis.shells[shell_index];
+  const auto* prepared = basis.Prepared();
+  if (!prepared) {
+    auto selected = basis;
+    selected.shells = basis.shells.subspan(shell_index, 1);
+    ValidateBasis(selected);
+  }
   ArrayRequire(output.size() == ArrayMultiply(shell.nprim, shell.nctr));
   ArrayRequire(
       !ArrayRangesOverlap(output.data(), output.size_bytes(),
@@ -611,6 +672,19 @@ inline void NormalizeRadialCoefficientsInto(BasisView basis,
           !ArrayRangesOverlap(output.data(), output.size_bytes(),
                               basis.shells.data(), basis.shells.size_bytes()),
       ArrayErrorCode::kAliasing);
+  if (prepared) {
+    ArrayRequire(ArraySizeAdd(shell.coefficient_offset, output.size()) <=
+                     prepared->normalized.size(),
+                 ArrayErrorCode::kLayout);
+    ArrayRequire(!ArrayRangesOverlap(output.data(), output.size_bytes(),
+                                     prepared->normalized.data(),
+                                     prepared->normalized.size_bytes()),
+                 ArrayErrorCode::kAliasing);
+    std::ranges::copy(
+        prepared->normalized.subspan(shell.coefficient_offset, output.size()),
+        output.begin());
+    return;
+  }
   const auto exponents =
       basis.exponents.subspan(shell.exponent_offset, shell.nprim);
   const auto coefficients =
@@ -726,40 +800,80 @@ inline void CartesianToSphericalInto(std::uint32_t l,
   }
 }
 
-inline void SphericalToSpinorInto(std::uint32_t l,
-                                  NDArray<std::complex<double>, 2> output,
-                                  int kappa) {
+// A fixed m couples to one real harmonic for m=0 and two otherwise.
+// Emit in native row order within each column (p is px,py,pz).
+template <class Emit>
+void ComputeAngularSpinor(std::uint32_t l, int kappa, Emit&& emit) {
+  using C = std::complex<double>;
   const auto spinor = SpinorAngularSize(l, kappa),
              sph = AngularSize(l, AoRepresentation::kSpherical);
-  ArrayRequire(output.shape()[0] == 2 * sph && output.shape()[1] == spinor);
-  ArrayRequire(output.IsNonOverlapping(), ArrayErrorCode::kAliasing);
   for (std::size_t column = 0; column < spinor; ++column) {
     const auto label = LabelSpinor(l, column, kappa);
     for (int spin = 0; spin < 2; ++spin) {
       const int magnetic = (label.two_mj + (spin == 0 ? -1 : 1)) / 2;
+      const auto m = as<std::uint32_t>(std::abs(magnetic));
+      if (m > l) {
+        continue;
+      }
       const auto ll = as<double>(2 * l + 1);
       const double fraction =
           (ll + (spin == 0 ? 1 : -1) * label.two_mj) / (2 * ll);
       const double cg = label.kappa < 0
                             ? std::sqrt(fraction)
                             : (spin == 0 ? -1 : 1) * std::sqrt(1 - fraction);
-      for (std::size_t row = 0; row < sph; ++row) {
-        const int real_m = SphericalMagneticNumber(l, row);
-        std::complex<double> value{};
-        if (magnetic == 0 && real_m == 0) {
-          value = cg;
-        } else if (magnetic != 0 && std::abs(real_m) == std::abs(magnetic)) {
-          const auto coefficient = cg * std::numbers::sqrt2 / 2 *
-                                   (magnetic > 0 && magnetic % 2 ? -1 : 1);
-          value = real_m > 0
-                      ? std::complex<double>(coefficient, 0)
-                      : std::complex<double>(
-                            0, magnetic > 0 ? coefficient : -coefficient);
-        }
-        output.At({as<std::size_t>(spin) * sph + row, column}) = value;
+      const auto base = as<std::size_t>(spin) * sph;
+      if (!m) {
+        emit(base + (l == 1 ? 2U : l), column, C(cg));
+        continue;
+      }
+      const auto coefficient = cg * std::numbers::sqrt2 / 2 *
+                               (magnetic > 0 && magnetic % 2 ? -1 : 1);
+      const C x(coefficient, 0),
+          y(0, magnetic > 0 ? coefficient : -coefficient);
+      if (l == 1) {
+        emit(base, column, x);
+        emit(base + 1, column, y);
+      } else {
+        emit(base + l - m, column, y);
+        emit(base + l + m, column, x);
       }
     }
   }
+}
+
+struct SpinorAngularEntry {
+  std::uint8_t row;
+  std::complex<double> value;
+};
+
+template <class Emit>
+void ForEachAngularSpinor(std::uint32_t l, int kappa, Emit&& emit) {
+#ifdef AUTOQC_SDK_ANGULAR
+  extern const SpinorAngularEntry kSpinorEntries[];
+  extern const std::uint16_t kSpinorOffsets[];
+  const auto width = SpinorAngularSize(l, kappa);
+  // The complete l shell starts after sum(4k + 2, k < l) columns.
+  const auto first = 2 * l * l + (kappa < 0 ? 2 * l : 0);
+  for (auto j = 0UZ; j < width; ++j) {
+    for (auto i = kSpinorOffsets[first + j]; i < kSpinorOffsets[first + j + 1];
+         ++i) {
+      const auto& entry = kSpinorEntries[i];
+      emit(as<std::size_t>(entry.row), j, entry.value);
+    }
+  }
+#else
+  ComputeAngularSpinor(l, kappa, std::forward<Emit>(emit));
+#endif
+}
+
+inline void SphericalToSpinorInto(std::uint32_t l,
+                                  NDArray<std::complex<double>, 2> output,
+                                  int kappa) {
+  ArrayRequire(output.shape()[0] == SpinorAngularSize(l) &&
+               output.shape()[1] == SpinorAngularSize(l, kappa));
+  FillInto(output, std::complex<double>{});
+  ForEachAngularSpinor(
+      l, kappa, [&](auto i, auto j, auto value) { output.At({i, j}) = value; });
 }
 
 // Prepared shell-local spinor values and Cartesian derivatives. Owns normalized

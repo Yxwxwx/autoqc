@@ -18,12 +18,35 @@
 #include <type_traits>
 #include <utility>
 
+#include "cc/cc.hpp"
 #include "cc/checkpoint.hpp"
-#include "cc/distributed_rocc.hpp"
-#include "cc/distributed_uccsd.hpp"
-#include "cc/molecular_distributed.hpp"
+#include "cc/coupling.hpp"
+#include "cc/distributed_coupling.hpp"
+#include "cc/distributed_hierarchy.hpp"
+#include "cc/distributed_rocc.hpp"   // IWYU pragma: export
+#include "cc/distributed_uccsd.hpp"  // IWYU pragma: export
+#include "cc/iteration.hpp"
+#include "cc/molecular_distributed.hpp"  // IWYU pragma: export
 #include "cc/orbital.hpp"
+#include "cc/rocc.hpp"
+#include "method.hpp"
+#include "mol/basis.hpp"
+#include "mol/gto_types.hpp"
+#include "mol/mole_io.hpp"
+#include "scf/iteration.hpp"
+#include "utils/allocator.hpp"
 #include "utils/cast.hpp"
+#include "utils/checkpoint.hpp"
+#include "utils/ga.hpp"
+#include "utils/lapack.hpp"
+#include "utils/memory_plan.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/parallel.hpp"
+#include "utils/scratch.hpp"
+#include "utils/solver.hpp"
+#include "utils/storage.hpp"
+#include "utils/threading.hpp"
+#include "wavefunction.hpp"
 
 namespace autoqc {
 
@@ -38,6 +61,9 @@ class DistributedOOCCSDResult {
       decltype(CC<excitation_rank>(std::declval<const Reference&>()));
   using Inner = decltype(std::declval<const Method&>().Run(
       std::declval<ExecutionContext&>()));
+  ~DistributedOOCCSDResult() = default;
+  DistributedOOCCSDResult(const DistributedOOCCSDResult&) = delete;
+  DistributedOOCCSDResult& operator=(const DistributedOOCCSDResult&) = delete;
   DistributedOOCCSDResult(DistributedOOCCSDResult&&) = default;
   DistributedOOCCSDResult& operator=(DistributedOOCCSDResult&&) = delete;
   bool Converged() const {
@@ -126,20 +152,10 @@ static std::array<std::size_t, 2> CCSDOrbitalShape(
   return {occupied - frozen, occupations.size() - occupied};
 }
 
-static inline std::size_t CCSDOrbitalAvailable(
-    const Mole& molecule, const ExecutionContext& context) {
-  const auto owner = molecule.ResourceOwner();
-  ArrayRequire(bool(owner), ArrayErrorCode::kWorkspace);
-  const auto process = AcquireDefaultResources();
-  const auto used = process->Limit() - process->AvailableBytes();
-  const auto limit = context.MemoryLimit();
-  return std::min(owner->AvailableBytes(), limit - std::min(limit, used));
-}
-
 template <class Reference, CCSinglesPolicy singles, class Work>
 DistributedOOCCSDResult<Reference> OOCCSDMethod<Reference, singles, Work>::Run(
     ExecutionContext& context, std::span<const T> initial_point) const
-  requires(kDistributed)
+  requires kDistributed
 {
   return RunCollective(context, nullptr, initial_point);
 }
@@ -149,7 +165,7 @@ DistributedOOCCSDResult<Reference,
                         OOCCSDMethod<Reference, singles, Work>::kExcitationRank>
 OOCCSDMethod<Reference, singles, Work>::Run(
     ExecutionContext& context, std::span<const T> initial_point) const
-  requires(kDistributedHierarchy)
+  requires kDistributedHierarchy
 {
   return RunCollective<kExcitationRank>(context, nullptr, initial_point);
 }
@@ -159,7 +175,7 @@ DistributedOOCCSDResult<Reference,
                         OOCCSDMethod<Reference, singles, Work>::kExcitationRank>
 OOCCSDMethod<Reference, singles, Work>::RunStationary(
     ExecutionContext& context, std::span<const T> initial_point) const
-  requires(kDistributedHierarchy)
+  requires kDistributedHierarchy
 {
   if constexpr (kRestrictedOpenShell) {
     const auto& molecule = reference_.SCF().Molecule();
@@ -167,7 +183,8 @@ OOCCSDMethod<Reference, singles, Work>::RunStationary(
     if (context.Size() == 1 && owner &&
         amplitude_storage_ == CCAmplitudeStorage::kAuto &&
         execution_.max_threads <= context.ThreadLimit() &&
-        CCSDOrbitalAvailable(molecule, context) == owner->AvailableBytes()) {
+        molecule.AvailableBytes(context.MemoryLimit()) ==
+            owner->AvailableBytes()) {
       context.CheckThread();
       try {
         std::pair<CCSDReport, SolverReport> inner_reports;
@@ -197,13 +214,14 @@ OOCCSDMethod<Reference, singles, Work>::RunStationary(
             ArrayMultiply(2, ArraySizeAdd(memory.Bytes(), metadata));
         const auto publication =
             ArraySizeAdd(banks, ArrayMultiply(coefficients.Size(), sizeof(T)));
-        context.Require(publication <= CCSDOrbitalAvailable(molecule, context),
-                        ArrayErrorCode::kWorkspace);
+        context.Require(
+            publication <= molecule.AvailableBytes(context.MemoryLimit()),
+            ArrayErrorCode::kWorkspace);
         result.coefficients_ = GtoAllocate<T>(allocator, coefficients.Size());
         CopyInto(coefficients,
                  NDArray<T, 2>(result.coefficients_.Span(), shape));
-        result.point_ = std::move(local.point_);
-        result.gradient_ = std::move(local.gradient_);
+        result.point_ = std::move(local.point_buffer);
+        result.gradient_ = std::move(local.gradient_buffer);
         auto& state = result.state_.emplace(Inner{});
         state.owner_ = owner;
         for (auto* buffer : {&state.state_, &state.left_}) {
@@ -245,7 +263,8 @@ OOCCSDMethod<Reference, singles, Work>::RunStationary(
           throw;
         }
       } catch (const std::bad_alloc&) {
-        // The tiled operator can fit when the prepared local operator cannot.
+        return RunCollective<kExcitationRank, true>(context, nullptr,
+                                                    initial_point);
       }
     }
   }
@@ -256,7 +275,7 @@ OOCCSDMethod<Reference, singles, Work>::RunStationary(
 template <class Reference, CCSinglesPolicy singles, class Work>
 DistributedOOCCSDResult<Reference> OOCCSDMethod<Reference, singles, Work>::Run(
     ScratchSession& scratch, std::span<const T> initial_point) const
-  requires(kDistributed)
+  requires kDistributed
 {
   return RunCollective(scratch.Context(), &scratch, initial_point);
 }
@@ -266,7 +285,7 @@ DistributedOOCCSDResult<Reference,
                         OOCCSDMethod<Reference, singles, Work>::kExcitationRank>
 OOCCSDMethod<Reference, singles, Work>::Run(
     ScratchSession& scratch, std::span<const T> initial_point) const
-  requires(kDistributedHierarchy)
+  requires kDistributedHierarchy
 {
   return RunCollective<kExcitationRank>(scratch.Context(), &scratch,
                                         initial_point);
@@ -277,7 +296,7 @@ DistributedOOCCSDResult<Reference,
                         OOCCSDMethod<Reference, singles, Work>::kExcitationRank>
 OOCCSDMethod<Reference, singles, Work>::RunStationary(
     ScratchSession& scratch, std::span<const T> initial_point) const
-  requires(kDistributedHierarchy)
+  requires kDistributedHierarchy
 {
   return RunCollective<kExcitationRank, true>(scratch.Context(), &scratch,
                                               initial_point);
@@ -298,7 +317,7 @@ OOCCSDMethod<Reference, singles, Work>::RunToCheckpoint(
     std::span<const T> initial_point, std::string_view name,
     std::uint64_t generation, std::string_view restart_path,
     std::uint64_t restart_generation) const
-  requires(kDistributedHierarchy)
+  requires kDistributedHierarchy
 {
   auto& context = scratch.Context();
   context.Validate([&] {
@@ -456,7 +475,7 @@ OOCCSDMethod<Reference, singles, Work>::RunCollective(
   const auto& molecule = scf.Molecule();
   const auto owner = molecule.ResourceOwner();
   const auto available = [&] {
-    return CCSDOrbitalAvailable(molecule, context);
+    return molecule.AvailableBytes(context.MemoryLimit());
   };
   const auto allocator = molecule.GetAllocator();
   const std::array coefficient_shape{scf.Frame().dimension, scf.Report().rank};
@@ -1225,7 +1244,7 @@ OOCCSDMethod<Reference, singles, Work>::RunCollective(
 }
 
 #if defined(AUTOQC_USE_HDF5)
-enum class OOCCSDCheckpointField : std::size_t {
+enum class OOCCSDCheckpointField : std::uint8_t {
   kBuild = 6,
   kReference,
   kStatus = 11,
@@ -1599,7 +1618,7 @@ static auto OOCCSDCheckpointDenseDigest(
   return replicated;
 }
 
-static inline auto OOCCSDCheckpointDigest(
+inline auto OOCCSDCheckpointDigest(
     ExecutionContext& context, const OOCCSDCheckpointHeader& header,
     const std::array<std::uint64_t, 4>& replicated,
     const std::array<std::uint64_t, 4>& local) {
@@ -1725,7 +1744,8 @@ ScratchPath OOCCSDMethod<Reference, singles, Work>::SaveCheckpoint(
     ArrayRequire(cc.converged && r.primal_status == SolverStatus::kConverged &&
                      r.adjoint_status == SolverStatus::kConverged,
                  ArrayErrorCode::kNumeric);
-    layout.SetShape(scf, frozen_core_, CCSDOrbitalAvailable(molecule, context));
+    layout.SetShape(scf, frozen_core_,
+                    molecule.AvailableBytes(context.MemoryLimit()));
     if constexpr (kDistributedPSAHierarchy) {
       layout.template SetCompactCounts<
           typename DistributedCheckpointResult::Inner>();
@@ -1794,7 +1814,7 @@ ScratchPath OOCCSDMethod<Reference, singles, Work>::SaveCheckpoint(
   }
   const auto specs = layout.template Arrays<T>();
   BudgetAllocator budget(molecule.GetAllocator(),
-                         CCSDOrbitalAvailable(molecule, context));
+                         molecule.AvailableBytes(context.MemoryLimit()));
   return WithDistributedCCSDCheckpointIO<T>(
       context, budget,
       [&](Allocator a, std::size_t bytes) {
@@ -1948,7 +1968,8 @@ auto OOCCSDMethod<Reference, singles, Work>::LoadCheckpointImpl(
   std::size_t c = 0, x = 0;
   context.Validate([&] {
     reference_.Validate();
-    layout.SetShape(scf, frozen_core_, CCSDOrbitalAvailable(molecule, context));
+    layout.SetShape(scf, frozen_core_,
+                    molecule.AvailableBytes(context.MemoryLimit()));
     if constexpr (kDistributedPSAHierarchy) {
       layout.template SetCompactCounts<Inner>();
     } else if constexpr (kDistributedHierarchy) {
@@ -1965,7 +1986,8 @@ auto OOCCSDMethod<Reference, singles, Work>::LoadCheckpointImpl(
     c = ArrayProduct(orbitals);
     x = ArraySizeAdd(counts[0], counts[1]);
   });
-  context.MatchWords(std::array<std::uint64_t, 2>{bool(target), generation});
+  context.MatchWords(
+      std::array<std::uint64_t, 2>{as<bool>(target), generation});
   context.Require(!target || (kDistributedHierarchy &&
                               &target->files->Context() == &context),
                   ArrayErrorCode::kLayout);
@@ -1987,11 +2009,12 @@ auto OOCCSDMethod<Reference, singles, Work>::LoadCheckpointImpl(
     state.backend_ = backend_;
     state.scale_ = reference_.HamiltonianModel().CoulombScale();
     state.amplitudes_.emplace(context, allocator, state.Domains(), state.kWidth,
-                              CCSDOrbitalAvailable(molecule, context));
+                              molecule.AvailableBytes(context.MemoryLimit()));
     state.adjoints_.emplace(context, allocator, state.Domains(), state.kWidth,
-                            CCSDOrbitalAvailable(molecule, context));
+                            molecule.AvailableBytes(context.MemoryLimit()));
   }
-  BudgetAllocator budget(allocator, CCSDOrbitalAvailable(molecule, context));
+  BudgetAllocator budget(allocator,
+                         molecule.AvailableBytes(context.MemoryLimit()));
   const auto query = [&] {
     if constexpr (kDistributedPSAHierarchy) {
       std::array<GlobalArraySpec<1>, layout.kBlocks> specs;
@@ -2103,11 +2126,12 @@ auto OOCCSDMethod<Reference, singles, Work>::LoadCheckpointImpl(
           } else if constexpr (kUnrestricted && !kDistributedHierarchy) {
             result.state_.emplace(Inner(scf));
             auto& state = *result.state_;
-            state.right_.Allocate(context, allocator, layouts->first,
-                                  CCSDOrbitalAvailable(molecule, context));
+            state.right_.Allocate(
+                context, allocator, layouts->first,
+                molecule.AvailableBytes(context.MemoryLimit()));
             state.left_.emplace().Allocate(
                 context, allocator, layouts->first,
-                CCSDOrbitalAvailable(molecule, context));
+                molecule.AvailableBytes(context.MemoryLimit()));
           } else if constexpr (kDistributedHierarchy) {
             result.state_.emplace(Inner{});
             auto& state = *result.state_;
@@ -2126,12 +2150,14 @@ auto OOCCSDMethod<Reference, singles, Work>::LoadCheckpointImpl(
               });
             }
             if (!target) {
-              Inner::AllocateBank(context, allocator, layouts->first,
-                                  CCSDOrbitalAvailable(molecule, context),
-                                  state.state_, state.blocks_);
-              Inner::AllocateBank(context, allocator, layouts->first,
-                                  CCSDOrbitalAvailable(molecule, context),
-                                  state.left_, state.left_blocks_);
+              Inner::AllocateBank(
+                  context, allocator, layouts->first,
+                  molecule.AvailableBytes(context.MemoryLimit()), state.state_,
+                  state.blocks_);
+              Inner::AllocateBank(
+                  context, allocator, layouts->first,
+                  molecule.AvailableBytes(context.MemoryLimit()), state.left_,
+                  state.left_blocks_);
               state.left_ready_ = true;
             }
           } else if constexpr (!kRestrictedOpenShell) {
@@ -2145,7 +2171,7 @@ auto OOCCSDMethod<Reference, singles, Work>::LoadCheckpointImpl(
             auto& state = *result.state_;
             state.owner_ = molecule.ResourceOwner();
             state.PrepareLeft(allocator,
-                              CCSDOrbitalAvailable(molecule, context));
+                              molecule.AvailableBytes(context.MemoryLimit()));
             std::ranges::fill(state.left_->values.Span(), T{});
           }
           {

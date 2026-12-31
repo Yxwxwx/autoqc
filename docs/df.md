@@ -11,9 +11,10 @@
 #include "utils/msg.hpp"
 
 int main() {
-  const auto mol = autoqc::Mole::Create()
+  constexpr auto plan = autoqc::Mole::Create()
       .Atom("H", 0, 0, 0).Atom("H", 0, 0, .74)
-      .Basis("sto-3g").MaxMemory(128).Build();
+      .Basis("sto-3g").MaxMemory(128).Prepare();
+  const auto mol = plan.Build();
 
   autoqc::DF ri(mol), cd(mol);
   ri.Build("cc-pvdz-rifit");
@@ -45,6 +46,36 @@ Gaunt、Breit、导数算符和分开构建的原子参考计算保留各自的�
 不适用的 AO 表示会报错。改变基组、几何或分解阈值后，原因子的身份不能复用。
 
 ## 辅助基和 RI
+
+像 [HBr 示例](../examples/25_hbr_4c_nevpt2.cpp) 中的
+`DHF(mol).DensityFit("cc-pvtz-jkfit")` 和 `ri.Build("cc-pvdz-rifit")`，
+辅助基组字面量在编译时绑定 SDK 内的只读数值。运行期的名字可传 `std::string_view`。
+省略名字时按实际轨道基组和元素选择。度量、截断秩和三指标积分在运行时计算。
+
+对已有的 `constexpr` 分子规格 `spec`，可以提前检查辅助基和三指标因子的尺寸。
+
+```cpp
+constexpr auto fit = autoqc::DFPlan<spec.NumShells()>(spec, "autoaux");
+static_assert(fit.AuxiliaryCount() > 0);
+static_assert(fit.Factors().Bytes() <= spec.MaxMemoryBytes());
+const auto mol = spec.Prepare().Build();
+autoqc::DF ri(mol);
+ri.Build(fit);
+```
+
+目录生成时保存 AutoAux 每个角动量通道的首指数与长度，可用
+`AutoAuxPlan::ForEach` 在常量求值中逐壳展开。`constexpr` 轨道基携带默认拟合基的候选绑定。
+自动选基时，`constexpr DFPlan` 为每套选中的命名辅助基保存独立绑定，混合基也无需读文件。
+运行期文件和自定义视图仍走动态路径。
+`fit.Auxiliary()` 记录建辅助分子的驻留与峰值字节，两者均已包含
+`compiled_bytes` 的静态数据预留。`Factors()` 按未截断秩计费，`MetricBytes(root)` 区分主进程
+和其他进程的度量工作区。实际保留秩由数值分解确定。给定秩和剩余额度后，
+`Panel<T>` 用同一份壳行前缀分配各 rank 的工作，计入每个并发 worker 的缓存。
+上例的容量检查只覆盖因子。`fit.Memory(retained, owner, ranks)` 还计算辅助分子、
+度量与最小面板的分阶段峰值，可接入[跨阶段预检](memory_plan.md)。
+`fit.CommunicationBytes(retained, ranks)` 给出各接收方的有效载荷总量，包含保留秩、
+变换矩阵和配对行，排除协议与网络开销。按拥有者逐行广播时可与各 rank 的
+`Stats().received_bytes` 增量之和核对。分组交换的配对行不计入该广播计数器。
 
 `Build()` 按中心从安装的 [Basis Set Exchange](https://www.basissetexchange.org/)
 快照查找。以原轨道基组的完整身份匹配目录，再检查元素覆盖。先尝试同名
@@ -110,6 +141,15 @@ GTO 约定。spin-free SS 取解耦自旋基中两个对角块的平均。
 
 ## 收缩与内存
 
+`GtoSpinorTransform` 按壳层准备实球谐与原生旋量之间的系数及其伴随，
+每行至多四项。设 `m` 为旋量 AO 数，`StorageBytes(m)` 在编译期给出映射的容量。
+准备时直接枚举非零系数，省去每个角动量的稠密临时矩阵。
+`DF` 和非拟合的旋量变换复用这个表示。四分量拟合 J/K 的 LL 投影在 `m < 128`
+且预算允许时仍用稠密矩阵，保持小体系 Fock 的求和次序。
+
+三个壳中心重合且角动量和为奇数时，反演对称性使三中心 Coulomb 积分为零。
+SS 块的两个动量算符保持总奇偶性。该规则只用于精确重合的中心。
+
 - `GetJKInto<T>(density, j, k)` 写入调用者的矩阵。复数空间 AO 密度的实部、
   虚部分别与实因子收缩。对从空间 AO 拟合得到的二分量 Coulomb，单个密度可
   在解耦自旋基中做 J/K，再变换回原基。一般密度保留四个自旋块，声明为
@@ -118,6 +158,12 @@ GTO 约定。spin-free SS 取解耦自旋基中两个对角块的平均。
   `WithJK` 接口复用工作区。完整辅助面板直接借用只读因子，尾块只在准备时补零。
 - `AO2MOInto(request, output)` 用四组轨道选择得到指定的 MO 块。
   `AO2MOFactorsInto` 可只变换一对并选取一段 Q。bra 系数取共轭。
+  `FittedMOPairPlan<T>(n, p, q, representation).Bytes()` 给出单线程、
+  行主序输出的临时字节数。n 是单个分量的 AO 数。系数面板共用
+  `n*(p+q)` 个元素，每个工作线程另需 `n*min(p,q)`、实转复时的
+  `n*n` 及需转存时的 `p*q` 个元素。多线程时可指定 Q 行数、线程上限、
+  可用字节和是否转存。四指标变换先为两侧较大的工作区和最终写回留出
+  空间，再选择一次保留的 Q 行数。相同的有序 MO 对共用一份因子。
   [Wick 构建期生成](wick.md)负责 J/K、AO→MO、普通和反对称积分块的收缩。
 - 以 `DFSpace::kDirac` 或 `DFSpace::kRkb` 建立 RI 或 CD 后，含 SSSS 的 Dirac–Coulomb 可从
   DHF、WMK 接到内部收缩的 NEVPT2、CASPT2 和 MRCISD。沿用原 HF 与
@@ -136,7 +182,11 @@ GTO 约定。spin-free SS 取解耦自旋基中两个对角块的平均。
   不自动写盘。外部库工作区独立管理，估计的预留量不等于进程实际占用。
 - 对满足 `D = w Cocc Cocc†` 的密度，SCF 可以按辅助面板投影占据列，
   复用 `B_Q Cocc` 计算 J 和 K。四分量路径共享 LL、SS 投影，混合块用
-  共轭转置恢复。一般密度和工作区不足时沿用密度矩阵收缩。
+  共轭转置恢复。RKB 的 LL、SS 和两个交叉项串行执行，共享一个工作区。
+  每组不可变因子的尾面板至多补零一次。`FittedJK::FactorWorkspace`
+  和 `ProjectionWorkspace` 可按已知维度在编译期计算常驻矩阵与单线程投影上界。
+  准备期按剩余字节数限制并发数，投影与一般密度收缩只计两者峰值。
+  一般密度或连单线程投影也放不下时沿用密度矩阵收缩。
   当 LL 由实球谐因子展开时，可以先把大分量占据列变到非耦合基，
   用实 Wick 投影同时处理两种自旋的实部和虚部，在空间基中计算 J，
   最后把 J、K 转回原基。

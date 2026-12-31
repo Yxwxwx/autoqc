@@ -131,6 +131,18 @@ constexpr auto ArrayConjugate(T value) {
   }
 }
 
+// std::complex guarantees interleaved real/imaginary storage, also for arrays.
+template <class T>
+  requires(std::same_as<T, double> || std::same_as<T, std::complex<double>>)
+inline std::span<double> ArrayRealStorage(std::span<T> values) {
+  if constexpr (std::same_as<T, double>) {
+    return values;
+  } else {
+    return {reinterpret_cast<double*>(values.data()),
+            ArrayMultiply(values.size(), 2)};
+  }
+}
+
 struct NDArraySlice {
   enum class Kind : std::uint8_t { kAll, kRange, kIndex, kNewAxis };
   Kind kind = Kind::kAll;
@@ -733,12 +745,12 @@ static void ArrayCopyRange(const Source& source, NDArray<T, r> output,
       outer_axes = output.shape().size() - 1;
     }
   }
-  std::ptrdiff_t in =
-      alpha == Scale{}
-          ? 0
-          : (source_dense ? std::ptrdiff_t(first) : source.LinearOffset(first));
+  std::ptrdiff_t in = alpha == Scale{}
+                          ? 0
+                          : (source_dense ? as<std::ptrdiff_t>(first)
+                                          : source.LinearOffset(first));
   std::ptrdiff_t out =
-      output_dense ? std::ptrdiff_t(first) : output.LinearOffset(first);
+      output_dense ? as<std::ptrdiff_t>(first) : output.LinearOffset(first);
   auto row = first / run;
   // Decode once, then advance the outer coordinates without a rank-sized map.
   for (std::size_t base = first; base < last; base += run) {
@@ -1239,9 +1251,9 @@ void MatmulInto(const EinsumExecutionPolicy& execution, const A& a, const B& b,
 // execution uses documented minimum workspace bounds and never
 // queries/allocates.
 template <LapackScalar T>
-LapackWorkspaceSize ArrayLapackSize(LapackWorkspaceSize size,
-                                    std::size_t packing,
-                                    std::size_t values = 0) {
+constexpr LapackWorkspaceSize ArrayLapackSize(LapackWorkspaceSize size,
+                                              std::size_t packing,
+                                              std::size_t values = 0) {
   ArrayRequire(size.info != std::to_underlying(LapackError::kInvalidWorkspace),
                ArrayErrorCode::kOverflow);
   ArrayRequire(size.info == 0, ArrayErrorCode::kBackend);
@@ -1253,15 +1265,15 @@ LapackWorkspaceSize ArrayLapackSize(LapackWorkspaceSize size,
   return size;
 }
 template <LapackScalar T = double>
-LapackWorkspaceSize EighWorkspace(std::size_t n, bool optimal = true,
-                                  EighDriver driver = EighDriver::kQr) {
+constexpr LapackWorkspaceSize EighWorkspace(
+    std::size_t n, bool optimal = true, EighDriver driver = EighDriver::kQr) {
   ArrayRequire(driver <= EighDriver::kDivideConquer, ArrayErrorCode::kLayout);
   return ArrayLapackSize<T>(LapackEighWorkspace<T>(n, optimal, driver),
                             ArrayMultiply(n, n), n);
 }
 template <LapackScalar T = double>
-LapackWorkspaceSize SvdWorkspace(std::size_t m, std::size_t n,
-                                 bool optimal = true) {
+constexpr LapackWorkspaceSize SvdWorkspace(std::size_t m, std::size_t n,
+                                           bool optimal = true) {
   const auto r = std::min(m, n);
   const auto packed =
       ArraySizeAdd(ArrayMultiply(m, n),
@@ -1278,9 +1290,10 @@ LapackWorkspaceSize SolveWorkspace(std::size_t n, std::size_t nrhs) {
       {0, 0, n}, ArraySizeAdd(ArrayMultiply(n, n), ArrayMultiply(n, nrhs)));
 }
 template <LapackScalar T = double>
-LapackWorkspaceSize LeastSquaresWorkspace(std::size_t m, std::size_t n,
-                                          std::size_t nrhs,
-                                          bool optimal = true) {
+constexpr LapackWorkspaceSize LeastSquaresWorkspace(std::size_t m,
+                                                    std::size_t n,
+                                                    std::size_t nrhs,
+                                                    bool optimal = true) {
   ArrayRequire(
       nrhs <= static_cast<std::size_t>(std::numeric_limits<int>::max()),
       ArrayErrorCode::kOverflow);
@@ -1350,6 +1363,33 @@ void ArrayPackFinite(const Source& source, NDArray<T, 2> output,
   }
 }
 
+// As with ArraySvdPacked, callers validate the workspace and shapes first.
+// The leading n*n scalars and n reals hold eigenvectors and eigenvalues.
+template <class A, LapackScalar T>
+int ArrayEighPacked(const A& a, LapackWorkspace<T> workspace,
+                    EighDriver driver = EighDriver::kQr) {
+  const auto n = a.shape()[0];
+  if (!n) {
+    return 0;
+  }
+  auto matrix = ArrayColumnMatrix(workspace.scalar, n, n);
+  ArrayPackFinite(a, matrix, true);
+  auto work = workspace.scalar.subspan(n * n);
+  const auto length = [](std::size_t size) {
+    return static_cast<int>(std::min(
+        size, static_cast<std::size_t>(std::numeric_limits<int>::max())));
+  };
+  return driver == EighDriver::kQr
+             ? LapackEigh(int(n), matrix.data(), workspace.real.data(),
+                          work.data(), length(work.size()),
+                          workspace.real.data() + n)
+             : LapackEighDivideConquer(
+                   int(n), matrix.data(), workspace.real.data(), work.data(),
+                   length(work.size()), workspace.real.data() + n,
+                   length(workspace.real.size() - n), workspace.integer.data(),
+                   length(workspace.integer.size()));
+}
+
 // Lower triangle defines the Hermitian matrix (imaginary diagonal is ignored).
 // Eigenvalues ascend; columns of vectors are eigenvectors. Inputs are
 // preserved. Zero means success; a nonzero LAPACK info preserves all caller
@@ -1369,25 +1409,9 @@ int EighInto(const A& a, NDArray<double, rv> values, NDArray<T, rq> vectors,
   if (!n) {
     return 0;
   }
-  auto matrix = ArrayColumnMatrix(workspace.scalar, n, n);
-  ArrayPackFinite(a, matrix, true);
-  auto work = workspace.scalar.subspan(n * n);
-  const auto length = [](std::size_t size) {
-    return static_cast<int>(std::min(
-        size, static_cast<std::size_t>(std::numeric_limits<int>::max())));
-  };
-  const int info =
-      driver == EighDriver::kQr
-          ? LapackEigh(int(n), matrix.data(), workspace.real.data(),
-                       work.data(), length(work.size()),
-                       workspace.real.data() + n)
-          : LapackEighDivideConquer(
-                int(n), matrix.data(), workspace.real.data(), work.data(),
-                length(work.size()), workspace.real.data() + n,
-                length(workspace.real.size() - n), workspace.integer.data(),
-                length(workspace.integer.size()));
+  const int info = ArrayEighPacked(a, workspace, driver);
   if (!info) {
-    CopyInto(matrix, vectors);
+    CopyInto(ArrayColumnMatrix(workspace.scalar, n, n), vectors);
     CopyInto(NDArray<const double, 1>(workspace.real.first(n), {n}), values);
   }
   return info;
@@ -1539,18 +1563,19 @@ class NDArraySpace {
   using Vector = NDArray<T, 1>;
   using ConstVector = NDArray<const T, 1>;
   using Block = NDArray<T, 2>;
-  explicit NDArraySpace(std::size_t dimension) : dimension_(dimension) {
+  constexpr explicit NDArraySpace(std::size_t dimension)
+      : dimension_(dimension) {
     ArrayRequire(dimension <= BlasCapabilities::kIntegerLimit,
                  ArrayErrorCode::kOverflow);
   }
-  std::size_t Dimension() const {
+  constexpr std::size_t Dimension() const {
     if constexpr (!std::same_as<T, double> && std::same_as<Scalar, double>) {
       return ArrayMultiply(2, dimension_);
     } else {
       return dimension_;
     }
   }
-  std::size_t StorageElements(std::size_t columns) const {
+  constexpr std::size_t StorageElements(std::size_t columns) const {
     ArrayRequire(columns <= BlasCapabilities::kIntegerLimit,
                  ArrayErrorCode::kOverflow);
     return ArrayMultiply(dimension_, columns);

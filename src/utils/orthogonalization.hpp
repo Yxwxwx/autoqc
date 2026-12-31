@@ -9,6 +9,7 @@
 #include <limits>
 #include <span>
 #include <type_traits>
+#include <utility>
 
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
@@ -24,7 +25,7 @@ enum class GramSchmidt : std::uint8_t { kMgs2, kCgs2 };
 struct OrthogonalizationOptions {
   GramSchmidt method = GramSchmidt::kMgs2;
   double absolute_cutoff = 0, relative_cutoff = 1e-12;
-  void Validate() const {
+  constexpr void Validate() const {
     ArrayRequire(method <= GramSchmidt::kCgs2, ArrayErrorCode::kLayout);
     ArrayRequire(std::isfinite(absolute_cutoff) && absolute_cutoff >= 0 &&
                      std::isfinite(relative_cutoff) && relative_cutoff >= 0 &&
@@ -401,6 +402,65 @@ HermitianCheck CheckSolverHermitian(const A& a) {
   return check;
 }
 
+// Solve (A+A^H)/2 explicitly, preserving A for residual checks. LAPACK
+// overwrites the lower triangle in the result, avoiding two matrix copies.
+template <LapackScalar T>
+std::pair<Buffer<double>, Buffer<T>> HermitianPartEigenpairs(
+    NDArray<const T, 2> a, Allocator result, Allocator scratch,
+    EighDriver driver = EighDriver::kQr) {
+  const auto n = a.shape()[0];
+  ArrayRequire(a.shape()[1] == n, ArrayErrorCode::kShape);
+  if (!n) {
+    return {};
+  }
+  auto values = AllocateSolverBuffer<double>(result, n);
+  auto vectors = AllocateSolverBuffer<T>(result, ArrayMultiply(n, n));
+  // A quadratic divide-and-conquer buffer must fit the LP64 backend
+  // and the remaining scratch after both result allocations.
+  auto size = LapackEighWorkspace<T>(n, false, driver);
+  if (driver == EighDriver::kDivideConquer &&
+      (size.info ||
+       ArraySizeAdd(ArrayMultiply(size.scalar, sizeof(T)),
+                    ArraySizeAdd(ArrayMultiply(size.real, sizeof(double)),
+                                 ArrayMultiply(size.integer, sizeof(int)))) >
+           scratch.AvailableBytes())) {
+    driver = EighDriver::kQr;
+  }
+  if (driver == EighDriver::kQr) {
+    size = ArrayLapackSize<T>(LapackEighWorkspace<T>(n), 0);
+    size.scalar = std::min(size.scalar, EighWorkspace<T>(n, false).scalar);
+  } else {
+    size = ArrayLapackSize<T>(size, 0);
+  }
+  auto integer = AllocateSolverBuffer<int>(scratch, size.integer);
+  auto work = AllocateSolverBuffer<T>(scratch, size.scalar);
+  auto real = AllocateSolverBuffer<double>(scratch, size.real);
+  auto* data = vectors.Data();
+  for (auto j = 0UZ; j < n; ++j) {
+    for (auto i = j; i < n; ++i) {
+      const T value = T{.5} * (a.At({i, j}) + ArrayConjugate(a.At({j, i})));
+      ArrayRequire(SolverFinite(value), ArrayErrorCode::kNumeric);
+      data[j * n + i] = value;
+    }
+  }
+  const int info =
+      driver == EighDriver::kQr
+          ? LapackEigh(as<int>(n), data, values.Data(), work.Data(),
+                       as<int>(size.scalar), real.Data())
+          : LapackEighDivideConquer(as<int>(n), data, values.Data(),
+                                    work.Data(), as<int>(size.scalar),
+                                    real.Data(), as<int>(size.real),
+                                    integer.Data(), as<int>(size.integer));
+  ArrayRequire(info == 0, ArrayErrorCode::kBackend);
+  // Publish row-major eigenvector columns, including for complex GEMMs.
+  for (auto i = 0UZ; i < n; ++i) {
+    for (auto j = 0UZ; j < i; ++j) {
+      std::swap(data[i * n + j], data[j * n + i]);
+    }
+  }
+  return {std::move(values), std::move(vectors)};
+}
+
 enum class Whitening : std::uint8_t { kCanonical, kSymmetric, kCholesky };
 struct WhiteningOptions {
   Whitening method = Whitening::kCanonical;
@@ -427,28 +487,34 @@ struct WhiteningReport {
   int backend_info = 0;
 };
 template <LapackScalar T = double>
-LapackWorkspaceSize WhiteningWorkspace(std::size_t n, bool optimal = true) {
-  return ArrayLapackSize<T>(EighWorkspace<T>(n, optimal),
-                            ArrayMultiply(2, ArrayMultiply(n, n)), n);
+constexpr LapackWorkspaceSize WhiteningWorkspace(std::size_t n, bool optimal,
+                                                 Whitening method) {
+  ArrayRequire(method <= Whitening::kCholesky, ArrayErrorCode::kLayout);
+  if (method == Whitening::kCholesky) {
+    ArrayRequire(n <= as<std::size_t>(std::numeric_limits<int>::max()),
+                 ArrayErrorCode::kOverflow);
+    return ArrayLapackSize<T>({}, ArrayMultiply(2, ArrayMultiply(n, n)));
+  }
+  auto size = EighWorkspace<T>(n, optimal);
+  if (method == Whitening::kSymmetric) {
+    size.scalar = std::max(size.scalar, ArrayMultiply(3, ArrayMultiply(n, n)));
+    (void)ArrayMultiply(size.scalar, sizeof(T));
+  }
+  return size;
+}
+template <LapackScalar T = double>
+constexpr LapackWorkspaceSize WhiteningWorkspace(std::size_t n,
+                                                 bool optimal = true) {
+  return WhiteningWorkspace<T>(n, optimal, Whitening::kSymmetric);
 }
 
-// Canonical output has logical shape n*rank in the first rank columns of the
-// supplied capacity. Extra columns are zero. Symmetric requires full rank.
-// No projection or diagonal shift is introduced on an indefinite metric.
+// Candidate borrows the validated workspace until the result is published.
 template <class A, LapackScalar T>
-WhiteningReport WhitenInto(const A& metric, NDArray<T, 2> transform,
-                           NDArray<double, 1> spectrum,
-                           LapackWorkspace<T> workspace,
-                           WhiteningOptions options = {}) {
-  options.Validate();
-  ArrayRequire(metric.Rank() == 2 && metric.shape()[0] == metric.shape()[1]);
-  const auto n = metric.shape()[0], capacity = transform.shape()[1];
-  ArrayRequire(transform.shape()[0] == n && capacity <= n &&
-               spectrum.Size() == n);
-  ArrayCheckOutput(transform, metric, spectrum);
-  ArrayCheckOutput(spectrum, metric);
-  ArrayLapackSpace(workspace, WhiteningWorkspace<T>(n, false), metric,
-                   transform, spectrum);
+WhiteningReport ArrayWhitenPacked(const A& metric, std::size_t capacity,
+                                  LapackWorkspace<T> workspace,
+                                  WhiteningOptions options,
+                                  NDArray<T, 2>& candidate) {
+  const auto n = metric.shape()[0];
   const auto check = CheckSolverHermitian(metric);
   WhiteningReport report;
   report.hermitian_defect = check.defect;
@@ -464,11 +530,9 @@ WhiteningReport WhitenInto(const A& metric, NDArray<T, 2> transform,
     return report;
   }
   auto vectors = ArrayColumnMatrix(workspace.scalar, n, n);
-  auto candidate = ArrayColumnMatrix(workspace.scalar.subspan(n * n), n, n);
-  auto eigenvalues = NDArray<double, 1>(workspace.real.first(n), {n});
-  auto backend =
-      LapackWorkspace<T>{workspace.scalar.subspan(2 * n * n),
-                         workspace.real.subspan(n), workspace.integer};
+  candidate = options.method == Whitening::kCanonical
+                  ? vectors
+                  : ArrayColumnMatrix(workspace.scalar.subspan(n * n), n, n);
   if (options.method == Whitening::kCholesky) {
     ArrayRequire(capacity == n);
     ArrayPackFinite(metric, vectors);
@@ -490,11 +554,12 @@ WhiteningReport WhitenInto(const A& metric, NDArray<T, 2> transform,
     }
     report.rank = n;
   } else {
-    report.backend_info = EighInto(metric, eigenvalues, vectors, backend);
+    report.backend_info = ArrayEighPacked(metric, workspace);
     if (report.backend_info) {
       report.status = SolverStatus::kBackendFailure;
       return report;
     }
+    const NDArray<const double, 1> eigenvalues(workspace.real.first(n), {n});
     report.spectrum_available = true;
     report.smallest = eigenvalues.At({0});
     report.largest = eigenvalues.At({n - 1});
@@ -520,7 +585,8 @@ WhiteningReport WhitenInto(const A& metric, NDArray<T, 2> transform,
     if (options.method == Whitening::kSymmetric) {
       ArrayRequire(capacity == n);
     }
-    FillInto(candidate, T{});
+    // Kept columns move left in increasing order, so a canonical transform
+    // can scale and compact the packed eigenvectors in place.
     std::size_t kept = 0;
     for (std::size_t k = 0; k < n; ++k) {
       if (eigenvalues.At({k}) <= report.threshold) {
@@ -532,19 +598,47 @@ WhiteningReport WhitenInto(const A& metric, NDArray<T, 2> transform,
       }
       ++kept;
     }
+    for (auto j = kept; j < capacity; ++j) {
+      std::fill_n(candidate.data() + j * n, n, T{});
+    }
     if (options.method == Whitening::kSymmetric) {
-      // The Eigh packing slot is dead here and already included in the query.
-      auto product = ArrayColumnMatrix(backend.scalar, n, n);
+      auto product =
+          ArrayColumnMatrix(workspace.scalar.subspan(2 * n * n), n, n);
       MatmulInto(vectors.Conjugate(), candidate.TransposeView({1, 0}),
                  product.TransposeView({1, 0}));
       candidate = product;
     }
   }
-  auto active =
-      NDArray<T, 2>(candidate.Storage(), {n, capacity}, {1, std::ptrdiff_t(n)});
-  CopyInto(active, transform);
-  if (report.spectrum_available) {
-    CopyInto(eigenvalues, spectrum);
+  return report;
+}
+// Canonical output has logical shape n*rank in the first rank columns of the
+// supplied capacity. Extra columns are zero. Symmetric requires full rank.
+// No projection or diagonal shift is introduced on an indefinite metric.
+template <class A, LapackScalar T>
+WhiteningReport WhitenInto(const A& metric, NDArray<T, 2> transform,
+                           NDArray<double, 1> spectrum,
+                           LapackWorkspace<T> workspace,
+                           WhiteningOptions options = {}) {
+  options.Validate();
+  ArrayRequire(metric.Rank() == 2 && metric.shape()[0] == metric.shape()[1]);
+  const auto n = metric.shape()[0], capacity = transform.shape()[1];
+  ArrayRequire(transform.shape()[0] == n && capacity <= n &&
+               spectrum.Size() == n);
+  ArrayCheckOutput(transform, metric, spectrum);
+  ArrayCheckOutput(spectrum, metric);
+  ArrayLapackSpace(workspace, WhiteningWorkspace<T>(n, false, options.method),
+                   metric, transform, spectrum);
+  NDArray<T, 2> candidate;
+  const auto report =
+      ArrayWhitenPacked(metric, capacity, workspace, options, candidate);
+  if (report.status == SolverStatus::kConverged && n) {
+    CopyInto(candidate.SliceAxis(
+                 1, NDArraySlice::Range(0, as<std::ptrdiff_t>(capacity))),
+             transform);
+    if (report.spectrum_available) {
+      CopyInto(NDArray<const double, 1>(workspace.real.first(n), {n}),
+               spectrum);
+    }
   }
   return report;
 }
@@ -554,7 +648,8 @@ WhiteningReport WhitenInto(const A& metric, NDArray<T, 2> transform,
                            WhiteningOptions options = {}) {
   const BlasThreadScope threads(SolverThreads({}));
   ArrayRequire(metric.Rank() == 2);
-  const auto size = WhiteningWorkspace<T>(metric.shape()[0]);
+  const auto size =
+      WhiteningWorkspace<T>(metric.shape()[0], true, options.method);
   auto lease = AcquireDefaultResources();
   auto scalar = AllocateSolverBuffer<T>(lease->GetAllocator(), size.scalar);
   auto real = AllocateSolverBuffer<double>(lease->GetAllocator(), size.real);

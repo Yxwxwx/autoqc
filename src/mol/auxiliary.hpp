@@ -3,22 +3,22 @@
 
 #include <algorithm>
 #include <array>
-#include <cmath>
+#include <bit>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <memory>
 #include <new>
-#include <optional>
 #include <span>
-#include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
+#include "mol/autoaux.hpp"
+#include "mol/autoaux_data.hpp"
 #include "mol/basis.hpp"
 #include "mol/basis_catalog.hpp"
-#include "mol/gto_types.hpp"
 #include "mol/mole.hpp"
 #include "mol/mole_builder.hpp"
 #include "utils/allocator.hpp"
@@ -31,20 +31,187 @@ namespace autoqc {
 // auxiliary data a resource lease in that case.
 class AuxiliaryBasis {
  public:
-  explicit AuxiliaryBasis(const Mole& primary, std::string_view name = {})
+  // Capture literal requests before crossing the runtime DF boundary.
+  struct Request {
+    std::string_view name;
+    CatalogPayload compiled;
+    constexpr Request() = default;
+    explicit(false) constexpr Request(
+        const std::convertible_to<std::string_view> auto& text)
+        : name(text) {
+      if consteval {
+        compiled = CatalogPayload(LookupBasis(name));
+      }
+    }
+    template <std::size_t n>
+    explicit(false) consteval Request(const char (&text)[n])
+        : name(text), compiled(LookupBasis(name)) {}
+  };
+
+  static constexpr AutoAuxPlan AutoAux(const BasisCatalogEntry& orbital,
+                                       std::uint32_t z) {
+    auto offset = ElementShells(orbital, z).autoaux_offset;
+    AutoAuxPlan plan{z, CatalogWord(kCatalogAutoAux, offset++, 1)};
+    ArrayRequire(plan.size && plan.size <= plan.channels.size(),
+                 ArrayErrorCode::kLayout);
+    for (auto& channel : std::span(plan.channels).first(plan.size)) {
+      const auto bits =
+          as<std::uint64_t>(CatalogWord(kCatalogAutoAux, offset, 4)) |
+          (as<std::uint64_t>(CatalogWord(kCatalogAutoAux, offset + 4, 4))
+           << 32);
+      channel = {std::bit_cast<double>(bits),
+                 CatalogWord(kCatalogAutoAux, offset + 8, 2)};
+      offset += 10;
+    }
+    return plan;
+  }
+
+  struct Plan {
+    std::string_view name;
+    BasisLayoutCounts layout;
+    std::size_t centers = 0, slots = 0, resident_bytes = 0, peak_bytes = 0;
+    std::size_t compiled_bytes = 0;
+    const BasisCatalogEntry* bound = nullptr;
+    CatalogPayload compiled;
+  };
+
+  template <std::size_t capacity>
+  struct Prepared : Plan {
+    std::array<CatalogPayload, capacity> bindings{};
+  };
+
+  template <std::size_t atoms, std::size_t capacity = atoms>
+  static constexpr Prepared<capacity> Prepare(const MoleSpec<atoms>& spec,
+                                              std::string_view name = {}) {
+    Prepared<capacity> result;
+    result.centers = atoms;
+    const auto* requested = Requested(name);
+    result.name = requested      ? requested->name
+                  : name.empty() ? std::string_view{}
+                                 : std::string_view("autoaux");
+    std::array<const BasisCatalogEntry*, atoms> chosen{};
+    BasisLoadPlan bases;
+    for (auto i = 0UZ; i < atoms; ++i) {
+      const auto& selection = spec.Selection(i);
+      if (selection.none) {
+        continue;
+      }
+      const auto z = spec.Center(i).element;
+      const auto* orbital =
+          selection.catalog ? selection.catalog : Installed(selection.custom);
+      const auto* entry = name.empty() ? DefaultFit(orbital, z) : requested;
+      chosen[i] = entry;
+      bool unique = true;
+      for (auto j = 0UZ; j < i; ++j) {
+        if (spec.Selection(j).none) {
+          continue;
+        }
+        if (entry ? entry == chosen[j]
+                  : (z == spec.Center(j).element &&
+                     selection.SameBasis(spec.Selection(j)))) {
+          unique = false;
+          break;
+        }
+      }
+      if (entry) {
+        const auto shells = ElementShells(*entry, z);
+        for (auto j = 0UZ; j < shells.count; ++j) {
+          CountBasisShell(result.layout, shells[j]);
+        }
+        if (unique) {
+          ArrayRequire(result.slots < capacity, ArrayErrorCode::kShape);
+          const CatalogPayload payload(entry);
+          result.bindings[result.slots] = payload;
+          if (!result.bound) {
+            result.bound = entry;
+            result.compiled = payload;
+          }
+          bases.Add(entry->Counts(), entry, payload);
+        }
+      } else {
+        if (!orbital) {
+          throw BasisError(
+              "AutoAux", 0, z, 0,
+              "static AutoAux requires an installed orbital basis");
+        }
+        const auto aux = AutoAux(*orbital, z);
+        aux.ForEach([&](const auto& radial, double) {
+          CountBasisShell(result.layout, radial);
+        });
+        if (unique) {
+          const auto n = aux.NumShells();
+          bases.Add({n, n, 1}, nullptr);
+        }
+      }
+      result.slots += as<std::size_t>(unique);
+    }
+    ArrayRequire(result.layout.shells != 0, ArrayErrorCode::kLayout);
+    const auto descriptors = ArrayMultiply(result.slots, sizeof(Slot));
+    const auto tmp =
+        ArraySizeAdd(ArrayMultiply(atoms, sizeof(CenterBasis)),
+                     ArrayMultiply(result.slots, sizeof(BasisView)));
+    const auto storage =
+        PlanMoleMemory(atoms, result.slots, result.layout).payload_bytes;
+    result.resident_bytes =
+        ArraySizeAdd(descriptors, ArraySizeAdd(bases.payload, storage));
+    result.compiled_bytes = bases.compiled;
+    result.peak_bytes = ArraySizeAdd(
+        tmp,
+        std::max(result.resident_bytes, ArraySizeAdd(descriptors, bases.peak)));
+    return result;
+  }
+  template <std::size_t atoms>
+  static constexpr BasisLayoutCounts Counts(const MoleSpec<atoms>& spec,
+                                            std::string_view name = {}) {
+    return Prepare(spec, name).layout;
+  }
+
+  explicit AuxiliaryBasis(const Mole& primary, Request request = {})
+      : AuxiliaryBasis(primary, request, nullptr) {}
+  AuxiliaryBasis(const Plan& plan, const Mole& primary)
+      : AuxiliaryBasis(primary, plan.name, &plan) {}
+  template <std::size_t capacity>
+  AuxiliaryBasis(const Prepared<capacity>& plan, const Mole& primary)
+      : AuxiliaryBasis(primary, plan.name, &plan, plan.bindings) {}
+
+ private:
+  friend class DF;
+  using Slot = std::pair<std::string_view, MoleBasisStorage>;
+  AuxiliaryBasis(const Mole& primary, Request request, const Plan* plan,
+                 std::span<const CatalogPayload> bindings = {})
       : owner_(primary.ResourceOwner()
                    ? primary.ResourceOwner()
                    : MoleOwner::Create(primary.View().max_memory)),
         resource_(owner_->GetAllocator()),
-        payloads_(&resource_),
-        names_(&resource_) {
+        slots_(&resource_),
+        molecule_(Build(primary, request, plan, bindings)) {
+    if (plan) {
+      const auto& layout = molecule_.View().layout.counts;
+      ArrayRequire(layout == plan->layout && slots_.size() == plan->slots,
+                   ArrayErrorCode::kLayout);
+    }
+  }
+  Mole Build(const Mole& primary, Request request, const Plan* plan,
+             std::span<const CatalogPayload> bindings) {
     const auto input = primary.View();
     const auto allocator = owner_->GetAllocator();
-    const bool automatic = CompareBasisName(name, "autoaux") == 0;
-    const auto* requested =
-        name.empty() || automatic ? nullptr : &FindBasis(name);
+    const auto name = request.name;
+    const auto* requested = Requested(name);
+    if (plan) {
+      ArrayRequire(plan->centers == input.assignments.size() &&
+                       plan->slots > 0 && plan->slots <= plan->centers &&
+                       plan->resident_bytes <= plan->peak_bytes,
+                   ArrayErrorCode::kLayout);
+      ArrayRequire(plan->peak_bytes <= allocator.AvailableBytes(),
+                   ArrayErrorCode::kWorkspace);
+    }
     std::pmr::vector<CenterBasis> centers(&resource_);
+    centers.reserve(input.assignments.size());
     std::pmr::vector<BasisView> views(&resource_);
+    if (plan) {
+      slots_.reserve(plan->slots);
+      views.reserve(plan->slots);
+    }
     for (const auto center : input.assignments) {
       if (!center.HasBasis()) {
         centers.push_back(center);
@@ -62,33 +229,71 @@ class AuxiliaryBasis {
         continue;
       }
       const auto orbital = input.bases[center.basis_slot];
-      const auto* entry = name.empty() ? DefaultFit(orbital, z) : requested;
+      const auto* stored =
+          center.basis_slot < owner_->payloads_.size() &&
+                  orbital.shells.data() ==
+                      owner_->views_[center.basis_slot].shells.data()
+              ? std::get_if<CompiledMoleBasis>(
+                    &owner_->payloads_[center.basis_slot])
+              : nullptr;
+      const auto* installed = requested ? nullptr
+                              : stored  ? stored->orbital
+                                        : Installed(orbital);
+      const auto* entry = name.empty() ? DefaultFit(installed, z) : requested;
       if (entry) {
         (void)ElementShells(*entry, z);
-        const auto found = std::ranges::find(names_, entry->name);
-        if (found != names_.end()) {
-          centers.push_back({z, as<std::size_t>(found - names_.begin())});
+        const auto found = std::ranges::find(slots_, entry->name, &Slot::first);
+        if (found != slots_.end()) {
+          centers.push_back({z, as<std::size_t>(found - slots_.begin())});
           continue;
         }
       }
-      auto data = entry ? LoadMoleBasis({entry, {}, {}}, allocator,
-                                        primary.MaxMemoryBytes())
-                        : AutoAux(orbital, z, allocator);
-      if (!data) {
-        throw std::bad_alloc{};
-      }
+      ArrayRequire(!plan || slots_.size() < plan->slots,
+                   ArrayErrorCode::kLayout);
       centers.push_back({z, views.size()});
-      payloads_.push_back(std::move(data).Value());
-      views.push_back(payloads_.back().View());
-      names_.push_back(entry ? entry->name : "autoaux");
+      if (entry) {
+        auto compiled =
+            plan && plan->bound == entry ? plan->compiled : request.compiled;
+        if (!bindings.empty()) {
+          ArrayRequire(slots_.size() < bindings.size(),
+                       ArrayErrorCode::kLayout);
+          compiled = bindings[slots_.size()];
+        } else if (stored && !compiled && name.empty()) {
+          for (const auto candidate : stored->fits) {
+            if (candidate.Entry() == entry) {
+              compiled = candidate;
+              break;
+            }
+          }
+        }
+        auto [storage, view] =
+            owner_->BindBasis({entry, {}, {}, false, compiled});
+        slots_.emplace_back(entry->name, std::move(storage));
+        views.push_back(view);
+      } else {
+        auto data = (installed ? AutoAux(*installed, z)
+                               : PrepareAutoAux(orbital, z, &resource_))
+                        .Build(orbital.identity.source_hash, allocator);
+        if (!data) {
+          throw std::bad_alloc{};
+        }
+        views.push_back(data.Value().View());
+        slots_.emplace_back("autoaux", std::move(data).Value());
+      }
     }
     ArrayRequire(!views.empty(), ArrayErrorCode::kLayout);
-    molecule_.emplace(centers, views, input.centers, input.charge,
-                      LengthUnit::kBohr, allocator, input.max_memory);
+    // The primary owns the nuclear data. Rebind the basis independently of
+    // the caller's plan, which might belong to a different primary.
+    const auto storage = PlanMoleMemory(centers.size(), views.size(),
+                                        CountBasisLayout(centers, views));
+    return Mole(centers, views, input.centers, input.charge, LengthUnit::kBohr,
+                owner_, allocator, input.max_memory, {},
+                {{storage, input.electrons}});
   }
 
+ public:
   MoleView View() const& {
-    return molecule_->View();
+    return molecule_.View();
   }
   MoleView View() const&& = delete;
 
@@ -96,143 +301,31 @@ class AuxiliaryBasis {
     const auto assignments = View().assignments;
     ArrayRequire(center < assignments.size(), ArrayErrorCode::kBounds);
     const auto slot = assignments[center].basis_slot;
-    return slot == kNoBasis ? std::string_view{} : names_[slot];
+    return slot == kNoBasis ? std::string_view{} : slots_[slot].first;
   }
 
  private:
-  // Match the actual orbital payload, never infer a family from AO counts.
-  const BasisCatalogEntry* DefaultFit(BasisView orbital, std::uint32_t z) {
+  static constexpr const BasisCatalogEntry* Requested(std::string_view name) {
+    return name.empty() || CompareBasisName(name, "autoaux") == 0
+               ? nullptr
+               : &FindBasis(name);
+  }
+
+  static constexpr const BasisCatalogEntry* Installed(BasisView basis) {
     for (const auto& entry : kBasisCatalog) {
-      if (!entry.reason.empty() || entry.Identity() != orbital.identity) {
-        continue;
+      if (entry.shells == basis.shells.size() && entry.reason.empty() &&
+          entry.Identity() == basis.identity) {
+        return &entry;
       }
-      for (const auto suffix : {"-jkfit", "-rifit", ""}) {
-        std::pmr::string key(entry.name, &resource_);
-        if (*suffix) {
-          key.append(suffix);
-        } else if (entry.name.starts_with("def2-") ||
-                   entry.name.starts_with("sto-") || entry.name == "3-21g" ||
-                   entry.name.starts_with("6-31")) {
-          key = "def2-universal-jkfit";
-        } else {
-          break;
-        }
-        try {
-          const auto& fit = FindBasis(key);
-          (void)ElementShells(fit, z);
-          return &fit;
-        } catch (const BasisError&) {
-          // Missing family or element in the installed BSE snapshot.
-        }
-      }
-      break;
     }
     return nullptr;
   }
 
-  // Stoychev, Auer & Neese, JCTC 13, 554 (2017), doi:10.1021/acs.jctc.6b01041.
-  // ORCA AutoAuxSize=1, tight B. The effective exponent matches <r>, so
-  // scales as 1/<r>^2. Use all-electron Z as in BSE's AutoAux convention.
-  MemoryResult<BasisData> AutoAux(BasisView orbital, std::uint32_t z,
-                                  Allocator allocator) {
-    struct Range {
-      double lower = std::numeric_limits<double>::max();
-      double upper = 0, effective = 0;
-    };
-    std::array<Range, 25> ranges{};
-    std::size_t highest = 0;
-    std::pmr::vector<double> normalized(&resource_);
-    for (std::size_t i = 0; i < orbital.shells.size(); ++i) {
-      const auto& shell = orbital.shells[i];
-      if (shell.element != z) {
-        continue;
-      }
-      const auto l = shell.l;
-      highest = std::max(highest, as<std::size_t>(l));
-      const auto a =
-          orbital.exponents.subspan(shell.exponent_offset, shell.nprim);
-      auto& range = ranges[l];
-      const auto [low, high] = std::ranges::minmax(a);
-      range.lower = std::min(range.lower, low);
-      range.upper = std::max(range.upper, high);
-      if (shell.nprim == 1) {
-        range.effective = std::max(range.effective, high);
-        continue;
-      }
-      normalized.resize(ArrayMultiply(shell.nprim, shell.nctr));
-      NormalizeRadialCoefficientsInto(orbital, i, normalized);
-      for (std::size_t c = 0; c < shell.nctr; ++c) {
-        const auto coeff =
-            std::span(normalized).subspan(c * shell.nprim, shell.nprim);
-        long double sum = 0, correction = 0;
-        for (std::size_t p = 0; p < a.size(); ++p) {
-          for (std::size_t q = 0; q <= p; ++q) {
-            const auto exponent = as<long double>(a[p]) + a[q];
-            GtoCompensatedAdd((p == q ? 1.L : 2.L) * coeff[p] * coeff[q] /
-                                  std::pow(exponent, as<int>(l) + 2),
-                              sum, correction);
-          }
-        }
-        // <r> Gamma(l+3/2) / Gamma(l+2) = 1 / sqrt(2 alpha_eff).
-        const auto radius = (sum + correction) * std::tgamma(l + 1.5L) / 2;
-        ArrayRequire(radius > 0 && std::isfinite(radius),
-                     ArrayErrorCode::kNumeric);
-        range.effective =
-            std::max(range.effective, as<double>(0.5L / (radius * radius)));
-      }
-    }
-
-    constexpr std::array kScale{20., 7., 4., 4., 3.5, 2.5, 2., 2.};
-    constexpr std::array kRatio{1.8, 2., 2.2, 2.2, 2.2, 2.3, 3., 3.};
-    const std::size_t valence = z <= 2 ? 0 : z <= 20 ? 1 : z <= 56 ? 2 : 3;
-    const auto limit = std::min(
-        2 * highest, std::max(2 * valence, highest + (z <= 18 ? 1 : 2)));
-    ArrayRequire(limit < ranges.size(), ArrayErrorCode::kLayout);
-    std::pmr::vector<double> exponents(&resource_);
-    std::pmr::vector<RadialShell> shells(&resource_);
-    for (std::size_t l = 0; l <= limit; ++l) {
-      Range pair;
-      for (std::size_t i = 0; i <= highest; ++i) {
-        for (std::size_t j = i; j <= highest; ++j) {
-          if (j - i > l || i + j < l || !ranges[i].upper || !ranges[j].upper) {
-            continue;
-          }
-          pair.lower = std::min(pair.lower, ranges[i].lower + ranges[j].lower);
-          pair.upper = std::max(pair.upper, ranges[i].upper + ranges[j].upper);
-          pair.effective = std::max(pair.effective,
-                                    ranges[i].effective + ranges[j].effective);
-        }
-      }
-      const bool tight = l <= 2 * valence;
-      const auto upper = tight
-                             ? std::min(kScale[l] * pair.effective, pair.upper)
-                             : pair.effective;
-      ArrayRequire(std::isfinite(upper) && upper > 0, ArrayErrorCode::kNumeric);
-      const auto ratio =
-          tight ? kRatio[0] : kRatio[std::min(l, kRatio.size() - 1)];
-      const auto begin = exponents.size();
-      for (double a = pair.lower;; a *= ratio) {
-        ArrayRequire(std::isfinite(a), ArrayErrorCode::kNumeric);
-        shells.push_back({z, as<std::uint32_t>(l), 1, 1, exponents.size(), 0});
-        exponents.push_back(a);
-        if (a >= upper * (1 - 16 * std::numeric_limits<double>::epsilon())) {
-          break;
-        }
-      }
-      std::ranges::reverse(std::span(exponents).subspan(begin));
-    }
-    constexpr std::array kUnit{1.};
-    BasisView generated{shells, exponents, kUnit, {}};
-    generated.identity.source_hash = orbital.identity.source_hash;
-    generated.identity = IdentifyBasis(generated);
-    return BasisData::Clone(generated, allocator);
-  }
-
   std::shared_ptr<const MoleOwner> owner_;
   PmrResource resource_;
-  std::pmr::vector<BasisData> payloads_;
-  std::pmr::vector<std::string_view> names_;
-  std::optional<Mole> molecule_;
+  std::pmr::vector<Slot> slots_;
+  // The fitted payloads live here. Only a borrowing view can escape.
+  Mole molecule_;
 };
 
 }  // namespace autoqc

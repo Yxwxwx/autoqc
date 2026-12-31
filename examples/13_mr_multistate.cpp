@@ -4,32 +4,39 @@
 
 #include <array>
 #include <cstddef>
+#include <exception>
 #include <string_view>
 
 #include "caspt2/caspt2.hpp"
 #include "hamiltonian.hpp"
 #include "mcscf/mcscf.hpp"
+#include "mcscf/orbital.hpp"
+#include "mcscf/states.hpp"
 #include "method.hpp"
+#include "mol/gto_types.hpp"
 #include "mol/mole_builder.hpp"
 #include "mrci/mrci.hpp"
 #include "nevpt2/nevpt2.hpp"
+#include "nevpt2/plan.hpp"
+#include "scf/iteration.hpp"
 #include "scf/rhf.hpp"
 #include "utils/msg.hpp"
 #include "utils/parallel.hpp"
+#include "wavefunction.hpp"
 
-int main() {
-  using namespace autoqc;
-
+namespace autoqc {
+static void RunMRMultistateExample() {
   Runtime runtime;
   ExecutionContext ctx(runtime);
 
-  const auto mol = Mole::Create()
-                       .Atom("Li", 0.0, 0.0, 0.0)
-                       .Atom("F", 0.0, 0.0, 3.5)
-                       .Angstrom()
-                       .Basis("aug-cc-pvdz")
-                       .MaxMemory(1024)
-                       .Build();
+  constexpr auto mol_plan = Mole::Create()
+                                .Atom("Li", 0.0, 0.0, 0.0)
+                                .Atom("F", 0.0, 0.0, 3.5)
+                                .Angstrom()
+                                .Basis("aug-cc-pvdz")
+                                .MaxMemory(1024)
+                                .Prepare();
+  const auto mol = mol_plan.Build();
   const auto h =
       Hamiltonian{OneBody<ElectronSpecies, NonrelativisticModel>{},
                   SameSpeciesCoulomb<ElectronSpecies>{}, ClampedNucleiEnergy{}};
@@ -47,7 +54,7 @@ int main() {
   constexpr auto kSA2 =
       States(Root(0, 0, 0), Root(0, 1, 0)).Weights(std::array{1.0, 1.0});
 
-  const MCSCF mc(hf, ref, MCSCFOrbitals{kActive, kInactive}, MCSCFSTP<>{});
+  const CASSCF mc(hf, ref, MCSCFOrbitals{kActive, kInactive});
   const auto cas = mc.Run(ctx, kSA2, MCSCFAlgorithm::kWMK,
                           MCSCFOptions{.max_cycles = 120,
                                        .energy_tolerance = 1e-11,
@@ -103,4 +110,16 @@ int main() {
 
   ctx.Close();
   runtime.Shutdown();
+}
+}  // namespace autoqc
+
+int main() try {
+  const auto run = &autoqc::RunMRMultistateExample;
+  run();
+} catch (const std::exception& error) {
+  autoqc::msg::ReportError(error.what());
+  return 1;
+} catch (...) {
+  autoqc::msg::ReportError("Unexpected non-standard exception");
+  return 1;
 }

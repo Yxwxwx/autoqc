@@ -13,12 +13,20 @@
 #include <type_traits>
 #include <utility>
 
+#include "ao2mo/kernels.hpp"
+#include "ao2mo/plan.hpp"
 #include "ao2mo/response.hpp"
+#include "mol/basis.hpp"
+#include "mol/gto_types.hpp"
+#include "mol/mole.hpp"
+#include "utils/allocator.hpp"
 #include "utils/cast.hpp"
 #include "utils/memory_plan.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/threading.hpp"
+#include "wavefunction.hpp"
 #include "wick/integrals.hpp"
 #include "wick/orbital_kernels.hpp"
-#include "wick/reference.hpp"
 
 namespace autoqc {
 
@@ -839,12 +847,7 @@ auto WithCorrelatedOrbitalWorkspace(const Reference& reference,
                                     Consume&& consume) {
   reference.Validate();
   const auto& molecule = reference.SCF().Molecule();
-  const EinsumExecutionPolicy local{
-      execution.max_threads,
-      execution.mode == ExecutionMode::kSerial      ? EinsumThreading::kSerial
-      : execution.mode == ExecutionMode::kInnerBlas ? EinsumThreading::kGemm
-                                                    : EinsumThreading::kAuto,
-      execution.blas};
+  const auto local = EinsumPolicyFor(execution);
   return WithCorrelatedAOERI(
       reference.SCF(), backend, execution, molecule.GetAllocator(),
       molecule.ResourceOwner()->AvailableBytes(), [&](auto source, auto frame) {

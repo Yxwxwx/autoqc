@@ -790,10 +790,10 @@ class HartreeFock : public SCFIndependentOrbitals {
         backend_, GtoOperator::kCoulomb,
         IntegralFrameFor(owned.View(), hamiltonian).representation);
     request.memory_mode = GtoMemoryMode::kAllowExternal;
+    constexpr auto rhs = Derived::kJKChannels;
     const JKPlan<typename Derived::IntegralScalar> plan(
         owned.View(), request, algorithm_, Derived::IntegralStorage(),
-        allocator, context, available);
-    constexpr auto rhs = Derived::kJKChannels;
+        allocator, context, available, {}, rhs);
     JKWorkspace<typename Derived::IntegralScalar, Scalar> jk(
         plan, rhs, allocator,
         JKContractionPolicy(algorithm_, Derived::IntegralStorage(), rhs,
@@ -930,7 +930,7 @@ class HartreeFock : public SCFIndependentOrbitals {
         const auto storage =
             pairs.empty() ? Derived::IntegralStorage() : GtoSymmetry::kS4;
         plan.emplace(result.Molecule().View(), request, algorithm, storage,
-                     allocator, local, available, pairs);
+                     allocator, local, available, pairs, rhs);
         // A borrowed pair matrix uses the same canonical row tasks as s8.
         const auto policy_storage = pairs.empty() ? storage : GtoSymmetry::kS8;
         work.emplace(
@@ -1659,7 +1659,7 @@ class HartreeFock : public SCFIndependentOrbitals {
           if constexpr (std::is_same_v<Prepare, std::nullptr_t>) {
             const JKPlan<typename Derived::IntegralScalar> plan(
                 owned.View(), request, algorithm, Derived::IntegralStorage(),
-                allocator, jk_context);
+                allocator, jk_context, kMaxAllocation, {}, rhs);
             JKWorkspace<typename Derived::IntegralScalar, Scalar> jk(
                 plan, rhs, allocator,
                 JKContractionPolicy(algorithm, Derived::IntegralStorage(), rhs,
@@ -1703,9 +1703,20 @@ class HartreeFock : public SCFIndependentOrbitals {
       prepared->InitializeValues(std::forward<Initialize>(initialize));
       return *prepared;
     }
+    CheckSCFMemory(frame, channels, !point_definition.empty(), kMaxAllocation);
     return SCFResult<Scalar>(molecule_, channels, frame, identity,
                              std::forward<Initialize>(initialize),
                              point_definition);
+  }
+  void CheckSCFMemory(const AOFrame& frame, std::size_t channels, bool symmetry,
+                      std::size_t limit) const {
+    const auto bytes = molecule_.ResourceOwner()
+                           ? molecule_.AvailableBytes(limit)
+                           : molecule_.MaxMemoryBytes();
+    SCFResult<Scalar>::MinimumMemory(frame.dimension, channels,
+                                     options_.mixing.history,
+                                     options_.fock_damping != 0, symmetry)
+        .Require(bytes);
   }
   template <class Prepare>
   auto PrepareCollectiveResult(ExecutionContext& context, AOFrame frame,
@@ -1715,6 +1726,10 @@ class HartreeFock : public SCFIndependentOrbitals {
     context.MatchWords(point_definition);
     std::optional<SCFResult<Scalar>> result;
     context.Validate([&] {
+      if (context.Rank() == 0) {
+        CheckSCFMemory(frame, Derived::kChannels, !point_definition.empty(),
+                       context.MemoryLimit());
+      }
       result.emplace(SCFResult<Scalar>::Allocate(
           molecule_, Derived::kChannels, frame, identity, point_definition));
     });

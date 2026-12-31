@@ -1,5 +1,6 @@
 // CASCI under different symmetry groups on N2 / sto-3g CAS(6e, 6o):
-//   1. D2h + FixedSz         (SpatialFCI determinant STP)
+//   1. D2h + FixedSz         (SpatialFCI with the default and refreshable
+//   BinSim actions)
 //   2. D2h + FixedTotalSpin  (SpinCSFFCI spin-pure singlet 2S=0 & triplet 2S=2)
 //   3. C1  + FixedSz         (unblocked determinant reference)
 
@@ -7,21 +8,27 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <span>
 
 #include "ci/casci.hpp"
+#include "ci/fcisolver.hpp"
+#include "ci/spatial_space.hpp"
 #include "hamiltonian.hpp"
 #include "method.hpp"
+#include "mol/gto_types.hpp"
 #include "mol/mole_builder.hpp"
 #include "scf/rhf.hpp"
-#include "scf/symmetry.hpp"
+#include "scf/symmetry.hpp"  // IWYU pragma: keep
+#include "utils/eigensolver.hpp"
 #include "utils/msg.hpp"
+#include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
 #include "utils/point_group.hpp"
+#include "wavefunction.hpp"
 
-int main() {
-  using namespace autoqc;
-
+namespace autoqc {
+static void RunCASCISymmetryExample() {
   Runtime runtime;
   ExecutionContext ctx(runtime);
 
@@ -29,13 +36,14 @@ int main() {
   constexpr std::uint16_t kAg = D2h::kIdentity;
   constexpr std::uint16_t kB1u = 4;  // z-reflection odd irrep
 
-  const auto mol = Mole::Create()
-                       .Atom("N", 0.0, 0.0, -0.55)
-                       .Atom("N", 0.0, 0.0, 0.55)
-                       .Angstrom()
-                       .Basis("sto-3g")
-                       .MaxMemory(256)
-                       .Build();
+  constexpr auto mol_plan = Mole::Create()
+                                .Atom("N", 0.0, 0.0, -0.55)
+                                .Atom("N", 0.0, 0.0, 0.55)
+                                .Angstrom()
+                                .Basis("sto-3g")
+                                .MaxMemory(256)
+                                .Prepare();
+  const auto mol = mol_plan.Build();
   const auto h =
       Hamiltonian{OneBody<ElectronSpecies, NonrelativisticModel>{},
                   SameSpeciesCoulomb<ElectronSpecies>{}, ClampedNucleiEnergy{}};
@@ -73,33 +81,56 @@ int main() {
   eig.nroots = 1;
 
   casci.WithHamiltonian<SymmetrySpec<D2h>>(ctx, [&](auto h_ci) {
-    // 1. D2h + FixedSz (determinant STP, Sz = 0 singlet ground state)
-    const auto h_spatial = CISpatialHamiltonianView<double>::Restricted(h_ci);
+    // 1. D2h + FixedSz (determinant BinSim, Sz = 0)
     const auto det_solver =
-        Method<decltype(h_spatial), SpatialFCI,
-               SymmetrySpec<D2h, FixedSz>>::Bind(h_spatial, backend);
-    auto det_ag =
-        det_solver.PrepareSTP({3, {spin_active, kAg, spin_frozen}}, {}, &ctx);
+        CISolver(h_ci, backend, SymmetrySpec<D2h, FixedSz>{});
+    const CISpatialSectorSelection ag{3, {spin_active, kAg, spin_frozen}};
+    auto det_ag = det_solver.Prepare(ag, {}, &ctx);
     WithCISTPEigenstates(
         det_ag, backend, ctx, eig, [&](auto& op, auto, auto e, auto) {
           msg::println("D2h FixedSz  Ag  (dim={:3d}): E = {:.12f} Eh",
                        op.DistributedSpace().Dimension(), e[0]);
         });
 
+    if (ctx.Size() == 1) {
+      // The refreshable restricted specialization takes complete local vectors.
+      auto op = det_solver.PrepareBinSim(ag);
+      const NDArraySpace<double> space(op.Dimension());
+      auto storage =
+          AllocateSolverBuffer<double>(mol.GetAllocator(), op.Dimension());
+      NDArray<double, 1> residual(storage.Span(), {op.Dimension()});
+      for (auto roots : {1UZ, 3UZ}) {
+        EigenSolverOptions options{};
+        options.nroots = options.block_size = roots;
+        options.max_subspace = 64;
+        options.tolerance = {.absolute = 1e-11, .relative = 0};
+        const auto result = det_solver.Solve(op, options);
+        ArrayRequire(result.report.converged_roots == roots,
+                     ArrayErrorCode::kNumeric);
+        for (auto k = 0UZ; k < roots; ++k) {
+          const double e = result.Values()[k];
+          const auto c = result.State(k);
+          op(c, residual);
+          space.Axpy(-e, c, residual);
+          msg::println(
+              "BinSim D2h Ag {}/{}   E = {:.12f} Eh    ||Hc-Ec|| = {:.2e} Eh",
+              k + 1, roots, e, space.Norm(residual));
+        }
+      }
+    }
+
     // 2. D2h + FixedTotalSpin (spin-adapted CSF: 1Sigma_g+ and 3Sigma_u+)
     const auto csf_solver =
-        Method<decltype(h_ci), SpinCSFFCI,
-               SymmetrySpec<D2h, FixedTotalSpin>>::Bind(h_ci, backend);
-    constexpr CISTPOptions kCsfGraph{.csf_sigma = CISpinCSFSigma::kGraph};
-    auto csf_s0 = csf_solver.PrepareSTP(
-        {0, {active_irreps, kAg, frozen_irreps}}, kCsfGraph, &ctx);
+        CISolver(h_ci, backend, SymmetrySpec<D2h, FixedTotalSpin>{});
+    auto csf_s0 =
+        csf_solver.Prepare({0, {active_irreps, kAg, frozen_irreps}}, {}, &ctx);
     WithCISTPEigenstates(
         csf_s0, backend, ctx, eig, [&](auto& op, auto, auto e, auto) {
           msg::println("D2h CSF 2S=0 Ag  (dim={:3d}): E = {:.12f} Eh",
                        op.DistributedSpace().Dimension(), e[0]);
         });
-    auto csf_t1 = csf_solver.PrepareSTP(
-        {2, {active_irreps, kB1u, frozen_irreps}}, kCsfGraph, &ctx);
+    auto csf_t1 =
+        csf_solver.Prepare({2, {active_irreps, kB1u, frozen_irreps}}, {}, &ctx);
     WithCISTPEigenstates(
         csf_t1, backend, ctx, eig, [&](auto& op, auto, auto e, auto) {
           msg::println("D2h CSF 2S=2 B1u (dim={:3d}): E = {:.12f} Eh",
@@ -107,11 +138,8 @@ int main() {
         });
 
     // 3. C1 + FixedSz (unblocked determinant space for comparison)
-    const auto c1_solver =
-        Method<decltype(h_spatial), SpatialFCI,
-               SymmetrySpec<NoSymmetry::GroupType, FixedSz>>::Bind(h_spatial,
-                                                                   backend);
-    auto det_c1 = c1_solver.PrepareSTP({3, {}}, {}, &ctx);
+    const auto c1_solver = CISolver(h_ci, backend, FixedSz{});
+    auto det_c1 = c1_solver.Prepare({3, {}}, {}, &ctx);
     WithCISTPEigenstates(
         det_c1, backend, ctx, eig, [&](auto& op, auto, auto e, auto) {
           msg::println("C1  FixedSz      (dim={:3d}): E = {:.12f} Eh",
@@ -121,4 +149,12 @@ int main() {
 
   ctx.Close();
   runtime.Shutdown();
+}
+}  // namespace autoqc
+
+int main() try {
+  autoqc::RunCASCISymmetryExample();
+} catch (const std::exception& error) {
+  autoqc::msg::ReportError(error.what());
+  return 1;
 }

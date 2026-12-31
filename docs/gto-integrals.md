@@ -90,6 +90,14 @@ to libcint, giving a row-major source without a transpose. Cache admission queri
 that same ordering; normalization factors and public logical indices stay in the
 requested order. Spinor and other operators retain their existing mappings.
 
+Use `GtoPlan::Describe(request, spec.Counts(), symmetry)` before building the molecule.
+Its constexpr result gives the single-component output shape and byte count,
+the number of shell tasks, and the number of stored blocks. Real Coulomb
+uses the same unique shell quartets across s1, s4 and s8. The compact
+mdgint and libcint plans retain shell pairs. The result excludes worker
+scratch and backend allocations. Backend capabilities and numerical Schwarz
+bounds are checked when preparing the real plan.
+
 `GtoPlan` accepts either a whole molecule and output symmetry, or an explicit
 list of shell tasks. Both use worker-local `GtoEngine` and the same integral
 kernels. `Into` overwrites caller-owned local contiguous

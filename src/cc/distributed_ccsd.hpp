@@ -6,6 +6,7 @@
 #include <bit>
 #include <cmath>
 #include <complex>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -21,10 +22,20 @@
 #include "method.hpp"
 #include "utils/allocator.hpp"
 #include "utils/cast.hpp"
+#include "utils/ga.hpp"
 #include "utils/ga_solver.hpp"
+#include "utils/lapack.hpp"
+#include "utils/linear_solver.hpp"
 #include "utils/memory_plan.hpp"
+#include "utils/mixing.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/parallel.hpp"
+#include "utils/solver.hpp"
+#include "utils/threading.hpp"
 #include "wick/distributed.hpp"
+#if defined(AUTOQC_USE_MPI)
 #include "wick/distributed_program.hpp"
+#endif
 
 namespace autoqc {
 
@@ -34,6 +45,51 @@ class MoleOwner;
 class ScratchPath;
 class ScratchSession;
 #endif
+
+// Only the mandatory real, factored RCCSD program can drop unused ERIs.
+// The general evaluator, restarts and orbital response bind every slot.
+struct CCSDFieldLayout {
+  std::size_t occupied, virtuals, width;
+  bool factored_rhf;
+  static constexpr auto kS8Inputs = [] {
+    std::array<bool, 20> used{};
+    for (auto slot : RestrictedCCSDS8ContractionData::bindings) {
+      if (slot < used.size()) {
+        used[slot] = true;
+      }
+    }
+    return used;
+  }();
+  static_assert(kS8Inputs[0] && kS8Inputs[1] && kS8Inputs[2] && kS8Inputs[3] &&
+                kS8Inputs[9]);
+  constexpr bool Needs(std::size_t slot) const {
+    return !factored_rhf || kS8Inputs.at(slot);
+  }
+  template <std::size_t rank>
+  constexpr GlobalArraySpec<rank> Spec(std::size_t slot) const {
+    GlobalArraySpec<rank> spec;
+    spec.tile_shape.fill(width);
+    for (std::size_t i = 0; i < rank; ++i) {
+      spec.shape[i] = (slot & (1UZ << i)) ? virtuals : occupied;
+    }
+    return spec;
+  }
+  template <LapackScalar T>
+  constexpr std::size_t LocalBytes(std::size_t ranks,
+                                   std::size_t process) const {
+    std::size_t total = 0;
+    for (auto i = 0UZ; i < kS8Inputs.size(); ++i) {
+      if (!Needs(i)) {
+        continue;
+      }
+      const auto layout =
+          i < 4 ? GlobalArray<T, 2>::Query(Spec<2>(i), ranks, process)
+                : GlobalArray<T, 4>::Query(Spec<4>(i - 4), ranks, process);
+      total = ArraySizeAdd(total, layout.TotalBytes());
+    }
+    return total;
+  }
+};
 
 template <LapackScalar T, std::size_t rank, class F>
 void ForLocalCCSDTiles(GlobalArrayView<T, rank> output, F&& use) {
@@ -907,7 +963,11 @@ class DistributedCCSDResult {
           ArrayRequire(std::isfinite(value), ArrayErrorCode::kNumeric);
         }
       }
-      for (const auto& slot : fields) {
+      for (auto i = 0UZ; i < fields.size(); ++i) {
+        if (kRestricted && require_factored && !CCSDFieldLayout::kS8Inputs[i]) {
+          continue;
+        }
+        const auto& slot = fields[i];
         std::visit(
             [&](auto view) {
               const auto& source = view.Descriptor();

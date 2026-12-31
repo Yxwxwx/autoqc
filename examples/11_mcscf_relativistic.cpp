@@ -4,20 +4,27 @@
 
 #include <array>
 #include <cstddef>
+#include <exception>
 
 #include "hamiltonian.hpp"
 #include "mcscf/mcscf.hpp"
+#include "mcscf/orbital.hpp"
+#include "mcscf/states.hpp"
 #include "method.hpp"
+#include "mol/gto_types.hpp"
 #include "mol/mole_builder.hpp"
-#include "scf/symmetry.hpp"
+#include "scf/guess.hpp"
+#include "scf/symmetry.hpp"  // IWYU pragma: keep
+#include "scf/x2c.hpp"
 #include "scf/x2chf.hpp"
 #include "utils/double_group.hpp"
 #include "utils/msg.hpp"
 #include "utils/parallel.hpp"
+#include "utils/point_group.hpp"
+#include "wavefunction.hpp"
 
-int main() {
-  using namespace autoqc;
-
+namespace autoqc {
+static void RunMCSCFRelativisticExample() {
   Runtime runtime;
   ExecutionContext ctx(runtime);
 
@@ -27,13 +34,14 @@ int main() {
   constexpr auto kE1g = D2hStar::kBaseOrder;
   constexpr auto kE1u = kE1g + 1;
 
-  const auto mol = Mole::Create()
-                       .Atom("H", 0.0, 0.0, -0.45)
-                       .Atom("H", 0.0, 0.0, 0.45)
-                       .Angstrom()
-                       .Basis("cc-pvdz")
-                       .MaxMemory(256)
-                       .Build();
+  constexpr auto mol_plan = Mole::Create()
+                                .Atom("H", 0.0, 0.0, -0.45)
+                                .Atom("H", 0.0, 0.0, 0.45)
+                                .Angstrom()
+                                .Basis("cc-pvdz")
+                                .MaxMemory(256)
+                                .Prepare();
+  const auto mol = mol_plan.Build();
   constexpr X2COneBodyOptions kX2C{.uncontract = false};
   const auto h =
       Hamiltonian{OneBody<ElectronSpecies, X2C1e<kX2C>>{},
@@ -48,8 +56,10 @@ int main() {
   const auto sym = ref.PointGroupState();
   const auto lowest_pair = [&](auto irrep) {
     for (std::size_t i = 0; i < ref.Energies().size(); ++i) {
-      if (sym.Active(i) && sym.Label(i).irrep == irrep && sym.Label(i).row == 0)
+      if (sym.Active(i) && sym.Label(i).irrep == irrep &&
+          sym.Label(i).row == 0) {
         return i;
+      }
     }
     return std::size_t{0};
   };
@@ -59,8 +69,7 @@ int main() {
 
   // Optimize H2+ (1 electron) in the same 2C X2C1e Hamiltonian frame.
   constexpr auto targets = States(kE1g, kE1u).Weights(std::array{3.0, 1.0});
-  const MCSCF mc(hf, ref, MCSCFOrbitals{active},
-                 MCSCFSTP<D2hStar, RequireTimeReversal>{});
+  const CASSCF mc(hf, ref, MCSCFOrbitals{active});
   const auto res = mc.Run(ctx, targets, MCSCFAlgorithm::kWMK,
                           MCSCFOptions{.integrals = GtoBackend::kLibcint,
                                        .fixed_projector_electrons = 1});
@@ -75,4 +84,16 @@ int main() {
 
   ctx.Close();
   runtime.Shutdown();
+}
+}  // namespace autoqc
+
+int main() try {
+  const auto run = &autoqc::RunMCSCFRelativisticExample;
+  run();
+} catch (const std::exception& error) {
+  autoqc::msg::ReportError(error.what());
+  return 1;
+} catch (...) {
+  autoqc::msg::ReportError("Unexpected non-standard exception");
+  return 1;
 }

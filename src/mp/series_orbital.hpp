@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <concepts>
 #include <cstddef>
@@ -10,15 +11,29 @@
 #include <new>
 #include <optional>
 #include <span>
-#include <tuple>
-#include <type_traits>
 #include <utility>
 
+#include "method.hpp"
 #include "mp/molecular_distributed.hpp"
+#include "mp/mp.hpp"
 #include "mp/orbital.hpp"
+#include "mp/response.hpp"
 #include "mp/series.hpp"
+#include "scf/iteration.hpp"
+#include "utils/allocator.hpp"
+#include "utils/blas.hpp"
 #include "utils/cast.hpp"
 #include "utils/lapack.hpp"
+#include "utils/linear_solver.hpp"
+#include "utils/memory_plan.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/parallel.hpp"
+#include "utils/scratch.hpp"
+#include "utils/solver.hpp"
+#include "utils/storage.hpp"
+#include "utils/threading.hpp"
+#include "wavefunction.hpp"
+#include "wick/contraction.hpp"
 #include "wick/oo.hpp"
 #include "wick/orbital.hpp"
 
@@ -694,11 +709,8 @@ auto OOMPMethod<Reference, Work>::RunCollective(
   constexpr auto order = Work::kPerturbationOrder;
   const auto& mol = reference_.SCF().Molecule();
   const auto owner = mol.ResourceOwner();
-  const auto process = AcquireDefaultResources();
   const auto available = [&] {
-    const auto used = process->Limit() - process->AvailableBytes();
-    const auto limit = context.MemoryLimit();
-    return std::min(owner->AvailableBytes(), limit - std::min(used, limit));
+    return owner->AvailableBytes(context.MemoryLimit());
   };
   const auto allocator = mol.GetAllocator();
   auto result = restart ? std::move(*restart)

@@ -2,13 +2,13 @@
 #define AUTOQC_CC_CHECKPOINT_HPP
 
 #include "cc/cc.hpp"
+#include "mol/basis.hpp"
 #include "utils/cast.hpp"
 
 #if defined(AUTOQC_USE_HDF5)
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <complex>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -19,13 +19,33 @@
 #include <type_traits>
 #include <utility>
 
+#if defined(__GLIBCXX__) && __has_include(<bits/c++config.h>)
+#include <bits/c++config.h>
+#endif
+
 #include "cc/distributed_ccsd.hpp"
 #include "cc/distributed_hierarchy.hpp"
 #include "cc/distributed_psa.hpp"
 #include "cc/distributed_rocc.hpp"
+#include "cc/iteration.hpp"
+#include "cc/kernels.hpp"
+#include "cc/rocc.hpp"
 #include "cc/storage.hpp"
+#include "mol/gto_types.hpp"
+#include "mol/mole.hpp"
 #include "mol/mole_io.hpp"
+#include "scf/iteration.hpp"
 #include "utils/checkpoint.hpp"
+#include "utils/ga.hpp"
+#include "utils/lapack.hpp"
+#include "utils/memory_plan.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/resources.hpp"
+#include "utils/solver.hpp"
+#include "utils/storage.hpp"
+#include "utils/threading.hpp"
+#include "wavefunction.hpp"
+#include "wick/distributed.hpp"
 
 namespace autoqc {
 
@@ -52,33 +72,27 @@ static auto CCSDCheckpointHeader(const SCFResult<T>& scf, double scale,
       hash.Byte(byte);
     }
   }
-  const auto value = [&]<class U>(U x) {
-    hash.Word(std::bit_cast<std::uint64_t>(std::real(x)));
-    if constexpr (!std::same_as<U, double>) {
-      hash.Word(std::bit_cast<std::uint64_t>(std::imag(x)));
-    }
-  };
   const auto rank = scf.Report().rank;
   hash.Word(rank);
-  value(scale);
-  value(scf.Report().energy);
+  hash.Scalar(scale);
+  hash.Scalar(scf.Report().energy);
   if constexpr (family == CCSDCheckpointFamily::kPSA) {
     hash.Text("PSA-T[1]R[1]-biorthogonal-v1");
   }
   for (std::size_t spin = 0; spin < scf.Channels(); ++spin) {
     for (const auto x : scf.Occupations(spin)) {
-      value(x);
+      hash.Scalar(x);
     }
     for (const auto x : scf.Energies(spin)) {
-      value(x);
+      hash.Scalar(x);
     }
     const auto c = scf.Coefficients(spin), f = scf.Fock(spin);
     for (std::size_t i = 0; i < c.shape()[0]; ++i) {
       for (std::size_t j = 0; j < rank; ++j) {
-        value(c.At({i, j}));
+        hash.Scalar(c.At({i, j}));
       }
       for (std::size_t j = 0; j < f.shape()[1]; ++j) {
-        value(f.At({i, j}));
+        hash.Scalar(f.At({i, j}));
       }
     }
   }
@@ -112,7 +126,7 @@ static auto ReserveCCSDCheckpoint(const Mole& molecule,
   const auto owner = molecule.ResourceOwner();
   context.Require(context.Size() == 1, ArrayErrorCode::kLayout);
   context.Require(ArraySizeAdd(payload_bytes, external + controlled) <=
-                      std::min(owner->AvailableBytes(), context.MemoryLimit()),
+                      molecule.AvailableBytes(context.MemoryLimit()),
                   ArrayErrorCode::kWorkspace);
   return owner->ReserveExternalBytes(external);
 }
@@ -493,7 +507,7 @@ static void HashDistributedCCSDTiles(std::array<std::uint64_t, 4>& digest,
   }
 }
 
-static inline auto DistributedCCSDCheckpointDigest(
+inline auto DistributedCCSDCheckpointDigest(
     ExecutionContext& context, const std::array<std::uint64_t, 4>& local,
     std::span<const std::uint64_t> metadata = {}) {
   // Hash each logical tile once, independent of the number of owners.
@@ -552,10 +566,8 @@ static DistributedCCSDCheckpointHeader DescribeDistributedCCSDCheckpoint(
   std::ranges::copy(reference_identity,
                     header.begin() + index(Key::kReference));
   std::array<std::uint64_t, 4> local{};
-  std::array<std::uint64_t,
-             1 + 4 * std::tuple_size_v<
-                         typename DistributedCCSDResult<T, form>::Fields>>
-      replicas{};
+  using Fields = std::remove_cvref_t<decltype(*fields)>;
+  std::array<std::uint64_t, 1 + 4 * std::tuple_size_v<Fields>> replicas{};
   BasisHash hash;
   // Molecular fields are re-derived from the bound scientific input.
   // AO-to-MO tiling can change their last bits with the execution budget.
@@ -620,7 +632,7 @@ static auto DistributedCCSDAmplitudeDigest(
       context, local, std::span(header).first(header.size() - 4));
 }
 
-static constexpr std::size_t DistributedCCSDCheckpointCacheBytes() {
+constexpr std::size_t DistributedCCSDCheckpointCacheBytes() {
   constexpr HdfCacheLimits cache;
   return cache.chunk_bytes + cache.metadata_bytes + cache.sieve_bytes;
 }
@@ -653,7 +665,7 @@ static decltype(auto) WithDistributedCCSDCheckpointIO(ExecutionContext& context,
     reserved.emplace(std::move(provider).Value());
     local = std::min(maximum_io, room - external - fixed);
   });
-  const auto shared = maximum_io - context.MaxCount(maximum_io - local);
+  const auto shared = context.MinCount(local);
   return use(budget.GetAllocator(), shared);
 }
 
@@ -683,7 +695,7 @@ static auto UnrestrictedCCSDRecipeDigest() {
   return digest;
 }
 
-static inline std::uint64_t CCSDCheckpointBuildIdentity(
+inline std::uint64_t CCSDCheckpointBuildIdentity(
     [[maybe_unused]] GtoBackend backend) {
   BasisHash build;
   build.Word(__cplusplus);
@@ -771,16 +783,6 @@ static auto FixedUnrestrictedCCSDDigest(
           DistributedCCSDCheckpointField::kPayload)));
 }
 
-static inline std::size_t CCSDCheckpointAvailable(const Mole& molecule,
-                                                  ExecutionContext& context) {
-  const auto owner = molecule.ResourceOwner();
-  ArrayRequire(static_cast<bool>(owner), ArrayErrorCode::kWorkspace);
-  const auto process = AcquireDefaultResources();
-  const auto used = process->Limit() - process->AvailableBytes();
-  const auto limit = context.MemoryLimit();
-  return std::min(owner->AvailableBytes(), limit - std::min(limit, used));
-}
-
 template <class Reference>
 std::pair<DistributedUnrestrictedCCSDResult<
               typename UnrestrictedCCSDMethod<Reference>::T>,
@@ -815,7 +817,7 @@ UnrestrictedCCSDMethod<Reference>::RunAndSaveCheckpoint(
       header.begin() + index(Key::kPayload));
   const auto& mol = reference_.SCF().Molecule();
   BudgetAllocator budget(mol.GetAllocator(),
-                         CCSDCheckpointAvailable(mol, context));
+                         mol.AvailableBytes(context.MemoryLimit()));
   const auto path = WithDistributedCCSDCheckpointIO<T>(
       context, budget,
       [&](Allocator allocator, std::size_t bytes) {
@@ -900,7 +902,7 @@ UnrestrictedCCSDMethod<Reference>::RunCollectiveFromCheckpoint(
       .allow_root_streaming = shared,
       .shared_path = shared};
   Result loaded(scf);
-  BudgetAllocator budget(allocator, CCSDCheckpointAvailable(mol, context));
+  BudgetAllocator budget(allocator, mol.AvailableBytes(context.MemoryLimit()));
   std::optional<BudgetAllocator<>::Reservation> retained;
   context.Validate([&] {
     auto hold = budget.ReserveBytes(layout->Bytes());
@@ -926,7 +928,7 @@ UnrestrictedCCSDMethod<Reference>::RunCollectiveFromCheckpoint(
                               std::span(expected).first(index(Key::kStatus))),
                           ArrayErrorCode::kLayout);
           loaded.right_.Allocate(context, allocator, *layout,
-                                 CCSDCheckpointAvailable(mol, context));
+                                 mol.AvailableBytes(context.MemoryLimit()));
           const auto read = [&]<std::size_t rank> {
             IOPlan<T, rank> io(context, a, bytes);
             VisitUnrestrictedCCSDCheckpointState<rank>(
@@ -1162,7 +1164,7 @@ static auto MakeHierarchyCheckpointHeader(
   return expected;
 }
 
-static inline void SetHierarchyCheckpointResult(
+inline void SetHierarchyCheckpointResult(
     DistributedCCSDCheckpointHeader& header, const CCSDReport& report) {
   using Key = DistributedCCSDCheckpointField;
   constexpr auto index = DistributedCCSDCheckpointIndex;
@@ -1176,7 +1178,7 @@ static inline void SetHierarchyCheckpointResult(
       std::bit_cast<std::uint64_t>(report.residual_norm);
 }
 
-static inline DistributedCCSDCheckpointHeader ReadHierarchyCheckpointHeader(
+inline DistributedCCSDCheckpointHeader ReadHierarchyCheckpointHeader(
     ExecutionContext& context, CheckpointReader& reader, Allocator allocator,
     std::size_t bytes, const DistributedCCSDCheckpointHeader& expected) {
   DistributedCCSDCheckpointHeader header{};
@@ -1876,7 +1878,7 @@ ScratchPath RestrictedOpenShellCCSDMethod<Reference>::SaveCheckpoint(
   const auto specs =
       PSACCSDCheckpointArrays<T>(result.Domains(), header.size());
   BudgetAllocator budget(mol.GetAllocator(),
-                         CCSDCheckpointAvailable(mol, context));
+                         mol.AvailableBytes(context.MemoryLimit()));
   return WithDistributedCCSDCheckpointIO<T>(
       context, budget,
       [&](Allocator allocator, std::size_t bytes) {
@@ -1929,7 +1931,7 @@ RestrictedOpenShellCCSDMethod<Reference>::RunCollectiveFromCheckpoint(
     reference_.Validate();
     const auto rank = scf.Report().rank;
     ArrayRequire(ArrayMultiply(rank, sizeof(std::size_t)) <=
-                     CCSDCheckpointAvailable(mol, context),
+                     mol.AvailableBytes(context.MemoryLimit()),
                  ArrayErrorCode::kWorkspace);
     auto columns = GtoAllocate<std::size_t>(allocator, rank);
     std::tie(loaded.domains_, loaded.majority_) = SelectPSACCSDColumns(
@@ -1948,8 +1950,8 @@ RestrictedOpenShellCCSDMethod<Reference>::RunCollectiveFromCheckpoint(
       .shared_path = shared};
   loaded.amplitudes_.emplace(context, allocator, loaded.Domains(),
                              loaded.kWidth,
-                             CCSDCheckpointAvailable(mol, context));
-  BudgetAllocator budget(allocator, CCSDCheckpointAvailable(mol, context));
+                             mol.AvailableBytes(context.MemoryLimit()));
+  BudgetAllocator budget(allocator, mol.AvailableBytes(context.MemoryLimit()));
   WithDistributedCCSDCheckpointIO<T>(
       context, budget,
       [&](Allocator a, std::size_t bytes) {

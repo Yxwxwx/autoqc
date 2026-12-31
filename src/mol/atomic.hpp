@@ -5,7 +5,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <new>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -296,31 +295,18 @@ decltype(auto) WithMinimalAtomicReference(
     ArrayRequire(z > 0 && z < selected.size(), ArrayErrorCode::kBackend);
     selected[z] = true;
   }
-  BudgetAllocator budget(upstream,
-                         std::min(byte_limit, molecule.MaxMemoryBytes()));
+  constexpr auto& kEntry = FindBasis("ano-rcc", 0);
+  constexpr CatalogPayload kPayload(&kEntry);
+  constexpr auto kBytes = kEntry.CompiledBytes();
+  const auto limit = std::min(
+      {byte_limit, molecule.MaxMemoryBytes(), upstream.AvailableBytes()});
+  ArrayRequire(kBytes <= limit, ArrayErrorCode::kWorkspace);
+  BudgetAllocator budget(upstream, limit - kBytes);
   const auto allocator = budget.GetAllocator();
   const auto remaining = [&] {
     return budget.Limit() - budget.Stats().live_bytes;
   };
-  auto basis = [&] {
-    PmrResource resource(allocator);
-    auto path = MoleBasisDirectory(&resource);
-    const auto& catalog = FindBasis("ano-rcc", 0);
-    path.append(catalog.file);
-    auto text = ReadBasisText(path.c_str(), allocator, remaining());
-    if (!text) {
-      throw std::bad_alloc{};
-    }
-    auto parsed = BasisData::ParseNwchem(
-        {text.Value().Data(), text.Value().Size()}, path, allocator);
-    if (!parsed) {
-      throw std::bad_alloc{};
-    }
-    ArrayRequire(parsed.Value().View().identity == catalog.Identity(),
-                 ArrayErrorCode::kLayout);
-    return std::move(parsed).Value();
-  }();
-  const auto full = basis.View();
+  const auto& full = kPayload.View(kEntry);
   const auto columns = [&](const RadialShell& shell) -> std::string_view {
     return shell.element < selected.size() && selected[shell.element] &&
                    shell.l < 4

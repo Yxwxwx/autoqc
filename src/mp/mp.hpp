@@ -18,11 +18,15 @@
 #include "ao2mo/kernels.hpp"
 #include "ao2mo/plan.hpp"
 #include "method.hpp"
+#include "mol/basis.hpp"
 #include "mol/gto.hpp"
 #include "mol/gto_types.hpp"
+#include "mol/mole.hpp"
 #include "mp/kernels.hpp"
+#include "scf/iteration.hpp"
 #include "utils/allocator.hpp"
-#include "utils/cast.hpp"
+#include "utils/blas.hpp"
+#include "utils/lapack.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
@@ -209,12 +213,7 @@ class RestrictedMP2Method {
         ArrayErrorCode::kLayout);
     const auto allocator = molecule.GetAllocator();
     BudgetAllocator phase(allocator, owner->AvailableBytes());
-    const EinsumExecutionPolicy execution{
-        execution_.max_threads,
-        execution_.mode == ExecutionMode::kSerial ? EinsumThreading::kSerial
-        : execution_.mode == ExecutionMode::kInnerBlas ? EinsumThreading::kGemm
-                                                       : EinsumThreading::kAuto,
-        execution_.blas};
+    const auto execution = EinsumPolicyFor(execution_);
     ValidateCanonicalCorrelatedOrbitals(scf, phase.GetAllocator(),
                                         owner->AvailableBytes(), execution);
     const auto rank = scf.Report().rank, n = frame.dimension;
@@ -740,12 +739,7 @@ class SpinMP2Method {
     }
     const auto allocator = molecule.GetAllocator();
     BudgetAllocator phase(allocator, owner->AvailableBytes());
-    const EinsumExecutionPolicy execution{
-        execution_.max_threads,
-        execution_.mode == ExecutionMode::kSerial ? EinsumThreading::kSerial
-        : execution_.mode == ExecutionMode::kInnerBlas ? EinsumThreading::kGemm
-                                                       : EinsumThreading::kAuto,
-        execution_.blas};
+    const auto execution = EinsumPolicyFor(execution_);
     MP2Report report;
     auto orbitals = PrepareOrbitals(report, frame, phase, allocator, execution,
                                     [&] { return owner->AvailableBytes(); });

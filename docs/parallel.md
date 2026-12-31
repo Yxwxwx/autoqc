@@ -29,6 +29,7 @@
 | context.Local(policy, scratch, bytes_per_worker) | Local | 借用同一 Runtime，空 communicator，rank=0/size=1；继承预算，不执行全局 collective |
 | Rank / Size / NodeRank / NodeSize / MaxNodeSize / ThreadLimit / MemoryLimit / Policy / Stats | Local | 不通信；Stats 仅在同步执行之外读取 |
 | Require / Validate / MatchWords / Match | Collective | 固定协议头、精确结构比较、错误协调；无短 hash 代替结构验证 |
+| AllocateBuffer<T>(allocator, count) | Local | 调用线程从指定分配器申请一份缓冲区。大块数据用本地线程组并行初始化，分配失败抛出 `std::bad_alloc`。需要跨 rank 协调失败时由调用方使用 `Validate` 或 `AgreePrepared`。 |
 | ForEach | Local | 有界同步任务循环；callback 仅使用局部输入和 WorkerContext |
 | Execute | Collective | 允许不同本地任务数/空 rank；先协调预检，再执行并协调 worker 失败 |
 | Broadcast / Sum / Max | Collective | 广播支持实/复数、固定宽度整数/byte；Sum 支持实/复数标量与原位连续 span，Max 为实数；payload 前匹配类型 |
@@ -100,6 +101,11 @@ serialized num_threads(1) region 也拒绝。callback 不得保存 scratch、创
 会被拒绝。这不是任意用户 C++ 的通信 sandbox。
 
 ## Worker 资源与线程策略
+
+`MpiTopology::PerRank(local_ranks)` 在给定节点内进程数时计算每个 rank 的线程与
+内存上限，可用于 `static_assert`。执行时按实际节点拓扑复核，局部和子通信域
+继承上层更紧的限制。连续任务段用 `PartitionOffset(count, ranks, boundary)`
+计算左右端点，余数分给首批 rank。以上查询均不调用 MPI。
 
 ### 启动时绑定 CPU socket
 

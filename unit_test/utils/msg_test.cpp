@@ -31,7 +31,9 @@ TEST(Msg, DefaultOutputNewlinesAndExplicitStderr) {
   EXPECT_EQ(testing::internal::GetCapturedStdout(), "value=7 ok\n\n");
   testing::internal::CaptureStderr();
   msg::println<0>(stderr, "error {}", 5);
-  EXPECT_EQ(testing::internal::GetCapturedStderr(), "error 5\n");
+  static_assert(noexcept(msg::ReportError("failed")));
+  msg::ReportError("invalid {}");
+  EXPECT_EQ(testing::internal::GetCapturedStderr(), "error 5\ninvalid {}\n");
 }
 
 }  // namespace autoqc

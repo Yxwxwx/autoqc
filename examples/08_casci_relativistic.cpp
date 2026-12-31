@@ -5,32 +5,40 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 
 #include "ci/casci.hpp"
+#include "ci/double_group_space.hpp"
+#include "ci/fcisolver.hpp"
 #include "hamiltonian.hpp"
 #include "method.hpp"
+#include "mol/gto_types.hpp"
 #include "mol/mole_builder.hpp"
 #include "scf/dhf.hpp"
-#include "scf/dirac_composition.hpp"
-#include "scf/symmetry.hpp"
+#include "scf/guess.hpp"
+#include "scf/symmetry.hpp"  // IWYU pragma: keep
+#include "scf/x2c.hpp"
 #include "scf/x2chf.hpp"
 #include "utils/double_group.hpp"
+#include "utils/eigensolver.hpp"
 #include "utils/msg.hpp"
 #include "utils/parallel.hpp"
+#include "utils/point_group.hpp"
+#include "wavefunction.hpp"
 
-int main() {
-  using namespace autoqc;
-
+namespace autoqc {
+static void RunCASCIRelativisticExample() {
   Runtime runtime;
   ExecutionContext ctx(runtime);
 
-  const auto mol = Mole::Create()
-                       .Atom("H", 0.0, 0.0, -0.7)
-                       .Atom("H", 0.0, 0.0, 0.7)
-                       .Bohr()
-                       .Basis("sto-3g")
-                       .MaxMemory(128)
-                       .Build();
+  constexpr auto mol_plan = Mole::Create()
+                                .Atom("H", 0.0, 0.0, -0.7)
+                                .Atom("H", 0.0, 0.0, 0.7)
+                                .Bohr()
+                                .Basis("sto-3g")
+                                .MaxMemory(128)
+                                .Prepare();
+  const auto mol = mol_plan.Build();
   const CILocalBackend backend{mol, ctx.MemoryLimit()};
   EigenSolverOptions eig{};
   eig.nroots = 1;
@@ -64,8 +72,8 @@ int main() {
   const CASCI cas_2c(hf_2c, ref_2c, CASCIOrbitals{active_2c});
   cas_2c.WithFCISolver<SymmetrySpec<D2hStar>>(ctx, [&](const auto& solver) {
     constexpr std::array<std::size_t, 1> kWidths{4};
-    auto op = solver.PrepareSTP(kWidths, CIDoubleGroupSelection{doublets, 0},
-                                {}, &ctx);
+    auto op =
+        solver.Prepare(kWidths, CIDoubleGroupSelection{doublets, 0}, {}, &ctx);
     WithCISTPEigenstates(
         op, backend, ctx, eig, [&](auto& s, auto, auto e, auto) {
           msg::println("H2 / sto-3g X2C1e D2h* Ag (dim={}): E = {:.12f} Eh",
@@ -88,7 +96,7 @@ int main() {
   const CASCI cas_4c(hf_4c, ref_4c, CASCIOrbitals{kPosSpinors});
   cas_4c.WithFCISolver(ctx, [&](const auto& solver) {
     constexpr std::array<std::size_t, 2> kWidths{2, 2};
-    auto op = solver.PrepareSTP(kWidths, {}, &ctx);
+    auto op = solver.Prepare(kWidths, {}, &ctx);
     WithCISTPEigenstates(
         op, backend, ctx, eig, [&](auto& s, auto, auto e, auto) {
           msg::println("H2 / sto-3g 4c-DC C1     (dim={}): E = {:.12f} Eh",
@@ -98,4 +106,12 @@ int main() {
 
   ctx.Close();
   runtime.Shutdown();
+}
+}  // namespace autoqc
+
+int main() try {
+  autoqc::RunCASCIRelativisticExample();
+} catch (const std::exception& error) {
+  autoqc::msg::ReportError(error.what());
+  return 1;
 }

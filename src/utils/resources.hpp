@@ -1,6 +1,7 @@
 #ifndef AUTOQC_RESOURCES_HPP
 #define AUTOQC_RESOURCES_HPP
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <charconv>
@@ -10,7 +11,6 @@
 #include <limits>
 #include <list>
 #include <memory>
-#include <memory_resource>
 #include <mutex>
 #include <new>
 #include <optional>
@@ -259,6 +259,12 @@ class DefaultResources {
   MemoryStats Stats() const;
   std::size_t AvailableBytes() const {
     return budget_.AvailableBytes();
+  }
+  // A rank ceiling also covers earlier allocations and external reservations.
+  std::size_t AvailableBytes(std::size_t ceiling) const {
+    const auto used = Limit() - AvailableBytes();
+    const auto limit = std::min(ceiling, Limit());
+    return limit - std::min(used, limit);
   }
   auto ReserveBytes(std::size_t bytes) {
     return budget_.ReserveBytes(bytes);

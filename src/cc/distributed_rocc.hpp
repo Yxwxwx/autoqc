@@ -5,9 +5,11 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <new>
 #include <numeric>
 #include <optional>
 #include <span>
@@ -16,16 +18,35 @@
 #include <utility>
 #include <variant>
 
+#include "ao2mo/plan.hpp"
 #include "ao2mo/storage.hpp"
 #include "cc/cc.hpp"
 #include "cc/distributed_ccsd.hpp"
+#include "cc/iteration.hpp"
+#include "cc/kernels.hpp"
 #include "cc/rocc.hpp"
+#include "method.hpp"
+#include "mol/basis.hpp"
+#include "mol/gto_backend.hpp"
+#include "mol/gto_types.hpp"
 #include "mol/mole_io.hpp"
+#include "scf/iteration.hpp"
 #include "scf/soscf.hpp"
+#include "utils/allocator.hpp"
 #include "utils/cast.hpp"
+#include "utils/combinatorics.hpp"
 #include "utils/ga.hpp"
 #include "utils/ga_solver.hpp"
+#include "utils/lapack.hpp"
+#include "utils/linear_solver.hpp"
+#include "utils/memory_plan.hpp"
+#include "utils/mixing.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/parallel.hpp"
 #include "utils/scratch.hpp"
+#include "utils/solver.hpp"
+#include "utils/storage.hpp"
+#include "utils/threading.hpp"
 #include "wick/distributed.hpp"
 
 namespace autoqc {
@@ -1146,29 +1167,19 @@ RestrictedOpenShellCCSDMethod<Reference>::RunCollective(
   const auto& scf = reference_.SCF();
   const auto& mol = scf.Molecule();
   const auto owner = mol.ResourceOwner();
-  const auto process = AcquireDefaultResources();
-  const auto context_room = [&] {
-    const auto used = process->Limit() - process->AvailableBytes();
-    return context.MemoryLimit() - std::min(context.MemoryLimit(), used);
-  };
   context.Require(bool(owner), ArrayErrorCode::kWorkspace);
   const auto allocator = mol.GetAllocator();
   BudgetAllocator phase(allocator,
-                        std::min(owner->AvailableBytes(), context_room()));
+                        owner->AvailableBytes(context.MemoryLimit()));
   const auto p = phase.GetAllocator();
   const auto room = [&] {
-    return std::min(
-        {owner->AvailableBytes(), context_room(), phase.AvailableBytes()});
+    return std::min(phase.AvailableBytes(),
+                    owner->AvailableBytes(context.MemoryLimit()));
   };
   const auto frame = scf.Frame();
   const auto rank = scf.Report().rank, n = frame.dimension;
   const auto scale = reference_.HamiltonianModel().CoulombScale();
-  const EinsumExecutionPolicy execution{
-      execution_.max_threads,
-      execution_.mode == ExecutionMode::kSerial      ? EinsumThreading::kSerial
-      : execution_.mode == ExecutionMode::kInnerBlas ? EinsumThreading::kGemm
-                                                     : EinsumThreading::kAuto,
-      execution_.blas};
+  const auto execution = EinsumPolicyFor(execution_);
   auto options = options_;
   using Result = DistributedRestrictedOpenShellCCSDResult<T>;
   Result result(scf);

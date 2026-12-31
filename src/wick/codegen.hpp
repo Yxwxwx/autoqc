@@ -9,6 +9,7 @@
 #include <memory_resource>
 #include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "utils/allocator.hpp"
@@ -17,6 +18,8 @@
 #include "utils/msg.hpp"
 #include "wick/graph.hpp"
 #include "wick/optimize.hpp"
+#include "wick/scalar.hpp"
+#include "wick/wick.hpp"
 
 namespace autoqc {
 
@@ -607,21 +610,21 @@ inline void EmitContractionEquation(
           if (found == labels.end()) {
             labels.push_back(index);
           }
-          input_labels.push_back(static_cast<int>(at));
+          input_labels.push_back(as<int>(at));
           if (tiled) {
             const auto free = std::ranges::find(output.indices, index);
-            free_axes.push_back(
-                free == output.indices.end()
-                    ? -1
-                    : static_cast<int>(free - output.indices.begin()));
+            free_axes.push_back(free == output.indices.end()
+                                    ? -1
+                                    : as<int>(free - output.indices.begin()));
           }
         }
       }
       for (const auto& index : output.indices) {
-        output_labels.push_back(static_cast<int>(
-            std::ranges::find(labels, index) - labels.begin()));
+        output_labels.push_back(
+            as<int>(std::ranges::find(labels, index) - labels.begin()));
       }
       const auto order = WickContractionOrder(term, output.indices, resource);
+      ArrayRequire(order.size() == count - 1, ArrayErrorCode::kExpression);
       orders.insert(orders.end(), order.begin(), order.end());
       max_axes =
           std::max(max_axes, input_labels.size() - recipes.back().first_label);
@@ -1446,7 +1449,8 @@ inline void EmitContractionProgram(std::FILE* file,
   for (const auto& node : program.Nodes()) {
     slots.push_back(node.Output());
     for (const auto& term : node.Terms()) {
-      ArrayRequire(term.Inputs().size() <= 2, ArrayErrorCode::kExpression);
+      ArrayRequire(!term.Inputs().empty() && term.Inputs().size() <= 2,
+                   ArrayErrorCode::kExpression);
       std::size_t count = 0;
       for (const auto& use : term.Inputs()) {
         count = ArraySizeAdd(count, use.indices.size());
@@ -1519,6 +1523,12 @@ inline void EmitContractionProgram(std::FILE* file,
     last[slot] = end;
     retained[slot] = 1;
   }
+  // Empty producers are zeroed before the first scheduled contraction.
+  for (auto node = 0UZ; node < program.Nodes().size(); ++node) {
+    if (program.Nodes()[node].Terms().empty()) {
+      first[leaves.size() + 1 + node] = 0;
+    }
+  }
   for (std::size_t step = 0; step < schedule.size(); ++step) {
     const auto [node, term_id] = schedule[step];
     const auto& term = program.Nodes()[node].Terms()[term_id];
@@ -1527,6 +1537,11 @@ inline void EmitContractionProgram(std::FILE* file,
     last[out] = std::max(last[out], step + 1);
     for (const auto& input : term.Inputs()) {
       const auto in = slot_of(input.tensor);
+      const auto source = slots[in].indices;
+      ArrayRequire(
+          source.size() == input.indices.size() &&
+              std::ranges::equal(source, input.indices, WickSameDomain),
+          ArrayErrorCode::kExpression);
       last[in] = std::max(last[in], step + 1);
     }
   }

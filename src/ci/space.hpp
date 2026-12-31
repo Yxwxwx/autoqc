@@ -5,12 +5,12 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
-#include <numeric>
 #include <span>
 #include <type_traits>
 
 #include "method.hpp"
 #include "utils/allocator.hpp"
+#include "utils/combinatorics.hpp"
 #include "utils/solver.hpp"
 #include "wavefunction.hpp"
 
@@ -31,15 +31,19 @@ concept CIQuaternionGroup =
     requires { Group::kDoubleGroup; } && !CIHasAbelianIrreps<Group>();
 
 template <class Group>
-concept CIComplexAbelianDoubleGroup =
-    requires { Group::kDoubleGroup; } && CIHasAbelianIrreps<Group>() && [] {
-      for (std::uint16_t g = 0; g < Group::kIrrepCount; ++g) {
-        if (Group::Dual(g) != g) {
-          return true;
-        }
-      }
-      return false;
-    }();
+consteval bool CIHasComplexIrreps() {
+  for (std::uint16_t g = 0; g < Group::kIrrepCount; ++g) {
+    if (Group::Dual(g) != g) {
+      return true;
+    }
+  }
+  return false;
+}
+
+template <class Group>
+concept CIComplexAbelianDoubleGroup = requires {
+  Group::kDoubleGroup;
+} && CIHasAbelianIrreps<Group>() && CIHasComplexIrreps<Group>();
 
 template <class W, class S>
 struct CIBasisTraits {
@@ -96,25 +100,20 @@ class CIDeterminantSpace {
   using Word = std::uint64_t;
   static constexpr std::size_t kWordBits = 64;
 
-  static std::size_t Dimension(std::size_t modes, std::size_t electrons) {
+  static constexpr std::size_t Dimension(std::size_t modes,
+                                         std::size_t electrons) {
     ArrayRequire(electrons <= modes);
-    const auto minority = std::min(electrons, modes - electrons);
-    std::size_t result = 1;
-    for (std::size_t i = 1; i <= minority; ++i) {
-      const auto numerator = modes - minority + i;
-      const auto gcd = std::gcd(numerator, i);
-      result = ArrayMultiply(result / (i / gcd), numerator / gcd);
-    }
-    return result;
+    return CombinationCount(modes, electrons);
   }
 
-  static std::size_t TableBytes(std::size_t modes, std::size_t electrons) {
+  static constexpr std::size_t TableBytes(std::size_t modes,
+                                          std::size_t electrons) {
     ArrayRequire(electrons <= modes);
     return ArrayMultiply(
         ArrayMultiply(modes, std::min(electrons, modes - electrons)),
         sizeof(std::size_t));
   }
-  static std::size_t Words(std::size_t modes) {
+  static constexpr std::size_t Words(std::size_t modes) {
     return modes / kWordBits + (modes % kWordBits != 0);
   }
 
@@ -239,6 +238,24 @@ class CIDeterminantSpace {
 
   static void Toggle(std::span<Word> bits, std::size_t mode) {
     bits[mode / kWordBits] ^= Word{1} << (mode % kWordBits);
+  }
+  // Extract a validated spin block into disjoint scratch. The beta block
+  // can start in the middle of the last alpha word.
+  static void Extract(std::span<const Word> bits, std::size_t first,
+                      std::size_t modes, std::span<Word> out) {
+    ArrayRequire(out.size() == Words(modes) &&
+                     bits.size() >= Words(ArraySizeAdd(first, modes)),
+                 ArrayErrorCode::kBounds);
+    const auto base = first / kWordBits, shift = first % kWordBits;
+    for (std::size_t i = 0; i < out.size(); ++i) {
+      out[i] = bits[base + i] >> shift;
+      if (shift && base + i + 1 < bits.size()) {
+        out[i] |= bits[base + i + 1] << (kWordBits - shift);
+      }
+    }
+    if (const auto tail = modes % kWordBits; tail) {
+      out.back() &= (Word{1} << tail) - 1;
+    }
   }
   // The two actions use the same phase: the current occupation below mode.
   static int Phase(std::span<const Word> bits, std::size_t mode) {

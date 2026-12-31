@@ -17,14 +17,29 @@
 #include <tuple>
 #include <type_traits>
 #include <utility>
+#include <variant>
 
 #include "cc/distributed_coupling.hpp"
 #include "cc/iteration.hpp"
 #include "cc/iteration_storage.hpp"
+#include "utils/allocator.hpp"
 #include "utils/cast.hpp"
+#include "utils/ga.hpp"
 #include "utils/ga_solver.hpp"
+#include "utils/lapack.hpp"
+#include "utils/linear_solver.hpp"
 #include "utils/linear_solver_storage.hpp"
+#include "utils/memory_plan.hpp"
+#include "utils/mixing.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/parallel.hpp"
+#include "utils/scratch.hpp"
+#include "utils/solver.hpp"
+#include "utils/storage.hpp"
+#include "utils/threading.hpp"
+#include "wick/contraction.hpp"
 #include "wick/distributed.hpp"
+#include "wick/program.hpp"
 
 namespace autoqc {
 
@@ -1465,6 +1480,96 @@ class DistributedCCHierarchyResult {
     return compact();
   }
 
+  template <class Real>
+  bool PrepareAdjointGaps(ExecutionContext& context, const Fields& fields,
+                          const typename Plan::Seeds& states,
+                          const TensorMemoryPlan<T, kBlocks>& layout,
+                          BudgetAllocator<>& scratch, Buffer<Real>& gaps,
+                          Buffer<T>& scaled_input) const {
+    const auto a = scratch.GetAllocator();
+    const auto occupied = report_.occupied, virtuals = report_.virtuals;
+    const auto no_nv = ArraySizeAdd(occupied, virtuals);
+    const auto spectrum_bytes = ArrayMultiply(no_nv, sizeof(Real));
+    const auto room = scratch.AvailableBytes();
+    const bool fits =
+        spectrum_bytes <= room &&
+        layout.elements <= (room - spectrum_bytes) / (sizeof(T) + sizeof(Real));
+    if (context.MaxCount(!fits)) {
+      return false;
+    }
+    Buffer<Real> diagonal;
+    context.Validate([&] {
+      diagonal = AllocateSolverBuffer<Real>(a, no_nv);
+      const std::array extents{occupied, virtuals};
+      for (std::size_t s = 0; s < extents.size(); ++s) {
+        const auto fock = std::get<GlobalArrayView<const T, 2>>(fields[3 * s]);
+        const auto& desc = fock.Descriptor();
+        if (desc.Distribution() == GlobalArrayDistribution::kReplicated &&
+            context.Rank() != 0) {
+          continue;
+        }
+        auto values = diagonal.Span().subspan(s * occupied, extents[s]);
+        for (std::size_t i = 0; i < desc.LocalTileCount(); ++i) {
+          const auto id = desc.LocalTileId(i);
+          const auto origin = desc.TileOrigin(id);
+          const auto local = fock.LocalTile(id);
+          const auto tile = local.View();
+          const auto end = std::min(origin[0] + tile.shape()[0],
+                                    origin[1] + tile.shape()[1]);
+          for (auto j = std::max(origin[0], origin[1]); j < end; ++j) {
+            values[j] = std::real(tile.At({j - origin[0], j - origin[1]}));
+          }
+        }
+      }
+    });
+    context.Sum(diagonal.Span());
+    context.Validate([&] {
+      gaps = AllocateSolverBuffer<Real>(a, layout.elements);
+      scaled_input = AllocateSolverBuffer<T>(a, layout.elements);
+      std::ranges::fill(gaps.Span(), Real{1});
+      Real scale{1};
+      for (const auto e : diagonal.Span()) {
+        scale = std::max(scale, std::abs(e));
+      }
+      const auto cutoff =
+          std::sqrt(std::numeric_limits<Real>::epsilon()) * scale;
+      Plan::ForBlocks([&]<std::size_t b, std::size_t rank> {
+        const auto view = std::get<b>(states);
+        if (!view.IsBound()) {
+          return;
+        }
+        const auto& desc = view.Descriptor();
+        auto at = layout.offsets[b];
+        for (std::size_t i = 0; i < desc.LocalTileCount(); ++i) {
+          const auto tile = desc.LocalTileId(i);
+          const auto origin = desc.TileOrigin(tile);
+          const auto shape = desc.TileShape(tile);
+          const auto count = ArrayProduct(shape);
+          for (std::size_t j = 0; j < count; ++j, ++at) {
+            auto index = origin;
+            auto linear = j;
+            for (std::size_t axis = shape.size(); axis-- > 0;) {
+              index[axis] += linear % shape[axis];
+              linear /= shape[axis];
+            }
+            // Give all permutations of an excitation the same scale.
+            std::sort(index.begin(), index.begin() + rank);
+            std::sort(index.begin() + rank, index.end());
+            Real gap{};
+            for (std::size_t k = 0; k < rank; ++k) {
+              gap += diagonal.Span()[occupied + index[rank + k]] -
+                     diagonal.Span()[index[k]];
+            }
+            if (std::isfinite(gap) && std::abs(gap) >= cutoff) {
+              gaps.Span()[at] = gap;
+            }
+          }
+        }
+      });
+    });
+    return true;
+  }
+
   template <bool hessian, bool verified_left>
   SolverReport AdjointCompactInto(
       ExecutionContext& context, Allocator allocator, const Fields& fields,
@@ -1849,88 +1954,8 @@ class DistributedCCHierarchyResult {
     bool precondition = false;
     if constexpr (hessian && kBlocks >= 4) {
       if (!archive && std::min(report_.occupied, report_.virtuals) >= 4) {
-        const auto occupied = report_.occupied, virtuals = report_.virtuals;
-        const auto no_nv = ArraySizeAdd(occupied, virtuals);
-        const auto spectrum_bytes = ArrayMultiply(no_nv, sizeof(Real));
-        const auto room = scratch.AvailableBytes();
-        const bool fits = spectrum_bytes <= room &&
-                          layout.elements <= (room - spectrum_bytes) /
-                                                 (sizeof(T) + sizeof(Real));
-        precondition = !context.MaxCount(!fits);
-        if (precondition) {
-          Buffer<Real> diagonal;
-          context.Validate([&] {
-            diagonal = AllocateSolverBuffer<Real>(a, no_nv);
-            const std::array extents{occupied, virtuals};
-            for (std::size_t s = 0; s < extents.size(); ++s) {
-              const auto fock =
-                  std::get<GlobalArrayView<const T, 2>>(fields[3 * s]);
-              const auto& desc = fock.Descriptor();
-              if (desc.Distribution() == GlobalArrayDistribution::kReplicated &&
-                  context.Rank() != 0) {
-                continue;
-              }
-              auto values = diagonal.Span().subspan(s * occupied, extents[s]);
-              for (std::size_t i = 0; i < desc.LocalTileCount(); ++i) {
-                const auto id = desc.LocalTileId(i);
-                const auto origin = desc.TileOrigin(id);
-                const auto local = fock.LocalTile(id);
-                const auto tile = local.View();
-                const auto end = std::min(origin[0] + tile.shape()[0],
-                                          origin[1] + tile.shape()[1]);
-                for (auto j = std::max(origin[0], origin[1]); j < end; ++j) {
-                  values[j] =
-                      std::real(tile.At({j - origin[0], j - origin[1]}));
-                }
-              }
-            }
-          });
-          context.Sum(diagonal.Span());
-          context.Validate([&] {
-            gaps = AllocateSolverBuffer<Real>(a, layout.elements);
-            scaled_input = AllocateSolverBuffer<T>(a, layout.elements);
-            std::ranges::fill(gaps.Span(), Real{1});
-            Real scale{1};
-            for (const auto e : diagonal.Span()) {
-              scale = std::max(scale, std::abs(e));
-            }
-            const auto cutoff =
-                std::sqrt(std::numeric_limits<Real>::epsilon()) * scale;
-            Plan::ForBlocks([&]<std::size_t b, std::size_t rank> {
-              const auto view = std::get<b>(states);
-              if (!view.IsBound()) {
-                return;
-              }
-              const auto& desc = view.Descriptor();
-              auto at = layout.offsets[b];
-              for (std::size_t i = 0; i < desc.LocalTileCount(); ++i) {
-                const auto tile = desc.LocalTileId(i);
-                const auto origin = desc.TileOrigin(tile);
-                const auto shape = desc.TileShape(tile);
-                const auto count = ArrayProduct(shape);
-                for (std::size_t j = 0; j < count; ++j, ++at) {
-                  auto index = origin;
-                  auto linear = j;
-                  for (std::size_t axis = shape.size(); axis-- > 0;) {
-                    index[axis] += linear % shape[axis];
-                    linear /= shape[axis];
-                  }
-                  // Give all permutations of an excitation the same scale.
-                  std::sort(index.begin(), index.begin() + rank);
-                  std::sort(index.begin() + rank, index.end());
-                  Real gap{};
-                  for (std::size_t k = 0; k < rank; ++k) {
-                    gap += diagonal.Span()[occupied + index[rank + k]] -
-                           diagonal.Span()[index[k]];
-                  }
-                  if (std::isfinite(gap) && std::abs(gap) >= cutoff) {
-                    gaps.Span()[at] = gap;
-                  }
-                }
-              }
-            });
-          });
-        }
+        precondition = PrepareAdjointGaps(context, fields, states, layout,
+                                          scratch, gaps, scaled_input);
       }
     }
     const auto vec = [](auto values) {
@@ -2816,7 +2841,7 @@ class DistributedCCHierarchyResult {
       local_io = std::min(bytes, budget.AvailableBytes() - kRootIOBytes);
       (void)IOPlan<T, 3>::Query(local_io);
     });
-    const auto shared_io = bytes - context.MaxCount(bytes - local_io);
+    const auto shared_io = context.MinCount(local_io);
     const auto root_io = ArraySizeAdd(budget.AvailableBytes(), kRootCacheBytes);
     transfer(std::as_const(models), tile.Span(), shared_io, root_io);
   }

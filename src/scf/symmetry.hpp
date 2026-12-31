@@ -618,21 +618,20 @@ class SCFAdaptedOrbitals : public Physical {
       }
     }
     bool matched = false;
-    SCFVisitPointGroup(
-        as<PointGroup>(words[1]), [&]<PointGroup group>() {
-          if constexpr (DoublePointGroupTable<group>::kConvention ==
-                        Group::kConvention) {
-            const auto expected =
-                SCFDoubleGroupPackDefinition<group, Antiunitary>(request);
-            ArrayRequire(
-                std::ranges::equal(words.first(std::to_underlying(
-                                       SCFPointGroupWord::kDimension)),
-                                   std::span(expected).first(std::to_underlying(
-                                       SCFPointGroupWord::kDimension))),
-                ArrayErrorCode::kLayout);
-            matched = true;
-          }
-        });
+    SCFVisitPointGroup(as<PointGroup>(words[1]), [&]<PointGroup group>() {
+      if constexpr (DoublePointGroupTable<group>::kConvention ==
+                    Group::kConvention) {
+        const auto expected =
+            SCFDoubleGroupPackDefinition<group, Antiunitary>(request);
+        ArrayRequire(
+            std::ranges::equal(
+                words.first(std::to_underlying(SCFPointGroupWord::kDimension)),
+                std::span(expected).first(
+                    std::to_underlying(SCFPointGroupWord::kDimension))),
+            ArrayErrorCode::kLayout);
+        matched = true;
+      }
+    });
     ArrayRequire(matched, ArrayErrorCode::kLayout);
     const auto c = state.Coefficients(0).AsConst().SliceAxis(
         1, NDArraySlice::Range(0, rank_));
@@ -1680,29 +1679,56 @@ class PointGroupSCFOrbitals : public SCFIndependentOrbitals {
   mutable Buffer<std::uint16_t> labels_;
 };
 
-template <class H, class W>
+inline BasisDigest SCFSymmetryRequestDigest(
+    std::span<const std::uint64_t> definition) {
+  BasisHash hash;
+  hash.Text("autoqc-symmetry-request-v1");
+  for (auto word : definition) {
+    hash.Word(word);
+  }
+  return hash.Finish();
+}
+
+template <class Target, class U, class Model>
+auto SCFTransferSymmetryReference(const Target& target,
+                                  const SCFResult<U>& reference,
+                                  const Model& model,
+                                  std::span<const std::uint64_t> definition) {
+  ArrayRequire(reference.Report().energy_corrected ==
+                   SCFHasEnergyCorrection(target, model),
+               ArrayErrorCode::kLayout);
+  using Constraint =
+      typename ReferenceTraits<typename Target::WaveFunctionType>::Constraint;
+  const auto working = SCFPointGroupDefinition(model);
+  if (!working.empty()) {
+    return SCFRestrictSymmetryReference<typename Target::Scalar>(
+        target.Molecule(), target.FrameFor(model),
+        model.Identity(target.Identity()), reference, definition, working);
+  }
+  return SCFReleaseSymmetryReference<typename Target::Scalar, Constraint>(
+      target.Molecule(), target.FrameFor(model),
+      model.Identity(target.Identity()), reference, definition);
+}
+
+template <class H, class W, PointGroup group>
 class PointGroupSCFModel
     : public ComposedElectronicHamiltonian<H, W, SpatialAo> {
  public:
   using Base = ComposedElectronicHamiltonian<H, W, SpatialAo>;
-  PointGroupSCFModel(const H& h, PointGroup group) : Base(h), group_(group) {}
+  using SymmetryType = SymmetrySpec<PointGroupTable<group>>;
+  explicit PointGroupSCFModel(const H& h) : Base(h) {}
   void SetSymmetry(const PointGroupSCFRequest& request) {
     request.Validate();
     request_ = request;
   }
   auto SymmetryDefinition() const {
-    return SCFPointGroupPackDefinition(group_, request_);
+    return SCFPointGroupPackDefinition(group, request_);
   }
   BasisDigest PhysicalIdentity(const BasisDigest& base) const {
     return Base::Identity(base);
   }
   BasisDigest SymmetryIdentity() const {
-    BasisHash hash;
-    hash.Text("autoqc-symmetry-request-v1");
-    for (auto word : SymmetryDefinition()) {
-      hash.Word(word);
-    }
-    return hash.Finish();
+    return SCFSymmetryRequestDigest(SymmetryDefinition());
   }
   template <class Model>
   void RequireReferenceTarget(const Model& model) const {
@@ -1712,21 +1738,8 @@ class PointGroupSCFModel
   template <class Target, class U, class Model>
   auto ReleaseReference(const Target& target, const SCFResult<U>& reference,
                         const Model& model) const {
-    ArrayRequire(reference.Report().energy_corrected ==
-                     SCFHasEnergyCorrection(target, model),
-                 ArrayErrorCode::kLayout);
-    using Constraint =
-        typename ReferenceTraits<typename Target::WaveFunctionType>::Constraint;
-    const auto definition = SymmetryDefinition();
-    const auto working = SCFPointGroupDefinition(model);
-    if (!working.empty()) {
-      return SCFRestrictSymmetryReference<typename Target::Scalar>(
-          target.Molecule(), target.FrameFor(model),
-          model.Identity(target.Identity()), reference, definition, working);
-    }
-    return SCFReleaseSymmetryReference<typename Target::Scalar, Constraint>(
-        target.Molecule(), target.FrameFor(model),
-        model.Identity(target.Identity()), reference, definition);
+    return SCFTransferSymmetryReference(target, reference, model,
+                                        SymmetryDefinition());
   }
   BasisDigest Identity(const BasisDigest& base) const {
     BasisHash hash;
@@ -1734,10 +1747,8 @@ class PointGroupSCFModel
     for (auto byte : Base::Identity(base)) {
       hash.Byte(byte);
     }
-    hash.Word(as<unsigned>(group_));
-    SCFVisitPointGroup(group_, [&]<PointGroup g>() {
-      hash.Word(PointGroupTable<g>::kConvention);
-    });
+    hash.Word(as<unsigned>(group));
+    hash.Word(PointGroupTable<group>::kConvention);
     for (auto x : request_.origin) {
       hash.Word(std::bit_cast<std::uint64_t>(x));
     }
@@ -1759,7 +1770,7 @@ class PointGroupSCFModel
     const auto available = std::min(owned.MaxMemoryBytes(),
                                     owned.ResourceOwner()->AvailableBytes());
     ArrayRequire(external <= available, ArrayErrorCode::kWorkspace);
-    PointGroupSCFOrbitals<Backend> orbitals(owned, backend, group_, request_,
+    PointGroupSCFOrbitals<Backend> orbitals(owned, backend, group, request_,
                                             owned.GetAllocator(),
                                             available - external);
     if constexpr (std::is_invocable_v<Consume, const decltype(orbitals)&,
@@ -1777,7 +1788,6 @@ class PointGroupSCFModel
   }
 
  private:
-  PointGroup group_;
   PointGroupSCFRequest request_;
 };
 
@@ -1796,8 +1806,8 @@ struct MethodBindingTraits<Hamiltonian<Terms...>, W,
   static constexpr bool kValid = true;
   static auto Bind(const Hamiltonian<Terms...>& h, Backend& backend) {
     using H = Hamiltonian<Terms...>;
-    using Model = PointGroupSCFModel<H, W>;
-    return BoundElectronicSCF<H, W, Backend, Model>(Model(h, group), backend);
+    using Model = PointGroupSCFModel<H, W, group>;
+    return BoundElectronicSCF<H, W, Backend, Model>(Model(h), backend);
   }
 };
 
@@ -1836,12 +1846,7 @@ class DoubleGroupSCFModel : public Base {
     return Base::Identity(base);
   }
   BasisDigest SymmetryIdentity() const {
-    BasisHash hash;
-    hash.Text("autoqc-symmetry-request-v1");
-    for (auto word : SymmetryDefinition()) {
-      hash.Word(word);
-    }
-    return hash.Finish();
+    return SCFSymmetryRequestDigest(SymmetryDefinition());
   }
   template <class Model>
   void RequireReferenceTarget(const Model& model) const {
@@ -1851,21 +1856,8 @@ class DoubleGroupSCFModel : public Base {
   template <class Target, class U, class Model>
   auto ReleaseReference(const Target& target, const SCFResult<U>& reference,
                         const Model& model) const {
-    ArrayRequire(reference.Report().energy_corrected ==
-                     SCFHasEnergyCorrection(target, model),
-                 ArrayErrorCode::kLayout);
-    using Constraint =
-        typename ReferenceTraits<typename Target::WaveFunctionType>::Constraint;
-    const auto definition = SymmetryDefinition();
-    const auto working = SCFPointGroupDefinition(model);
-    if (!working.empty()) {
-      return SCFRestrictSymmetryReference<typename Target::Scalar>(
-          target.Molecule(), target.FrameFor(model),
-          model.Identity(target.Identity()), reference, definition, working);
-    }
-    return SCFReleaseSymmetryReference<typename Target::Scalar, Constraint>(
-        target.Molecule(), target.FrameFor(model),
-        model.Identity(target.Identity()), reference, definition);
+    return SCFTransferSymmetryReference(target, reference, model,
+                                        SymmetryDefinition());
   }
   BasisDigest Identity(const BasisDigest& base) const {
     BasisHash hash;

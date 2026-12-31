@@ -12,11 +12,11 @@
 #include <memory_resource>
 #include <optional>
 #include <span>
-#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
+#include "ci/rdm_layout.hpp"
 #include "ic/equations.hpp"
 #include "ic/integrals.hpp"
 #include "ic/nevpt2_kernels.hpp"
@@ -24,6 +24,7 @@
 #include "ic/spaces.hpp"
 #include "utils/allocator.hpp"
 #include "utils/cast.hpp"
+#include "utils/combinatorics.hpp"
 #include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
@@ -49,6 +50,14 @@ class ICMRProgramRunner {
   std::size_t PlanBuilds() const noexcept {
     return as<std::size_t>(ws_[0] != nullptr) +
            as<std::size_t>(ws_[1] != nullptr);
+  }
+  // A single model state keeps the integrals and transition RDM fixed.
+  void PrepareSigma(Allocator allocator, std::size_t limit) {
+    if (ws_[0]) {
+      repeat_ = ws_[0]->template PrepareRepeat<[](std::size_t i) {
+        return Data::bindings[i] >= 107;
+      }>(allocator, limit);
+    }
   }
   // For a fixed ket only the transition RDM changes between bras.
   void PrepareKet(Allocator allocator, std::size_t limit) {
@@ -207,31 +216,6 @@ constexpr std::size_t ICChannelCount() noexcept {
                                  : kICSpinorChannelCount;
 }
 
-template <LapackScalar T>
-constexpr ICSector ICClassSector(std::size_t cls) noexcept {
-  if constexpr (std::same_as<T, double>) {
-    return ICScalarFamilySector(as<ICScalarFamily>(cls));
-  } else {
-    return as<ICSector>(cls);
-  }
-}
-
-template <LapackScalar T>
-constexpr std::size_t ICClassCount(
-    ICClassSelection selection = ICClassSelection::kAll) noexcept {
-  constexpr auto count =
-      std::same_as<T, double> ? kICScalarFamilyCount : kICExternalSectorCount;
-  if (selection == ICClassSelection::kAll) {
-    return count;
-  }
-  std::size_t kept = 0;
-  for (; kept < count && ICIncludesSector(selection, ICClassSector<T>(kept));
-       ++kept) {
-  }
-  // The two semi-internal sectors are at the end in both layouts.
-  return kept;
-}
-
 template <LapackScalar T, ICClassSelection selection>
 struct ICActivePrograms {
   static constexpr bool kSpinor = !std::same_as<T, double>;
@@ -261,6 +245,7 @@ struct ICActivePrograms {
                                             ICScalarActiveDyallSixMeta>,
                          std::conditional_t<kSpinor, ICSpinorActiveDyallMeta,
                                             ICScalarActiveDyallMeta>>;
+  static_assert(DyallMeta::kMaxRDMRank == ICDyallRDMRank(selection));
   using FockData =
       std::conditional_t<kSix,
                          std::conditional_t<kSpinor, ICSpinorActiveFockSixData,
@@ -282,408 +267,99 @@ struct ICActivePrograms {
 };
 
 template <LapackScalar T>
-constexpr std::string_view ICClassName(std::size_t cls) noexcept {
-  if constexpr (std::same_as<T, double>) {
-    return ICScalarFamilyName(as<ICScalarFamily>(cls));
-  } else {
-    return ICSectorName(as<ICSector>(cls));
-  }
-}
-
-template <LapackScalar T>
-constexpr std::size_t ICClassActiveDim(std::size_t cls, std::size_t n_a) {
-  if constexpr (std::same_as<T, double>) {
-    return ICScalarActiveRawDimension(as<ICScalarFamily>(cls), n_a);
-  } else {
-    return ICSpinorActiveRawDimension(as<ICSector>(cls), n_a);
-  }
-}
-
-// Inactive holes and external particles label independent canonical tuples.
-template <LapackScalar T>
-constexpr std::size_t ICExternalTupleCount(std::size_t cls,
-                                           ICSpaceDimensions dims) {
-  const auto delta = ICSectorDeltaParticles(ICClassSector<T>(cls));
-  const auto with_diagonal = [&] {
-    if constexpr (!std::same_as<T, double>) {
-      return false;
-    }
-    const auto f = as<ICScalarFamily>(cls);
-    return f == ICScalarFamily::kCCVVPlus || f == ICScalarFamily::kCAVVPlus ||
-           f == ICScalarFamily::kCCAVPlus || f == ICScalarFamily::kAAVVPlus ||
-           f == ICScalarFamily::kCCAAPlus;
-  }();
-  const auto count = [&](std::size_t n, int k) {
-    if (k < 2) {
-      return k ? n : 1UZ;
-    }
-    return with_diagonal ? WickMultisetCombinationCount(n, 2)
-                         : WickCombinationCount(n, 2);
-  };
-  return ArrayMultiply(count(dims.n_inactive, -delta[0]),
-                       count(dims.n_external, delta[2]));
-}
-
-// One unique external (inactive/virtual) index tuple in canonical order.
-struct ICExternalTuple {
-  std::array<std::size_t, 4> idx{};  // packed non-active indices
-  std::size_t arity = 0;
-  double delta_orb = 0.0;  // sum eps_E - sum eps_I
-  double pair_scale =
-      1.0;  // N^+_{ij,rs} for scalar +, 0.5 for scalar -, 1.0 else
-};
-
-template <LapackScalar T>
-std::pmr::vector<ICExternalTuple> ICEnumerateExternalTuples(
-    std::size_t cls, const ICSpaceDimensions& dims,
-    std::span<const double> eps_i, std::span<const double> eps_e,
-    std::pmr::memory_resource* resource) {
-  std::pmr::vector<ICExternalTuple> out(resource);
-  out.reserve(ICExternalTupleCount<T>(cls, dims));
-  const auto ni = dims.n_inactive, ne = dims.n_external;
-  const auto ei = [&](std::size_t i) {
-    return i < eps_i.size() ? eps_i[i] : 0.0;
-  };
-  const auto ee = [&](std::size_t r) {
-    return r < eps_e.size() ? eps_e[r] : 0.0;
-  };
-
-  if constexpr (!std::same_as<T, double>) {
-    switch (as<ICSector>(cls)) {
-      case ICSector::kCCVV:
-        for (std::size_t i = 0; i < ni; ++i) {
-          for (std::size_t j = i + 1; j < ni; ++j) {
-            for (std::size_t r = 0; r < ne; ++r) {
-              for (std::size_t s = r + 1; s < ne; ++s) {
-                out.push_back(
-                    {{i, j, r, s}, 4, ee(r) + ee(s) - ei(i) - ei(j), 1.0});
-              }
-            }
-          }
-        }
-        break;
-      case ICSector::kCAVV:
-        for (std::size_t i = 0; i < ni; ++i) {
-          for (std::size_t r = 0; r < ne; ++r) {
-            for (std::size_t s = r + 1; s < ne; ++s) {
-              out.push_back({{i, r, s, 0}, 3, ee(r) + ee(s) - ei(i), 1.0});
-            }
-          }
-        }
-        break;
-      case ICSector::kCCAV:
-        for (std::size_t i = 0; i < ni; ++i) {
-          for (std::size_t j = i + 1; j < ni; ++j) {
-            for (std::size_t r = 0; r < ne; ++r) {
-              out.push_back({{i, j, r, 0}, 3, ee(r) - ei(i) - ei(j), 1.0});
-            }
-          }
-        }
-        break;
-      case ICSector::kAAVV:
-        for (std::size_t r = 0; r < ne; ++r) {
-          for (std::size_t s = r + 1; s < ne; ++s) {
-            out.push_back({{r, s, 0, 0}, 2, ee(r) + ee(s), 1.0});
-          }
-        }
-        break;
-      case ICSector::kCCAA:
-        for (std::size_t i = 0; i < ni; ++i) {
-          for (std::size_t j = i + 1; j < ni; ++j) {
-            out.push_back({{i, j, 0, 0}, 2, -ei(i) - ei(j), 1.0});
-          }
-        }
-        break;
-      case ICSector::kCAAV:
-        for (std::size_t i = 0; i < ni; ++i) {
-          for (std::size_t r = 0; r < ne; ++r) {
-            out.push_back({{i, r, 0, 0}, 2, ee(r) - ei(i), 1.0});
-          }
-        }
-        break;
-      case ICSector::kAAAV:
-        for (std::size_t r = 0; r < ne; ++r) {
-          out.push_back({{r, 0, 0, 0}, 1, ee(r), 1.0});
-        }
-        break;
-      case ICSector::kCAAA:
-        for (std::size_t i = 0; i < ni; ++i) {
-          out.push_back({{i, 0, 0, 0}, 1, -ei(i), 1.0});
-        }
-        break;
-      default:
-        break;
-    }
-  } else {
-    switch (as<ICScalarFamily>(cls)) {
-      case ICScalarFamily::kCCVVPlus:
-        for (std::size_t i = 0; i < ni; ++i) {
-          for (std::size_t j = i; j < ni; ++j) {
-            for (std::size_t r = 0; r < ne; ++r) {
-              for (std::size_t s = r; s < ne; ++s) {
-                out.push_back({{i, j, r, s},
-                               4,
-                               ee(r) + ee(s) - ei(i) - ei(j),
-                               ICScalarSymmetricPairScale(i == j, r == s)});
-              }
-            }
-          }
-        }
-        break;
-      case ICScalarFamily::kCCVVMinus:
-        for (std::size_t i = 0; i < ni; ++i) {
-          for (std::size_t j = i + 1; j < ni; ++j) {
-            for (std::size_t r = 0; r < ne; ++r) {
-              for (std::size_t s = r + 1; s < ne; ++s) {
-                out.push_back(
-                    {{i, j, r, s}, 4, ee(r) + ee(s) - ei(i) - ei(j), 0.5});
-              }
-            }
-          }
-        }
-        break;
-      case ICScalarFamily::kCAVVPlus:
-        for (std::size_t i = 0; i < ni; ++i) {
-          for (std::size_t r = 0; r < ne; ++r) {
-            for (std::size_t s = r; s < ne; ++s) {
-              out.push_back({{i, r, s, 0},
-                             3,
-                             ee(r) + ee(s) - ei(i),
-                             ICScalarSymmetricPairScale(r == s)});
-            }
-          }
-        }
-        break;
-      case ICScalarFamily::kCAVVMinus:
-        for (std::size_t i = 0; i < ni; ++i) {
-          for (std::size_t r = 0; r < ne; ++r) {
-            for (std::size_t s = r + 1; s < ne; ++s) {
-              out.push_back({{i, r, s, 0}, 3, ee(r) + ee(s) - ei(i), 0.5});
-            }
-          }
-        }
-        break;
-      case ICScalarFamily::kCCAVPlus:
-        for (std::size_t i = 0; i < ni; ++i) {
-          for (std::size_t j = i; j < ni; ++j) {
-            for (std::size_t r = 0; r < ne; ++r) {
-              out.push_back({{i, j, r, 0},
-                             3,
-                             ee(r) - ei(i) - ei(j),
-                             ICScalarSymmetricPairScale(i == j)});
-            }
-          }
-        }
-        break;
-      case ICScalarFamily::kCCAVMinus:
-        for (std::size_t i = 0; i < ni; ++i) {
-          for (std::size_t j = i + 1; j < ni; ++j) {
-            for (std::size_t r = 0; r < ne; ++r) {
-              out.push_back({{i, j, r, 0}, 3, ee(r) - ei(i) - ei(j), 0.5});
-            }
-          }
-        }
-        break;
-      case ICScalarFamily::kAAVVPlus:
-        for (std::size_t r = 0; r < ne; ++r) {
-          for (std::size_t s = r; s < ne; ++s) {
-            out.push_back({{r, s, 0, 0},
-                           2,
-                           ee(r) + ee(s),
-                           ICScalarSymmetricPairScale(r == s)});
-          }
-        }
-        break;
-      case ICScalarFamily::kAAVVMinus:
-        for (std::size_t r = 0; r < ne; ++r) {
-          for (std::size_t s = r + 1; s < ne; ++s) {
-            out.push_back({{r, s, 0, 0}, 2, ee(r) + ee(s), 0.5});
-          }
-        }
-        break;
-      case ICScalarFamily::kCCAAPlus:
-        for (std::size_t i = 0; i < ni; ++i) {
-          for (std::size_t j = i; j < ni; ++j) {
-            out.push_back({{i, j, 0, 0},
-                           2,
-                           -ei(i) - ei(j),
-                           ICScalarSymmetricPairScale(i == j)});
-          }
-        }
-        break;
-      case ICScalarFamily::kCCAAMinus:
-        for (std::size_t i = 0; i < ni; ++i) {
-          for (std::size_t j = i + 1; j < ni; ++j) {
-            out.push_back({{i, j, 0, 0}, 2, -ei(i) - ei(j), 0.5});
-          }
-        }
-        break;
-      case ICScalarFamily::kCAAV:
-        for (std::size_t i = 0; i < ni; ++i) {
-          for (std::size_t r = 0; r < ne; ++r) {
-            out.push_back({{i, r, 0, 0}, 2, ee(r) - ei(i), 1.0});
-          }
-        }
-        break;
-      case ICScalarFamily::kAAAV:
-        for (std::size_t r = 0; r < ne; ++r) {
-          out.push_back({{r, 0, 0, 0}, 1, ee(r), 1.0});
-        }
-        break;
-      case ICScalarFamily::kCAAA:
-        for (std::size_t i = 0; i < ni; ++i) {
-          out.push_back({{i, 0, 0, 0}, 1, -ei(i), 1.0});
-        }
-        break;
+std::array<std::size_t, 8> ICActiveSectorCounts(
+    std::size_t c, ICSpaceDimensions dims, const ICSymmetryInfo& symmetry,
+    std::span<const std::uint8_t> states, std::span<std::uint8_t> groups,
+    Allocator allocator) {
+  symmetry.Validate(dims, states);
+  std::array<std::size_t, 8> counts{};
+  const auto d = ICClassActiveDim<T>(c, dims.n_active);
+  ArrayRequire(
+      groups.empty() || groups.size() == ArrayMultiply(d, states.size()),
+      ArrayErrorCode::kShape);
+  auto active = AllocateSolverBuffer<std::uint8_t>(allocator, d);
+  ICActiveOperatorIrrepsInto<T>(c, symmetry.ActiveIrreps(dims), symmetry,
+                                active.Span());
+  std::size_t i = 0;
+  for (const auto st : states) {
+    for (const auto op : active.Span()) {
+      const auto g = symmetry.Multiply(op, st);
+      ++counts.at(g);
+      if (!groups.empty()) {
+        groups[i++] = g;
+      }
     }
   }
-  return out;
+  return counts;
 }
 
-// Compute the exact Abelian character irrep of every active operator basis
-// element mu in [0, d_act) for class `cls`, matching MRSpinorChannelOp /
-// MRScalarChannelOp and ICForEachActiveIndex.
-template <LapackScalar T>
-void ICActiveOperatorIrrepsInto(std::size_t cls,
-                                std::span<const std::uint8_t> active_irreps,
-                                const ICSymmetryInfo& sym,
-                                std::span<std::uint8_t> out) {
-  const auto na = active_irreps.size();
-  const auto d = ICClassActiveDim<T>(cls, na);
-  ArrayRequire(out.size() == d, ArrayErrorCode::kShape);
-  auto mul = [&](std::uint8_t a, std::uint8_t b) { return sym.Multiply(a, b); };
-  auto dual = [&](std::uint8_t a) { return sym.Dual(a); };
-  if constexpr (!std::same_as<T, double>) {
-    std::size_t mu = 0;
-    switch (as<ICSector>(cls)) {
-      case ICSector::kCCVV:
-        out[0] = 0;
-        break;
-      case ICSector::kCAVV:  // a_a
-        for (std::size_t a = 0; a < na; ++a) {
-          out[mu++] = dual(active_irreps[a]);
-        }
-        break;
-      case ICSector::kCCAV:  // a†_a
-        for (std::size_t a = 0; a < na; ++a) {
-          out[mu++] = active_irreps[a];
-        }
-        break;
-      case ICSector::kAAVV:  // a_b a_a (a < b)
-        for (std::size_t a = 0; a < na; ++a) {
-          for (std::size_t b = a + 1; b < na; ++b) {
-            out[mu++] = mul(dual(active_irreps[a]), dual(active_irreps[b]));
-          }
-        }
-        break;
-      case ICSector::kCCAA:  // a†_a a†_b (a < b)
-        for (std::size_t a = 0; a < na; ++a) {
-          for (std::size_t b = a + 1; b < na; ++b) {
-            out[mu++] = mul(active_irreps[a], active_irreps[b]);
-          }
-        }
-        break;
-      case ICSector::kCAAV:  // 1 ; a†_a a_b
-        out[mu++] = 0;
-        for (std::size_t a = 0; a < na; ++a) {
-          for (std::size_t b = 0; b < na; ++b) {
-            out[mu++] = mul(active_irreps[a], dual(active_irreps[b]));
-          }
-        }
-        break;
-      case ICSector::kAAAV:  // a_a ; a†_a a_c a_b (b < c)
-        for (std::size_t a = 0; a < na; ++a) {
-          out[mu++] = dual(active_irreps[a]);
-        }
-        for (std::size_t a = 0; a < na; ++a) {
-          for (std::size_t b = 0; b < na; ++b) {
-            const auto ab = mul(active_irreps[a], dual(active_irreps[b]));
-            for (std::size_t c = b + 1; c < na; ++c) {
-              out[mu++] = mul(ab, dual(active_irreps[c]));
-            }
-          }
-        }
-        break;
-      case ICSector::kCAAA:  // a†_a ; a†_a a†_b a_c (a < b)
-        for (std::size_t a = 0; a < na; ++a) {
-          out[mu++] = active_irreps[a];
-        }
-        for (std::size_t a = 0; a < na; ++a) {
-          for (std::size_t b = a + 1; b < na; ++b) {
-            const auto ab = mul(active_irreps[a], active_irreps[b]);
-            for (std::size_t c = 0; c < na; ++c) {
-              out[mu++] = mul(ab, dual(active_irreps[c]));
-            }
-          }
-        }
-        break;
-      default:
-        break;
-    }
-    ArrayRequire(mu == d || as<ICSector>(cls) == ICSector::kCCVV,
+// Stable counting sort leaves rows in model-state order within each irrep.
+inline auto ICOrderActiveRows(const std::array<std::size_t, 8>& counts,
+                              std::span<const std::uint8_t> groups,
+                              std::span<std::size_t> order) {
+  std::array<std::size_t, 9> offsets{};
+  for (auto g = 0UZ; g < counts.size(); ++g) {
+    offsets[g + 1] = ArraySizeAdd(offsets[g], counts[g]);
+  }
+  ArrayRequire(order.size() == groups.size() && offsets.back() == groups.size(),
+               ArrayErrorCode::kShape);
+  auto next = offsets;
+  for (auto i = 0UZ; i < groups.size(); ++i) {
+    const auto g = groups[i];
+    ArrayRequire(g < counts.size() && next[g] < offsets[g + 1],
                  ArrayErrorCode::kShape);
-  } else {
-    // Scalar ordinary point groups have real self-dual 1D irreps.
-    std::size_t mu = 0;
-    switch (as<ICScalarFamily>(cls)) {
-      case ICScalarFamily::kCCVVPlus:
-      case ICScalarFamily::kCCVVMinus:
-        out[0] = 0;
-        break;
-      case ICScalarFamily::kCAVVPlus:
-      case ICScalarFamily::kCAVVMinus:
-      case ICScalarFamily::kCCAVPlus:
-      case ICScalarFamily::kCCAVMinus:
-        for (std::size_t a = 0; a < na; ++a) {
-          out[mu++] = active_irreps[a];
-        }
-        break;
-      case ICScalarFamily::kAAVVPlus:
-      case ICScalarFamily::kCCAAPlus:
-        for (std::size_t a = 0; a < na; ++a) {
-          for (std::size_t b = a; b < na; ++b) {
-            out[mu++] = mul(active_irreps[a], active_irreps[b]);
-          }
-        }
-        break;
-      case ICScalarFamily::kAAVVMinus:
-      case ICScalarFamily::kCCAAMinus:
-        for (std::size_t a = 0; a < na; ++a) {
-          for (std::size_t b = a + 1; b < na; ++b) {
-            out[mu++] = mul(active_irreps[a], active_irreps[b]);
-          }
-        }
-        break;
-      case ICScalarFamily::kCAAV:
-        out[mu++] = 0;
-        for (std::size_t k = 0; k < 2; ++k) {
-          for (std::size_t a = 0; a < na; ++a) {
-            for (std::size_t b = 0; b < na; ++b) {
-              out[mu++] = mul(active_irreps[a], active_irreps[b]);
-            }
-          }
-        }
-        break;
-      case ICScalarFamily::kAAAV:
-      case ICScalarFamily::kCAAA:
-        for (std::size_t a = 0; a < na; ++a) {
-          out[mu++] = active_irreps[a];
-        }
-        for (std::size_t a = 0; a < na; ++a) {
-          for (std::size_t b = 0; b < na; ++b) {
-            const auto ab = mul(active_irreps[a], active_irreps[b]);
-            for (std::size_t c = 0; c < na; ++c) {
-              out[mu++] = mul(ab, active_irreps[c]);
-            }
-          }
-        }
-        break;
-    }
-    ArrayRequire(mu == d ||
-                     as<ICScalarFamily>(cls) == ICScalarFamily::kCCVVPlus ||
-                     as<ICScalarFamily>(cls) == ICScalarFamily::kCCVVMinus,
-                 ArrayErrorCode::kShape);
+    order[next[g]++] = i;
   }
+  return offsets;
+}
+
+// A declared irrep split may be used only if the numerical operator respects
+// it.
+template <LapackScalar T>
+bool ICRespectsSectors(NDArray<const T, 2> matrix,
+                       std::span<const std::uint8_t> bra,
+                       std::span<const std::uint8_t> ket,
+                       double tolerance_squared = 1e-20) {
+  ArrayRequire(
+      matrix.shape()[0] == bra.size() && matrix.shape()[1] == ket.size(),
+      ArrayErrorCode::kShape);
+  double scale = 1., off = 0.;
+  for (std::size_t i = 0; i < bra.size(); ++i) {
+    for (std::size_t j = 0; j < ket.size(); ++j) {
+      const double v = std::norm(matrix.At({i, j}));
+      if (!std::isfinite(v)) {
+        return false;
+      }
+      scale = std::max(scale, v);
+      if (bra[i] != ket[j]) {
+        off = std::max(off, v);
+      }
+    }
+  }
+  return off <= tolerance_squared * scale;
+}
+
+template <LapackScalar T>
+auto ICLargestActiveBlocks(
+    const ICMOIntegrals<T>& ints, const ICReference<T>& ref, bool use_symmetry,
+    Allocator allocator, ICClassSelection selection = ICClassSelection::kAll) {
+  std::array<std::size_t, ICClassCount<T>()> blocks{};
+  const bool split = use_symmetry && ref.has_state_symmetry &&
+                     ref.state_irreps.Size() == ref.n_states &&
+                     ints.symmetry.IsNontrivial() &&
+                     ints.symmetry.mo_irreps.Size() == ints.dims.Total();
+  for (std::size_t c = 0; c < ICClassCount<T>(selection); ++c) {
+    if (!ICExternalTupleCount<T>(c, ints.dims)) {
+      blocks[c] = 0;
+      continue;
+    }
+    blocks[c] = split ? std::ranges::max(ICActiveSectorCounts<T>(
+                            c, ints.dims, ints.symmetry,
+                            ref.state_irreps.Span(), {}, allocator))
+                      : ArrayMultiply(ref.n_states, ICClassActiveDim<T>(
+                                                        c, ints.dims.n_active));
+  }
+  return blocks;
 }
 
 // Compute the exact Kramers time-reversal map on the active basis operators of
@@ -819,69 +495,43 @@ void ICActiveOperatorKramersMapInto(std::size_t cls, std::size_t na,
   }
 }
 
-// Enumerate unique upper-triangular (b <= k) orbit representatives under
-// (adjoint, time-reversal), ordered with off-diagonal orbits first for load
-// balancing.
+// A transition supplies both directions. Schedule the heavier pairs first.
 inline std::pmr::vector<std::pair<std::size_t, std::size_t>>
-ICEnumerateKramersPairOrbits(std::size_t n_model,
-                             std::span<const std::size_t> state_partner,
-                             std::pmr::memory_resource* resource) {
-  ArrayRequire(state_partner.size() == n_model, ArrayErrorCode::kShape);
-  std::pmr::vector<std::pair<std::size_t, std::size_t>> offdiag(resource),
-      diag(resource);
-  for (std::size_t b = 0; b < n_model; ++b) {
-    for (std::size_t k = b; k < n_model; ++k) {
-      const auto pb = state_partner[b], pk = state_partner[k];
-      const auto lo = std::min(pb, pk);
-      const auto hi = std::max(pb, pk);
-      if (b < lo || (b == lo && k <= hi)) {
-        if (b == k) {
-          diag.emplace_back(b, k);
-        } else {
-          offdiag.emplace_back(b, k);
-        }
-      }
+ICEnumerateStatePairs(std::size_t n_model, std::pmr::memory_resource* resource,
+                      std::span<const std::size_t> partner = {}) {
+  if (!partner.empty()) {
+    ArrayRequire(partner.size() == n_model, ArrayErrorCode::kShape);
+    for (auto i = 0UZ; i < n_model; ++i) {
+      ArrayRequire(partner[i] < n_model && partner[partner[i]] == i,
+                   ArrayErrorCode::kLayout);
     }
   }
-  offdiag.insert(offdiag.end(), diag.begin(), diag.end());
-  return offdiag;
+  std::pmr::vector<std::pair<std::size_t, std::size_t>> pairs(resource);
+  pairs.reserve(PairCount(n_model, PairKind::kSymmetric));
+  for (auto b = 0UZ; b < n_model; ++b) {
+    for (auto k = b + 1; k < n_model; ++k) {
+      if (!partner.empty()) {
+        const auto [lo, hi] = std::minmax(partner[b], partner[k]);
+        if (lo < b || (lo == b && hi < k)) {
+          continue;
+        }
+      }
+      pairs.emplace_back(b, k);
+    }
+  }
+  for (auto b = 0UZ; b < n_model; ++b) {
+    if (partner.empty() || b <= partner[b]) {
+      pairs.emplace_back(b, b);
+    }
+  }
+  return pairs;
 }
 
-// Compute the exact Abelian character irrep of the non-active (inactive +
-// external) excitation operator O_ext(tup) for class `cls`.
-template <LapackScalar T>
-std::uint8_t ICExternalTupleIrrep(std::size_t cls, const ICExternalTuple& tup,
-                                  std::span<const std::uint8_t> inactive_irreps,
-                                  std::span<const std::uint8_t> external_irreps,
-                                  const ICSymmetryInfo& sym) {
-  auto mul = [&](std::uint8_t a, std::uint8_t b) { return sym.Multiply(a, b); };
-  auto dual = [&](std::uint8_t a) { return sym.Dual(a); };
-  const auto sec = ICClassSector<T>(cls);
-  const auto& ix = tup.idx;
-  switch (sec) {
-    case ICSector::kCCVV:  // a†_r a†_s a_j a_i
-      return mul(
-          mul(external_irreps[ix[2]], external_irreps[ix[3]]),
-          mul(dual(inactive_irreps[ix[0]]), dual(inactive_irreps[ix[1]])));
-    case ICSector::kCAVV:  // a†_r a†_s a_i
-      return mul(mul(external_irreps[ix[1]], external_irreps[ix[2]]),
-                 dual(inactive_irreps[ix[0]]));
-    case ICSector::kCCAV:  // a†_r a_j a_i
-      return mul(external_irreps[ix[2]], mul(dual(inactive_irreps[ix[0]]),
-                                             dual(inactive_irreps[ix[1]])));
-    case ICSector::kAAVV:  // a†_r a†_s
-      return mul(external_irreps[ix[0]], external_irreps[ix[1]]);
-    case ICSector::kCCAA:  // a_j a_i
-      return mul(dual(inactive_irreps[ix[0]]), dual(inactive_irreps[ix[1]]));
-    case ICSector::kCAAV:  // a†_r a_i
-      return mul(external_irreps[ix[1]], dual(inactive_irreps[ix[0]]));
-    case ICSector::kAAAV:  // a†_r
-      return external_irreps[ix[0]];
-    case ICSector::kCAAA:  // a_i
-      return dual(inactive_irreps[ix[0]]);
-    default:
-      return 0;
-  }
+inline auto ICEnumerateKramersPairOrbits(
+    std::size_t n_model, std::span<const std::size_t> state_partner,
+    std::pmr::memory_resource* resource) {
+  ArrayRequire(state_partner.size() == n_model, ArrayErrorCode::kShape);
+  return ICEnumerateStatePairs(n_model, resource, state_partner);
 }
 
 // ============================================================================
@@ -1319,7 +969,8 @@ void ICAssembleActiveMatrixBlock(std::size_t cls, std::size_t n_a,
 // Notice: Gather applied to RHS channel tensors produces exact packed source
 // vectors B[t, mu] = <Psi_B | O_{cls,t,mu}† (H - E_closed) | Psi_A>!
 
-template <LapackScalar T, bool kScatter, class ChannelViews, class ClassArray>
+template <LapackScalar T, bool kScatter, bool kOverwrite = false,
+          class ChannelViews, class ClassArray>
 void ICMapClassChannelsImpl(std::size_t cls,
                             std::span<const ICExternalTuple> tuples,
                             const ICSpaceDimensions& dims,
@@ -1333,7 +984,10 @@ void ICMapClassChannelsImpl(std::size_t cls,
   auto touch = [&](std::size_t ch, std::size_t lin, std::size_t t,
                    std::size_t mu, double scale) {
     const auto weight = as<ArrayReal<T>>(scale);
-    if constexpr (kScatter) {
+    if constexpr (kScatter && kOverwrite) {
+      static_assert(!std::same_as<T, double>);
+      ch_views[ch][lin] = weight * cls_arr.At({t, mu});
+    } else if constexpr (kScatter) {
       ch_views[ch][lin] += weight * cls_arr.At({t, mu});
     } else {
       if (!ch_views[ch].has_value()) {
@@ -1889,7 +1543,8 @@ struct ICPrepareFlags {
   bool dyall_diagonal_only = false;  // SC/QD-SC only need diagonal K^{II}
   bool need_active_fock = false;
   bool need_rhs = true;
-  std::size_t max_rdm_rank = selection == ICClassSelection::kAll ? 4UZ : 3UZ;
+  static constexpr auto kDefaultRDMRank = ICDyallRDMRank(selection);
+  std::size_t max_rdm_rank = kDefaultRDMRank;
   std::optional<ICRDMStorageLayout> rdm_layout = std::nullopt;
   bool zero_copy_adjoint = true;
   bool stream_active_matrices = false;
@@ -1955,8 +1610,8 @@ struct ICPreparedClass {
   double dyall_restoration_defect = 0.0;
   double active_fock_herm_defect = 0.0;
 
-  std::size_t TotalActDim() const noexcept {
-    return n_model * d_act;
+  constexpr std::size_t TotalActDim() const {
+    return ArrayMultiply(n_model, d_act);
   }
 };
 
@@ -2048,20 +1703,11 @@ void ICRestoreActiveClass(ICPreparedBundle<T>& bundle, std::size_t c,
   }
 }
 
-// Prepare active metric / Dyall / active Fock / packed RHS across all model
-// states in `ref`. Each worker generates one transition representative at
-// a time. An optional store retains the requested ranks for iterative actions.
-template <LapackScalar T, ICClassSelection selection,
-          class Store = std::nullptr_t>
-ICPreparedBundle<T> ICPrepareBundle(
-    const ICMOIntegrals<T>& ints, const ICReference<T>& ref,
-    const ICPrepareFlags<selection>& flags, std::span<const double> eps_i,
-    std::span<const double> eps_e, Allocator allocator,
-    ExecutionContext* context = nullptr,
-    std::size_t workspace_limit = 512UZ * 1024 * 1024, Store* store = nullptr) {
-  constexpr bool kSpinor = !std::same_as<T, double>;
-  constexpr std::size_t kClasses = ICClassCount<T>(selection);
-  constexpr std::size_t kChannels = ICChannelCount<T>();
+template <LapackScalar T>
+ICPreparedBundle<T> ICModelBundle(const ICMOIntegrals<T>& ints,
+                                  const ICReference<T>& ref,
+                                  ICClassSelection selection,
+                                  Allocator allocator) {
   const auto n_m = ref.n_states;
   const auto na = ints.dims.n_active;
   ArrayRequire(n_m > 0 && na == ref.n_active, ArrayErrorCode::kShape);
@@ -2082,13 +1728,16 @@ ICPreparedBundle<T> ICPrepareBundle(
       bundle.symmetry.mo_irreps.Size() == ints.dims.Total();
   bundle.state_irreps = AllocateSolverBuffer<std::uint8_t>(allocator, n_m);
   if (bundle.has_state_symmetry) {
+    bundle.symmetry.Validate(ints.dims, ref.state_irreps.Span());
     std::ranges::copy(ref.state_irreps.Span(),
                       bundle.state_irreps.Span().begin());
   } else {
     std::ranges::fill(bundle.state_irreps.Span(), std::uint8_t{0});
   }
-  bundle.h_ref = AllocateSolverBuffer<T>(allocator, n_m * n_m);
-  bundle.active_h_ref = AllocateSolverBuffer<T>(allocator, n_m * n_m);
+  const auto model_size = ArrayMultiply(n_m, n_m);
+  ArrayRequire(ref.h_ref.Size() == model_size, ArrayErrorCode::kShape);
+  bundle.h_ref = AllocateSolverBuffer<T>(allocator, model_size);
+  bundle.active_h_ref = AllocateSolverBuffer<T>(allocator, model_size);
   std::ranges::copy(ref.h_ref.Span(), bundle.h_ref.Span().begin());
   for (std::size_t i = 0; i < n_m; ++i) {
     for (std::size_t j = 0; j < n_m; ++j) {
@@ -2099,13 +1748,29 @@ ICPreparedBundle<T> ICPrepareBundle(
       bundle.active_h_ref.Span()[i * n_m + j] = v;
     }
   }
+  return bundle;
+}
+
+// Prepare active metric / Dyall / active Fock / packed RHS across all model
+// states in `ref`. Each worker generates one transition representative at
+// a time. An optional store retains the requested ranks for iterative actions.
+template <LapackScalar T, ICClassSelection selection,
+          class Store = std::nullptr_t>
+ICPreparedBundle<T> ICPrepareBundle(
+    const ICMOIntegrals<T>& ints, const ICReference<T>& ref,
+    const ICPrepareFlags<selection>& flags, std::span<const double> eps_i,
+    std::span<const double> eps_e, Allocator allocator,
+    ExecutionContext* context = nullptr,
+    std::size_t workspace_limit = 512UZ * 1024 * 1024, Store* store = nullptr) {
+  constexpr bool kSpinor = !std::same_as<T, double>;
+  constexpr std::size_t kClasses = ICClassCount<T>(selection);
+  constexpr std::size_t kChannels = ICChannelCount<T>();
+  auto bundle = ICModelBundle(ints, ref, selection, allocator);
+  const auto n_m = bundle.n_model, na = ints.dims.n_active;
 
   PmrResource pmr(allocator);
-  const auto all_tuples =
-      [&]<std::size_t... classes>(std::index_sequence<classes...>) {
-        return std::array{ICEnumerateExternalTuples<T>(classes, ints.dims,
-                                                       eps_i, eps_e, &pmr)...};
-      }(std::make_index_sequence<kClasses>{});
+  const auto all_tuples = ICClassTuples<T, kClasses>(
+      flags.need_rhs ? kClasses : 0, ints.dims, eps_i, eps_e, &pmr);
 
   bool stream_active = false;
   if constexpr (!std::same_as<Store, std::nullptr_t>) {
@@ -2120,7 +1785,8 @@ ICPreparedBundle<T> ICPrepareBundle(
     blk.cls = c;
     blk.n_model = n_m;
     blk.d_act = ICClassActiveDim<T>(c, na);
-    blk.n_tuples = all_tuples[c].size();
+    blk.n_tuples = flags.need_rhs ? all_tuples[c].size()
+                                  : ICExternalTupleCount<T>(c, ints.dims);
     const auto md = ArrayMultiply(n_m, blk.d_act);
     if (!stream_active && flags.need_metric) {
       blk.metric = AllocateSolverBuffer<T>(allocator, ArrayMultiply(md, md));
@@ -2129,7 +1795,7 @@ ICPreparedBundle<T> ICPrepareBundle(
     if (!stream_active && flags.need_dyall) {
       if (flags.dyall_diagonal_only) {
         blk.dyall_diag =
-            AllocateSolverBuffer<T>(allocator, n_m * blk.d_act * blk.d_act);
+            AllocateSolverBuffer<T>(allocator, ArrayMultiply(md, blk.d_act));
         std::ranges::fill(blk.dyall_diag.Span(), T{});
       } else {
         blk.dyall_active =
@@ -2396,21 +2062,10 @@ ICPreparedBundle<T> ICPrepareBundle(
     const std::size_t my_rank = (context && context->Size() > 1)
                                     ? as<std::size_t>(context->Rank())
                                     : 0UZ;
-    std::pmr::vector<std::pair<std::size_t, std::size_t>> pairs(&pmr);
-    if (use_tr_rdm) {
-      pairs = ICEnumerateKramersPairOrbits(n_m, tr_audit.state_partner.Span(),
-                                           &pmr);
-    } else {
-      pairs.reserve(n_m * (n_m + 1) / 2);
-      for (std::size_t b = 0; b < n_m; ++b) {
-        for (std::size_t k = b + 1; k < n_m; ++k) {
-          pairs.emplace_back(b, k);
-        }
-      }
-      for (std::size_t b = 0; b < n_m; ++b) {
-        pairs.emplace_back(b, b);
-      }
-    }
+    const auto pairs = use_tr_rdm
+                           ? ICEnumerateKramersPairOrbits(
+                                 n_m, tr_audit.state_partner.Span(), &pmr)
+                           : ICEnumerateStatePairs(n_m, &pmr);
     std::pmr::vector<std::pair<std::size_t, std::size_t>> local_pairs(&pmr);
     local_pairs.reserve((pairs.size() + n_ranks - 1) / n_ranks);
     std::pmr::vector<int> owners(&pmr);
@@ -2713,7 +2368,8 @@ ICPreparedBundle<T> ICPrepareBundle(
                           continue;
                         }
                         auto tmp = AllocateSolverBuffer<T>(
-                            worker_alloc, blk.n_tuples * blk.d_act);
+                            worker_alloc,
+                            ArrayMultiply(blk.n_tuples, blk.d_act));
                         std::ranges::fill(tmp.Span(), T{});
                         NDArray<T, 2> gathered(tmp.Span(),
                                                {blk.n_tuples, blk.d_act});
@@ -3019,8 +2675,9 @@ ICPreparedBundle<T> ICSubsetPreparedBundle(
     out.state_irreps.Span()[i] =
         out.has_state_symmetry ? full.state_irreps.Span()[selected[i]] : 0;
   }
-  out.h_ref = AllocateSolverBuffer<T>(allocator, n_sub * n_sub);
-  out.active_h_ref = AllocateSolverBuffer<T>(allocator, n_sub * n_sub);
+  out.h_ref = AllocateSolverBuffer<T>(allocator, ArrayMultiply(n_sub, n_sub));
+  out.active_h_ref =
+      AllocateSolverBuffer<T>(allocator, ArrayMultiply(n_sub, n_sub));
   for (std::size_t i = 0; i < n_sub; ++i) {
     for (std::size_t j = 0; j < n_sub; ++j) {
       out.h_ref.Span()[i * n_sub + j] =
@@ -3034,9 +2691,9 @@ ICPreparedBundle<T> ICSubsetPreparedBundle(
     if (src.Size() == 0) {
       return {};
     }
-    const auto md_f = n_full * d;
-    const auto md_s = n_sub * d;
-    auto dst = AllocateSolverBuffer<T>(allocator, md_s * md_s);
+    const auto md_f = ArrayMultiply(n_full, d);
+    const auto md_s = ArrayMultiply(n_sub, d);
+    auto dst = AllocateSolverBuffer<T>(allocator, ArrayMultiply(md_s, md_s));
     for (std::size_t bi = 0; bi < n_sub; ++bi) {
       const auto sb = selected[bi];
       for (std::size_t mu = 0; mu < d; ++mu) {
@@ -3071,17 +2728,18 @@ ICPreparedBundle<T> ICSubsetPreparedBundle(
     dst.dyall_active = slice_mat(src.dyall_active, d);
     dst.active_fock = slice_mat(src.active_fock, d);
     if (src.dyall_diag.Size() > 0) {
-      dst.dyall_diag = AllocateSolverBuffer<T>(allocator, n_sub * d * d);
+      dst.dyall_diag = AllocateSolverBuffer<T>(
+          allocator, ArrayMultiply(n_sub, ArrayMultiply(d, d)));
       for (std::size_t i = 0; i < n_sub; ++i) {
         std::copy_n(src.dyall_diag.Span().data() + selected[i] * d * d, d * d,
                     dst.dyall_diag.Span().data() + i * d * d);
       }
     }
     if (src.source.Size() > 0 && src.n_tuples > 0) {
-      const auto md_f = n_full * d;
-      const auto md_s = n_sub * d;
-      dst.source =
-          AllocateSolverBuffer<T>(allocator, src.n_tuples * md_s * n_sub);
+      const auto md_f = ArrayMultiply(n_full, d);
+      const auto md_s = ArrayMultiply(n_sub, d);
+      dst.source = AllocateSolverBuffer<T>(
+          allocator, ArrayMultiply(src.n_tuples, ArrayMultiply(md_s, n_sub)));
       for (std::size_t t = 0; t < src.n_tuples; ++t) {
         for (std::size_t bi = 0; bi < n_sub; ++bi) {
           const auto sb = selected[bi];

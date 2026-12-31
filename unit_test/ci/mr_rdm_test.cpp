@@ -5,20 +5,19 @@
 #include <cstddef>
 #include <cstdlib>
 #include <span>
-#include <vector>
+#include <utility>
 
 #include <gtest/gtest.h>
 
-#include "ci/csf_space.hpp"
-#include "ci/fcisolver.hpp"
 #include "ci/rdm.hpp"
-#include "ci/sigma.hpp"
-#include "ci/stp_sigma.hpp"
+#include "ci/rdm_layout.hpp"
+#include "ci/space.hpp"
 #include "icmr/l0_oracle.hpp"
 #include "utils/allocator.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
-#include "wick/packed.hpp"
+#include "utils/solver.hpp"
+#include "wick/contraction.hpp"
 
 namespace autoqc {
 
@@ -41,12 +40,12 @@ TEST(MRRDM, SpinorPacked1To4RDMsAndTRDMsMatchL0Oracle) {
 
   // Reorder L0 CAS state vectors into AutoQC's CIDeterminantSpace colex order.
   auto to_colex = [&](std::span<const std::complex<double>> full_vec) {
-    std::vector<std::complex<double>> out(sp.Dimension(),
-                                          std::complex<double>{});
+    auto out =
+        AllocateSolverBuffer<std::complex<double>>(alloc, sp.Dimension());
     for (std::size_t idx = 0; idx < sys.cas_det_indices.size(); ++idx) {
       const auto mask = sys.full_space.dets[sys.cas_det_indices[idx]];
       const std::array<CIDeterminantSpace::Word, 1> bits{mask};
-      out[sp.RankOccupation(bits)] = full_vec[sys.cas_det_indices[idx]];
+      out.Span()[sp.RankOccupation(bits)] = full_vec[sys.cas_det_indices[idx]];
     }
     return out;
   };
@@ -70,8 +69,9 @@ TEST(MRRDM, SpinorPacked1To4RDMsAndTRDMsMatchL0Oracle) {
     const auto c = WickCombinationCount(n_a, k);
     auto actual = AllocateSolverBuffer<std::complex<double>>(alloc, c * c);
     CIPackedRDMFromDeterminantsInto<k>(
-        n_a, n_e, NDArray<const std::complex<double>, 1>(bra, {bra.size()}),
-        NDArray<const std::complex<double>, 1>(ket, {ket.size()}),
+        n_a, n_e,
+        NDArray<const std::complex<double>, 1>(bra.Span(), {bra.Span().size()}),
+        NDArray<const std::complex<double>, 1>(ket.Span(), {ket.Span().size()}),
         NDArray<std::complex<double>, 2>(actual.Span(), {c, c}), alloc, ctx_ptr,
         0, true);
     const auto expected = sys.ComputePackedRDM(k, l0_bra, l0_ket);
@@ -130,7 +130,7 @@ TEST(MRRDM, ScalarCanonical1To4RDMsAndTRDMsFromDeterminantsMatchL0Oracle) {
   // In L0, spin-orbitals are interleaved (0a, 0b, 1a, 1b, ...), so permuting
   // interleaved -> (all alpha, all beta) carries an exact Jordan-Wigner sign!
   auto to_spatial_product = [&](std::span<const double> full_vec) {
-    std::vector<double> out(da * db, 0.0);
+    auto out = AllocateSolverBuffer<double>(alloc, da * db);
     for (std::size_t idx = 0; idx < sys.cas_det_indices.size(); ++idx) {
       const auto mask = sys.full_space.dets[sys.cas_det_indices[idx]];
       CIDeterminantSpace::Word ma = 0, mb = 0;
@@ -151,7 +151,7 @@ TEST(MRRDM, ScalarCanonical1To4RDMsAndTRDMsFromDeterminantsMatchL0Oracle) {
       const std::array ba{ma}, bb{mb};
       const auto ia = sa.RankOccupation(ba);
       const auto ib = sb.RankOccupation(bb);
-      out[ia * db + ib] = sign * full_vec[sys.cas_det_indices[idx]];
+      out.Span()[ia * db + ib] = sign * full_vec[sys.cas_det_indices[idx]];
     }
     return out;
   };
@@ -168,6 +168,41 @@ TEST(MRRDM, ScalarCanonical1To4RDMsAndTRDMsFromDeterminantsMatchL0Oracle) {
   ExecutionContext context(runtime);
   ExecutionContext* ctx_ptr = use_mpi ? &context : nullptr;
   const bool owns = !use_mpi || context.Rank() == 0;
+
+  static_assert(CISpinFreeJointPackedCount(4, 4) == 3876);
+  static_assert(CIParticleCombination(259, 4) == 259ULL * 258 * 257 * 256 / 24);
+  EXPECT_THROW(CISpinFreeJointPackedCount(kMaxAllocation, 4), ArrayError);
+  EXPECT_THROW(CIParticleCombination(68, 34), ArrayError);
+  auto joint = AllocateSolverBuffer<double>(
+      alloc, owns ? CISpinFreeJointPackedCount(n_a, 4) : 0);
+  const auto fill_joint = [&](std::span<const double> bra,
+                              std::span<const double> ket,
+                              std::span<double> packed, Allocator scratch) {
+    CISpinFreeCanonicalRDM4JointPackedFromDeterminantsInto<double>(
+        n_a, 2, 2, NDArray<const double, 1>(bra, {bra.size()}),
+        NDArray<const double, 1>(ket, {ket.size()}), scratch, ctx_ptr, 0, {},
+        {}, {}, packed);
+  };
+  if (owns) {
+    joint.Data()[0] = 9.0;
+  }
+  EXPECT_THROW(fill_joint(v0.Span(), v1.Span(),
+                          joint.Span().first(owns ? 3875 : 0), alloc),
+               ArrayError);
+  constexpr auto owner_peak =
+      CISpinFreeRDMPlan::Prepare<double>(4, 2, 2, 4, true, true).peak_bytes;
+  constexpr auto worker_peak =
+      CISpinFreeRDMPlan::Prepare<double>(4, 2, 2, 4, true, true, false)
+          .peak_bytes;
+  const auto peak = owns ? owner_peak : worker_peak;
+  BudgetAllocator low(alloc, peak - (context.Rank() == context.Size() - 1));
+  EXPECT_THROW(
+      fill_joint(v0.Span(), v1.Span(), joint.Span(), low.GetAllocator()),
+      ArrayError);
+  EXPECT_EQ(low.Stats().live_bytes, 0UZ);
+  if (owns) {
+    EXPECT_EQ(joint.Data()[0], 9.0);
+  }
 
   const auto n1 = n_a * n_a;
   const auto n2 = n1 * n1;
@@ -192,10 +227,34 @@ TEST(MRRDM, ScalarCanonical1To4RDMsAndTRDMsFromDeterminantsMatchL0Oracle) {
     const auto& bra = (bi == 0) ? v0 : v1;
     const auto& ket = (ki == 0) ? v0 : v1;
     CISpinFreeCanonicalRDMsFromDeterminantsInto<double>(
-        n_a, 2, 2, NDArray<const double, 1>(bra, {bra.size()}),
-        NDArray<const double, 1>(ket, {ket.size()}), alloc, ctx_ptr, 0, outs,
-        4);
+        n_a, 2, 2, NDArray<const double, 1>(bra.Span(), {bra.Span().size()}),
+        NDArray<const double, 1>(ket.Span(), {ket.Span().size()}), alloc,
+        ctx_ptr, 0, outs, 4);
+    const auto bytes = bi != ki ? peak
+                                : CISpinFreeRDMPlan::Prepare<double>(
+                                      4, 2, 2, 4, false, true, owns)
+                                      .peak_bytes;
+    BudgetAllocator scratch(alloc, bytes);
+    fill_joint(bra.Span(), ket.Span(), joint.Span(), scratch.GetAllocator());
+    EXPECT_EQ(scratch.Stats().peak_bytes, bytes);
+    EXPECT_EQ(scratch.Stats().live_bytes, 0UZ);
     if (owns) {
+      std::size_t slot = 0;
+      double error = 0;
+      for (std::size_t d = 0; d < n1; ++d) {
+        for (std::size_t c = 0; c <= d; ++c) {
+          for (std::size_t b = 0; b <= c; ++b) {
+            for (std::size_t a = 0; a <= b; ++a) {
+              const auto value =
+                  outs.rdm4.At({a / n_a, b / n_a, c / n_a, d / n_a, a % n_a,
+                                b % n_a, c % n_a, d % n_a});
+              error = std::max(error, std::abs(joint.Span()[slot++] - value));
+            }
+          }
+        }
+      }
+      EXPECT_EQ(slot, joint.Span().size());
+      EXPECT_LT(error, 1e-12);
       for (std::size_t rank = 1; rank <= 4; ++rank) {
         const auto expected = sys.ComputeCanonicalRDM(rank, sys.cas_states[bi],
                                                       sys.cas_states[ki]);
@@ -214,6 +273,23 @@ TEST(MRRDM, ScalarCanonical1To4RDMsAndTRDMsFromDeterminantsMatchL0Oracle) {
     }
   }
 
+  // One determinant with (0a,1a,0b) has occupations (2,1,0).
+  std::array<double, 9> state{};
+  const CIDeterminantSpace alpha(3, 2, alloc, kMaxAllocation);
+  // Above half filling the address ranks holes, so specify occupied bits.
+  state[alpha.Rank(std::array<CIDeterminantSpace::Word, 1>{0b011}) * 3] = 1.0;
+  std::array<double, 9> one{};
+  std::array<double, CISpinFreeJointPackedCount(3, 4)> four{};
+  four.fill(7.0);
+  const NDArray<const double, 1> vec(state, {state.size()});
+  CISpinFreeCanonicalRDM4JointPackedFromDeterminantsInto<double>(
+      3, 2, 1, vec, vec, alloc, ctx_ptr, 0,
+      owns ? NDArray<double, 2>(one, {3, 3}) : NDArray<double, 2>{}, {}, {},
+      owns ? std::span<double>(four) : std::span<double>{});
+  if (owns) {
+    EXPECT_EQ(one, (std::array<double, 9>{2, 0, 0, 0, 1, 0, 0, 0, 0}));
+    EXPECT_TRUE(std::ranges::all_of(four, [](double x) { return x == 0.0; }));
+  }
   context.Close();
   runtime.Shutdown();
 }

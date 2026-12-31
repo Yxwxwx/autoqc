@@ -6,23 +6,32 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <exception>
 #include <span>
 #include <string_view>
 
 #include "hamiltonian.hpp"
 #include "mcscf/mcscf.hpp"
+#include "mcscf/orbital.hpp"
+#include "mcscf/states.hpp"
 #include "method.hpp"
+#include "mol/gto_types.hpp"
 #include "mol/mole_builder.hpp"
 #include "nevpt2/nevpt2.hpp"
-#include "scf/symmetry.hpp"
+#include "nevpt2/plan.hpp"
+#include "scf/guess.hpp"
+#include "scf/rkb.hpp"
+#include "scf/symmetry.hpp"  // IWYU pragma: keep
 #include "scf/x2camf.hpp"
 #include "scf/x2chf.hpp"
 #include "utils/double_group.hpp"
 #include "utils/msg.hpp"
 #include "utils/parallel.hpp"
+#include "utils/point_group.hpp"
+#include "wavefunction.hpp"
 
-int main() {
-  using namespace autoqc;
+namespace autoqc {
+static void RunMRRelativisticNevpt2Example() {
   constexpr double kEhToCm1 = 219474.63136320;
 
   Runtime runtime;
@@ -34,12 +43,13 @@ int main() {
   constexpr auto kE1u = D2hStar::kBaseOrder + 1;
 
   // Closed-shell F- gives spherical Kramers-paired X2CAMF(Breit) spinors.
-  const auto mol = Mole::Create()
-                       .Atom("F", 0.0, 0.0, 0.0)
-                       .Charge(-1)
-                       .Basis("cc-pvdz-dk")
-                       .MaxMemory(1024)
-                       .Build();
+  constexpr auto mol_plan = Mole::Create()
+                                .Atom("F", 0.0, 0.0, 0.0)
+                                .Charge(-1)
+                                .Basis("cc-pvdz-dk")
+                                .MaxMemory(1024)
+                                .Prepare();
+  const auto mol = mol_plan.Build();
   constexpr DiracOptions kBreit{.interaction = DiracInteraction::kBreit};
   const auto h =
       Hamiltonian{OneBody<ElectronSpecies, X2CAMF<kBreit, false>>{},
@@ -57,8 +67,9 @@ int main() {
   std::array<std::size_t, 5> pairs{};
   std::size_t n_pairs = 0;
   for (std::size_t i = 0; i < eps.size() && n_pairs < 5; ++i) {
-    if (sym.Active(i) && sym.Label(i).row == 0 && occ[i] > 0.5)
+    if (sym.Active(i) && sym.Label(i).row == 0 && occ[i] > 0.5) {
       pairs[n_pairs++] = i;
+    }
   }
   std::ranges::sort(pairs, [&](auto a, auto b) { return eps[a] < eps[b]; });
 
@@ -74,8 +85,7 @@ int main() {
   // (6 roots).
   constexpr auto kSA6 =
       States(kE1u, kE1u, kE1u).Weights(std::array{1.0, 1.0, 1.0});
-  const MCSCF mc(hf, ref, MCSCFOrbitals{active, inactive},
-                 MCSCFSTP<D2hStar, RequireTimeReversal>{});
+  const CASSCF mc(hf, ref, MCSCFOrbitals{active, inactive});
   const auto cas = mc.Run(ctx, kSA6, MCSCFAlgorithm::kWMK,
                           MCSCFOptions{.max_cycles = 80,
                                        .energy_tolerance = 1e-11,
@@ -116,10 +126,12 @@ int main() {
   for (std::size_t i = 0; i < 3; ++i) {
     cas_e[2 * i] = cas_e[2 * i + 1] = cas.roots[i].energy;
   }
-  for (std::size_t i = 0; i < 4; ++i)
+  for (std::size_t i = 0; i < 4; ++i) {
     ms42_e[i] = ms_q.total_energies.Span()[i];
-  for (std::size_t i = 0; i < 2; ++i)
+  }
+  for (std::size_t i = 0; i < 2; ++i) {
     ms42_e[4 + i] = ms_d.total_energies.Span()[i];
+  }
 
   msg::println("F atom / cc-pVDZ-DK X2CAMF(Breit) D2h* SA6 CAS(5e, 6s):");
   report("SA6-CASSCF", cas_e);
@@ -129,4 +141,16 @@ int main() {
 
   ctx.Close();
   runtime.Shutdown();
+}
+}  // namespace autoqc
+
+int main() try {
+  const auto run = &autoqc::RunMRRelativisticNevpt2Example;
+  run();
+} catch (const std::exception& error) {
+  autoqc::msg::ReportError(error.what());
+  return 1;
+} catch (...) {
+  autoqc::msg::ReportError("Unexpected non-standard exception");
+  return 1;
 }

@@ -7,10 +7,9 @@
 #include <array>
 #include <atomic>
 #include <bit>
-#include <block2.hpp>
+#include <block2.hpp>  // IWYU pragma: keep
 #include <chrono>
 #include <cmath>
-#include <complex>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -26,17 +25,27 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <type_traits>
+#include <system_error>
 #include <utility>
 #include <vector>
+
+#include <core/allocator.hpp>
+#include <core/clebsch_gordan.hpp>
+#include <core/expr.hpp>
+#include <core/matrix.hpp>
+#include <core/symmetry.hpp>
+#include <dmrg/moving_environment.hpp>
+#include <dmrg/mpo.hpp>
+#include <dmrg/mps.hpp>
+#include <dmrg/mps_unfused.hpp>
+#include <dmrg/state_averaged.hpp>
+#include <dmrg/sweep_algorithm.hpp>
 
 #include "ci/dmrg.hpp"
 #include "ci/dmrg_occupation.hpp"
 #include "mol/basis.hpp"
 #include "utils/allocator.hpp"
 #include "utils/cast.hpp"
-#include "utils/msg.hpp"
-#include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
 #include "utils/scratch.hpp"
 #include "utils/solver.hpp"
@@ -665,6 +674,9 @@ class DMRGResponseSession {
   }
 
   struct Directory {
+    Directory() = default;
+    Directory(const Directory&) = delete;
+    Directory& operator=(const Directory&) = delete;
     std::filesystem::path path;
     bool owned = false;
     ~Directory() {

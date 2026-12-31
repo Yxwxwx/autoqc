@@ -14,14 +14,16 @@
 
 #include "ao2mo/plan.hpp"
 #include "autoqc/wick_factors.hpp"
+#include "mol/basis.hpp"
 #include "mol/gto_backend.hpp"
 #include "mol/gto_types.hpp"
+#include "mol/mole.hpp"
 #include "utils/allocator.hpp"
 #include "utils/cast.hpp"
+#include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
 #include "utils/threading.hpp"
-#include "wick/program.hpp"
 
 namespace autoqc {
 
@@ -42,17 +44,22 @@ void ShareFittedRows(ExecutionContext& context, Allocator allocator,
     auto layout = Buffer<int>::Create(
         allocator, ArrayMultiply(ranks, Panel::kLayoutWords));
     if (!context.MaxCount(!owners || !layout)) {
-      auto row = 0UZ;
-      const auto first = offset(rank);
+      bool done = false;
       if (context.TryGatherOwnedPreparedPanels<T>(
               owners.Value().Span(), layout.Value().Span(),
               [&]() -> std::optional<Panel> {
-                if (row == rows) {
+                if (done || !rows) {
                   return std::nullopt;
                 }
-                return Panel{values.subspan(row++ * stride, offset(ranks)),
-                             first, offset(rank + 1) - first};
-              })) {
+                done = true;
+                const auto width = offset(ranks), first = offset(rank);
+                const auto size =
+                    ArraySizeAdd(ArrayMultiply(rows - 1, stride), width);
+                ArrayRequire(size <= values.size(), ArrayErrorCode::kShape);
+                return Panel{values.first(size), first,
+                             offset(rank + 1) - first};
+              },
+              rows, stride)) {
         return;
       }
     }
@@ -80,6 +87,49 @@ inline AOFrame FittedAOFrame(MoleView molecule, const AOFrame& requested) {
                      requested.small_component_scale);
 }
 
+// One transformed Q row per worker. The two coefficient panels are shared.
+// The frozen Wick order first reduces the shorter MO side against the AO row.
+template <AO2MOScalar T>
+struct FittedMOPairPlan {
+  TensorMemoryPlan<T, 3> layout;
+  TaskTeamPlan team;
+  std::size_t converted = 0, worker = 0;
+
+  constexpr FittedMOPairPlan(std::size_t n, std::size_t p, std::size_t q,
+                             AoRepresentation representation,
+                             std::size_t rows = 1, int threads = 1,
+                             std::size_t limit = kMaxAllocation,
+                             std::optional<bool> scatter = {}) {
+    if constexpr (std::same_as<T, double>) {
+      ArrayRequire(representation != AoRepresentation::kSpinor,
+                   ArrayErrorCode::kLayout);
+    }
+    if (!p || !q || !rows) {
+      return;
+    }
+    layout.Add(std::array{n, p}, alignof(T));
+    layout.Add(std::array{n, q}, alignof(T));
+    if constexpr (!std::same_as<T, double>) {
+      if (representation != AoRepresentation::kSpinor) {
+        converted = ArrayMultiply(n, n);
+      }
+    }
+    worker = ArraySizeAdd(converted, ArrayMultiply(n, std::min(p, q)));
+    if (scatter.value_or(p > q && q > 1)) {
+      worker = ArraySizeAdd(worker, ArrayMultiply(p, q));
+    }
+    ArrayRequire(layout.Bytes() <= limit, ArrayErrorCode::kWorkspace);
+    team = TaskTeamPlan::Prepare(rows, threads, 0,
+                                 ArrayMultiply(worker, sizeof(T)),
+                                 limit - layout.Bytes());
+    layout.Add(std::array{as<std::size_t>(team.outer_workers), worker},
+               alignof(T));
+  }
+  constexpr std::size_t Bytes() const {
+    return layout.Bytes();
+  }
+};
+
 // Synchronous transformation of a consecutive auxiliary panel. The generated
 // Wick recipe conjugates the bra coefficients only, including for spinors.
 template <AO2MOScalar T>
@@ -103,34 +153,45 @@ void AO2MOFactorsInto(MoleView molecule, const AO2MOSelection<T>& left,
   ArrayCheckScratch(right.columns, output);
   CheckGtoMoleculeOutput(molecule, output);
   const auto panel = NDArraySlice::Range(first, first + count);
-  BudgetAllocator budget(allocator, byte_limit);
-  Buffer<T> promoted;
-  const auto source = [&]() -> NDArray<const T, 3> {
+  const auto p = left.columns.size(), q = right.columns.size();
+  // If reversed, transpose both the AO and MO axes. No Hermiticity assumption.
+  const auto slab = [&](auto array, std::size_t i) {
+    if (p > q) {
+      array = array.TransposeView({0, 2, 1});
+    }
+    return array.SliceAxis(0, NDArraySlice::Range(i, i + 1));
+  };
+  NDArray<const T, 3> source;
+  NDArray<const double, 3> spatial;
+  if (frame.representation == AoRepresentation::kSpinor) {
     if constexpr (std::same_as<T, std::complex<double>>) {
-      if (frame.representation == AoRepresentation::kSpinor) {
-        return factors->Spinor().SliceAxis(0, panel);
-      }
-    }
-    ArrayRequire(factors->frame == native, ArrayErrorCode::kLayout);
-    const auto tile = factors->Real().SliceAxis(0, panel);
-    if constexpr (std::same_as<T, double>) {
-      return tile;
+      source = factors->Spinor().SliceAxis(0, panel);
     } else {
-      promoted = GtoAllocate<T>(budget.GetAllocator(), tile.Size());
-      NDArray<T, 3> converted(promoted.Span(), {count, n, n});
-      CopyInto(tile, converted);
-      return converted.AsConst();
+      throw ArrayError(ArrayErrorCode::kLayout);
     }
-  }();
+  } else {
+    spatial = factors->Real().SliceAxis(0, panel);
+    if constexpr (std::same_as<T, double>) {
+      source = spatial;
+    }
+  }
   if (!output.Size()) {
     return;
   }
-  auto bra = GtoAllocate<T>(budget.GetAllocator(),
-                            ArrayMultiply(n, output.shape()[1]));
-  auto ket = GtoAllocate<T>(budget.GetAllocator(),
-                            ArrayMultiply(n, output.shape()[2]));
-  const NDArray<T, 2> a(bra.Span(), {n, output.shape()[1]}),
-      b(ket.Span(), {n, output.shape()[2]});
+  BudgetAllocator budget(allocator, byte_limit);
+  const auto out = slab(output, 0);
+  const auto split =
+      count >= 4 && execution.max_threads > 1 && execution.AllowsOuter();
+  const FittedMOPairPlan<T> memory(
+      n, p, q, frame.representation, count, split ? execution.max_threads : 1,
+      budget.AvailableBytes(), !out.IsContiguous());
+  auto data = GtoAllocate<T>(budget.GetAllocator(), memory.layout.elements);
+  const auto slot = [&](auto i) { return memory.layout.Bind(data.Span(), i); };
+  const NDArray<T, 2> a(slot(0), {n, p}), b(slot(1), {n, q});
+  const auto scratch = slot(2);
+  if (memory.converted) {
+    source = {scratch.first(memory.converted), {1, n, n}};
+  }
   const auto pack = [&](std::size_t first_row) {
     const auto component = [&](AO2MOSelection<T> selection, NDArray<T, 2> out) {
       selection.frame = native;
@@ -138,7 +199,9 @@ void AO2MOFactorsInto(MoleView molecule, const AO2MOSelection<T>& left,
           0, NDArraySlice::Range(first_row, first_row + n));
       selection.PackInto(out);
     };
-    component(left, a);
+    auto bra_selection = left;
+    bra_selection.coefficients = left.coefficients.Conjugate();
+    component(bra_selection, a);
     component(right, b);
   };
   // Both spin components contribute to a single pair before its contraction.
@@ -157,41 +220,36 @@ void AO2MOFactorsInto(MoleView molecule, const AO2MOSelection<T>& left,
     }
   }
   const auto& blas = execution.blas;
-  const bool split = count >= 4 && execution.max_threads > 1 &&
-                     (execution.threading == EinsumThreading::kAuto ||
-                      execution.threading == EinsumThreading::kBatch) &&
-                     blas.concurrent_calls == BlasSupport::kSupported &&
-                     blas.SupportsThreads(1);
-  const auto slab = [&](auto array, std::size_t i) {
-    return split ? array.SliceAxis(0, NDArraySlice::Range(i, i + 1)) : array;
-  };
   pack(0);
   const auto in = slab(source, 0);
-  const auto out = slab(output, 0);
   const typename WickFactorAO2MO<T>::Inputs inputs{
-      in.AsDynamic(), a.AsDynamic().AsConst(), b.AsDynamic().AsConst()};
+      in.AsDynamic(), (p > q ? b : a).AsDynamic().AsConst().Conjugate(),
+      (p > q ? a : b).AsDynamic().AsConst()};
   const WickFactorAO2MO<T> plan(
-      budget.GetAllocator(), inputs, out.AsDynamic(), budget.AvailableBytes(),
-      split ? EinsumExecutionPolicy{1, EinsumThreading::kSerial, blas}
-            : execution);
-  const auto team = WickComputeOuterWorkers(
-      split ? count : 1, split ? execution.max_threads : 1, 0,
-      plan.WorkspaceBytes(), budget.AvailableBytes());
-  auto scratch = GtoAllocate<T>(
-      budget.GetAllocator(), ArrayMultiply(as<std::size_t>(team.outer_workers),
-                                           plan.WorkspaceElements()));
+      budget.GetAllocator(), inputs, out.AsDynamic(),
+      ArrayMultiply(memory.worker - memory.converted, sizeof(T)),
+      memory.team.outer_workers > 1
+          ? EinsumExecutionPolicy{1, EinsumThreading::kSerial, blas}
+          : execution);
   const auto run = [&](auto src, T alpha, T accumulate) {
-    WickParallelForTasks(
-        split ? count : 1, team, [&](int lane, int, auto, auto&& next) {
-          const auto elements = plan.WorkspaceElements();
-          const auto work = scratch.Span().subspan(
-              as<std::size_t>(lane) * elements, elements);
+    ParallelForTasks(
+        count, memory.team, blas, [&](int lane, int, auto, auto&& next) {
+          const auto worker = scratch.subspan(
+              as<std::size_t>(lane) * memory.worker, memory.worker);
           auto binding = inputs;
           while (auto i = next()) {
-            const auto l = slab(src, *i);
+            auto row = slab(src, memory.converted ? 0 : *i);
+            if (memory.converted) {
+              const NDArray<T, 3> converted(worker.first(memory.converted),
+                                            {1, n, n});
+              CopyInto(spatial.SliceAxis(0, NDArraySlice::Range(*i, *i + 1)),
+                       converted);
+              row = slab(converted.AsConst(), 0);
+            }
             const auto u = slab(output, *i);
-            binding[0] = l.AsDynamic();
-            plan.Execute(binding, u.AsDynamic(), work, alpha, accumulate);
+            binding[0] = row.AsDynamic();
+            plan.Execute(binding, u.AsDynamic(),
+                         worker.subspan(memory.converted), alpha, accumulate);
           }
         });
   };
@@ -210,9 +268,7 @@ std::size_t FittedMOTile(std::size_t count, std::size_t step,
   const auto limit = std::min(512UZ, count);
   const auto tile = std::min(
       limit, std::max(1UZ, budget.AvailableBytes() / sizeof(T) / step / 8));
-  return context && context->Size() > 1
-             ? limit - context->MaxCount(limit - tile)
-             : tile;
+  return context && context->Size() > 1 ? context->MinCount(tile) : tile;
 }
 
 // Split Q between ranks and publish three-index slabs only when the
@@ -249,7 +305,7 @@ std::size_t ForEachFittedMOBlock(
   for (auto start = first; start < end;) {
     const auto count = std::min(tile, end - start);
     const auto offset = [&](auto r) {
-      return count / ranks * r + std::min(r, count % ranks);
+      return PartitionOffset(count, ranks, r);
     };
     std::array<NDArray<const T, 3>, kBlocks> slabs;
     CollectivePhase(context, [&] {
@@ -356,8 +412,21 @@ void AO2MOFittedInto(
     return same(a, c) && same(b, d);
   });
   const auto [p, q, r, s] = requests[0].Shape();
-  const auto tile = std::min(rank, 64UZ);
   BudgetAllocator budget(allocator, byte_limit);
+  const auto n = MakeAOFrame(molecule, frame.representation).dimension;
+  const auto bytes = [&](auto x, auto y) {
+    return FittedMOPairPlan<T>(n, x, y, frame.representation).Bytes();
+  };
+  // The last row must fit with either pair transform or the final scatter.
+  const auto keep = std::max(
+      {bytes(p, q), bytes(r, s),
+       output.IsContiguous() ? 0UZ : ArrayMultiply(output.Size(), sizeof(T))});
+  const auto row = ArrayMultiply(
+      ArraySizeAdd(ArrayMultiply(p, q), reuse ? 0UZ : ArrayMultiply(r, s)),
+      sizeof(T));
+  const auto room = budget.AvailableBytes();
+  ArrayRequire(keep <= room && row <= room - keep, ArrayErrorCode::kWorkspace);
+  const auto tile = std::min({rank, 64UZ, (room - keep) / row});
   auto left = GtoAllocate<T>(budget.GetAllocator(),
                              ArrayProduct(std::array{tile, p, q}));
   auto right = GtoAllocate<T>(budget.GetAllocator(),

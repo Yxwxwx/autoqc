@@ -4,19 +4,24 @@
 
 #include <array>
 #include <cstddef>
+#include <exception>
 
 #include "hamiltonian.hpp"
 #include "mcscf/mcscf.hpp"
+#include "mcscf/orbital.hpp"
+#include "mcscf/states.hpp"
 #include "method.hpp"
+#include "mol/gto_types.hpp"
 #include "mol/mole_builder.hpp"
 #include "nevpt2/nevpt2.hpp"
+#include "nevpt2/plan.hpp"
 #include "scf/rhf.hpp"
 #include "utils/msg.hpp"
 #include "utils/parallel.hpp"
+#include "wavefunction.hpp"
 
-int main(int argc, char** argv) {
-  using namespace autoqc;
-
+namespace autoqc {
+static void RunMPIHybridExample(int argc, char** argv) {
 #if defined(AUTOQC_USE_MPI)
   constexpr bool kUseMpi = true;
 #else
@@ -31,13 +36,14 @@ int main(int argc, char** argv) {
                   &argc, &argv);
   ExecutionContext ctx(runtime);
 
-  const auto mol = Mole::Create()
-                       .Atom("H", 0.0, 0.0, -0.45)
-                       .Atom("H", 0.0, 0.0, 0.45)
-                       .Angstrom()
-                       .Basis("cc-pvdz")
-                       .MaxMemory(256)
-                       .Build();
+  constexpr auto mol_plan = Mole::Create()
+                                .Atom("H", 0.0, 0.0, -0.45)
+                                .Atom("H", 0.0, 0.0, 0.45)
+                                .Angstrom()
+                                .Basis("cc-pvdz")
+                                .MaxMemory(256)
+                                .Prepare();
+  const auto mol = mol_plan.Build();
   const auto h =
       Hamiltonian{OneBody<ElectronSpecies, NonrelativisticModel>{},
                   SameSpeciesCoulomb<ElectronSpecies>{}, ClampedNucleiEnergy{}};
@@ -49,7 +55,7 @@ int main(int argc, char** argv) {
   constexpr std::array<std::size_t, 2> kActive{0, 1};
   constexpr auto kSA2 =
       States(Root(0, 0, 0), Root(0, 1, 0)).Weights(std::array{1.0, 1.0});
-  const MCSCF mc(hf, ref, MCSCFOrbitals{kActive}, MCSCFSTP<>{});
+  const CASSCF mc(hf, ref, MCSCFOrbitals{kActive});
   const auto cas = mc.Run(ctx, kSA2, MCSCFAlgorithm::kWMK,
                           MCSCFOptions{.integrals = GtoBackend::kLibcint});
 
@@ -68,4 +74,16 @@ int main(int argc, char** argv) {
 
   ctx.Close();
   runtime.Shutdown();
+}
+}  // namespace autoqc
+
+int main(int argc, char** argv) try {
+  const auto run = &autoqc::RunMPIHybridExample;
+  run(argc, argv);
+} catch (const std::exception& error) {
+  autoqc::msg::ReportError(error.what());
+  return 1;
+} catch (...) {
+  autoqc::msg::ReportError("Unexpected non-standard exception");
+  return 1;
 }

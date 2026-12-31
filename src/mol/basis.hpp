@@ -6,6 +6,7 @@
 #include <bit>
 #include <charconv>
 #include <cmath>
+#include <complex>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -30,24 +31,32 @@ constexpr std::uint32_t ElementNumber(std::string_view symbol) {
       "Te I Xe Cs Ba La Ce Pr Nd Pm Sm Eu Gd Tb Dy Ho Er Tm Yb Lu Hf Ta W Re "
       "Os Ir Pt Au Hg Tl Pb Bi Po At Rn Fr Ra Ac Th Pa U Np Pu Am Cm Bk Cf Es "
       "Fm Md No Lr Rf Db Sg Bh Hs Mt Ds Rg Cn Nh Fl Mc Lv Ts Og";
-  auto remaining = kSymbols;
-  for (std::uint32_t z = 1; !remaining.empty(); ++z) {
-    const auto end = remaining.find(' ');
-    const auto token = remaining.substr(0, end);
-    bool equal = token.size() == symbol.size();
-    const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; };
-    for (std::size_t i = 0; equal && i < token.size(); ++i) {
-      equal = lower(token[i]) == lower(symbol[i]);
+  // Two-letter element lookup is also on the hot NWChem shell-header path.
+  const auto index = [](std::string_view name) {
+    std::size_t result = 0;
+    for (const char c : name) {
+      const auto lower = c >= 'A' && c <= 'Z' ? c + 32 : c;
+      if (lower < 'a' || lower > 'z') {
+        return 0UZ;
+      }
+      result = result * 26 + as<std::size_t>(lower - 'a' + 1);
     }
-    if (equal) {
-      return z;
+    return result;
+  };
+  static constexpr auto kNumbers = [=] {
+    std::array<std::uint8_t, 1 + 26 + 26 * 26> numbers{};
+    auto remaining = kSymbols;
+    for (std::uint8_t z = 1; !remaining.empty(); ++z) {
+      const auto end = remaining.find(' ');
+      numbers[index(remaining.substr(0, end))] = z;
+      if (end == std::string_view::npos) {
+        break;
+      }
+      remaining.remove_prefix(end + 1);
     }
-    if (end == std::string_view::npos) {
-      break;
-    }
-    remaining.remove_prefix(end + 1);
-  }
-  return 0;
+    return numbers;
+  }();
+  return symbol.size() <= 2 ? kNumbers[index(symbol)] : 0;
 }
 
 inline constexpr std::string_view kAoConvention = "autoqc-ao-v1";
@@ -60,6 +69,14 @@ class BasisHash {
   void Byte(std::uint8_t value);
   void Text(std::string_view text);
   void Word(std::uint64_t word);
+  // Checkpoints preserve signed zero and encode complex components in order.
+  void Scalar(double x) {
+    Word(std::bit_cast<std::uint64_t>(x));
+  }
+  void Scalar(std::complex<double> x) {
+    Scalar(x.real());
+    Scalar(x.imag());
+  }
   BasisDigest Finish();
 
  private:
@@ -110,12 +127,48 @@ struct BasisIdentity {
   friend bool operator==(const BasisIdentity&, const BasisIdentity&) = default;
 };
 
+// SDK data in element order. AO ends are local to an element, so the same
+// records serve every geometry, ghost and repeated center. The original
+// radial order and unnormalized coefficients define the scientific identity.
+struct PreparedBasis {
+  struct Shell {
+    std::uint32_t radial, cartesian_end, spherical_end;
+  };
+  std::span<const RadialShell> radial;
+  std::span<const double> exponents, coefficients, normalized;
+  std::span<const Shell> order;
+
+  constexpr std::span<const Shell> Element(std::uint32_t z) const {
+    const auto part =
+        std::ranges::equal_range(order, z, {}, [&](const auto& s) {
+          ArrayRequire(s.radial < radial.size(), ArrayErrorCode::kLayout);
+          return radial[s.radial].element;
+        });
+    ArrayRequire(!part.empty(), ArrayErrorCode::kLayout);
+    return {part.begin(), part.end()};
+  }
+};
+
 // All spans borrow immutable storage from a BasisData or embedded payload.
 struct BasisView {
   std::span<const RadialShell> shells;
   std::span<const double> exponents, coefficients;
   BasisIdentity identity;
   AoRepresentation representation = AoRepresentation::kSpherical;
+  const PreparedBasis* prepared = nullptr;
+  // A copied view may have been sliced or rebound to a different contraction.
+  constexpr const PreparedBasis* Prepared() const {
+    const auto same = [](auto a, auto b) {
+      return a.data() == b.data() && a.size() == b.size();
+    };
+    return prepared && prepared->order.size() == shells.size() &&
+                   prepared->normalized.size() == coefficients.size() &&
+                   same(shells, prepared->radial) &&
+                   same(exponents, prepared->exponents) &&
+                   same(coefficients, prepared->coefficients)
+               ? prepared
+               : nullptr;
+  }
 };
 
 // Generated headers carry topology and identity; numerical arrays live in one
@@ -143,12 +196,22 @@ struct BasisLayoutCounts {
   std::size_t shells = 0;
   std::array<std::size_t, 3> nao{};
   std::size_t max_l = 0, max_nprim = 0, max_nctr = 0;
+  friend bool operator==(const BasisLayoutCounts&,
+                         const BasisLayoutCounts&) = default;
 };
+
+constexpr void UpdateBasisMaxima(BasisLayoutCounts& count,
+                                 const RadialShell& shell) {
+  ArrayRequire(shell.l <= 24 && shell.nprim > 0 && shell.nctr > 0,
+               ArrayErrorCode::kLayout);
+  count.max_l = std::max(count.max_l, as<std::size_t>(shell.l));
+  count.max_nprim = std::max(count.max_nprim, shell.nprim);
+  count.max_nctr = std::max(count.max_nctr, shell.nctr);
+}
 
 constexpr void CountBasisShell(BasisLayoutCounts& count,
                                const RadialShell& shell) {
-  ArrayRequire(shell.l <= 24 && shell.nprim > 0 && shell.nctr > 0,
-               ArrayErrorCode::kLayout);
+  UpdateBasisMaxima(count, shell);
   count.shells = ArraySizeAdd(count.shells, 1);
   for (std::size_t r = 0; r < count.nao.size(); ++r) {
     count.nao[r] = ArraySizeAdd(
@@ -156,9 +219,6 @@ constexpr void CountBasisShell(BasisLayoutCounts& count,
         ArrayMultiply(shell.nctr,
                       AngularSize(shell.l, as<AoRepresentation>(r))));
   }
-  count.max_l = std::max(count.max_l, as<std::size_t>(shell.l));
-  count.max_nprim = std::max(count.max_nprim, shell.nprim);
-  count.max_nctr = std::max(count.max_nctr, shell.nctr);
 }
 
 template <class Bases>
@@ -172,8 +232,24 @@ constexpr BasisLayoutCounts CountBasisLayout(
       continue;
     }
     ArrayRequire(center.basis_slot < bases.size(), ArrayErrorCode::kBounds);
+    const auto& basis = bases[center.basis_slot];
+    if constexpr (requires { basis.Prepared(); }) {
+      if (const auto* data = basis.Prepared()) {
+        const auto part = data->Element(center.element);
+        count.shells = ArraySizeAdd(count.shells, part.size());
+        count.nao[0] = ArraySizeAdd(count.nao[0], part.back().cartesian_end);
+        count.nao[1] = ArraySizeAdd(count.nao[1], part.back().spherical_end);
+        count.nao[2] = ArrayMultiply(2, count.nao[1]);
+        for (const auto& shell : part) {
+          ArrayRequire(shell.radial < basis.shells.size(),
+                       ArrayErrorCode::kLayout);
+          UpdateBasisMaxima(count, basis.shells[shell.radial]);
+        }
+        continue;
+      }
+    }
     bool found = false;
-    for (const auto& shell : bases[center.basis_slot].shells) {
+    for (const auto& shell : basis.shells) {
       if (shell.element != center.element) {
         continue;
       }
@@ -199,27 +275,54 @@ constexpr void FillBasisLayout(std::span<const CenterBasis> centers,
                                const Bases& bases,
                                std::span<BasisShellInstance> shells,
                                std::span<std::size_t> atom_offsets,
-                               std::array<std::span<std::size_t>, 3> ao_loc) {
-  const auto count = CountBasisLayout(centers, bases);
-  ArrayRequire(shells.size() == count.shells &&
-               atom_offsets.size() == ArraySizeAdd(centers.size(), 1));
+                               std::array<std::span<std::size_t>, 3> ao_loc,
+                               BasisLayoutCounts counts) {
+  ArrayRequire(shells.size() == counts.shells);
+  ArrayRequire(atom_offsets.size() == ArraySizeAdd(centers.size(), 1));
   for (auto offsets : ao_loc) {
-    ArrayRequire(offsets.size() == ArraySizeAdd(count.shells, 1));
+    ArrayRequire(offsets.size() == ArraySizeAdd(shells.size(), 1));
+  }
+  for (auto offsets : ao_loc) {
     offsets[0] = 0;
   }
   std::size_t index = 0;
   for (std::size_t atom = 0; atom < centers.size(); ++atom) {
     atom_offsets[atom] = index;
     const auto& center = centers[atom];
+    ArrayRequire(center.element && center.element <= 118,
+                 ArrayErrorCode::kBounds);
     if (!center.HasBasis()) {
       continue;
     }
-    const auto radial = bases[center.basis_slot].shells;
+    ArrayRequire(center.basis_slot < bases.size(), ArrayErrorCode::kBounds);
+    const auto& basis = bases[center.basis_slot];
+    const auto radial = basis.shells;
+    if constexpr (requires { basis.Prepared(); }) {
+      if (const auto* data = basis.Prepared()) {
+        const auto first = index;
+        const auto part = data->Element(center.element);
+        ArrayRequire(part.size() <= shells.size() - index,
+                     ArrayErrorCode::kLayout);
+        for (const auto& shell : part) {
+          ArrayRequire(shell.radial < radial.size(), ArrayErrorCode::kLayout);
+          shells[index++] = {atom, center.basis_slot, shell.radial};
+          ao_loc[0][index] =
+              ArraySizeAdd(ao_loc[0][first], shell.cartesian_end);
+          ao_loc[1][index] =
+              ArraySizeAdd(ao_loc[1][first], shell.spherical_end);
+          ao_loc[2][index] = ArrayMultiply(2, ao_loc[1][index]);
+        }
+        continue;
+      }
+    }
     for (std::size_t s = 0; s < radial.size(); ++s) {
       const auto& shell = radial[s];
       if (shell.element != center.element) {
         continue;
       }
+      ArrayRequire(
+          index < shells.size() && shell.l <= 24 && shell.nprim && shell.nctr,
+          ArrayErrorCode::kLayout);
       shells[index] = {atom, center.basis_slot, s};
       for (std::size_t r = 0; r < ao_loc.size(); ++r) {
         ao_loc[r][index + 1] = ArraySizeAdd(
@@ -229,8 +332,23 @@ constexpr void FillBasisLayout(std::span<const CenterBasis> centers,
       }
       ++index;
     }
+    ArrayRequire(index > atom_offsets[atom], ArrayErrorCode::kLayout);
+  }
+  ArrayRequire(index == shells.size(), ArrayErrorCode::kLayout);
+  for (auto r = 0UZ; r < ao_loc.size(); ++r) {
+    ArrayRequire(ao_loc[r].back() == counts.nao[r], ArrayErrorCode::kLayout);
   }
   atom_offsets[centers.size()] = index;
+}
+
+template <class Bases>
+constexpr void FillBasisLayout(std::span<const CenterBasis> centers,
+                               const Bases& bases,
+                               std::span<BasisShellInstance> shells,
+                               std::span<std::size_t> atom_offsets,
+                               std::array<std::span<std::size_t>, 3> ao_loc) {
+  FillBasisLayout(centers, bases, shells, atom_offsets, ao_loc,
+                  CountBasisLayout(centers, bases));
 }
 
 template <std::size_t centers, std::size_t shells>
@@ -262,7 +380,8 @@ constexpr auto MakeStaticBasisLayout(
                             : BasisDigest{};
   }
   FillBasisLayout(atoms, manifests, result.instances, result.atom_shell_offsets,
-                  {result.ao_loc[0], result.ao_loc[1], result.ao_loc[2]});
+                  {result.ao_loc[0], result.ao_loc[1], result.ao_loc[2]},
+                  result.counts);
   return result;
 }
 
@@ -289,7 +408,7 @@ class BasisError final : public std::exception {
 struct BasisCounts {
   std::size_t shells = 0, exponents = 0, coefficients = 0;
   AoRepresentation representation = AoRepresentation::kSpherical;
-  std::size_t Bytes() const {
+  constexpr std::size_t Bytes() const {
     return ArraySizeAdd(
         ArrayMultiply(shells, sizeof(RadialShell)),
         ArrayMultiply(ArraySizeAdd(exponents, coefficients), sizeof(double)));
@@ -317,11 +436,17 @@ class BasisData {
                                              std::string_view file,
                                              Allocator allocator,
                                              NwchemOptions options = {});
+  static MemoryResult<BasisData> ParseSizedNwchem(std::string_view text,
+                                                  std::string_view file,
+                                                  Allocator allocator,
+                                                  BasisCounts expected,
+                                                  NwchemOptions options = {});
   static MemoryResult<BasisData> Uncontract(BasisView source,
                                             Allocator allocator);
   static MemoryResult<BasisData> Clone(BasisView source, Allocator allocator);
 
  private:
+  friend struct AutoAuxPlan;
   BasisData(Buffer<RadialShell> shells, Buffer<double> exponents,
             Buffer<double> coefficients, AoRepresentation representation)
       : shells_(std::move(shells)),
@@ -442,22 +567,18 @@ inline MemoryResult<Buffer<char>> ReadBasisText(const char* path,
   if (!file) {
     throw BasisError(path, 0, 0, 0, "cannot open file");
   }
-  std::array<char, 8192> chunk{};
-  std::size_t bytes = 0;
-  while (!std::feof(file.get())) {
-    const auto count = std::fread(chunk.data(), 1, chunk.size(), file.get());
-    if (std::ferror(file.get())) {
-      throw BasisError(path, 0, 0, 0, "cannot read file");
-    }
-    bytes = ArraySizeAdd(bytes, count);
-    if (bytes > max_bytes) {
-      throw BasisError(path, 0, 0, 0, "basis text exceeds input budget");
-    }
-  }
-  if (std::fseek(file.get(), 0, SEEK_SET) != 0) {
+  if (std::fseek(file.get(), 0, SEEK_END) != 0) {
     throw BasisError(path, 0, 0, 0, "basis input must be seekable");
   }
-  auto result = Buffer<char>::Create(allocator, bytes);
+  const auto end = std::ftell(file.get());
+  if (end < 0 || std::fseek(file.get(), 0, SEEK_SET) != 0) {
+    throw BasisError(path, 0, 0, 0, "cannot determine basis file size");
+  }
+  const auto bytes = as<std::size_t>(end);
+  if (bytes > max_bytes) {
+    throw BasisError(path, 0, 0, 0, "basis text exceeds input budget");
+  }
+  auto result = Buffer<char>::CreateForOverwrite(allocator, bytes);
   if (!result) {
     return result;
   }
@@ -662,13 +783,15 @@ class NwchemParser {
   double Number(std::string_view token) const {
     // Bounded lexical scratch; oversized numeric tokens are rejected
     // explicitly.
-    std::array<char, 128> buffer{};
+    std::array<char, 128> buffer;
     Require(!token.empty() && token.size() <= buffer.size(),
             "invalid or oversized numeric token");
-    std::transform(token.begin(), token.end(), buffer.begin(), [](char value) {
-      return value == 'd' || value == 'D' ? 'e' : value;
-    });
-    const char* begin = buffer.data();
+    if (token.find_first_of("dD") != std::string_view::npos) {
+      std::transform(token.begin(), token.end(), buffer.begin(),
+                     [](char c) { return c == 'd' || c == 'D' ? 'e' : c; });
+      token = {buffer.data(), token.size()};
+    }
+    const char* begin = token.data();
     const char* end = begin + token.size();
     if (*begin == '+') {
       ++begin;
@@ -689,57 +812,80 @@ class NwchemParser {
   void Shell(bool sp, std::uint32_t l) {
     Next();
     const auto rows_start = *this;
-    std::size_t nprim = 0, columns = 0;
+    std::size_t nprim = 0;
     while (!line_.empty() && Numeric(line_)) {
-      auto words = line_;
-      Require(Number(BasisToken(words)) > 0, "exponent must be positive");
-      std::size_t row_columns = 0;
-      for (auto token = BasisToken(words); !token.empty();
-           token = BasisToken(words)) {
-        (void)Number(token);
-        row_columns = ArraySizeAdd(row_columns, 1);
-      }
-      Require(row_columns > 0 && (nprim == 0 || columns == row_columns),
-              "inconsistent coefficient columns");
-      columns = row_columns;
-      nprim = ArraySizeAdd(nprim, 1);
+      ++nprim;
       Next();
     }
-    Require(nprim > 0 && (!sp || columns == 2),
+    auto words = rows_start.line_;
+    (void)BasisToken(words);
+    std::size_t columns = 0;
+    while (!BasisToken(words).empty()) {
+      ++columns;
+    }
+    Require(nprim && columns && (!sp || columns == 2),
             "empty shell or SP without exactly two coefficient columns");
-    for (std::size_t branch = 0; branch < (sp ? 2U : 1U); ++branch) {
-      const auto nctr = sp ? 1 : columns;
-      const RadialShell shell{
-          element_,          l + as<std::uint32_t>(branch), nprim, nctr,
-          counts_.exponents, counts_.coefficients};
-      if (!shells_.empty()) {
-        shells_[counts_.shells] = shell;
-      }
-      for (std::size_t c = 0; c < nctr; ++c) {
-        auto rows = rows_start;
-        bool nonzero = false;
-        for (std::size_t p = 0; p < nprim; ++p) {
-          auto words = rows.line_;
-          const auto exponent = rows.Number(BasisToken(words));
-          const auto column = sp ? branch : c;
-          for (std::size_t skip = 0; skip < column; ++skip) {
-            (void)BasisToken(words);
+    const auto branches = sp ? 2UZ : 1UZ;
+    const auto coeff_count = ArrayMultiply(nprim, columns);
+    const auto shell_end = ArraySizeAdd(counts_.shells, branches);
+    const auto exp_end =
+        ArraySizeAdd(counts_.exponents, ArrayMultiply(nprim, branches));
+    const auto coeff_end = ArraySizeAdd(counts_.coefficients, coeff_count);
+    const bool write = !shells_.empty();
+    if (write) {
+      Require(shell_end <= shells_.size() && exp_end <= exponents_.size() &&
+                  coeff_end <= coefficients_.size(),
+              "shell exceeds planned capacity");
+    }
+    // Validate nonzero columns in bounded batches, with no column-count cap.
+    // Almost all BSE shells fit a single pass, including general contractions.
+    for (std::size_t first = 0; first < columns; first += 64) {
+      auto rows = rows_start;
+      std::uint64_t nonzero = 0;
+      const auto width = std::min(columns - first, 64UZ);
+      for (std::size_t p = 0; p < nprim; ++p) {
+        auto row = rows.line_;
+        const auto exponent = rows.Number(BasisToken(row));
+        rows.Require(exponent > 0, "exponent must be positive");
+        if (write && !first) {
+          for (auto b = 0UZ; b < branches; ++b) {
+            exponents_[counts_.exponents + b * nprim + p] = exponent;
           }
-          const auto value = rows.Number(BasisToken(words));
-          nonzero = nonzero || value != 0;
-          if (!shells_.empty()) {
-            exponents_[shell.exponent_offset + p] = exponent;
-            coefficients_[shell.coefficient_offset + c * nprim + p] = value;
+        }
+        for (auto c = 0UZ; c < first; ++c) {
+          (void)BasisToken(row);
+        }
+        for (auto c = 0UZ; c < width; ++c) {
+          const auto value = rows.Number(BasisToken(row));
+          if (value != 0) {
+            nonzero |= std::uint64_t{1} << c;
           }
+          if (write) {
+            coefficients_[counts_.coefficients + (first + c) * nprim + p] =
+                value;
+          }
+        }
+        rows.Require(first + width < columns || BasisToken(row).empty(),
+                     "inconsistent coefficient columns");
+        if (p + 1 < nprim) {
           rows.Next();
         }
-        Require(nonzero, "all-zero contraction");
       }
-      counts_.shells = ArraySizeAdd(counts_.shells, 1);
-      counts_.exponents = ArraySizeAdd(counts_.exponents, nprim);
-      counts_.coefficients =
-          ArraySizeAdd(counts_.coefficients, ArrayMultiply(nprim, nctr));
+      Require(std::popcount(nonzero) == as<int>(width), "all-zero contraction");
     }
+    if (write) {
+      for (auto b = 0UZ; b < branches; ++b) {
+        shells_[counts_.shells + b] = {element_,
+                                       l + as<std::uint32_t>(b),
+                                       nprim,
+                                       sp ? 1UZ : columns,
+                                       counts_.exponents + b * nprim,
+                                       counts_.coefficients + b * nprim};
+      }
+    }
+    counts_.shells = shell_end;
+    counts_.exponents = exp_end;
+    counts_.coefficients = coeff_end;
   }
   std::string_view rest_, file_, line_;
   NwchemOptions options_;
@@ -780,14 +926,28 @@ inline MemoryResult<BasisData> BasisData::ParseNwchem(std::string_view text,
                                                       std::string_view file,
                                                       Allocator allocator,
                                                       NwchemOptions options) {
-  auto result = Allocate(InspectNwchem(text, file, options), allocator);
+  return ParseSizedNwchem(text, file, allocator,
+                          InspectNwchem(text, file, options), options);
+}
+
+inline MemoryResult<BasisData> BasisData::ParseSizedNwchem(
+    std::string_view text, std::string_view file, Allocator allocator,
+    BasisCounts expected, NwchemOptions options) {
+  auto result = Allocate(expected, allocator);
   if (!result) {
     return result;
   }
   auto& basis = result.Value();
-  (void)NwchemParser(text, file, options, basis.shells_.Span(),
-                     basis.exponents_.Span(), basis.coefficients_.Span())
-      .Run();
+  const auto actual =
+      NwchemParser(text, file, options, basis.shells_.Span(),
+                   basis.exponents_.Span(), basis.coefficients_.Span())
+          .Run();
+  if (actual.shells != expected.shells ||
+      actual.exponents != expected.exponents ||
+      actual.coefficients != expected.coefficients ||
+      actual.representation != expected.representation) {
+    throw BasisError(file, 0, 0, 0, "basis dimensions differ from plan");
+  }
   basis.Identify(BasisSourceHash(text), BasisTransform::kPreserve);
   return result;
 }

@@ -82,8 +82,9 @@ void SCFJKApplyInto(const AOFrame& integral_frame, JK& jk,
       for (auto h = 0UZ; h < rhs; ++h) {
         occupied[h] = SCFOccupiedColumns(state, h, densities[h].matrix,
                                          outputs[h].j, outputs[h].k, limit);
-        if (!occupied[h].weight)
+        if (!occupied[h].weight) {
           break;
+        }
         densities[h].occupied = &occupied[h];
       }
     }

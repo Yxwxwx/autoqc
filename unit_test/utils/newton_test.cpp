@@ -14,6 +14,7 @@
 #include "utils/allocator.hpp"
 #include "utils/cast.hpp"
 #include "utils/eigensolver.hpp"
+#include "utils/lapack.hpp"
 #include "utils/msg.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/solver.hpp"
@@ -22,7 +23,19 @@ namespace autoqc {
 
 TEST(Newton, DirectBFGSMatchesDenseUpdatesInRealGeometry) {
   using T = std::complex<double>;
-  const NDArraySpace<T, double> space(2);
+  constexpr NDArraySpace<T, double> space(2);
+  static_assert(BFGSWorkspace(space, 6).Vectors() == 14);
+  static_assert(
+      TrustRegionWorkspace(space, {}, kMaxAllocation, false).Vectors() == 14);
+  constexpr auto ah = CoiterativeAHWorkspace(space, 4, kMaxAllocation, false);
+  static_assert(ah.Vectors() == 11);
+  EXPECT_EQ(ah.Bytes(),
+            CoiterativeAHWorkspace(space, 4, ah.Bytes(), false).Bytes());
+  EXPECT_THROW((void)CoiterativeAHWorkspace(space, 4, ah.Bytes() - 1, false),
+               ArrayError);
+  static_assert(
+      EigenWorkspace(NDArraySpace<T>(8), {}, kMaxAllocation, false).Bytes() >
+      0);
   const auto apply = [](const std::array<double, 16>& matrix,
                         const std::array<T, 2>& input) {
     const std::array real{input[0].real(), input[0].imag(), input[1].real(),
@@ -124,6 +137,8 @@ TEST(Newton, CoiterativeAHRejectsInvalidImagesAndPreservesOutputs) {
   const auto result = subspace.Step(view(g), view(p), view(hp), view(r));
   EXPECT_EQ(result.status, SolverStatus::kInvalidAssumption);
   EXPECT_FALSE(result.output_valid);
+  EXPECT_EQ(subspace.Step(view(g), view(p), view(hp), view(r)).status,
+            SolverStatus::kInvalidAssumption);
   EXPECT_EQ(p, (std::array{7., 7.}));
   EXPECT_EQ(hp, (std::array{8., 8.}));
   EXPECT_EQ(r, (std::array{9., 9.}));
@@ -160,6 +175,8 @@ TEST(Newton, CoiterativeAHAdjustsDirectionForTrustRadius) {
     CoiterativeAHSubspace subspace(space, work, 2, driver);
     std::array q{1., 0.}, g{.1, .3}, p{0., 0.}, hp{0., 0.}, r{0., 0.};
     ASSERT_EQ(subspace.Expand(view(q), hessian).rank, 1U);
+    ASSERT_TRUE(
+        subspace.Step(view(g), view(p), view(hp), view(r)).output_valid);
     q = {0., 1.};
     ASSERT_EQ(subspace.Expand(view(q), hessian).rank, 1U);
     const auto full = subspace.Step(view(g), view(p), view(hp), view(r));
@@ -174,6 +191,13 @@ TEST(Newton, CoiterativeAHAdjustsDirectionForTrustRadius) {
     EXPECT_LT(bounded.equation_residual, 1e-12);
     EXPECT_LT(p[0] * g[0] + p[1] * g[1], 0.);
     EXPECT_GT(std::abs(unscaled[0] * p[1] - unscaled[1] * p[0]), .01);
+    const auto positive = p;
+    g[0] = -g[0];
+    ASSERT_TRUE(
+        subspace.Step(view(g), view(p), view(hp), view(r), 1e-10, radius)
+            .output_valid);
+    EXPECT_NEAR(p[0], -positive[0], 1e-12);
+    EXPECT_NEAR(p[1], positive[1], 1e-12);
     if (driver == EighDriver::kQr) {
       qr_step = p;
     } else {

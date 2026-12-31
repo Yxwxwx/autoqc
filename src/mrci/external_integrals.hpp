@@ -14,17 +14,19 @@
 #include "ao2mo/plan.hpp"
 #include "ao2mo/relativistic.hpp"
 #include "ic/iteration.hpp"
-#include "mcscf/integrals.hpp"
+#include "mcscf/reference.hpp"
 #include "mol/basis.hpp"
+#include "mol/gto.hpp"
 #include "mol/gto_types.hpp"
+#include "mol/mole.hpp"
 #include "scf/iteration.hpp"
 #include "utils/allocator.hpp"
 #include "utils/cast.hpp"
+#include "utils/combinatorics.hpp"
 #include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
 #include "utils/solver.hpp"
-#include "utils/symmetry.hpp"
 #include "utils/threading.hpp"
 #include "wick/integrals.hpp"
 
@@ -70,8 +72,8 @@ class ICExternalLadder {
         if (pairs_ >= kPanelThreshold && spare >= 4) {
           band_ = std::min({384UZ, pairs_, spare});
           length_ = ArraySizeAdd(RowStart(pairs_ - 1), pairs_);
-          columns_ =
-              std::min(64UZ, (remaining / sizeof(T) - length_) / (2 * pairs_));
+          columns_ = std::min(kPanelColumns,
+                              (remaining / sizeof(T) - length_) / (2 * pairs_));
           work_ = AllocateSolverBuffer<T>(allocator, 2 * pairs_ * columns_);
           if (context) {
             execution_ = {context->Policy().max_threads, EinsumThreading::kAuto,
@@ -281,9 +283,12 @@ class ICExternalLadder {
         work_.Span());
   }
 
-  void Apply(NDArray<const T> in, NDArray<T> out, T alpha, T beta) {
+  // odd_rhs requires an explicit Wick proof, including both spectator axes.
+  void Apply(NDArray<const T> in, NDArray<T> out, T alpha, T beta,
+             bool odd_rhs = false) {
     ArrayRequire(
         in.Rank() == 4 && std::ranges::equal(in.shape(), out.shape()) &&
+            (!odd_rhs || (kSpinor && in.shape()[2] == in.shape()[3])) &&
             in.shape()[0] == n_ && in.shape()[1] == n_ && in.IsContiguous() &&
             out.IsContiguous() && !in.IsConjugated() && !out.IsConjugated() &&
             !out.Overlaps(in) &&
@@ -311,7 +316,8 @@ class ICExternalLadder {
     const auto rhs = ArrayMultiply(in.shape()[2], in.shape()[3]);
     if constexpr (kSpinor) {
       if (columns_) {
-        ApplyPairPanels(in.data(), out.data(), rhs, alpha);
+        ApplyPairPanels(in.data(), out.data(), rhs, alpha,
+                        odd_rhs ? in.shape()[2] : 0);
         return;
       }
     }
@@ -383,6 +389,7 @@ class ICExternalLadder {
   }
 
  private:
+  static constexpr auto kPanelColumns = 64UZ;
   std::size_t band_ = 1;
   EinsumExecutionPolicy execution_{};
   std::size_t RowStart(std::size_t p) const {
@@ -394,19 +401,31 @@ class ICExternalLadder {
 
   // Pack both signs of an arbitrary trial, including trials without any
   // time-reversal symmetry. Only the integral pair exchange is Hermitian.
-  void ApplyPairPanels(const T* input, T* output, std::size_t rhs, T alpha) {
+  void ApplyPairPanels(const T* input, T* output, std::size_t rhs, T alpha,
+                       std::size_t odd) {
     auto storage = work_.Span();
-    for (std::size_t start = 0; start < rhs; start += columns_) {
-      const auto width = std::min(rhs - start, columns_);
+    const auto size = odd ? PairCount(odd, kKind) : rhs;
+    for (std::size_t start = 0; start < size; start += columns_) {
+      const auto width = std::min(size - start, columns_);
+      std::array<std::size_t, kPanelColumns> column{}, swapped{};
+      for (auto i = 0UZ; i < width; ++i) {
+        if (odd) {
+          const auto [a, b] = PairCoordinates(start + i, odd, kKind);
+          column[i] = a * odd + b;
+          swapped[i] = b * odd + a;
+        } else {
+          column[i] = start + i;
+        }
+      }
       const auto count = pairs_ * width;
       NDArray<T, 2> trial(storage.first(count), {pairs_, width});
       NDArray<T, 2> sigma(storage.last(count), {pairs_, width});
       for (std::size_t p = 0; p < pairs_; ++p) {
         const auto [a, b] = map_.Data()[p];
-        const auto* ab = input + (a * n_ + b) * rhs + start;
-        const auto* ba = input + (b * n_ + a) * rhs + start;
+        const auto* ab = input + (a * n_ + b) * rhs;
+        const auto* ba = input + (b * n_ + a) * rhs;
         for (std::size_t i = 0; i < width; ++i) {
-          trial.data()[p * width + i] = ab[i] - ba[i];
+          trial.data()[p * width + i] = ab[column[i]] - ba[column[i]];
         }
       }
       const auto x = trial.AsConst();
@@ -429,11 +448,16 @@ class ICExternalLadder {
       }
       for (std::size_t p = 0; p < pairs_; ++p) {
         const auto [a, b] = map_.Data()[p];
-        auto* ab = output + (a * n_ + b) * rhs + start;
-        auto* ba = output + (b * n_ + a) * rhs + start;
+        auto* ab = output + (a * n_ + b) * rhs;
+        auto* ba = output + (b * n_ + a) * rhs;
         for (std::size_t i = 0; i < width; ++i) {
-          ab[i] += sigma.data()[p * width + i];
-          ba[i] -= sigma.data()[p * width + i];
+          const auto v = sigma.data()[p * width + i];
+          ab[column[i]] += v;
+          ba[column[i]] -= v;
+          if (odd) {
+            ab[swapped[i]] -= v;
+            ba[swapped[i]] += v;
+          }
         }
       }
     }
@@ -503,28 +527,29 @@ void MRCIPublishMolecularExternal(
         c.At({i, j}) = mo.At({i, columns[j]});
       }
     }
-    const auto transform = [&](auto left, auto right) {
+    const auto transform = [&](auto&& apply) {
       auto rotated = AllocateSolverBuffer<T>(origin, c.Size());
       NDArray<T, 2> out(rotated.Span(), {rows, ne});
-      auto work =
-          AllocateSolverBuffer<T>(origin, MatmulWorkspace(left, right, out));
-      MatmulInto(left, right, out, work.Span());
+      apply(out);
       coefficients = std::move(rotated);
       c = NDArray<T, 2>(coefficients.Span(), {rows, ne});
     };
     if (!rotation.empty()) {
-      transform(c.AsConst(), NDArray<const T, 2>(rotation, {ne, ne}));
+      transform([&](auto out) {
+        const NDArray<const T, 2> rot(rotation, {ne, ne});
+        auto work = AllocateSolverBuffer<T>(
+            origin, MatmulWorkspace(c.AsConst(), rot, out));
+        MatmulInto(c.AsConst(), rot, out, work.Span());
+      });
     }
     if constexpr (ICExternalLadder<T>::kSpinor) {
       ArrayRequire(rows == reference.Frame().dimension &&
                        (fitted || rows == ArrayMultiply(2, nao)),
                    ArrayErrorCode::kShape);
       if (!fitted) {
-        auto angles =
-            AllocateSolverBuffer<T>(origin, ArrayMultiply(rows, rows));
-        const NDArray<T, 2> angular(angles.Span(), {rows, rows});
-        GtoMolecularSpinorTransformInto(mol.View(), angular, origin);
-        transform(angular.AsConst(), c.AsConst());
+        transform([&](auto out) {
+          GtoSpinorTransform(mol.View(), origin).ApplyInto(c.AsConst(), out);
+        });
       }
     }
     block = AllocateSolverBuffer<T>(origin, n2);

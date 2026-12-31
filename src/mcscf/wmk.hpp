@@ -7,20 +7,26 @@
 #include <complex>
 #include <concepts>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <numeric>
 #include <optional>
 #include <span>
 #include <type_traits>
+#include <utility>
 
 #include "ci/integrals.hpp"
+#include "mcscf/states.hpp"
+#include "utils/allocator.hpp"
 #include "utils/blas.hpp"
 #include "utils/cast.hpp"
+#include "utils/combinatorics.hpp"
+#include "utils/lapack.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/newton.hpp"
 #include "utils/parallel.hpp"
-#include "utils/symmetry.hpp"
+#include "utils/solver.hpp"
 #include "utils/threading.hpp"
 
 namespace autoqc {
@@ -74,6 +80,8 @@ struct MCSCFWMKIntegrals {
   NDArray<const T, 4> same, cross, opposite;
   std::span<const std::size_t> occupied_index;
   std::size_t occupied = 0;
+  // Omitted on frames without negative-energy orbitals.
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::span<const std::size_t> electronic_index{};
   bool real_coulomb_pair_symmetry = false;
   const MCSCFWMKSpinorPairs* packed = nullptr;
@@ -270,7 +278,7 @@ struct MCSCFWMKShift {
   }
 };
 
-enum class MCSCFWMKTransform { kActive, kGradient, kHessian };
+enum class MCSCFWMKTransform : std::uint8_t { kActive, kGradient, kHessian };
 inline constexpr auto kMCSCFWMKParallelERIEntries = 32'768UZ;
 
 // The mixed derivative leaves one free ket leg and at most one shifted
@@ -599,8 +607,9 @@ void MCSCFWMKOccupiedLegInto(NDArray<const T, 2> rotation,
       context->Policy().blas.concurrent_calls == BlasSupport::kSupported) {
     context->ForEach(rows, [&](auto p, WorkerContext) { apply(p); });
   } else {
-    for (auto p = 0UZ; p < rows; ++p)
+    for (auto p = 0UZ; p < rows; ++p) {
       apply(p);
+    }
   }
 }
 
@@ -608,14 +617,48 @@ struct MCSCFWMKPoint {
   double energy, residual;
 };
 
-struct MCSCFWMKReport {
-  std::size_t microsteps = 0, solves = 0, updates = 0, actions = 0;
-  double reduction = 0.;
-};
-
 inline constexpr auto kMCSCFWMKSubspace = 12UZ;
 inline constexpr auto kMCSCFWMKCompleteLimit = 128UZ;
 inline constexpr auto kMCSCFWMKExtendedLimit = 256UZ;
+
+// A complex spinor coordinate may have two real tangent directions. Count
+// vectors in storage elements and diagonal / order entries in real dimensions.
+template <class Space>
+struct MCSCFWMKMicroPlan {
+  SolverWorkspacePlan<Space> solver;
+  std::size_t capacity, history, vectors, images, order, diagonal;
+  bool gradient_seed;
+  constexpr std::size_t Bytes() const {
+    const auto storage = ArrayMultiply(ArraySizeAdd(vectors, images),
+                                       sizeof(typename Space::StorageScalar));
+    return ArraySizeAdd(ArraySizeAdd(solver.Bytes(), storage),
+                        ArraySizeAdd(ArrayMultiply(order, sizeof(std::size_t)),
+                                     ArrayMultiply(diagonal, sizeof(double))));
+  }
+
+  static constexpr MCSCFWMKMicroPlan Prepare(
+      const Space& space, std::size_t steps, bool fixed_ci = false,
+      bool complete = false, bool refit = false,
+      std::size_t subspace = kMCSCFWMKSubspace,
+      EighDriver driver = EighDriver::kQr, bool optimal = false) {
+    const auto d = space.Dimension(), m = space.StorageElements(1);
+    const auto capacity = complete ? d : std::min(d, subspace);
+    ArrayRequire(steps && capacity && m, ArrayErrorCode::kNumeric);
+    const auto history = std::min(steps - 1, 6UZ);
+    const bool gradient_seed = fixed_ci && capacity <= (d - 1) / 4;
+    const auto order = gradient_seed || complete ? 0UZ : d;
+    ArrayRequire(!refit || order, ArrayErrorCode::kWorkspace);
+    return {CoiterativeAHWorkspace(space, capacity, kMaxAllocation, optimal,
+                                   driver),
+            capacity,
+            history,
+            ArrayMultiply(m, 7 + 2 * history),
+            complete ? ArrayMultiply(d, m) : 0UZ,
+            order,
+            refit ? 0UZ : order,
+            gradient_seed};
+  }
+};
 
 // Coordinates remain in the macro chart. Resetting the secants also resets
 // the AH basis, because the cached Hessian images then describe another model.
@@ -634,74 +677,71 @@ MCSCFWMKReport MCSCFWMKMicroInto(
     bool reuse_diagonal = false, double energy_noise = 0.,
     Diagonal exact_diagonal = nullptr,
     EighDriver preferred_eigh = EighDriver::kQr, bool refresh_last = false,
-    bool check_physical_step = false,
-    std::size_t subspace = kMCSCFWMKSubspace) {
+    bool check_physical_step = false, std::size_t subspace = kMCSCFWMKSubspace,
+    double noise_progress = .8, bool refresh_near = false) {
+  using Plan = MCSCFWMKMicroPlan<Space>;
+  static_assert(std::same_as<T, typename Space::StorageScalar>);
   const auto m = x.Size(), d = space.Dimension();
-  const auto capacity = complete ? d : std::min(d, subspace);
-  // A small chart can cheaply seed the AH basis with curvature directions.
-  const bool gradient_seed = fixed_ci && d > 4 * capacity;
-  const bool precondition =
-      !fixed_ci && !complete && d > kMCSCFWMKCompleteLimit;
-  const auto history = steps ? std::min(steps - 1, 6UZ) : 0;
-  std::optional<SolverWorkspacePlan<Space>> plan;
+  bool precondition = !fixed_ci && !complete && d > kMCSCFWMKCompleteLimit;
+  std::optional<Plan> plan;
   Buffer<std::byte> backing;
-  Buffer<T> vectors, base_images;
+  Buffer<T> vectors;
   Buffer<double> diagonal_storage;
-  auto diagonal = refit_diagonal;
   Buffer<std::size_t> order;
-  auto driver = complete && capacity >= 31 ? preferred_eigh : EighDriver::kQr;
-  const auto prepare = [&] {
-    context.Validate([&] {
-      ArrayRequire(steps && capacity && m && std::isfinite(radius) &&
-                       radius > 0 && std::isfinite(tolerance) && tolerance > 0,
-                   ArrayErrorCode::kNumeric);
-      ArrayRequire(diagonal.empty()
-                       ? !reuse_diagonal
-                       : (!complete && !gradient_seed && diagonal.size() == d),
-                   ArrayErrorCode::kWorkspace);
-      ArrayCheckScratch(diagonal, x);
-      const auto elements = ArrayMultiply(m, 7 + 2 * history);
-      auto auxiliary = ArrayMultiply(elements, sizeof(T));
-      const auto image_count = complete ? ArrayMultiply(d, m) : 0;
-      auxiliary =
-          ArraySizeAdd(auxiliary, ArrayMultiply(image_count, sizeof(T)));
-      if (!gradient_seed && !complete) {
-        const auto element_bytes =
-            sizeof(std::size_t) + (diagonal.empty() ? sizeof(double) : 0);
-        auxiliary = ArraySizeAdd(auxiliary, ArrayMultiply(d, element_bytes));
-      }
-      ArrayRequire(auxiliary <= memory_limit, ArrayErrorCode::kWorkspace);
-      plan.emplace(CoiterativeAHWorkspace(
-          space, capacity, memory_limit - auxiliary, true, driver));
-      backing = AllocateSolverBuffer<std::byte>(allocator, plan->Bytes());
-      vectors = AllocateSolverBuffer<T>(allocator, elements);
-      if (complete) {
-        base_images = AllocateSolverBuffer<T>(allocator, image_count);
-      } else if (!gradient_seed) {
-        if (diagonal.empty()) {
-          diagonal_storage = AllocateSolverBuffer<double>(allocator, d);
-          diagonal = diagonal_storage.Span();
+  auto driver = complete && d >= 31 ? preferred_eigh : EighDriver::kQr;
+  bool optimal = true;
+  for (;;) {
+    try {
+      context.Validate([&] {
+        ArrayRequire(m == space.StorageElements(1), ArrayErrorCode::kShape);
+        ArrayRequire(std::isfinite(radius) && radius > 0 &&
+                         std::isfinite(tolerance) && tolerance > 0 &&
+                         noise_progress > 0 && noise_progress <= 1,
+                     ArrayErrorCode::kNumeric);
+        ArrayRequire(refit_diagonal.empty() ? !reuse_diagonal
+                                            : refit_diagonal.size() == d,
+                     ArrayErrorCode::kWorkspace);
+        ArrayCheckScratch(refit_diagonal, x);
+        plan.emplace(Plan::Prepare(space, steps, fixed_ci, complete,
+                                   !refit_diagonal.empty(), subspace, driver,
+                                   optimal));
+        ArrayRequire(
+            plan->Bytes() <= std::min(memory_limit, allocator.AvailableBytes()),
+            ArrayErrorCode::kWorkspace);
+        backing =
+            AllocateSolverBuffer<std::byte>(allocator, plan->solver.Bytes());
+        vectors = AllocateSolverBuffer<T>(
+            allocator, ArraySizeAdd(plan->vectors, plan->images));
+        if (plan->diagonal) {
+          diagonal_storage =
+              AllocateSolverBuffer<double>(allocator, plan->diagonal);
         }
-        order = AllocateSolverBuffer<std::size_t>(allocator, d);
+        if (plan->order) {
+          order = AllocateSolverBuffer<std::size_t>(allocator, plan->order);
+        }
+      });
+      break;
+    } catch (const ArrayError& error) {
+      if (!optimal || (error.Code() != ArrayErrorCode::kWorkspace &&
+                       (driver == EighDriver::kQr ||
+                        error.Code() != ArrayErrorCode::kBackend))) {
+        throw;
       }
-    });
-  };
-  try {
-    prepare();
-  } catch (const ArrayError& error) {
-    if (driver == EighDriver::kQr ||
-        (error.Code() != ArrayErrorCode::kWorkspace &&
-         error.Code() != ArrayErrorCode::kBackend)) {
-      throw;
+      // Ranks must select the same LAPACK workspace before the first AH step.
+      backing = {};
+      vectors = {};
+      order = {};
+      diagonal_storage = {};
+      optimal = driver != EighDriver::kQr;
+      driver = EighDriver::kQr;
     }
-    // A rank with more workspace may already have prepared the larger plan.
-    backing = {};
-    vectors = {};
-    base_images = {};
-    driver = EighDriver::kQr;
-    prepare();
   }
-  SolverWorkspace<Space> workspace(*plan, space, backing.Span());
+  auto diagonal =
+      refit_diagonal.empty() ? diagonal_storage.Span() : refit_diagonal;
+  const auto base_images = vectors.Span().subspan(plan->vectors);
+  const auto capacity = plan->capacity, history = plan->history;
+  const bool gradient_seed = plan->gradient_seed;
+  SolverWorkspace<Space> workspace(plan->solver, space, backing.Span());
   CoiterativeAHSubspace<Space> ah(space, workspace, capacity, driver);
   const auto vector = [&](std::size_t i) {
     return NDArray<T, 1>(vectors.Span().subspan(i * m, m), {m});
@@ -714,7 +754,7 @@ MCSCFWMKReport MCSCFWMKMicroInto(
   MCSCFWMKReport report;
   bool have_images = false;
   const auto base_column = [&](auto j) {
-    return NDArray<T, 1>(base_images.Span().subspan(j * m, m), {m});
+    return NDArray<T, 1>(base_images.subspan(j * m, m), {m});
   };
   const auto component = [&](auto v, std::size_t j) {
     if constexpr (!real_coordinates && !std::same_as<T, double>) {
@@ -776,12 +816,22 @@ MCSCFWMKReport MCSCFWMKMicroInto(
   finish(current.has_value());
   ArrayRequire(current.has_value(), ArrayErrorCode::kNumeric);
   const auto origin = current->energy;
+  double initial_norm = 0.;
   for (auto micro = 0UZ; micro < steps; ++micro) {
     const auto norm = space.Norm(gradient);
     if (norm <= tolerance) {
       break;
     }
     const auto displacement = space.Norm(x);
+    // Refit the orbitals once the micro residual is below the scale
+    // of the omitted cubic energy terms. Require a 20-fold reduction
+    // and keep the physical gradient and CI convergence tests intact.
+    if (!micro) {
+      initial_norm = norm;
+    } else if (precondition && norm < std::min(.05 * initial_norm,
+                                               displacement * displacement)) {
+      break;
+    }
     if (displacement >= .95 * radius ||
         (micro == 8 && std::isfinite(refit_shift) &&
          context.MaxCount(displacement >= refit_shift))) {
@@ -801,7 +851,7 @@ MCSCFWMKReport MCSCFWMKMicroInto(
       (void)ah.Expand(gradient.AsConst(), hessian);
     } else if (complete) {
       if (!have_images) {
-        evaluate_columns(base_images.Span(), [&](std::size_t j) {
+        evaluate_columns(base_images, [&](std::size_t j) {
           base_hessian(candidate.AsConst(), base_column(j));
         });
         have_images = true;
@@ -825,6 +875,7 @@ MCSCFWMKReport MCSCFWMKMicroInto(
         if constexpr (std::is_invocable_r_v<bool, Diagonal&,
                                             std::span<double>>) {
           prepared = exact_diagonal(diagonal);
+          precondition |= !fixed_ci && prepared;
         }
         if (!prepared) {
           evaluate_columns(diagonal, [&](std::size_t j) {
@@ -907,7 +958,8 @@ MCSCFWMKReport MCSCFWMKMicroInto(
       }
     }
     bool accepted = false;
-    for (auto line = 0UZ; line < 6; ++line) {
+    constexpr auto kTrials = 6UZ;
+    for (auto line = 0UZ; line < kTrials; ++line) {
       space.Copy(x, trial);
       space.Axpy(1., step, trial);
       auto point = evaluate(trial.AsConst(), new_gradient);
@@ -918,9 +970,13 @@ MCSCFWMKReport MCSCFWMKMicroInto(
           std::max(8 * roundoff, std::min(energy_noise, 128 * roundoff));
       if (point && (point->energy < current->energy - slack ||
                     (point->energy <= current->energy + slack &&
-                     space.Norm(new_gradient) < .8 * norm))) {
-        const bool replace = refresh_last && history && used == history &&
-                             space.Norm(trial) >= .25 * radius;
+                     space.Norm(new_gradient) < noise_progress * norm))) {
+        // Keep recent curvature in near-stationary fits without growing the
+        // history.
+        const bool replace =
+            history && used == history &&
+            ((refresh_last && space.Norm(trial) >= .25 * radius) ||
+             (refresh_near && initial_norm < .01));
         if ((used < history || replace) && point->residual < .1 * norm &&
             current->residual < .1 * norm) {
           const auto slot = replace ? used - 1 : used;
@@ -969,6 +1025,19 @@ MCSCFWMKReport MCSCFWMKMicroInto(
           report.reduction = decrease;
           return report;
         }
+      }
+      // Try the half step on the same descent ray first. After two
+      // rejections a nearly flat mode can require a new AH direction.
+      if (!fixed_ci && reuse_image && !micro && line > 0 &&
+          line + 1 < kTrials) {
+        const auto bound = .25 * space.Norm(step);
+        if (!(bound > 0.) ||
+            !ah.Step(gradient.AsConst(), step, image, residual, 1e-10, bound)
+                 .output_valid ||
+            !(space.Dotc(gradient, step) < 0.)) {
+          break;
+        }
+        continue;
       }
       space.Scale(.5, step);
       if (reuse_image) {

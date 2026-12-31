@@ -4,9 +4,11 @@
 #include <array>
 #include <cmath>
 #include <complex>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <memory_resource>
 #include <optional>
 #include <span>
@@ -19,6 +21,7 @@
 #include "ic/equations.hpp"
 #include "utils/allocator.hpp"
 #include "utils/cast.hpp"
+#include "utils/combinatorics.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/solver.hpp"
 #include "utils/symmetry.hpp"
@@ -64,21 +67,30 @@ TEST(Wick, ShareFactoredPermutationsWithOneOverallSign) {
   BudgetAllocator budget(SystemAllocator(), 1UZ << 20);
   PmrResource arena(budget.GetAllocator());
   const auto make = [&](std::uint64_t id, int sign, bool conjugate,
-                        bool transpose_sign) {
+                        bool transpose_sign, bool nested = false,
+                        bool reverse = false) {
     const WickIndex i{id, 1, WickOccupation::kOccupied},
         j{id + 1, 1, WickOccupation::kOccupied},
-        k{id + 2, 1, WickOccupation::kOccupied};
-    const std::array ij{i, j}, ik{i, k}, kj{k, j}, jk{j, k};
+        k{id + 2, 1, WickOccupation::kOccupied},
+        l{id + 3, 1, WickOccupation::kOccupied};
+    const std::array ij{i, j}, ik{i, k}, kj{k, j}, jk{j, k}, il{i, l}, kl{k, l},
+        lk{l, k}, lj{l, j}, jl{j, l};
     return TensorEquation::Generate({id, ij}, &arena, [&](auto emit) {
       WickTerm term(&arena);
       term.coefficient.real = WickRational{sign};
       term.summed_indices = {k};
       term.tensors = {{1, ik}, {2, kj, conjugate}};
+      if (nested) {
+        term.summed_indices.push_back(l);
+        term.tensors = {{1, reverse ? kj : ik},
+                        {2, reverse ? il : kl},
+                        {3, reverse ? lk : lj}};
+      }
       emit(term);
       if (transpose_sign) {
         term.coefficient = -term.coefficient;
       }
-      term.tensors[1].indices = jk;
+      term.tensors.back().indices = nested ? (reverse ? kl : jl) : jk;
       emit(term);
     });
   };
@@ -86,16 +98,60 @@ TEST(Wick, ShareFactoredPermutationsWithOneOverallSign) {
   const auto b = make(12, -1, false, true);
   const auto c = make(13, 1, true, true);
   const auto d = make(14, 1, false, false);
-  const auto program =
-      WickContractionProgram::BuildFactored(std::array{&a, &b, &c, &d}, &arena);
+  const auto e = make(15, 1, false, true, true);
+  const auto f = make(16, -1, false, true, true);
+  const auto g = make(17, 1, false, true, true, true),
+             h = make(18, -1, false, true, true, true);
+  const auto program = WickContractionProgram::BuildFactored(
+      std::array{&a, &b, &c, &d, &e, &f, &g, &h}, &arena,
+      WickContractionProgram::AxisOrder::kFlexible);
   const auto root = [&](std::size_t idx) -> const TensorEquationTerm& {
     return program.Nodes()[program.Outputs()[idx]].Terms().front();
   };
-  ASSERT_EQ(program.Outputs().size(), 4UZ);
+  ASSERT_EQ(program.Outputs().size(), 8UZ);
   EXPECT_EQ(root(0).Inputs()[0].tensor, root(1).Inputs()[0].tensor);
   EXPECT_EQ(root(0).Coefficient(), -root(1).Coefficient());
   EXPECT_NE(root(0).Inputs()[0].tensor, root(2).Inputs()[0].tensor);
   EXPECT_NE(root(0).Inputs()[0].tensor, root(3).Inputs()[0].tensor);
+  // Opposite signs must propagate through nested products in both axis orders.
+  EXPECT_EQ(root(4).Inputs()[0].tensor, root(5).Inputs()[0].tensor);
+  EXPECT_EQ(root(4).Coefficient(), -root(5).Coefficient());
+  EXPECT_EQ(root(6).Inputs()[0].tensor, root(7).Inputs()[0].tensor);
+  EXPECT_EQ(root(6).Coefficient(), -root(7).Coefficient());
+}
+
+TEST(Wick, ReuseLoweredSumsAcrossFreeIndexNames) {
+  BudgetAllocator budget(SystemAllocator(), 1UZ << 20);
+  PmrResource arena(budget.GetAllocator());
+  // After extracting A, the inner sum B*C + D*E has no common input.
+  const auto make = [&](std::uint64_t id, int sign, bool conjugate) {
+    const WickIndex i{id, 1, WickOccupation::kOccupied},
+        j{id + 1, 1, WickOccupation::kOccupied},
+        k{id + 2, 1, WickOccupation::kOccupied},
+        l{id + 3, 1, WickOccupation::kOccupied};
+    const std::array ij{i, j}, ik{i, k}, kl{k, l}, lj{l, j};
+    return TensorEquation::Generate({id, ij}, &arena, [&](auto emit) {
+      WickTerm term(&arena);
+      term.coefficient.real = WickRational{sign};
+      term.summed_indices = {k, l};
+      term.tensors = {{1, ik}, {2, kl}, {3, lj}};
+      emit(term);
+      term.tensors = {{1, ik}, {4, kl}, {5, lj, conjugate}};
+      emit(term);
+    });
+  };
+  const auto a = make(10, 1, false), b = make(20, -1, false),
+             c = make(30, 1, true);
+  const auto program =
+      WickContractionProgram::BuildFactored(std::array{&a, &b, &c}, &arena);
+  const auto root = [&](auto i) -> const TensorEquationTerm& {
+    return program.Nodes()[program.Outputs()[i]].Terms().front();
+  };
+  ASSERT_EQ(program.Outputs().size(), 3UZ);
+  EXPECT_EQ(root(0).Inputs()[0].tensor, root(1).Inputs()[0].tensor);
+  EXPECT_EQ(root(0).Coefficient(), -root(1).Coefficient());
+  EXPECT_NE(root(0).Inputs()[0].tensor, root(2).Inputs()[0].tensor);
+  EXPECT_EQ(program.Stats().binary_steps, 5UZ);
 }
 
 TEST(Wick, GeneratedBilinearComplexFactors) {
@@ -116,6 +172,10 @@ TEST(Wick, GeneratedBilinearComplexFactors) {
     std::array<C, 256> scratch{};
     const Plan plan(budget.GetAllocator(), inputs, result.AsDynamic(),
                     sizeof(scratch));
+    if constexpr (!std::same_as<Plan, WickFactorAntisymmetric<C>>) {
+      EXPECT_EQ(plan.MetadataBytes(), 0UZ);
+      EXPECT_EQ(budget.Stats().live_bytes, 0UZ);
+    }
     const auto before = budget.Stats().allocations;
     plan.Execute(inputs, result.AsDynamic(), scratch);
     EXPECT_EQ(budget.Stats().allocations, before);
@@ -126,6 +186,28 @@ TEST(Wick, GeneratedBilinearComplexFactors) {
   run.template operator()<WickFactorERI<C>>({f, f}, g_out);
   run.template operator()<WickFactorAntisymmetric<C>>({f, f, f, f}, v_out);
   run.template operator()<WickFactorAO2MO<C>>({f, density, density}, mo_out);
+#if defined(AUTOQC_TEST_HAS_AUTODIFF)
+  {
+    BudgetAllocator empty(SystemAllocator(), 0);
+    using Recipe = WickFactorERI<C>;
+    const Recipe::Inputs inputs{f, f};
+    const Recipe plan(empty.GetAllocator(), inputs, g_out.AsDynamic());
+    std::array<C, 256> work{};
+    std::array<C, 16> tangent{};
+    std::array<C, 8> left{}, right{};
+    plan.JvpInto(inputs, {values, values}, tangent, work);
+    plan.VjpInto(inputs, eri, {left, right}, work);
+    double forward = 0, reverse = 0;
+    for (auto i = 0UZ; i < eri.size(); ++i) {
+      EXPECT_EQ(tangent[i], 2. * eri[i]);
+      forward += std::real(std::conj(eri[i]) * tangent[i]);
+    }
+    for (auto i = 0UZ; i < values.size(); ++i) {
+      reverse += std::real(std::conj(values[i]) * (left[i] + right[i]));
+    }
+    EXPECT_DOUBLE_EQ(forward, reverse);
+  }
+#endif
   const auto g = [&](std::size_t p, std::size_t q, std::size_t r,
                      std::size_t s) {
     return b.At({0, p, q}) * b.At({0, r, s}) +
@@ -159,6 +241,12 @@ TEST(Wick, GeneratedBilinearComplexFactors) {
 
 TEST(WickPacked, ThreadBudgetSupportsSerialPacking) {
   EXPECT_THROW((void)WickFastBinomial(kMaxAllocation, 2), ArrayError);
+  static_assert(MultisetColex4(9, 2, 6, 1) == 555);
+  for (auto d : {256UZ, 257UZ}) {
+    EXPECT_EQ(MultisetColex4(d, d, d, d),
+              MultisetCombinationCount(d + 1, 4) - 1);
+  }
+  EXPECT_THROW((void)MultisetColex4(0, 1, 2, kMaxAllocation), ArrayError);
   const std::array<double, 3> packed{1.0, 2.0, 3.0};
   const IndexSpace domain{.identity = 1, .extent = 3};
   const std::array domains{domain, domain};
@@ -300,6 +388,46 @@ TEST(MultireferenceWick, SpinorAndSpinFreeEquationRankLimitsAndPairInvariance) {
   BudgetAllocator budget(SystemAllocator(), 64UZ * 1024 * 1024);
   PmrResource resource(budget.GetAllocator());
 
+  {
+    MRSpinorTerm term(&resource);
+    const auto index = MRMakeIndex(2, MROrbitalDomain::kActive);
+    const auto external = MRMakeIndex(2, MROrbitalDomain::kExternal);
+    term.summed.push_back(index);
+    term.deltas.push_back({index, external});
+    std::array avoid{MRMakeIndex(1220, MROrbitalDomain::kInactive)};
+    const auto changed = MRRelabelSpinorDummies(term, avoid, {}, &resource);
+    EXPECT_EQ(changed.summed[0].label, 1221UZ);
+    EXPECT_EQ(changed.deltas[0].lhs, changed.summed[0]);
+    EXPECT_EQ(changed.deltas[0].rhs, external);
+    EXPECT_EQ(term.summed[0], index);
+    avoid[0].label = std::numeric_limits<std::uint64_t>::max();
+    EXPECT_THROW((void)MRRelabelSpinorDummies(term, {}, avoid, &resource),
+                 ArrayError);
+  }
+  // [a_i^+ a_j, a_k^+] = delta(j,k) a_i^+. Reversing the operands
+  // changes both the sign and the order of the delta indices.
+  {
+    const auto i = MRMakeIndex(1, MROrbitalDomain::kActive);
+    const auto j = MRMakeIndex(2, MROrbitalDomain::kActive);
+    const auto k = MRMakeIndex(3, MROrbitalDomain::kActive);
+    MRSpinorTerm one(&resource), create(&resource);
+    one.operators = {{i, WickOperator::kCreation},
+                     {j, WickOperator::kAnnihilation}};
+    create.operators = {{k, WickOperator::kCreation}};
+    for (bool reverse : {false, true}) {
+      const auto terms =
+          MRSpinorCommutator({reverse ? &create : &one, 1},
+                             {reverse ? &one : &create, 1}, {}, &resource);
+      ASSERT_EQ(terms.size(), 1UZ);
+      const auto& term = terms.front();
+      EXPECT_EQ(term.coefficient, reverse ? -one.coefficient : one.coefficient);
+      ASSERT_EQ(term.operators.size(), 1UZ);
+      EXPECT_EQ(term.operators.front(), one.operators.front());
+      ASSERT_EQ(term.deltas.size(), 1UZ);
+      EXPECT_EQ(term.deltas.front(),
+                reverse ? (WickDelta{k, j}) : (WickDelta{j, k}));
+    }
+  }
   // Verify spinor active metric, Dyall, active Fock, RHS, CASPT2 off-diag,
   // and MRCISD equations all obey max RDM rank <= 4 (<= 3 for RHS & CASPT2
   // off-diag).
@@ -618,6 +746,18 @@ TEST(WickPacked, PackedPanelFastPathsAndWorkspaceRebind) {
     }
     using WS = WickContractionWorkspace<double, TestMatMulWickData>;
     using Binding = WS::Binding;
+    constexpr auto layout = [] {
+      constexpr std::array dims{4UZ, 4UZ};
+      const WS::LeafShapes shapes{dims, dims};
+      return WS::DenseLayout(shapes);
+    }();
+    static_assert(layout.Bytes() == (1 + n * n) * sizeof(double));
+    static_assert([] {
+      constexpr std::array dims{4UZ, 4UZ};
+      const WS::LeafShapes shapes{dims, dims};
+      return WS::PartitionOutputs(shapes, 0, 2)[0] &&
+             !WS::PartitionOutputs(shapes, 1, 2)[0];
+    }());
     const std::array<Binding, 2> bind1{
         Binding::Dense(NDArray<const double>(a1.Span(), sh2, st2), doms2),
         Binding::Dense(NDArray<const double>(b1.Span(), sh2, st2), doms2)};
@@ -626,6 +766,13 @@ TEST(WickPacked, PackedPanelFastPathsAndWorkspaceRebind) {
         Binding::Dense(NDArray<const double>(b2.Span(), sh2, st2), doms2)};
 
     auto vals = AllocateSolverBuffer<double>(alloc, WS::ValueElements(bind1));
+    EXPECT_EQ(vals.Span().size_bytes(), layout.Bytes());
+    EXPECT_THROW(
+        (void)WS(alloc, std::span<const Binding>{}, vals.Span(), 4UZ << 20),
+        ArrayError);
+    const std::array short_axis{n};
+    EXPECT_THROW((void)WS::DenseLayout(WS::LeafShapes{sh2, short_axis}),
+                 ArrayError);
     WS ws(alloc, bind1, vals.Span(), 4UZ << 20);
     auto scr = AllocateSolverBuffer<double>(alloc, ws.WorkspaceElements());
     ws.Execute(scr.Span());
@@ -1305,6 +1452,37 @@ TEST(WickTest, W2OperandCacheEpochsAndOuterParallelism) {
 // C_{pq} = X_{pq} - X_{qp} (non-symmetric X -> antisymmetric full sum).
 // These members follow the generated Wick recipe interface.
 // NOLINTBEGIN(readability-identifier-naming)
+struct TestWickExchanges {
+  static constexpr std::size_t kLeaves = 1, kSlots = 3, kRank = 4, kAxes = 4;
+  static constexpr std::array<std::pair<std::size_t, std::size_t>, kSlots>
+      lifetimes{{{0, 17}, {0, 17}, {0, 17}}};
+  static constexpr std::array<bool, kSlots> retained{true, true, true};
+  static constexpr std::array<WickContractionSlot<4>, 3> slots{
+      {{4, {{{0, 0}, {0, 1}, {0, 2}, {0, 3}}}},
+       {},
+       {4, {{{0, 0}, {0, 3}, {0, 1}, {0, 2}}}}}};
+  static constexpr std::array<std::size_t, 1> outputs{2};
+  static constexpr std::array<std::size_t, 0> zero_outputs{};
+  static constexpr auto steps = [] {
+    std::array<WickContractionStep<4>, 8> seq{};
+    for (auto i = 0UZ; i < 8; ++i) {
+      auto& s = seq[i];
+      s = {{0, 1}, {4, 0},       {},           2,
+           4,      {0, 1, 2, 3}, {0, 3, 1, 2}, i < 4 ? -.5 : -1.,
+           0.,     i == 0};
+      if (i % 2) {
+        std::swap(s.free_labels[2], s.free_labels[3]);
+        s.real = -s.real;
+      }
+      if (i / 2 % 2) {
+        std::swap(s.free_labels[0], s.free_labels[1]);
+        s.real = -s.real;
+      }
+    }
+    return seq;
+  }();
+};
+
 struct TestW3AntisymDiffData {
   static constexpr std::size_t kLeaves = 1, kSlots = 3, kRank = 2, kAxes = 2;
   static constexpr std::array<std::pair<std::size_t, std::size_t>, kSlots>
@@ -1379,6 +1557,46 @@ struct TestW3PackedIntermData {
   }};
 };
 // NOLINTEND(readability-identifier-naming)
+
+TEST(Wick, OrderedDoubleExchange) {
+  using C = std::complex<double>;
+  using WS = WickContractionWorkspace<C, TestWickExchanges>;
+  static_assert(kWickSlotUses<TestWickExchanges>.read ==
+                std::array{true, false, false});
+  static_assert(kWickSlotUses<TestW3PackedIntermData>.read[3]);
+  static_assert(!kWickSlotUses<TestW3PackedIntermData>.derivative[3]);
+  static_assert(kWickSlotUses<TestW3PackedIntermData>.end == 2);
+  constexpr auto m = 9UZ, n = 23UZ;
+  const auto alloc = SystemAllocator();
+  auto x = AllocateSolverBuffer<C>(alloc, m * m * n * n);
+  for (auto i = 0UZ; i < x.Size(); ++i) {
+    x.Data()[i] = {std::sin(.37 * as<double>(i)),
+                   std::cos(.013 * as<double>(i))};
+  }
+  const NDArray<const C, 4> input(x.Span(), {m, n, n, m});
+  const std::array inputs{input.AsDynamic()};
+  auto values = AllocateSolverBuffer<C>(alloc, WS::ValueElements(inputs));
+  WS ws(alloc, inputs, values.Span(), 1UZ << 20, {2, EinsumThreading::kAuto});
+  auto scratch = AllocateSolverBuffer<C>(alloc, ws.WorkspaceElements());
+  ws.Execute(scratch.Span());
+  const auto y = ws.Output(0);
+  for (auto i = 0UZ; i < m; ++i) {
+    for (auto j = 0UZ; j < m; ++j) {
+      for (auto k = 0UZ; k < n; ++k) {
+        for (auto l = 0UZ; l < n; ++l) {
+          C sum{};
+          for (const double scale : {.5, 1.}) {
+            sum -= scale * input.At({i, k, l, j});
+            sum += scale * input.At({i, l, k, j});
+            sum += scale * input.At({j, k, l, i});
+            sum -= scale * input.At({j, l, k, i});
+          }
+          ASSERT_EQ(y.At({i, j, k, l}), sum);
+        }
+      }
+    }
+  }
+}
 
 TEST(WickTest, W3CanonicalOutputsAndPackedIntermediates) {
   BudgetAllocator budget(SystemAllocator(), 64UZ << 20);

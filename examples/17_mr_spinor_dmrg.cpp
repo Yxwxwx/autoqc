@@ -2,35 +2,45 @@
 #include <array>
 #include <complex>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
+#include <string>
 
 #include "caspt2/caspt2.hpp"
+#include "ci/dmrg.hpp"
 #include "hamiltonian.hpp"
 #include "ic/dmrg_reference.hpp"
+#include "mcscf/mcscf.hpp"
+#include "mcscf/orbital.hpp"
+#include "mcscf/states.hpp"
 #include "method.hpp"
+#include "mol/gto_types.hpp"
 #include "mol/mole_builder.hpp"
 #include "mrci/mrci.hpp"
 #include "nevpt2/nevpt2.hpp"
+#include "nevpt2/plan.hpp"
+#include "scf/x2c.hpp"
 #include "scf/x2chf.hpp"
 #include "utils/msg.hpp"
 #include "utils/parallel.hpp"
+#include "wavefunction.hpp"
 
-int main() {
-  using namespace autoqc;
-
+namespace autoqc {
+static void RunMRSpinorDMRGExample() {
   Runtime runtime(
       RuntimeOptions{.use_mpi = std::getenv("AUTOQC_DMRG_MPI") != nullptr,
                      .topology = {.max_ranks_per_node = 4,
                                   .node_threads = 8,
                                   .node_memory_bytes = 4UZ << 30}});
   ExecutionContext context(runtime);
-  const auto mol = Mole::Create()
-                       .Atom("H", 0., 0., -.45)
-                       .Atom("H", 0., 0., .45)
-                       .Angstrom()
-                       .Basis("6-31g")
-                       .MaxMemory(512)
-                       .Build();
+  constexpr auto mol_plan = Mole::Create()
+                                .Atom("H", 0., 0., -.45)
+                                .Atom("H", 0., 0., .45)
+                                .Angstrom()
+                                .Basis("6-31g")
+                                .MaxMemory(512)
+                                .Prepare();
+  const auto mol = mol_plan.Build();
   const auto h =
       Hamiltonian{OneBody<ElectronSpecies, X2C1e<>>{},
                   SameSpeciesCoulomb<ElectronSpecies>{}, ClampedNucleiEnergy{}};
@@ -70,7 +80,7 @@ int main() {
         &context);
 
     constexpr std::array active{0UZ, 1UZ, 2UZ, 3UZ};
-    const MCSCF dmrg(hf, scf, MCSCFOrbitals{active}, MCSCFDMRG{solver});
+    const DMRGSCF dmrg(hf, scf, MCSCFOrbitals{active}, solver);
     const auto cas = dmrg.Run(context, States(Root(0, 0)), MCSCFAlgorithm::kWMK,
                               {.integrals = GtoBackend::kLibcint});
     const auto ref = DMRGReference(solver, cas);
@@ -92,4 +102,16 @@ int main() {
 
   context.Close();
   runtime.Shutdown();
+}
+}  // namespace autoqc
+
+int main() try {
+  const auto run = &autoqc::RunMRSpinorDMRGExample;
+  run();
+} catch (const std::exception& error) {
+  autoqc::msg::ReportError(error.what());
+  return 1;
+} catch (...) {
+  autoqc::msg::ReportError("Unexpected non-standard exception");
+  return 1;
 }

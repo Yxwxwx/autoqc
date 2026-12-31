@@ -7,6 +7,7 @@
 #include <bit>
 #include <cmath>
 #include <complex>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -19,6 +20,7 @@
 #include <vector>
 
 #include "mol/basis.hpp"
+#include "mol/gto.hpp"
 #include "mol/gto_backend.hpp"
 #include "mol/gto_types.hpp"
 #include "mol/mole.hpp"
@@ -26,6 +28,7 @@
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
 #include "utils/cast.hpp"
+#include "utils/combinatorics.hpp"
 #include "utils/einsum.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
@@ -163,6 +166,20 @@ struct RkbTermTable {
   std::array<GtoOperator, 7> operators{};
   std::array<RkbContraction, 8> terms{};
   std::size_t kernels = 0, count = 0;
+  std::array<std::uint8_t, 8> mixed{};
+  std::size_t mixed_count = 0;
+
+  constexpr std::span<const std::uint8_t> Active(
+      DiracCoulombLevel level) const& {
+    static constexpr std::array<std::uint8_t, 8> kAll{0, 1, 2, 3, 4, 5, 6, 7};
+    ArrayRequire(level <= DiracCoulombLevel::kSSSS, ArrayErrorCode::kShape);
+    if (level == DiracCoulombLevel::kSSLL) {
+      return {mixed.data(), mixed_count};
+    }
+    return {kAll.data(), level == DiracCoulombLevel::kLLLL ? 1UZ : count};
+  }
+  constexpr std::span<const std::uint8_t> Active(DiracCoulombLevel) const&& =
+      delete;
   static constexpr RkbTermTable Make(DiracOptions options, RkbCoulomb coulomb) {
     RkbTermTable table;
     const bool sf = coulomb == RkbCoulomb::kSpinFree;
@@ -197,6 +214,15 @@ struct RkbTermTable {
         // Raw Breit kernels already contain -1/2; DCB never adds Gaunt again.
         table.terms[table.count++] = {kernel, components[i],
                                       is_gaunt ? -square : square};
+      }
+    }
+    // Defer Breit with SSSS, but include Gaunt in the mixed stage.
+    for (auto i = 0UZ; i < table.count; ++i) {
+      const auto [a, b, c, d] = table.terms[i].components;
+      if (!(a && b && c && d) &&
+          (a == b || !options.with_ssss ||
+           options.interaction != DiracInteraction::kBreit)) {
+        table.mixed[table.mixed_count++] = as<std::uint8_t>(i);
       }
     }
     return table;
@@ -306,6 +332,9 @@ class RkbJKPlan {
   std::size_t TermCount() const {
     return terms_.count;
   }
+  std::span<const std::uint8_t> ActiveTerms(DiracCoulombLevel level) const {
+    return terms_.Active(level);
+  }
   const JKPlan<Scalar>& Kernel(std::size_t index) const {
     ArrayRequire(index < KernelCount(), ArrayErrorCode::kBounds);
     return *kernels_[index];
@@ -368,7 +397,11 @@ class RkbJKWorkspace {
                              {m, m})};
     }
     const bool prepare_pauli = rhs == 1 && PauliEligible(plan, context);
-    for (std::size_t i = 0; i < plan.TermCount(); ++i) {
+    // Reserve all required SS channels before the optional occupied LL
+    // projection.
+    const bool fitted = plan.Kernel(0).Fitted();
+    for (auto slot = 0UZ; slot < plan.TermCount(); ++slot) {
+      const auto i = fitted ? plan.TermCount() - 1 - slot : slot;
       const auto term = plan.Contraction(i);
       // Keep the raw native block visitor; Pauli uses its own derivative
       // workers.
@@ -381,13 +414,17 @@ class RkbJKWorkspace {
               ? JKProjection{as<std::size_t>(
                                  plan.Kernel(term.kernel).Molecule().electrons),
                              true, pairing}
-              : JKProjection{});
+              : JKProjection{},
+          fitted ? &panels_ : nullptr);
       if (DensityCount(term) == 2 && bindings_[i]->fitted_) {
         bindings_[i]->fitted_->SplitChannels();
       }
       external_bytes_ =
           ArraySizeAdd(external_bytes_, bindings_[i]->ExternalPayloadBytes() -
                                             ReusedOptimizerBytes(plan, i));
+    }
+    if (fitted) {
+      panels_.Prepare();
     }
     if (prepare_pauli && !PreparePauli(*context)) {
       for (std::size_t i = 1; i < plan.TermCount(); ++i) {
@@ -438,14 +475,10 @@ class RkbJKWorkspace {
   }
   std::size_t TaskBatches(JKTaskRange range, DiracCoulombLevel level) const;
   std::size_t DirectShellQuartets(DiracCoulombLevel level) const {
-    ArrayRequire(level <= DiracCoulombLevel::kSSSS, ArrayErrorCode::kShape);
     std::size_t result = 0;
-    for (std::size_t i = 0; i < plan_.TermCount(); ++i) {
-      if (ActiveTerm(i, level)) {
-        result = ArraySizeAdd(
-            result,
-            plan_.Kernel(plan_.Contraction(i).kernel).Integrals().Size());
-      }
+    for (auto i : plan_.ActiveTerms(level)) {
+      result = ArraySizeAdd(
+          result, plan_.Kernel(plan_.Contraction(i).kernel).Integrals().Size());
     }
     return result;
   }
@@ -546,12 +579,10 @@ class RkbJKWorkspace {
       report.integral_batches = TaskBatches(range, level);
     }
     bool pair_ready = false;
-    for (std::size_t i = 0; !projected && i < plan_.TermCount(); ++i) {
+    for (auto i : projected ? std::span<const std::uint8_t>{}
+                            : plan_.ActiveTerms(level)) {
       const auto term = plan_.Contraction(i);
       const auto [a, b, c, d] = term.components;
-      if (!ActiveTerm(i, level)) {
-        continue;
-      }
       std::optional<JKTaskRange> selected;
       if (tasks) {
         selected = tasks->Intersect(layout->ranges[i]);
@@ -721,14 +752,6 @@ class RkbJKWorkspace {
            plan_.Coulomb() == RkbCoulomb::kFull;
   }
   TaskLayout Tasks(DiracCoulombLevel level) const;
-  bool ActiveTerm(std::size_t i, DiracCoulombLevel level) const {
-    const auto [a, b, c, d] = plan_.Contraction(i).components;
-    return (level != DiracCoulombLevel::kLLLL || i == 0) &&
-           (level != DiracCoulombLevel::kSSLL ||
-            ((a != 1 || b != 1 || c != 1 || d != 1) &&
-             (a == b || !plan_.Options().with_ssss ||
-              plan_.Options().interaction != DiracInteraction::kBreit)));
-  }
   static bool PauliEligible(const RkbJKPlan& plan, ExecutionContext* context) {
     const auto request = plan.Kernel(0).Integrals().Request();
     return context && !plan.Kernel(0).Fitted() &&
@@ -821,6 +844,7 @@ class RkbJKWorkspace {
   std::pmr::vector<DensityView<Scalar>> density_;
   std::pmr::vector<JKOutput<Scalar>> output_;
   Buffer<Scalar> values_;
+  FittedJK<Scalar, Scalar>::Panels panels_{budget_.GetAllocator()};
   std::array<std::optional<JKWorkspace<Scalar>>, 8> bindings_;
   std::optional<BudgetAllocator<true>> pauli_budget_;
   std::shared_ptr<Pauli> pauli_;
@@ -848,7 +872,8 @@ struct RkbJKWorkspace::Pauli {
                                     PairCount(molecule_.layout.shells.size(),
                                               PairKind::kSymmetric)))
                      : 1,
-                 &resource_) {
+                 &resource_),
+        angular_(molecule_, allocator_) {
     const auto& plan = plan_;
     context.CheckThread();
     ArrayRequire(
@@ -861,8 +886,7 @@ struct RkbJKWorkspace::Pauli {
              plan.Kernel(0).Integrals().Request().backend == GtoBackend::kMd),
         ArrayErrorCode::kLayout);
     values_ = GtoAllocate<C>(
-        allocator_, ArraySizeAdd(ArrayMultiply(2, square_), square_ / 2));
-    GtoMolecularSpinorTransformInto(molecule_, Angular(), allocator_);
+        allocator_, ArraySizeAdd(ArrayMultiply(2, square_), square_ / 4));
     const auto ns = molecule_.layout.shells.size();
     pairs_ = GtoAllocate<std::array<std::size_t, 2>>(
         allocator_, PairCount(ns, PairKind::kSymmetric));
@@ -1116,7 +1140,8 @@ struct RkbJKWorkspace::Pauli {
                    DiracCoulombLevel level, std::optional<JKTaskRange> subset) {
     const Timer<> timer;
     const BlasThreadScope threads(1);
-    const auto u = Angular(), temp = Temporary(), d = Matrix(0);
+    using Product = GtoSpinorTransform::Product;
+    const auto temp = Temporary(), d = Matrix(0);
     // LLLL is already accumulated; its parent output lanes are free to pack
     // arbitrary signed strides and conjugation before the basis change.
     const NDArray<C, 2> native(parent_.values_.Span().first(square_),
@@ -1124,8 +1149,9 @@ struct RkbJKWorkspace::Pauli {
     CopyInto(input, native);
     for (std::size_t a = 0; a < 2; ++a) {
       for (std::size_t b = 0; b < 2; ++b) {
-        MatmulInto(u, SpinorBlock(native, a, b), temp);
-        MatmulInto(temp, u.Adjoint(), SpinorBlock(d, a, b));
+        angular_.ApplyInto(SpinorBlock(native, a, b).AsConst(), temp);
+        angular_.ApplyInto<Product::kRightAdjoint>(temp.AsConst(),
+                                                   SpinorBlock(d, a, b));
       }
     }
     JKReport report;
@@ -1196,9 +1222,10 @@ struct RkbJKWorkspace::Pauli {
           if (out == 0 ? a != b : a == 0 && b == 0) {
             continue;
           }
-          MatmulInto(u.Adjoint(), SpinorBlock(sum, a, b), temp);
-          MatmulInto(temp, u, SpinorBlock(parent_.Result(0, out != 0), a, b),
-                     {}, C{1}, C{1});
+          angular_.ApplyInto<Product::kLeftAdjoint>(
+              SpinorBlock(sum, a, b).AsConst(), temp);
+          angular_.ApplyInto<Product::kRight, GtoWrite::kAccumulate>(
+              temp.AsConst(), SpinorBlock(parent_.Result(0, out != 0), a, b));
         }
       }
     }
@@ -1295,12 +1322,8 @@ struct RkbJKWorkspace::Pauli {
     }
     RunBlock<ssss>(worker, shells, first, shape, task, with_j, with_k);
   }
-  NDArray<C, 2> Angular() {
-    return {values_.Span().subspan(2 * square_, square_ / 4), {2 * n_, 2 * n_}};
-  }
   NDArray<C, 2> Temporary() {
-    return {values_.Span().subspan(2 * square_ + square_ / 4, square_ / 4),
-            {2 * n_, 2 * n_}};
+    return {values_.Span().subspan(2 * square_, square_ / 4), {2 * n_, 2 * n_}};
   }
   NDArray<C, 2> Matrix(std::size_t index) {
     return {values_.Span().subspan(index * square_, square_), {full_, full_}};
@@ -1707,6 +1730,7 @@ struct RkbJKWorkspace::Pauli {
   PmrResource resource_;
   std::array<std::optional<GtoPlan>, 2> real_;
   std::pmr::vector<Worker> workers_;
+  GtoSpinorTransform angular_;
   Buffer<C> values_;
   Buffer<std::array<std::size_t, 2>> pairs_;
   Buffer<double> cached_;
@@ -1757,13 +1781,9 @@ inline JKReport RkbJKWorkspace::ComputePauli(NDArray<const Scalar, 2> density,
 }
 inline RkbJKWorkspace::TaskLayout RkbJKWorkspace::Tasks(
     DiracCoulombLevel level) const {
-  ArrayRequire(level <= DiracCoulombLevel::kSSSS, ArrayErrorCode::kShape);
   const bool direct = plan_.Kernel(0).Algorithm() == JKAlgorithm::kDirect;
   TaskLayout result;
-  for (std::size_t i = 0; i < plan_.TermCount(); ++i) {
-    if (!ActiveTerm(i, level)) {
-      continue;
-    }
+  for (auto i : plan_.ActiveTerms(level)) {
     if (i && JointFitted()) {
       result.ranges[i] = result.ranges[0];
       continue;
@@ -1796,7 +1816,7 @@ inline std::size_t RkbJKWorkspace::TaskBatches(JKTaskRange range,
     return 0;
   }
   std::size_t result = 0;
-  for (std::size_t i = 0; i < plan_.TermCount(); ++i) {
+  for (auto i : plan_.ActiveTerms(level)) {
     if (i == 2) {
       continue;
     }
@@ -1833,7 +1853,7 @@ inline JKReport GetJKInto(
   return workspace.Compute(densities, outputs, with_j, with_k, write, level);
 }
 
-enum class SpinorMOIntegralLayout {
+enum class SpinorMOIntegralLayout : std::uint8_t {
   kGeneral,
   kRowMajor,
   kCanonicalPairs,
@@ -1858,7 +1878,7 @@ struct SpinorMOPair {
   std::size_t p, q, address;
 };
 
-enum class SpinorMOPairComponent { kAll, kCoulomb, kMagnetic };
+enum class SpinorMOPairComponent : std::uint8_t { kAll, kCoulomb, kMagnetic };
 
 template <class T>
 struct SpinorMOPairBlockOf {
@@ -1871,7 +1891,7 @@ using SpinorMOPairBlock = SpinorMOPairBlockOf<std::complex<double>>;
 
 // Optional ordered tables shared by the rectangles of each component.
 struct SpinorMODensityPanels {
-  std::span<const SpinorMOPair> bra{}, ket{};
+  std::span<const SpinorMOPair> bra, ket;
 };
 struct SpinorMODensityPanelSet {
   SpinorMODensityPanels coulomb, magnetic;
@@ -2346,15 +2366,15 @@ class SpinorMOIntegralWorkspace {
   }
 
  private:
-  template <std::size_t Rank>
+  template <std::size_t rank>
   std::pair<double, JKReport> FrozenCoreAndIntegrals(
       const DensityView<Scalar>& core, NDArray<const Scalar, 2> hcore,
       NDArray<const Scalar, 2> coefficients, NDArray<Scalar, 2> hactive,
-      NDArray<Scalar, Rank> integrals, double nuclear_energy,
+      NDArray<Scalar, rank> integrals, double nuclear_energy,
       std::size_t first_row = 0, std::span<const PairBlock> blocks = {},
       JKTaskRange tasks = {0, kMaxAllocation}) {
     CheckFrozenCore(core, hcore, coefficients, hactive, nuclear_energy);
-    if constexpr (Rank == 2) {
+    if constexpr (rank == 2) {
       if (blocks.empty()) {
         CheckIntegralOutput(coefficients, integrals, first_row);
       } else {
@@ -2368,7 +2388,7 @@ class SpinorMOIntegralWorkspace {
     }
     ArrayCheckOutput(integrals, core.matrix, hcore, hactive);
     ArrayCheckOutput(hactive, integrals);
-    if constexpr (Rank == 4) {
+    if constexpr (rank == 4) {
       if (Kernel(plan_, 0).Algorithm() == JKAlgorithm::kInCore) {
         const auto energy =
             FrozenCoreInto(core, hcore, coefficients, hactive, nuclear_energy);
@@ -2729,14 +2749,14 @@ class SpinorMOIntegralWorkspace {
     }
   }
 
-  template <std::size_t Rank, class Accumulate = std::nullptr_t>
-  JKReport StreamInto(NDArray<Scalar, Rank> output, std::size_t first_row = 0,
+  template <std::size_t rank, class Accumulate = std::nullptr_t>
+  JKReport StreamInto(NDArray<Scalar, rank> output, std::size_t first_row = 0,
                       std::span<const PairBlock> blocks = {},
                       Accumulate&& accumulate = nullptr,
                       JKTaskRange tasks = {0, kMaxAllocation},
                       const EinsumExecutionPolicy* contractions = nullptr) {
     const Timer<> timer;
-    constexpr bool canonical = Rank == 2;
+    constexpr bool canonical = rank == 2;
     const bool density =
         canonical && output_layout_ == SpinorMOIntegralLayout::kDensityPairs;
     const bool antisymmetric =

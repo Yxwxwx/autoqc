@@ -16,7 +16,9 @@
 #include "utils/lapack.hpp"
 #include "utils/msg.hpp"
 #include "utils/ndarray.hpp"
+#include "utils/orthogonalization.hpp"
 #include "utils/solver.hpp"
+#include "utils/threading.hpp"
 
 namespace autoqc {
 
@@ -57,13 +59,18 @@ using ICMetricExtendedScalar =
     std::conditional_t<std::is_same_v<T, double>, long double,
                        std::complex<long double>>;
 
+// At most one private column per 16 rows in the small-block kernel.
+constexpr std::size_t ICMetricLanes(std::size_t rows) {
+  return std::max(1UZ, rows / 16);
+}
+
 // Small blocks use extended accumulation to preserve orthonormality near the
 // metric cutoff. Large blocks use BLAS, as in the refinement tolerance.
 template <LapackScalar T>
 void ICMetricExtendedCongruenceInto(NDArray<const T, 2> x,
                                     NDArray<const T, 2> op,
                                     NDArray<const T, 2> y, NDArray<T, 2> out,
-                                    Allocator allocator) {
+                                    Allocator allocator, int threads = 1) {
   using Ext = ICMetricExtendedScalar<T>;
   const auto m = x.shape()[0], rx = x.shape()[1];
   const auto n = y.shape()[0], ry = y.shape()[1];
@@ -80,33 +87,48 @@ void ICMetricExtendedCongruenceInto(NDArray<const T, 2> x,
     MatmulInto(x.Adjoint(), oy.AsConst(), out);
     return;
   }
-  auto oy_col = AllocateSolverBuffer<Ext>(allocator, m);
-  for (std::size_t j = 0; j < ry; ++j) {
-    for (std::size_t a = 0; a < m; ++a) {
-      Ext acc{};
-      for (std::size_t b = 0; b < n; ++b) {
-        acc += Ext(op.At({a, b})) * Ext(y.At({b, j}));
-      }
-      oy_col.Data()[a] = acc;
-    }
-    for (std::size_t i = 0; i < rx; ++i) {
-      Ext total{};
+  ArrayCheckOutput(out, x, op, y);
+  const auto lanes =
+      std::min({ICMetricLanes(m), ry, as<std::size_t>(std::max(threads, 1))});
+  auto work = AllocateSolverBuffer<Ext>(allocator, ArrayMultiply(m, lanes));
+  // Validated shapes bound each stride product, including reversed views.
+  const auto get = [](const auto& v, std::size_t i, std::size_t j) {
+    return Ext(v.Read(as<std::ptrdiff_t>(i) * v.strides()[0] +
+                      as<std::ptrdiff_t>(j) * v.strides()[1]));
+  };
+  ForEachWorker(as<int>(lanes), [&](int id, int workers) {
+    const auto col = work.Span().subspan(as<std::size_t>(id) * m, m);
+    const auto width = ry / as<std::size_t>(workers),
+               extra = ry % as<std::size_t>(workers);
+    const auto w = as<std::size_t>(id), start = w * width + std::min(w, extra);
+    const auto end = start + width + (w < extra);
+    for (auto j = start; j < end; ++j) {
       for (std::size_t a = 0; a < m; ++a) {
-        const Ext xa(x.At({a, i}));
+        Ext acc{};
+        for (std::size_t b = 0; b < n; ++b) {
+          acc += get(op, a, b) * get(y, b, j);
+        }
+        col[a] = acc;
+      }
+      for (std::size_t i = 0; i < rx; ++i) {
+        Ext total{};
+        for (std::size_t a = 0; a < m; ++a) {
+          const auto xa = get(x, a, i);
+          if constexpr (std::is_same_v<T, double>) {
+            total += xa * col[a];
+          } else {
+            total += std::conj(xa) * col[a];
+          }
+        }
         if constexpr (std::is_same_v<T, double>) {
-          total += xa * oy_col.Data()[a];
+          out.At({i, j}) = as<double>(total);
         } else {
-          total += std::conj(xa) * oy_col.Data()[a];
+          out.At({i, j}) = std::complex<double>(as<double>(total.real()),
+                                                as<double>(total.imag()));
         }
       }
-      if constexpr (std::is_same_v<T, double>) {
-        out.At({i, j}) = as<double>(total);
-      } else {
-        out.At({i, j}) = std::complex<double>(as<double>(total.real()),
-                                              as<double>(total.imag()));
-      }
     }
-  }
+  });
 }
 
 template <LapackScalar T>
@@ -131,10 +153,29 @@ class ICMetricSpace {
  public:
   ICMetricSpace() = default;
 
+  // Full retained rank, including a projected metric and an optional trial.
+  // The borrowed input and any caller-owned class matrices are separate.
+  static constexpr std::size_t PeakBytes(std::size_t n, bool refine = true) {
+    const auto square = ArrayMultiply(n, n);
+    const auto gram_work =
+        refine ? WhiteningWorkspace<T>(n, false) : LapackWorkspaceSize{};
+    const auto arrays = ArraySizeAdd(ArrayMultiply(refine ? 5UZ : 4UZ, square),
+                                     gram_work.scalar);
+    const auto data = ArraySizeAdd(
+        ArrayMultiply(arrays, sizeof(T)),
+        ArrayMultiply(ArraySizeAdd(n, gram_work.real), sizeof(double)));
+    const auto column = n > 256
+                            ? ArrayMultiply(square, sizeof(T))
+                            : ArrayMultiply(ArrayMultiply(n, ICMetricLanes(n)),
+                                            sizeof(ICMetricExtendedScalar<T>));
+    return ArraySizeAdd(data, column);
+  }
+
   static ICMetricSpace Build(NDArray<const T, 2> metric_raw,
                              Allocator result_allocator,
                              Allocator scratch_allocator,
-                             const ICMetricOptions& options = {}) {
+                             const ICMetricOptions& options = {},
+                             int threads = 1) {
     options.Validate();
     const auto n = metric_raw.shape()[0];
     ArrayRequire(metric_raw.shape()[1] == n, ArrayErrorCode::kShape);
@@ -145,18 +186,9 @@ class ICMetricSpace {
       return out;
     }
 
-    double max_abs = 0.;
-    double herm_defect = 0.;
-    for (std::size_t i = 0; i < n; ++i) {
-      for (std::size_t j = 0; j < n; ++j) {
-        const T a = metric_raw.At({i, j});
-        const T b = metric_raw.At({j, i});
-        ArrayRequire(SolverFinite(a) && SolverFinite(b),
-                     ArrayErrorCode::kNumeric);
-        max_abs = std::max(max_abs, std::abs(a));
-        herm_defect = std::max(herm_defect, std::abs(a - ArrayConjugate(b)));
-      }
-    }
+    const auto [max_abs, herm_defect, finite] =
+        CheckSolverHermitian(metric_raw);
+    ArrayRequire(finite, ArrayErrorCode::kNumeric);
     out.diagnostics_.raw_hermitian_defect = herm_defect;
     if (!(herm_defect <= options.hermitian_tolerance * std::max(1., max_abs))) {
       msg::println<0>(
@@ -166,31 +198,15 @@ class ICMetricSpace {
       ArrayRequire(false, ArrayErrorCode::kNumeric);
     }
 
-    const auto nn = ArrayMultiply(n, n);
-    auto sym_buf = AllocateSolverBuffer<T>(scratch_allocator, nn);
-    const NDArray<T, 2> sym(sym_buf.Span(), {n, n});
-    for (std::size_t i = 0; i < n; ++i) {
-      for (std::size_t j = 0; j < n; ++j) {
-        sym.At({i, j}) = T{0.5} * (metric_raw.At({i, j}) +
-                                   ArrayConjugate(metric_raw.At({j, i})));
-      }
-    }
-
-    out.eigenvalues_ = AllocateSolverBuffer<double>(result_allocator, n);
-    out.eigenvectors_ = AllocateSolverBuffer<T>(result_allocator, nn);
-    const NDArray<double, 1> evals(out.eigenvalues_.Span(), {n});
-    const NDArray<T, 2> evecs(out.eigenvectors_.Span(), {n, n});
-
-    {
-      const auto ws_size = EighWorkspace<T>(n);
-      auto ws_s = AllocateSolverBuffer<T>(scratch_allocator, ws_size.scalar);
-      auto ws_r = AllocateSolverBuffer<double>(scratch_allocator, ws_size.real);
-      auto ws_i = AllocateSolverBuffer<int>(scratch_allocator, ws_size.integer);
-      const int info =
-          EighInto(sym.AsConst(), evals, evecs,
-                   LapackWorkspace<T>{ws_s.Span(), ws_r.Span(), ws_i.Span()});
-      ArrayRequire(info == 0, ArrayErrorCode::kBackend);
-    }
+    // At large n the divide-and-conquer work fits beneath the later
+    // full-rank refinement peak, even when refinement is disabled.
+    auto [values, vectors] = HermitianPartEigenpairs(
+        metric_raw, result_allocator, scratch_allocator,
+        n >= 512 ? EighDriver::kDivideConquer : EighDriver::kQr);
+    out.eigenvalues_ = std::move(values);
+    out.eigenvectors_ = std::move(vectors);
+    const NDArray<const double, 1> evals(out.eigenvalues_.Span(), {n});
+    const NDArray<const T, 2> evecs(out.eigenvectors_.Span(), {n, n});
 
     out.diagnostics_.min_eigenvalue = evals.At({0});
     out.diagnostics_.max_eigenvalue = evals.At({n - 1});
@@ -232,11 +248,26 @@ class ICMetricSpace {
       }
     }
 
+    // Only the extended-precision refinement needs a full projected metric.
+    Buffer<T> sym_buf;
+    auto sym = metric_raw;
+    if (herm_defect != 0 || !metric_raw.IsContiguous() ||
+        metric_raw.IsConjugated()) {
+      sym_buf = AllocateSolverBuffer<T>(scratch_allocator, ArrayMultiply(n, n));
+      for (auto i = 0UZ; i < n; ++i) {
+        for (auto j = 0UZ; j < n; ++j) {
+          sym_buf.Data()[i * n + j] =
+              T{.5} *
+              (metric_raw.At({i, j}) + ArrayConjugate(metric_raw.At({j, i})));
+        }
+      }
+      sym = NDArray<const T, 2>(sym_buf.Span(), {n, n});
+    }
     auto gram_buf =
         AllocateSolverBuffer<T>(scratch_allocator, ArrayMultiply(k, k));
     const NDArray<T, 2> gram(gram_buf.Span(), {k, k});
-    ICMetricExtendedCongruenceInto(x.AsConst(), sym.AsConst(), x.AsConst(),
-                                   gram, scratch_allocator);
+    ICMetricExtendedCongruenceInto(x.AsConst(), sym, x.AsConst(), gram,
+                                   scratch_allocator, threads);
     double defect = ICMetricIdentityDefect(gram.AsConst());
     out.diagnostics_.gram_error_before_refinement = defect;
 
@@ -248,53 +279,39 @@ class ICMetricSpace {
                            std::max(evals.At({first_kept}), 1e-15))
             : 1e-13;
     if (options.refine_gram && defect > refine_target) {
-      const auto kk = ArrayMultiply(k, k);
-      auto g_evals_buf = AllocateSolverBuffer<double>(scratch_allocator, k);
-      auto g_evecs_buf = AllocateSolverBuffer<T>(scratch_allocator, kk);
-      auto corr_buf = AllocateSolverBuffer<T>(scratch_allocator, kk);
-      auto scaled_buf = AllocateSolverBuffer<T>(scratch_allocator, kk);
-      auto x_next_buf =
+      const auto size = WhiteningWorkspace<T>(k, false);
+      auto work = AllocateSolverBuffer<T>(scratch_allocator, size.scalar);
+      auto real = AllocateSolverBuffer<double>(scratch_allocator, size.real);
+      const LapackWorkspace<T> ws{work.Span(), real.Span(), {}};
+      auto trial =
           AllocateSolverBuffer<T>(scratch_allocator, ArrayMultiply(n, k));
-      const auto g_ws = EighWorkspace<T>(k);
-      auto g_ws_s = AllocateSolverBuffer<T>(scratch_allocator, g_ws.scalar);
-      auto g_ws_r = AllocateSolverBuffer<double>(scratch_allocator, g_ws.real);
-      auto g_ws_i = AllocateSolverBuffer<int>(scratch_allocator, g_ws.integer);
-
-      const NDArray<double, 1> g_evals(g_evals_buf.Span(), {k});
-      const NDArray<T, 2> g_evecs(g_evecs_buf.Span(), {k, k});
-      const NDArray<T, 2> corr(corr_buf.Span(), {k, k});
-      const NDArray<T, 2> scaled(scaled_buf.Span(), {k, k});
-      const NDArray<T, 2> x_next(x_next_buf.Span(), {n, k});
-
+      const NDArray<T, 2> x_next(trial.Span(), {n, k});
+      // The input to symmetric whitening is dead before forming the trial.
+      const NDArray<T, 2> projected(trial.Span().first(ArrayMultiply(k, k)),
+                                    {k, k});
       for (std::size_t step = 0; step < 3 && defect > refine_target; ++step) {
         for (std::size_t i = 0; i < k; ++i) {
           for (std::size_t j = 0; j < k; ++j) {
-            corr.At({i, j}) =
-                T{0.5} * (gram.At({i, j}) + ArrayConjugate(gram.At({j, i})));
+            projected.At({i, j}) =
+                T{.5} * (gram.At({i, j}) + ArrayConjugate(gram.At({j, i})));
           }
         }
-        const int g_info = EighInto(
-            corr.AsConst(), g_evals, g_evecs,
-            LapackWorkspace<T>{g_ws_s.Span(), g_ws_r.Span(), g_ws_i.Span()});
-        if (g_info != 0 || !(g_evals.At({0}) > 0.5)) {
+        NDArray<T, 2> corr;
+        const auto report = ArrayWhitenPacked(projected.AsConst(), k, ws,
+                                              {.method = Whitening::kSymmetric,
+                                               .absolute_cutoff = .5,
+                                               .relative_cutoff = 0},
+                                              corr);
+        if (report.status != SolverStatus::kConverged) {
           msg::println<0>(stderr,
                           "ICMetric failure: Gram refinement Eigh info={} "
                           "min_g={:.3e} (n={}, k={})",
-                          g_info, g_evals.At({0}), n, k);
+                          report.backend_info, report.smallest, n, k);
           ArrayRequire(false, ArrayErrorCode::kNumeric);
         }
-        // C = V * diag(g^{-1/2}) * V^H preserves canonical eigenvector order.
-        for (std::size_t j = 0; j < k; ++j) {
-          const double inv_s = 1. / std::sqrt(g_evals.At({j}));
-          for (std::size_t i = 0; i < k; ++i) {
-            scaled.At({i, j}) = T(inv_s) * g_evecs.At({i, j});
-          }
-        }
-        MatmulInto(scaled.AsConst(), g_evecs.Adjoint(), corr);
         MatmulInto(x.AsConst(), corr.AsConst(), x_next);
-        ICMetricExtendedCongruenceInto(x_next.AsConst(), sym.AsConst(),
-                                       x_next.AsConst(), gram,
-                                       scratch_allocator);
+        ICMetricExtendedCongruenceInto(x_next.AsConst(), sym, x_next.AsConst(),
+                                       gram, scratch_allocator, threads);
         const double next_defect = ICMetricIdentityDefect(gram.AsConst());
         if (next_defect >= defect) {
           break;

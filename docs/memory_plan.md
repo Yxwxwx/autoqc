@@ -1,9 +1,37 @@
 # 顺序 phase 的模块工作区
 
+## 跨方法预检
+
+`MemoryFootprint{resident, peak}` 用字节表示阶段结束后保留的结果和阶段内的峰值。
+`a.Then(b)` 假定 a 的临时区已经释放，结果仍在使用。合并峰值取
+`max(a.peak, a.resident + b.peak)`，加法检查溢出。编译期可以检查已知部分。
+
+```cpp
+constexpr auto plan = spec.Prepare();
+constexpr auto fit = autoqc::DFPlan<spec.NumShells()>(
+    spec, "cc-pvtz-jkfit", autoqc::DFSpace::kDirac);
+constexpr auto minimum = autoqc::MemoryFootprint{plan.ResidentBytes(), plan.PeakBytes()}
+                             .Then(fit.Memory(1));
+static_assert(minimum.peak <= spec.MaxMemoryBytes());
+```
+
+这里假设保留一个辅助方向，只能提前排除肯定超限的输入。已知活性空间时可继续接上
+`SCFResult::MinimumMemory`、`MCSCFMacroPlan::Memory` 和 `NEVPT2MemoryPlan::MinimumMemory`。
+[四分量算例](../unit_test/icmr/nevpt2_test.cpp) 中的 `PreparedDiracGroundState` 展示了完整组合。
+准备期按实际秩、AVAS 结果、对称性分块和并行布局重新检查。用 `Require(available)` 时，
+已从余额扣除的结果不再重复计费。第三方库内部工作区和进程 RSS 单独统计。
+
+## 工作区复用
+
 `memory_plan.hpp` 增量复用 `TensorMemoryPlan<std::byte, slots>` 的对齐、容量和绑定
 检查。`ModuleMemoryPlan<slots>::Prepare` 接收固定数量的 slot 描述；各 slot 的数量、
 对齐和 phase 可以是 constexpr 或运行期尺寸。计划值拥有全部元数据，准备后不可赋值，
 资源描述符不移动、不复制。不需要 PMR 默认资源，也不在执行时增长。
+
+编译期计划确定元素数、偏移和可复用的生存期。用 `Bytes()` 申请整块存储后，
+不要再累加绑定到该块的子视图。调用方保留的输入输出、独立分配的索引和外部
+库保留额仍需单独计算。准备时用实际保留秩、每个节点上的进程数和当前可用
+预算复查。通过容量检查不能保证操作系统或第三方库后续分配成功。
 
 每个 slot 声明 `double`、`complex<double>`、`int` 或 `byte` 类型、元素数、对齐、
 用途和半开存活区间 `[first_phase, last_phase)`。slot id 是请求数组下标。worker

@@ -35,7 +35,7 @@ struct EigenSolverOptions {
   double hermitian_relative = 512 * std::numeric_limits<double>::epsilon();
   // Adjacent Ritz values within this absolute gap form one restart cluster.
   std::optional<double> restart_cluster_gap;
-  void Validate(std::size_t n) const {
+  constexpr void Validate(std::size_t n) const {
     tolerance.Validate();
     orthogonalization.Validate();
     (void)SolverThreads(execution);
@@ -85,10 +85,12 @@ concept EigenBatchedNorms = requires(
 };
 
 template <class Space>
-auto EigenWorkspace(const Space& space, const EigenSolverOptions& options = {},
-                    std::size_t limit = kMaxAllocation, bool optimal = true,
-                    std::size_t image_vectors = std::dynamic_extent,
-                    std::size_t trial_vectors = std::dynamic_extent) {
+constexpr auto EigenWorkspace(const Space& space,
+                              const EigenSolverOptions& options = {},
+                              std::size_t limit = kMaxAllocation,
+                              bool optimal = true,
+                              std::size_t image_vectors = std::dynamic_extent,
+                              std::size_t trial_vectors = std::dynamic_extent) {
   options.Validate(space.Dimension());
   const auto m = std::min(space.Dimension(), options.max_subspace);
   const auto keep = std::min(m, options.restart_keep);

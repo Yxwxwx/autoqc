@@ -6,15 +6,16 @@
 #include <atomic>
 #include <complex>
 #include <cstddef>
-#include <memory_resource>
 #include <new>
 #include <optional>
 #include <span>
 #include <vector>
 
 #include "mol/gto.hpp"
+#include "mol/gto_backend.hpp"
 #include "mol/mole.hpp"
 #include "scf/atomic_radial.hpp"
+#include "scf/jk.hpp"
 #include "scf/rkb.hpp"
 #include "utils/allocator.hpp"
 #include "utils/cast.hpp"
@@ -341,8 +342,8 @@ class AtomicRkbFock {
             channel.integral[0] = Integral(as<int>(a), as<int>(b),
                                            term.components, false, physical);
           }
-          channel.integral[1] =
-              Integral(as<int>(a), as<int>(b), term.components, true, physical);
+          channel.integral[1] = Integral::Exchange(as<int>(a), as<int>(b),
+                                                   term.components, physical);
         }
       }
     }

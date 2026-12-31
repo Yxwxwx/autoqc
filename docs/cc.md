@@ -352,6 +352,12 @@ MPI OO 仍待支持。
 单 rank 在容量允许时复用本地求解和振幅存储。结果通过 GA 视图提供本地
 振幅 tile，持有 Mole 资源，须在 context 关闭前释放。
 
+实数 RCCSD 选定必须使用的分解图后，`CCSDFieldLayout` 按 Wick 生成的输入表
+筛选 MO 积分。当前图读取 16 种占据与虚轨道组合中的 6 种。给定 tile 宽度、
+轨道数和分工，`LocalBytes<T>(ranks, process)` 可在编译期统计本地字段及其
+描述符。振幅、DIIS 和收缩缓存另计。重启、轨道响应及保留通用回退的路径
+仍准备完整的积分字段。
+
 启用 HDF5 时，`RCCSD(ref).Run(context, scratch)` 使用属于该 context 的
 `RankLocal` 会话。规划优先驻留 AO→MO 半变换行，预算仍不足时才按 rank
 写出超额行，变换后删除。迭代字段和振幅仍需驻留。

@@ -2,23 +2,129 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <complex>
+#include <concepts>
 #include <cstddef>
+#include <cstdint>
+#include <span>
 #include <utility>
 
 #include <gtest/gtest.h>
 
 #include "ao2mo/factors.hpp"
+#include "ao2mo/fitting.hpp"
+#include "ao2mo/plan.hpp"
+#include "mol/basis.hpp"
+#include "mol/cholesky.hpp"
 #include "mol/df.hpp"
-#include "mol/md_df.hpp"
+#include "mol/gto.hpp"
+#include "mol/gto_backend.hpp"
+#include "mol/gto_types.hpp"
+#include "mol/mole.hpp"
+#include "scf/atomic_radial.hpp"
+#include "scf/guess.hpp"
 #include "scf/jk.hpp"
 #include "scf/rhf.hpp"
 #include "scf/rkb.hpp"
+#include "utils/allocator.hpp"
+#include "utils/blas.hpp"
 #include "utils/cast.hpp"
+#include "utils/ndarray.hpp"
 #include "utils/orthogonalization.hpp"
+#include "utils/parallel.hpp"
+#include "utils/threading.hpp"
 
 namespace autoqc {
+
+TEST(DF, SpinorAngularProducts) {
+  using C = std::complex<double>;
+  for (auto l = 0; l <= 24; ++l) {
+    for (auto kappa : {0, l, -l - 1}) {
+      std::array<SpinorAngularEntry, 4UZ * 98> entries{};
+      std::array<std::size_t, 4UZ * 98> columns{};
+      auto count = 0UZ;
+      ComputeAngularSpinor(l, kappa, [&](auto i, auto j, C z) {
+        columns.at(count) = j;
+        entries.at(count++) = {as<std::uint8_t>(i), z};
+      });
+      auto next = 0UZ;
+      ForEachAngularSpinor(l, kappa, [&](auto i, auto j, C z) {
+        ASSERT_LT(next, count);
+        EXPECT_EQ(entries[next].row, i);
+        EXPECT_EQ(columns[next], j);
+        EXPECT_EQ(entries[next++].value, z);
+      });
+      ASSERT_EQ(next, count);
+    }
+  }
+  using Integral = AtomicRadialIntegral;
+  using enum Integral::Operator;
+  const Integral::Primitive p{.75, .93}, q{1.25, 1.11};
+  const Integral::Quartet quartet(p, q, p, q, 2 * Integral::kAngularLimit);
+  for (auto op : {kCoulomb, kSpinFree, kGaunt, kBreit}) {
+    for (auto a : {0UZ, 1UZ}) {
+      for (auto c : {0UZ, 1UZ}) {
+        const bool m = op >= kGaunt;
+        const std::array roles{a, a ^ m, c, c ^ m};
+        for (auto i = 0; i < Integral::kSectors; ++i) {
+          for (auto j = 0; j < Integral::kSectors; ++j) {
+            const auto expected = Integral(i, j, roles, true, op)(quartet);
+            EXPECT_EQ(Integral::Exchange(i, j, roles, op)(quartet), expected);
+          }
+        }
+      }
+    }
+  }
+  using Product = GtoSpinorTransform::Product;
+  constexpr auto spec = Mole::Create().Atom("O", 0, 0, 0).Basis("cc-pvtz");
+  constexpr auto n = spec.NumAOs(AoRepresentation::kSpinor);
+  constexpr auto bytes = GtoSpinorTransform::StorageBytes(n);
+  static_assert(bytes < sizeof(C) * n * n);
+  const auto mol = spec.Build();
+  const auto alloc = mol.GetAllocator();
+  static_assert(GtoOddTriple(1, 2, 2) && !GtoOddTriple(2, 1, 3));
+  BudgetAllocator small(alloc, bytes - 1), fit(alloc, bytes);
+  EXPECT_THROW((void)GtoSpinorTransform(mol.View(), small.GetAllocator()),
+               ArrayError);
+  const GtoSpinorTransform map(mol.View(), fit.GetAllocator());
+  std::array<C, n * n> dense{}, v{}, out{}, expected{};
+  const NDArray<C, 2> u(dense, {n, n}), y(out, {n, n}), ref(expected, {n, n});
+  GtoMolecularSpinorTransformInto(mol.View(), u, alloc);
+  for (auto i = 0UZ; i < v.size(); ++i) {
+    v[i] = {std::sin(as<double>(i) + 1.), std::cos(2. * as<double>(i))};
+  }
+  const auto x = NDArray<const C, 2>(v, {n, n}).Adjoint();
+  const auto check = [&]<Product op>(auto a, auto b) {
+    auto work = GtoAllocate<C>(alloc, MatmulWorkspace(a, b, ref));
+    MatmulInto(a, b, ref, work.Span());
+    map.ApplyInto<op>(x, y);
+    for (auto i = 0UZ; i < v.size(); ++i) {
+      EXPECT_LT(std::abs(out[i] - expected[i]), 2.e-14);
+    }
+  };
+  check.template operator()<Product::kLeft>(u.AsConst(), x);
+  const GtoSpinorTransform inter(mol.View(), alloc,
+                                 GtoSpinorTransform::Order::kInterleaved);
+  inter.ApplyInto(x, y);
+  for (auto i = 0UZ; i < n; ++i) {
+    for (auto j = 0UZ; j < n; ++j) {
+      EXPECT_LT(std::abs(y.At({i, j}) - ref.At({i / 2 + i % 2 * (n / 2), j})),
+                2.e-14);
+    }
+  }
+  check.template operator()<Product::kLeftAdjoint>(u.Adjoint(), x);
+  check.template operator()<Product::kRight>(x, u.AsConst());
+  check.template operator()<Product::kRightAdjoint>(x, u.Adjoint());
+  map.ApplyInto<Product::kRightAdjoint, GtoWrite::kAccumulate>(x, y);
+  for (auto i = 0UZ; i < v.size(); ++i) {
+    EXPECT_LT(std::abs(out[i] - 2. * expected[i]), 4.e-14);
+  }
+  EXPECT_THROW(map.ApplyInto(y.AsConst(), y), ArrayError);
+  EXPECT_THROW(map.ApplyInto(x.SliceAxis(1, NDArraySlice::Range(0, 1)), y),
+               ArrayError);
+}
 
 TEST(DF, UncoupledJKMatchesSpinorFactors) {
   using C = std::complex<double>;
@@ -29,7 +135,77 @@ TEST(DF, UncoupledJKMatchesSpinorFactors) {
                             .Basis("cc-pvdz")
                             .MaxMemory(128);
   constexpr auto n = spec.NumAOs(AoRepresentation::kSpinor);
+  constexpr auto plan = [&] {
+    const char name[] = "cc-pvdz-rifit";
+    return DFPlan<spec.NumShells()>(spec, name, DFSpace::kRkb);
+  }();
+  constexpr auto aux = plan.AuxiliaryCount();
+  static_assert(plan.MetricBytes(false) == aux * aux * sizeof(double));
+  static_assert(plan.MetricBytes() ==
+                (2 * aux * aux + 4 * aux - 1) * sizeof(double));
+  static_assert(plan.SpinorScratch() > 0);
+  constexpr EinsumExecutionPolicy policy{
+      4,
+      EinsumThreading::kAuto,
+      {.local_thread_override = true,
+       .concurrent_calls = BlasSupport::kSupported}};
+  constexpr auto rows =
+      plan.Panel<C>(0, 1, aux, kMaxAllocation, policy, 12, 17, 19);
+  constexpr auto left = plan.Panel<double>(0, 2, aux, kMaxAllocation, policy);
+  constexpr auto right = plan.Panel<double>(1, 2, aux, kMaxAllocation, policy);
+  static_assert(left.begin == 0 && left.end == right.begin &&
+                right.end == spec.NumShells());
+  static_assert(rows.columns == 2 * std::max(left.columns, right.columns));
+  constexpr auto lane = rows.lane_elements * sizeof(C);
+  constexpr auto extra = 12 * sizeof(C) + 17 * sizeof(double) + 19;
+  constexpr auto workers = as<std::size_t>(rows.team.outer_workers);
+  static_assert(rows.Bytes() == workers * lane + (workers - 1) * extra);
+  static_assert(rows.panels.offsets[1] == workers * rows.lane_elements);
+  static_assert(
+      plan.Panel<C>(0, 1, aux, rows.Bytes(), policy, 12, 17, 19).Bytes() ==
+      rows.Bytes());
+  static_assert(plan.Panel<C>(0, 1, aux, 2 * aux * sizeof(C)).columns == 1);
+  static_assert(plan.Panel<C>(1023, 1024, aux, 0).Bytes() == 0);
+  EXPECT_THROW((void)plan.Panel<C>(0, 1, aux, 2 * aux * sizeof(C) - 1),
+               ArrayError);
+  EXPECT_THROW((void)plan.Panel<C>(1, 1, aux, kMaxAllocation), ArrayError);
+  EXPECT_THROW((void)plan.Factors().FitBytes(aux, aux + 1, true), ArrayError);
+  constexpr auto kInvalidDFSpace = std::bit_cast<DFSpace>(std::uint8_t{255});
+  EXPECT_THROW((void)DFFactorLayout::SpinorScratch(kInvalidDFSpace, n),
+               ArrayError);
+  static_assert(plan.Factors(1).Bytes() * aux == plan.Factors().Bytes());
+  EXPECT_THROW((void)plan.Factors(aux + 1), ArrayError);
+  static_assert(plan.Factors().Bytes() ==
+                plan.AuxiliaryCount() * 24 * 24 * 25 * sizeof(double));
+  static_assert(plan.Factors().small.offsets[1] ==
+                plan.AuxiliaryCount() * n * n);
+  static_assert(DFFactorLayout::Prepare(DFSpace::kDirac, 3, 4).Bytes() ==
+                4UZ * 9 * 17 * sizeof(double));
+  EXPECT_THROW(
+      (void)DFFactorLayout::Prepare(DFSpace::kDirac, kMaxAllocation, 1),
+      ArrayError);
   const auto mol = spec.Build();
+  {
+    DF bounded(mol);
+    const auto owner = mol.ResourceOwner();
+    const auto before = owner->LiveBytes();
+    {
+      const auto reserved = owner->ReserveExternalBytes(
+          owner->AvailableBytes() - plan.Factors().Bytes() + 1);
+      EXPECT_THROW(bounded.Build(plan), ArrayError);
+      EXPECT_THROW((void)bounded.Factors(), ArrayError);
+      EXPECT_EQ(owner->LiveBytes(), before);
+    }
+    const auto wrong = spec.Basis("sto-3g").Build();
+    DF wrong_fit(wrong);
+    EXPECT_THROW(wrong_fit.Build(plan), ArrayError);
+    bounded.Build(plan);
+    const auto& f = bounded.Factors();
+    EXPECT_EQ(f.rank, plan.AuxiliaryCount());
+    EXPECT_EQ(f.spatial.size_bytes() + f.large.size_bytes() +
+                  f.small.size_bytes() + f.spin_free.size_bytes(),
+              plan.Factors().Bytes());
+  }
   DF df(mol);
   df.BuildCD(1e-8, DFSpace::kSpinor);
   const auto& fitted = df.Molecule();
@@ -79,6 +255,80 @@ TEST(DF, UncoupledJKMatchesSpinorFactors) {
       });
 }
 
+static void CheckFittedMOPanels(const DF& ri) {
+  using C = std::complex<double>;
+  const auto& mol = ri.Molecule();
+  const auto frame = MakeAOFrame(mol.View(), AoRepresentation::kSpherical,
+                                 AOFrameLayout::kSpinStacked);
+  std::array<C, 16> coefficients{};
+  for (auto i = 0UZ; i < coefficients.size(); ++i) {
+    coefficients[i] = {.32 * std::sin(as<double>(i) + 1.),
+                       .19 * std::cos(1. + 2. * as<double>(i))};
+  }
+  const NDArray<const C, 2> c(coefficients, {4, 4});
+  constexpr std::array left{3UZ, 0UZ, 1UZ};
+  constexpr std::array right{2UZ, 1UZ};
+  const AO2MOSelection<C> a{frame, {frame.identity, 1}, c.Conjugate(), left};
+  const AO2MOSelection<C> b{frame, {frame.identity, 2}, c, right};
+  const auto spatial = ri.Factors().Real();
+  const auto element = [&](auto row, auto i, auto j) {
+    C value{};
+    for (auto h = 0UZ; h < 4; h += 2) {
+      for (auto u = 0UZ; u < 2; ++u) {
+        for (auto v = 0UZ; v < 2; ++v) {
+          value += std::conj(a.coefficients.At({h + u, left[i]})) *
+                   spatial.At({row, u, v}) *
+                   b.coefficients.At({h + v, right[j]});
+        }
+      }
+    }
+    return value;
+  };
+  constexpr FittedMOPairPlan<C> plan(2, 3, 2, AoRepresentation::kSpherical);
+  static_assert(plan.Bytes() == (10 + 4 + 4 + 6) * sizeof(C));
+  std::array<C, 36> values{};
+  const NDArray<C, 3> panel(values, {6, 3, 2}, {6, -2, 1}, 4);
+  const auto alloc = mol.GetAllocator();
+  const C beta{.17, -.3};
+  values.fill(C{2});
+  const auto sentinel = values;
+  EXPECT_THROW(AO2MOFactorsInto(mol.View(), a, b, panel, alloc,
+                                plan.Bytes() - 1, {2}, beta, 3),
+               ArrayError);
+  EXPECT_EQ(values, sentinel);
+  BudgetAllocator exact(alloc, plan.Bytes());
+  AO2MOFactorsInto(mol.View(), a, b, panel, exact.GetAllocator(), plan.Bytes(),
+                   {2}, beta, 3);
+  EXPECT_EQ(exact.Stats().allocations, 1U);
+  for (auto row = 0UZ; row < 6; ++row) {
+    for (auto i = 0UZ; i < 3; ++i) {
+      for (auto j = 0UZ; j < 2; ++j) {
+        EXPECT_LT(std::abs(panel.At({row, i, j}) - 2. * beta -
+                           element(row + 3, i, j)),
+                  1.e-13);
+      }
+    }
+  }
+  // Both pairs reuse one row, even at the minimum viable byte limit.
+  const auto request = GeneralAO2MO(a, b, a, b);
+  const NDArray<C, 4> eri(values, request.Shape());
+  constexpr auto limit = plan.Bytes() + 6 * sizeof(C);
+  values = sentinel;
+  EXPECT_THROW(AO2MOFittedInto(mol.View(), request, eri, alloc, limit - 1, {2}),
+               ArrayError);
+  EXPECT_EQ(values, sentinel);
+  AO2MOFittedInto(mol.View(), request, eri, alloc, limit, {2});
+  for (auto i = 0UZ; i < 6; ++i) {
+    for (auto j = 0UZ; j < 6; ++j) {
+      C ref{};
+      for (auto row = 0UZ; row < ri.GetNAux(); ++row) {
+        ref += element(row, i / 2, i % 2) * element(row, j / 2, j % 2);
+      }
+      EXPECT_LT(std::abs(values[6 * i + j] - ref), 1.e-13);
+    }
+  }
+}
+
 // An arbitrary occupied product need not be time-reversal invariant.
 template <std::size_t n, std::size_t occ>
 static void CheckFittedRkbProjection(const DF& ri) {
@@ -87,6 +337,15 @@ static void CheckFittedRkbProjection(const DF& ri) {
                      AoRepresentation::kSpinor);
   request.memory_mode = GtoMemoryMode::kAllowExternal;
   constexpr DiracOptions dc{.interaction = DiracInteraction::kCoulomb};
+  using Fit = FittedJK<C, C>;
+  static_assert(Fit::TileRows(n / 2, 139) == 9);
+  static_assert(Fit::FactorWorkspace(n / 2, 139, true).elements ==
+                20 * (n / 2) * (n / 2));
+  static_assert(Fit::FactorWorkspace(n / 2, 128, false).elements ==
+                2 * (n / 2) * (n / 2));
+  constexpr auto lane = Fit::ProjectionWorkspace(n / 2, 9, occ, true);
+  static_assert(lane.elements ==
+                5 * (n / 2) * (n / 2) + 9 * (3 + 4 * (n / 2) * occ));
   const auto& mol = ri.Molecule();
   Runtime runtime;
   ExecutionContext local(runtime, JKLocalExecution(JKAlgorithm::kDirect,
@@ -102,7 +361,8 @@ static void CheckFittedRkbProjection(const DF& ri) {
       ASSERT_EQ(work.OccupiedColumns(), occ);
       std::array<C, n * occ> coefficients{};
       for (auto i = 0UZ; i < coefficients.size(); ++i) {
-        coefficients[i] = {.25 * std::sin(i + 1.), .25 * std::cos(2. * i)};
+        coefficients[i] = {.25 * std::sin(as<double>(i) + 1.),
+                           .25 * std::cos(2. * as<double>(i))};
       }
       // The same prepared plan must work before and after breaking time
       // reversal.
@@ -123,6 +383,21 @@ static void CheckFittedRkbProjection(const DF& ri) {
           work.Compute(input, reference, true, true, GtoWrite::kAssign, level);
           input.front().occupied = &occupied;
           work.Compute(input, output, true, true, GtoWrite::kAssign, level);
+          for (auto i = 0UZ; i < j.size(); ++i) {
+            EXPECT_LT(std::abs(j[i] - ref_j[i]), 1e-11);
+            EXPECT_LT(std::abs(k[i] - ref_k[i]), 1e-11);
+          }
+        }
+        {
+          BudgetAllocator limited(mol.GetAllocator(),
+                                  work.ControlledBytes() - 1);
+          RkbJKWorkspace smaller(plan, 1, limited.GetAllocator(),
+                                 EinsumExecutionPolicy{2}, &local, pairing);
+          EXPECT_LT(smaller.ControlledBytes(), work.ControlledBytes());
+          EXPECT_EQ(smaller.OccupiedColumns(), occ);
+          const auto allocations = limited.Stats().allocations;
+          smaller.Compute(input, output);
+          EXPECT_EQ(limited.Stats().allocations, allocations);
           for (auto i = 0UZ; i < j.size(); ++i) {
             EXPECT_LT(std::abs(j[i] - ref_j[i]), 1e-11);
             EXPECT_LT(std::abs(k[i] - ref_k[i]), 1e-11);
@@ -168,12 +443,38 @@ TEST(DF, WhitenedPauliRowsMatchCoupledShellPanels) {
   const auto mol = spec.Build();
   const auto alloc = mol.GetAllocator();
   DF df(mol);
+  auto stale = mol.View();
+  stale.state_hash.front() ^= 1;
+  EXPECT_THROW(df.Build(stale, DFSpace::kRkb), ArrayError);
+  EXPECT_THROW((void)df.Factors(), ArrayError);
   df.Build(mol.View(), DFSpace::kRkb, 1e-10, EinsumExecutionPolicy{2});
   const auto& f = df.Factors();
 #ifdef AUTOQC_USE_LIBCINT
   GtoDFWorkspace<AoRepresentation::kSpherical> source(
       mol.View(), mol.View(), alloc, mol.MaxMemoryBytes());
+  const auto initial = source.Bytes();
   source.PrepareSpinor();
+  const auto spinor_bytes = source.Bytes() - initial;
+  ASSERT_GT(spinor_bytes, 0U);
+  BudgetAllocator budget(alloc, source.PreparationBytes() - sizeof(source));
+  GtoDFWorkspace<AoRepresentation::kSpherical> retry(
+      mol.View(), mol.View(), budget.GetAllocator(), mol.MaxMemoryBytes());
+  {
+    const auto reservation =
+        budget.ReserveBytes(budget.AvailableBytes() - spinor_bytes + 1);
+    ASSERT_TRUE(reservation);
+    ASSERT_EQ(budget.AvailableBytes(), spinor_bytes - 1);
+    try {
+      retry.PrepareSpinor();
+      FAIL() << "Expected insufficient spinor workspace";
+    } catch (const ArrayError& error) {
+      EXPECT_EQ(error.Code(), ArrayErrorCode::kWorkspace);
+    }
+    EXPECT_EQ(retry.Bytes(), initial);
+  }
+  retry.PrepareSpinor();
+  retry.PrepareSpinor();
+  EXPECT_EQ(retry.Bytes(), source.Bytes());
 #else
   MDDFWorkspace<> source(mol.View(), mol.View(), alloc, mol.MaxMemoryBytes());
 #endif
@@ -204,6 +505,42 @@ TEST(DF, WhitenedPauliRowsMatchCoupledShellPanels) {
     EXPECT_LT(largest, 1e-10);
   }
   CheckFittedRkbProjection<2 * m, 10>(df);
+}
+
+TEST(DF, MetricScratchIsBoundedAndCanReuseTheGauge) {
+  using Metric = AO2MOMetricWorkspace<double>;
+  constexpr auto bytes = Metric::ScratchBytes(3);
+  BudgetAllocator budget(SystemAllocator(), bytes);
+  const auto alloc = budget.GetAllocator();
+  constexpr std::array<double, 9> initial{4, 0, 0, 0, 0, 0, 0, 0, 1};
+  auto data = initial;
+  const NDArray<const double, 2> metric(data, {3, 3});
+  EXPECT_THROW(Metric::TransformInto(metric, data, alloc, bytes - 1, {}),
+               ArrayError);
+  EXPECT_EQ(data, initial);
+  EXPECT_EQ(budget.Stats().allocations, 0U);
+  const auto result = Metric::TransformInto(metric, data, alloc, bytes, {});
+  ASSERT_EQ(result.rank, 2U);
+  EXPECT_EQ(budget.Stats().peak_bytes, bytes);
+  EXPECT_EQ(budget.Stats().live_bytes, 0U);
+  for (auto i = 0UZ; i < 2; ++i) {
+    for (auto j = 0UZ; j < 2; ++j) {
+      EXPECT_NEAR(
+          4 * data[i * 3] * data[j * 3] + data[i * 3 + 2] * data[j * 3 + 2],
+          i == j ? 1. : 0., 1e-14);
+    }
+  }
+  data = initial;
+  data[4] = -1.;
+  const auto indefinite = data;
+  EXPECT_THROW(Metric::TransformInto(metric, data, alloc, bytes, {}),
+               ArrayError);
+  EXPECT_EQ(data, indefinite);
+  std::array<double, 10> overlap{};
+  EXPECT_THROW(
+      Metric::TransformInto({overlap, {3, 3}}, std::span(overlap).subspan(1),
+                            alloc, bytes, {}),
+      ArrayError);
 }
 
 TEST(DF, MolecularFactors) {
@@ -324,6 +661,7 @@ TEST(DF, MolecularFactors) {
     raw(dirac, GtoOperator::kCoulombSSSS, 51,
         C(-.007595186536233735, .005696389902175303));
   }
+  CheckFittedMOPanels(ri);
   CheckFittedRkbProjection<8, 2>(ri);
   DF rkb(mol);
   rkb.BuildCD(context, 1e-14, DFSpace::kRkb);
@@ -342,7 +680,7 @@ TEST(DF, MolecularFactors) {
   const auto check_spin = [&]<std::size_t n>() {
     std::array<C, n * n> d{}, j{}, k{};
     for (std::size_t i = 0; i < d.size(); ++i) {
-      d[i] = {std::sin(i + 1.), std::cos(2. * i)};
+      d[i] = {std::sin(as<double>(i) + 1.), std::cos(2. * as<double>(i))};
     }
     if constexpr (n <= 4) {
       ri.GetJKInto<C>({d, {n, n}}, {j, {n, n}}, {k, {n, n}});

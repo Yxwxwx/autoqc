@@ -15,6 +15,16 @@
 
 namespace autoqc {
 
+struct CISTPSectorSelection {
+  // Each label describes one mode in the supplied orbital frame.
+  std::span<const std::uint16_t> active_labels;
+  std::uint16_t total_irrep;
+  // Preserve partial aggregate initialization under
+  // -Wmissing-field-initializers.
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  std::span<const std::uint16_t> frozen_labels{};
+};
+
 // Each orbital is a full one-dimensional representation. The prefix counts
 // give compact colex addresses for every sector without listing determinants.
 // The caller retains the immutable orbital irrep labels.

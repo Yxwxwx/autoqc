@@ -26,7 +26,7 @@
 
 namespace autoqc {
 
-static RuntimeOptions SharedNodeTestOptions() {
+static constexpr RuntimeOptions SharedNodeTestOptions() {
   return {.use_mpi = true,
           .topology = {.max_ranks_per_node = 4,
                        .node_threads = 8,
@@ -38,6 +38,12 @@ TEST(ParallelMpi, EntryChecksOperationDescriptorsAndMaximum) {
   ExecutionPolicy policy;
   policy.transfer_bytes = 1;
   ExecutionContext context(runtime, policy);
+  constexpr auto node = SharedNodeTestOptions().topology;
+  static_assert(node.PerRank(4).threads == 2 &&
+                node.PerRank(4).memory_bytes == (128UZ << 20));
+  const auto limits = node.PerRank(context.NodeSize());
+  EXPECT_EQ(context.MemoryLimit(), limits.memory_bytes);
+  EXPECT_EQ(context.ThreadLimit(), limits.threads);
   const auto rejects = [&](auto&& work, ArrayErrorCode expected) {
     try {
       work();
@@ -51,13 +57,19 @@ TEST(ParallelMpi, EntryChecksOperationDescriptorsAndMaximum) {
           ArrayErrorCode::kNumeric);
   rejects([&] { (void)context.MaxCount(rank ? 0 : kMaxAllocation + 1); },
           ArrayErrorCode::kOverflow);
+  rejects([&] { (void)context.MinCount(rank ? 0 : kMaxAllocation + 1); },
+          ArrayErrorCode::kOverflow);
   constexpr auto base = std::min(std::uint64_t{kMaxAllocation} - 64,
                                  (std::uint64_t{1} << 53) + 1);
   EXPECT_EQ(context.MaxCount(as<std::size_t>(base) + rank),
             as<std::size_t>(base) + context.Size() - 1);
+  EXPECT_EQ(context.MinCount(as<std::size_t>(base) + rank), base);
+  EXPECT_EQ(context.MinCount(kMaxAllocation), kMaxAllocation);
   std::array<std::uint64_t, 36> words{};
   context.MatchWords(words);
   if (context.Size() > 1) {
+    rejects([&] { (void)(rank ? context.MinCount(1) : context.MaxCount(1)); },
+            ArrayErrorCode::kShape);
     rejects(
         [&] {
           if (rank == 0) {
@@ -379,10 +391,12 @@ TEST(ParallelMpi, PreparedOwnerGatherChecksCoverageAndCoordinatesFailure) {
   ArrayRequire(ranks <= kRanks, ArrayErrorCode::kTopology);
   std::array<std::uint64_t, kRanks * Panel::kMetadataWords> ownership{};
   std::array<int, kRanks * Panel::kLayoutWords> layout{};
-  const auto run = [&](const auto& group, auto&& producer) {
+  const auto run = [&](const auto& group, auto&& producer, std::size_t rows = 1,
+                       std::size_t stride = 0) {
     return group.template TryGatherOwnedPreparedPanels<T>(
         std::span(ownership).first(ranks * Panel::kMetadataWords),
-        std::span(layout).first(ranks * Panel::kLayoutWords), producer);
+        std::span(layout).first(ranks * Panel::kLayoutWords), producer, rows,
+        stride);
   };
   // Exercise more than one full queue, with an empty owner and a short tail.
   constexpr auto kWidth = 4 * Panel::kQueuedSlices + 1;
@@ -414,6 +428,33 @@ TEST(ParallelMpi, PreparedOwnerGatherChecksCoverageAndCoordinatesFailure) {
   }
   if (gathered) {
     EXPECT_EQ(calls, 2U);
+    // Identical ownership in every row, multiple transfers and padded tails.
+    constexpr auto kRows = 11UZ;
+    const auto stride = 3 * ranks + 2;
+    std::array<T, (3 * kRanks + 2) * kRows> dense;
+    const auto repeated = std::span(dense).first(kRows * stride - 2);
+    std::ranges::fill(dense, T{-1});
+    for (auto i = 0UZ; i < kRows; ++i) {
+      for (auto j = 3 * rank; j < 3 * rank + 3; ++j) {
+        dense[i * stride + j] = expected(i * stride + j);
+      }
+    }
+    auto blocks = 0;
+    const auto produce = [&]() -> std::optional<Panel> {
+      if (blocks++) {
+        return std::nullopt;
+      }
+      return Panel{repeated, 3 * rank, 3};
+    };
+    EXPECT_TRUE(run(context, produce, kRows, stride));
+    EXPECT_EQ(blocks, 2);
+    for (auto i = 0UZ; i < kRows * stride; ++i) {
+      EXPECT_EQ(dense[i], i % stride < 3 * ranks ? expected(i) : T{-1});
+    }
+    blocks = 0;
+    EXPECT_THROW(run(context, produce, kRows, stride - 1), ArrayError);
+    EXPECT_THROW(run(context, produce, kRows + rank, stride), ArrayError);
+
     const auto root = context.Size() - 1;
     if (context.Rank() != root) {
       std::ranges::fill(values, T{});
@@ -815,23 +856,26 @@ TEST(ParallelMpi, SharedPreparedPanelTransformOwnsWholeRows) {
       context.Size() > 1 && context.NodeSize() == context.Size();
   bool mismatch = false, fail_transform = false;
   auto run = [&] {
-    bool produced = false;
+    std::size_t step = 0;
     return context.TrySumSharedPreparedPanels<T>(
         capacity, budget,
         [&](std::span<T> staging, std::span<const T> previous)
             -> std::optional<std::array<std::size_t, 2>> {
-          if (produced) {
+          // A producer can fill the next batch before consuming the last.
+          for (std::size_t i = 0; i < capacity; ++i) {
+            staging[i] = T(context.Rank(), step * capacity + i);
+          }
+          if (step) {
             EXPECT_EQ(previous.size(), capacity);
             const auto ranks = double(context.Size());
             for (std::size_t i = 0; i < previous.size(); ++i) {
               const auto next = (i / width) * width + (i + 1) % width;
-              EXPECT_EQ(previous[i], T(ranks * (ranks - 1) / 2, ranks * next));
+              EXPECT_EQ(previous[i], T(ranks * (ranks - 1) / 2,
+                                       ranks * ((step - 1) * capacity + next)));
             }
-            return std::nullopt;
           }
-          produced = true;
-          for (std::size_t i = 0; i < capacity; ++i) {
-            staging[i] = T(context.Rank(), i);
+          if (step++ == 3) {
+            return std::nullopt;
           }
           return std::array{capacity,
                             mismatch && context.Rank() == 0 ? 2UZ : width};
@@ -1013,6 +1057,7 @@ int main(int argc, char** argv) try {
 #include <cstddef>
 #include <cstdlib>
 #include <exception>
+#include <new>
 #include <span>
 #include <system_error>
 
@@ -1117,7 +1162,15 @@ TEST(ParallelBinding, FreshProcessBindsAvailableSocketAndOpenMpWorkers) {
 #endif
 
 TEST(Parallel, CapabilitiesAndExplicitRuntimeLifetime) {
-  Runtime runtime;
+  constexpr MpiTopology node{4, 11, 10000001};
+  static_assert(node.PerRank(3).threads == 3 &&
+                node.PerRank(3).memory_bytes == 3333333);
+  EXPECT_THROW((void)node.PerRank(0), ArrayError);
+  EXPECT_THROW((void)node.PerRank(5), ArrayError);
+  EXPECT_THROW((void)(MpiTopology{2, 1, 8}.PerRank(2)), ArrayError);
+  EXPECT_THROW((void)(MpiTopology{2, 2, 1}.PerRank(2)), ArrayError);
+  static_assert(MpiTopology{2, 2, 2}.PerRank(2).memory_bytes == 1);
+  Runtime runtime({.topology = node});
   EXPECT_FALSE(runtime.Capabilities().mpi);
   EXPECT_FALSE(runtime.OwnsMpi());
 #ifdef _OPENMP
@@ -1134,6 +1187,18 @@ TEST(Parallel, CapabilitiesAndExplicitRuntimeLifetime) {
   ExecutionContext context(runtime);
   EXPECT_EQ(context.Rank(), 0);
   EXPECT_EQ(context.Size(), 1);
+  EXPECT_EQ(context.MemoryLimit(), node.node_memory_bytes);
+  EXPECT_EQ(context.ThreadLimit(), node.node_threads);
+  BudgetAllocator budget(SystemAllocator(), 128);
+  {
+    const auto buffer =
+        context.AllocateBuffer<double>(budget.GetAllocator(), 16);
+    EXPECT_TRUE(
+        std::ranges::all_of(buffer.Span(), [](double x) { return x == 0.; }));
+    EXPECT_THROW((void)context.AllocateBuffer<double>(budget.GetAllocator(), 1),
+                 std::bad_alloc);
+  }
+  EXPECT_EQ(budget.AvailableBytes(), 128UZ);
   std::array<double, 1> value{};
   context.Sum(std::span(value), [&] { value[0] = 2.; });
   EXPECT_EQ(value[0], 2.);
@@ -1141,10 +1206,31 @@ TEST(Parallel, CapabilitiesAndExplicitRuntimeLifetime) {
   context.Close();
   runtime.Shutdown();
   EXPECT_THROW(context.Require(true), ArrayError);
+  EXPECT_THROW((void)context.AllocateBuffer<double>(budget.GetAllocator(), 1),
+               ArrayError);
   EXPECT_THROW(runtime.Shutdown(), ArrayError);
 }
 
 TEST(Parallel, WorkerErrorsJoinAndContextRemainsUsable) {
+  static_assert(EinsumPolicyFor({}).threading == EinsumThreading::kSerial);
+  static_assert(EinsumPolicyFor({4, ExecutionMode::kOuterParallel}).threading ==
+                EinsumThreading::kAuto);
+  static_assert(EinsumPolicyFor({4, ExecutionMode::kInnerBlas}).threading ==
+                EinsumThreading::kGemm);
+  EXPECT_THROW((void)EinsumPolicyFor({0}), ArrayError);
+  static_assert(PartitionOffset(5, 3, 1) == 2 && PartitionOffset(5, 3, 2) == 4);
+  static_assert(PartitionOffset(1, 4, 3) == 1 && PartitionOffset(0, 4, 4) == 0);
+  static_assert(PartitionOffset(kMaxAllocation, 7, 7) == kMaxAllocation);
+  EXPECT_THROW((void)PartitionOffset(3, 0, 0), ArrayError);
+  EXPECT_THROW((void)PartitionOffset(3, 4, 5), ArrayError);
+  EXPECT_THROW((void)TaskTeamPlan::Prepare(1, 1, 0, 100, 99), ArrayError);
+  static_assert(TaskTeamPlan::Prepare(1, 8, 0, 100, 100).outer_workers == 1);
+#ifdef _OPENMP
+  static_assert(TaskTeamPlan::Prepare(8, 8, 0, 100, 400).outer_workers == 4);
+  ForEachWorker(2, [](int, int) {
+    EXPECT_EQ(TaskTeamPlan::Prepare(1, 8, 0, 100, 100).inner_threads, 1);
+  });
+#endif
   Runtime runtime;
   ExecutionPolicy policy;
 #ifdef _OPENMP

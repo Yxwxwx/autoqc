@@ -1,18 +1,24 @@
+#include <exception>
+
 #include "mol/mole_builder.hpp"
+#include "orbitals/pm.hpp"
 #include "orbitals/prepared.hpp"
+#include "scf/guess.hpp"
 #include "scf/rhf.hpp"
+#include "scf/x2c.hpp"
 #include "scf/x2chf.hpp"
 #include "utils/msg.hpp"
 
-int main() {
-  using namespace autoqc;
-  const auto mol = Mole::Create()
-                       .Atom("H", 0, 0, 0)
-                       .Atom("H", 0, 0, 1.4)
-                       .Bohr()
-                       .Basis("sto-3g")
-                       .MaxMemory(64)
-                       .Build();
+namespace autoqc {
+static void RunOrbitalPreparationExample() {
+  constexpr auto mol_plan = Mole::Create()
+                                .Atom("H", 0, 0, 0)
+                                .Atom("H", 0, 0, 1.4)
+                                .Bohr()
+                                .Basis("sto-3g")
+                                .MaxMemory(64)
+                                .Prepare();
+  const auto mol = mol_plan.Build();
   auto rhf = RHF(mol);
   rhf.WithInitialGuess(InitialGuessKind::kCore);
   const auto scalar_ref = rhf.Run();
@@ -36,4 +42,12 @@ int main() {
                spinor_local.Selection().active_electrons,
                spinor_local.Selection().active_orbitals,
                spinor_local.Localization()->objective);
+}
+}  // namespace autoqc
+
+int main() try {
+  autoqc::RunOrbitalPreparationExample();
+} catch (const std::exception& error) {
+  autoqc::msg::ReportError(error.what());
+  return 1;
 }

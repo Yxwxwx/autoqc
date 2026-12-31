@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <concepts>
@@ -15,22 +16,28 @@
 #include <span>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
+#include "ci/abelian_space.hpp"
 #include "ci/csf_space.hpp"
 #include "ci/integrals.hpp"
 #include "ci/sigma.hpp"
+#include "utils/allocator.hpp"
+#include "utils/blas.hpp"
 #include "utils/cast.hpp"
+#include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
 #include "utils/solver.hpp"
+#include "utils/threading.hpp"
 
 namespace autoqc {
 
 enum class CISpinCSFSigma : std::uint8_t { kHybrid, kGraph };
 
 // Sigma = Q† A Q, with Q = <intermediate|E_pq|owner CI>. Both Q factors
-// use the same owner-local links. Only the current intermediate panel is
-// reduced. The scalar core term is handled by the caller.
+// use the same links. Reduce either intermediate panels or, for a compact
+// C1 graph, the CI vectors. The scalar core term is handled by the caller.
 template <LapackScalar T, class Group>
 class CISpinGraphSigma {
   using Space = CISpinCSFSpace<Group>;
@@ -61,8 +68,9 @@ class CISpinGraphSigma {
     std::span<const Link> ready;
     std::size_t replay_begin = 0;
     std::span<const PackedLink> packed{};
-    std::span<const std::uint32_t> offsets{};
+    std::span<const std::uint32_t> offsets;
     std::size_t first = 0;
+    bool transposed = false;
   };
   struct Page {
     std::size_t group, first, count;
@@ -85,14 +93,15 @@ class CISpinGraphSigma {
                    std::span<const std::uint16_t> labels, std::uint16_t irrep,
                    std::size_t twice_spin, std::size_t spectra,
                    std::size_t pair_rows, std::size_t roots,
-                   Allocator allocator)
+                   Allocator allocator, int threads = 1)
       : owner_(owner),
         eri_(h.same_spin[0]),
         irrep_(irrep),
         electrons_(h.electrons),
         page_rows_(spectra),
         tile_rows_(pair_rows),
-        roots_(roots) {
+        roots_(roots),
+        threads_(threads) {
     if (!electrons_ || !owner.Dimension()) {
       return;
     }
@@ -180,18 +189,21 @@ class CISpinGraphSigma {
         packed_links_ ? IndexedCacheCapacity(cache_bytes) : 0;
     const auto capacity = std::max(flat_capacity, indexed_capacity);
     const auto plan = [&](std::size_t slots) {
-      const auto complete = rows_ == owner_.Dimension()
-                                ? std::nullopt
-                                : PlanCompleteOwnerCache(slots);
+      const auto complete =
+          PlanCompleteOwnerCache(slots, cache_bytes, allocator);
       return complete ? *complete : PlanCachePrefix(slots);
     };
     std::optional<std::size_t> planned;
     if (packed_links_ && cache_bytes > kWeightTableBytes) {
       const auto shared_capacity = IndexedCacheCapacity(
           cache_bytes - kWeightTableBytes, kSharedWeightLinkBytes);
-      if (shared_capacity > capacity) {
-        planned = plan(shared_capacity);
-        if (TryFillSharedWeightCache(*planned, flat_capacity, cache_bytes,
+      // A large allowance can hit the indexed format's 32-bit ceiling
+      // even when the actual graph fits in a much smaller cache.
+      if (shared_capacity > capacity ||
+          shared_capacity == std::numeric_limits<std::uint32_t>::max()) {
+        planned = plan(std::max(shared_capacity, capacity));
+        if (*planned <= shared_capacity &&
+            TryFillSharedWeightCache(*planned, flat_capacity, cache_bytes,
                                      allocator)) {
           return;
         }
@@ -220,8 +232,9 @@ class CISpinGraphSigma {
   std::size_t CachedLinkBytes() const {
     return cache_.Span().size_bytes() + packed_cache_.Span().size_bytes() +
            indexed_cache_.Span().size_bytes() + shared_addresses_.Bytes() +
-           weight_codes_.Bytes() + weights_.Bytes() +
-           cache_offsets_.Span().size_bytes();
+           weight_codes_.Bytes() + weights_.Bytes() + cache_offsets_.Bytes() +
+           middle_offsets_.Bytes() + middle_addresses_.Bytes() +
+           middle_codes_.Bytes();
   }
 
   void PrepareSigmaLayout(Allocator allocator, ExecutionContext* context) {
@@ -245,6 +258,17 @@ class CISpinGraphSigma {
         return bin.cached_rows == bin.Dimension();
       });
     });
+    if constexpr (Group::kIrrepCount == 1) {
+      // shortcut: keep the panel route above 32K rows or across nodes
+      // until the cost of exchanging longer CI vectors is measured.
+      const auto d = owner_.Dimension();
+      if (collectively_cached_ && context.Size() == context.NodeSize() &&
+          d / as<std::size_t>(context.Size()) >= 1024 && d <= 32768 &&
+          PrepareMiddleRows(context, mask_bytes, allocator)) {
+        worker_roots_ = 1;
+        return;
+      }
+    }
     if (!collectively_cached_) {
       if (context.NodeSize() != context.Size()) {
         collectively_staged_ = context.AgreePrepared([&] {
@@ -345,7 +369,8 @@ class CISpinGraphSigma {
     }
   }
 
-  void PrepareContraction(std::size_t available_bytes, Allocator allocator) {
+  void PrepareContraction(std::size_t available_bytes, Allocator allocator,
+                          ExecutionContext* context = nullptr) {
     // Bound reusable integral packing by one existing intermediate panel.
     const auto capacity =
         std::min(panels_.Size() / 2, available_bytes / sizeof(T));
@@ -358,6 +383,44 @@ class CISpinGraphSigma {
     }
     if (largest > coefficients_.Size()) {
       coefficients_ = AllocateSolverBuffer<T>(allocator, largest);
+    }
+    const bool ready =
+        context && context->Size() > 1
+            ? collectively_cached_ &&
+                  (vectors_.Size() || CanTrySharedPanels(*context))
+            : std::ranges::all_of(bins_, [](const Bin& bin) {
+                return bin.cached_rows == bin.Dimension();
+              });
+    if (!ready || !rows_ || threads_ < 2 ||
+        !EinsumExecutionPolicy{}.AllowsOuter()) {
+      return;
+    }
+    // Extra workers own a bounded root slice. Only the first writes through
+    // to the caller, so the reduction never requires an atomic scatter.
+    const auto room =
+        std::min((available_bytes -
+                  std::min(available_bytes, coefficients_.Bytes())) /
+                     2,
+                 CachedLinkBytes() / 2) /
+        sizeof(T);
+    const auto panel = ArraySizeAdd(panels_.Size(), coefficients_.Size());
+    const auto extent = WorkerRows();
+    if (panel >= room || extent > room - panel) {
+      return;
+    }
+    worker_roots_ = vectors_.Size()
+                        ? 1UZ
+                        : std::min({roots_, 2UZ, (room - panel) / extent});
+    worker_stride_ = panel + worker_roots_ * extent;
+    const auto workers = std::min(
+        {as<std::size_t>(threads_), 1 + room / worker_stride_, rows_ / 1024});
+    if (workers > 1) {
+      auto buf = Buffer<T>::CreateForOverwrite(allocator,
+                                               (workers - 1) * worker_stride_);
+      if (buf) {
+        work_ = std::move(buf.Value());
+        workers_ = as<int>(workers);
+      }
     }
   }
 
@@ -495,14 +558,195 @@ class CISpinGraphSigma {
     if (!output.shape()[1] || !electrons_ || !owner_.Dimension()) {
       return;
     }
-    if (context && context->Size() > 1) {
+    if (vectors_.Size()) {
+      ArrayRequire(context && context->Size() > 1, ArrayErrorCode::kLayout);
+      const auto d = owner_.Dimension();
+      auto x = vectors_.Span().first(d), y = vectors_.Span().last(d);
+      for (auto col = 0UZ; col < output.shape()[1]; ++col) {
+        context->Sum(x, [&] {
+          std::ranges::fill(x, T{});
+          for (auto i = 0UZ; i < rows_; ++i) {
+            x[first_ + i] = read(i, col);
+          }
+        });
+        auto get = [&](auto i, auto) { return x[i]; };
+        context->Sum(y, [&] {
+          std::ranges::fill(y, T{});
+          AddLocal(NDArray<T, 2>(y, {d, 1}), get);
+        });
+        for (auto i = 0UZ; i < rows_; ++i) {
+          output.At({i, col}) += y[first_ + i];
+        }
+      }
+    } else if (context && context->Size() > 1) {
       AddDenseInto<true>(output, read, context, budget);
+    } else if (workers_ > 1) {
+      AddLocal(output, read);
     } else {
       AddDenseInto<false>(output, read, nullptr, budget);
     }
   }
 
  private:
+  template <class U>
+  static bool TryBuffer(Allocator allocator, Buffer<U>& storage,
+                        std::size_t size) {
+    auto trial = Buffer<U>::CreateForOverwrite(allocator, size);
+    if (trial) {
+      storage = std::move(trial.Value());
+    }
+    return bool(trial);
+  }
+
+  // In C1 the middle and owner spaces coincide and E_pq^T = E_qp in
+  // the real CSF basis. Transpose the graph once to own complete middle
+  // rows. Keep the original directional links for density contractions.
+  bool PrepareMiddleRows(ExecutionContext& context, std::size_t bytes,
+                         Allocator allocator) {
+    const auto d = owner_.Dimension(), n = weight_codes_.Size();
+    if (!context.AgreePrepared([&] {
+          const auto fixed =
+              (rows_ + 1) * sizeof(std::uint32_t) + 2 * d * sizeof(T);
+          if (!n || !rows_ || std::bit_width(d - 1) + channel_shift_ > 32 ||
+              bytes < fixed || n > (bytes - fixed) / kSharedWeightLinkBytes) {
+            return false;
+          }
+          return TryBuffer(allocator, vectors_, 2 * d) &&
+                 TryBuffer(allocator, middle_offsets_, rows_ + 1) &&
+                 TryBuffer(allocator, middle_addresses_, n) &&
+                 TryBuffer(allocator, middle_codes_, n);
+        })) {
+      vectors_ = {};
+      middle_offsets_ = {};
+      middle_addresses_ = {};
+      middle_codes_ = {};
+      return false;
+    }
+    auto* offsets = middle_offsets_.Data();
+    std::ranges::fill(middle_offsets_.Span(), 0U);
+    for (const auto x : shared_addresses_.Span()) {
+      ++offsets[x >> channel_shift_];
+    }
+    for (auto i = 1UZ; i <= rows_; ++i) {
+      offsets[i] += offsets[i - 1];
+    }
+    // These links are sigma-only. Encode an unordered pair once here.
+    const auto folded = SigmaIndices(bins_[0]);
+    for (auto i = d; i-- > 0;) {
+      for (auto j = cache_offsets_.Data()[i + 1];
+           j-- > cache_offsets_.Data()[i];) {
+        const auto x = shared_addresses_.Data()[j];
+        const auto channel = x & channel_mask_;
+        const auto [p, q] = channels_.Data()[channel];
+        const auto reverse =
+            folded.empty() ? q * one_.shape()[0] + p : folded[channel];
+        const auto slot = --offsets[x >> channel_shift_];
+        middle_addresses_.Data()[slot] =
+            as<std::uint32_t>((i << channel_shift_) | reverse);
+        middle_codes_.Data()[slot] = weight_codes_.Data()[j];
+      }
+    }
+    return true;
+  }
+
+  std::size_t WorkerRows() const {
+    return vectors_.Size() ? owner_.Dimension() : rows_;
+  }
+
+  std::span<T> WorkerStorage(int id) {
+    return work_.Span().subspan(as<std::size_t>(id - 1) * worker_stride_,
+                                worker_stride_);
+  }
+
+  std::span<T> WorkerPanels(int id) {
+    return id ? WorkerStorage(id).subspan(WorkerRows() * worker_roots_,
+                                          panels_.Size())
+              : panels_.Span();
+  }
+
+  std::span<T> WorkerCoefficients(int id) {
+    return id ? WorkerStorage(id).last(coefficients_.Size())
+              : coefficients_.Span();
+  }
+
+  NDArray<T, 2> WorkerOutput(int id, std::size_t roots) {
+    const auto rows = WorkerRows();
+    return ArrayColumnMatrix(WorkerStorage(id).first(rows * roots), rows,
+                             roots);
+  }
+
+  void MergeWorkers(int used, NDArray<T, 2> target) {
+    if (used < 2) {
+      return;
+    }
+    ForEachWorker(used, [&](int id, int team) {
+      const auto rows = target.shape()[0];
+      auto chunk = NDArraySlice::Range(PartitionOffset(rows, team, id),
+                                       PartitionOffset(rows, team, id + 1));
+      for (int i = 1; i < used; ++i) {
+        CopyInto(WorkerOutput(i, target.shape()[1]).SliceAxis(0, chunk),
+                 target.SliceAxis(0, chunk), T{1}, T{1});
+      }
+    });
+  }
+
+  template <class Read>
+  void AddLocal(NDArray<T, 2> output, Read& read) {
+    const auto half = panels_.Size() / 2;
+    for (auto root = 0UZ; root < output.shape()[1];) {
+      const auto roots = std::min(worker_roots_, output.shape()[1] - root);
+      const auto target =
+          output.SliceAxis(1, NDArraySlice::Range(root, root + roots));
+      int used = 1;
+      ForEachWorker(workers_, [&](int id, int team) {
+        const BlasThreadScope scope(1);
+        if (!id) {
+          used = team;
+        }
+        auto y = id ? WorkerOutput(id, roots) : target;
+        if (id) {
+          FillInto(y, T{});
+        }
+        auto buf = WorkerPanels(id);
+        const auto coeff = WorkerCoefficients(id);
+        std::optional<std::size_t> prepared;
+        for (auto group = 0UZ; group < bins_.size(); ++group) {
+          auto& bin = bins_[group];
+          if (!bin.Dimension()) {
+            continue;
+          }
+          const auto width = SigmaChannels(bin).size();
+          const auto block = std::min(half / width / roots,
+                                      BlasCapabilities::kIntegerLimit / roots);
+          const auto dimension = vectors_.Size() ? rows_ : bin.Dimension();
+          for (auto first = as<std::size_t>(id) * block; first < dimension;
+               first += as<std::size_t>(team) * block) {
+            const auto count = std::min(block, dimension - first);
+            const auto links =
+                vectors_.Size()
+                    ? LinkPage{{},
+                               first + count,
+                               {},
+                               middle_offsets_.Span().subspan(first, count + 1),
+                               first,
+                               true}
+                    : CachedPage(bin, first, first + count);
+            const auto values = buf.first(count * roots * width);
+            Gather<true>(
+                bin, first, count, roots, values,
+                [&](auto i, auto j) { return read(i, root + j); }, links);
+            const NDArray<const T, 2> a(values, {count * roots, width});
+            auto result = Contract(bin, a, prepared, buf, coeff);
+            ScatterPanel({group, first, count}, links, result.data(), y, 0,
+                         roots);
+          }
+        }
+      });
+      MergeWorkers(used, target);
+      root += roots;
+    }
+  }
+
   template <bool distributed, class Read>
   void AddDenseInto(NDArray<T, 2> output, Read& read, ExecutionContext* context,
                     [[maybe_unused]] BudgetAllocator<true>& budget) {
@@ -521,7 +765,7 @@ class CISpinGraphSigma {
     const bool batch_paging = network_paging && collectively_staged_;
     const auto transfer =
         cross_node && combine
-            ? std::size_t(
+            ? as<std::size_t>(
                   ArrayMpiCount(context->Policy().transfer_bytes / sizeof(T)))
             : 0;
     const auto gather = [&](const Page& page, std::size_t root,
@@ -596,8 +840,7 @@ class CISpinGraphSigma {
       if (combine && CanTrySharedPanels(*context)) {
         constexpr auto kMaximumSharedPanels = 8UZ;
         const auto maximum =
-            std::min({kMaximumSharedPanels, as<std::size_t>(context->Size()),
-                      kMaxAllocation / buffer.size()});
+            std::min(kMaximumSharedPanels, kMaxAllocation / buffer.size());
         for (auto panels = std::bit_floor(maximum); panels; panels /= 2) {
           if (AddSharedRanges(output, *context, budget, gather, panels,
                               buffer.size(), root_tile)) {
@@ -712,7 +955,7 @@ class CISpinGraphSigma {
   }
 
  private:
-  enum class PanelTransport { kFlat, kGrouped, kRankGather };
+  enum class PanelTransport : std::uint8_t { kFlat, kGrouped, kRankGather };
 
   bool CanTrySharedPanels(const ExecutionContext& context) const {
     return context.NodeSize() == context.Size() &&
@@ -935,14 +1178,6 @@ class CISpinGraphSigma {
     for (const auto& bin : bins_) {
       n += bin.Dimension() / width + (bin.Dimension() % width != 0);
     }
-    const auto alloc_mem = [&](auto& storage, std::size_t size) {
-      using Value = std::remove_reference_t<decltype(*storage.Data())>;
-      auto trial = Buffer<Value>::CreateForOverwrite(allocator, size);
-      if (trial) {
-        storage = std::move(trial.Value());
-      }
-      return bool(trial);
-    };
     Buffer<ReplayPacket> packets;
     Buffer<std::uint64_t> info;
     Buffer<std::uint32_t> marks;
@@ -951,8 +1186,9 @@ class CISpinGraphSigma {
                          2 * sizeof(std::uint64_t) * n * ranks +
                          sizeof(std::uint32_t) * rows_ <=
                      cache_bytes &&
-                 alloc_mem(packets, n) && alloc_mem(info, 2 * n * ranks) &&
-                 alloc_mem(marks, rows_);
+                 TryBuffer(allocator, packets, n) &&
+                 TryBuffer(allocator, info, 2 * n * ranks) &&
+                 TryBuffer(allocator, marks, rows_);
         })) {
       return;
     }
@@ -1074,12 +1310,13 @@ class CISpinGraphSigma {
                             ranks * kReplayWeightTable * sizeof(double)}) {
             bytes = ArraySizeAdd(bytes, size);
           }
-          return bytes <= cache_bytes && alloc_mem(links, link_total) &&
-                 alloc_mem(codes, link_total) &&
-                 alloc_mem(offsets, offset_count) &&
-                 alloc_mem(local_rows, row_total) &&
-                 alloc_mem(values, value_count) &&
-                 alloc_mem(weights, ranks * kReplayWeightTable);
+          return bytes <= cache_bytes &&
+                 TryBuffer(allocator, links, link_total) &&
+                 TryBuffer(allocator, codes, link_total) &&
+                 TryBuffer(allocator, offsets, offset_count) &&
+                 TryBuffer(allocator, local_rows, row_total) &&
+                 TryBuffer(allocator, values, value_count) &&
+                 TryBuffer(allocator, weights, ranks * kReplayWeightTable);
         })) {
       return;
     }
@@ -1311,6 +1548,12 @@ class CISpinGraphSigma {
         page_rows = std::max(
             width, std::min(capacity, BlasCapabilities::kIntegerLimit));
       }
+      // Owner and non-owner ranks reserve the same space for the Gram tile.
+      if (distributed && !compact_panels && shared_support &&
+          collectively_cached_) {
+        page_rows = std::min((panel_storage.size() - gram_elements) / channels,
+                             BlasCapabilities::kIntegerLimit);
+      }
       NDArray<T, 2> gram;
       if (owns && gram_elements) {
         auto matrix = panel_storage.last(gram_elements);
@@ -1319,7 +1562,65 @@ class CISpinGraphSigma {
         panel_storage =
             panel_storage.first(panel_storage.size() - gram_elements);
       }
-      std::size_t first = 0, count = 0, split = 0;
+      const auto gather = [&](std::size_t first, std::size_t count,
+                              std::span<T> packet) {
+        const auto split = count * l.channels;
+        if (share_panel) {
+          Gather(l, first, count, 1, packet,
+                 [&](auto row, auto) { return ket.At({row}); });
+        } else if (this == &right_graph) {
+          std::ranges::fill(packet, T{});
+          Visit(l, first, count, [&](Link link) {
+            const auto lane = (link.middle - first) * l.channels + link.channel;
+            packet[lane] += T(link.weight) * bra.At({link.row});
+            packet[split + lane] += T(link.weight) * ket.At({link.row});
+          });
+        } else {
+          Gather(l, first, count, 1, packet.first(split),
+                 [&](auto row, auto) { return bra.At({row}); });
+          right_graph.Gather(r, first, count, 1, packet.subspan(split),
+                             [&](auto row, auto) { return ket.At({row}); });
+        }
+      };
+      std::size_t first = 0;
+      if (!distributed && gram_elements && this == &right_graph &&
+          workers_ > 1) {
+        int used = 1;
+        const auto block = std::min(panel_storage.size() / channels,
+                                    BlasCapabilities::kIntegerLimit);
+        ForEachWorker(workers_, [&](int id, int team) {
+          const BlasThreadScope scope(1);
+          if (!id) {
+            used = team;
+          }
+          auto storage = WorkerPanels(id);
+          auto sum = NDArray<T, 2>(storage.last(gram_elements),
+                                   {l.channels, r.channels});
+          if (id) {
+            FillInto(sum, T{});
+          }
+          for (auto first = as<std::size_t>(id) * block; first < dimension;
+               first += as<std::size_t>(team) * block) {
+            const auto count = std::min(block, dimension - first);
+            auto packet = storage.first(count * channels);
+            gather(first, count, packet);
+            const NDArray<const T, 2> left(packet, {count, l.channels});
+            const auto right =
+                share_panel
+                    ? left
+                    : NDArray<const T, 2>(packet.subspan(count * l.channels),
+                                          {count, r.channels});
+            MatmulInto(left.Adjoint(), right, sum, {}, T{1}, T{1});
+          }
+        });
+        for (auto i = 1; i < used; ++i) {
+          CopyInto(NDArray<const T, 2>(WorkerPanels(i).last(gram_elements),
+                                       {l.channels, r.channels}),
+                   gram, T{1}, T{1});
+        }
+        first = dimension;
+      }
+      std::size_t count = 0, split = 0;
       std::size_t packet_size = 0, left_size = 0;
       std::span<T> packet;
       std::span<std::byte> support;
@@ -1387,22 +1688,7 @@ class CISpinGraphSigma {
           support = storage.size() >= mask_bytes ? storage.first(mask_bytes)
                                                  : std::span<std::byte>{};
         }
-        if (share_panel) {
-          Gather(l, first, count, 1, packet,
-                 [&](auto row, auto) { return ket.At({row}); });
-        } else if (this == &right_graph) {
-          std::ranges::fill(packet, T{});
-          Visit(l, first, count, [&](Link link) {
-            const auto lane = (link.middle - first) * l.channels + link.channel;
-            packet[lane] += T(link.weight) * bra.At({link.row});
-            packet[split + lane] += T(link.weight) * ket.At({link.row});
-          });
-        } else {
-          Gather(l, first, count, 1, packet.first(split),
-                 [&](auto row, auto) { return bra.At({row}); });
-          right_graph.Gather(r, first, count, 1, packet.subspan(split),
-                             [&](auto row, auto) { return ket.At({row}); });
-        }
+        gather(first, count, packet);
         packet_size = packet.size();
         left_size = split;
         if (!support.empty()) {
@@ -1608,29 +1894,40 @@ class CISpinGraphSigma {
                        BudgetAllocator<true>& budget, GatherPage&& gather,
                        std::size_t panels, std::size_t buffer,
                        std::size_t root_tile) {
-    struct Range {
-      Page page;
-      LinkPage links;
-    };
     constexpr auto kMaxRanges = 8UZ;
-    std::array<Range, kMaxRanges> ranges{};
+    std::array<Page, kMaxRanges> ranges{};
     std::size_t group = 0, first = 0, step = 0, root = 0, roots = 0,
                 scheduled = 0;
-    std::optional<std::size_t> prepared_bin;
-    return context.TrySumSharedPreparedPanels<T>(
+    const int workers = output.shape()[1] <= worker_roots_ ? workers_ : 1;
+    for (int id = 1; id < workers; ++id) {
+      FillInto(WorkerOutput(id, output.shape()[1]), T{});
+    }
+    // Only fully cached bins reach the shared window. Slice each range
+    // between workers without revisiting the generator or calling MPI.
+    const auto visit = [&](int id, int team, std::span<const Page> pages,
+                           auto use) {
+      auto offset = 0UZ;
+      for (const auto& page : pages) {
+        auto lo = PartitionOffset(page.count, team, id);
+        auto hi = PartitionOffset(page.count, team, id + 1);
+        if (lo != hi) {
+          auto start = page.first + lo;
+          use(Page{page.group, start, hi - lo},
+              CachedPage(bins_[page.group], start, page.first + hi),
+              offset + lo);
+        }
+        offset += page.count;
+      }
+    };
+    const auto ok = context.TrySumSharedPreparedPanels<T>(
         panels * buffer, budget,
         [&](std::span<T> staging, std::span<const T> previous)
             -> std::optional<std::array<std::size_t, 2>> {
+          // Consume the previous panel and prepare the next in one team.
+          const auto last = ranges;
+          const auto previous_count = scheduled, last_root = root,
+                     last_roots = roots;
           if (scheduled) {
-            const auto channels = SigmaChannels(bins_[group]).size();
-            if (rows_) {
-              const auto* panel = previous.data();
-              for (const auto& [page, links] :
-                   std::span(ranges).first(scheduled)) {
-                ScatterPanel(page, links, panel, output, root, roots);
-                panel += page.count * roots * channels;
-              }
-            }
             root += roots;
             if (root == output.shape()[1]) {
               root = 0;
@@ -1647,7 +1944,6 @@ class CISpinGraphSigma {
                 continue;
               }
               const auto channels = SigmaChannels(bin).size();
-              // Each rank must fit its complete rows in the local work panel.
               const auto rows = std::min(panels * (buffer / channels),
                                          BlasCapabilities::kIntegerLimit) /
                                 root_tile;
@@ -1673,32 +1969,67 @@ class CISpinGraphSigma {
                 }
                 const auto start = part * full + std::min(part, tail) + first;
                 const auto count = std::min(step, size - first);
-                ranges[scheduled++] = {{group, start, count},
-                                       PreparePage(bin, start, start + count)};
+                ranges[scheduled++] = {group, start, count};
               }
               break;
             }
-            if (!scheduled) {
-              return std::nullopt;
-            }
           }
-          const auto channels = SigmaChannels(bins_[group]).size();
+          const auto channels =
+              scheduled ? SigmaChannels(bins_[group]).size() : 0;
           roots = std::min(roots_, output.shape()[1] - root);
-          auto elements = 0UZ;
-          for (const auto& [page, links] : std::span(ranges).first(scheduled)) {
-            const auto count = page.count * roots * channels;
-            gather(page, root, roots, staging.subspan(elements, count), links);
-            elements += count;
+          ForEachWorker(workers, [&](int id, int team) {
+            if (rows_ && previous_count) {
+              const auto width =
+                  last_roots * SigmaChannels(bins_[last[0].group]).size();
+              auto result = id ? WorkerOutput(id, last_roots) : output;
+              visit(id, team, std::span(last).first(previous_count),
+                    [&](Page page, LinkPage links, auto offset) {
+                      ScatterPanel(page, links,
+                                   previous.data() + offset * width, result,
+                                   last_root, last_roots);
+                    });
+            }
+            visit(id, team, std::span(ranges).first(scheduled),
+                  [&](Page page, LinkPage links, auto offset) {
+                    const auto width = roots * channels;
+                    gather(page, root, roots,
+                           staging.subspan(offset * width, page.count * width),
+                           links);
+                  });
+          });
+          if (!scheduled) {
+            return std::nullopt;
           }
-          return std::array{elements, channels};
+          std::size_t count = 0;
+          for (const auto& page : std::span(ranges).first(scheduled)) {
+            count += page.count;
+          }
+          return std::array{count * roots * channels, channels};
         },
         [&](std::span<T> rows, std::size_t width) {
-          const auto result =
-              Contract(bins_[group],
-                       NDArray<const T, 2>(rows, {rows.size() / width, width}),
-                       prepared_bin);
-          std::memcpy(rows.data(), result.data(), rows.size_bytes());
+          // A rank can receive more rows than fit one private GEMM panel.
+          ForEachWorker(workers, [&](int id, int team) {
+            const BlasThreadScope scope(team > 1 ? 1 : 0);
+            std::optional<std::size_t> prepared;
+            const auto coeff = WorkerCoefficients(id);
+            auto buf = WorkerPanels(id);
+            const auto end = PartitionOffset(rows.size() / width, team, id + 1);
+            for (auto i = PartitionOffset(rows.size() / width, team, id);
+                 i < end;) {
+              const auto n = std::min(buffer / width, end - i);
+              auto segment = rows.subspan(i * width, n * width);
+              const auto result = Contract(
+                  bins_[group], NDArray<const T, 2>(segment, {n, width}),
+                  prepared, buf, coeff);
+              std::memcpy(segment.data(), result.data(), segment.size_bytes());
+              i += n;
+            }
+          });
         });
+    if (ok) {
+      MergeWorkers(workers, output);
+    }
+    return ok;
   }
 
   std::span<const std::uint64_t> RankPanelMask(const Page& page,
@@ -1992,7 +2323,9 @@ class CISpinGraphSigma {
         as<std::size_t>(std::numeric_limits<std::uint32_t>::max()));
   }
 
-  std::optional<std::size_t> PlanCompleteOwnerCache(std::size_t capacity) {
+  std::optional<std::size_t> PlanCompleteOwnerCache(std::size_t capacity,
+                                                    std::size_t bytes,
+                                                    Allocator allocator) {
     // Diagonals alone require at least one link per occupied orbital.
     const auto min_occupied = electrons_ / 2 + electrons_ % 2;
     if (!owner_.CanCountAllGeneratorLinks() ||
@@ -2001,10 +2334,48 @@ class CISpinGraphSigma {
     }
     std::size_t size = 0;
     std::array<std::size_t, Group::kIrrepCount> counts{};
-    // E_pq† = E_qp, so forward counts from owned rows size the inverse links.
-    for (std::size_t row = first_; row < first_ + rows_; ++row) {
-      if (!owner_.CountGeneratorLinksByCharge(row, counts, size, capacity)) {
+    if (packed_links_ && rows_ >= 1024 && owner_.CanBatchGenerators()) {
+      // Complete sectors need just the root multiplicity. On a rank slice,
+      // intersect the unchanged suffix intervals with the owned range.
+      BudgetAllocator<true> budget(allocator, bytes);
+      PmrResource resource(budget.GetAllocator());
+      try {
+        for (auto g = 0UZ; g < bins_.size(); ++g) {
+          const auto& bin = bins_[g];
+          if (!bin.Dimension()) {
+            continue;
+          }
+          if (!bin.middle->CanBatchGenerators()) {
+            return std::nullopt;
+          }
+          const auto runs = bin.middle->PrepareGeneratorRuns(
+              owner_, Channels(bin), &resource);
+          auto links = runs.root.links;
+          // A saturated count must also fall back for a wide flat cache.
+          if (links > std::numeric_limits<std::uint32_t>::max()) {
+            return std::nullopt;
+          }
+          if (rows_ != owner_.Dimension()) {
+            links = runs.CountOwned(first_, first_ + rows_);
+          }
+          if (links > capacity - size) {
+            return std::nullopt;
+          }
+          counts[g] = as<std::size_t>(links);
+          size += counts[g];
+        }
+      } catch (const std::bad_alloc&) {
         return std::nullopt;
+      }
+    } else {
+      if (rows_ == owner_.Dimension()) {
+        return std::nullopt;
+      }
+      // E_pq† = E_qp, so forward counts from owned rows size the inverse links.
+      for (std::size_t row = first_; row < first_ + rows_; ++row) {
+        if (!owner_.CountGeneratorLinksByCharge(row, counts, size, capacity)) {
+          return std::nullopt;
+        }
       }
     }
     // Keep the prefix plan untouched unless every bin fits.
@@ -2165,7 +2536,7 @@ class CISpinGraphSigma {
     auto& addresses = address_storage.Value();
     auto& codes = code_storage.Value();
     auto& rows = row_storage.Value();
-    std::size_t unique = 0;
+    std::atomic<std::size_t> unique{0};
     const auto spare = cache_bytes - kWeightTableBytes - rows.Bytes() -
                        addresses.Bytes() - codes.Bytes();
     const auto weight_code =
@@ -2177,19 +2548,26 @@ class CISpinGraphSigma {
       constexpr auto kShift = std::numeric_limits<std::uint64_t>::digits -
                               std::countr_zero(kWeightSlots);
       auto slot = as<std::size_t>(hash >> kShift);
-      while (weights.Data()[2 * slot] &&
-             weights.Data()[2 * slot] != magnitude) {
+      // Publish only the magnitude during parallel construction. The
+      // winning worker installs its negative before the team joins.
+      for (auto probe = 0UZ; probe < kWeightSlots; ++probe) {
+        std::atomic_ref<double> entry(weights.Data()[2 * slot]);
+        auto prev = entry.load(std::memory_order_relaxed);
+        if (prev == 0. && entry.compare_exchange_strong(
+                              prev, magnitude, std::memory_order_relaxed)) {
+          if (unique.fetch_add(1, std::memory_order_relaxed) >=
+              3 * kWeightSlots / 4) {
+            return std::nullopt;
+          }
+          weights.Data()[2 * slot + 1] = -magnitude;
+          prev = magnitude;
+        }
+        if (prev == magnitude) {
+          return as<std::uint16_t>(2 * slot + std::signbit(weight));
+        }
         slot = (slot + 1) % kWeightSlots;
       }
-      if (!weights.Data()[2 * slot]) {
-        if (unique == 3 * kWeightSlots / 4) {
-          return std::nullopt;
-        }
-        ++unique;
-        weights.Data()[2 * slot] = magnitude;
-        weights.Data()[2 * slot + 1] = -magnitude;
-      }
-      return as<std::uint16_t>(2 * slot + std::signbit(weight));
+      return std::nullopt;
     };
     const auto store = [&](std::size_t index, std::uint32_t address,
                            std::uint16_t code) {
@@ -2296,6 +2674,86 @@ class CISpinGraphSigma {
     return true;
   }
 
+  template <class Code, class Store>
+  std::optional<bool> FillRunCache(const Bin& bin,
+                                   std::span<std::uint32_t> offsets,
+                                   std::size_t bytes, Allocator allocator,
+                                   const Code& code, const Store& store) const {
+    if (!owner_.CanBatchGenerators() || !bin.middle->CanBatchGenerators() ||
+        bytes / sizeof(std::uint32_t) < bin.cached_rows) {
+      return std::nullopt;
+    }
+    BudgetAllocator<true> budget(allocator, bytes);
+    PmrResource resource(budget.GetAllocator());
+    try {
+      const auto runs =
+          bin.middle->PrepareGeneratorRuns(owner_, Channels(bin), &resource);
+      std::pmr::vector<std::uint32_t> cursors(bin.cached_rows, 0U, &resource);
+      // A worker owns complete intermediate rows. Keep the two scattered
+      // link streams for its current slice within the private cache.
+      const auto visit = [&](auto use) {
+        constexpr auto kRows = 512UZ;
+        const auto workers = as<int>(std::min(
+            as<std::size_t>(threads_), 1 + (bin.cached_rows - 1) / kRows));
+        ForEachWorker(workers, [&](int id, int team) {
+          auto first = PartitionOffset(bin.cached_rows, team, id);
+          const auto end = PartitionOffset(bin.cached_rows, team, id + 1);
+          while (first < end) {
+            const auto limit = std::min(first + kRows, end);
+            use(first, limit);
+            first = limit;
+          }
+        });
+      };
+      // Difference counts modulo 2^32. Each prefix is bounded by the
+      // preflighted total number of links in this indexed cache.
+      visit([&](auto first, auto end) {
+        runs.Visit(first, end, first_, first_ + rows_,
+                   [&](auto m, auto, auto count, auto, double) {
+                     ++cursors[m];
+                     if (m + count < end) {
+                       --cursors[m + count];
+                     }
+                   });
+        std::uint32_t sum = 0;
+        for (auto i = first; i < end; ++i) {
+          cursors[i] = sum += cursors[i];
+        }
+      });
+      auto base = bin.cache_begin;
+      offsets.front() = as<std::uint32_t>(base);
+      for (auto i = 0UZ; i < bin.cached_rows; ++i) {
+        const auto count = cursors[i];
+        cursors[i] = as<std::uint32_t>(base);
+        base += count;
+        ArrayRequire(base <= bin.cache_end, ArrayErrorCode::kBackend);
+        offsets[i + 1] = as<std::uint32_t>(base);
+      }
+      ArrayRequire(base == bin.cache_end, ArrayErrorCode::kBackend);
+      std::atomic<bool> ready{true};
+      visit([&](auto first, auto end) {
+        runs.Visit(first, end, first_, first_ + rows_,
+                   [&](auto m, auto row, auto count, auto channel, double w) {
+                     if (const auto weight = code(w)) {
+                       for (auto j = 0UZ; j < count; ++j) {
+                         const auto index = cursors[m + j]++;
+                         ArrayRequire(index < offsets[m + j + 1],
+                                      ArrayErrorCode::kBackend);
+                         store(index, PackRowChannel({0, channel, row + j, 0.}),
+                               *weight);
+                       }
+                     } else {
+                       ready.store(false, std::memory_order_relaxed);
+                     }
+                   });
+      });
+      return ready.load(std::memory_order_relaxed);
+    } catch (const std::bad_alloc&) {
+      // The optional paired graph and cursors share the link cache budget.
+      return std::nullopt;
+    }
+  }
+
   template <class Encode, class Code = std::nullptr_t,
             class Store = std::nullptr_t>
   bool FillIndexedCache(std::span<std::uint32_t> offsets,
@@ -2314,6 +2772,15 @@ class CISpinGraphSigma {
       const auto row_offsets =
           offsets.subspan(bin.offset_begin, bin.cached_rows + 1);
       const auto size = bin.cache_end - bin.cache_begin;
+      if constexpr (compact) {
+        if (auto filled = FillRunCache(bin, row_offsets, scratch_bytes,
+                                       allocator, weight_code, store)) {
+          if (!*filled) {
+            return false;
+          }
+          continue;
+        }
+      }
       if (size <= capacity && headers <= capacity - size &&
           (!compact || bin.channels - 1 <= kMaxChannel) &&
           bin.cached_rows == bin.Dimension() && rows_ <= bin.Dimension() / 3 &&
@@ -2348,7 +2815,7 @@ class CISpinGraphSigma {
   LinkPage CachedPage(const Bin& bin, std::size_t first,
                       std::size_t end) const {
     if (bin.cache_begin == bin.cache_end) {
-      return {{}, end};
+      return {{}, end, {}, {}};
     }
     if (cache_offsets_.Size()) {
       return {{},
@@ -2369,9 +2836,9 @@ class CISpinGraphSigma {
       return std::span<const Entry>(begin, finish);
     };
     if (packed_cache_.Size()) {
-      return {{}, end, interval(packed_cache_.Span())};
+      return {{}, end, interval(packed_cache_.Span()), {}};
     }
-    return {interval(cache_.Span()), end};
+    return {interval(cache_.Span()), end, {}, {}};
   }
 
   std::uint32_t PackRowChannel(Link link) const {
@@ -2388,7 +2855,7 @@ class CISpinGraphSigma {
   LinkPage StagePage(Bin& bin, std::size_t first, std::size_t end,
                      std::span<Entry> scratch) {
     if (scratch.empty()) {
-      return {{}, first};
+      return {{}, first, {}, {}};
     }
     std::size_t size = 0, replay = end;
     Enumerate(bin, first, end, [&](Link link) {
@@ -2411,15 +2878,15 @@ class CISpinGraphSigma {
       ready = ready.first(complete - ready.begin());
     }
     if constexpr (std::same_as<Entry, PackedLink>) {
-      return {{}, replay, ready};
+      return {{}, replay, ready, {}};
     } else {
-      return {ready, replay};
+      return {ready, replay, {}, {}};
     }
   }
 
   LinkPage PreparePage(Bin& bin, std::size_t first, std::size_t end) {
     if (!rows_) {
-      return {{}, end};
+      return {{}, end, {}, {}};
     }
     if (end <= bin.cached_rows) {
       return CachedPage(bin, first, end);
@@ -2445,8 +2912,10 @@ class CISpinGraphSigma {
         }
       };
       if (weight_codes_.Size()) {
-        const auto* addresses = shared_addresses_.Data();
-        const auto* codes = weight_codes_.Data();
+        const auto* addresses = links.transposed ? middle_addresses_.Data()
+                                                 : shared_addresses_.Data();
+        const auto* codes =
+            links.transposed ? middle_codes_.Data() : weight_codes_.Data();
         const auto* weights = weights_.Data();
         visit([&](std::size_t j) {
           return std::pair{addresses[j], weights[codes[j]]};
@@ -2487,7 +2956,7 @@ class CISpinGraphSigma {
       VisitPage(bin, links, end, emit);
     };
     const auto mapping = SigmaIndices(bin);
-    if (mapping.empty()) {
+    if (mapping.empty() || links.transposed) {
       visit(use);
     } else {
       visit([&](Link link) {
@@ -2586,7 +3055,7 @@ class CISpinGraphSigma {
                         std::span<const Channel> right_channels,
                         NDArray<const T, 2> block, std::size_t first,
                         NDArray<T, 2> one, NDArray<T, 4> two) {
-    const auto inverse_electrons = 1. / double(electrons_);
+    const auto inverse_electrons = 1. / as<double>(electrons_);
     for (std::size_t i = 0; i < block.shape()[0]; ++i) {
       const auto [p, r] = left_channels[first + i];
       const auto end = hermitian ? first + i + 1 : block.shape()[1];
@@ -2610,21 +3079,28 @@ class CISpinGraphSigma {
   }
 
   NDArray<const T, 2> Contract(const Bin& bin, NDArray<const T, 2> gathered,
-                               std::optional<std::size_t>& prepared_bin) {
+                               std::optional<std::size_t>& prepared_bin,
+                               std::span<T> panels = {},
+                               std::span<T> coeff = {}) {
     const auto channels = SigmaChannels(bin);
     const auto n = channels.size();
-    const auto panels = panels_.Span();
+    if (panels.empty()) {
+      panels = panels_.Span();
+    }
+    if (coeff.empty()) {
+      coeff = coefficients_.Span();
+    }
     const NDArray<T, 2> output(panels.last(panels.size() / 2),
                                {gathered.shape()[0], n});
     // E_pq E_rs normal ordering contributes -δ_qr E_ps. Since sum E_kk
     // acts as N, the corrected one-body term fits the same contraction.
-    const auto scale = .5 / double(electrons_);
-    const bool whole = n <= coefficients_.Size() / n;
+    const auto scale = .5 / as<double>(electrons_);
+    const bool whole = n <= coeff.size() / n;
     const bool pack = !whole || prepared_bin != bin.first;
     for (std::size_t first = 0; first < n;) {
       const auto count = std::min(tile_rows_, n - first);
       // Fix (p,q) while packing the trailing ERI axes into one row.
-      const auto slots = coefficients_.Span().subspan(whole ? first * n : 0);
+      const auto slots = coeff.subspan(whole ? first * n : 0);
       const NDArray<T, 2> block(slots, {count, n});
       if (pack) {
         const auto strides = eri_.strides();
@@ -2667,6 +3143,9 @@ class CISpinGraphSigma {
   std::uint16_t irrep_;
   std::size_t electrons_, page_rows_, tile_rows_, roots_;
   std::size_t first_ = 0, rows_ = 0;
+  int threads_ = 1, workers_ = 1;
+  std::size_t worker_stride_ = 0, worker_roots_ = 0;
+  Buffer<T> work_;
   bool collectively_cached_ = false, collectively_staged_ = false;
   bool cached_masks_ready_ = false;
   bool packed_links_ = false;
@@ -2696,6 +3175,9 @@ class CISpinGraphSigma {
   Buffer<std::uint16_t> weight_codes_;
   Buffer<double> weights_;
   Buffer<std::uint32_t> cache_offsets_;
+  Buffer<std::uint32_t> middle_offsets_, middle_addresses_;
+  Buffer<std::uint16_t> middle_codes_;
+  Buffer<T> vectors_;
 };
 
 }  // namespace autoqc

@@ -19,6 +19,7 @@
 #include "mol/gto_backend.hpp"
 #include "mol/gto_types.hpp"
 #include "mol/mole.hpp"
+#include "mol/mole_builder.hpp"
 #include "orbitals/projection.hpp"
 #include "scf/dirac.hpp"
 #include "scf/dirac_composition.hpp"
@@ -32,12 +33,20 @@
 #include "scf/smh.hpp"
 #include "scf/soscf.hpp"
 #include "utils/allocator.hpp"
+#include "utils/blas.hpp"
 #include "utils/cast.hpp"
 #include "utils/msg.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
+#include "utils/resources.hpp"
 #include "utils/solver.hpp"
+#include "utils/threading.hpp"
 #include "wavefunction.hpp"
+
+#ifdef AUTOQC_GTO_BACKEND
+#include "df.hpp"
+#include "mol/auxiliary.hpp"
+#endif
 
 namespace autoqc {
 
@@ -172,19 +181,7 @@ class RkbReferenceDriver
     return hash.Finish();
   }
 
-  static void FockInto(SCFStateView<Scalar> state,
-                       NDArray<const Scalar, 2> hcore,
-                       std::span<const JKOutput<Scalar>> jk,
-                       std::span<Scalar> effective) {
-    CopyInto(hcore, state.Fock(0));
-    const std::array output{state.Fock(0)};
-    // RkbJKWorkspace has already combined physical terms and their factors.
-    DeterminantJKClosure<GeneralSpinor, Rkb4C>::AccumulateInto(
-        1., jk, std::span<const NDArray<Scalar, 2>>(output));
-    if (effective.data() != state.fock.data()) {
-      std::ranges::copy(state.fock, effective.begin());
-    }
-  }
+  using Base::FockInto;
   template <class Consume, class Model = std::nullptr_t>
     requires(std::same_as<Model, std::nullptr_t> ||
              DiracSCFModel<Model, physical>)
@@ -904,12 +901,70 @@ class DHF final : public RkbReferenceDriver<DHF<physical>, physical> {
 
  public:
   using Base = typename Driver::Base;
+  using Model = DefaultDiracModel<GhfWaveFunction, physical>;
+  Model HamiltonianModel() const {
+    return {};
+  }
   explicit DHF(const Mole& molecule) : Driver(molecule) {}
+  template <std::size_t atoms>
+  explicit DHF(const MoleSpec<atoms>& spec)
+      : DHF(spec.Build(), LocalPolicy()) {}
+  template <std::size_t atoms>
+  explicit DHF(const MolePlan<atoms>& plan)
+      : DHF(plan.Build(), LocalPolicy()) {}
+
+  ExecutionPolicy LocalExecution() const {
+    return this->execution_;
+  }
+#ifdef AUTOQC_GTO_BACKEND
+  // The new reference retains the fitted molecule's shared factor storage.
+  DHF DensityFit(AuxiliaryBasis::Request auxiliary = {},
+                 double cutoff = 1e-10) && {
+    DF fit(this->Molecule());
+    fit.Build(auxiliary, DFSpace::kDirac, cutoff,
+              EinsumPolicyFor(LocalExecution()));
+    return DHF(fit.Molecule(), LocalExecution());
+  }
+  DHF DensityFit(ExecutionContext& context,
+                 AuxiliaryBasis::Request auxiliary = {},
+                 double cutoff = 1e-10) && {
+    DF fit(this->Molecule());
+    fit.Build(context, auxiliary, DFSpace::kDirac, cutoff);
+    return DHF(fit.Molecule(), context.Policy());
+  }
+  template <std::size_t shells>
+  DHF DensityFit(const DFPlan<shells>& plan, double cutoff = 1e-10) && {
+    ArrayRequire(plan.Space() == DFSpace::kDirac, ArrayErrorCode::kLayout);
+    DF fit(this->Molecule());
+    fit.Build(plan, cutoff, EinsumPolicyFor(LocalExecution()));
+    return DHF(fit.Molecule(), LocalExecution());
+  }
+  template <std::size_t shells>
+  DHF DensityFit(ExecutionContext& context, const DFPlan<shells>& plan,
+                 double cutoff = 1e-10) && {
+    context.Require(plan.Space() == DFSpace::kDirac, ArrayErrorCode::kLayout);
+    DF fit(this->Molecule());
+    fit.Build(context, plan, cutoff);
+    return DHF(fit.Molecule(), context.Policy());
+  }
+#endif
   DHF& WithVisscherCorrection(bool enabled = true) {
     return Driver::WithVisscherCorrection(enabled);
   }
   DHF& WithCoulombStaging(std::size_t max_cycles = 32) {
     return Driver::WithCoulombStaging(max_cycles);
+  }
+
+ private:
+  DHF(const Mole& molecule, ExecutionPolicy policy) : Driver(molecule) {
+    this->WithExecution(policy);
+  }
+  static ExecutionPolicy LocalPolicy() {
+    const auto threads = AcquireDefaultResources()->Threads();
+    return {
+        threads,
+        threads > 1 ? ExecutionMode::kOuterParallel : ExecutionMode::kSerial,
+        LocalSchedule::kStatic, GetBlasCapabilities()};
   }
 };
 

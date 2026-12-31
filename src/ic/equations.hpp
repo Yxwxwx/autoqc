@@ -5,6 +5,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <initializer_list>
 #include <memory_resource>
 #include <span>
 #include <string_view>
@@ -16,6 +18,8 @@
 #include "utils/cast.hpp"
 #include "wick/graph.hpp"
 #include "wick/multireference.hpp"
+#include "wick/scalar.hpp"
+#include "wick/wick.hpp"
 
 namespace autoqc {
 
@@ -54,128 +58,45 @@ constexpr auto ICSelectEquations(const std::array<Description, n>& descriptions,
   return selected;
 }
 
-inline constexpr std::array<ICChannelDesc, kICSpinorChannelCount>
-    kICSpinorChannels{{
-        {ICSector::kCCVV,
-         "ccvv",
-         4,
-         {MROrbitalDomain::kInactive, MROrbitalDomain::kInactive,
-          MROrbitalDomain::kExternal, MROrbitalDomain::kExternal}},
-        {ICSector::kCAVV,
-         "cavv",
-         4,
-         {MROrbitalDomain::kInactive, MROrbitalDomain::kActive,
-          MROrbitalDomain::kExternal, MROrbitalDomain::kExternal}},
-        {ICSector::kCCAV,
-         "ccav",
-         4,
-         {MROrbitalDomain::kInactive, MROrbitalDomain::kInactive,
-          MROrbitalDomain::kActive, MROrbitalDomain::kExternal}},
-        {ICSector::kAAVV,
-         "aavv",
-         4,
-         {MROrbitalDomain::kActive, MROrbitalDomain::kActive,
-          MROrbitalDomain::kExternal, MROrbitalDomain::kExternal}},
-        {ICSector::kCCAA,
-         "ccaa",
-         4,
-         {MROrbitalDomain::kInactive, MROrbitalDomain::kInactive,
-          MROrbitalDomain::kActive, MROrbitalDomain::kActive}},
-        {ICSector::kCAAV,
-         "caav1",
-         2,
-         {MROrbitalDomain::kInactive, MROrbitalDomain::kExternal,
-          MROrbitalDomain::kInactive, MROrbitalDomain::kInactive}},
-        {ICSector::kCAAV,
-         "caav2",
-         4,
-         {MROrbitalDomain::kInactive, MROrbitalDomain::kActive,
-          MROrbitalDomain::kActive, MROrbitalDomain::kExternal}},
-        {ICSector::kAAAV,
-         "aaav1",
-         2,
-         {MROrbitalDomain::kActive, MROrbitalDomain::kExternal,
-          MROrbitalDomain::kInactive, MROrbitalDomain::kInactive}},
-        {ICSector::kAAAV,
-         "aaav2",
-         4,
-         {MROrbitalDomain::kActive, MROrbitalDomain::kActive,
-          MROrbitalDomain::kActive, MROrbitalDomain::kExternal}},
-        {ICSector::kCAAA,
-         "caaa1",
-         2,
-         {MROrbitalDomain::kInactive, MROrbitalDomain::kActive,
-          MROrbitalDomain::kInactive, MROrbitalDomain::kInactive}},
-        {ICSector::kCAAA,
-         "caaa2",
-         4,
-         {MROrbitalDomain::kInactive, MROrbitalDomain::kActive,
-          MROrbitalDomain::kActive, MROrbitalDomain::kActive}},
-    }};
+// Keep the generator's channel order. The spin-free CAAV sector carries
+// two double-excitation channels with distinct spin couplings.
+template <bool spinor>
+consteval auto ICChannels() {
+  using enum MROrbitalDomain;
+  using enum ICSector;
+  std::array<ICChannelDesc,
+             spinor ? kICSpinorChannelCount : kICScalarChannelCount>
+      channels{};
+  auto i = 0UZ;
+  channels[i++] = {
+      kCCVV, "ccvv", 4, {kInactive, kInactive, kExternal, kExternal}};
+  channels[i++] = {
+      kCAVV, "cavv", 4, {kInactive, kActive, kExternal, kExternal}};
+  channels[i++] = {
+      kCCAV, "ccav", 4, {kInactive, kInactive, kActive, kExternal}};
+  channels[i++] = {kAAVV, "aavv", 4, {kActive, kActive, kExternal, kExternal}};
+  channels[i++] = {kCCAA, "ccaa", 4, {kInactive, kInactive, kActive, kActive}};
+  channels[i++] = {kCAAV,
+                   spinor ? "caav1" : "caav0",
+                   2,
+                   {kInactive, kExternal, kInactive, kInactive}};
+  if constexpr (!spinor) {
+    channels[i++] = {
+        kCAAV, "caav1", 4, {kInactive, kActive, kActive, kExternal}};
+  }
+  channels[i++] = {kCAAV, "caav2", 4, {kInactive, kActive, kActive, kExternal}};
+  channels[i++] = {
+      kAAAV, "aaav1", 2, {kActive, kExternal, kInactive, kInactive}};
+  channels[i++] = {kAAAV, "aaav2", 4, {kActive, kActive, kActive, kExternal}};
+  channels[i++] = {
+      kCAAA, "caaa1", 2, {kInactive, kActive, kInactive, kInactive}};
+  channels[i++] = {kCAAA, "caaa2", 4, {kInactive, kActive, kActive, kActive}};
+  ArrayRequire(i == channels.size(), ArrayErrorCode::kShape);
+  return channels;
+}
 
-inline constexpr std::array<ICChannelDesc, kICScalarChannelCount>
-    kICScalarChannels{{
-        {ICSector::kCCVV,
-         "ccvv",
-         4,
-         {MROrbitalDomain::kInactive, MROrbitalDomain::kInactive,
-          MROrbitalDomain::kExternal, MROrbitalDomain::kExternal}},
-        {ICSector::kCAVV,
-         "cavv",
-         4,
-         {MROrbitalDomain::kInactive, MROrbitalDomain::kActive,
-          MROrbitalDomain::kExternal, MROrbitalDomain::kExternal}},
-        {ICSector::kCCAV,
-         "ccav",
-         4,
-         {MROrbitalDomain::kInactive, MROrbitalDomain::kInactive,
-          MROrbitalDomain::kActive, MROrbitalDomain::kExternal}},
-        {ICSector::kAAVV,
-         "aavv",
-         4,
-         {MROrbitalDomain::kActive, MROrbitalDomain::kActive,
-          MROrbitalDomain::kExternal, MROrbitalDomain::kExternal}},
-        {ICSector::kCCAA,
-         "ccaa",
-         4,
-         {MROrbitalDomain::kInactive, MROrbitalDomain::kInactive,
-          MROrbitalDomain::kActive, MROrbitalDomain::kActive}},
-        {ICSector::kCAAV,
-         "caav0",
-         2,
-         {MROrbitalDomain::kInactive, MROrbitalDomain::kExternal,
-          MROrbitalDomain::kInactive, MROrbitalDomain::kInactive}},
-        {ICSector::kCAAV,
-         "caav1",
-         4,
-         {MROrbitalDomain::kInactive, MROrbitalDomain::kActive,
-          MROrbitalDomain::kActive, MROrbitalDomain::kExternal}},
-        {ICSector::kCAAV,
-         "caav2",
-         4,
-         {MROrbitalDomain::kInactive, MROrbitalDomain::kActive,
-          MROrbitalDomain::kActive, MROrbitalDomain::kExternal}},
-        {ICSector::kAAAV,
-         "aaav1",
-         2,
-         {MROrbitalDomain::kActive, MROrbitalDomain::kExternal,
-          MROrbitalDomain::kInactive, MROrbitalDomain::kInactive}},
-        {ICSector::kAAAV,
-         "aaav2",
-         4,
-         {MROrbitalDomain::kActive, MROrbitalDomain::kActive,
-          MROrbitalDomain::kActive, MROrbitalDomain::kExternal}},
-        {ICSector::kCAAA,
-         "caaa1",
-         2,
-         {MROrbitalDomain::kInactive, MROrbitalDomain::kActive,
-          MROrbitalDomain::kInactive, MROrbitalDomain::kInactive}},
-        {ICSector::kCAAA,
-         "caaa2",
-         4,
-         {MROrbitalDomain::kInactive, MROrbitalDomain::kActive,
-          MROrbitalDomain::kActive, MROrbitalDomain::kActive}},
-    }};
+inline constexpr auto kICSpinorChannels = ICChannels<true>();
+inline constexpr auto kICScalarChannels = ICChannels<false>();
 
 struct ICSpinorActiveBlockDesc {
   ICSector sector;

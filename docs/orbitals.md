@@ -10,6 +10,11 @@ target set, and AVAS checks the projected operator for the declared symmetry.
 `AtomicTargets()` returns the actual matched labels and reference basis
 identity when AutoQC builds the targets.
 
+String literals such as `"Br 4p"` are parsed at compile time. For a
+`constexpr` molecule specification, `static_assert(AVASLabel{"Br 4p"}.Count(spec) == 1);`
+checks the number of matching centers. Use `std::string_view` for runtime input.
+The orbital weights and the selected space depend on the converged SCF result.
+
 ```cpp
 const auto selected = AVAS(hf, ref, {"N 2s", "N 2p"},
                            {.canonicalize = false});
@@ -18,8 +23,7 @@ const auto localized = SplitPM(selected);
 const CASCI ci(hf, localized);
 const MCSCF mc(hf, ref,
                MCSCFOrbitals{localized.ActiveOrbitals(),
-                             localized.InactiveOrbitals()},
-               MCSCFSTP<>{});
+                             localized.InactiveOrbitals()});
 const auto result = mc.WithInitialOrbitals(localized).Run(ctx, States(0));
 ```
 
@@ -59,7 +63,22 @@ the allowed tangent space. Pair-average filling determines splitting groups
 without modifying the density. A split group must contain each relevant
 partner and multiplet in full.
 
-For DHF, `NoPairProjectedAtomic` takes a seed in the full RKB layout and
+For DHF, `AVAS(mf, {"H 1s", "Br 4p"})` requires the latest SCF result to have converged.
+The spinor labels include both $j$ blocks of the Br shell.
+AutoQC projects the minimal atomic targets $T$ into the large-component
+basis $L$ and constructs the seed $A=[S_{LL}^{+} S_{LT};0]$. With electronic
+columns $E$ of the converged DHF reference, the target space is the span
+of $E E^† S A$. The occupied and virtual weights determine the CAS size.
+Inspect `Selection()` before interpreting energies or comparing geometries.
+
+In the [HBr example](../examples/25_hbr_4c_nevpt2.cpp), the eight target
+spinors give ten active spinors and eight active electrons. One pair of
+directions has occupied and virtual weights of about 0.237 and 0.763.
+Both pass the default 0.2 cutoff. For the same geometry and basis,
+`AVAS(mf, {"H 1s", "Br 4p"}, {.threshold = 0.3})` excludes the weaker
+occupied pair and selects six electrons in eight spinors.
+
+For a user-defined seed, `NoPairProjectedAtomic` takes the full RKB layout and
 projects it into the reference electronic space. The normalization uses
 the complete four-component metric. This normalized electronic-space
 target has a distinct projector identity and threshold meaning from
@@ -73,7 +92,7 @@ transform a compatible MPS before reuse.
 
 See [spatial and spinor AVAS and splitting](../examples/22_orbital_preparation.cpp),
 the [explicit RKB target](../examples/23_orbital_preparation_rkb.cpp), and
-[CASSCF and DMRG-SCF from prepared orbitals](../examples/24_prepared_mcscf.cpp).
+[CASSCF, STP-CASSCF and DMRG-SCF from prepared orbitals](../examples/24_prepared_mcscf.cpp).
 
 The spatial selection and spinor lift follow the published AVAS construction.
 The splitting boundaries use the pyblock2 convention.

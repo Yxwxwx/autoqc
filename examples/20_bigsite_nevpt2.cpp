@@ -5,9 +5,16 @@
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <string>
 #include <string_view>
 
+#include "ci/dmrg.hpp"
 #include "ic/dmrg_reference.hpp"
+#include "ic/spaces.hpp"
+#include "mcscf/mcscf.hpp"
+#include "mcscf/orbital.hpp"
+#include "mcscf/states.hpp"
+#include "mol/gto_types.hpp"
 #include "mol/mole_builder.hpp"
 #include "mrci/mps.hpp"
 #include "mrci/mps_checkpoint.hpp"
@@ -15,6 +22,8 @@
 #include "scf/rhf.hpp"
 #include "utils/msg.hpp"
 #include "utils/parallel.hpp"
+#include "utils/scratch.hpp"
+#include "utils/storage.hpp"
 
 namespace autoqc {
 
@@ -25,14 +34,15 @@ static void RunBigSiteExample() {
                                   .node_threads = 8,
                                   .node_memory_bytes = 4UZ << 30}});
   ExecutionContext context(runtime);
-  const auto mol = Mole::Create()
-                       .Atom("O", 0., 0., 0.)
-                       .Atom("H", .758, 0., .504)
-                       .Atom("H", -.746, .1, .514)
-                       .Angstrom()
-                       .Basis("sto-3g")
-                       .MaxMemory(512)
-                       .Build();
+  constexpr auto mol_plan = Mole::Create()
+                                .Atom("O", 0., 0., 0.)
+                                .Atom("H", .758, 0., .504)
+                                .Atom("H", -.746, .1, .514)
+                                .Angstrom()
+                                .Basis("sto-3g")
+                                .MaxMemory(512)
+                                .Prepare();
+  const auto mol = mol_plan.Build();
   RHF hf(mol);
   hf.WithBackend(GtoBackend::kLibcint);
   const auto scf = hf.Run(context);
@@ -70,8 +80,7 @@ static void RunBigSiteExample() {
 
     constexpr std::array active{3UZ, 4UZ, 5UZ};
     constexpr std::array inactive{0UZ, 1UZ, 2UZ};
-    const MCSCF dmrg(hf, scf, MCSCFOrbitals{active, inactive},
-                     MCSCFDMRG{solver});
+    const DMRGSCF dmrg(hf, scf, MCSCFOrbitals{active, inactive}, solver);
     const auto cas =
         dmrg.Run(context, States(Root(0, 0, 0)), MCSCFAlgorithm::kWMK,
                  {.integrals = GtoBackend::kLibcint});

@@ -12,7 +12,9 @@
 #include <limits>
 #include <span>
 #include <string_view>
+#include <tuple>
 #include <type_traits>
+#include <utility>
 
 #include <gtest/gtest.h>
 
@@ -20,7 +22,9 @@
 #include "ao2mo/kernels.hpp"
 #include "ao2mo/relativistic.hpp"
 #include "ao2mo/storage.hpp"
+#include "utils/allocator.hpp"
 #include "utils/cast.hpp"
+#include "utils/combinatorics.hpp"
 #if defined(AUTOQC_TEST_HAS_AUTODIFF)
 #include "ao2mo/response.hpp"
 #endif
@@ -70,10 +74,10 @@ TEST(AO2MO, HalfRelayAdjointReturnsEachComplexSeedToItsAOProducer) {
     std::array<C, width> transfer{};
     const NDArray<C, 2> work(panel, {rows, width});
     const auto value = [](std::size_t row, std::size_t col) {
-      return C(.2 + .13 * double(row), .03 * double(col + row));
+      return C(.2 + .13 * as<double>(row), .03 * as<double>(col + row));
     };
     const auto seed = [](std::size_t row, std::size_t col) {
-      return C(.6 - .11 * double(col), .07 * double(2 * row + col));
+      return C(.6 - .11 * as<double>(col), .07 * as<double>(2 * row + col));
     };
     double forward = 0., reverse = 0., expected = 0.;
     for (std::size_t i = 0; i < rows; ++i) {
@@ -150,6 +154,67 @@ TEST(AO2MO, HalfRelayAdjointReturnsEachComplexSeedToItsAOProducer) {
   }
   context.Close();
   runtime.Shutdown();
+}
+
+TEST(AO2MO, RealPairPanelsShareOnlyTheHalfTransform) {
+  constexpr auto n = 33UZ, k = 19UZ;
+  constexpr auto nk = k * (k + 1) / 2, count = n * (n + 1) / 2 * nk;
+  constexpr AOFrame bra{{}, AoRepresentation::kSpherical, n};
+  constexpr AOFrame ket{{}, AoRepresentation::kSpherical, k};
+  constexpr AO2MODataVersion version{{}, 1};
+  BudgetAllocator budget(SystemAllocator(), 4UZ << 20);
+  auto payload =
+      Buffer<double>::CreateForOverwrite(budget.GetAllocator(), count);
+  ASSERT_TRUE(payload);
+  auto input = std::move(payload).Value();
+  // S4 has no pair exchange. Both passes end in a short panel.
+  for (auto i = 0UZ; i < count; ++i) {
+    input.Data()[i] = as<double>(i + 1);
+  }
+  const auto source = AO2MORealPackedWorkspace::Source::Trusted(
+      {input.Span(), {count}}, {bra, bra, ket, ket}, version);
+  std::array<double, n * n> left{};
+  std::array<double, k * k> right{};
+  for (auto i = 0UZ; i < n; ++i) {
+    left[i * (n + 1)] = 1.;
+  }
+  for (auto i = 0UZ; i < k; ++i) {
+    right[i * (k + 1)] = 1.;
+  }
+  constexpr std::array a{32UZ, 0UZ, 8UZ, 31UZ, 8UZ},
+      b{15UZ, 6UZ, 0UZ, 14UZ, 2UZ};
+  const AO2MOSelection<double> x{bra, version, {left, {n, n}}, a},
+      y{ket, version, {right, {k, k}}, b};
+  const auto request = GeneralAO2MO(x, x, y, y);
+  std::array<double, 625> out{};
+  const auto pair = [](auto i, auto j) {
+    const auto hi = std::max(i, j);
+    return hi * (hi + 1) / 2 + std::min(i, j);
+  };
+  const auto run = [&](int threads, std::size_t limit) {
+    const auto old = budget.Stats().live_bytes;
+    AO2MORealPackedWorkspace plan(source, request, budget.GetAllocator(), limit,
+                                  8, {.max_threads = threads});
+    EXPECT_EQ(plan.Bytes(), sizeof(plan) + budget.Stats().live_bytes - old);
+    const auto before = budget.Stats().allocations;
+    out.fill(-1.);
+    plan.ExecuteInto(source, {out, request.Shape()});
+    EXPECT_EQ(before, budget.Stats().allocations);
+    auto it = out.begin();
+    for (auto p : a) {
+      for (auto q : a) {
+        for (auto r : b) {
+          for (auto s : b) {
+            EXPECT_EQ(*it++, as<double>(1 + pair(p, q) * nk + pair(r, s)));
+          }
+        }
+      }
+    }
+    return plan.Bytes();
+  };
+  const auto serial = run(1, 1UZ << 20);
+  EXPECT_EQ(run(2, serial + 4096), serial);
+  EXPECT_GE(run(2, 1UZ << 20), serial);
 }
 
 TEST(AO2MO, PackedAOInputsFeedBoundedComplexTransformWithoutRestore) {
@@ -630,7 +695,7 @@ TEST(AO2MO, GtoHalfPullbackReturnsAllFourCoefficientDirections) {
           {.scope = StorageScope::kRankLocal, .max_files = 1});
       const auto file = session.Register("half");
       const auto seed_value = [](std::size_t row, std::size_t col) {
-        return T(.1 * double(row + 1), -.3 * double(col + 1));
+        return T(.1 * as<double>(row + 1), -.3 * as<double>(col + 1));
       };
       const auto result = spill.Execute<true>(
           session, file, 3,
@@ -772,11 +837,14 @@ static void CheckActiveCoefficientDerivatives() {
         if (layout == 4) {
           stride = {9, 2};
         }
-        return AO2MOSelection<T>{
-            frames[i],
-            {{}, 1},
-            {c[i], {shape[i], 4}, stride, start, bool(conjugation & (2U << i))},
-            std::span(columns[i]).first(widths[i])};
+        return AO2MOSelection<T>{frames[i],
+                                 {{}, 1},
+                                 {c[i],
+                                  {shape[i], 4},
+                                  stride,
+                                  start,
+                                  as<bool>(conjugation & (2U << i))},
+                                 std::span(columns[i]).first(widths[i])};
       };
       auto request = GeneralAO2MO(select(0), select(1), select(2), select(3));
       const auto selections =
@@ -842,19 +910,23 @@ static void CheckActiveCoefficientDerivatives() {
           T dproduct{};
           for (std::size_t i = 0; i < 4; ++i) {
             auto term = dlegs[i];
-            for (std::size_t j = 0; j < 4; ++j)
-              if (i != j)
+            for (std::size_t j = 0; j < 4; ++j) {
+              if (i != j) {
                 term *= legs[j];
+              }
+            }
             dproduct += term;
           }
           auto ah = dseed[out] * AO2MOOracleConjugate(product) +
                     seed[out] * AO2MOOracleConjugate(dproduct);
-          if (source.IsConjugated())
+          if (source.IsConjugated()) {
             ah = AO2MOOracleConjugate(ah);
-          if constexpr (std::same_as<A, T>)
+          }
+          if constexpr (std::same_as<A, T>) {
             expected_ha[a_at] += ah;
-          else
+          } else {
             expected_ha[a_at] += std::real(ah);
+          }
           auto ag = seed[out] * AO2MOOracleConjugate(product);
           if (source.IsConjugated()) {
             ag = AO2MOOracleConjugate(ag);
@@ -873,22 +945,28 @@ static void CheckActiveCoefficientDerivatives() {
             }
             expected_tangent[out] += partial * dlegs[i];
             auto dpartial = da;
-            for (std::size_t j = 0; j < 4; ++j)
-              if (i != j)
-                dpartial *= legs[j];
             for (std::size_t j = 0; j < 4; ++j) {
-              if (i == j)
+              if (i != j) {
+                dpartial *= legs[j];
+              }
+            }
+            for (std::size_t j = 0; j < 4; ++j) {
+              if (i == j) {
                 continue;
+              }
               auto term = a * dlegs[j];
-              for (std::size_t k = 0; k < 4; ++k)
-                if (k != i && k != j)
+              for (std::size_t k = 0; k < 4; ++k) {
+                if (k != i && k != j) {
                   term *= legs[k];
+                }
+              }
               dpartial += term;
             }
             auto h = dseed[out] * AO2MOOracleConjugate(partial) +
                      seed[out] * AO2MOOracleConjugate(dpartial);
-            if ((i % 2 == 0) != selections[i].coefficients.IsConjugated())
+            if ((i % 2 == 0) != selections[i].coefficients.IsConjugated()) {
               h = AO2MOOracleConjugate(h);
+            }
             expected_hc[i][at[i]] += h;
             auto g = seed[out] * AO2MOOracleConjugate(partial);
             if ((i % 2 == 0) != selections[i].coefficients.IsConjugated()) {
@@ -928,8 +1006,9 @@ static void CheckActiveCoefficientDerivatives() {
                          std::span(scratch).first(v));
       EXPECT_EQ(scratch[v], T{23});
       ha.fill(A{.05});
-      for (auto& g : hc)
+      for (auto& g : hc) {
         g.fill(T{-.02});
+      }
       scratch[hessian] = T{29};
       for (int repetition = 1; repetition <= 2; ++repetition) {
         AO2MOVjpJvpInto<A, T>(source, frames, request, dao, directions, seed,
@@ -938,12 +1017,13 @@ static void CheckActiveCoefficientDerivatives() {
         EXPECT_EQ(scratch[hessian], T{29});
         for (std::size_t p = 0; p < 96; ++p) {
           max_second = std::max(
-              max_second,
-              std::abs(ha[p] - A{.05} - double(repetition) * expected_ha[p]));
-          for (std::size_t i = 0; i < 4; ++i)
-            max_second = std::max(
-                max_second, std::abs(hc[i][p] + T{.02} -
-                                     double(repetition) * expected_hc[i][p]));
+              max_second, std::abs(ha[p] - A{.05} -
+                                   as<double>(repetition) * expected_ha[p]));
+          for (std::size_t i = 0; i < 4; ++i) {
+            max_second = std::max(max_second, std::abs(hc[i][p] + T{.02} -
+                                                       as<double>(repetition) *
+                                                           expected_hc[i][p]));
+          }
         }
       }
       const auto old_ha = ha;
@@ -1009,8 +1089,9 @@ static void CheckActiveCoefficientDerivatives() {
             primal.ExecuteInto(source, request,
                                NDArray<T, 4>(shifted[side], widths));
             auto shifted_seed = seed;
-            for (std::size_t i = 0; i < seed.size(); ++i)
+            for (std::size_t i = 0; i < seed.size(); ++i) {
               shifted_seed[i] += step * dseed[i];
+            }
             const std::array<std::span<T>, 4> bars{
                 shifted_gc[side][0], shifted_gc[side][1], shifted_gc[side][2],
                 shifted_gc[side][3]};
@@ -1214,10 +1295,11 @@ TEST(AO2MO, ActiveCoefficientsPreflightRefreshCoalescingAndWorkers) {
                         hsource_common, hcoalesced,
                         std::span(workspace).first(h));
   EXPECT_EQ(hsource, hsource_common);
-  for (std::size_t p = 0; p < hcommon.size(); ++p)
+  for (std::size_t p = 0; p < hcommon.size(); ++p) {
     EXPECT_LT(std::abs(hcommon[p] - hbars[0][p] - hbars[1][p] - hbars[2][p] -
                        hbars[3][p]),
               1e-12);
+  }
   const auto saved_hsource = hsource;
   const auto saved_hcommon = hcommon;
   EXPECT_THROW((AO2MOVjpJvpInto<T, T>(source, frames, request, dao, directions,
@@ -1293,8 +1375,8 @@ static void CheckScalarSpinStorageDerivatives() {
   for (std::size_t p = 0; p < 16; ++p) {
     const auto mu = p / 8, nu = (p / 4) % 2;
     const auto rho = (p / 2) % 2, lambda = p % 2;
-    ao[p] = double((mu + nu + 1) * (rho + lambda + 1)) / 9;
-    dao[p] = std::sin(double(p + 1)) / 11;
+    ao[p] = as<double>((mu + nu + 1) * (rho + lambda + 1)) / 9;
+    dao[p] = std::sin(as<double>(p + 1)) / 11;
     for (std::size_t leg = 0; leg < 4; ++leg) {
       c[leg][p] = AO2MOTestValue<T>(p + 7 * leg);
       dc[leg][p] = AO2MOTestValue<T>(p + 11 * leg + 31);
@@ -1350,9 +1432,11 @@ static void CheckScalarSpinStorageDerivatives() {
           T dproduct{};
           for (std::size_t k = 0; k < 4; ++k) {
             auto term = direction[k];
-            for (std::size_t j = 0; j < 4; ++j)
-              if (k != j)
+            for (std::size_t j = 0; j < 4; ++j) {
+              if (k != j) {
                 term *= leg[j];
+              }
+            }
             dproduct += term;
           }
           expected_ha[in] +=
@@ -1371,16 +1455,21 @@ static void CheckScalarSpinStorageDerivatives() {
             }
             expected_tangent[out] += partial * direction[k];
             T dpartial{dao[in]};
-            for (std::size_t j = 0; j < 4; ++j)
-              if (j != k)
-                dpartial *= leg[j];
             for (std::size_t j = 0; j < 4; ++j) {
-              if (j == k)
+              if (j != k) {
+                dpartial *= leg[j];
+              }
+            }
+            for (std::size_t j = 0; j < 4; ++j) {
+              if (j == k) {
                 continue;
+              }
               auto term = T{ao[in]} * direction[j];
-              for (std::size_t l = 0; l < 4; ++l)
-                if (l != j && l != k)
+              for (std::size_t l = 0; l < 4; ++l) {
+                if (l != j && l != k) {
                   term *= leg[l];
+                }
+              }
               dpartial += term;
             }
             expected_hc[k][at[k]] += AO2MOOracleConjugate(
@@ -1434,9 +1523,9 @@ static void CheckScalarSpinStorageDerivatives() {
       maximum = std::max(maximum,
                          std::abs(ga[i] - .03 - repetition * expected_ga[i]));
       for (std::size_t leg = 0; leg < 4; ++leg) {
-        maximum = std::max(maximum,
-                           std::abs(gc[leg][i] + T{.04} -
-                                    double(repetition) * expected_gc[leg][i]));
+        maximum = std::max(
+            maximum, std::abs(gc[leg][i] + T{.04} -
+                              as<double>(repetition) * expected_gc[leg][i]));
       }
     }
   }
@@ -1446,10 +1535,11 @@ static void CheckScalarSpinStorageDerivatives() {
     for (std::size_t i = 0; i < 16; ++i) {
       max_second =
           std::max(max_second, std::abs(ha[i] - repeat * expected_ha[i]));
-      for (std::size_t leg = 0; leg < 4; ++leg)
+      for (std::size_t leg = 0; leg < 4; ++leg) {
         max_second = std::max(
             max_second,
-            std::abs(hc[leg][i] - double(repeat) * expected_hc[leg][i]));
+            std::abs(hc[leg][i] - as<double>(repeat) * expected_hc[leg][i]));
+      }
     }
   }
   EXPECT_LT(max_second, 1e-12);
@@ -2276,7 +2366,7 @@ static void CheckGtoOutcore(ExecutionContext& context, const Mole& mol,
                 session.Remove(id);
               } else {
                 const auto weight = [](std::size_t r, std::size_t c) {
-                  return .1 * double(r + 1) + .3 * double(c);
+                  return .1 * as<double>(r + 1) + .3 * as<double>(c);
                 };
                 double on_owner = 0., on_source = 0.;
                 const auto reverse = work.RelayAdjointInto(

@@ -14,9 +14,13 @@
 #include <numbers>
 #include <span>
 
+#include <core/integral_general.hpp>
+
 #include "ci/dmrg.hpp"
 #include "ci/rdm.hpp"
 #include "ci/rdm_layout.hpp"
+#include "utils/allocator.hpp"
+#include "utils/combinatorics.hpp"
 
 namespace autoqc {
 
@@ -26,7 +30,7 @@ template <class T>
 struct DMRGCanonicalSink {
   std::span<T> output;
   ICRDMStorageLayout layout;
-  std::span<const std::uint64_t> site_to_active{};
+  std::span<const std::uint64_t> site_to_active;
   std::size_t sites = 0, rank = 0, row_size = 0;
   double scale = 1.;
 
@@ -52,11 +56,11 @@ struct DMRGCanonicalSink {
                                    2. * std::numbers::sqrt2, 4.};
       scale = factors[k];
       if (k == 4 && layout == ICRDMStorageLayout::kPartialPacked) {
-        row_size = WickMultisetCombinationCount(ArrayMultiply(n, n), 2);
+        row_size = MultisetCombinationCount(ArrayMultiply(n, n), 2);
         return;
       }
     } else if (layout == ICRDMStorageLayout::kFullPacked) {
-      row_size = WickCombinationCount(n, k);
+      row_size = CombinationCount(n, k);
       return;
     }
     row_size = 1;
@@ -65,7 +69,7 @@ struct DMRGCanonicalSink {
     }
   }
 
-  void Add(std::uint64_t raw, T value) const noexcept {
+  void Add(std::uint64_t raw, T value) const {
     if (output.empty() || value == T{}) {
       return;
     }
@@ -148,7 +152,7 @@ struct DMRGCanonicalSink {
   struct Entry {
     const DMRGCanonicalSink& sink;
     std::uint64_t raw;
-    void operator+=(T value) const noexcept {
+    void operator+=(T value) const {
       sink.Add(raw, value);
     }
   };

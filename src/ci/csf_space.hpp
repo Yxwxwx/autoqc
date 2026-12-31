@@ -7,18 +7,23 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory_resource>
+#include <new>
 #include <span>
+#include <utility>
+#include <vector>
 
 #include "ci/abelian_space.hpp"
 #include "ci/integrals.hpp"
 #include "ci/space.hpp"
 #include "utils/allocator.hpp"
 #include "utils/cast.hpp"
+#include "utils/lapack.hpp"
 #include "utils/solver.hpp"
 
 namespace autoqc {
 
-enum class CISpinStep { kEmpty, kRaise, kLower, kDouble };
+enum class CISpinStep : std::uint8_t { kEmpty, kRaise, kLower, kDouble };
 
 // A DRT vertex specifies the electron count, intermediate spin and irrep.
 // Suffix counts rank complete paths without storing occupation or spin lists.
@@ -252,13 +257,18 @@ class CISpinCSFSpace {
 
   template <LapackScalar T>
   double Diagonal(const CISpatialHamiltonianView<T>& h, std::size_t row) {
-    PathInto(row, path_.Span());
+    return Diagonal(h, row, path_.Span());
+  }
+  template <LapackScalar T>
+  double Diagonal(const CISpatialHamiltonianView<T>& h, std::size_t row,
+                  std::span<CISpinStep> path) const {
+    PathInto(row, path);
     const auto one = h.one_body[0];
     const auto eri = h.same_spin[0];
     double value = h.core_energy;
     std::size_t spin = 0;
     for (std::size_t p = 0; p < orbitals_; ++p) {
-      const auto step = path_.Data()[p];
+      const auto step = path[p];
       const auto np = SiteElectrons(step);
       if (!np) {
         continue;
@@ -272,7 +282,7 @@ class CISpinCSFSpace {
       auto prefix_spin = spin;
       double projection = np == 1 ? SpinProjection(spin, step) : 0.;
       for (std::size_t q = p + 1; q < orbitals_; ++q) {
-        const auto next = path_.Data()[q];
+        const auto next = path[q];
         const auto nq = SiteElectrons(next);
         if (!nq) {
           continue;
@@ -299,6 +309,211 @@ class CISpinCSFSpace {
   }
 
  private:
+  template <LapackScalar, class>
+  friend class CISpinGraphSigma;
+
+  // Paired DRT paths can be indexed by the first open endpoint and the
+  // signs of delta-N and delta-2S. Keep the row generator for deep graphs,
+  // non-self-dual irreps or ranges too large for the compact indices.
+  bool CanBatchGenerators() const {
+    return orbitals_ <= 64 && CanCountAllGeneratorLinks() &&
+           Dimension() <= std::numeric_limits<std::uint32_t>::max() &&
+           std::ranges::all_of(labels_,
+                               [](auto g) { return Group::Dual(g) == g; });
+  }
+
+  // Each edge advances two DRT prefixes. Closing an excitation restores
+  // equal spins and populations, so all unchanged suffixes have equal rank.
+  // A terminal edge emits this entire interval with one recoupling factor.
+  struct GeneratorRuns {
+    using Index = std::uint32_t;
+    struct Edge {
+      Index ket, bra, ket_size, bra_size, next, links;
+      double factor;
+    };
+    struct Node {
+      Index first = 0;
+      std::uint64_t links = 0;
+    };
+
+    std::pmr::vector<Edge> edges;
+    Index channels;
+    Node root;
+
+    // Only prefixes that cross an ownership boundary need to be expanded.
+    // The caller has checked that the full root count fits the index type.
+    std::size_t CountOwned(std::size_t first, std::size_t end) const {
+      const auto count = [&](auto& self, Index node,
+                             std::size_t bra) -> std::size_t {
+        auto total = 0UZ;
+        for (auto edge = edges.data() + node; edge->ket_size; ++edge) {
+          const auto lo = bra + edge->bra, hi = lo + edge->bra_size;
+          if (hi <= first || lo >= end) {
+            continue;
+          }
+          if (first <= lo && hi <= end) {
+            total += edge->links;
+          } else if (edge->next < channels) {
+            total += std::min(end, hi) - std::max(first, lo);
+          } else {
+            total += self(self, edge->next - channels, lo);
+          }
+        }
+        return total;
+      };
+      return count(count, root.first, 0);
+    }
+
+    template <class Emit>
+    void Visit(std::size_t first, std::size_t end, std::size_t owner_first,
+               std::size_t owner_end, Emit emit) const {
+      const auto walk = [&](auto& self, Index node, std::size_t ket,
+                            std::size_t bra, double weight) -> void {
+        for (auto edge = edges.data() + node; edge->ket_size; ++edge) {
+          const auto x = ket + edge->ket, y = bra + edge->bra;
+          if (x >= end || x + edge->ket_size <= first || y >= owner_end ||
+              y + edge->bra_size <= owner_first) {
+            continue;
+          }
+          const auto next = edge->next;
+          const auto value = weight * edge->factor;
+          if (next >= channels) {
+            self(self, next - channels, x, y, value);
+            continue;
+          }
+          const auto lo =
+              std::max(std::max(x, first) - x, std::max(y, owner_first) - y);
+          const auto hi = std::min(
+              {end - x, owner_end - y, as<std::size_t>(edge->ket_size)});
+          if (lo < hi) {
+            emit(x + lo, y + lo - owner_first, hi - lo, next, value);
+          }
+        }
+      };
+      walk(walk, root.first, 0, 0, 1.);
+    }
+  };
+
+  GeneratorRuns PrepareGeneratorRuns(
+      const CISpinCSFSpace& destination,
+      std::span<const std::array<std::size_t, 2>> channels,
+      std::pmr::memory_resource* resource) const {
+    using Index = typename GeneratorRuns::Index;
+    using Node = typename GeneratorRuns::Node;
+    CheckGeneratorDestination(destination);
+    const auto n = orbitals_;
+    const auto stride = 4 * n + 1;
+    const auto width = as<Index>(channels.size());
+    std::pmr::vector<Index> ids(n * n, width, resource);
+    // The ket is an intermediate path, so visit the adjoint channel.
+    for (Index c = 0; c < width; ++c) {
+      const auto [q, p] = channels[c];
+      ids[p * n + q] = c;
+    }
+    std::pmr::vector<Node> memo(ArrayMultiply(counts_.Size(), stride), Node{},
+                                resource);
+    std::pmr::vector<typename GeneratorRuns::Edge> edges(resource);
+    edges.push_back({});
+    const auto build = [&](auto& self, std::size_t i, Vertex ket, Vertex bra,
+                           std::size_t lower) -> Node {
+      if (i == n) {
+        return {};
+      }
+      const bool open = lower != n;
+      const bool create = bra.electrons > ket.electrons;
+      const auto state =
+          open ? 1UZ + 4UZ * lower + 2UZ * create + (bra.spin > ket.spin) : 0;
+      auto& node = memo[Offset(i, ket) * stride + state];
+      if (node.first) {
+        return node;
+      }
+      // At most one branch per step pair and one diagonal per common step.
+      std::array<typename GeneratorRuns::Edge,
+                 kSteps.size() * (kSteps.size() + 1)>
+          out;
+      auto used = 0UZ;
+      Index x = 0;
+      for (const auto a : kSteps) {
+        auto kn = ket;
+        if (!Advance(i, a, kn)) {
+          continue;
+        }
+        const auto nx = as<Index>(Count(i + 1, kn));
+        if (!nx) {
+          continue;
+        }
+        const auto na = SiteElectrons(a);
+        Index y = 0;
+        for (const auto b : kSteps) {
+          auto bn = bra;
+          if (!Advance(i, b, bn)) {
+            continue;
+          }
+          const auto ny = as<Index>(destination.Count(i + 1, bn));
+          if (!ny) {
+            continue;
+          }
+          const auto nb = SiteElectrons(b);
+          const auto branch = [&](std::size_t first, double factor) {
+            const auto child = self(self, i + 1, kn, bn, first);
+            if (child.links) {
+              node.links += child.links;
+              const auto links = std::min<std::uint64_t>(
+                  child.links, std::numeric_limits<Index>::max());
+              out[used++] = {
+                  x, y, nx, ny, width + child.first, as<Index>(links), factor};
+            }
+          };
+          const auto emit = [&](std::size_t p, std::size_t q, double factor) {
+            if (const auto id = ids[p * n + q]; id < width) {
+              ArrayRequire(nx == ny, ArrayErrorCode::kBackend);
+              node.links += nx;
+              out[used++] = {x, y, nx, ny, id, nx, factor};
+            }
+          };
+          const bool adjacent =
+              kn.spin == bn.spin + 1 || bn.spin == kn.spin + 1;
+          if (!open) {
+            if (a == b) {
+              branch(n, 1.);
+              if (na) {
+                emit(i, i, na);
+              }
+            } else if (adjacent && (na + 1 == nb || nb + 1 == na)) {
+              // The opening orientation and each singly occupied site up
+              // to, but excluding, the closing endpoint supply the parity.
+              const auto sign = ((nb < na) ^ (na == 1)) ? -1. : 1.;
+              branch(i, sign * EndpointRecoupling(true, nb > na, na == 1,
+                                                  ket.spin, kn.spin, bra.spin));
+            }
+          } else if (na == nb && adjacent) {
+            branch(lower, na == 1
+                              ? -SpectatorRecoupling(a, b, ket.spin, bra.spin)
+                              : 1.);
+          } else if (kn.spin == bn.spin && kn.electrons == bn.electrons) {
+            emit(create ? lower : i, create ? i : lower,
+                 EndpointRecoupling(false, create, na == 1, ket.spin, kn.spin,
+                                    bra.spin));
+          }
+          y += ny;
+        }
+        x += nx;
+      }
+      // The indexed cache cannot admit more than UINT32_MAX links.
+      node.links = std::min(node.links, std::uint64_t{1} << 32);
+      if (edges.size() > std::numeric_limits<Index>::max() - width) {
+        throw std::bad_alloc{};
+      }
+      node.first = as<Index>(edges.size());
+      edges.insert(edges.end(), out.begin(), out.begin() + used);
+      edges.push_back({});
+      return node;
+    };
+    const Vertex start{0, 0, Group::kIdentity};
+    const auto root = build(build, 0, start, start, n);
+    return {std::move(edges), width, root};
+  }
+
   void CheckGeneratorDestination(const CISpinCSFSpace& destination) const {
     ArrayRequire(orbitals_ == destination.orbitals_ &&
                      electrons_ == destination.electrons_ &&
@@ -360,7 +575,8 @@ class CISpinCSFSpace {
             first_n < 2 && last_n && (all_charges || pair == charge);
         const bool reverse =
             last_n < 2 && first_n && (all_charges || pair == conjugate_charge);
-        const auto count = closed * (unsigned(forward) + unsigned(reverse));
+        const auto count =
+            closed * (as<unsigned>(forward) + as<unsigned>(reverse));
         if (count > capacity - size) {
           return false;
         }
@@ -467,7 +683,7 @@ class CISpinCSFSpace {
           }
         }
         if (np && target_irrep_ == destination.target_irrep_) {
-          use(channel, row, double(np));
+          use(channel, row, as<double>(np));
         }
         continue;
       }
@@ -822,7 +1038,7 @@ class CISpinCSFSpace {
   void VisitDeterminants(std::span<Word> bits, std::size_t p, std::size_t spin,
                          std::ptrdiff_t m, std::ptrdiff_t singles,
                          double weight, F& use) const {
-    if (std::abs(std::ptrdiff_t(target_spin_) - m) > singles) {
+    if (std::abs(as<std::ptrdiff_t>(target_spin_) - m) > singles) {
       return;
     }
     if (p == orbitals_) {

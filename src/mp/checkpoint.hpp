@@ -1,6 +1,7 @@
 #ifndef AUTOQC_MP_CHECKPOINT_HPP
 #define AUTOQC_MP_CHECKPOINT_HPP
 
+#include "mol/basis.hpp"
 #include "mp/distributed.hpp"
 #include "utils/cast.hpp"
 
@@ -16,13 +17,36 @@
 #include <cstdint>
 #include <limits>
 #include <list>
-#include <memory_resource>
 #include <optional>
 #include <span>
 #include <string_view>
+#include <system_error>
+#include <type_traits>
 #include <utility>
 
+#if defined(__GLIBCXX__) && __has_include(<bits/c++config.h>)
+#include <bits/c++config.h>
+#endif
+
+#include "mol/gto_types.hpp"
+#include "mol/mole.hpp"
 #include "mol/mole_io.hpp"
+#include "mp/distributed_kernels.hpp"
+#include "mp/distributed_series.hpp"
+#include "mp/molecular_distributed.hpp"
+#include "mp/mp.hpp"
+#include "mp/orbital.hpp"
+#include "mp/series.hpp"
+#include "scf/iteration.hpp"
+#include "utils/ga.hpp"
+#include "utils/lapack.hpp"
+#include "utils/memory_plan.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/scratch.hpp"
+#include "utils/storage.hpp"
+#include "utils/threading.hpp"
+#include "wavefunction.hpp"
+#include "wick/distributed.hpp"
 #if __has_include("mp/distributed_kernels.hpp")
 #include "mp/series_orbital.hpp"
 #endif
@@ -32,7 +56,7 @@
 namespace autoqc {
 
 // Logical checkpoint schema. All words have a portable unsigned representation.
-enum class RMP2CheckpointField : std::size_t {
+enum class RMP2CheckpointField : std::uint8_t {
   kMagic,
   kSchema,
   kScalar,
@@ -52,16 +76,8 @@ enum class RMP2CheckpointField : std::size_t {
 using RMP2CheckpointHeader =
     std::array<std::uint64_t, as<std::size_t>(RMP2CheckpointField::kCount)>;
 
-static constexpr std::size_t RMP2CheckpointIndex(RMP2CheckpointField field) {
+constexpr std::size_t RMP2CheckpointIndex(RMP2CheckpointField field) {
   return as<std::size_t>(field);
-}
-
-template <LapackScalar T>
-static void HashMPCheckpointValue(BasisHash& hash, T value) {
-  hash.Word(std::bit_cast<std::uint64_t>(std::real(value)));
-  if constexpr (!std::same_as<T, double>) {
-    hash.Word(std::bit_cast<std::uint64_t>(std::imag(value)));
-  }
 }
 
 template <LapackScalar T>
@@ -93,9 +109,9 @@ static RMP2CheckpointHeader RMP2CheckpointReference(const SCFResult<T>& scf,
   const auto c = scf.Coefficients();
   for (const auto col : columns.Span().first(ArraySizeAdd(no, nv))) {
     hash.Word(col);
-    HashMPCheckpointValue(hash, scf.Energies()[col]);
+    hash.Scalar(scf.Energies()[col]);
     for (std::size_t row = 0; row < frame.dimension; ++row) {
-      HashMPCheckpointValue(hash, c.At({row, col}));
+      hash.Scalar(c.At({row, col}));
     }
   }
   RMP2CheckpointHeader words{0x4151524d5032,
@@ -127,7 +143,7 @@ static std::array<std::uint64_t, 4> RMP2CheckpointPayloadDigest(
       const auto lease = value.LocalTile(tile);
       for (const auto x : lease.View().Storage()) {
         ArrayRequire(SolverFinite(x), ArrayErrorCode::kNumeric);
-        HashMPCheckpointValue(hash, x);
+        hash.Scalar(x);
       }
       std::array<std::uint64_t, 4> digest{};
       EncodeMoleDigest(hash.Finish(), digest);
@@ -155,20 +171,11 @@ static std::array<std::uint64_t, 4> RMP2CheckpointPayloadDigest(
   return global;
 }
 
-static constexpr std::size_t kRMP2CheckpointTransferBytes = 64 * 1024;
+static constexpr std::size_t kRMP2CheckpointTransferBytes = 64UZ * 1024;
 
 static constexpr std::size_t RMP2CheckpointCacheBytes() {
   constexpr HdfCacheLimits cache;
   return cache.chunk_bytes + cache.metadata_bytes + cache.sieve_bytes;
-}
-
-static std::size_t RMP2CheckpointAvailable(const Mole& molecule,
-                                           const ExecutionContext& context) {
-  const auto process = AcquireDefaultResources();
-  const auto used = process->Limit() - process->AvailableBytes();
-  const auto limit = context.MemoryLimit();
-  return std::min(molecule.ResourceOwner()->AvailableBytes(),
-                  limit - std::min(limit, used));
 }
 
 template <LapackScalar T>
@@ -178,7 +185,7 @@ static auto RMP2CheckpointArrays(std::array<std::size_t, 2> shape) {
                     CheckpointArray<T, 2>("amplitudes", shape)};
 }
 
-static std::size_t RMP2CheckpointRoom(const Mole& molecule,
+inline std::size_t RMP2CheckpointRoom(const Mole& molecule,
                                       const ExecutionContext& context,
                                       std::size_t payload_bytes = 0,
                                       std::size_t entries = 2) {
@@ -187,7 +194,7 @@ static std::size_t RMP2CheckpointRoom(const Mole& molecule,
       payload_bytes, RMP2CheckpointCacheBytes() +
                          ArrayMultiply(entries, sizeof(CheckpointEntry)) +
                          sizeof(ScratchPath));
-  const auto available = RMP2CheckpointAvailable(molecule, context);
+  const auto available = molecule.AvailableBytes(context.MemoryLimit());
   ArrayRequire(
       available >= ArraySizeAdd(fixed, sizeof(std::complex<double>) * 2),
       ArrayErrorCode::kWorkspace);
@@ -212,7 +219,7 @@ ScratchPath RestrictedMP2Method<Reference>::SaveCheckpoint(
     ArrayRequire(session.Scope() != StorageScope::kRankLocal && r.converged &&
                      &tensor.Descriptor().Context() == &context,
                  ArrayErrorCode::kLayout);
-    const auto available = RMP2CheckpointAvailable(molecule, context);
+    const auto available = molecule.AvailableBytes(context.MemoryLimit());
     header = RMP2CheckpointReference(
         scf, frozen_core_, reference_.HamiltonianModel().CoulombScale(),
         available);
@@ -241,9 +248,7 @@ ScratchPath RestrictedMP2Method<Reference>::SaveCheckpoint(
   const auto digest = RMP2CheckpointPayloadDigest(
       context, std::span(header).first(header.size() - 4), tensor);
   std::ranges::copy(digest, header.end() - digest.size());
-  const auto io_bytes =
-      kRMP2CheckpointTransferBytes -
-      context.MaxCount(kRMP2CheckpointTransferBytes - local_room);
+  const auto io_bytes = context.MinCount(local_room);
   using Reserve = decltype(owner->ReserveExternalBytes(0));
   std::optional<Reserve> cache;
   context.Validate([&] {
@@ -290,8 +295,9 @@ RestrictedMP2Method<Reference>::LoadCheckpoint(ExecutionContext& context,
   context.Validate([&] {
     reference_.Validate();
     scale = reference_.HamiltonianModel().CoulombScale();
-    expected = RMP2CheckpointReference(
-        scf, frozen_core_, scale, RMP2CheckpointAvailable(molecule, context));
+    expected =
+        RMP2CheckpointReference(scf, frozen_core_, scale,
+                                molecule.AvailableBytes(context.MemoryLimit()));
     report.frozen_core = frozen_core_;
     report.occupied =
         expected[RMP2CheckpointIndex(RMP2CheckpointField::kOccupied)];
@@ -302,9 +308,7 @@ RestrictedMP2Method<Reference>::LoadCheckpoint(ExecutionContext& context,
     local_room = RMP2CheckpointRoom(molecule, context, payload);
   });
   context.MatchWords(expected);
-  const auto io_bytes =
-      kRMP2CheckpointTransferBytes -
-      context.MaxCount(kRMP2CheckpointTransferBytes - local_room);
+  const auto io_bytes = context.MinCount(local_room);
   using Reserve = decltype(owner->ReserveExternalBytes(0));
   std::optional<Reserve> cache;
   context.Validate([&] {
@@ -378,7 +382,7 @@ RestrictedMP2Method<Reference>::LoadCheckpoint(ExecutionContext& context,
 }
 
 // Report fields and digests describe canonical tile indices independent of P.
-enum class SpinMP2CheckpointWord : std::size_t {
+enum class SpinMP2CheckpointWord : std::uint8_t {
   kCorrelation = 11,
   kImaginary,
   kResidual,
@@ -391,7 +395,7 @@ enum class SpinMP2CheckpointWord : std::size_t {
   kPayload = 26,
   kCount = 30
 };
-enum class SpinMP2CheckpointFamily : std::uint64_t { kUhf, kRohf, kGhf };
+enum class SpinMP2CheckpointFamily : std::uint8_t { kUhf, kRohf, kGhf };
 
 static constexpr auto SpinMP2CheckpointIndex(SpinMP2CheckpointWord field) {
   return std::to_underlying(field);
@@ -418,26 +422,26 @@ static SpinMP2CheckpointHeader SpinMP2CheckpointReference(
   }
   for (std::size_t spin = 0; spin < scf.Channels(); ++spin) {
     for (const auto occ : scf.Occupations(spin)) {
-      HashMPCheckpointValue(hash, occ);
+      hash.Scalar(occ);
     }
     for (const auto e : scf.Energies(spin)) {
-      HashMPCheckpointValue(hash, e);
+      hash.Scalar(e);
     }
     const auto c = scf.Coefficients(spin);
     for (std::size_t i = 0; i < c.shape()[0]; ++i) {
       for (std::size_t j = 0; j < rank; ++j) {
-        HashMPCheckpointValue(hash, c.At({i, j}));
+        hash.Scalar(c.At({i, j}));
       }
     }
     if constexpr (family == Family::kRohf) {
       for (const auto value : scf.Fock(spin).Storage()) {
-        HashMPCheckpointValue(hash, value);
+        hash.Scalar(value);
       }
     }
   }
   if constexpr (family == Family::kRohf) {
     for (const auto value : scf.Overlap().Storage()) {
-      HashMPCheckpointValue(hash, value);
+      hash.Scalar(value);
     }
   }
   SpinMP2CheckpointHeader header{
@@ -469,7 +473,7 @@ static void SpinMP2CheckpointGauge(SpinMP2CheckpointHeader& header,
     hash.Word(memory.counts[slot]);
     for (const auto value :
          values.subspan(memory.offsets[slot], memory.counts[slot])) {
-      HashMPCheckpointValue(hash, value);
+      hash.Scalar(value);
     }
   }
   EncodeMoleDigest(
@@ -564,8 +568,7 @@ ScratchPath SpinMP2Method<Reference>::SaveCheckpoint(
   context.MatchWords(header);
   const auto digest = SpinMP2CheckpointPayload(context, header, result.blocks_);
   std::ranges::copy(digest, header.end() - digest.size());
-  const auto io_bytes = kRMP2CheckpointTransferBytes -
-                        context.MaxCount(kRMP2CheckpointTransferBytes - room);
+  const auto io_bytes = context.MinCount(room);
   const auto owner = molecule.ResourceOwner();
   std::optional<decltype(owner->ReserveExternalBytes(0))> cache;
   context.Validate([&] {
@@ -613,7 +616,7 @@ SpinMP2Method<Reference>::LoadCheckpoint(ExecutionContext& context,
   const auto frame = MakeAOFrame(molecule.View(), AoRepresentation::kSpherical);
   const auto scale = reference_.HamiltonianModel().CoulombScale();
   const auto available = [&] {
-    return RMP2CheckpointAvailable(molecule, context);
+    return molecule.AvailableBytes(context.MemoryLimit());
   };
   DistributedSpinMP2Result<W, T> result(scf);
   auto& report = result.report_;
@@ -656,8 +659,7 @@ SpinMP2Method<Reference>::LoadCheckpoint(ExecutionContext& context,
     }
     room = RMP2CheckpointRoom(molecule, context, payload, kBlocks + 1);
   });
-  const auto io_bytes = kRMP2CheckpointTransferBytes -
-                        context.MaxCount(kRMP2CheckpointTransferBytes - room);
+  const auto io_bytes = context.MinCount(room);
   std::optional<decltype(owner->ReserveExternalBytes(0))> cache;
   context.Validate([&] {
     cache.emplace(owner->ReserveExternalBytes(RMP2CheckpointCacheBytes()));
@@ -737,12 +739,12 @@ SpinMP2Method<Reference>::LoadCheckpoint(ExecutionContext& context,
 }
 
 #if __has_include("mp/distributed_kernels.hpp")
-enum class MPSeriesCheckpointWord : std::size_t {
+enum class MPSeriesCheckpointWord : std::uint8_t {
   kReference = 9,
   kDigest = 13,
   kCount = 17
 };
-enum class MPSeriesCheckpointFamily : std::uint64_t { kRhf, kRohf, kUhf, kGhf };
+enum class MPSeriesCheckpointFamily : std::uint8_t { kRhf, kRohf, kUhf, kGhf };
 
 // Fixed-orbital series use the same logical amplitude tiles at every rank
 // count. Persist coefficients to retain the actual semicanonical gauge.
@@ -885,7 +887,7 @@ static auto DescribeMPSeriesCheckpoint(const SCFResult<T>& scf,
   const auto values = [&](auto storage) {
     for (const auto value : storage) {
       ArrayRequire(SolverFinite(value), ArrayErrorCode::kNumeric);
-      HashMPCheckpointValue(scientific, value);
+      scientific.Scalar(value);
     }
   };
   values(std::array{scf.Report().energy, scale});
@@ -931,7 +933,7 @@ static void HashMPSeriesTile(std::array<std::uint64_t, 4>& digest,
   }
   for (const auto value : values) {
     ArrayRequire(SolverFinite(value), ArrayErrorCode::kNumeric);
-    HashMPCheckpointValue(hash, value);
+    hash.Scalar(value);
   }
   std::array<std::uint64_t, 4> words{};
   EncodeMoleDigest(hash.Finish(), words);
@@ -952,7 +954,7 @@ static auto MPSeriesCheckpointDigest(
     const auto numbers = [&](auto values) {
       for (const auto value : values) {
         ArrayRequire(SolverFinite(value), ArrayErrorCode::kNumeric);
-        HashMPCheckpointValue(hash, value);
+        hash.Scalar(value);
       }
     };
     for (const auto word : prefix) {
@@ -1060,7 +1062,7 @@ ScratchPath MPSeriesMethod<order, Ref>::SaveSeriesCheckpoint(
                                scale, chart != nullptr),
                  ArrayErrorCode::kLayout);
     layout.emplace(r, result.Frame().dimension, chart != nullptr);
-    ArrayRequire(bool(archived_digest) == !sources.empty(),
+    ArrayRequire(as<bool>(archived_digest) == !sources.empty(),
                  ArrayErrorCode::kLayout);
     ArrayRequire(!chart || (chart->point.size() == layout->ChartSize() &&
                             chart->gradient.size() == layout->ChartSize()),
@@ -1074,8 +1076,7 @@ ScratchPath MPSeriesMethod<order, Ref>::SaveSeriesCheckpoint(
           std::to_underlying(MPSeriesCheckpointWord::kDigest)),
       *layout, result, result.blocks_, result.left_, chart, archived_digest);
   std::ranges::copy(digest, header.end() - digest.size());
-  const auto io_bytes = kRMP2CheckpointTransferBytes -
-                        context.MaxCount(kRMP2CheckpointTransferBytes - room);
+  const auto io_bytes = context.MinCount(room);
   if (transfer_peak) {
     *transfer_peak = ArraySizeAdd(
         ArraySizeAdd(io_bytes, sizeof(ScratchPath)),
@@ -1474,7 +1475,7 @@ MPSeriesMethod<order, Ref>::LoadSeriesCheckpoint(
     constexpr auto spins = std::same_as<W, GhfWaveFunction> ? 1UZ : 2UZ;
     const auto elements = ArrayMultiply(spins, scf.Report().rank);
     ArrayRequire(ArrayMultiply(elements, sizeof(std::size_t)) <=
-                     RMP2CheckpointAvailable(molecule, context),
+                     molecule.AvailableBytes(context.MemoryLimit()),
                  ArrayErrorCode::kWorkspace);
     {
       auto selected = GtoAllocate<std::size_t>(allocator, elements);
@@ -1498,8 +1499,7 @@ MPSeriesMethod<order, Ref>::LoadSeriesCheckpoint(
         RMP2CheckpointRoom(molecule, context, payload, layout->Specs().size());
   });
   context.MatchWords(expected);
-  const auto io_bytes = kRMP2CheckpointTransferBytes -
-                        context.MaxCount(kRMP2CheckpointTransferBytes - room);
+  const auto io_bytes = context.MinCount(room);
   std::optional<decltype(owner->ReserveExternalBytes(0))> cache;
   context.Validate([&] {
     cache.emplace(owner->ReserveExternalBytes(RMP2CheckpointCacheBytes()));
@@ -1611,7 +1611,7 @@ ScratchPath OOMPMethod<Reference, Work>::SaveCheckpoint(
     ScratchSession& session,
     const DistributedOOMPResult<Reference, Work>& result, std::string_view name,
     std::uint64_t generation) const
-  requires(kDistributed)
+  requires kDistributed
 {
   auto& context = session.Context();
   context.Require(result.report_.output_valid && result.current_,
@@ -1631,7 +1631,7 @@ template <class Reference, class Work>
 auto OOMPMethod<Reference, Work>::LoadCheckpoint(ExecutionContext& context,
                                                  std::string_view path,
                                                  std::uint64_t generation) const
-  requires(kDistributed)
+  requires kDistributed
 {
   using Provider = MPDistributedProvider<T>;
   auto result = DistributedOOMPResult<Reference, Work>(reference_);
@@ -1644,7 +1644,7 @@ auto OOMPMethod<Reference, Work>::LoadCheckpoint(ExecutionContext& context,
     const auto count = ArraySizeAdd(result.report_.coordinates[0],
                                     result.report_.coordinates[1]);
     ArrayRequire(ArrayMultiply(ArrayMultiply(2, count), sizeof(T)) <=
-                     RMP2CheckpointAvailable(molecule, context),
+                     molecule.AvailableBytes(context.MemoryLimit()),
                  ArrayErrorCode::kWorkspace);
     result.point_ = GtoAllocate<T>(molecule.GetAllocator(), count);
     result.gradient_ = GtoAllocate<T>(molecule.GetAllocator(), count);
@@ -1686,7 +1686,7 @@ template <class Reference, class Work>
 auto OOMPMethod<Reference, Work>::RunFromCheckpoint(
     ExecutionContext& context, std::string_view path,
     std::uint64_t generation) const
-  requires(kDistributed)
+  requires kDistributed
 {
   auto result = LoadCheckpoint(context, path, generation);
   return RunCollective(context, {}, &result);
@@ -1696,7 +1696,7 @@ template <class Reference, class Work>
 auto OOMPMethod<Reference, Work>::RunFromCheckpoint(
     ScratchSession& scratch, std::string_view path,
     std::uint64_t generation) const
-  requires(kDistributed)
+  requires kDistributed
 {
   auto& context = scratch.Context();
   context.Require(scratch.Scope() == StorageScope::kRankLocal,

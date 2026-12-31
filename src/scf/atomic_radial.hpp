@@ -24,6 +24,38 @@ class AtomicRadialIntegral {
   };
   class Quartet;
   enum class Operator : std::uint8_t { kCoulomb, kSpinFree, kGaunt, kBreit };
+  struct Coefficients {
+    double main = 0;
+    std::array<double, 4> divergence{};
+  };
+  using Expansion = std::array<Coefficients, 2 * kAngularLimit + 2>;
+  const Expansion& Multipoles() const& {
+    return coefficients_;
+  }
+  const Expansion& Multipoles() const&& = delete;
+
+  // Spin-free uses the large-component angular factors. Gaunt uses only
+  // the current-current part of the corresponding Breit expansion.
+  static AtomicRadialIntegral Exchange(int target, int source,
+                                       std::array<std::size_t, 4> roles,
+                                       Operator op) {
+#ifdef AUTOQC_SDK_ANGULAR
+    extern const Expansion kAtomicExchange[8][kSectors][kSectors];
+    const auto [a, b, c, d] = roles;
+    const bool magnetic = op >= Operator::kGaunt;
+    if (target >= 0 && target < kSectors && source >= 0 && source < kSectors &&
+        a <= 1 && c <= 1 && b == (a ^ magnetic) && d == (c ^ magnetic)) {
+      const auto channel =
+          op == Operator::kSpinFree ? 0UZ : 4UZ * magnetic + 2UZ * a + c;
+      AtomicRadialIntegral result(target, source, roles, false, op);
+      result.exchange_ = true;
+      result.last_ = result.Last();
+      result.coefficients_ = kAtomicExchange[channel][target][source];
+      return result;
+    }
+#endif
+    return {target, source, roles, true, op};
+  }
 
   AtomicRadialIntegral() = default;
   AtomicRadialIntegral(int target, int source, std::array<std::size_t, 4> roles,
@@ -48,7 +80,7 @@ class AtomicRadialIntegral {
     const auto bb = c && coupled ? -source_ : source_;
     const double phase = a == d || !magnetic ? 1. : -1.;
     const int spin_rank = magnetic ? 1 : 0;
-    last_ = std::min(2 * kAngularLimit + 1, (ja + jb) / 2 + spin_rank);
+    last_ = Last();
     for (int l = std::max(0, std::abs(ja - jb) / 2 - spin_rank); l <= last_;
          ++l) {
       auto& coefficient = coefficients_[l];
@@ -302,11 +334,12 @@ class AtomicRadialIntegral {
   };
 
  private:
-  struct Coefficients {
-    double main = 0;
-    std::array<double, 4> divergence{};
-  };
-  std::array<Coefficients, 2 * kAngularLimit + 2> coefficients_{};
+  int Last() const {
+    return std::min(
+        2 * kAngularLimit + 1,
+        std::abs(target_) + std::abs(source_) - 1 + (op_ >= Operator::kGaunt));
+  }
+  Expansion coefficients_{};
   int target_ = 0, source_ = 0, last_ = 0;
   std::array<std::size_t, 4> roles_{};
   bool exchange_ = false;

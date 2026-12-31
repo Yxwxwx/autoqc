@@ -43,6 +43,14 @@ namespace autoqc {
 
 enum class SCFConvergence : std::uint8_t { kStrict, kPySCFSpinor };
 
+template <class HF>
+ExecutionPolicy SCFLocalExecution(const HF& hf) {
+  if constexpr (requires { hf.LocalExecution(); }) {
+    return hf.LocalExecution();
+  }
+  return {};
+}
+
 struct SCFReport;
 
 struct SCFOptions {
@@ -217,7 +225,7 @@ struct SCFPointGroupStorage {
   static bool ValidMagic(std::uint64_t word) {
     return word == kMagic || word == kDoubleMagic;
   }
-  static std::size_t Words(std::size_t n, std::size_t channels) {
+  static constexpr std::size_t Words(std::size_t n, std::size_t channels) {
     return ArraySizeAdd(kHeaderWords, ArrayMultiply(n, channels));
   }
 };
@@ -334,28 +342,32 @@ JKOccupied<T> SCFOccupiedColumns(SCFStateView<T> state, std::size_t channel,
                                  NDArray<T, 2> weighted, NDArray<T, 2> product,
                                  std::size_t limit) {
   const auto n = state.frame.dimension;
-  if (!limit || channel >= state.channels)
+  if (!limit || channel >= state.channels) {
     return {};
+  }
   const auto count = ArrayMultiply(state.channels, n);
   if (state.occupations.size() != count ||
       state.coefficients.size() != ArrayMultiply(count, n) ||
       !density.IsContiguous() || density.IsConjugated() ||
       !product.IsContiguous() ||
       !std::ranges::equal(density.shape(), std::array{n, n}) ||
-      !std::ranges::equal(product.shape(), density.shape()))
+      !std::ranges::equal(product.shape(), density.shape())) {
     return {};
+  }
   const auto occ = state.occupations.subspan(channel * n, n);
   const auto first =
       std::ranges::find_if(occ, [](double x) { return x != 0.; });
-  if (first == occ.end() || (*first != 1. && *first != 2.))
+  if (first == occ.end() || (*first != 1. && *first != 2.)) {
     return {};
+  }
   const auto past =
       std::find_if(first, occ.end(), [&](double x) { return x != *first; });
   const auto start = as<std::size_t>(first - occ.begin()),
              cols = as<std::size_t>(past - first);
   if (cols > limit ||
-      !std::all_of(past, occ.end(), [](double x) { return x == 0.; }))
+      !std::all_of(past, occ.end(), [](double x) { return x == 0.; })) {
     return {};
+  }
   const auto c = state.Coefficients(channel)
                      .SliceAxis(1, NDArraySlice::Range(start, start + cols))
                      .AsConst();
@@ -363,8 +375,9 @@ JKOccupied<T> SCFOccupiedColumns(SCFStateView<T> state, std::size_t channel,
   CopyInto(c, w, T(*first));
   MatmulInto(w, c.Adjoint(), product);
   if (!std::equal(product.data(), product.data() + density.Size(),
-                  density.data()))
+                  density.data())) {
     return {};
+  }
   return {c, *first};
 }
 
@@ -528,6 +541,58 @@ class SCFWorkspace {
   static_assert(!physical_anchor || paired_density);
 
  public:
+  using Space = NDArraySpace<T, double>;
+  // The fixed layout uses LAPACK's documented minima. Backend queries can
+  // enlarge either workspace only after the process limit is known.
+  struct Plan {
+    Space space, errors, states;
+    MixingWorkspacePlan<Space, Space> mixing;
+    EighDriver driver;
+    LapackWorkspaceSize lapack;
+    TensorMemoryPlan<T, physical_anchor ? 8 : 7> numeric;
+    TensorMemoryPlan<double, 2> real;
+
+    constexpr Plan(std::size_t n, std::size_t channels, std::size_t history,
+                   bool damping = false, std::size_t history_elements = 0,
+                   EighDriver method = EighDriver::kQr, bool optimal = false)
+        : space(ArrayProduct(std::array{channels, n, n})),
+          errors(history_elements ? history_elements
+                                  : space.StorageElements(1)),
+          states(
+              ArrayMultiply(errors.StorageElements(1), paired_density ? 2 : 1)),
+          mixing(MixingWorkspacePlan<Space, Space>::Prepare(
+              states, errors, history, kMaxAllocation, kMaxAllocation, true,
+              true, optimal)),
+          driver(method),
+          lapack(EighWorkspace<T>(n, optimal, method)) {
+      ArrayRequire(n && channels, ArrayErrorCode::kShape);
+      ArrayRequire(history_elements <= space.StorageElements(1) &&
+                       (!paired_density || !history_elements),
+                   ArrayErrorCode::kLayout);
+      numeric.Add(std::array{n, n});
+      numeric.Add(std::array{n, n});
+      // The temporary metric product is dead when Eigh packs the projection.
+      numeric.Add(std::array{lapack.scalar});
+      const auto blocks =
+          paired_density ? ArrayMultiply(2, channels) : channels;
+      numeric.Add(std::array{blocks, n, n});
+      numeric.Add(std::array{channels, n, n});
+      numeric.Add(std::array{channels, n, n});
+      if (damping || physical_anchor) {
+        numeric.Add(std::array{damping ? blocks : 0UZ, n, n});
+      }
+      if constexpr (physical_anchor) {
+        numeric.Add(std::array{4UZ, n, n});
+      }
+      real.Add(std::array{n});
+      real.Add(std::array{lapack.real});
+    }
+    constexpr std::size_t Bytes() const {
+      auto bytes = ArraySizeAdd(sizeof(SCFWorkspace), mixing.Bytes());
+      bytes = ArraySizeAdd(bytes, ArraySizeAdd(numeric.Bytes(), real.Bytes()));
+      return ArraySizeAdd(bytes, ArrayMultiply(lapack.integer, sizeof(int)));
+    }
+  };
   SCFWorkspace(std::size_t n, std::size_t channels, Allocator allocator,
                SCFOptions options = {}, std::size_t byte_limit = kMaxAllocation,
                ExecutionPolicy execution = {}, std::size_t history_elements = 0)
@@ -535,24 +600,14 @@ class SCFWorkspace {
         channels_(channels),
         options_(options),
         execution_(execution),
-        space_(ArrayMultiply(channels, ArrayMultiply(n, n))),
-        errors_(history_elements ? history_elements
-                                 : space_.StorageElements(1)),
-        states_(
-            ArrayMultiply(errors_.StorageElements(1), paired_density ? 2 : 1)),
-        mixing_plan_(DIISWorkspace(states_, errors_, options.mixing)) {
-    options.Validate();
-    ArrayRequire(history_elements <= space_.StorageElements(1) &&
-                     (history_elements == 0 ||
-                      (!paired_density && options.diis == DIISKind::kCDIIS)),
-                 ArrayErrorCode::kLayout);
+        plan_(SelectPlan(n, channels, options, history_elements, byte_limit)) {
     ArrayRequire(execution.max_threads > 0 &&
                      execution.mode <= ExecutionMode::kInnerBlas,
                  ArrayErrorCode::kThread);
     ArrayRequire(BlasCapabilitiesCompatible(execution.blas) &&
                      execution.blas.SupportsThreads(1),
                  ArrayErrorCode::kBackend);
-    if (errors_.Dimension() >= 65536 &&
+    if (plan_.errors.Dimension() >= 65536 &&
         execution.mode == ExecutionMode::kOuterParallel &&
         execution.max_threads > 1 &&
         options_.mixing.execution.max_threads == 1 &&
@@ -560,71 +615,24 @@ class SCFWorkspace {
         execution.blas.SupportsThreads(execution.max_threads)) {
       options_.mixing.execution = {execution.max_threads, execution.blas};
     }
-    ArrayRequire(n > 0 && channels > 0, ArrayErrorCode::kShape);
-    for (int i = 0; i < 3; ++i) {
-      numeric_plan_.Add(std::array{n, n});
-    }
-    for (int i = 0; i < 3; ++i) {
-      numeric_plan_.Add(std::array{
-          i == 0 && paired_density ? ArrayMultiply(2, channels) : channels, n,
-          n});
-    }
-    const auto fixed_numeric = numeric_plan_;
-    const auto prepare_lapack = [&](EighDriver driver) {
-      eigh_driver_ = driver;
-      lapack_size_ = EighWorkspace<T>(n, true, driver);
-      numeric_plan_ = fixed_numeric;
-      real_plan_ = {};
-      numeric_plan_.Add(std::array{lapack_size_.scalar});
-      if (options.fock_damping != 0) {
-        numeric_plan_.Add(std::array{
-            paired_density ? ArrayMultiply(2, channels) : channels, n, n});
-      }
-      if constexpr (physical_anchor) {
-        // ROHF rebuilds its nonlinear orbital operator after physical F/D
-        // mixing.
-        if (options.fock_damping == 0) {
-          numeric_plan_.Add(std::array{std::size_t{0}});
-        }
-        numeric_plan_.Add(std::array{std::size_t{4}, n, n});
-      }
-      real_plan_.Add(std::array{n});
-      real_plan_.Add(std::array{lapack_size_.real});
-    };
-    const bool divide_conquer =
-        n >= 64 &&
-        LapackEighWorkspace<T>(n, false, EighDriver::kDivideConquer).info == 0;
-    prepare_lapack(divide_conquer ? EighDriver::kDivideConquer
-                                  : EighDriver::kQr);
-    // Choose within the explicit workspace budget before requesting storage.
-    if (eigh_driver_ == EighDriver::kDivideConquer && Bytes() > byte_limit) {
-      prepare_lapack(EighDriver::kQr);
-    }
-    ArrayRequire(Bytes() <= byte_limit, ArrayErrorCode::kWorkspace);
     const auto take = [](auto result) {
       if (!result) {
         throw std::bad_alloc{};
       }
       return std::move(result).Value();
     };
-    numeric_ = take(numeric_plan_.Allocate(allocator));
-    real_ = take(real_plan_.Allocate(allocator));
-    integer_ = take(Buffer<int>::Create(allocator, lapack_size_.integer));
-    mixing_storage_ = take(mixing_plan_.Allocate(allocator));
-    mixing_.emplace(mixing_plan_, states_, errors_, mixing_storage_.Span());
+    numeric_ = take(plan_.numeric.Allocate(allocator));
+    real_ = take(plan_.real.Allocate(allocator));
+    integer_ = take(Buffer<int>::Create(allocator, plan_.lapack.integer));
+    mixing_storage_ = take(plan_.mixing.Allocate(allocator));
+    mixing_.emplace(plan_.mixing, plan_.states, plan_.errors,
+                    mixing_storage_.Span());
   }
   SCFWorkspace(const SCFWorkspace&) = delete;
   SCFWorkspace& operator=(const SCFWorkspace&) = delete;
   ~SCFWorkspace() = default;
   std::size_t Bytes() const {
-    return ArraySizeAdd(
-        sizeof(*this),
-        ArraySizeAdd(
-            numeric_plan_.Bytes(),
-            ArraySizeAdd(real_plan_.Bytes(),
-                         ArraySizeAdd(mixing_plan_.Bytes(),
-                                      ArrayMultiply(lapack_size_.integer,
-                                                    sizeof(int))))));
+    return plan_.Bytes();
   }
 
   std::size_t Rank() const {
@@ -813,7 +821,7 @@ class SCFWorkspace {
           orbitals.Orthogonalize(problem, Matrix(0), options_.overlap_cutoff);
       ArrayRequire(rank_ > 0 && rank_ <= n_, ArrayErrorCode::kShape);
     } else {
-      auto eigenvalues = real_plan_.Bind(real_.Span(), 0);
+      auto eigenvalues = plan_.real.Bind(real_.Span(), 0);
       const auto metric = orbitals.PrepareMetric(problem, Matrix(1));
       auto first = 0UZ;
       split_metric_ = problem.frame.layout == AOFrameLayout::kRkb &&
@@ -821,7 +829,7 @@ class SCFWorkspace {
                       SplitMetric(metric, eigenvalues);
       if (!split_metric_) {
         ArrayRequire(EighInto(metric, NDArray<double, 1>(eigenvalues, {n_}),
-                              Matrix(2), Lapack()) == 0,
+                              Matrix(0), Lapack()) == 0,
                      ArrayErrorCode::kBackend);
         const auto cutoff = options_.overlap_cutoff * eigenvalues.back();
         ArrayRequire(eigenvalues.back() > 0 && eigenvalues.front() >= -cutoff,
@@ -834,7 +842,7 @@ class SCFWorkspace {
       for (std::size_t i = 0; i < n_; ++i) {
         for (std::size_t j = 0; j < rank_; ++j) {
           Matrix(0).At({i, j}) =
-              Matrix(2).At({i, first + j}) / std::sqrt(eigenvalues[first + j]);
+              Matrix(0).At({i, first + j}) / std::sqrt(eigenvalues[first + j]);
         }
       }
       ArrayRequire(rank_ > 0, ArrayErrorCode::kNumeric);
@@ -854,7 +862,7 @@ class SCFWorkspace {
     }
     const auto initialization = [&] {
       if (guess_density) {
-        build_fock(state, Part(3).first(space_.StorageElements(1)));
+        build_fock(state, Part(3).first(plan_.space.StorageElements(1)));
         for (std::size_t h = 0; h < channels_; ++h) {
           SCFCheckHermitian(state.Matrix(Part(3), h).AsConst());
         }
@@ -862,7 +870,7 @@ class SCFWorkspace {
                                     1};
       }
       return orbitals.Initialize(problem, state, initial_density, build_fock,
-                                 Part(3).first(space_.StorageElements(1)));
+                                 Part(3).first(plan_.space.StorageElements(1)));
     }();
     std::size_t initial_diagonalizations = 0;
     orbitals.UpdateOrbitals(
@@ -905,7 +913,7 @@ class SCFWorkspace {
       bool have_previous_fock = false, have_current_fock = false;
       bool verify_stationary = false, stationary_canonicalized = false;
       const auto mixed_state = Part(3);
-      const auto effective = mixed_state.first(space_.StorageElements(1));
+      const auto effective = mixed_state.first(plan_.space.StorageElements(1));
       // The full C^H S C defect cannot affect a nonstationary SCF step.
       // Always compute it for observers, optimizer hooks and returned reports.
       const bool lazy_metric =
@@ -1174,7 +1182,7 @@ class SCFWorkspace {
                                     state.Matrix(Part(4), 0).AsConst(), Part(1),
                                     options_.mixing);
                               }) {
-                  if (errors_.StorageElements(1) == size) {
+                  if (plan_.errors.StorageElements(1) == size) {
                     mix();
                   } else {
                     orbitals.MixCDIIS(*mixing_, history,
@@ -1188,7 +1196,7 @@ class SCFWorkspace {
               }
             }
             if (options_.fock_damping != 0) {
-              const auto previous = Part(7);
+              const auto previous = Part(6);
               if (!candidate && have_previous_fock) {
                 for (std::size_t i = 0; i < mixed_state.size(); ++i) {
                   mixed_state[i] =
@@ -1205,7 +1213,7 @@ class SCFWorkspace {
               if constexpr (physical_anchor) {
                 auto proposed = state;
                 proposed.fock = effective;
-                orbitals.EffectiveFockInto(problem, proposed, filling, Part(8),
+                orbitals.EffectiveFockInto(problem, proposed, filling, Part(7),
                                            Part(4));
                 return Part(4);
               } else {
@@ -1428,8 +1436,36 @@ class SCFWorkspace {
       }
     }
   }
+  static Plan SelectPlan(std::size_t n, std::size_t channels,
+                         const SCFOptions& options,
+                         std::size_t history_elements, std::size_t limit) {
+    options.Validate();
+    ArrayRequire(!history_elements || options.diis == DIISKind::kCDIIS,
+                 ArrayErrorCode::kLayout);
+    const auto prepare = [&](EighDriver driver, bool optimal) {
+      return Plan(n, channels, options.mixing.history,
+                  options.fock_damping != 0, history_elements, driver, optimal);
+    };
+    const auto minimum = prepare(EighDriver::kQr, false);
+    ArrayRequire(minimum.Bytes() <= limit, ArrayErrorCode::kWorkspace);
+    if (n >= 64 &&
+        LapackEighWorkspace<T>(n, false, EighDriver::kDivideConquer).info ==
+            0) {
+      auto dc = prepare(EighDriver::kDivideConquer, true);
+      if (dc.Bytes() <= limit) {
+        return dc;
+      }
+    }
+    auto qr = prepare(EighDriver::kQr, true);
+    if (qr.Bytes() <= limit) {
+      return qr;
+    }
+    return minimum;
+  }
+
   std::span<T> Part(std::size_t slot) {
-    return numeric_plan_.Bind(numeric_.Span(), slot);
+    const auto data = plan_.numeric.Bind(numeric_.Span(), slot);
+    return slot == 2 ? data.first(n_ * n_) : data;
   }
   NDArray<T, 2> Matrix(std::size_t slot, std::size_t rows = 0,
                        std::size_t columns = 0) {
@@ -1442,7 +1478,8 @@ class SCFWorkspace {
     return {matrix.Storage(), {n_, rank_}, {as<std::ptrdiff_t>(n_), 1}};
   }
   LapackWorkspace<T> Lapack() {
-    return {Part(6), real_plan_.Bind(real_.Span(), 1), integer_.Span()};
+    return {plan_.numeric.Bind(numeric_.Span(), 2),
+            plan_.real.Bind(real_.Span(), 1), integer_.Span()};
   }
   bool SeparateComponents(NDArray<const T, 2> m) const {
     const auto half = n_ / 2;
@@ -1463,21 +1500,21 @@ class SCFWorkspace {
     }
     const auto half = n_ / 2;
     const BlasThreadScope scope(DiagonalizationThreads(n_));
-    std::ranges::fill(Part(2), T{});
+    std::ranges::fill(Part(0), T{});
     for (auto start : {0UZ, half}) {
       const auto range = NDArraySlice::Range(start, start + half);
       ArrayRequire(
           EighInto(metric.SliceAxis(0, range).SliceAxis(1, range),
                    NDArray<double, 1>(values.subspan(start, half), {half}),
-                   Matrix(2).SliceAxis(0, range).SliceAxis(1, range), Lapack(),
-                   eigh_driver_) == 0,
+                   Matrix(0).SliceAxis(0, range).SliceAxis(1, range), Lapack(),
+                   plan_.driver) == 0,
           ArrayErrorCode::kBackend);
     }
     const auto [lo, hi] = std::ranges::minmax(values);
     return hi > 0 && lo > options_.overlap_cutoff * hi;
   }
   // Only the metric factor (left or right) is block diagonal.
-  template <bool left = true>
+  template <bool left = true, bool lower = false>
   void MetricProduct(auto a, auto b, NDArray<T, 2> out,
                      const auto&... policy) const {
     if (!split_metric_) {
@@ -1487,19 +1524,32 @@ class SCFWorkspace {
     const auto half = n_ / 2;
     for (auto start : {0UZ, half}) {
       const auto r = NDArraySlice::Range(start, start + half);
+      // Only the lower triangle of a projected Fock matrix goes to Eigh.
       if constexpr (left) {
-        MatmulInto(policy..., a.SliceAxis(0, r).SliceAxis(1, r),
-                   b.SliceAxis(0, r), out.SliceAxis(0, r));
+        auto y = b.SliceAxis(0, r);
+        auto z = out.SliceAxis(0, r);
+        if constexpr (lower) {
+          const auto cols = NDArraySlice::Range(0, start + half);
+          y = y.SliceAxis(1, cols);
+          z = z.SliceAxis(1, cols);
+        }
+        MatmulInto(policy..., a.SliceAxis(0, r).SliceAxis(1, r), y, z);
       } else {
-        MatmulInto(policy..., a.SliceAxis(1, r),
-                   b.SliceAxis(0, r).SliceAxis(1, r), out.SliceAxis(1, r));
+        auto x = a.SliceAxis(1, r);
+        auto z = out.SliceAxis(1, r);
+        if constexpr (lower) {
+          const auto rows = NDArraySlice::Range(start, n_);
+          x = x.SliceAxis(0, rows);
+          z = z.SliceAxis(0, rows);
+        }
+        MatmulInto(policy..., x, b.SliceAxis(0, r).SliceAxis(1, r), z);
       }
     }
   }
   void Project(NDArray<const T, 2> matrix, NDArray<T, 2> output) {
     const auto x = Matrix(0, n_, rank_);
-    MetricProduct<false>(matrix, x, Matrix(1, n_, rank_));
-    MetricProduct(x.Adjoint(), Matrix(1, n_, rank_), output);
+    MetricProduct<false, true>(matrix, x, Matrix(2, n_, rank_));
+    MetricProduct<true, true>(x.Adjoint(), Matrix(2, n_, rank_), output);
   }
   template <class Orbitals>
   void ShiftInto(NDArray<const T, 2> overlap, SCFStateView<T> state,
@@ -1560,16 +1610,23 @@ class SCFWorkspace {
   void Diagonalize(NDArray<const T, 2> fock, SCFStateView<T> state,
                    std::size_t channel, SCFOccupation filling) {
     const BlasThreadScope scope(DiagonalizationThreads(rank_));
-    Project(fock, Matrix(2, rank_, rank_));
+    const auto projected = Matrix(1, rank_, rank_);
+    Project(fock, projected);
     auto values = state.energies.subspan(channel * n_, n_);
-    // LAPACK output has its own storage; the projected input stays intact.
-    ArrayRequire(EighInto(Matrix(2, rank_, rank_),
-                          NDArray<double, 1>(values.first(rank_), {rank_}),
-                          Matrix(1, rank_, rank_), Lapack(), eigh_driver_) == 0,
+    // Consume the column-major eigenvectors before reusing the LAPACK
+    // workspace.
+    auto work = Lapack();
+    ArrayLapackSpace(work, EighWorkspace<T>(rank_, false, plan_.driver),
+                     projected);
+    ArrayRequire(ArrayEighPacked(projected, work, plan_.driver) == 0,
                  ArrayErrorCode::kBackend);
+    std::copy_n(work.real.data(), rank_, values.data());
     auto c = state.Coefficients(channel);
-    std::ranges::fill(c.Storage(), T{});
-    MetricProduct(Matrix(0, n_, rank_), Matrix(1, rank_, rank_), Columns(c));
+    if (rank_ != n_) {
+      std::ranges::fill(c.Storage(), T{});
+    }
+    MetricProduct(Matrix(0, n_, rank_),
+                  ArrayColumnMatrix(work.scalar, rank_, rank_), Columns(c));
     std::fill(values.begin() + as<std::ptrdiff_t>(rank_), values.end(),
               std::numeric_limits<double>::infinity());
     auto occupations = state.occupations.subspan(channel * n_, n_);
@@ -1655,13 +1712,7 @@ class SCFWorkspace {
   bool split_metric_ = false;
   SCFOptions options_;
   ExecutionPolicy execution_;
-  NDArraySpace<T, double> space_, errors_, states_;
-  MixingWorkspacePlan<NDArraySpace<T, double>, NDArraySpace<T, double>>
-      mixing_plan_;
-  LapackWorkspaceSize lapack_size_;
-  EighDriver eigh_driver_ = EighDriver::kQr;
-  TensorMemoryPlan<T, physical_anchor ? 9 : 8> numeric_plan_;
-  TensorMemoryPlan<double, 2> real_plan_;
+  Plan plan_;
   Buffer<T> numeric_;
   Buffer<double> real_;
   Buffer<int> integer_;
@@ -1676,6 +1727,22 @@ class SCFWorkspace {
 template <LapackScalar T>
 class SCFResult {
  public:
+  // Solver-rank lower bound. Auxiliary factors and previous results are
+  // already live on the owner. JK, initial guesses and optional accelerators
+  // admit their own backend-specific scratch when the provider binds.
+  static constexpr MemoryFootprint MinimumMemory(std::size_t n,
+                                                 std::size_t channels,
+                                                 std::size_t history,
+                                                 bool damping = false,
+                                                 bool symmetry = false) {
+    const auto words =
+        symmetry ? SCFPointGroupStorage::Words(n, channels) : 0UZ;
+    const auto resident = StorageBytes(Values(n, channels), n, channels, words);
+    const typename SCFWorkspace<T>::Plan iteration(n, channels, history,
+                                                   damping);
+    return {resident, ArraySizeAdd(resident, iteration.Bytes())};
+  }
+
   template <class Initialize>
   SCFResult(const Mole& molecule, std::size_t channels,
             AoRepresentation representation, BasisDigest identity,
@@ -1760,6 +1827,25 @@ class SCFResult {
   template <class, LapackScalar>
   friend class HartreeFock;
   struct AllocateOnly {};
+  static constexpr TensorMemoryPlan<T, 5> Values(std::size_t n,
+                                                 std::size_t channels) {
+    TensorMemoryPlan<T, 5> values;
+    for (int i = 0; i < 2; ++i) {
+      values.Add(std::array{n, n});
+    }
+    for (int i = 0; i < 3; ++i) {
+      values.Add(std::array{channels, n, n});
+    }
+    return values;
+  }
+  static constexpr std::size_t StorageBytes(
+      const TensorMemoryPlan<T, 5>& values, std::size_t n, std::size_t channels,
+      std::size_t point_words) {
+    return ArraySizeAdd(
+        ArraySizeAdd(values.Bytes(), ArrayProduct(std::array{2UZ, channels, n,
+                                                             sizeof(double)})),
+        ArrayMultiply(point_words, sizeof(std::uint64_t)));
+  }
   static SCFResult Allocate(const Mole& molecule, std::size_t channels,
                             AOFrame frame, BasisDigest identity,
                             std::span<const std::uint64_t> point_definition) {
@@ -1778,12 +1864,7 @@ class SCFResult {
                               frame_.layout, frame_.small_component_scale),
         ArrayErrorCode::kLayout);
     const auto n = frame_.dimension;
-    for (int i = 0; i < 2; ++i) {
-      memory_.Add(std::array{n, n});
-    }
-    for (int i = 0; i < 3; ++i) {
-      memory_.Add(std::array{channels, n, n});
-    }
+    memory_ = Values(n, channels);
     const auto real_size = ArrayMultiply(2, ArrayMultiply(channels, n));
     const auto point_words = point_group_definition.empty()
                                  ? 0
@@ -1794,12 +1875,9 @@ class SCFResult {
                  SCFPointGroupStorage::kHeaderWords &&
              SCFPointGroupStorage::ValidMagic(point_group_definition[0])),
         ArrayErrorCode::kLayout);
-    ArrayRequire(
-        ArraySizeAdd(ArraySizeAdd(memory_.Bytes(),
-                                  ArrayMultiply(real_size, sizeof(double))),
-                     ArrayMultiply(point_words, sizeof(std::uint64_t))) <=
-            payload_->molecule.MaxMemoryBytes(),
-        ArrayErrorCode::kWorkspace);
+    ArrayRequire(StorageBytes(memory_, n, channels, point_words) <=
+                     payload_->molecule.MaxMemoryBytes(),
+                 ArrayErrorCode::kWorkspace);
     payload_->values =
         GtoAllocate<T>(payload_->molecule.GetAllocator(), memory_.elements);
     payload_->real =

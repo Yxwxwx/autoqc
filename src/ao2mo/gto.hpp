@@ -25,12 +25,12 @@
 #include "mol/mole_builder.hpp"
 #include "utils/blas.hpp"
 #include "utils/cast.hpp"
+#include "utils/combinatorics.hpp"
 #include "utils/ga.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/orthogonalization.hpp"
 #include "utils/resources.hpp"
-#include "utils/symmetry.hpp"
 #include "utils/threading.hpp"
 #include "utils/timer.hpp"
 
@@ -902,15 +902,13 @@ class AO2MODFDistributedWorkspace {
         if (context.Rank() == 0) {
           source_->MetricInto({transform.Span(), {auxiliary_, auxiliary_}});
           const auto live = budget_.Stats().live_bytes;
-          AO2MOMetricWorkspace<double> root(
-              {transform.Span(), {auxiliary_, auxiliary_}}, version_, resource,
-              budget_.AvailableBytes(), options, tile);
-          metric_preparation_bytes_ = ArraySizeAdd(
-              sizeof(*this), ArraySizeAdd(live, root.PreparationBytes()));
-          report = root.Report();
-          CopyInto(
-              root.Transform(),
-              NDArray<double, 2>(transform.Span(), {report.rank, auxiliary_}));
+          const auto scratch = AO2MOMetricWorkspace<double>::ScratchBytes(
+              auxiliary_, options.method);
+          metric_preparation_bytes_ =
+              ArraySizeAdd(sizeof(*this), ArraySizeAdd(live, scratch));
+          report = AO2MOMetricWorkspace<double>::TransformInto(
+              {transform.Span(), {auxiliary_, auxiliary_}}, transform.Span(),
+              resource, budget_.AvailableBytes(), options);
         }
       });
       // One numerical gauge for every owner, including degenerate eigenspaces.
@@ -1068,17 +1066,15 @@ void WithAO2MODFWorkspace(
   context.Validate([&] {
     ArrayRequire(static_cast<bool>(owner) && static_cast<bool>(auxiliary_owner),
                  ArrayErrorCode::kWorkspace);
-    const auto process = AcquireDefaultResources();
-    const auto used = process->Limit() - process->AvailableBytes();
+
     const auto ceiling =
         std::min({primary.MaxMemoryBytes(), auxiliary.MaxMemoryBytes(),
                   context.MemoryLimit()});
     const auto other =
         ArraySizeAdd(additional_controlled_bytes, external_bytes);
-    ArrayRequire(used <= ceiling, ArrayErrorCode::kWorkspace);
-    const auto available =
-        std::min({owner->AvailableBytes(), auxiliary_owner->AvailableBytes(),
-                  ceiling - used});
+    const auto available = std::min(owner->AvailableBytes(ceiling),
+                                    auxiliary_owner->AvailableBytes());
+    ArrayRequire(available > 0, ArrayErrorCode::kWorkspace);
     ArrayRequire(other <= available, ArrayErrorCode::kWorkspace);
     limit = available - other;
     known.emplace(

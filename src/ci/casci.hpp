@@ -3,8 +3,8 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cmath>
+#include <complex>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -16,17 +16,27 @@
 
 #include "ao2mo/fitting.hpp"
 #include "ao2mo/gto.hpp"
+#include "ao2mo/kernels.hpp"
+#include "ao2mo/plan.hpp"
 #include "ci/fcisolver.hpp"
+#include "ci/integrals.hpp"
 #include "ci/orbital_frame.hpp"
 #include "ci/relativistic.hpp"
 #include "ci/space.hpp"
 #include "method.hpp"
+#include "mol/basis.hpp"
+#include "mol/gto_types.hpp"
 #include "orbitals/uno.hpp"
 #include "scf/iteration.hpp"
-#include "scf/symmetry_state.hpp"
 #include "utils/allocator.hpp"
 #include "utils/cast.hpp"
+#include "utils/combinatorics.hpp"
+#include "utils/lapack.hpp"
+#include "utils/memory_plan.hpp"
+#include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
+#include "utils/threading.hpp"
+#include "wavefunction.hpp"
 
 namespace autoqc {
 
@@ -35,6 +45,9 @@ class PreparedOrbitals;
 
 struct CASCIOrbitals {
   std::span<const std::size_t> active;
+  // Preserve partial aggregate initialization under
+  // -Wmissing-field-initializers.
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::span<const std::size_t> inactive{};
 };
 
@@ -162,24 +175,23 @@ class CASCI {
 
   template <class Symmetry = NoSymmetry, class Use>
   void WithFCISolver(ExecutionContext& context, Use&& use) const {
-    using FCI = std::conditional_t<
-        kUnrestricted, SpatialFCI,
-        std::conditional_t<kSpatial, SpinOrbitalFCI, SpinorFCI>>;
-    using SolverSymmetry =
+    using S = CISolverSymmetry<
         std::conditional_t<kUnrestricted && std::same_as<Symmetry, NoSymmetry>,
-                           SymmetrySpec<NoSymmetry::GroupType, FixedSz>,
-                           Symmetry>;
-    const auto bind = [&](auto hamiltonian) {
+                           FixedSz, Symmetry>>;
+    WithHamiltonian<S>(context, [&](auto hamiltonian) {
       CILocalBackend backend{hf_.Molecule(), context.MemoryLimit()};
-      auto solver = Method<decltype(hamiltonian), FCI, SolverSymmetry>::Bind(
-          hamiltonian, backend);
+      auto solver = [&] {
+        if constexpr (kSpatial &&
+                      std::same_as<typename S::SpinType, NoSpinRestriction>) {
+          // Preserve the full, interleaved total-N basis of this entry.
+          return Method<decltype(hamiltonian), SpinOrbitalFCI, S>::Bind(
+              hamiltonian, backend);
+        } else {
+          return CISolver(hamiltonian, backend, S{});
+        }
+      }();
       std::forward<Use>(use)(solver);
-    };
-    if constexpr (kSpatial) {
-      WithSpatialHamiltonian<Scalar>(context, bind);
-    } else {
-      WithSpinorHamiltonian<Symmetry>(context, bind);
-    }
+    });
   }
 
   // The callback borrows the prepared Hamiltonian and must finish before
@@ -359,9 +371,7 @@ class CASCI {
         }
       });
       if (scale != 0.) {
-        const auto available =
-            kMaxAllocation -
-            context.MaxCount(kMaxAllocation - budget.AvailableBytes());
+        const auto available = context.MinCount(budget.AvailableBytes());
         const auto limit = ArraySizeAdd(available, reference_.Bytes());
         hf_.WithResponse(
             context, reference_,
@@ -579,7 +589,8 @@ class CASCI {
       const auto owner = molecule.ResourceOwner();
       ArrayRequire(owner && live <= context.MemoryLimit(),
                    ArrayErrorCode::kWorkspace);
-      limit = std::min(context.MemoryLimit() - live, owner->AvailableBytes());
+      limit = std::min(context.MemoryLimit() - live,
+                       owner->AvailableBytes(context.MemoryLimit()));
     });
     for (auto spin = 0UZ; spin < kChannels; ++spin) {
       context.Match(ActiveOrbitals(spin), 0, 0);
@@ -621,9 +632,8 @@ class CASCI {
           for (auto j : columns) {
             selection.Word(j);
             for (auto i = 0UZ; i < coefficients.shape()[0]; ++i) {
-              const auto v = coefficients.At({i, j});
-              selection.Word(std::bit_cast<std::uint64_t>(std::real(v)));
-              selection.Word(std::bit_cast<std::uint64_t>(std::imag(v)));
+              // Selection identity always carries the imaginary word.
+              selection.Scalar(std::complex<double>{coefficients.At({i, j})});
             }
           }
           const auto digest = selection.Finish();

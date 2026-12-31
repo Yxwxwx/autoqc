@@ -20,10 +20,12 @@
 #include "ic/reference.hpp"
 #include "ic/spaces.hpp"
 #include "utils/allocator.hpp"
+#include "utils/blas.hpp"
 #include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
 #include "utils/solver.hpp"
+#include "utils/threading.hpp"
 
 namespace autoqc {
 
@@ -47,32 +49,6 @@ struct ICActiveBasis {
 };
 
 template <LapackScalar T>
-std::array<std::size_t, 8> ICActiveSectorCounts(
-    std::size_t c, ICSpaceDimensions dims, const ICSymmetryInfo& symmetry,
-    std::span<const std::uint8_t> states, std::span<std::uint8_t> groups,
-    Allocator allocator) {
-  std::array<std::size_t, 8> counts{};
-  const auto d = ICClassActiveDim<T>(c, dims.n_active);
-  ArrayRequire(
-      groups.empty() || groups.size() == ArrayMultiply(d, states.size()),
-      ArrayErrorCode::kShape);
-  auto active = AllocateSolverBuffer<std::uint8_t>(allocator, d);
-  ICActiveOperatorIrrepsInto<T>(c, symmetry.ActiveIrreps(dims), symmetry,
-                                active.Span());
-  std::size_t i = 0;
-  for (const auto st : states) {
-    for (const auto op : active.Span()) {
-      const auto g = symmetry.Multiply(op, st);
-      ++counts.at(g);
-      if (!groups.empty()) {
-        groups[i++] = g;
-      }
-    }
-  }
-  return counts;
-}
-
-template <LapackScalar T>
 ICIterationMemory ICPlanActiveIteration(const ICMOIntegrals<T>& ints,
                                         const ICReference<T>& ref,
                                         ICIntegralDemand demand,
@@ -80,29 +56,9 @@ ICIterationMemory ICPlanActiveIteration(const ICMOIntegrals<T>& ints,
                                         std::size_t limit, Allocator allocator,
                                         bool full_overlap = false,
                                         bool prepaid_frame = false) {
-  std::array<std::size_t, ICClassCount<T>()> blocks;
-  const bool split =
-      opts.use_symmetry && !full_overlap && ref.has_state_symmetry &&
-      ref.state_irreps.Size() == ref.n_states && ints.symmetry.IsNontrivial() &&
-      ints.symmetry.mo_irreps.Size() == ints.dims.Total();
-  for (std::size_t c = 0; c < blocks.size(); ++c) {
-    if (!ICExternalTupleCount<T>(c, ints.dims)) {
-      blocks[c] = 0;
-      continue;
-    }
-    blocks[c] = split ? std::ranges::max(ICActiveSectorCounts<T>(
-                            c, ints.dims, ints.symmetry,
-                            ref.state_irreps.Span(), {}, allocator))
-                      : ArrayMultiply(ref.n_states, ICClassActiveDim<T>(
-                                                        c, ints.dims.n_active));
-  }
-  const auto largest = std::ranges::max(blocks);
-  const auto ws = largest ? EighWorkspace<T>(largest) : LapackWorkspaceSize{};
-  const auto scratch = ArraySizeAdd(
-      ArrayMultiply(ws.scalar, sizeof(T)),
-      ArraySizeAdd(
-          ArrayMultiply(ArraySizeAdd(ws.real, largest), sizeof(double)),
-          ArrayMultiply(ws.integer, sizeof(int))));
+  const auto blocks = ICLargestActiveBlocks(
+      ints, ref, opts.use_symmetry && !full_overlap, allocator);
+
   std::size_t worker = 0;
   if constexpr (!std::same_as<T, double>) {
     const bool fock = demand == ICIntegralDemand::kCASPT2;
@@ -111,7 +67,7 @@ ICIterationMemory ICPlanActiveIteration(const ICMOIntegrals<T>& ints,
   return ICIterationPreflight<T>(
       ints.dims, ref.n_states, demand,
       ICResolveRDMLayout<T>(opts.rdm_layout, ints.dims.n_active), limit,
-      opts.storage, blocks, scratch, worker, prepaid_frame);
+      opts.storage, blocks, 0, worker, prepaid_frame);
 }
 
 // The external tuple multiplies every row by the same character. It does
@@ -125,12 +81,15 @@ void ICBuildActiveBasis(ICActiveBasis<T>& basis, ICPreparedBundle<T>& bundle,
                         ExecutionContext* context, Adjust adjust = nullptr) {
   auto& blk = bundle.classes[c];
   const auto md = blk.TotalActDim(), states = blk.n_model;
+  const auto metric_threads =
+      context ? ThreadingFor(context->Policy()).outer_threads : 1;
   basis.d_raw = md;
   basis.n_tuples = blk.n_tuples;
   if (!md || !blk.n_tuples) {
     return;
   }
 
+  std::array<std::size_t, 8> counts{};
   std::array<std::size_t, 9> offsets{};
   Buffer<std::size_t> order;
   Buffer<std::uint8_t> groups;
@@ -139,36 +98,48 @@ void ICBuildActiveBasis(ICActiveBasis<T>& basis, ICPreparedBundle<T>& bundle,
     groups = AllocateSolverBuffer<std::uint8_t>(allocator, md);
     std::ranges::fill(groups.Span(), std::uint8_t{});
     if (flags.use_symmetry_blocking && bundle.has_state_symmetry) {
-      const auto counts = ICActiveSectorCounts<T>(c, dims, bundle.symmetry,
-                                                  bundle.state_irreps.Span(),
-                                                  groups.Span(), allocator);
-      std::ranges::copy(counts, offsets.begin() + 1);
+      counts = ICActiveSectorCounts<T>(c, dims, bundle.symmetry,
+                                       bundle.state_irreps.Span(),
+                                       groups.Span(), allocator);
+
     } else {
-      offsets[1] = md;
+      counts[0] = md;
     }
   });
-  if (std::ranges::count_if(offsets, [](auto k) { return k > 0; }) > 1 &&
+  const bool multiple =
+      std::ranges::count_if(counts, [](auto k) { return k > 0; }) > 1;
+  bool fallback =
+      multiple &&
       (!store.CanSplit(c, blk, flags, groups.Span()) ||
        (flags.need_dyall &&
         !ICRespectsSectors<T>({bundle.active_h_ref.Span(), {states, states}},
                               bundle.state_irreps.Span(),
-                              bundle.state_irreps.Span())))) {
-    offsets = {};
-    offsets[1] = md;
+                              bundle.state_irreps.Span())));
+  if (multiple && context && context->Size() > 1) {
+    fallback = context->MaxCount(fallback) != 0;
+  }
+  if (fallback) {
+    // A failed sector check invalidates the split solve's memory bound.
+    CollectivePhase(context, [&] {
+      const auto restore =
+          blk.metric.Size()
+              ? 0UZ
+              : ArrayMultiply(ArrayMultiply(md, md), 2 * sizeof(T));
+      const auto leakage =
+          ArrayMultiply(ArrayMultiply(blk.n_tuples, states), sizeof(double));
+      const auto needed =
+          ArraySizeAdd(ICMetricSpace<T>::PeakBytes(md, options.refine_gram),
+                       ArraySizeAdd(restore, leakage));
+      ArrayRequire(needed <= allocator.AvailableBytes(),
+                   ArrayErrorCode::kWorkspace);
+    });
+    counts = {};
+    counts[0] = md;
     std::ranges::fill(groups.Span(), std::uint8_t{});
   }
-  CollectivePhase(context, [&] {
-    for (std::size_t g = 1; g < offsets.size(); ++g) {
-      if (offsets[g]) {
-        ++basis.report.blocks;
-      }
-      offsets[g] += offsets[g - 1];
-    }
-    auto next = offsets;
-    for (std::size_t i = 0; i < md; ++i) {
-      order.Data()[next[groups.Data()[i]]++] = i;
-    }
-  });
+  basis.report.blocks = as<std::size_t>(
+      std::ranges::count_if(counts, [](auto k) { return k > 0; }));
+  offsets = ICOrderActiveRows(counts, groups.Span(), order.Span());
   groups = {};
   if (basis.report.blocks == 1) {
     store.LoadClass(bundle, c, flags);
@@ -206,8 +177,9 @@ void ICBuildActiveBasis(ICActiveBasis<T>& basis, ICPreparedBundle<T>& bundle,
       store.LoadActiveBlock(bundle, c, flags, rows, sm, hm);
     }
     CollectivePhase(context, [&] {
-      auto metric =
-          ICMetricSpace<T>::Build(sm.AsConst(), allocator, allocator, options);
+      const BlasThreadScope threads(ICMetricBlasThreads(context, n));
+      auto metric = ICMetricSpace<T>::Build(sm.AsConst(), allocator, allocator,
+                                            options, metric_threads);
       const auto k = metric.KeptDimension();
       const auto& diag = metric.Diagnostics();
       auto& rep = basis.report;
@@ -259,7 +231,8 @@ void ICBuildActiveBasis(ICActiveBasis<T>& basis, ICPreparedBundle<T>& bundle,
       // The extended congruence is useful only for a poorly conditioned small
       // metric.
       if (rep.max_eigenvalue / rep.smallest_kept > 1e7 && n <= 256) {
-        ICMetricExtendedCongruenceInto(xv, hm.AsConst(), xv, proj, allocator);
+        ICMetricExtendedCongruenceInto(xv, hm.AsConst(), xv, proj, allocator,
+                                       metric_threads);
       } else {
         auto hx = AllocateSolverBuffer<T>(allocator, n * k);
         NDArray<T, 2> tmp(hx.Span(), {n, k});
@@ -327,6 +300,17 @@ void ICBuildActiveBasis(ICActiveBasis<T>& basis, ICPreparedBundle<T>& bundle,
         col += k;
         transforms[g] = {};
       }
+    }
+    // A retained one-dimensional metric has no null space. Its projection
+    // scales the whole external class, without a 1x1 GEMM per tuple.
+    if (md == 1 && r == 1) {
+      basis.source = std::move(blk.source);
+      const auto scale = ArrayConjugate(basis.transform.Data()[0]);
+      if (scale != T{1}) {
+        const NDArray<T, 1> values(basis.source.Span(), {basis.source.Size()});
+        CopyInto(values.AsConst(), values, scale);
+      }
+      return;
     }
     basis.source =
         AllocateSolverBuffer<T>(allocator, ArrayMultiply(leakage.Size(), r));

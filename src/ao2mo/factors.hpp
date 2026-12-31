@@ -20,12 +20,12 @@
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
 #include "utils/cast.hpp"
+#include "utils/combinatorics.hpp"
 #include "utils/lapack.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/orthogonalization.hpp"
 #include "utils/solver.hpp"
-#include "utils/symmetry.hpp"
 #include "utils/threading.hpp"
 
 namespace autoqc {
@@ -193,8 +193,8 @@ class AO2MOFactorWorkspace {
   std::optional<AO2MOPairWorkspace<T>> pair_;
 };
 
-// Real auxiliary Coulomb metric V: WhitenInto prepares X with X^T V X=I.
-// Apply B=X^T I to raw three-center AO or MO pair columns. Rank truncation
+// Real auxiliary Coulomb metric V: canonical whitening prepares X with X^T V
+// X=I. Apply B=X^T I to raw three-center AO or MO pair columns. Rank truncation
 // is explicit in options; this is not pivoted Cholesky of the AO ERI matrix.
 template <AO2MOScalar T>
 class AO2MOMetricWorkspace {
@@ -207,56 +207,56 @@ class AO2MOMetricWorkspace {
     options.Validate();
     ArrayRequire(version.revision != 0, ArrayErrorCode::kLayout);
     ArrayRequire(metric.shape()[1] == auxiliary_, ArrayErrorCode::kShape);
-    const auto limit = as<std::size_t>(std::numeric_limits<int>::max());
-    ArrayRequire(tile_ > 0, ArrayErrorCode::kBounds);
-    ArrayRequire(auxiliary_ <= limit && tile_ <= limit,
-                 ArrayErrorCode::kOverflow);
-    const auto square = ArrayMultiply(auxiliary_, auxiliary_);
-    memory_.Add(std::array{auxiliary_, auxiliary_});
-    memory_.Add(std::array{auxiliary_, tile_});
-    memory_.Add(std::array{auxiliary_, tile_});
-    const auto lapack = WhiteningWorkspace<double>(auxiliary_, false);
-    ArrayRequire(lapack.info == 0, ArrayErrorCode::kBackend);
-    const auto real_count =
-        ArraySizeAdd(ArraySizeAdd(square, auxiliary_),
-                     ArraySizeAdd(lapack.scalar, lapack.real));
-    preparation_bytes_ = ArraySizeAdd(
-        Bytes(), ArraySizeAdd(ArrayMultiply(real_count, sizeof(double)),
-                              ArrayMultiply(lapack.integer, sizeof(int))));
-    ArrayRequire(preparation_bytes_ <= byte_limit, ArrayErrorCode::kWorkspace);
-    auto storage = memory_.Allocate(allocator);
-    ArrayRequire(static_cast<bool>(storage), ArrayErrorCode::kWorkspace);
-    values_ = std::move(storage).Value();
-    auto real_storage =
-        Buffer<double>::CreateForOverwrite(allocator, real_count);
-    ArrayRequire(static_cast<bool>(real_storage), ArrayErrorCode::kWorkspace);
-    auto temporary = std::move(real_storage).Value();
-    auto integer_storage =
-        Buffer<int>::CreateForOverwrite(allocator, lapack.integer);
-    ArrayRequire(static_cast<bool>(integer_storage),
-                 ArrayErrorCode::kWorkspace);
-    auto integers = std::move(integer_storage).Value();
-    auto data = temporary.Span();
-    const NDArray<double, 2> transform(data.first(square),
-                                       {auxiliary_, auxiliary_});
-    const NDArray<double, 1> spectrum(data.subspan(square, auxiliary_),
-                                      {auxiliary_});
-    const auto begin = square + auxiliary_;
-    const LapackWorkspace<double> scratch{
-        data.subspan(begin, lapack.scalar),
-        data.subspan(begin + lapack.scalar, lapack.real), integers.Span()};
-    const BlasThreadScope threads(1);
-    report_ = WhitenInto(metric, transform, spectrum, scratch, options);
-    ArrayRequire(report_.status != SolverStatus::kBackendFailure,
-                 ArrayErrorCode::kBackend);
-    ArrayRequire(report_.status == SolverStatus::kConverged,
-                 ArrayErrorCode::kNumeric);
-    auto packed = memory_.Bind(values_.Span(), 0);
-    for (std::size_t q = 0; q < report_.rank; ++q) {
-      for (std::size_t p = 0; p < auxiliary_; ++p) {
-        packed[q * auxiliary_ + p] = T(transform.At({p, q}));
-      }
+    Allocate(allocator, byte_limit, ScratchBytes(auxiliary_, options.method));
+    report_ = TransformInto(metric, memory_.Bind(values_.Span(), 0), allocator,
+                            byte_limit - Bytes(), options);
+  }
+
+  static constexpr std::size_t ScratchBytes(
+      std::size_t n, Whitening method = Whitening::kCanonical) {
+    const auto lapack = WhiteningWorkspace<double>(n, false, method);
+    ArrayRequire(lapack.integer == 0, ArrayErrorCode::kBackend);
+    return ArrayMultiply(ArraySizeAdd(lapack.scalar, lapack.real),
+                         sizeof(double));
+  }
+
+  // The leading rank rows of packed hold X^T. A real contiguous metric can
+  // be reused as the destination since it is read only before publication.
+  static WhiteningReport TransformInto(NDArray<const double, 2> metric,
+                                       std::span<T> packed, Allocator allocator,
+                                       std::size_t byte_limit,
+                                       WhiteningOptions options) {
+    options.Validate();
+    const auto n = metric.shape()[0];
+    ArrayRequire(metric.shape()[1] == n &&
+                 packed.size() == ArrayMultiply(n, n));
+    if (!std::is_same_v<T, double> || !metric.IsContiguous() ||
+        static_cast<const void*>(packed.data()) != metric.data()) {
+      ArrayCheckScratch(packed, metric);
     }
+    const auto bytes = ScratchBytes(n, options.method);
+    ArrayRequire(bytes <= byte_limit, ArrayErrorCode::kWorkspace);
+    auto storage =
+        Buffer<double>::CreateForOverwrite(allocator, bytes / sizeof(double));
+    ArrayRequire(static_cast<bool>(storage), ArrayErrorCode::kWorkspace);
+    auto buffer = std::move(storage).Value();
+    const auto lapack = WhiteningWorkspace<double>(n, false, options.method);
+    const LapackWorkspace<double> scratch{buffer.Span().first(lapack.scalar),
+                                          buffer.Span().subspan(lapack.scalar),
+                                          {}};
+    NDArray<double, 2> transform;
+    const BlasThreadScope threads(1);
+    const auto report =
+        ArrayWhitenPacked(metric, n, scratch, options, transform);
+    ArrayRequire(report.status != SolverStatus::kBackendFailure,
+                 ArrayErrorCode::kBackend);
+    ArrayRequire(report.status == SolverStatus::kConverged,
+                 ArrayErrorCode::kNumeric);
+    if (report.rank) {
+      std::copy_n(transform.data(), ArrayMultiply(report.rank, n),
+                  packed.data());
+    }
+    return report;
   }
   // Snapshot an already established X^T. The provider attests its metric and
   // gauge via version; no second factorization or implicit normalization.
@@ -273,18 +273,7 @@ class AO2MOMetricWorkspace {
         version.revision != 0 && report.status == SolverStatus::kConverged &&
             report.rank == transform.shape()[0] && report.rank <= auxiliary_,
         ArrayErrorCode::kLayout);
-    const auto limit = as<std::size_t>(std::numeric_limits<int>::max());
-    ArrayRequire(tile_ > 0, ArrayErrorCode::kBounds);
-    ArrayRequire(auxiliary_ <= limit && tile_ <= limit,
-                 ArrayErrorCode::kOverflow);
-    memory_.Add(std::array{auxiliary_, auxiliary_});
-    memory_.Add(std::array{auxiliary_, tile_});
-    memory_.Add(std::array{auxiliary_, tile_});
-    preparation_bytes_ = Bytes();
-    ArrayRequire(preparation_bytes_ <= byte_limit, ArrayErrorCode::kWorkspace);
-    auto storage = memory_.Allocate(allocator);
-    ArrayRequire(static_cast<bool>(storage), ArrayErrorCode::kWorkspace);
-    values_ = std::move(storage).Value();
+    Allocate(allocator, byte_limit, 0);
     auto packed = memory_.Bind(values_.Span(), 0);
     for (std::size_t q = 0; q < report.rank; ++q) {
       for (std::size_t p = 0; p < auxiliary_; ++p) {
@@ -376,6 +365,21 @@ class AO2MOMetricWorkspace {
   }
 
  private:
+  void Allocate(Allocator allocator, std::size_t byte_limit,
+                std::size_t scratch) {
+    const auto limit = as<std::size_t>(std::numeric_limits<int>::max());
+    ArrayRequire(tile_ > 0, ArrayErrorCode::kBounds);
+    ArrayRequire(auxiliary_ <= limit && tile_ <= limit,
+                 ArrayErrorCode::kOverflow);
+    memory_.Add(std::array{auxiliary_, auxiliary_});
+    memory_.Add(std::array{auxiliary_, tile_});
+    memory_.Add(std::array{auxiliary_, tile_});
+    preparation_bytes_ = ArraySizeAdd(Bytes(), scratch);
+    ArrayRequire(preparation_bytes_ <= byte_limit, ArrayErrorCode::kWorkspace);
+    auto storage = memory_.Allocate(allocator);
+    ArrayRequire(static_cast<bool>(storage), ArrayErrorCode::kWorkspace);
+    values_ = std::move(storage).Value();
+  }
   AO2MODataVersion version_;
   std::size_t auxiliary_, tile_, preparation_bytes_ = 0;
   WhiteningReport report_;

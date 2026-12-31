@@ -13,8 +13,27 @@
 
 #include <gtest/gtest.h>
 
+#include "ao2mo/plan.hpp"
+#include "ci/csf_sigma.hpp"
+#include "ci/csf_space.hpp"
 #include "ci/fcisolver.hpp"
+#include "ci/integrals.hpp"
+#include "ci/sigma.hpp"
+#include "ci/space.hpp"
+#include "ci/stp_sigma.hpp"
+#include "method.hpp"
+#include "mol/basis.hpp"
 #include "sparse_input_check.hpp"
+#include "utils/allocator.hpp"
+#include "utils/cast.hpp"
+#include "utils/eigensolver.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/orthogonalization.hpp"
+#include "utils/parallel.hpp"
+#include "utils/point_group.hpp"
+#include "utils/solver.hpp"
+#include "utils/threading.hpp"
+#include "wavefunction.hpp"
 
 namespace autoqc {
 
@@ -28,12 +47,154 @@ static void SpinCSFDenseSpectrum(NDArray<const CSFScalar, 2> matrix,
   const auto plan = SolverWorkspacePlan<NDArraySpace<CSFScalar>>::Prepare(
       space, 0, 0, 0, 0, EighWorkspace<CSFScalar>(energies.size()));
   auto memory = plan.Allocate(SystemAllocator());
-  context.Require(bool(memory));
+  context.Require(as<bool>(memory));
   SolverWorkspace workspace(plan, space, memory.Value().Span());
   std::array<CSFScalar, kMaxCSF * kMaxCSF> vectors{};
   context.Require(
       EighInto(matrix, NDArray<double, 1>(energies, {energies.size()}),
                space.Bind(vectors, energies.size()), workspace.Lapack()) == 0);
+}
+
+template <class Group, class Operator>
+static void CheckSpinCSFGuesses(ExecutionContext& context, Operator& local,
+                                Operator& graph, Operator& distributed, auto gx,
+                                auto gy, NDArray<CSFScalar, 2> y, double lowest,
+                                EigenSolverOptions options) {
+  using T = CSFScalar;
+  const auto allocator = SystemAllocator();
+  const auto n = local.Dimension();
+  const auto& geometry = distributed.DistributedSpace();
+  std::array<double, kMaxCSF> diagonal{}, values{};
+  std::array<EigenRootReport, kMaxCSF> root_reports{};
+  local.DiagonalInto({std::span(diagonal).first(n), {n}});
+  std::array<std::size_t, kMaxCSF> by_energy{};
+  auto addresses = std::span(by_energy).first(n);
+  std::iota(addresses.begin(), addresses.end(), 0UZ);
+  std::ranges::sort(addresses, [&](std::size_t a, std::size_t b) {
+    return std::pair{diagonal[a], a} < std::pair{diagonal[b], b};
+  });
+  constexpr auto kSelected = 3UZ;
+  const auto selected = addresses.first(kSelected);
+  std::ranges::sort(selected);
+  std::array<T, kSelected * kSelected> principal_data{};
+  const NDArray<T, 2> principal(principal_data, {kSelected, kSelected});
+  for (std::size_t i = 0; i < kSelected; ++i) {
+    for (std::size_t j = 0; j < kSelected; ++j) {
+      principal.At({i, j}) = y.At({selected[i], selected[j]});
+    }
+  }
+  std::array<double, kSelected> principal_values{};
+  SpinCSFDenseSpectrum(principal.AsConst(), principal_values, context);
+  options.nroots = 1;
+  const auto check_guess = [&](Operator& op, const auto& space, auto seed,
+                               auto solution, std::size_t owner_rows,
+                               CISpinCSFPreconditioner method) {
+    const auto guess_plan = EigenWorkspace(space, options);
+    auto storage = guess_plan.Allocate(allocator);
+    context.Require(bool(storage));
+    SolverWorkspace guess_work(guess_plan, space, storage.Value().Span());
+    if constexpr (requires { space.LocalBegin(); }) {
+      guess_work.PrepareVectorBank(
+          allocator,
+          space.BankRequirements(guess_plan.Vectors()).metadata_bytes);
+    }
+    const auto steady_bytes = op.Bytes();
+    EXPECT_GT(op.CSFGuessWorkspaceBytes(kSelected, method), 0U);
+    const auto result = op.SolveWithCSFGuessInto(
+        space, kSelected, seed, std::span(values).first(1), solution,
+        std::span(root_reports).first(1), options, guess_work,
+        std::span(diagonal).first(owner_rows), method);
+    EXPECT_EQ(op.Bytes(), steady_bytes);
+    EXPECT_EQ(result.converged_roots, 1);
+    EXPECT_TRUE(root_reports[0].verified);
+    EXPECT_LT(root_reports[0].residual, 1e-11);
+    EXPECT_NEAR(values[0], lowest, 2e-13);
+    if (method == CISpinCSFPreconditioner::kPSpace &&
+        result.solve.work.p_calls) {
+      auto corrected = result.solve.work.denominator_corrections;
+      if constexpr (requires { space.LocalBegin(); }) {
+        corrected = context.MaxCount(corrected);
+      }
+      EXPECT_GT(corrected, 0U);
+    }
+    std::array<T, kSelected> coefficients{};
+    const auto capture = [&](auto tile, std::size_t begin) {
+      for (std::size_t i = 0; i < tile.shape()[0]; ++i) {
+        const auto it = std::ranges::find(selected, begin + i);
+        if (it == selected.end()) {
+          EXPECT_EQ(tile.At({i, 0}), T{});
+        } else {
+          coefficients[it - selected.begin()] = tile.At({i, 0});
+        }
+      }
+    };
+    if constexpr (requires { space.LocalBegin(); }) {
+      space.WithLocal(space.ReadOnly(seed),
+                      [&](auto tile) { capture(tile, space.LocalBegin()); });
+      context.Sum(std::span(coefficients));
+    } else {
+      capture(seed, 0);
+    }
+    T energy{};
+    double norm = 0.;
+    for (std::size_t i = 0; i < kSelected; ++i) {
+      norm += std::norm(coefficients[i]);
+      for (std::size_t j = 0; j < kSelected; ++j) {
+        energy +=
+            std::conj(coefficients[i]) * principal.At({i, j}) * coefficients[j];
+      }
+    }
+    EXPECT_NEAR(norm, 1., 1e-14);
+    EXPECT_LT(std::abs(energy - principal_values[0]), 3e-13);
+    if constexpr (Group::kIrrepCount == 1 && requires { space.LocalBegin(); }) {
+      if (context.Size() > 1 && method == CISpinCSFPreconditioner::kPSpace) {
+        EXPECT_GT(n - 1, context.MaxCount(owner_rows));
+        const auto split = op.SolveWithCSFGuessInto(
+            space, n - 1, seed, std::span(values).first(1), solution,
+            std::span(root_reports).first(1), options, guess_work,
+            std::span(diagonal).first(owner_rows), method);
+        EXPECT_GT(split.solve.work.p_calls, 0U);
+        EXPECT_NEAR(values[0], lowest, 2e-13);
+        EXPECT_TRUE(root_reports[0].verified);
+        EXPECT_LT(root_reports[0].residual, 1e-11);
+      }
+    }
+  };
+  std::array<T, kMaxCSF> local_seed{}, local_solution{};
+  const NDArraySpace<T> local_space(n);
+  for (const auto method :
+       {CISpinCSFPreconditioner::kDiagonal, CISpinCSFPreconditioner::kPSpace}) {
+    check_guess(graph, local_space, local_space.Bind(local_seed, 1),
+                local_space.Bind(local_solution, 1), n, method);
+    check_guess(distributed, geometry, geometry.Slice(gx, 0, 1),
+                geometry.Slice(gy, 0, 1), geometry.LocalRows(), method);
+  }
+}
+
+template <class Group>
+static void FillSpinCSFIntegrals(NDArray<CSFScalar, 2> h,
+                                 NDArray<CSFScalar, 4> g, const auto& label,
+                                 bool symmetric_pairs) {
+  using T = CSFScalar;
+  const auto factor = [&](std::size_t p, std::size_t q) {
+    return T(.03125 * as<double>(p + q + 1),
+             symmetric_pairs ? 0. : .015625 * (as<double>(p) - as<double>(q)));
+  };
+  for (std::size_t p = 0; p < kOrbitals; ++p) {
+    for (std::size_t q = 0; q < kOrbitals; ++q) {
+      if (label(p) == label(q)) {
+        h.At({p, q}) = factor(p, q) + (p == q ? .25 * as<double>(p) - 1. : 0.);
+      }
+      for (std::size_t r = 0; r < kOrbitals; ++r) {
+        for (std::size_t s = 0; s < kOrbitals; ++s) {
+          if (Group::Multiply(label(p), label(r)) ==
+              Group::Multiply(label(q), label(s))) {
+            g.At({p, q, r, s}) = factor(p, q) * factor(r, s);
+          }
+        }
+      }
+    }
+  }
 }
 
 template <class Group>
@@ -56,25 +217,7 @@ static void CheckSpinCSF(ExecutionContext& context,
   std::array<T, kOrbitals * kOrbitals * kOrbitals * kOrbitals> g_values{};
   const NDArray<T, 2> h(h_values, {kOrbitals, kOrbitals});
   const NDArray<T, 4> g(g_values, {kOrbitals, kOrbitals, kOrbitals, kOrbitals});
-  const auto factor = [&](std::size_t p, std::size_t q) {
-    return T(.03125 * double(p + q + 1),
-             symmetric_pairs ? 0. : .015625 * (double(p) - double(q)));
-  };
-  for (std::size_t p = 0; p < kOrbitals; ++p) {
-    for (std::size_t q = 0; q < kOrbitals; ++q) {
-      if (label(p) == label(q)) {
-        h.At({p, q}) = factor(p, q) + (p == q ? .25 * double(p) - 1. : 0.);
-      }
-      for (std::size_t r = 0; r < kOrbitals; ++r) {
-        for (std::size_t s = 0; s < kOrbitals; ++s) {
-          if (Group::Multiply(label(p), label(r)) ==
-              Group::Multiply(label(q), label(s))) {
-            g.At({p, q, r, s}) = factor(p, q) * factor(r, s);
-          }
-        }
-      }
-    }
-  }
+  FillSpinCSFIntegrals<Group>(h, g, label, symmetric_pairs);
   const CIHamiltonianView<T> input{
       {{BasisDigest{2}, AoRepresentation::kSpherical, kOrbitals},
        revision,
@@ -198,7 +341,7 @@ static void CheckSpinCSF(ExecutionContext& context,
       auto graph_options = kTiles;
       graph_options.csf_sigma = CISpinCSFSigma::kGraph;
       graph_options.pair_rows = kOrbitals * kOrbitals;
-      graph_options.cached_link_bytes = 64 * 1024;
+      graph_options.cached_link_bytes = 64UZ * 1024;
       Operator graph(input, selection, graph_options, allocator, kLimit);
       std::array<T, kMaxCSF * kMaxCSF> graph_data{};
       const auto graph_y = ArrayColumnMatrix(std::span<T>(graph_data), n, n);
@@ -344,11 +487,11 @@ static void CheckSpinCSF(ExecutionContext& context,
       if (cross_node_singlet) {
         // One row and two root slots admit masks and spare room for two rows.
         graph_options.spectators = 1;
-        graph_options.cached_link_bytes = 64 * 1024;
+        graph_options.cached_link_bytes = 64UZ * 1024;
       }
       if (shared_node_singlet) {
         graph_options.spectators = graph_options.roots = 1;
-        graph_options.cached_link_bytes = 64 * 1024;
+        graph_options.cached_link_bytes = 64UZ * 1024;
       }
       Operator distributed(input, selection, graph_options, allocator, kLimit,
                            &context);
@@ -400,7 +543,7 @@ static void CheckSpinCSF(ExecutionContext& context,
           constexpr auto panel_bytes = kOrbitals * kOrbitals * sizeof(T);
           const auto basic_window =
               (context.Rank() == 0 ? 2 : 1) * panel_bytes +
-              std::size_t(context.Size()) * sizeof(T*);
+              as<std::size_t>(context.Size()) * sizeof(T*);
           for (const auto spare : {0UZ, basic_window}) {
             Operator limited(input, selection, graph_options, allocator,
                              distributed.Bytes() + spare, &context);
@@ -535,114 +678,8 @@ static void CheckSpinCSF(ExecutionContext& context,
           }
         }
         if (n > 3) {
-          local.DiagonalInto({std::span(diagonal).first(n), {n}});
-          std::array<std::size_t, kMaxCSF> by_energy{};
-          auto addresses = std::span(by_energy).first(n);
-          std::iota(addresses.begin(), addresses.end(), 0UZ);
-          std::ranges::sort(addresses, [&](std::size_t a, std::size_t b) {
-            return std::pair{diagonal[a], a} < std::pair{diagonal[b], b};
-          });
-          constexpr auto kSelected = 3UZ;
-          const auto selected = addresses.first(kSelected);
-          std::ranges::sort(selected);
-          std::array<T, kSelected * kSelected> principal_data{};
-          const NDArray<T, 2> principal(principal_data, {kSelected, kSelected});
-          for (std::size_t i = 0; i < kSelected; ++i) {
-            for (std::size_t j = 0; j < kSelected; ++j) {
-              principal.At({i, j}) = y.At({selected[i], selected[j]});
-            }
-          }
-          std::array<double, kSelected> principal_values{};
-          SpinCSFDenseSpectrum(principal.AsConst(), principal_values, context);
-          options.nroots = 1;
-          const auto check_guess = [&](Operator& op, const auto& space,
-                                       auto seed, auto solution,
-                                       std::size_t owner_rows,
-                                       CISpinCSFPreconditioner method) {
-            const auto guess_plan = EigenWorkspace(space, options);
-            auto storage = guess_plan.Allocate(allocator);
-            context.Require(bool(storage));
-            SolverWorkspace guess_work(guess_plan, space,
-                                       storage.Value().Span());
-            if constexpr (requires { space.LocalBegin(); }) {
-              guess_work.PrepareVectorBank(
-                  allocator,
-                  space.BankRequirements(guess_plan.Vectors()).metadata_bytes);
-            }
-            const auto steady_bytes = op.Bytes();
-            EXPECT_GT(op.CSFGuessWorkspaceBytes(kSelected, method), 0U);
-            const auto result = op.SolveWithCSFGuessInto(
-                space, kSelected, seed, std::span(values).first(1), solution,
-                std::span(root_reports).first(1), options, guess_work,
-                std::span(diagonal).first(owner_rows), method);
-            EXPECT_EQ(op.Bytes(), steady_bytes);
-            EXPECT_EQ(result.converged_roots, 1);
-            EXPECT_TRUE(root_reports[0].verified);
-            EXPECT_LT(root_reports[0].residual, 1e-11);
-            EXPECT_NEAR(values[0], all_energy[length - n], 2e-13);
-            if (method == CISpinCSFPreconditioner::kPSpace &&
-                result.solve.work.p_calls) {
-              auto corrected = result.solve.work.denominator_corrections;
-              if constexpr (requires { space.LocalBegin(); }) {
-                corrected = context.MaxCount(corrected);
-              }
-              EXPECT_GT(corrected, 0U);
-            }
-            std::array<T, kSelected> coefficients{};
-            const auto capture = [&](auto tile, std::size_t begin) {
-              for (std::size_t i = 0; i < tile.shape()[0]; ++i) {
-                const auto it = std::ranges::find(selected, begin + i);
-                if (it == selected.end()) {
-                  EXPECT_EQ(tile.At({i, 0}), T{});
-                } else {
-                  coefficients[it - selected.begin()] = tile.At({i, 0});
-                }
-              }
-            };
-            if constexpr (requires { space.LocalBegin(); }) {
-              space.WithLocal(space.ReadOnly(seed), [&](auto tile) {
-                capture(tile, space.LocalBegin());
-              });
-              context.Sum(std::span(coefficients));
-            } else {
-              capture(seed, 0);
-            }
-            T energy{};
-            double norm = 0.;
-            for (std::size_t i = 0; i < kSelected; ++i) {
-              norm += std::norm(coefficients[i]);
-              for (std::size_t j = 0; j < kSelected; ++j) {
-                energy += std::conj(coefficients[i]) * principal.At({i, j}) *
-                          coefficients[j];
-              }
-            }
-            EXPECT_NEAR(norm, 1., 1e-14);
-            EXPECT_LT(std::abs(energy - principal_values[0]), 3e-13);
-            if constexpr (Group::kIrrepCount == 1 &&
-                          requires { space.LocalBegin(); }) {
-              if (context.Size() > 1 &&
-                  method == CISpinCSFPreconditioner::kPSpace) {
-                EXPECT_GT(n - 1, context.MaxCount(owner_rows));
-                const auto split = op.SolveWithCSFGuessInto(
-                    space, n - 1, seed, std::span(values).first(1), solution,
-                    std::span(root_reports).first(1), options, guess_work,
-                    std::span(diagonal).first(owner_rows), method);
-                EXPECT_GT(split.solve.work.p_calls, 0U);
-                EXPECT_NEAR(values[0], all_energy[length - n], 2e-13);
-                EXPECT_TRUE(root_reports[0].verified);
-                EXPECT_LT(root_reports[0].residual, 1e-11);
-              }
-            }
-          };
-          std::array<T, kMaxCSF> local_seed{}, local_solution{};
-          const NDArraySpace<T> local_space(n);
-          for (const auto method : {CISpinCSFPreconditioner::kDiagonal,
-                                    CISpinCSFPreconditioner::kPSpace}) {
-            check_guess(graph, local_space, local_space.Bind(local_seed, 1),
-                        local_space.Bind(local_solution, 1), n, method);
-            check_guess(distributed, geometry, geometry.Slice(gx, 0, 1),
-                        geometry.Slice(gy, 0, 1), geometry.LocalRows(), method);
-          }
+          CheckSpinCSFGuesses<Group>(context, local, graph, distributed, gx, gy,
+                                     y, all_energy[length - n], options);
         }
       }
     }
@@ -698,7 +735,8 @@ static void CheckFrozenSpinCSF(ExecutionContext& context,
   const NDArray<T, 2> h(h_memory, {kFull, kFull});
   const NDArray<T, 4> g(g_memory, {kFull, kFull, kFull, kFull});
   const auto factor = [](std::size_t p, std::size_t q) {
-    return T(.03 * (p + q + 1), .02 * (double(p) - double(q)));
+    return T(.03 * as<double>((p + q + 1)),
+             .02 * (as<double>(p) - as<double>(q)));
   };
   for (std::size_t p = 0; p < kFull; ++p) {
     for (std::size_t q = 0; q < kFull; ++q) {
@@ -754,7 +792,7 @@ static void CheckFrozenSpinCSF(ExecutionContext& context,
   CISTPOptions options{.spectators = 2,
                        .pair_rows = 2,
                        .roots = 3,
-                       .cached_link_bytes = 64 * 1024,
+                       .cached_link_bytes = 64UZ * 1024,
                        .csf_sigma = CISpinCSFSigma::kGraph};
   if (limit_cache_to_links) {
     Op prepared(active, sector, options, allocator, kLimit, &context);
@@ -791,7 +829,7 @@ static void CheckFrozenSpinCSF(ExecutionContext& context,
         const bool beta = (active_bits[0] >> (p + kActive)) & 1;
         odd ^= alpha && beta_before;
         beta_before ^= beta;
-        full_bits |= (Word(alpha) | (Word(beta) << 1)) << (2 * p);
+        full_bits |= (as<Word>(alpha) | (as<Word>(beta) << 1)) << (2 * p);
       }
       q.At({oracle.Space().Rank(std::span(&full_bits, 1)), row}) =
           odd ? -weight : weight;
@@ -835,8 +873,8 @@ static void CheckFrozenSpinCSF(ExecutionContext& context,
                                     kRows - 1);
   const NDArray<T, 2> reversed_roots(strided_output, {kRows, 2}, {2, -1}, 1);
   for (std::size_t i = 0; i < kRows; ++i) {
-    reversed_rows.At({i, 0}) = T(.2, .3 * (i + 1));
-    reversed_rows.At({i, 1}) = T(.1 * (i + 1), -.4);
+    reversed_rows.At({i, 0}) = T(.2, .3 * as<double>((i + 1)));
+    reversed_rows.At({i, 1}) = T(.1 * as<double>((i + 1)), -.4);
   }
   const auto conjugated = reversed_rows.AsConst().Conjugate();
   local.ApplyBlock(conjugated, reversed_roots);
@@ -1014,7 +1052,7 @@ static void CheckSpinCSFLinkCacheUsesWidthCheckedAddresses() {
     const NDArray<double, 2> one(h.Span(), {orbitals, orbitals});
     for (std::size_t p = 0; p < orbitals; ++p) {
       for (std::size_t q = 0; q < orbitals; ++q) {
-        one.At({p, q}) = double((p + 1) * (q + 1));
+        one.At({p, q}) = as<double>((p + 1) * (q + 1));
       }
     }
     const NDArray<const double, 4> eri(
@@ -1059,7 +1097,7 @@ static void CheckSpinCSFLinkCacheUsesWidthCheckedAddresses() {
   if constexpr (sizeof(std::size_t) > sizeof(std::uint32_t)) {
     // The first of C(25,6)^2 - C(25,7)C(25,5) singlet paths has six
     // occupied pairs. Its 120 links fit only with narrow addresses.
-    constexpr std::size_t kFirstRowLinks = 6 * (1 + 25 - 6);
+    constexpr std::size_t kFirstRowLinks = 6UZ * (1 + 25 - 6);
     EXPECT_EQ(cached(25, 12, kFirstRowLinks * kCompactBytes), 0);
     constexpr auto kWideBytes = 3 * sizeof(std::size_t) + sizeof(double);
     EXPECT_EQ(cached(25, 12, kFirstRowLinks * kWideBytes),
@@ -1078,7 +1116,7 @@ static void CheckSpinCSFProjectionAcrossPageWindows() {
       0, 4095, 4096, 12287, 12288, space.Dimension() - 1};
   std::array<double, kSites * kSites> one{};
   for (std::size_t i = 0; i < kSites; ++i) {
-    one[i * kSites + i] = double(i + 1) / 8.;
+    one[i * kSites + i] = as<double>(i + 1) / 8.;
   }
   const NDArray<const double, 2> h(one, {kSites, kSites});
   auto integrals = AllocateSolverBuffer<double>(
@@ -1299,8 +1337,8 @@ static void CheckSpinCSFSharedWeights(ExecutionContext& context) {
   const NDArray<T, 4> g(integrals.Span(), {kSites, kSites, kSites, kSites});
   for (std::size_t p = 0; p < kSites; ++p) {
     for (std::size_t q = 0; q < kSites; ++q) {
-      h.At({p, q}) =
-          T(.015625 * (1 + p + q), .00390625 * (double(p) - double(q)));
+      h.At({p, q}) = T(.015625 * as<double>((1 + p + q)),
+                       .00390625 * (as<double>(p) - as<double>(q)));
     }
   }
   for (std::size_t p = 0; p < kSites; ++p) {
@@ -1332,9 +1370,12 @@ static void CheckSpinCSFSharedWeights(ExecutionContext& context) {
   auto reference = AllocateSolverBuffer<T>(allocator, coefficients.Size());
   const NDArray<T, 2> x(coefficients.Span(), shape);
   for (std::size_t i = 0; i < shape[0]; ++i) {
-    x.At({i, 0}) = T((i % 19) * .03125, -(double(i % 17)) * .015625);
-    x.At({i, 1}) = T((i % 13) * .015625, (i % 11) * .03125);
-    x.At({i, 2}) = T(-(double(i % 7)) * .0625, (i % 23) * .015625);
+    x.At({i, 0}) =
+        T(as<double>((i % 19)) * .03125, -(as<double>(i % 17)) * .015625);
+    x.At({i, 1}) =
+        T(as<double>((i % 13)) * .015625, as<double>((i % 11)) * .03125);
+    x.At({i, 2}) =
+        T(-(as<double>(i % 7)) * .0625, as<double>((i % 23)) * .015625);
   }
   const NDArray<T, 2> expected(reference.Span(), shape);
   hybrid.ApplyBlock(x.AsConst(), expected);
@@ -1359,13 +1400,62 @@ static void CheckSpinCSFSharedWeights(ExecutionContext& context) {
     auto tight = options;
     tight.cached_link_bytes =
         links * (sizeof(std::uint32_t) + sizeof(std::uint16_t)) +
-        (space.Dimension() + 1) * sizeof(std::uint32_t) + 64 * 1024;
+        (space.Dimension() + 1) * sizeof(std::uint32_t) + 64UZ * 1024;
     Op graph(input, selection, tight, allocator, kLimit);
     EXPECT_EQ(graph.CachedLinkBytes(), tight.cached_link_bytes);
+    // Even a very large allowance must keep the compact layout for this graph.
+    auto automatic = options;
+    automatic.cached_link_bytes = kMaxAllocation;
+    EXPECT_EQ(Op(input, selection, automatic, allocator, kMaxAllocation)
+                  .CachedLinkBytes(),
+              graph.CachedLinkBytes());
     auto result = AllocateSolverBuffer<T>(allocator, coefficients.Size());
     const NDArray<T, 2> y(result.Span(), shape);
     graph.ApplyBlock(x.AsConst(), y);
     verify(y, 0);
+  }
+  {
+    // Compare the batched DRT and worker panels to both hybrid sigma and
+    // the serial generator. The third column exercises the short root tile.
+    BudgetAllocator<true> budget(allocator, kLimit);
+    auto threaded = options;
+    threaded.threads = 2;
+    threaded.cached_link_bytes = kMaxAllocation;
+    Op graph(input, selection, threaded, budget.GetAllocator(), kLimit);
+    ASSERT_GT(graph.CachedLinkBytes(), 0UZ);
+    auto buffer = AllocateSolverBuffer<T>(allocator, coefficients.Size());
+    const NDArray<T, 2> y(buffer.Span(), shape);
+    auto serial_options = options;
+    serial_options.cached_link_bytes = 0;
+    serial_options.threads = 1;
+    Op serial(input, selection, serial_options, allocator, kLimit);
+    EXPECT_EQ(serial.CachedLinkBytes(), 0UZ);
+    const auto allocations = budget.Stats().allocations;
+    graph.ApplyBlock(x.AsConst(), y);
+    verify(y, 0);
+    const NDArraySpace<T> space(shape[0]);
+    CopyInto(x.AsConst(), y, T(1. / std::sqrt(as<double>(shape[0]))));
+    const auto density = [&](auto& op, std::size_t column, std::span<T> data) {
+      const auto bra = space.Column(y.AsConst(), 0);
+      const auto ket = space.Column(y.AsConst(), column);
+      op.SpinFreeRDMInto(
+          bra, ket, {data.first(one.size()), {kSites, kSites}},
+          {data.subspan(one.size()), {kSites, kSites, kSites, kSites}});
+    };
+    const auto length = one.size() + integrals.Size();
+    auto expected_density = AllocateSolverBuffer<T>(allocator, length);
+    auto actual = AllocateSolverBuffer<T>(allocator, length);
+    for (auto column : {0UZ, 1UZ}) {
+      density(serial, column, expected_density.Span());
+      density(graph, column, actual.Span());
+      for (auto i = 0UZ; i < length; ++i) {
+        EXPECT_LT(std::abs(expected_density.Data()[i] - actual.Data()[i]),
+                  2e-12);
+      }
+    }
+    graph.ApplyBlock(x.AsConst(), y);
+    verify(y, 0);
+    EXPECT_EQ(budget.Stats().allocations, allocations);
   }
   const auto verify_distributed = [&](CISTPOptions tiles, std::size_t limit) {
     Op graph(input, selection, tiles, allocator, limit, &context);
@@ -1386,6 +1476,10 @@ static void CheckSpinCSFSharedWeights(ExecutionContext& context) {
     graph.ApplyBlock(geometry.ReadOnly(from), to);
     geometry.WithLocal(
         to, [&](auto block) { verify(block, geometry.LocalBegin()); });
+    graph.ApplyBlock(geometry.ReadOnly(geometry.Slice(from, 0, 2)),
+                     geometry.Slice(to, 0, 2));
+    geometry.WithLocal(
+        to, [&](auto block) { verify(block, geometry.LocalBegin()); });
     return std::pair{graph.CachedLinkBytes(), graph.Bytes()};
   };
   if (context.Size() > 1) {
@@ -1394,6 +1488,10 @@ static void CheckSpinCSFSharedWeights(ExecutionContext& context) {
       auto shared = options;
       shared.spectators = 5;
       shared.roots = 2;
+      verify_distributed(shared, kLimit);
+      // A single orientation cannot hold the extra middle-row index.
+      // All ranks must fall back to the original panel contraction.
+      shared.cached_link_bytes = context.MaxCount(resident) / 2;
       verify_distributed(shared, kLimit);
     } else {
       // A cache-sized budget can keep the links without staging a full bin.
@@ -1405,7 +1503,7 @@ static void CheckSpinCSFSharedWeights(ExecutionContext& context) {
         batched.spectators = 3;
         batched.roots = cols;
         const auto expanded = verify_distributed(batched, kLimit).second;
-        const auto extra = 3 * 2 * kSites * kSites * batched.spectators *
+        const auto extra = 3UZ * 2 * kSites * kSites * batched.spectators *
                            batched.roots * sizeof(T);
         ASSERT_GT(expanded, extra);
         verify_distributed(batched, expanded - extra);
@@ -1442,7 +1540,8 @@ TEST(FCISolver, SpinCSF) {
                      .topology = {.max_ranks_per_node = 2,
                                   .node_threads = 4,
                                   .node_memory_bytes = 256UZ * 1024 * 1024}});
-  ExecutionContext context(runtime);
+  ExecutionContext context(
+      runtime, {.max_threads = 2, .mode = ExecutionMode::kOuterParallel});
   CheckSpinCSF<C1>(context, {}, 0);
   CheckSpinCSF<C1>(context, {}, 1);
   CheckSpinCSF<C1>(context, {}, 4);

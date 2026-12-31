@@ -18,16 +18,23 @@
 #include <gtest/gtest.h>
 
 #include "caspt2/caspt2.hpp"
+#include "ci/casci.hpp"
+#include "ci/fcisolver.hpp"
+#include "ci/rdm_layout.hpp"
 #include "ci/space.hpp"
 #include "df.hpp"
 #include "hamiltonian.hpp"
+#include "ic/active_space.hpp"
 #include "ic/driver.hpp"
+#include "ic/equations.hpp"
 #include "ic/integrals.hpp"
 #include "ic/iteration.hpp"
+#include "ic/mrcisd_kernels.hpp"
 #include "ic/reference.hpp"
 #include "ic/spaces.hpp"
 #include "icmr/l0_method_oracle.hpp"
 #include "icmr/l0_oracle.hpp"
+#include "mcscf/active.hpp"
 #include "mcscf/mcscf.hpp"
 #include "mcscf/orbital.hpp"
 #include "mcscf/states.hpp"
@@ -37,20 +44,28 @@
 #include "mrci/external_integrals.hpp"
 #include "mrci/mrci.hpp"
 #include "nevpt2/nevpt2.hpp"
+#include "nevpt2/plan.hpp"
+#include "orbitals/prepared.hpp"
 #include "scf/dhf.hpp"
 #include "scf/dirac.hpp"
+#include "scf/dirac_composition.hpp"
+#include "scf/guess.hpp"
 #include "scf/rhf.hpp"
 #include "scf/rkb.hpp"
 #include "scf/symmetry.hpp"  // IWYU pragma: keep (point-group MethodBindingTraits)
 #include "scf/x2c.hpp"
 #include "utils/allocator.hpp"
 #include "utils/cast.hpp"
+#include "utils/combinatorics.hpp"
 #include "utils/msg.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
 #include "utils/point_group.hpp"
+#include "utils/resources.hpp"
 #include "utils/solver.hpp"
+#include "utils/threading.hpp"
 #include "wavefunction.hpp"
+#include "wick/integrals.hpp"
 #include "wick/multireference.hpp"
 
 namespace autoqc {
@@ -104,6 +119,63 @@ TEST(ICMRMethods, SpinorAllMethodsMatchHilbertOracleAndRotationInvariance) {
 
   BudgetAllocator budget(SystemAllocator(), 128UZ * 1024 * 1024);
   const auto alloc = budget.GetAllocator();
+
+  // An odd number of CCVV tuples crosses the parallel row threshold.
+  // Repeated lifts replace the amplitudes. Gather and projection are additive.
+  {
+    using Meta = ICSpinorMRCISDSigmaMeta;
+    struct OutputView {
+      NDArray<const C> amplitudes;
+      bool HasOutput(std::size_t i) const {
+        return i == Meta::kOutputIndex[0];
+      }
+      NDArray<const C> Output(std::size_t) const {
+        return amplitudes;
+      }
+    };
+    ICMOIntegrals<C> ints;
+    ints.dims = {11, 1, 50};
+    PmrResource arena(alloc);
+    std::pmr::vector<ICActiveBasis<C>> bases(&arena);
+    bases.reserve(ICClassCount<C>());
+    for (auto i = 0UZ; i < ICClassCount<C>(); ++i) {
+      bases.emplace_back(&arena);
+    }
+    constexpr auto cc = as<std::size_t>(ICSector::kCCVV);
+    auto& b = bases[cc];
+    b.tuples = ICEnumerateExternalTuples<C>(cc, ints.dims, {}, {}, &arena);
+    b.n_tuples = b.tuples.size();
+    b.d_raw = 2;
+    b.r = 1;
+    b.transform = AllocateSolverBuffer<C>(alloc, 2);
+    b.transform.Data()[0] = C(0, 1);
+    b.transform.Data()[1] = C(1, 0);
+    auto x = AllocateSolverBuffer<C>(alloc, b.n_tuples);
+    auto y = AllocateSolverBuffer<C>(alloc, b.n_tuples);
+    ExecutionPolicy policy;
+    if (EinsumExecutionPolicy{}.AllowsOuter()) {
+      policy.mode = ExecutionMode::kOuterParallel;
+      policy.max_threads =
+          std::min({2, context.ThreadLimit(), DefaultThreadLimit()});
+    }
+    auto local = context.Local(policy);
+    ICIterationChannels<C> map(ints, bases, 2, alloc, &local);
+    for (auto phase : {1., -1.}) {
+      for (auto i = 0UZ; i < x.Size(); ++i) {
+        x.Data()[i] = {as<double>(i), phase};
+      }
+      std::ranges::fill(y.Span(), C{1});
+      map.Lift(x.Span());
+      for (auto ket : {0UZ, 1UZ, 0UZ}) {
+        map.Gather<Meta>(ket, OutputView{map.Amplitudes(ket)[0]});
+      }
+      map.ProjectAdd(y.Span());
+      EXPECT_TRUE(std::ranges::equal(y.Span(), x.Span(), [](C out, C in) {
+        return out == C{1} + 3. * in;
+      }));
+    }
+    local.Close();
+  }
 
   if (ctx && ctx->Size() > 1) {
     ICWithSolverSpace<C>(
@@ -263,6 +335,8 @@ TEST(ICMRMethods, SpinorAllMethodsMatchHilbertOracleAndRotationInvariance) {
   c_opt.shift = 0.25;
   const auto pt1_imag = RunCASPT2<C>(ints, ref1, c_opt, alloc, ctx);
   EXPECT_NEAR(pt1_imag.e_total, l0_pt1_imag.energies[0], 1e-10);
+  EXPECT_EQ(pt1_imag.profile.root_written_bytes, 0UZ);
+  EXPECT_EQ(pt1_imag.profile.root_read_bytes, 0UZ);
 #if defined(AUTOQC_USE_HDF5)
   {
     auto disk = c_opt;
@@ -270,6 +344,11 @@ TEST(ICMRMethods, SpinorAllMethodsMatchHilbertOracleAndRotationInvariance) {
     disk.gmres_restart = 3;
     const auto streamed = RunCASPT2<C>(ints, ref1, disk, alloc, ctx);
     EXPECT_NEAR(streamed.e_total, l0_pt1_imag.energies[0], 1e-10);
+    EXPECT_NEAR(streamed.e_projected, pt1_imag.e_projected, 1e-10);
+    EXPECT_NEAR(streamed.e_shift_correction, pt1_imag.e_shift_correction,
+                1e-10);
+    EXPECT_GT(streamed.profile.root_written_bytes, 0UZ);
+    EXPECT_GT(streamed.profile.root_read_bytes, 0UZ);
     EXPECT_GT(streamed.profile.history_read_bytes, 0UZ);
     EXPECT_GT(streamed.profile.history_written_bytes, 0UZ);
   }
@@ -533,6 +612,42 @@ TEST(ICMRMethods, IPEAShiftOfOneElectronPromotion) {
   run.template operator()<std::complex<double>>();
 }
 
+TEST(ICMRMethods, InPlaceExternalLadderKeepsBothPairParities) {
+  constexpr auto n = 8UZ, rhs = 10UZ;
+  const WickRealPairLadder ladder(n, {});
+  const auto eri = [](auto a, auto b, auto c, auto d) {
+    return std::cos(
+        as<double>((1 + a + b + a * b) * (1 + c + d + c * d) + a + b + c + d));
+  };
+  std::array<double, n * n * n * n> raw{};
+  std::array<double, n * n * rhs> x{}, y{};
+  for (auto i = 0UZ; i < raw.size(); ++i) {
+    raw[i] = eri(i / (n * n * n), i / (n * n) % n, i / n % n, i % n);
+  }
+  for (auto i = 0UZ; i < x.size(); ++i) {
+    x[i] = std::sin(as<double>(i));
+  }
+  const auto saved = raw;
+  EXPECT_FALSE(ladder.FitsDense(rhs + 1));
+  EXPECT_THROW(ladder.RecoupleInPlace(raw, rhs + 1), ArrayError);
+  EXPECT_EQ(raw, saved);
+  auto panel = ladder.RecoupleInPlace(raw, rhs);
+  ASSERT_FALSE(panel.empty());
+  const std::array shape{n, n, 1UZ, rhs};
+  const NDArray<const double, 4> in(x, shape);
+  const NDArray<double, 4> out(y, shape);
+  ladder.Apply(in.AsDynamic(), out.AsDynamic(), 1., 0., panel);
+  for (auto i = 0UZ; i < n * n; ++i) {
+    for (auto k = 0UZ; k < rhs; ++k) {
+      double expected = 0.;
+      for (auto j = 0UZ; j < n * n; ++j) {
+        expected += eri(i / n, j / n, i % n, j % n) * x[j * rhs + k];
+      }
+      EXPECT_NEAR(y[i * rhs + k], expected, 1e-12);
+    }
+  }
+}
+
 TEST(ICMRMethods, ExternalSpinorLadderMatchesFullDomain) {
   using T = std::complex<double>;
   constexpr auto n = 12UZ, rhs = 19UZ, pairs = n * (n - 1) / 2;
@@ -547,8 +662,9 @@ TEST(ICMRMethods, ExternalSpinorLadderMatchesFullDomain) {
   const auto alloc = SystemAllocator();
   auto x = AllocateSolverBuffer<T>(alloc, n * n * rhs);
   auto y = AllocateSolverBuffer<T>(alloc, x.Size());
-  for (auto i = 0UZ; i < x.Size(); ++i)
+  for (auto i = 0UZ; i < x.Size(); ++i) {
     x.Data()[i] = {.01 * as<double>(i % 37), .02 * as<double>(i % 13)};
+  }
   // A full first block, a short final block and multiple RHS columns.
   for (const auto spare : {0UZ, 20UZ, 65UZ}) {
     BudgetAllocator memory(alloc, minimal + spare * pairs * sizeof(T));
@@ -566,13 +682,44 @@ TEST(ICMRMethods, ExternalSpinorLadderMatchesFullDomain) {
       for (auto j = 0UZ; j < n * n; ++j) {
         const auto w = element(i / n, i % n, j / n, j % n);
         ASSERT_EQ(ladder.ReadValue(i / n, i % n, j / n, j % n), w);
-        for (auto k = 0UZ; k < rhs; ++k)
+        for (auto k = 0UZ; k < rhs; ++k) {
           expected[k] += w * x.Data()[j * rhs + k];
+        }
       }
-      for (auto k = 0UZ; k < rhs; ++k)
+      for (auto k = 0UZ; k < rhs; ++k) {
         ASSERT_LT(
             std::abs(y.Data()[i * rhs + k] - (alpha * expected[k] + beta)),
             1e-13);
+      }
+    }
+    // Same external integral with an explicitly odd spectator pair. Exercise
+    // a short last panel, diagonal zeros and the signs of both exchanges.
+    constexpr auto d = 4UZ;
+    auto antisymmetric = AllocateSolverBuffer<T>(alloc, n * n * d * d);
+    std::copy_n(x.Data(), antisymmetric.Size(), antisymmetric.Data());
+    NDArray<T, 4> odd(antisymmetric.Span(), {n, n, d, d});
+    for (auto i = 0UZ; i < n * n; ++i) {
+      for (auto a = 0UZ; a < d; ++a) {
+        for (auto b = 0UZ; b <= a; ++b) {
+          auto& ab = odd.At({i / n, i % n, a, b});
+          if (a == b) {
+            ab = {};
+          } else {
+            odd.At({i / n, i % n, b, a}) = -ab;
+          }
+        }
+      }
+    }
+    auto full = AllocateSolverBuffer<T>(alloc, odd.Size());
+    const NDArray<T, 4> packed(y.Span().first(odd.Size()), {n, n, d, d});
+    const NDArray<T, 4> dense(full.Span(), {n, n, d, d});
+    FillInto(dense, T{1});
+    FillInto(packed, T{1});
+    const auto input = odd.AsConst();
+    ladder.Apply(input.AsDynamic(), dense.AsDynamic(), alpha, beta);
+    ladder.Apply(input.AsDynamic(), packed.AsDynamic(), alpha, beta, true);
+    for (auto i = 0UZ; i < odd.Size(); ++i) {
+      ASSERT_LT(std::abs(packed.data()[i] - dense.data()[i]), 1e-13);
     }
   }
 }
@@ -1045,6 +1192,18 @@ TEST(ICMRMethods, FittedDiracNoPairReference) {
   // block, including the odd and conjugating spinor permutations.
   auto reduced = ICMOIntegrals<T>::FromMCSCF(
       ctx, hf, cas, part, ICIntegralDemand::kNEVPT2, alloc, backend);
+  // Active-only lacks the inactive ERIs and must use the independent AO J/K.
+  const auto core = [&](const ICOrbitalPartition& space) {
+    return ICMOIntegrals<T>::FromMCSCF(
+        ctx, hf, cas, space, ICIntegralDemand::kActiveOnly, alloc, backend);
+  };
+  const auto full = core(part);
+  EXPECT_NEAR(reduced.e_closed, full.e_closed, 1e-11);
+  ASSERT_EQ(reduced.f_core.Size(), full.f_core.Size());
+  for (auto i = 0UZ; i < full.f_core.Size(); ++i) {
+    EXPECT_LT(std::abs(reduced.f_core.Data()[i] - full.f_core.Data()[i]),
+              1e-10);
+  }
   auto direct = reduced.Clone(alloc);
   ASSERT_TRUE(direct.symmetric_blocks);
   direct.symmetric_blocks = false;
@@ -1054,14 +1213,10 @@ TEST(ICMRMethods, FittedDiracNoPairReference) {
     const auto a = direct.eri_blocks[i].Span(),
                b = reduced.eri_blocks[i].Span();
     ASSERT_EQ(a.size(), b.size());
-    for (auto j = 0UZ; j < a.size(); ++j)
+    for (auto j = 0UZ; j < a.size(); ++j) {
       EXPECT_LT(std::abs(a[j] - b[j]), 1e-11);
+    }
   }
-  const auto core = [&](const ICOrbitalPartition& space) {
-    return ICMOIntegrals<T>::FromMCSCF(
-        ctx, hf, cas, space, ICIntegralDemand::kActiveOnly, alloc, backend);
-  };
-  const auto full = core(part);
   const auto frozen = core(ICOrbitalPartition::FromMCSCF(cas, alloc, 2));
   EXPECT_NEAR(full.e_closed, frozen.e_closed, 1e-11);
   for (auto i = 0UZ; i < frozen.dims.Total(); ++i) {
@@ -1269,32 +1424,89 @@ TEST(ICMRMethods, MolecularScalarH2H2OSymmetrySFX2C1eAndPreparedSubset) {
     const auto hf_c1 =
         Method<decltype(h_nr), RhfWaveFunction, NoSymmetry>::Bind(h_nr, rhf);
     const auto scf_c1 = hf_c1.Run(ctx);
-    constexpr std::array<std::size_t, 2> inact{0, 1};
-    constexpr std::array<std::size_t, 5> act{2, 3, 4, 5, 6};
-    const MCSCF mc_c1(hf_c1, scf_c1, MCSCFOrbitals{act, inact}, MCSCFSTP<>{});
+    // Energy ordering alone can lead C1 to a different stationary point.
+    const auto valence = [](const auto& hf, const auto& reference) {
+      return AVAS(hf, reference, {"O 2p", "H 1s"},
+                  {.threshold = .30, .ncore = 2});
+    };
+    const auto active_c1 = valence(hf_c1, scf_c1);
+    ASSERT_EQ(active_c1.ActiveOrbitals().size(), 5UZ);
+    const CASSCF mc_c1(hf_c1, active_c1);
     const auto cas_c1 =
         mc_c1.Run(ctx, States(Root(0, 0, 0)), MCSCFAlgorithm::kWMK, mc_opts);
     ASSERT_TRUE(cas_c1.Converged());
+    ASSERT_EQ(cas_c1.active_electrons, 6UZ);
+
+    // Compare the two exact actions on the same optimized orbital space.
+    ASSERT_TRUE(cas_c1.frame);
+    const CASCI ci(hf_c1, active_c1);
+    ci.WithHamiltonian(
+        ctx,
+        [&](auto h) {
+          const CILocalBackend backend{mol, ctx.MemoryLimit()};
+          auto op =
+              CISolver(h, backend, FixedTotalSpin{}).PrepareSTP({0}, {}, &ctx);
+          WithCISTPEigenstates(op, backend, ctx, MCSCFSTPOptions(1),
+                               [&](auto&, auto, auto energies, auto reports) {
+                                 EXPECT_NEAR(energies.front(), cas_c1.energy,
+                                             1e-10);
+                                 EXPECT_LE(reports.front().residual, 1e-10);
+                               });
+        },
+        &*cas_c1.frame);
+
+    // The active-only Fock uses the independent AO density response.
+    // Limit one rank below the s4 payload to exercise collective fallback.
+    {
+      const auto allocator = mol.GetAllocator();
+      const auto part = ICOrbitalPartition::FromMCSCF(cas_c1, allocator);
+      const auto prepare = [&](ICIntegralDemand demand, Allocator work) {
+        return ICMOIntegrals<double>::FromMCSCF(
+            ctx, hf_c1, cas_c1, part, demand, work, GtoBackend::kLibcint);
+      };
+      const auto ao = prepare(ICIntegralDemand::kActiveOnly, allocator);
+      constexpr auto demand = ICIntegralDemand::kCASPT2;
+      const auto full = prepare(demand, allocator);
+      EXPECT_NEAR(full.e_closed, ao.e_closed, 1e-10);
+      for (auto i = 0UZ; i < full.f_core.Size(); ++i) {
+        EXPECT_NEAR(full.f_core.Span()[i], ao.f_core.Span()[i], 1e-10);
+      }
+      const auto pairs = PairCount(mol.NumAOs(AoRepresentation::kSpherical),
+                                   PairKind::kSymmetric);
+      const auto resident =
+          ICPlanIntegrals<double>(part.Dims(), demand).Bytes();
+      BudgetAllocator<true> exhausted(
+          allocator, ctx.Rank() == 0 ? resident : kMaxAllocation);
+      EXPECT_THROW((void)prepare(demand, exhausted.GetAllocator()), ArrayError);
+      EXPECT_EQ(exhausted.Stats().live_bytes, 0UZ);
+      BudgetAllocator<true> limited(
+          allocator, ctx.Rank() == ctx.Size() - 1
+                         ? resident + pairs * pairs * sizeof(double) * 9 / 10
+                         : kMaxAllocation);
+      const auto streamed = prepare(demand, limited.GetAllocator());
+      double error = 0.;
+      for (auto k = 0UZ; k < full.eri_blocks.size(); ++k) {
+        const auto a = full.eri_blocks[k].Span(),
+                   b = streamed.eri_blocks[k].Span();
+        ASSERT_EQ(a.size(), b.size());
+        for (auto j = 0UZ; j < a.size(); ++j) {
+          error = std::max(error, std::abs(a[j] - b[j]));
+        }
+      }
+      EXPECT_LT(error, 1e-11);
+    }
 
     using C2vSym = SymmetrySpec<PointGroupTable<PointGroup::kC2v>>;
     const auto hf_c2v =
         Method<decltype(h_nr), RhfWaveFunction, C2vSym>::Bind(h_nr, rhf);
     const auto scf_c2v = hf_c2v.Run(ctx);
-    const auto eps = scf_c2v.Energies();
-    std::vector<std::size_t> order(eps.size());
-    for (std::size_t i = 0; i < order.size(); ++i) {
-      order[i] = i;
-    }
-    std::ranges::sort(
-        order, [&](std::size_t a, std::size_t b) { return eps[a] < eps[b]; });
-    const std::array<std::size_t, 2> inact_sym{order[0], order[1]};
-    const std::array<std::size_t, 5> act_sym{order[2], order[3], order[4],
-                                             order[5], order[6]};
-    const MCSCF mc_c2v(hf_c2v, scf_c2v, MCSCFOrbitals{act_sym, inact_sym},
-                       MCSCFSTP<PointGroupTable<PointGroup::kC2v>>{});
+    const auto active_c2v = valence(hf_c2v, scf_c2v);
+    ASSERT_EQ(active_c2v.ActiveOrbitals().size(), 5UZ);
+    const STPCASSCF mc_c2v(hf_c2v, active_c2v);
     const auto cas_c2v =
         mc_c2v.Run(ctx, States(Root(0, 0, 0)), MCSCFAlgorithm::kWMK, mc_opts);
     ASSERT_TRUE(cas_c2v.Converged());
+    ASSERT_EQ(cas_c2v.active_electrons, 6UZ);
     EXPECT_NEAR(cas_c1.roots[0].energy, cas_c2v.roots[0].energy, 1e-9);
 
     NEVPT2Options no;

@@ -15,6 +15,11 @@
 
 namespace autoqc {
 
+struct CISpatialSectorSelection {
+  std::size_t alpha_electrons;
+  CISTPSectorSelection symmetry{};
+};
+
 // Alpha irrep blocks, with beta colex addresses contiguous in each product.
 // Occupation bits have alpha modes first, followed immediately by beta modes.
 template <class Group>
@@ -90,8 +95,8 @@ class CISpatialDeterminantSpace {
                  ArrayErrorCode::kBounds);
     auto a_bits = scratch.first(CIDeterminantSpace::Words(modes_[0]));
     auto b_bits = scratch.subspan(a_bits.size());
-    Extract(bits, 0, modes_[0], a_bits);
-    Extract(bits, modes_[0], modes_[1], b_bits);
+    CIDeterminantSpace::Extract(bits, 0, modes_[0], a_bits);
+    CIDeterminantSpace::Extract(bits, modes_[0], modes_[1], b_bits);
     const auto& a = *strings_[0][removed[0]];
     const auto& b = *strings_[1][removed[1]];
     auto alpha_irrep = Group::kIdentity;
@@ -134,7 +139,28 @@ class CISpatialDeterminantSpace {
     ArrayRequire(false, ArrayErrorCode::kBounds);
   }
 
+  // Single-spin operators use precisely the same colex addresses as the
+  // corresponding rows and columns of the determinant product.
+  std::size_t StringCount(std::size_t spin, std::uint16_t g) const {
+    return Count(StringsFor(spin, g), g);
+  }
+  std::size_t RankString(std::size_t spin, std::uint16_t g,
+                         std::span<const Word> bits) const {
+    return StringRank(StringsFor(spin, g), g, bits);
+  }
+  void UnrankStringInto(std::size_t spin, std::uint16_t g, std::size_t row,
+                        std::span<Word> bits) const {
+    StringUnrank(StringsFor(spin, g), g, row, bits);
+  }
+  static std::uint16_t Partner(std::uint16_t total, std::uint16_t alpha) {
+    return Abelian::Product(total, Group::Dual(alpha));
+  }
+
  private:
+  const Strings& StringsFor(std::size_t spin, std::uint16_t g) const {
+    ArrayRequire(spin < 2 && g < Group::kIrrepCount, ArrayErrorCode::kBounds);
+    return *strings_[spin][0];
+  }
   void CheckOccupation(std::uint16_t irrep, std::span<const Word> bits,
                        std::span<Word> scratch, Removal removed) const {
     ArrayRequire(
@@ -148,9 +174,6 @@ class CISpatialDeterminantSpace {
                      removed[1] < 3 && strings_[0][removed[0]] &&
                      strings_[1][removed[1]],
                  ArrayErrorCode::kBounds);
-  }
-  static std::uint16_t Partner(std::uint16_t total, std::uint16_t alpha) {
-    return Abelian::Product(total, Group::Dual(alpha));
   }
   static std::size_t Count(const Strings& strings, std::uint16_t irrep) {
     if constexpr (kTrivial) {
@@ -173,19 +196,6 @@ class CISpatialDeterminantSpace {
       strings.UnrankInto(row, bits);
     } else {
       strings.UnrankInto(irrep, row, bits);
-    }
-  }
-  static void Extract(std::span<const Word> bits, std::size_t first,
-                      std::size_t modes, std::span<Word> out) {
-    const auto base = first / kWordBits, shift = first % kWordBits;
-    for (std::size_t i = 0; i < out.size(); ++i) {
-      out[i] = bits[base + i] >> shift;
-      if (shift && base + i + 1 < bits.size()) {
-        out[i] |= bits[base + i + 1] << (kWordBits - shift);
-      }
-    }
-    if (const auto tail = modes % kWordBits; tail) {
-      out.back() &= (Word{1} << tail) - 1;
     }
   }
   static void Insert(std::span<const Word> source, std::size_t first,

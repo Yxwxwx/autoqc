@@ -5,6 +5,7 @@
 #include <array>
 #include <cmath>
 #include <complex>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -19,18 +20,35 @@
 #include "cc/ccsdt.hpp"
 #include "cc/distributed_hierarchy.hpp"
 #include "cc/distributed_kernels.hpp"
-#include "cc/distributed_psa_response.hpp"
+#include "cc/distributed_psa.hpp"
+#include "cc/distributed_psa_response.hpp"  // IWYU pragma: export
 #include "cc/hierarchy.hpp"
-#include "cc/molecular_distributed.hpp"
+#include "cc/iteration.hpp"
+#include "cc/molecular_distributed.hpp"  // IWYU pragma: export
 #include "cc/orbital.hpp"
 #include "cc/psa1.hpp"
 #include "cc/psa2.hpp"
 #include "cc/psa3.hpp"
 #include "cc/response.hpp"
 #include "method.hpp"
+#include "mol/gto_types.hpp"
+#include "scf/iteration.hpp"
 #include "utils/cast.hpp"
+#include "utils/lapack.hpp"
+#include "utils/linear_solver.hpp"
+#include "utils/memory_plan.hpp"
+#include "utils/mixing.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/parallel.hpp"
 #include "utils/resources.hpp"
+#include "utils/solver.hpp"
+#include "utils/threading.hpp"
+#include "wavefunction.hpp"
+#include "wick/contraction.hpp"
+#include "wick/oo.hpp"
 #include "wick/orbital.hpp"
+#include "wick/program.hpp"
+#include "wick/reference.hpp"
 
 namespace autoqc {
 
@@ -1004,12 +1022,7 @@ class CCHierarchyMethod {
       }
       return std::move(b).Value();
     };
-    const EinsumExecutionPolicy execution{
-        execution_.max_threads,
-        execution_.mode == ExecutionMode::kSerial ? EinsumThreading::kSerial
-        : execution_.mode == ExecutionMode::kInnerBlas ? EinsumThreading::kGemm
-                                                       : EinsumThreading::kAuto,
-        execution_.blas};
+    const auto execution = EinsumPolicyFor(execution_);
     const auto external = WithCorrelatedAOERI(
         reference_.SCF(), backend_, execution_, phase.GetAllocator(),
         owner->AvailableBytes(), [&](auto source, auto frame) {

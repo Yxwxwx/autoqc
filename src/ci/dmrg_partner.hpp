@@ -4,18 +4,28 @@
 #if defined(AUTOQC_USE_BLOCK2) && AUTOQC_USE_BLOCK2
 
 #include <algorithm>
-#include <block2.hpp>
+#include <block2.hpp>  // IWYU pragma: keep
 #include <complex>
+#include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <map>
 #include <memory>
 #include <memory_resource>
 #include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
 
+#include <core/matrix.hpp>
+#include <core/state_info.hpp>
+#include <dmrg/mps.hpp>
+#include <dmrg/mps_unfused.hpp>
+
+#include "utils/allocator.hpp"
 #include "utils/cast.hpp"
 #include "utils/group_action.hpp"
+#include "utils/ndarray.hpp"
 #include "utils/solver.hpp"
 
 namespace autoqc {
@@ -183,11 +193,13 @@ auto DMRGTransformAdjacentPairs(
                       1, NDArraySlice::Range(rr.offset, rr.offset + rr.width));
           const S x = transformed(l.prefix), y = transformed(rr.prefix);
           for (const auto& [qa, aa] : a->data[p]) {
-            if (qa.first != x)
+            if (qa.first != x) {
               continue;
+            }
             for (const auto& [qb, bb] : b->data[q]) {
-              if (qb.first != qa.second || qb.second != y)
+              if (qb.first != qa.second || qb.second != y) {
                 continue;
+              }
               const NDArray<const T, 2> a_block(
                   *aa->data, {l.width, as<std::size_t>(aa->shape[2])});
               const NDArray<const T, 2> b_block(
@@ -209,7 +221,7 @@ auto DMRGTransformAdjacentPairs(
       const auto plan = SolverWorkspacePlan<NDArraySpace<T>>::Prepare(
           space, 0, 0, 0, 0, SvdWorkspace<T>(nl, nr));
       auto memory = plan.Allocate(work);
-      ArrayRequire(bool(memory), ArrayErrorCode::kWorkspace);
+      ArrayRequire(as<bool>(memory), ArrayErrorCode::kWorkspace);
       SolverWorkspace workspace(plan, space, memory.Value().Span());
       ArrayRequire(SvdInto(m.AsConst(), NDArray<double, 1>(ss.Span(), {r}), u,
                            v, workspace.Lapack()) == 0,

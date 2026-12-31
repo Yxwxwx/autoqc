@@ -39,19 +39,29 @@ class MDDFWorkspace {
   };
 
  public:
-  template <class Reserve = std::nullptr_t>
-  MDDFWorkspace(MoleView primary, MoleView auxiliary, Allocator allocator,
-                std::size_t byte_limit, Reserve&& reserve_external = nullptr)
+  template <class Reserve = std::nullptr_t, class Primary = MoleView,
+            class Auxiliary = MoleView>
+  MDDFWorkspace(const Primary& primary, const Auxiliary& auxiliary,
+                Allocator allocator, std::size_t byte_limit,
+                Reserve&& reserve_external = nullptr)
+      : MDDFWorkspace(
+            std::array{CheckedGtoView(primary), CheckedGtoView(auxiliary)},
+            allocator, byte_limit, std::forward<Reserve>(reserve_external)) {}
+
+ private:
+  template <class Reserve>
+  MDDFWorkspace(const std::array<MoleView, 2>& inputs, Allocator allocator,
+                std::size_t byte_limit, Reserve&& reserve_external)
       : budget_(allocator,
-                std::min({byte_limit, MoleMemoryBytes(primary.max_memory),
-                          MoleMemoryBytes(auxiliary.max_memory)})),
+                std::min({byte_limit, MoleMemoryBytes(inputs[0].max_memory),
+                          MoleMemoryBytes(inputs[1].max_memory)})),
         resource_(budget_.GetAllocator()),
         orbitals_(&resource_),
         primitives_(&resource_),
         offsets_(&resource_),
         scales_(&resource_) {
     static_assert(representation <= AoRepresentation::kSpherical);
-    ValidateGtoInputs(std::array{primary, auxiliary});
+    const auto& [primary, auxiliary] = inputs;
     const auto p = primary.layout.ao_loc[as<std::size_t>(representation)];
     const auto a = auxiliary.layout.ao_loc[as<std::size_t>(representation)];
     std::size_t shell_bytes = 0, max_ao = 0, max_aux = 0, primitives = 0;
@@ -158,6 +168,7 @@ class MDDFWorkspace {
     prepare(auxiliary, true);
   }
 
+ public:
   std::size_t ExternalBytes() const {
     return external_bytes_;
   }
@@ -261,6 +272,12 @@ class MDDFWorkspace {
              j < orbitals_.size() && kScale * offsets_[j] < n; ++j) {
           const auto jb = kScale * offsets_[j], je = kScale * offsets_[j + 1];
           if ((ie - 1) * n + je <= first || ib * n + jb >= end) {
+            continue;
+          }
+          if (orbitals_[i].center == q.angular.center &&
+              orbitals_[j].center == q.angular.center &&
+              GtoOddTriple(orbitals_[i].angular, orbitals_[j].angular,
+                           q.angular.angular)) {
             continue;
           }
           const auto raw = [&] {

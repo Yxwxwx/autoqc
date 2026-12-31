@@ -21,6 +21,7 @@
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
 #include "utils/cast.hpp"
+#include "utils/combinatorics.hpp"
 #include "utils/ga.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
@@ -28,7 +29,6 @@
 #include "utils/resources.hpp"
 #include "utils/scratch.hpp"
 #include "utils/storage.hpp"
-#include "utils/symmetry.hpp"
 #include "utils/threading.hpp"
 #include "utils/timer.hpp"
 
@@ -886,12 +886,11 @@ void WithAO2MOGtoOutcoreWorkspace(
   std::size_t limit = 0;
   context.Validate([&] {
     ArrayRequire(static_cast<bool>(owner), ArrayErrorCode::kWorkspace);
-    const auto process = AcquireDefaultResources();
-    const auto used = process->Limit() - process->AvailableBytes();
+
     const auto ceiling =
         std::min(molecule.MaxMemoryBytes(), context.MemoryLimit());
-    ArrayRequire(used <= ceiling, ArrayErrorCode::kWorkspace);
-    limit = std::min(owner->AvailableBytes(), ceiling - used);
+    limit = owner->AvailableBytes(ceiling);
+    ArrayRequire(limit > 0, ArrayErrorCode::kWorkspace);
     const auto cache =
         options.allow_spill
             ? ArraySizeAdd(options.cache.chunk_bytes,

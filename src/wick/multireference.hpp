@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory_resource>
 #include <numeric>
 #include <optional>
@@ -223,101 +224,93 @@ using MRSpinorExpression = std::pmr::vector<MRSpinorTerm>;
 
 // Relabel summed dummy indices in rhs so they never collide with lhs or
 // external free indices.
-inline MRSpinorTerm MRRelabelSpinorDummies(
-    const MRSpinorTerm& rhs, std::span<const WickIndex> avoid_a,
-    std::span<const WickIndex> avoid_b, std::pmr::memory_resource* resource) {
+template <class Term, class Visit>
+void MRVisitTermIndices(Term& term, Visit visit) {
+  if constexpr (requires { term.operators; }) {
+    for (auto& op : term.operators) {
+      visit(op.index);
+    }
+  } else {
+    for (auto& g : term.generators) {
+      visit(g.create);
+      visit(g.annihilate);
+    }
+  }
+  for (auto& d : term.deltas) {
+    visit(d.lhs);
+    visit(d.rhs);
+  }
+  for (auto& t : term.tensors) {
+    for (auto& x : t.indices) {
+      visit(x);
+    }
+  }
+}
+
+template <class Term>
+void MRCollectIndices(const Term& term, std::pmr::vector<WickIndex>& out) {
+  MRVisitTermIndices(term, [&](const auto& i) { out.push_back(i); });
+  out.insert(out.end(), term.summed.begin(), term.summed.end());
+}
+
+template <class Term>
+Term MRRelabelDummies(const Term& rhs, std::span<const WickIndex> avoid_a,
+                      std::span<const WickIndex> avoid_b,
+                      std::pmr::memory_resource* resource) {
   auto out = rhs.Clone(resource);
   if (out.summed.empty()) {
     return out;
   }
-  std::uint64_t next_label = 1000;
-  const auto bump = [&](const WickIndex& idx) {
-    next_label = std::max(next_label, idx.label + 1);
+  std::uint64_t highest = 999;
+  const auto bump = [&](const WickIndex& i) {
+    highest = std::max(highest, i.label);
   };
-  for (const auto& x : avoid_a) {
-    bump(x);
-  }
-  for (const auto& x : avoid_b) {
-    bump(x);
-  }
-  for (const auto& op : out.operators) {
-    bump(op.index);
-  }
-  for (const auto& d : out.deltas) {
-    bump(d.lhs);
-    bump(d.rhs);
-  }
-  for (const auto& t : out.tensors) {
-    for (const auto& x : t.indices) {
-      bump(x);
+  std::ranges::for_each(avoid_a, bump);
+  std::ranges::for_each(avoid_b, bump);
+  MRVisitTermIndices(out, bump);
+  ArrayRequire(
+      out.summed.size() <= std::numeric_limits<std::uint64_t>::max() - highest,
+      ArrayErrorCode::kOverflow);
+  // The original summed order is the map. Change its keys only after all uses.
+  MRVisitTermIndices(out, [&](WickIndex& x) {
+    const auto pos = std::ranges::find(out.summed, x);
+    if (pos != out.summed.end()) {
+      x.label = highest + 1 + as<std::uint64_t>(pos - out.summed.begin());
     }
-  }
-  std::pmr::vector<std::pair<WickIndex, WickIndex>> map(resource);
-  map.reserve(out.summed.size());
-  for (auto& s : out.summed) {
-    const WickIndex fresh{next_label++, s.space, s.occupation, s.spin};
-    map.emplace_back(s, fresh);
-    s = fresh;
-  }
-  const auto remap = [&](WickIndex& x) {
-    for (const auto& [from, to] : map) {
-      if (x == from) {
-        x = to;
-        return;
-      }
-    }
-  };
-  for (auto& op : out.operators) {
-    remap(op.index);
-  }
-  for (auto& d : out.deltas) {
-    remap(d.lhs);
-    remap(d.rhs);
-  }
-  for (auto& t : out.tensors) {
-    for (auto& x : t.indices) {
-      remap(x);
-    }
+  });
+  for (auto& x : out.summed) {
+    x.label = ++highest;
   }
   return out;
 }
 
-inline void MRCollectTermIndices(const MRSpinorTerm& term,
-                                 std::pmr::vector<WickIndex>& out) {
-  for (const auto& op : term.operators) {
-    out.push_back(op.index);
-  }
-  for (const auto& d : term.deltas) {
-    out.push_back(d.lhs);
-    out.push_back(d.rhs);
-  }
-  for (const auto& t : term.tensors) {
-    out.insert(out.end(), t.indices.begin(), t.indices.end());
-  }
-  out.insert(out.end(), term.summed.begin(), term.summed.end());
-}
-
-inline MRSpinorExpression MRSpinorMultiply(
-    std::span<const MRSpinorTerm> lhs, std::span<const MRSpinorTerm> rhs,
-    std::span<const WickIndex> free_indices,
-    std::pmr::memory_resource* resource) {
-  MRSpinorExpression result(resource);
+template <class Term>
+std::pmr::vector<Term> MRMultiply(std::span<const Term> lhs,
+                                  std::span<const Term> rhs,
+                                  std::span<const WickIndex> free_indices,
+                                  std::pmr::memory_resource* resource) {
+  std::pmr::vector<Term> result(resource);
   std::pmr::vector<WickIndex> used(resource);
   for (const auto& a : lhs) {
     if (a.coefficient == WickExactScalar{}) {
       continue;
     }
     used.clear();
-    MRCollectTermIndices(a, used);
+    MRCollectIndices(a, used);
     for (const auto& b_raw : rhs) {
       if (b_raw.coefficient == WickExactScalar{}) {
         continue;
       }
-      auto b = MRRelabelSpinorDummies(b_raw, used, free_indices, resource);
+      auto b = MRRelabelDummies(b_raw, used, free_indices, resource);
       auto prod = a.Clone(resource);
       prod.coefficient = a.coefficient * b.coefficient;
-      prod.operators.insert(prod.operators.end(), b.operators.begin(),
-                            b.operators.end());
+      if constexpr (requires { prod.operators; }) {
+        prod.operators.insert(prod.operators.end(), b.operators.begin(),
+                              b.operators.end());
+      } else {
+        prod.generators.insert(prod.generators.end(), b.generators.begin(),
+                               b.generators.end());
+      }
       prod.deltas.insert(prod.deltas.end(), b.deltas.begin(), b.deltas.end());
       for (auto& t : b.tensors) {
         prod.tensors.push_back(std::move(t));
@@ -329,6 +322,24 @@ inline MRSpinorExpression MRSpinorMultiply(
     }
   }
   return result;
+}
+
+inline MRSpinorTerm MRRelabelSpinorDummies(
+    const MRSpinorTerm& rhs, std::span<const WickIndex> avoid_a,
+    std::span<const WickIndex> avoid_b, std::pmr::memory_resource* resource) {
+  return MRRelabelDummies(rhs, avoid_a, avoid_b, resource);
+}
+
+inline void MRCollectTermIndices(const MRSpinorTerm& term,
+                                 std::pmr::vector<WickIndex>& out) {
+  MRCollectIndices(term, out);
+}
+
+inline MRSpinorExpression MRSpinorMultiply(
+    std::span<const MRSpinorTerm> lhs, std::span<const MRSpinorTerm> rhs,
+    std::span<const WickIndex> free_indices,
+    std::pmr::memory_resource* resource) {
+  return MRMultiply(lhs, rhs, free_indices, resource);
 }
 
 // Exact graded derivation commutator [lhs, rhs] where every term in rhs (or
@@ -356,90 +367,48 @@ inline MRSpinorExpression MRSpinorCommutator(
       const bool b_even = (b.operators.size() % 2 == 0);
       const bool a_even = (a.operators.size() % 2 == 0);
       ArrayRequire(a_even || b_even, ArrayErrorCode::kExpression);
-      if (b_even) {
-        // [u_0 ... u_{m-1}, V] = sum_{i=0}^{m-1} u_0..u_{i-1} [u_i, V]
-        // u_{i+1}..u_{m-1}
-        for (std::size_t i = 0; i < a.operators.size(); ++i) {
-          const auto u = a.operators[i];
-          for (std::size_t j = 0; j < b.operators.size(); ++j) {
-            const auto v = b.operators[j];
-            if (u.kind == v.kind || !WickSameDomain(u.index, v.index)) {
-              continue;
-            }
-            MRSpinorTerm term(resource);
-            term.coefficient = a.coefficient * b.coefficient;
-            if (j % 2 == 1) {
-              term.coefficient = -term.coefficient;
-            }
-            term.operators.insert(term.operators.end(), a.operators.begin(),
-                                  a.operators.begin() + as<std::ptrdiff_t>(i));
-            term.operators.insert(term.operators.end(), b.operators.begin(),
-                                  b.operators.begin() + as<std::ptrdiff_t>(j));
-            term.operators.insert(
-                term.operators.end(),
-                b.operators.begin() + as<std::ptrdiff_t>(j) + 1,
-                b.operators.end());
-            term.operators.insert(
-                term.operators.end(),
-                a.operators.begin() + as<std::ptrdiff_t>(i) + 1,
-                a.operators.end());
-            term.deltas.assign(a.deltas.begin(), a.deltas.end());
-            term.deltas.insert(term.deltas.end(), b.deltas.begin(),
-                               b.deltas.end());
-            term.deltas.push_back({u.index, v.index});
-            for (const auto& t : a.tensors) {
-              term.tensors.push_back(t.Clone(resource));
-            }
-            for (const auto& t : b.tensors) {
-              term.tensors.push_back(t.Clone(resource));
-            }
-            term.summed.assign(a.summed.begin(), a.summed.end());
-            term.summed.insert(term.summed.end(), b.summed.begin(),
-                               b.summed.end());
-            result.push_back(std::move(term));
+      // Expand the commutator against the even string. Reverse its sign
+      // when swapping the strings, preserving the original delta order.
+      const auto& outer = b_even ? a.operators : b.operators;
+      const auto& inner = b_even ? b.operators : a.operators;
+      for (std::size_t i = 0; i < outer.size(); ++i) {
+        const auto u = outer[i];
+        for (std::size_t j = 0; j < inner.size(); ++j) {
+          const auto v = inner[j];
+          if (u.kind == v.kind || !WickSameDomain(u.index, v.index)) {
+            continue;
           }
-        }
-      } else {
-        // |a| is even: [U, v_0..v_{n-1}] = - [v_0..v_{n-1}, U]
-        for (std::size_t j = 0; j < b.operators.size(); ++j) {
-          const auto v = b.operators[j];
-          for (std::size_t i = 0; i < a.operators.size(); ++i) {
-            const auto u = a.operators[i];
-            if (u.kind == v.kind || !WickSameDomain(u.index, v.index)) {
-              continue;
-            }
-            MRSpinorTerm term(resource);
-            term.coefficient = -(a.coefficient * b.coefficient);
-            if (i % 2 == 1) {
-              term.coefficient = -term.coefficient;
-            }
-            term.operators.insert(term.operators.end(), b.operators.begin(),
-                                  b.operators.begin() + as<std::ptrdiff_t>(j));
-            term.operators.insert(term.operators.end(), a.operators.begin(),
-                                  a.operators.begin() + as<std::ptrdiff_t>(i));
-            term.operators.insert(
-                term.operators.end(),
-                a.operators.begin() + as<std::ptrdiff_t>(i) + 1,
-                a.operators.end());
-            term.operators.insert(
-                term.operators.end(),
-                b.operators.begin() + as<std::ptrdiff_t>(j) + 1,
-                b.operators.end());
-            term.deltas.assign(a.deltas.begin(), a.deltas.end());
-            term.deltas.insert(term.deltas.end(), b.deltas.begin(),
-                               b.deltas.end());
-            term.deltas.push_back({u.index, v.index});
-            for (const auto& t : a.tensors) {
-              term.tensors.push_back(t.Clone(resource));
-            }
-            for (const auto& t : b.tensors) {
-              term.tensors.push_back(t.Clone(resource));
-            }
-            term.summed.assign(a.summed.begin(), a.summed.end());
-            term.summed.insert(term.summed.end(), b.summed.begin(),
-                               b.summed.end());
-            result.push_back(std::move(term));
+          MRSpinorTerm term(resource);
+          const auto factor = a.coefficient * b.coefficient;
+          term.coefficient = b_even ? factor : -factor;
+          if (j % 2 == 1) {
+            term.coefficient = -term.coefficient;
           }
+          term.operators.insert(term.operators.end(), outer.begin(),
+                                outer.begin() + as<std::ptrdiff_t>(i));
+          term.operators.insert(term.operators.end(), inner.begin(),
+                                inner.begin() + as<std::ptrdiff_t>(j));
+          term.operators.insert(term.operators.end(),
+                                inner.begin() + as<std::ptrdiff_t>(j) + 1,
+                                inner.end());
+          term.operators.insert(term.operators.end(),
+                                outer.begin() + as<std::ptrdiff_t>(i) + 1,
+                                outer.end());
+          term.deltas.assign(a.deltas.begin(), a.deltas.end());
+          term.deltas.insert(term.deltas.end(), b.deltas.begin(),
+                             b.deltas.end());
+          term.deltas.push_back(
+              {b_even ? u.index : v.index, b_even ? v.index : u.index});
+          for (const auto& t : a.tensors) {
+            term.tensors.push_back(t.Clone(resource));
+          }
+          for (const auto& t : b.tensors) {
+            term.tensors.push_back(t.Clone(resource));
+          }
+          term.summed.assign(a.summed.begin(), a.summed.end());
+          term.summed.insert(term.summed.end(), b.summed.begin(),
+                             b.summed.end());
+          result.push_back(std::move(term));
         }
       }
     }
@@ -558,6 +527,137 @@ inline bool MRResolveFixedSpectatorDeltas(WickTerm& term,
   }
   term.deltas.swap(kept);
   return true;
+}
+
+// Canonicalize real 8-fold chemists' ERI w[p,q,r,s] = (pq|rs):
+// chooses the lexicographically smallest domain quadruple among the 8 real
+// Coulomb symmetries so only canonical integral blocks are referenced.
+inline void MRCanonicalizeRealCoulombInteraction(MROwnedTensor& t) {
+  if (!MRIsInteractionTensor(t.tensor)) {
+    return;
+  }
+  ArrayRequire(t.indices.size() == 4 && !t.conjugates,
+               ArrayErrorCode::kExpression);
+  constexpr std::array<std::array<std::size_t, 4>, 8> kS8{{{0, 1, 2, 3},
+                                                           {1, 0, 2, 3},
+                                                           {0, 1, 3, 2},
+                                                           {1, 0, 3, 2},
+                                                           {2, 3, 0, 1},
+                                                           {3, 2, 0, 1},
+                                                           {2, 3, 1, 0},
+                                                           {3, 2, 1, 0}}};
+  // Prefer E first, then A, then I (matching standard EAAA, EAIA, EEAA, EEIA,
+  // EEII, AAAA, AAIA, AAII ordering) with label tie-breaker.
+  const auto rank_domain = [](MROrbitalDomain dom) -> int {
+    return dom == MROrbitalDomain::kExternal ? 0
+           : dom == MROrbitalDomain::kActive ? 1
+                                             : 2;
+  };
+  const auto key = [&](const std::array<std::size_t, 4>& perm) {
+    std::array<std::uint64_t, 8> k{};
+    for (std::size_t i = 0; i < 4; ++i) {
+      const auto x = t.indices[perm[i]];
+      k[i] = as<std::uint64_t>(rank_domain(MRDomainOf(x)));
+      k[4 + i] = x.label;
+    }
+    return k;
+  };
+  const auto best = std::ranges::min_element(kS8, {}, key);
+  const std::array<WickIndex, 4> orig{t.indices[0], t.indices[1], t.indices[2],
+                                      t.indices[3]};
+  for (std::size_t i = 0; i < 4; ++i) {
+    t.indices[i] = orig[(*best)[i]];
+  }
+  t.tensor =
+      MRInteractionTensor(MRDomainOf(t.indices[0]), MRDomainOf(t.indices[1]),
+                          MRDomainOf(t.indices[2]), MRDomainOf(t.indices[3]));
+}
+
+// Dummy renaming can change the preferred order of a pair. Preserve the
+// two different symmetries while sharing delta lowering and coalescing.
+template <bool spin_free>
+TensorEquation MRFinalizeEquation(TensorEquation raw, WickTensorUse output,
+                                  std::pmr::memory_resource* resource) {
+  std::optional<TensorEquation> equation(std::move(raw));
+  WickTerm clean(resource);
+  std::pmr::vector<std::array<WickIndex, 2>> delta_axes(resource);
+  std::pmr::vector<MROwnedTensor> copies(resource);
+  // Pass zero materializes output constraints. Retain the existing six
+  // canonicalization passes as an upper bound.
+  for (int pass = 0; pass <= 6; ++pass) {
+    auto next = TensorEquation::Generate(output, resource, [&](auto emit) {
+      for (const auto& term : equation->Terms()) {
+        ArrayRequire(term.DimensionFactors().empty(),
+                     ArrayErrorCode::kExpression);
+        clean.coefficient = term.Coefficient();
+        clean.summed_indices.assign(term.ReductionIndices().begin(),
+                                    term.ReductionIndices().end());
+        clean.tensors.assign(term.Inputs().begin(), term.Inputs().end());
+        copies.clear();
+        copies.reserve(term.Inputs().size());
+        for (auto& use : clean.tensors) {
+          std::size_t rank = 0;
+          const bool density =
+              spin_free && MRIsRDMTensor(use.tensor, rank) && rank >= 2;
+          if (!density && (!pass || !MRIsInteractionTensor(use.tensor) ||
+                           (!spin_free && use.antisymmetric_split))) {
+            continue;
+          }
+          auto& t = copies.emplace_back(use.tensor, use.indices, use.conjugates,
+                                        use.antisymmetric_split, resource);
+          auto& axes = t.indices;
+          if constexpr (spin_free) {
+            if (density) {
+              // Spin-free RDM symmetry permutes excitation pairs together.
+              ArrayRequire(axes.size() == 2 * rank,
+                           ArrayErrorCode::kExpression);
+              std::array<std::size_t, 4> order{0, 1, 2, 3};
+              std::ranges::sort(
+                  std::span(order).first(rank), [&](auto a, auto b) {
+                    return std::tie(use.indices[a], use.indices[rank + a]) <
+                           std::tie(use.indices[b], use.indices[rank + b]);
+                  });
+              for (auto i = 0UZ; i < rank; ++i) {
+                axes[i] = use.indices[order[i]];
+                axes[rank + i] = use.indices[rank + order[i]];
+              }
+            } else {
+              MRCanonicalizeRealCoulombInteraction(t);
+            }
+          } else {
+            ArrayRequire(axes.size() == 4, ArrayErrorCode::kExpression);
+            for (auto i : {0UZ, 2UZ}) {
+              if (MRDomainOf(axes[i]) == MRDomainOf(axes[i + 1]) &&
+                  axes[i + 1] < axes[i]) {
+                std::swap(axes[i], axes[i + 1]);
+                clean.coefficient = -clean.coefficient;
+              }
+            }
+          }
+          use = {t.tensor, axes, t.conjugates, t.antisymmetric_split};
+        }
+        delta_axes.clear();
+        delta_axes.reserve(term.OutputConstraints().size());
+        for (const auto& c : term.OutputConstraints()) {
+          auto& pair = delta_axes.emplace_back(std::array{c.lhs, c.rhs});
+          clean.tensors.push_back({MRDeltaTensor(MRDomainOf(c.lhs)), pair});
+        }
+        if (clean.tensors.empty()) {
+          clean.tensors.push_back({MRRDMTensor(0), {}});
+        }
+        emit(clean);
+      }
+    });
+    if (pass && std::ranges::equal(equation->Terms(), next.Terms(),
+                                   [](const auto& a, const auto& b) {
+                                     return a.SameForm(b) &&
+                                            a.Coefficient() == b.Coefficient();
+                                   })) {
+      return next;
+    }
+    equation.emplace(std::move(next));
+  }
+  return std::move(*equation);
 }
 
 // Evaluate <Psi_B | expr | Psi_A> in complex spinor MR Wick algebra and lower
@@ -708,75 +808,7 @@ inline TensorEquation MRSpinorExpectationToEquation(
       }
     }
   });
-
-  // Eliminate any OutputConstraints (e.g. delta_{t,u} between free indices) or
-  // empty-input terms by inserting explicit identity leaf tensors MRDeltaTensor
-  // and MRRDMTensor(0).
-  std::optional<TensorEquation> lowered(
-      TensorEquation::Generate(output, resource, [&](auto emit) {
-        for (const auto& term : raw_eq.Terms()) {
-          ArrayRequire(term.DimensionFactors().empty(),
-                       ArrayErrorCode::kExpression);
-          WickTerm clean(resource);
-          clean.coefficient = term.Coefficient();
-          clean.summed_indices.assign(term.ReductionIndices().begin(),
-                                      term.ReductionIndices().end());
-          std::pmr::vector<std::array<WickIndex, 2>> delta_axes(resource);
-          delta_axes.reserve(term.OutputConstraints().size());
-          clean.tensors.assign(term.Inputs().begin(), term.Inputs().end());
-          for (const auto& c : term.OutputConstraints()) {
-            auto& pair = delta_axes.emplace_back(std::array{c.lhs, c.rhs});
-            clean.tensors.push_back(
-                {MRDeltaTensor(MRDomainOf(c.lhs)), pair, false, 0});
-          }
-          if (clean.tensors.empty()) {
-            clean.tensors.push_back({MRRDMTensor(0), {}, false, 0});
-          }
-          emit(clean);
-        }
-      }));
-  for (int round = 0; round < 6; ++round) {
-    auto next = TensorEquation::Generate(output, resource, [&](auto emit) {
-      for (const auto& term : lowered->Terms()) {
-        WickTerm clean(resource);
-        clean.coefficient = term.Coefficient();
-        clean.summed_indices.assign(term.ReductionIndices().begin(),
-                                    term.ReductionIndices().end());
-        std::pmr::vector<MROwnedTensor> copies(resource);
-        copies.reserve(term.Inputs().size());
-        for (const auto& use : term.Inputs()) {
-          auto& c = copies.emplace_back(use.tensor, use.indices, use.conjugates,
-                                        use.antisymmetric_split, resource);
-          if (MRIsInteractionTensor(c.tensor) && c.antisymmetric_split == 0) {
-            if (MRDomainOf(c.indices[0]) == MRDomainOf(c.indices[1]) &&
-                c.indices[1] < c.indices[0]) {
-              std::swap(c.indices[0], c.indices[1]);
-              clean.coefficient = -clean.coefficient;
-            }
-            if (MRDomainOf(c.indices[2]) == MRDomainOf(c.indices[3]) &&
-                c.indices[3] < c.indices[2]) {
-              std::swap(c.indices[2], c.indices[3]);
-              clean.coefficient = -clean.coefficient;
-            }
-          }
-        }
-        for (const auto& c : copies) {
-          clean.tensors.push_back(
-              {c.tensor, c.indices, c.conjugates, c.antisymmetric_split});
-        }
-        emit(clean);
-      }
-    });
-    const bool fixed = std::ranges::equal(
-        lowered->Terms(), next.Terms(), [](const auto& a, const auto& b) {
-          return a.SameForm(b) && a.Coefficient() == b.Coefficient();
-        });
-    lowered.emplace(std::move(next));
-    if (fixed) {
-      break;
-    }
-  }
-  return std::move(*lowered);
+  return MRFinalizeEquation<false>(std::move(raw_eq), output, resource);
 }
 
 // ============================================================================
@@ -840,113 +872,20 @@ using MRSpinFreeExpression = std::pmr::vector<MRSpinFreeTerm>;
 
 inline void MRCollectSpinFreeIndices(const MRSpinFreeTerm& term,
                                      std::pmr::vector<WickIndex>& out) {
-  for (const auto& g : term.generators) {
-    out.push_back(g.create);
-    out.push_back(g.annihilate);
-  }
-  for (const auto& d : term.deltas) {
-    out.push_back(d.lhs);
-    out.push_back(d.rhs);
-  }
-  for (const auto& t : term.tensors) {
-    out.insert(out.end(), t.indices.begin(), t.indices.end());
-  }
-  out.insert(out.end(), term.summed.begin(), term.summed.end());
+  MRCollectIndices(term, out);
 }
 
 inline MRSpinFreeTerm MRRelabelSpinFreeDummies(
     const MRSpinFreeTerm& rhs, std::span<const WickIndex> avoid_a,
     std::span<const WickIndex> avoid_b, std::pmr::memory_resource* resource) {
-  auto out = rhs.Clone(resource);
-  if (out.summed.empty()) {
-    return out;
-  }
-  std::uint64_t next_label = 1000;
-  const auto bump = [&](const WickIndex& idx) {
-    next_label = std::max(next_label, idx.label + 1);
-  };
-  for (const auto& x : avoid_a) {
-    bump(x);
-  }
-  for (const auto& x : avoid_b) {
-    bump(x);
-  }
-  for (const auto& g : out.generators) {
-    bump(g.create);
-    bump(g.annihilate);
-  }
-  for (const auto& d : out.deltas) {
-    bump(d.lhs);
-    bump(d.rhs);
-  }
-  for (const auto& t : out.tensors) {
-    for (const auto& x : t.indices) {
-      bump(x);
-    }
-  }
-  std::pmr::vector<std::pair<WickIndex, WickIndex>> map(resource);
-  map.reserve(out.summed.size());
-  for (auto& s : out.summed) {
-    const WickIndex fresh{next_label++, s.space, s.occupation, s.spin};
-    map.emplace_back(s, fresh);
-    s = fresh;
-  }
-  const auto remap = [&](WickIndex& x) {
-    for (const auto& [from, to] : map) {
-      if (x == from) {
-        x = to;
-        return;
-      }
-    }
-  };
-  for (auto& g : out.generators) {
-    remap(g.create);
-    remap(g.annihilate);
-  }
-  for (auto& d : out.deltas) {
-    remap(d.lhs);
-    remap(d.rhs);
-  }
-  for (auto& t : out.tensors) {
-    for (auto& x : t.indices) {
-      remap(x);
-    }
-  }
-  return out;
+  return MRRelabelDummies(rhs, avoid_a, avoid_b, resource);
 }
 
 inline MRSpinFreeExpression MRSpinFreeMultiply(
     std::span<const MRSpinFreeTerm> lhs, std::span<const MRSpinFreeTerm> rhs,
     std::span<const WickIndex> free_indices,
     std::pmr::memory_resource* resource) {
-  MRSpinFreeExpression result(resource);
-  std::pmr::vector<WickIndex> used(resource);
-  for (const auto& a : lhs) {
-    if (a.coefficient == WickExactScalar{}) {
-      continue;
-    }
-    used.clear();
-    MRCollectSpinFreeIndices(a, used);
-    for (const auto& b_raw : rhs) {
-      if (b_raw.coefficient == WickExactScalar{}) {
-        continue;
-      }
-      auto b = MRRelabelSpinFreeDummies(b_raw, used, free_indices, resource);
-      auto prod = a.Clone(resource);
-      prod.coefficient = a.coefficient * b.coefficient;
-      prod.generators.insert(prod.generators.end(), b.generators.begin(),
-                             b.generators.end());
-      prod.deltas.insert(prod.deltas.end(), b.deltas.begin(), b.deltas.end());
-      for (auto& t : b.tensors) {
-        prod.tensors.push_back(std::move(t));
-      }
-      prod.summed.insert(prod.summed.end(), b.summed.begin(), b.summed.end());
-      if (prod.coefficient != WickExactScalar{}) {
-        result.push_back(std::move(prod));
-      }
-    }
-  }
-  return result;
+  return MRMultiply(lhs, rhs, free_indices, resource);
 }
 
 // Exact unitary-group derivation commutator [lhs, rhs] using
@@ -1023,50 +962,6 @@ inline MRSpinFreeExpression MRSpinFreeCommutator(
     }
   }
   return result;
-}
-
-// Canonicalize real 8-fold chemists' ERI w[p,q,r,s] = (pq|rs):
-// chooses the lexicographically smallest domain quadruple among the 8 real
-// Coulomb symmetries so only canonical integral blocks are referenced.
-inline void MRCanonicalizeRealCoulombInteraction(MROwnedTensor& t) {
-  if (!MRIsInteractionTensor(t.tensor)) {
-    return;
-  }
-  ArrayRequire(t.indices.size() == 4 && !t.conjugates,
-               ArrayErrorCode::kExpression);
-  constexpr std::array<std::array<std::size_t, 4>, 8> kS8{{{0, 1, 2, 3},
-                                                           {1, 0, 2, 3},
-                                                           {0, 1, 3, 2},
-                                                           {1, 0, 3, 2},
-                                                           {2, 3, 0, 1},
-                                                           {3, 2, 0, 1},
-                                                           {2, 3, 1, 0},
-                                                           {3, 2, 1, 0}}};
-  // Prefer E first, then A, then I (matching standard EAAA, EAIA, EEAA, EEIA,
-  // EEII, AAAA, AAIA, AAII ordering) with label tie-breaker.
-  const auto rank_domain = [](MROrbitalDomain dom) -> int {
-    return dom == MROrbitalDomain::kExternal ? 0
-           : dom == MROrbitalDomain::kActive ? 1
-                                             : 2;
-  };
-  const auto key = [&](const std::array<std::size_t, 4>& perm) {
-    std::array<std::uint64_t, 8> k{};
-    for (std::size_t i = 0; i < 4; ++i) {
-      const auto x = t.indices[perm[i]];
-      k[i] = as<std::uint64_t>(rank_domain(MRDomainOf(x)));
-      k[4 + i] = x.label;
-    }
-    return k;
-  };
-  const auto best = std::ranges::min_element(kS8, {}, key);
-  const std::array<WickIndex, 4> orig{t.indices[0], t.indices[1], t.indices[2],
-                                      t.indices[3]};
-  for (std::size_t i = 0; i < 4; ++i) {
-    t.indices[i] = orig[(*best)[i]];
-  }
-  t.tensor =
-      MRInteractionTensor(MRDomainOf(t.indices[0]), MRDomainOf(t.indices[1]),
-                          MRDomainOf(t.indices[2]), MRDomainOf(t.indices[3]));
 }
 
 // Evaluate <Psi_B | expr | Psi_A> in spin-free unitary-group MR Wick algebra:
@@ -1326,102 +1221,7 @@ inline TensorEquation MRSpinFreeExpectationToEquation(
     }
   });
 
-  // Canonicalize spin-free RDM bosonic slot-pair symmetry:
-  // Gamma^(m)[p_{pi(1)}..p_{pi(m)}, q_{pi(1)}..q_{pi(m)}] = Gamma^(m)[p_1..p_m,
-  // q_1..q_m], and eliminate OutputConstraints via MRDeltaTensor.
-  std::optional<TensorEquation> lowered(
-      TensorEquation::Generate(output, resource, [&](auto emit) {
-        for (const auto& term : raw_eq.Terms()) {
-          ArrayRequire(term.DimensionFactors().empty(),
-                       ArrayErrorCode::kExpression);
-          WickTerm clean(resource);
-          clean.coefficient = term.Coefficient();
-          clean.summed_indices.assign(term.ReductionIndices().begin(),
-                                      term.ReductionIndices().end());
-          std::pmr::vector<std::pmr::vector<WickIndex>> rdm_storage(resource);
-          std::pmr::vector<std::array<WickIndex, 2>> delta_axes(resource);
-          rdm_storage.reserve(term.Inputs().size());
-          delta_axes.reserve(term.OutputConstraints().size());
-
-          for (auto use : term.Inputs()) {
-            std::size_t r = 0;
-            if (MRIsRDMTensor(use.tensor, r) && r >= 2) {
-              std::array<std::size_t, 4> order{0, 1, 2, 3};
-              auto ord = std::span(order).first(r);
-              std::ranges::sort(ord, [&](std::size_t a, std::size_t b) {
-                return std::tie(use.indices[a], use.indices[r + a]) <
-                       std::tie(use.indices[b], use.indices[r + b]);
-              });
-              auto& sorted = rdm_storage.emplace_back(2 * r);
-              for (std::size_t i = 0; i < r; ++i) {
-                sorted[i] = use.indices[ord[i]];
-                sorted[r + i] = use.indices[r + ord[i]];
-              }
-              use.indices = sorted;
-            }
-            clean.tensors.push_back(use);
-          }
-          for (const auto& c : term.OutputConstraints()) {
-            auto& pair = delta_axes.emplace_back(std::array{c.lhs, c.rhs});
-            clean.tensors.push_back(
-                {MRDeltaTensor(MRDomainOf(c.lhs)), pair, false, 0});
-          }
-          if (clean.tensors.empty()) {
-            clean.tensors.push_back({MRRDMTensor(0), {}, false, 0});
-          }
-          emit(clean);
-        }
-      }));
-
-  // Re-canonicalize real 8-fold Coulomb integrals after dummy renaming and
-  // coalesce to fixed point.
-  for (int round = 0; round < 6; ++round) {
-    auto next = TensorEquation::Generate(output, resource, [&](auto emit) {
-      for (const auto& term : lowered->Terms()) {
-        WickTerm clean(resource);
-        clean.coefficient = term.Coefficient();
-        clean.summed_indices.assign(term.ReductionIndices().begin(),
-                                    term.ReductionIndices().end());
-        std::pmr::vector<MROwnedTensor> copies(resource);
-        copies.reserve(term.Inputs().size());
-        for (const auto& use : term.Inputs()) {
-          copies.emplace_back(use.tensor, use.indices, use.conjugates,
-                              use.antisymmetric_split, resource);
-          MRCanonicalizeRealCoulombInteraction(copies.back());
-          std::size_t r = 0;
-          if (MRIsRDMTensor(copies.back().tensor, r) && r >= 2) {
-            std::array<std::size_t, 4> order{0, 1, 2, 3};
-            auto ord = std::span(order).first(r);
-            auto& idx = copies.back().indices;
-            std::ranges::sort(ord, [&](std::size_t a, std::size_t b) {
-              return std::tie(idx[a], idx[r + a]) <
-                     std::tie(idx[b], idx[r + b]);
-            });
-            std::array<WickIndex, 8> tmp{};
-            for (std::size_t i = 0; i < r; ++i) {
-              tmp[i] = idx[ord[i]];
-              tmp[r + i] = idx[r + ord[i]];
-            }
-            std::copy_n(tmp.begin(), 2 * r, idx.begin());
-          }
-        }
-        for (const auto& c : copies) {
-          clean.tensors.push_back(
-              {c.tensor, c.indices, c.conjugates, c.antisymmetric_split});
-        }
-        emit(clean);
-      }
-    });
-    const bool fixed = std::ranges::equal(
-        lowered->Terms(), next.Terms(), [](const auto& a, const auto& b) {
-          return a.SameForm(b) && a.Coefficient() == b.Coefficient();
-        });
-    lowered.emplace(std::move(next));
-    if (fixed) {
-      break;
-    }
-  }
-  return std::move(*lowered);
+  return MRFinalizeEquation<true>(std::move(raw_eq), output, resource);
 }
 
 }  // namespace autoqc

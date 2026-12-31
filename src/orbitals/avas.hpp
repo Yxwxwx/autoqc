@@ -65,7 +65,8 @@ WhiteningReport AVASTargetFactorInto(NDArray<const T, 2> target_metric,
   const bool cholesky =
       lower > std::max(cutoff, options.negative_relative) * upper;
   const auto workspace =
-      cholesky ? LapackWorkspaceSize{} : WhiteningWorkspace<T>(n);
+      cholesky ? LapackWorkspaceSize{}
+               : WhiteningWorkspace<T>(n, true, Whitening::kCanonical);
   TensorMemoryPlan<T, 4> plan;
   plan.Add(std::array{n, n});
   plan.Add(std::array{n, m});

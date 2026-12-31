@@ -8,11 +8,15 @@
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <new>
 #include <span>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
 
+#include "ci/rdm_layout.hpp"
 #include "ci/space.hpp"
 #include "ic/caspt2_kernels.hpp"
 #include "ic/effective.hpp"
@@ -29,6 +33,7 @@
 #include "utils/cast.hpp"
 #include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
+#include "utils/resources.hpp"
 #include "utils/solver.hpp"
 #include "utils/symmetry.hpp"
 #include "wick/multireference.hpp"
@@ -186,8 +191,9 @@ static void ExecuteICMRProgram(const ICMOIntegrals<T>& ints,
         covered[i] = true;
         const auto actual = part->Output(i), expected = ws.Output(i);
         ASSERT_EQ(actual.Size(), expected.Size());
-        for (auto j = 0UZ; j < actual.Size(); ++j)
+        for (auto j = 0UZ; j < actual.Size(); ++j) {
           ASSERT_LT(std::abs(actual.data()[j] - expected.data()[j]), 1e-12);
+        }
       }
     }
     EXPECT_TRUE(std::ranges::all_of(covered, [](bool x) { return x; }));
@@ -198,6 +204,62 @@ static void ExecuteICMRProgram(const ICMOIntegrals<T>& ints,
 // ============================================================================
 // 1. Metric Orthogonalization & Effective Hamiltonian Unit Tests
 // ============================================================================
+
+TEST(ICMRKernels, PlannedMOFrameMatchesEveryIntegralDemand) {
+  using D = ICIntegralDemand;
+  constexpr ICSpaceDimensions dims{1, 2, 3};
+  constexpr std::array demands{D::kActiveOnly, D::kNEVPT2, D::kCASPT2,
+                               D::kMRCISDNoEEEE, D::kMRCISDFull};
+  constexpr std::array sizes{16UZ, 891UZ, 891UZ, 1215UZ, 1296UZ};
+  constexpr std::array counts{1UZ, 72UZ, 72UZ, 80UZ, 81UZ};
+  static_assert(ICRequiredBlocks(D::kNEVPT2).size() == 72);
+  constexpr auto kInvalidDemand = std::bit_cast<D>(std::uint8_t{5});
+  EXPECT_THROW((void)ICRequiredBlocks(kInvalidDemand), ArrayError);
+  static_assert(ICPlanIntegrals<double>(dims, D::kMRCISDFull).Bytes() ==
+                (4 * 36 + 14 + 1296) * sizeof(double) + 6);
+  static_assert(ICPlanIntegrals<std::complex<double>>(dims, D::kActiveOnly)
+                    .largest_block_bytes == 16 * sizeof(std::complex<double>));
+  if constexpr (sizeof(std::size_t) >= 8) {
+    EXPECT_EQ(ICPlanIntegrals<double>({0, 2, 100000}, D::kActiveOnly).eri_bytes,
+              16 * sizeof(double));
+    EXPECT_THROW((void)ICPlanIntegrals<double>({0, 2, 100000}, D::kMRCISDFull),
+                 ArrayError);
+  }
+  EXPECT_THROW(
+      (void)ICPlanIntegrals<double>({0, 1, kMaxAllocation}, D::kNEVPT2),
+      ArrayError);
+  std::array<double, 36> h{};
+  std::array<double, 1296> g{};
+  for (auto i = 0UZ; i < demands.size(); ++i) {
+    const auto demand = demands[i];
+    const auto plan = ICPlanIntegrals<double>(dims, demand);
+    const auto blocks = ICRequiredBlocks(demand);
+    EXPECT_EQ(blocks.size(), counts[std::to_underlying(demand)]);
+    auto next = 0UZ;
+    for (const auto& [id, p, q, r, s] : blocks) {
+      EXPECT_GE(id, next);
+      EXPECT_EQ(id, ICMOIntegrals<double>::Block2Index(p, q, r, s));
+      EXPECT_TRUE(ICBlockRequired(demand, p, q, r, s));
+      next = id + 1UZ;
+    }
+    EXPECT_EQ(plan.eri_bytes, sizes[i] * sizeof(double));
+    const auto build = [&](Allocator allocator) {
+      return ICMOIntegrals<double>::FromExplicitMO(
+          dims, 0.0, NDArray<const double, 2>(h, {6, 6}),
+          NDArray<const double, 4>(g, {6, 6, 6, 6}), demand, allocator);
+    };
+    BudgetAllocator exact(SystemAllocator(), plan.Bytes());
+    {
+      const auto frame = build(exact.GetAllocator());
+      EXPECT_EQ(frame.demand, demand);
+      EXPECT_EQ(exact.Stats().live_bytes, plan.Bytes());
+    }
+    EXPECT_EQ(exact.Stats().live_bytes, 0UZ);
+    BudgetAllocator short_by_one(SystemAllocator(), plan.Bytes() - 1);
+    EXPECT_THROW((void)build(short_by_one.GetAllocator()), std::bad_alloc);
+    EXPECT_EQ(short_by_one.Stats().live_bytes, 0UZ);
+  }
+}
 
 TEST(ICMRKernels, TransitionAdjointsPreserveEveryExactLayout) {
   const auto allocator = SystemAllocator();
@@ -305,6 +367,60 @@ TEST(ICMetric, RankRevealingExtendedRefinementAndNegativeEigenvalueGate) {
   EXPECT_LT(space.Diagnostics().raw_hermitian_defect, 1e-14);
   EXPECT_LT(space.Diagnostics().orthonormality_defect, 1e-14);
 
+  // A small Hermitian defect needs a projected matrix. The second mode
+  // survives truncation but makes a refinement trial likely.
+  constexpr auto peak = ICMetricSpace<C>::PeakBytes(2);
+  static_assert(ICMetricSpace<C>::PeakBytes(0) == 0);
+  static_assert(peak > ICMetricSpace<C>::PeakBytes(2, false));
+  BudgetAllocator limited(SystemAllocator(), peak);
+  {
+    const std::array<C, 4> near{C{1., 1e-15}, C{.3, .4}, C{.3, -.4},
+                                C{.2500002}};
+    const auto refined = ICMetricSpace<C>::Build(
+        NDArray<const C, 2>(near, {2, 2}), limited.GetAllocator(),
+        limited.GetAllocator(), opts);
+    EXPECT_EQ(refined.KeptDimension(), 2UZ);
+    EXPECT_LE(refined.Diagnostics().orthonormality_defect,
+              opts.gram_refinement_tolerance);
+    EXPECT_LE(limited.Stats().peak_bytes, peak);
+  }
+  EXPECT_EQ(limited.Stats().live_bytes, 0UZ);
+
+  // Odd, strided complex columns must keep their accumulation order in a team.
+  {
+    constexpr auto rows = 35UZ, cols = 7UZ;
+    std::array<C, rows * 2> x{};
+    std::array<C, rows * 3> op{};
+    std::array<C, cols * 3> y{};
+    std::array<C, 2 * cols> serial{}, threaded{};
+    for (auto i = 0UZ; i < x.size(); ++i) {
+      x[i] = C(.25, as<double>(i) / 16);
+    }
+    for (auto i = 0UZ; i < op.size(); ++i) {
+      op[i] = C(as<double>(i) / 32, .5);
+    }
+    for (auto i = 0UZ; i < y.size(); ++i) {
+      y[i] = C(as<double>(i) / 8, -.125);
+    }
+    const auto a =
+        NDArray<const C, 2>(x, {rows, 2}, {-2, 1}, (rows - 1) * 2).Conjugate();
+    const NDArray<const C, 2> b(op, {rows, 3}), c(y, {3, cols});
+    const NDArray<C, 2> out(threaded, {2, cols}, {1, 2});
+    ICMetricExtendedCongruenceInto<C>(a, b, c, {serial, {2, cols}}, alloc);
+    BudgetAllocator work(SystemAllocator(),
+                         rows * 2 * sizeof(ICMetricExtendedScalar<C>));
+    ICMetricExtendedCongruenceInto<C>(a, b, c, out, work.GetAllocator(), 2);
+    EXPECT_EQ(work.Stats().live_bytes, 0UZ);
+    EXPECT_LE(work.Stats().peak_bytes,
+              rows * 2 * sizeof(ICMetricExtendedScalar<C>));
+    for (auto i = 0UZ; i < serial.size(); ++i) {
+      EXPECT_EQ(out.At({i / cols, i % cols}), serial[i]);
+    }
+    EXPECT_THROW(ICMetricExtendedCongruenceInto<C>(
+                     a, b, c, (NDArray<C, 2>(y, {2, cols})), alloc, 2),
+                 ArrayError);
+  }
+
   // Null-space RHS check: vector orthogonal to null space [1, 0, -1] passes;
   // vector with component along [1, 0, -1] has nonzero null_rhs_norm.
   const std::array<C, 3> rhs_in_range{C{1.0, 0.2}, C{-0.5, 0.1}, C{1.0, 0.2}};
@@ -334,6 +450,32 @@ TEST(ICMetric, RankRevealingExtendedRefinementAndNegativeEigenvalueGate) {
   EXPECT_NEAR(tiled.NullSpaceRhsNorm(rhs, &norm), .5, 1e-12);
   EXPECT_NEAR(norm, std::sqrt(8.25), 1e-12);
   EXPECT_NEAR(tiled.NullSpaceRhsNorm(rhs.Conjugate()), norm, 1e-12);
+
+  // Same rank-one complex metric, with room for divide-and-conquer or
+  // only linear QR scratch. No input/output aliases in either case.
+  {
+    constexpr auto order = 512UZ;
+    auto storage = AllocateSolverBuffer<C>(alloc, order * order);
+    std::ranges::fill(storage.Span(), C{});
+    storage.Data()[0] = 1;
+    storage.Data()[1] = C{0, -1};
+    storage.Data()[order] = C{0, 1};
+    storage.Data()[order + 1] = 1;
+    const NDArray<const C, 2> v(storage.Span(), {order, order});
+    constexpr auto bytes = ICMetricSpace<C>::PeakBytes(order, false);
+    for (const auto capacity : {bytes, 1UZ << 20}) {
+      BudgetAllocator work(SystemAllocator(), capacity);
+      opts.refine_gram = false;
+      const auto eigen =
+          ICMetricSpace<C>::Build(v, alloc, work.GetAllocator(), opts);
+      ASSERT_EQ(eigen.KeptDimension(), 1UZ);
+      EXPECT_NEAR(eigen.Diagnostics().max_eigenvalue, 2., 1e-13);
+      EXPECT_LT(eigen.Diagnostics().orthonormality_defect, 1e-13);
+      EXPECT_EQ(work.Stats().live_bytes, 0UZ);
+      EXPECT_LE(work.Stats().peak_bytes, capacity);
+      EXPECT_EQ(work.Stats().peak_bytes > 1UZ << 20, capacity == bytes);
+    }
+  }
 
   // Negative eigenvalue beyond tolerance MUST throw (hard correctness gate!).
   std::array<double, 4> bad_m{1.0, 0.0, 0.0, -1e-4};
@@ -366,6 +508,31 @@ TEST(ICEffective, HermitianAndNonHermitianBlochEigenSolver) {
   EXPECT_LT(rep.biorthogonality_defect, 1e-13);
   EXPECT_LT(rep.right_residual, 1e-13);
   EXPECT_LT(rep.left_residual, 1e-13);
+
+  const std::array<C, 4> rotated{C{2}, C{0, 2}, C{0, -.5}, C{2}};
+  const NDArray<const C, 2> complex_h(rotated, {2, 2});
+  const NDArray<C, 2> left(lvecs, {2, 2}), right(rvecs, {2, 2});
+  const auto before = budget.Stats().allocations;
+  EXPECT_THROW((void)SolveEffectiveHamiltonianInto<C>(
+                   complex_h, NDArray<double, 1>(energies, {2}), {}, {}, left,
+                   left, alloc, opts),
+               ArrayError);
+  EXPECT_EQ(budget.Stats().allocations, before);
+  const auto complex_report = SolveEffectiveHamiltonianInto<C>(
+      complex_h, NDArray<double, 1>(energies, {2}), {}, {}, left, right, alloc,
+      opts);
+  EXPECT_NEAR(energies[0], 1., 1e-13);
+  EXPECT_NEAR(energies[1], 3., 1e-13);
+  EXPECT_LT(complex_report.left_residual, 1e-13);
+  EXPECT_LT(complex_report.right_residual, 1e-13);
+  for (auto i = 0UZ; i < 2; ++i) {
+    for (auto j = 0UZ; j < 2; ++j) {
+      EXPECT_LT(std::abs(std::conj(left.At({0, i})) * right.At({0, j}) +
+                         std::conj(left.At({1, i})) * right.At({1, j}) -
+                         C{i == j ? 1. : 0.}),
+                1e-13);
+    }
+  }
 
   // Complex-conjugate eigenvalue pair triggers diagnostic / error gate.
   std::array<C, 4> h_cplx{C{0.0, 0.0}, C{1.0, 0.0}, C{-1.0, 0.0}, C{0.0, 0.0}};

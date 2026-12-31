@@ -16,14 +16,29 @@
 #include <utility>
 #include <variant>
 
+#include "cc/coupling.hpp"
 #include "cc/distributed_coupling.hpp"
 #include "cc/distributed_hierarchy.hpp"
+#include "cc/iteration.hpp"
 #include "cc/iteration_storage.hpp"
 #include "mol/mole_builder.hpp"
 #include "utils/cast.hpp"
+#include "utils/ga.hpp"
 #include "utils/ga_solver.hpp"
+#include "utils/lapack.hpp"
+#include "utils/linear_solver.hpp"
+#include "utils/linear_solver_storage.hpp"
 #include "utils/memory_plan.hpp"
+#include "utils/mixing.hpp"
 #include "utils/mixing_storage.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/parallel.hpp"
+#include "utils/scratch.hpp"
+#include "utils/solver.hpp"
+#include "utils/storage.hpp"
+#include "utils/threading.hpp"
+#include "wick/contraction.hpp"
+#include "wick/distributed.hpp"
 
 namespace autoqc {
 
@@ -485,7 +500,7 @@ class DistributedPSAHierarchyResult {
       local_io = std::min(bytes, budget.AvailableBytes() - kRootIOBytes);
       (void)IOPlan<T, 1>::Query(local_io);
     });
-    const auto shared_io = bytes - context.MaxCount(bytes - local_io);
+    const auto shared_io = context.MinCount(local_io);
     work(std::as_const(models), std::span<T>(tile), shared_io,
          ArraySizeAdd(budget.AvailableBytes(), kRootCacheBytes));
   }

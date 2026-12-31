@@ -11,8 +11,10 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <optional>
 #include <span>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -41,29 +43,10 @@
 #if defined(AUTOQC_TEST_MPI)
 #include <mpi.h>
 #else
-#include <complex>
-#include <limits>
-
 #include "utils/memory_plan.hpp"
 #endif
-#if defined(AUTOQC_TEST_CONSUMER)
-#include <optional>
-#include <vector>
-#endif
 #if defined(AUTOQC_TEST_SDK)
-#include <type_traits>
-
 #include "mol/mole_builder.hpp"
-#endif
-#if defined(AUTOQC_TEST_LIBCINT) && !defined(AUTOQC_TEST_MPI)
-#endif
-#if (defined(AUTOQC_TEST_LIBCINT) || defined(AUTOQC_TEST_MD)) && \
-    !defined(AUTOQC_TEST_MPI)
-#include <type_traits>
-#endif
-#if (defined(AUTOQC_TEST_MD) || defined(AUTOQC_TEST_LIBINTX)) && \
-    !defined(AUTOQC_TEST_MPI) && defined(_OPENMP)
-#include <omp.h>
 #endif
 #if defined(AUTOQC_TEST_LIBINTX) && !defined(AUTOQC_TEST_MPI)
 #include <exception>
@@ -73,9 +56,6 @@
 #if defined(AUTOQC_TEST_MD) && !defined(AUTOQC_TEST_MPI)
 
 #include "mdgint/runtime.hpp"
-#if defined(MDGINT_RUNTIME_SIMD) || \
-    (defined(MDGINT_SIMD_WIDTH) && MDGINT_SIMD_WIDTH > 1)
-#endif
 #if defined(_OPENMP) && defined(AUTOQC_BLAS_THREADED) && defined(AUTOQC_USE_MKL)
 #include <mkl_service.h>
 
@@ -117,6 +97,22 @@ TEST(Basis, RejectsMalformedAndUnsupportedInput) {
                            "BASIS \"unclosed SPHERICAL\nH S\n1 1\nEND"}) {
     EXPECT_THROW(InspectNwchem(text, "bad.nwchem"), BasisError) << text;
   }
+  constexpr char kWide[] =
+      "BASIS SPHERICAL\nH S\n1D+0"
+      " 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+      " 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+      " 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+      " 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 -2D-1\nEND";
+  auto wide = BasisData::ParseNwchem(kWide, "wide", SystemAllocator());
+  ASSERT_TRUE(wide);
+  EXPECT_EQ(wide.Value().View().shells.front().nctr, 65UZ);
+  EXPECT_DOUBLE_EQ(wide.Value().View().coefficients.back(), -.2);
+  EXPECT_THROW((void)BasisData::ParseSizedNwchem(kWide, "wide",
+                                                 SystemAllocator(), {1, 1, 64}),
+               BasisError);
+  EXPECT_THROW((void)BasisData::ParseSizedNwchem(kWide, "wide",
+                                                 SystemAllocator(), {1, 1, 66}),
+               BasisError);
   try {
     (void)InspectNwchem("BASIS SPHERICAL\nO S\n1 .bad\nEND", "bad.nwchem");
     FAIL();
@@ -155,6 +151,30 @@ static_assert(kFockPlan.Bytes() ==
               std::size_t{48} * 48 * sizeof(std::complex<double>));
 
 TEST(BasisLayout, StaticCompiledPayloadAndRuntimeLayoutAgree) {
+  constexpr GtoRequest eris{GtoBackend::kMd, GtoOperator::kCoulomb,
+                            AoRepresentation::kSpherical};
+  constexpr auto packed =
+      GtoPlan::Describe(eris, kLayoutCounts, GtoSymmetry::kS8);
+  static_assert(packed.count == 406 && packed.stored_blocks == 28);
+  static_assert(packed.rank == 1 &&
+                packed.component_bytes == 45150 * sizeof(double));
+  constexpr auto full =
+      GtoPlan::Describe(eris, kLayoutCounts, GtoSymmetry::kS1);
+  static_assert(full.Shape().size() == 4 &&
+                full.component_bytes == 24UZ * 24 * 24 * 24 * sizeof(double));
+  auto invalid = kLayoutCounts;
+  invalid.nao[1] = std::numeric_limits<std::size_t>::max();
+  EXPECT_THROW(GtoPlan::Describe(eris, invalid, GtoSymmetry::kS8), ArrayError);
+  invalid = kLayoutCounts;
+  invalid.shells = std::numeric_limits<std::size_t>::max();
+  EXPECT_THROW(GtoPlan::Describe(eris, invalid, GtoSymmetry::kS1), ArrayError);
+  BasisHash encoded, expected;
+  encoded.Scalar(-0.);
+  encoded.Scalar(std::complex<double>{1., -2.});
+  expected.Word(0x8000000000000000ULL);
+  expected.Word(0x3ff0000000000000ULL);
+  expected.Word(0xc000000000000000ULL);
+  EXPECT_EQ(encoded.Finish(), expected.Finish());
   const auto basis = CcPvdzBasis();
   ValidateBasis(basis);
   EXPECT_EQ(basis.identity, kCcPvdz.identity);
@@ -225,10 +245,6 @@ static_assert(Mole::Create().Nucleus("He", 0, 0, 0).NumShells() == 0);
 static_assert(kIndependentNuclearDefinition.BasisForAtom(0, "sto-3g", 0)
                   .NumShells() == 3);
 
-#if defined(AUTOQC_TEST_LIBCINT)
-
-#endif
-
 TEST(MoleFluent, MemoryPolicyIsConstexprSharedAndNotScientificIdentity) {
   const auto process = AcquireDefaultResources();
   const auto before = process->Stats().live_bytes;
@@ -246,6 +262,17 @@ TEST(MoleFluent, MemoryPolicyIsConstexprSharedAndNotScientificIdentity) {
     EXPECT_FALSE(Buffer<std::byte>::Create(small.GetAllocator(), 200000));
     auto independent = Buffer<std::byte>::Create(large.GetAllocator(), 1200000);
     ASSERT_TRUE(independent);
+    const auto used = process->Limit() - process->AvailableBytes();
+    EXPECT_EQ(small.AvailableBytes(used - 1), 0U);
+    EXPECT_EQ(small.AvailableBytes(used + 17), 17U);
+    EXPECT_EQ(small.AvailableBytes(kMaxAllocation),
+              small.ResourceOwner()->AvailableBytes());
+    {
+      const auto held = large.ResourceOwner()->ReserveExternalBytes(16);
+      EXPECT_EQ(small.AvailableBytes(used + 17), 1U);
+      EXPECT_EQ(large.AvailableBytes(used + 17), 1U);
+    }
+    EXPECT_EQ(small.AvailableBytes(used + 17), 17U);
     const auto changed =
         small.WithGeometry(small.View().centers, LengthUnit::kBohr);
     EXPECT_EQ(changed.MaxMemory(), 1U);
@@ -284,7 +311,69 @@ static Mole FromLocalGeometry() {
 }
 
 TEST(MoleFluent, ReturnedObjectsOwnBasisAndGeometryAfterSourcesDie) {
-  const auto original = kWaterDefinition.Build();
+  constexpr auto plan = kWaterDefinition.MaxMemory(1).Prepare();
+  constexpr auto embedded = kWaterDefinition.Basis(kCcPvdzView).Prepare();
+  static_assert(plan.NumElectrons() == 10);
+  static_assert(embedded.ResidentBytes() -
+                    FindBasis("cc-pvdz", 1).Counts().Bytes() ==
+                plan.ResidentBytes() - plan.CompiledBytes());
+  static_assert(embedded.PeakBytes() == embedded.ResidentBytes());
+  static_assert(embedded.CompiledBytes() == 0);
+  static_assert(plan.CompiledBytes() ==
+                FindBasis("cc-pvdz", 1).CompiledBytes());
+  static_assert(plan.PeakBytes() == plan.ResidentBytes());
+  static_assert(embedded.NumAOs(AoRepresentation::kSpinor) == 48);
+  const auto original = plan.Build();
+  EXPECT_EQ(original.LocalResourceBytes(), plan.Memory().payload_bytes);
+  EXPECT_EQ(original.ResourceOwner()->LiveBytes() + plan.CompiledBytes(),
+            plan.ResidentBytes());
+  EXPECT_EQ(original.ResourceOwner()->PeakBytes() + plan.CompiledBytes(),
+            plan.PeakBytes());
+  EXPECT_EQ(
+      original.MaxMemoryBytes() - original.ResourceOwner()->AvailableBytes(),
+      plan.ResidentBytes());
+  constexpr auto mixed = kWaterDefinition.BasisForAtom(1, "sto-3g").Prepare();
+  const auto two = mixed.Build();
+  EXPECT_EQ(two.ResourceOwner()->LiveBytes() + mixed.CompiledBytes(),
+            mixed.ResidentBytes());
+  EXPECT_EQ(two.ResourceOwner()->PeakBytes() + mixed.CompiledBytes(),
+            mixed.PeakBytes());
+  const auto shared = original.View().bases.front();
+  EXPECT_EQ(two.View().bases.front().shells.data(), shared.shells.data());
+  EXPECT_EQ(two.View().bases.front().exponents.data(), shared.exponents.data());
+  EXPECT_EQ(two.View().bases.front().coefficients.data(),
+            shared.coefficients.data());
+  const auto compiled = embedded.Build();
+  EXPECT_EQ(compiled.ResourceOwner()->PeakBytes(), embedded.PeakBytes());
+  EXPECT_EQ(compiled.View().state_hash, original.View().state_hash);
+  const auto file =
+      kWaterDefinition.BasisFile(AUTOQC_BASIS_CATALOG_DIR "/cc-pvdz.1.nw")
+          .Build();
+  EXPECT_EQ(file.View().state_hash, original.View().state_hash);
+  const auto parsed = file.View().bases.front();
+  EXPECT_NE(shared.Prepared(), nullptr);
+  EXPECT_EQ(parsed.Prepared(), nullptr);
+  auto sliced = shared;
+  sliced.shells = sliced.shells.first(1);
+  EXPECT_EQ(sliced.Prepared(), nullptr);
+  original.RequireLayout(file.View().layout);
+  const auto snapshot =
+      original.WithGeometry(original.View().centers, LengthUnit::kBohr);
+  snapshot.RequireLayout(file.View().layout);
+  EXPECT_EQ(snapshot.View().state_hash, original.View().state_hash);
+  EXPECT_EQ(parsed.identity, shared.identity);
+  EXPECT_TRUE(std::ranges::equal(parsed.shells, shared.shells));
+  EXPECT_TRUE(std::ranges::equal(parsed.exponents, shared.exponents));
+  EXPECT_TRUE(std::ranges::equal(parsed.coefficients, shared.coefficients));
+  EXPECT_THROW(
+      (void)kWaterDefinition.Selection(0).compiled.View(FindBasis("sto-3g")),
+      BasisError);
+  auto truncated = kCcPvdzView;
+  truncated.coefficients = truncated.coefficients.first(1);
+  EXPECT_THROW((void)kWaterDefinition.Basis(kCcPvdzView)
+                   .BasisForAtom(1, truncated)
+                   .Build(),
+               ArrayError);
   const auto clone = FromTemporaryBasis();
   const auto changed = FromLocalGeometry();
   EXPECT_EQ(clone.View().state_hash, original.View().state_hash);
@@ -310,16 +399,6 @@ TEST(MoleFluent, GhostGaussianAndBohrRemainExplicitScientificChoices) {
   EXPECT_DOUBLE_EQ(mol.View().centers[0].position[0], 1);
 }
 
-}  // namespace autoqc
-#endif
-
-#if !defined(AUTOQC_TEST_MPI)
-// mole io
-namespace autoqc {
-
-#if defined(AUTOQC_USE_HDF5)
-
-#endif
 }  // namespace autoqc
 #endif
 
@@ -387,6 +466,10 @@ TEST(GtoTensor, DensePackedParallelAndResourceLifetime) {
           AoRepresentation::kSpinor}) {
       const auto request = TensorRequest(GtoOperator::kCoulomb, representation);
       const GtoPlan plan(request, molecule.View(), GtoSymmetry::kS1, allocator);
+      const auto layout = GtoPlan::Describe(
+          request, molecule.View().layout.counts, GtoSymmetry::kS1);
+      EXPECT_EQ(plan.Size(), layout.count);
+      EXPECT_TRUE(std::ranges::equal(plan.Shape(), layout.Shape()));
       auto altered_basis = molecule.View().bases[0];
       std::array<double, 6> altered_coefficients{};
       ASSERT_EQ(altered_basis.coefficients.size(), altered_coefficients.size());
@@ -467,8 +550,11 @@ TEST(GtoTensor, DensePackedParallelAndResourceLifetime) {
         if constexpr (std::is_same_v<T, double>) {
           for (auto symmetry : {GtoSymmetry::kS4, GtoSymmetry::kS8}) {
             const GtoPlan packed(request, molecule.View(), symmetry, allocator);
-            auto values =
-                Buffer<double>::Create(allocator, ArrayProduct(packed.Shape()));
+            const auto storage = GtoPlan::Describe(
+                request, molecule.View().layout.counts, symmetry);
+            EXPECT_TRUE(std::ranges::equal(packed.Shape(), storage.Shape()));
+            auto values = Buffer<double>::Create(
+                allocator, storage.component_bytes / sizeof(double));
             ASSERT_TRUE(values);
             std::array<std::ptrdiff_t, 2> strides{};
             ContiguousStrides(packed.Shape(),
@@ -570,10 +656,6 @@ namespace autoqc {
 extern "C" const mdgint::IntegralKernelTable* MdgintBaseline();
 extern "C" const mdgint::IntegralKernelTable* MdgintAvx2();
 extern "C" const mdgint::IntegralKernelTable* MdgintAvx512();
-
-#endif
-
-#if defined(MDGINT_SIMD_WIDTH) && MDGINT_SIMD_WIDTH > 1
 
 #endif
 
@@ -758,6 +840,7 @@ TEST_P(GtoState, FluentOwningMoleculeUsesExistingIntegralContracts) {
     const auto view = mol.View();
     const Mole borrowed(view.assignments, view.bases, view.centers, view.charge,
                         LengthUnit::kBohr, resources->GetAllocator());
+    EXPECT_THROW((void)borrowed.AvailableBytes(kMaxAllocation), ArrayError);
     const std::array inputs{mol.View()}, reference{borrowed.View()};
     const GtoPlan plan(Request(), inputs, kStateTasks,
                        resources->GetAllocator());
@@ -1202,13 +1285,13 @@ TEST(MoleFluent, HeaderResourcesAreSharedAcrossTranslationUnits) {
 }
 
 TEST(MoleFluent, SharedProgramAdmissionRollbackAndConcurrentOwners) {
-  static const std::array<int, 2> identity{};
+  static const std::array<int, 2> kIdentity{};
   struct Program {
     static constexpr std::size_t StaticBytes() {
       return 4096;
     }
     static const void* StaticIdentity() {
-      return &identity[0];
+      return &kIdentity[0];
     }
   };
   struct NoProgram {};
@@ -1228,7 +1311,7 @@ TEST(MoleFluent, SharedProgramAdmissionRollbackAndConcurrentOwners) {
   const auto first = spec.Build(), second = spec.Build();
   const auto a = first.ResourceOwner(), b = second.ResourceOwner();
   const auto live = process->Stats().live_bytes;
-  EXPECT_THROW(a->ReserveProgramBytes(&identity[1], first.MaxMemoryBytes()),
+  EXPECT_THROW(a->ReserveProgramBytes(&kIdentity[1], first.MaxMemoryBytes()),
                ArrayError);
   EXPECT_EQ(a->ProgramBytes(), 0U);
   EXPECT_EQ(process->ProgramBytes(), process_bytes);
@@ -1236,7 +1319,7 @@ TEST(MoleFluent, SharedProgramAdmissionRollbackAndConcurrentOwners) {
   {
     auto provisional = ReserveProgramBytes<Program>(a);
     const auto count = process->Stats().allocations;
-    auto same = a->ReserveProgramBytes(&identity[0], 4096);
+    auto same = a->ReserveProgramBytes(&kIdentity[0], 4096);
     EXPECT_EQ(process->Stats().allocations, count);
     auto other = ReserveProgramBytes<Program>(b);
     EXPECT_EQ(a->ProgramBytes(), 4096U);

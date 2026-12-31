@@ -1,7 +1,15 @@
 #if defined(AUTOQC_USE_MPI)
 #include <mpi.h>
 
+#include <concepts>
+#include <cstdint>
+#include <variant>
+
+#include "utils/linear_solver.hpp"
+#include "utils/orthogonalization.hpp"
+#include "utils/solver.hpp"
 #include "utils/threading.hpp"
+#include "wick/program.hpp"
 #endif
 
 #include <algorithm>
@@ -14,7 +22,6 @@
 #include <span>
 #include <type_traits>
 #include <utility>
-#include <variant>
 
 #include <gtest/gtest.h>
 
@@ -202,8 +209,9 @@ TEST(GlobalArray, SharedWindowUsesDisjointArrayOffsets) {
     reads.Wait();
     const auto origin = layout.TileOrigin(tile);
     for (std::size_t i = 0; i < count; ++i) {
-      EXPECT_EQ(lhs[i], 1. + peer + 5. * double(origin[0] + i / shape[1]) +
-                            double(origin[1] + i % shape[1]));
+      const auto row = origin[0] + i / shape[1];
+      const auto column = origin[1] + i % shape[1];
+      EXPECT_EQ(lhs[i], 1. + peer + 5. * as<double>(row) + as<double>(column));
     }
     EXPECT_TRUE(
         std::ranges::all_of(rhs, [&](auto x) { return x == 10. + peer; }));
@@ -248,6 +256,8 @@ TEST(GlobalArray, SharedWindowUsesDisjointArrayOffsets) {
 }
 #endif
 
+// Match the fields emitted by the Wick generator.
+// NOLINTBEGIN(readability-identifier-naming)
 struct DistributedWickMatmulRecipe {
   static constexpr std::size_t kBindings = 2, kMaxInputs = 2, kDomains = 2;
   static constexpr bool kComplexCoefficients = false;
@@ -269,6 +279,8 @@ struct DistributedWickPermutedMatmulRecipe : DistributedWickMatmulRecipe {
   static constexpr std::array<WickEquationStep, 2> terms{
       {{0, 2, 0, 0, .5, 0.}, {0, 2, 0, 0, -.25, .125}}};
 };
+
+// NOLINTEND(readability-identifier-naming)
 
 TEST(GlobalArray, DistributedWickTailTilesAndPublication) {
   using T = std::complex<double>;
@@ -658,7 +670,7 @@ TEST(GlobalArray, DistributedWickCotangentFlushesTailAndCollidingTiles) {
               for (std::size_t j = 0; j < panel.shape()[1]; ++j) {
                 T expected{};
                 for (std::size_t k = 0; k < 5; ++k) {
-                  const T factor = T{.25 + double(both), .5};
+                  const T factor = T{.25 + as<double>(both), .5};
                   expected += .5 * factor * xv(at[0] + i, k) * yv(k, at[1] + j);
                 }
                 EXPECT_NEAR(std::abs(panel.At({i, j}) - expected), 0., 2e-13);
@@ -780,7 +792,8 @@ static void CheckCCParticleLadder(ExecutionContext& context) {
   const auto allocations = budget.Stats().allocations;
   const auto received = context.Stats().received_bytes;
   primal.Execute(T{2}, T{.5});
-  const auto received_delta = double(context.Stats().received_bytes - received);
+  const auto received_delta =
+      as<double>(context.Stats().received_bytes - received);
   EXPECT_EQ(context.Sum(received_delta),
             double(context.Size() - 1) * particles * particles * sizeof(T));
   EXPECT_EQ(primal.Stats().workspace_bytes, context.Size() == 1 ? 0 : bytes);
@@ -1061,7 +1074,7 @@ TEST(GlobalArray, ReadSelectedRowElementsAcrossTiles) {
   constexpr std::array<std::size_t, 13> columns{0, 2, 3,  4,  5,  6, 7,
                                                 8, 9, 11, 15, 16, 17};
   constexpr std::array<std::size_t, 2> duplicate{2, 2}, invalid{7, 18};
-  const auto row = 2UZ + std::size_t(context.Rank() % 2);
+  const auto row = 2UZ + as<std::size_t>(context.Rank() % 2);
   for (auto distribution :
        {GlobalArrayDistribution::kCyclic, GlobalArrayDistribution::kBlock,
         GlobalArrayDistribution::kReplicated}) {
@@ -1132,16 +1145,62 @@ TEST(GlobalArray, StableOwnerMoveAndExactMetadataBudget) {
   Runtime runtime(TestRuntimeOptions());
   ExecutionContext context(runtime);
   BudgetAllocator budget(SystemAllocator());
-  const GlobalArraySpec<2> spec{{7, 3}, {2, 3}};
+  constexpr GlobalArraySpec<2> spec{{7, 3}, {2, 3}};
+  using Grid = GlobalArray<double, 2>;
+  static_assert(Grid::Query(spec, 2, 0).elements == 12 &&
+                Grid::Query(spec, 2, 1).elements == 9);
+  static_assert(Grid::Query(spec, 8, 7).bytes == 0);
+  constexpr GlobalArraySpec<2> large{{4096, 4096}, {1, 1}};
+  static_assert(Grid::Query(large, 8, 7).elements == (1UZ << 21));
+  EXPECT_THROW((void)Grid::Query(spec, 0, 0), ArrayError);
+  EXPECT_THROW((void)Grid::Query(spec, 3, 3), ArrayError);
   const GlobalArraySpec<2> oversized{{kMaxAllocation, 2}, {1, 1}};
   EXPECT_THROW((GlobalArray<double, 2>::Query(context, oversized)), ArrayError);
   const auto required = GlobalArray<double, 2>::Query(context, spec);
   EXPECT_GT(required.metadata_bytes, 0);
+  BudgetAllocator tight(SystemAllocator(),
+                        required.TotalBytes() - (context.Rank() == 0));
+  EXPECT_THROW((Grid(context, tight.GetAllocator(), spec)), ArrayError);
+  EXPECT_EQ(tight.Stats().live_bytes, 0);
+  if (!context.Rank()) {
+    EXPECT_EQ(tight.Stats().allocations, 0);
+  }
   EXPECT_THROW((GlobalArray<double, 2>(context, budget.GetAllocator(), spec,
                                        required.TotalBytes() - 1)),
                ArrayError);
   EXPECT_EQ(budget.Stats().live_bytes, 0);
   if (context.Size() > 1) {
+    // A ragged prefix is a sum over earlier tiles of this owner only.
+    for (auto distribution :
+         {GlobalArrayDistribution::kBlock, GlobalArrayDistribution::kCyclic}) {
+      constexpr std::array edges{0UZ, 1UZ, 4UZ, 7UZ};
+      GlobalArraySpec<3> uneven{{5, 7, 5}, {2, 0, 2}};
+      uneven.boundaries[1] = edges;
+      uneven.distribution = distribution;
+      GlobalArray<double, 3> grid(context, budget.GetAllocator(), uneven);
+      const auto view = grid.Handle();
+      const auto value = [](const auto& at) {
+        return as<double>(100 * at[0] + 10 * at[1] + at[2]);
+      };
+      GenerateArray(context, view, value);
+      view.OpenRemoteAccess();
+      for (auto id = grid.TileCount(); id-- > 0;) {
+        const auto begin = grid.Descriptor().TileOrigin(id);
+        const auto size = grid.Descriptor().TileShape(id);
+        std::array<double, 12> buf{};
+        view.ReadTileInto(id, std::span(buf).first(ArrayProduct(size)));
+        auto i = 0UZ;
+        for (auto x = 0UZ; x < size[0]; ++x) {
+          for (auto y = 0UZ; y < size[1]; ++y) {
+            for (auto z = 0UZ; z < size[2]; ++z) {
+              EXPECT_EQ(buf[i++], value(std::array{begin[0] + x, begin[1] + y,
+                                                   begin[2] + z}));
+            }
+          }
+        }
+      }
+      view.CloseRemoteAccess();
+    }
     auto jagged = spec;
     const std::array edges{0UZ, context.Rank() == 0 ? 1UZ : 2UZ, 7UZ};
     jagged.boundaries[0] = edges;

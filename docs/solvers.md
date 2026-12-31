@@ -201,6 +201,11 @@ history 与 output 仍显式。所有借用 workspace/snapshot 都必须在 cont
 
 ## 资源、线程与边界
 
+对于 `constexpr NDArraySpace`，PCG、MINRES、GMRES 和 BFGS 的工作区可直接在
+编译期规划。`EigenWorkspace`、`TrustRegionWorkspace` 和 `CoiterativeAHWorkspace`
+需显式传入 `optimal=false` 才能用 LAPACK 的最小容量公式进行常量求值。
+运行期可查询后端推荐容量，仍会复核 BLAS 能力和当前 OpenMP 层级。
+
 Workspace plan 使用现有 ModuleMemoryPlan，完整计费 basis/AV/Z、restart 暂存、
 残差/候选/fresh-check、历史、索引、实/复/整数 LAPACK work 和对齐。
 支持原地厚重启的空间用 `2*m + 3*nroots + 1` 个长向量槽。其他 Space

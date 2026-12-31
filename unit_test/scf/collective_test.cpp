@@ -225,7 +225,13 @@ TEST(CollectiveSCF, DirectServiceMatchesDenseOracleAndOwnsUniqueTasks) {
                    representation == AoRepresentation::kSpinor
                        ? GtoSymmetry::kS1
                        : GtoSymmetry::kS8,
-                   tracked.GetAllocator(), local);
+                   tracked.GetAllocator(), local, kMaxAllocation,
+                   std::span<const A>{}, cache ? rhs : 0);
+      if (cache && algorithm == JKAlgorithm::kInCore) {
+        EXPECT_TRUE(plan->SphericalCache());
+        EXPECT_EQ(plan->PayloadBytes(), 0UZ);
+        EXPECT_THROW((void)plan->IntegralView(), ArrayError);
+      }
       work.emplace(
           *plan, rhs, tracked.GetAllocator(),
           JKContractionPolicy(algorithm,
@@ -345,6 +351,10 @@ TEST(CollectiveSCF, DirectServiceMatchesDenseOracleAndOwnsUniqueTasks) {
                                        false, JKAlgorithm::kInCore);
   check.template operator()<C, C>(water, AoRepresentation::kSpinor, 1, false,
                                   JKAlgorithm::kInCore);
+  for (bool hermitian : {false, true}) {
+    check.template operator()<C, C>(water, AoRepresentation::kSpinor, 1,
+                                    hermitian, JKAlgorithm::kInCore, true);
+  }
   // The scalar bridge requires at least one spatial AO per local worker.
   if (as<std::size_t>(context.Policy().max_threads) <=
       water.NumAOs(AoRepresentation::kSpherical)) {
@@ -503,13 +513,13 @@ TEST(CollectiveSCF, MolecularRunMatchesLocalAndResultOutlivesRuntime) {
   {
     Runtime runtime(SCFTestRuntimeOptions());
     ExecutionContext context(runtime, SCFTestPolicy());
-    const auto h2 = Mole::Create()
-                        .Atom("H", 0, 0, 0)
-                        .Atom("H", 0, 0, 1.4)
-                        .Bohr()
-                        .Basis("sto-3g")
-                        .MaxMemory(32)
-                        .Build();
+    constexpr auto h2_spec = Mole::Create()
+                                 .Atom("H", 0, 0, 0)
+                                 .Atom("H", 0, 0, 1.4)
+                                 .Bohr()
+                                 .Basis("sto-3g")
+                                 .MaxMemory(32);
+    const auto h2 = h2_spec.Build();
     const auto li = Mole::Create()
                         .Atom("Li", 0, 0, 0)
                         .Basis("sto-3g")
@@ -541,11 +551,24 @@ TEST(CollectiveSCF, MolecularRunMatchesLocalAndResultOutlivesRuntime) {
                      ArrayError);
         EXPECT_THROW((void)fit.Molecule(), ArrayError);
       }
-      fit.Build(context, "cc-pvdz-rifit", DFSpace::kRkb);
+      constexpr DFPlan<h2_spec.NumShells()> plan(h2_spec, "cc-pvdz-rifit",
+                                                 DFSpace::kRkb);
+      static_assert(plan.Rows().back() == 3);
+      fit.Build(context, plan);
       DF local_fit(h2);
       local_fit.Build("cc-pvdz-rifit", DFSpace::kRkb);
       EXPECT_EQ(local_fit.Factors().identity, fit.Factors().identity);
       EXPECT_EQ(local_fit.GetNAux(), fit.GetNAux());
+      EXPECT_EQ(plan.AuxiliaryCount(), fit.GetNAux());
+      const auto verify = [](auto actual, auto expected) {
+        ASSERT_EQ(actual.size(), expected.size());
+        for (auto i = 0UZ; i < actual.size(); ++i) {
+          ASSERT_NEAR(std::abs(actual[i] - expected[i]), 0., 1e-10);
+        }
+      };
+      verify(fit.Factors().large, local_fit.Factors().large);
+      verify(fit.Factors().small, local_fit.Factors().small);
+      verify(fit.Factors().spin_free, local_fit.Factors().spin_free);
       const auto& fitted = fit.Molecule();
       const auto fitted_hf = check(RHF(fitted), NonrelativisticOneBody{});
       EXPECT_NE(fitted_hf.Identity(), RHF(h2).Run().Identity());

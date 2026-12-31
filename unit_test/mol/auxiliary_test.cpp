@@ -1,5 +1,6 @@
 #include "mol/auxiliary.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <complex>
@@ -7,22 +8,75 @@
 
 #include <gtest/gtest.h>
 
+#include "mol/autoaux.hpp"
+#include "mol/autoaux_data.hpp"
 #include "mol/basis.hpp"
 #include "mol/basis_catalog.hpp"
 #include "mol/df.hpp"
 #include "mol/md_df.hpp"
 #include "mol/mole_builder.hpp"
+#include "utils/cast.hpp"
+#include "utils/ndarray.hpp"
 
 namespace autoqc {
 
 TEST(AuxiliaryBasis, InstalledAndExplicit) {
-  const auto primary = Mole::Create()
-                           .Atom("O", 0, 0, 0)
-                           .GhostAtom("H", 0, 0, 1)
-                           .Nucleus("H", 0, 0, -1)
-                           .Basis("cc-pvdz")
-                           .Build();
+  constexpr auto spec = Mole::Create()
+                            .Atom("O", 0, 0, 0)
+                            .GhostAtom("H", 0, 0, 1)
+                            .Nucleus("H", 0, 0, -1)
+                            .Basis("cc-pvdz");
+  constexpr auto default_counts = AuxiliaryBasis::Counts(spec);
+  constexpr auto auto_counts = AuxiliaryBasis::Counts(spec, "autoaux");
+  constexpr auto oxygen = AuxiliaryBasis::AutoAux(FindBasis("cc-pvdz"), 8);
+  auto invalid = oxygen;
+  invalid.channels.front().first = 0;
+  EXPECT_THROW((void)invalid.NumShells(), ArrayError);
+  EXPECT_THROW(
+      (void)CatalogWord(kCatalogAutoAux, kCatalogAutoAux.size() * 4096, 1),
+      ArrayError);
+  constexpr auto named = AuxiliaryBasis::Prepare(spec);
+  constexpr auto aux = AuxiliaryBasis::Prepare(spec, "autoaux");
+  static_assert(named.slots == 1 && aux.slots == 2);
+  static_assert(named.compiled_bytes ==
+                FindBasis("cc-pvdz-rifit").CompiledBytes());
+  static_assert(aux.compiled_bytes == 0);
+  const auto primary = spec.Build();
+  for (const auto& plan : {named, aux}) {
+    const auto owner = primary.ResourceOwner();
+    const auto before = owner->LiveBytes();
+    {
+      auto reserved = owner->ReserveExternalBytes(owner->AvailableBytes() -
+                                                  plan.peak_bytes + 1);
+      EXPECT_THROW((void)AuxiliaryBasis(plan, primary), ArrayError);
+    }
+    {
+      auto reserved = owner->ReserveExternalBytes(owner->AvailableBytes() -
+                                                  plan.peak_bytes);
+      const AuxiliaryBasis planned(plan, primary);
+      EXPECT_EQ(owner->LiveBytes() - before + plan.compiled_bytes,
+                plan.resident_bytes);
+      EXPECT_EQ(owner->AvailableBytes(), plan.peak_bytes - plan.resident_bytes);
+      EXPECT_EQ(planned.View().layout.counts.nao, plan.layout.nao);
+    }
+    EXPECT_EQ(owner->LiveBytes(), before);
+  }
+  auto stale = aux;
+  --stale.slots;
+  EXPECT_THROW((void)AuxiliaryBasis(stale, primary), ArrayError);
   const AuxiliaryBasis fit(primary);
+  EXPECT_EQ(fit.View().layout.counts.nao, default_counts.nao);
+  const AuxiliaryBasis automatic(primary, "autoaux");
+  EXPECT_EQ(automatic.View().layout.counts.nao, auto_counts.nao);
+  PmrResource resource(primary.GetAllocator());
+  const auto orbital = primary.View().bases[0];
+  const auto dynamic = PrepareAutoAux(orbital, 8, &resource);
+  EXPECT_EQ(dynamic.NumShells(), oxygen.NumShells());
+  auto generated =
+      dynamic.Build(orbital.identity.source_hash, primary.GetAllocator());
+  ASSERT_TRUE(generated);
+  EXPECT_EQ(automatic.View().bases[0].identity,
+            generated.Value().View().identity);
   EXPECT_EQ(fit.Name(0), "cc-pvdz-rifit");
   EXPECT_EQ(fit.Name(1), fit.Name(0));
   EXPECT_TRUE(fit.Name(2).empty());
@@ -35,7 +89,43 @@ TEST(AuxiliaryBasis, InstalledAndExplicit) {
   const AuxiliaryBasis explicit_fit(primary, "Def2-Universal-JKFIT");
   EXPECT_EQ(explicit_fit.View().bases[0].identity,
             FindBasis("def2-universal-jkfit").Identity());
+  const AuxiliaryBasis literal(primary, "CC-PVDZ-RIFIT");
+  const AuxiliaryBasis prepared(named, primary);
+  const auto a = literal.View().bases.front();
+  const auto b = fit.View().bases.front();
+  EXPECT_EQ(a.exponents.data(), b.exponents.data());
+  EXPECT_EQ(a.exponents.data(), prepared.View().bases.front().exponents.data());
+  EXPECT_EQ(a.identity, b.identity);
+  EXPECT_TRUE(std::ranges::equal(a.shells, b.shells));
+  EXPECT_TRUE(std::ranges::equal(a.exponents, b.exponents));
+  EXPECT_TRUE(std::ranges::equal(a.coefficients, b.coefficients));
   EXPECT_THROW((void)AuxiliaryBasis(primary, "missing"), BasisError);
+
+  constexpr auto split = spec.BasisForAtom(1, "cc-pvtz");
+  constexpr auto mixed = AuxiliaryBasis::Prepare(split);
+  static_assert(mixed.slots == 2 &&
+                mixed.compiled_bytes ==
+                    FindBasis("cc-pvdz-rifit").CompiledBytes() +
+                        FindBasis("cc-pvtz-jkfit").CompiledBytes());
+  const auto molecule = split.Build();
+  const AuxiliaryBasis direct(molecule);
+  const AuxiliaryBasis bound(mixed, molecule);
+  EXPECT_EQ(bound.View().electrons, molecule.View().electrons);
+  EXPECT_EQ(bound.View().layout.counts, mixed.layout);
+  ASSERT_EQ(direct.View().bases.size(), 2UZ);
+  ASSERT_EQ(bound.View().bases.size(), 2UZ);
+  for (auto i = 0UZ; i < 2; ++i) {
+    const auto view = direct.View().bases[i];
+    EXPECT_NE(view.Prepared(), nullptr);
+    EXPECT_EQ(view.exponents.data(), bound.View().bases[i].exponents.data());
+    EXPECT_EQ(view.identity, FindBasis(direct.Name(i)).Identity());
+  }
+  auto mismatched = mixed;
+  std::swap(mismatched.bindings[0], mismatched.bindings[1]);
+  EXPECT_THROW((void)AuxiliaryBasis(mismatched, molecule), BasisError);
+  mismatched = mixed;
+  ++mismatched.layout.max_l;
+  EXPECT_THROW((void)AuxiliaryBasis(mismatched, molecule), ArrayError);
 }
 
 TEST(AuxiliaryBasis, AutoAux) {
@@ -109,6 +199,23 @@ TEST(AuxiliaryBasis, MDAndLibcint) {
     reference.MetricInto({expected, {m, m}});
     for (std::size_t i = 0; i < m * m; ++i) {
       ASSERT_NEAR(actual[i], expected[i], 1e-10);
+    }
+    const NDArray<double, 2> reversed(
+        actual, {m, m}, {-as<std::ptrdiff_t>(m + 1), 1}, (m - 1) * (m + 1));
+    reference.MetricInto(reversed);
+    const auto starts = reference.AuxiliaryOffsets();
+    for (auto p = 0UZ; p + 1 < starts.size(); ++p) {
+      for (auto q = 0UZ; q + 1 < starts.size(); ++q) {
+        const auto h = starts[p + 1] - starts[p], w = starts[q + 1] - starts[q];
+        const NDArray<double, 2> block(expected, {h, w});
+        reference.MetricShellInto(p, q, block);
+        for (auto i = 0UZ; i < h; ++i) {
+          for (auto j = 0UZ; j < w; ++j) {
+            EXPECT_NEAR(block.At({i, j}),
+                        reversed.At({starts[p] + i, starts[q] + j}), 1e-12);
+          }
+        }
+      }
     }
     md.ReadPairPanelInto(3, {actual, {m, 87}});
     reference.ReadPairPanelInto(3, {expected, {m, 87}});

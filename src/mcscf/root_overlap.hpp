@@ -10,12 +10,14 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <type_traits>
 #include <utility>
 
 #include "ci/space.hpp"
 #include "utils/allocator.hpp"
 #include "utils/cast.hpp"
 #include "utils/group_action.hpp"
+#include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
 #include "utils/solver.hpp"
@@ -225,27 +227,29 @@ double MCSCFActiveOverlapError(NDArray<const T, 2> orbitals,
     }
   }
   return std::abs(1. - core) +
-         core * std::expm1(electrons * std::log1p(std::sqrt(sum)));
+         core * std::expm1(as<double>(electrons) * std::log1p(std::sqrt(sum)));
 }
 
-// Apply the adjoint many-electron overlap to a CI vector. Eliminating the
-// common closed columns gives their determinant times the active Schur
-// complement. Row operations lift to single excitations on the exterior
-// power, so scratch contains orbital matrices and CI vectors only.
-// A rank-deficient pivot is reported before changing the output. A trial
-// step can reduce its radius and retry in that case.
-template <LapackScalar T>
+// Apply the adjoint many-electron overlap to one or more CI columns.
+// Eliminating the common closed columns gives their determinant times the
+// active Schur complement. Row operations lift to single excitations on the
+// exterior power, so scratch contains orbital matrices and CI vectors only. A
+// rank-deficient pivot is reported before changing the output. A trial step can
+// reduce its radius and retry in that case.
+template <LapackScalar T, std::size_t rank = 1>
+  requires(rank == 1 || rank == 2)
 bool MCSCFExteriorOverlapInto(const CIDeterminantSpace& active,
                               std::size_t closed, NDArray<const T, 2> orbitals,
-                              NDArray<const T, 1> old, NDArray<T, 1> projected,
-                              NDArray<T, 2> factors,
+                              NDArray<const T, rank> old,
+                              NDArray<T, rank> projected, NDArray<T, 2> factors,
                               std::span<std::size_t> pivots,
                               std::span<CIDeterminantSpace::Word> bits) {
   const auto m = active.Modes(), n = ArraySizeAdd(closed, m);
   const auto d = active.Dimension();
   ArrayRequire(std::ranges::equal(orbitals.shape(), std::array{n, n}) &&
                    std::ranges::equal(factors.shape(), orbitals.shape()) &&
-                   old.Size() == d && projected.Size() == d &&
+                   old.shape()[0] == d &&
+                   std::ranges::equal(old.shape(), projected.shape()) &&
                    pivots.size() == m &&
                    bits.size() == CIDeterminantSpace::Words(m),
                ArrayErrorCode::kShape);
@@ -261,7 +265,8 @@ bool MCSCFExteriorOverlapInto(const CIDeterminantSpace& active,
   for (auto col = 0UZ; col < n; ++col) {
     const auto entry =
         MCSCFOverlapPivotInto(factors, col, col < closed ? closed : n);
-    if (!entry) {
+    // Spatial overlap matrices can fall back to direct minors on weak pivots.
+    if (!entry || (rank == 2 && std::abs(entry->second) < .5)) {
       return false;
     }
     const auto [pivot, leading] = *entry;
@@ -272,6 +277,15 @@ bool MCSCFExteriorOverlapInto(const CIDeterminantSpace& active,
     }
   }
 
+  const auto columns = rank == 1 ? 1UZ : old.shape()[1];
+  const auto coefficient = [](const auto& x, std::size_t row,
+                              std::size_t col) -> decltype(auto) {
+    if constexpr (rank == 1) {
+      return x.At({row});
+    } else {
+      return x.At({row, col});
+    }
+  };
   const auto factor = [&](std::size_t i, std::size_t j) {
     return factors.At({closed + i, closed + j});
   };
@@ -310,7 +324,10 @@ bool MCSCFExteriorOverlapInto(const CIDeterminantSpace& active,
           continue;
         }
         const auto [j, sign] = move(from, to);
-        projected.At({j}) += sign * scale * projected.At({i});
+        for (auto k = 0UZ; k < columns; ++k) {
+          coefficient(projected, j, k) +=
+              sign * scale * coefficient(projected, i, k);
+        }
         active.Toggle(bits, from);
         active.Toggle(bits, to);
       }
@@ -318,12 +335,21 @@ bool MCSCFExteriorOverlapInto(const CIDeterminantSpace& active,
   };
   for (auto row = 0UZ; row < d; ++row) {
     active.UnrankInto(row, bits);
-    T value = core * old.At({row});
+    T value = core;
+    if constexpr (rank == 1) {
+      value *= old.At({row});
+    }
     for (auto i = active.Next(bits, 0, true); i < m;
          i = active.Next(bits, i + 1, true)) {
       value *= factor(i, i);
     }
-    projected.At({row}) = value;
+    if constexpr (rank == 1) {
+      projected.At({row}) = value;
+    } else {
+      for (auto k = 0UZ; k < columns; ++k) {
+        projected.At({row, k}) = value * old.At({row, k});
+      }
+    }
   }
   // Invert the row operations that reduce U to its diagonal, then the
   // pivoted elimination that reduces the Schur complement to U.
@@ -338,14 +364,19 @@ bool MCSCFExteriorOverlapInto(const CIDeterminantSpace& active,
         active.UnrankInto(row, bits);
         if (occupied(i)) {
           if (occupied(pivot)) {
-            projected.At({row}) = -projected.At({row});
+            for (auto k = 0UZ; k < columns; ++k) {
+              auto& value = coefficient(projected, row, k);
+              value = -value;
+            }
           } else {
             const auto [other, sign] = move(i, pivot);
-            auto& a = projected.At({row});
-            auto& b = projected.At({other});
-            std::swap(a, b);
-            a *= sign;
-            b *= sign;
+            for (auto k = 0UZ; k < columns; ++k) {
+              auto& a = coefficient(projected, row, k);
+              auto& b = coefficient(projected, other, k);
+              std::swap(a, b);
+              a *= sign;
+              b *= sign;
+            }
           }
         }
       }
@@ -801,6 +832,37 @@ bool WithMCSCFSpinorHoming(Operator& op, Vectors vectors, std::size_t roots,
   return true;
 }
 
+// Scoped to one C1 spin sector. The first expansion counts links, the next
+// records them. Only recoupling coefficients survive a change of orbitals.
+struct MCSCFCSFExpansion {
+  struct Term {
+    std::size_t row, determinant;
+    double weight;
+  };
+  std::array<std::size_t, 5> layout{};
+  std::size_t count = 0;
+  Buffer<Term> terms;
+  bool ready = false;
+
+  void Prepare(Allocator allocator, std::size_t available,
+               ExecutionContext& context) {
+    ready = false;
+    if (!context.AgreePrepared([&] {
+          if (!count || count > available / 64 / sizeof(Term)) {
+            return false;
+          }
+          auto buffer = Buffer<Term>::CreateForOverwrite(allocator, count);
+          if (!buffer) {
+            return false;
+          }
+          terms = std::move(buffer.Value());
+          return true;
+        })) {
+      terms = {};
+    }
+  }
+};
+
 // Expand the owner-local CSF rows into an alpha/beta product basis. Contract
 // the two exterior overlaps separately, so the two-spin determinant overlap
 // never has to be materialized. The initial frame uses the requested ordinal.
@@ -810,7 +872,7 @@ void WithMCSCFSpatialHoming(Operator& op, Vectors vectors, std::size_t roots,
                             std::size_t alpha, std::size_t beta,
                             NDArray<const double, 2> cross, Allocator allocator,
                             std::size_t bytes, ExecutionContext& context,
-                            Use&& use) {
+                            Use&& use, MCSCFCSFExpansion* expansion = nullptr) {
   BudgetAllocator budget(allocator, bytes);
   const auto work = budget.GetAllocator();
   using Word = CIDeterminantSpace::Word;
@@ -838,10 +900,28 @@ void WithMCSCFSpatialHoming(Operator& op, Vectors vectors, std::size_t roots,
       temporary = AllocateSolverBuffer<double>(work, d);
       projected = AllocateSolverBuffer<double>(work, d);
       const auto capacity = ArraySizeAdd(closed, std::max(alpha, beta));
-      auto values =
-          AllocateSolverBuffer<double>(work, ArrayMultiply(capacity, capacity));
       auto indices =
           AllocateSolverBuffer<std::size_t>(work, ArrayMultiply(2, capacity));
+      // Equal spin spaces share one exterior matrix. Lift the orbital map
+      // on the identity using the two buffers reserved for projection.
+      if (shared_exterior && na >= 32 && d >= cross.Size() &&
+          indices.Size() >= active) {
+        const NDArray<double, 2> identity(temporary.Span(), {na, na});
+        FillInto(identity, 0.);
+        for (auto i = 0UZ; i < na; ++i) {
+          identity.At({i, i}) = 1.;
+        }
+        const auto n = ArraySizeAdd(closed, active);
+        if (MCSCFExteriorOverlapInto(
+                *up, closed, cross.Adjoint(), identity.AsConst(),
+                NDArray<double, 2>(left.Span(), {na, na}),
+                NDArray<double, 2>(projected.Span(), {n, n}),
+                indices.Span().first(active), bits.Span().last(words))) {
+          return;
+        }
+      }
+      auto values =
+          AllocateSolverBuffer<double>(work, ArrayMultiply(capacity, capacity));
       auto reduced = cross;
       auto common = closed;
       double core = 1.;
@@ -891,27 +971,47 @@ void WithMCSCFSpatialHoming(Operator& op, Vectors vectors, std::size_t roots,
   context.Sum(states.Span(), [&] {
     std::ranges::fill(states.Span(), 0.);
     space.WithLocal(vectors, [&](auto local) {
+      const auto layout =
+          std::array{active, alpha, beta, space.LocalBegin(), local.shape()[0]};
+      if (expansion && expansion->count && expansion->layout != layout) {
+        expansion = nullptr;
+      }
+      const auto add = [&](const MCSCFCSFExpansion::Term& term) {
+        for (auto root = 0UZ; root < roots; ++root) {
+          states.Data()[root * d + term.determinant] +=
+              term.weight * local.At({term.row, root});
+        }
+      };
+      if (expansion && expansion->ready) {
+        for (const auto& term : expansion->terms.Span()) {
+          ArrayRequire(term.determinant < d, ArrayErrorCode::kBounds);
+          add(term);
+        }
+        return;
+      }
+      auto count = 0UZ;
       for (auto row = 0UZ; row < local.shape()[0]; ++row) {
         op.ForBasisDeterminants(
             space.LocalBegin() + row, occupation,
             [&](auto occupied, double phase) {
-              std::ranges::fill(abits, Word{});
-              std::ranges::fill(bbits, Word{});
-              const auto end = 2 * active;
-              for (auto p =
-                       CIDeterminantSpace::NextMode(occupied, end, 0, true);
-                   p < end; p = CIDeterminantSpace::NextMode(occupied, end,
-                                                             p + 1, true)) {
-                CIDeterminantSpace::Toggle(p < active ? abits : bbits,
-                                           p < active ? p : p - active);
-              }
+              CIDeterminantSpace::Extract(occupied, 0, active, abits);
+              CIDeterminantSpace::Extract(occupied, active, active, bbits);
               const auto address =
                   up->RankOccupation(abits) * nb + down->RankOccupation(bbits);
-              for (auto root = 0UZ; root < roots; ++root) {
-                states.Span()[root * d + address] +=
-                    phase * local.At({row, root});
+              const MCSCFCSFExpansion::Term term{row, address, phase};
+              if (expansion) {
+                if (count < expansion->terms.Size()) {
+                  expansion->terms.Data()[count] = term;
+                }
+                count = ArraySizeAdd(count, 1);
               }
+              add(term);
             });
+      }
+      if (expansion) {
+        expansion->layout = layout;
+        expansion->count = count;
+        expansion->ready = count && count == expansion->terms.Size();
       }
     });
   });

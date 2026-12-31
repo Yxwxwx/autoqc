@@ -5,41 +5,44 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <span>
 
 #include "ci/casci.hpp"
 #include "hamiltonian.hpp"
 #include "method.hpp"
+#include "mol/gto_types.hpp"
 #include "mol/mole_builder.hpp"
 #include "scf/rhf.hpp"
-#include "scf/symmetry.hpp"
+#include "scf/symmetry.hpp"  // IWYU pragma: keep
 #include "utils/msg.hpp"
 #include "utils/parallel.hpp"
 #include "utils/point_group.hpp"
+#include "wavefunction.hpp"
 
 #if defined(AUTOQC_USE_BLOCK2) && AUTOQC_USE_BLOCK2
 #include "ci/dmrg.hpp"
 #endif
 
-int main() {
-  using namespace autoqc;
-
+namespace autoqc {
+static void RunCASCIDMRGExample() {
 #if !defined(AUTOQC_USE_BLOCK2) || !AUTOQC_USE_BLOCK2
   msg::println("Build AutoQC with -DAUTOQC_ENABLE_BLOCK2=ON to run DMRG.");
-  return 0;
+  return;
 #else
   Runtime runtime;
   ExecutionContext ctx(runtime);
 
   using D2h = PointGroupTable<PointGroup::kD2h>;
-  const auto mol = Mole::Create()
-                       .Atom("N", 0.0, 0.0, -0.55)
-                       .Atom("N", 0.0, 0.0, 0.55)
-                       .Angstrom()
-                       .Basis("sto-3g")
-                       .MaxMemory(512)
-                       .Build();
+  constexpr auto mol_plan = Mole::Create()
+                                .Atom("N", 0.0, 0.0, -0.55)
+                                .Atom("N", 0.0, 0.0, 0.55)
+                                .Angstrom()
+                                .Basis("sto-3g")
+                                .MaxMemory(512)
+                                .Prepare();
+  const auto mol = mol_plan.Build();
   const auto h =
       Hamiltonian{OneBody<ElectronSpecies, NonrelativisticModel>{},
                   SameSpeciesCoulomb<ElectronSpecies>{}, ClampedNucleiEnergy{}};
@@ -57,8 +60,9 @@ int main() {
   const std::span<const std::size_t> kActive(order.data() + 4, 6);
   const auto all_irreps = ref.PointGroupState().Irreps(0);
   std::array<std::uint16_t, 6> active_irreps{};
-  for (std::size_t i = 0; i < 6; ++i)
+  for (std::size_t i = 0; i < 6; ++i) {
     active_irreps[i] = all_irreps[kActive[i]];
+  }
 
   const auto scratch =
       std::filesystem::temp_directory_path() / "autoqc_example_dmrg_n2";
@@ -97,4 +101,12 @@ int main() {
   ctx.Close();
   runtime.Shutdown();
 #endif
+}
+}  // namespace autoqc
+
+int main() try {
+  autoqc::RunCASCIDMRGExample();
+} catch (const std::exception& error) {
+  autoqc::msg::ReportError(error.what());
+  return 1;
 }

@@ -52,10 +52,6 @@ extern CINTIntegralFunction int2e_breit_sps1sps2_spinor;
 #include <libint2/initialize.h>
 #endif
 
-#if defined(AUTOQC_USE_LIBCINT) || defined(AUTOQC_USE_LIBINTX) || \
-    defined(AUTOQC_USE_LIBINT2)
-#include <complex>
-#endif
 #ifdef AUTOQC_USE_LIBCINT
 #include <type_traits>
 #endif
@@ -64,9 +60,6 @@ extern CINTIntegralFunction int2e_breit_sps1sps2_spinor;
 
 #include "utils/blas.hpp"
 #include "utils/ndarray.hpp"
-#endif
-#ifdef AUTOQC_USE_LIBINT2
-#include <optional>
 #endif
 
 namespace autoqc {
@@ -123,6 +116,17 @@ inline void ValidateGtoInputs(std::span<const MoleView> inputs) {
       }
     }
   }
+}
+
+// Owning Mole descriptors have already validated and sealed their basis.
+// A raw view (including an explicitly borrowed Mole) still needs a full check.
+inline MoleView CheckedGtoView(MoleView view) {
+  ValidateGtoInputs(std::span(&view, 1));
+  return view;
+}
+inline MoleView CheckedGtoView(const Mole& molecule) {
+  return molecule.ResourceOwner() ? molecule.View()
+                                  : CheckedGtoView(molecule.View());
 }
 
 constexpr bool CintOptimizerSupported(GtoOperator op) {

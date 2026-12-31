@@ -1,12 +1,14 @@
 #include "utils/allocator.hpp"
 
 #include <algorithm>
+#include <array>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <memory_resource>
+#include <new>
 #include <span>
 #include <string>
 #include <type_traits>
@@ -15,6 +17,7 @@
 
 #include <gtest/gtest.h>
 
+#include "utils/cast.hpp"
 #include "utils/resources.hpp"
 
 namespace autoqc {
@@ -157,6 +160,28 @@ TEST(Allocator, ReallocFailureKeepsOldDataAndSuccessPreservesPrefix) {
   EXPECT_EQ(state.frees, 2);
 }
 
+TEST(Allocator, ComplexOverwriteRetainsOwnershipAndValueDefault) {
+  using T = std::complex<double>;
+  TestBackend state;
+  {
+    auto values = Buffer<T>::CreateParallel<BufferInitialization::kOverwrite>(
+        state.GetAllocator(), 17, 2);
+    ASSERT_TRUE(values);
+    for (auto i = 0UZ; i < 17; ++i) {
+      values.Value().Span()[i] = {as<double>(i), -1.};
+    }
+    EXPECT_EQ(values.Value().Span().back(), T(16., -1.));
+    auto initialized = Buffer<T>::CreateParallel(state.GetAllocator(), 17, 2);
+    ASSERT_TRUE(initialized);
+    EXPECT_EQ(initialized.Value().Span().back(), T{});
+  }
+  EXPECT_EQ(state.calls, 2);
+  EXPECT_EQ(state.frees, state.calls);
+  state.fail = true;
+  EXPECT_FALSE(Buffer<T>::CreateParallel<BufferInitialization::kOverwrite>(
+      state.GetAllocator(), 17, 2));
+}
+
 TEST(BudgetAllocator, LimitUpstreamFailureAndIndependentCounters) {
   TestBackend state;
   state.fail = true;
@@ -180,6 +205,31 @@ TEST(BudgetAllocator, LimitUpstreamFailureAndIndependentCounters) {
   allocator.FreeBytes(b.Value());
   EXPECT_EQ(budget.Stats().live_bytes, 0);
   EXPECT_EQ(budget.Stats().peak_bytes, 128);
+}
+
+TEST(BudgetAllocator, PlanningThroughBorrowedAllocatorRespectsEachLimit) {
+  std::array<std::byte, 256> bytes{};
+  FixedBufferAllocator backing(bytes);
+  BudgetAllocator<true> parent(backing.GetAllocator(), 512);
+  BudgetAllocator method(parent.GetAllocator(), 192);
+  const auto view = method.GetAllocator();
+  EXPECT_EQ(SystemAllocator().AvailableBytes(), kMaxAllocation);
+  EXPECT_EQ(parent.GetAllocator().AvailableBytes(), bytes.size());
+  EXPECT_EQ(parent.AvailableBytes(), bytes.size());
+  EXPECT_EQ(view.AvailableBytes(), 192U);
+  {
+    auto reserved = parent.ReserveBytes(400);
+    ASSERT_TRUE(reserved);
+    EXPECT_EQ(view.AvailableBytes(), 112U);
+    auto owned = view.AllocBytes(64, 1);
+    ASSERT_TRUE(owned);
+    EXPECT_EQ(view.AvailableBytes(), 48U);
+    EXPECT_EQ(method.AvailableBytes(), 48U);
+    EXPECT_EQ(backing.GetAllocator().AvailableBytes(), 192U);
+    view.FreeBytes(owned.Value());
+  }
+  EXPECT_EQ(view.AvailableBytes(), 192U);
+  EXPECT_EQ(parent.Stats().allocations, 1U);
 }
 
 TEST(BudgetAllocator, ReservationsShareAdmissionWithoutAllocatingBacking) {
@@ -314,23 +364,26 @@ TEST(Buffer, MoveCloneEmptyAndFailurePreserveOwnership) {
 }
 
 TEST(SharedMemoryReservations, OneChargeRollbackMoveAndPersistentCommit) {
-  static const std::array<int, 2> identities{};
+  static const std::array<int, 2> kIdentities{};
   BudgetAllocator<true> budget(SystemAllocator(), 8192);
   {
     SharedMemoryReservations memory(budget);
-    auto first = memory.Reserve(&identities[0], 64);
+    auto first = memory.Reserve(&kIdentities[0], 64);
     const auto allocations = budget.Stats().allocations;
-    auto same = memory.Reserve(&identities[0], 64);
+    auto same = memory.Reserve(&kIdentities[0], 64);
     EXPECT_EQ(budget.Stats().allocations, allocations);
     EXPECT_EQ(memory.Bytes(), 64U);
     EXPECT_EQ(budget.ReservedBytes(), 64U);
-    EXPECT_THROW(memory.Reserve(&identities[0], 65), ArrayError);
-    EXPECT_THROW(memory.Reserve(&identities[0], 0), ArrayError);
+    EXPECT_THROW(memory.Reserve(&kIdentities[0], 65), ArrayError);
+    EXPECT_THROW(memory.Reserve(&kIdentities[0], 0), ArrayError);
     EXPECT_THROW(memory.Reserve(nullptr, 1), ArrayError);
-    EXPECT_THROW(
-        memory.Reserve(&identities[1], std::numeric_limits<std::size_t>::max()),
-        ArrayError);
+    EXPECT_THROW(memory.Reserve(&kIdentities[1],
+                                std::numeric_limits<std::size_t>::max()),
+                 ArrayError);
     auto moved = std::move(same);
+    EXPECT_EQ(moved.Bytes(), 64U);
+    // A moved-from reservation explicitly guarantees an empty, queryable guard.
+    // NOLINTNEXTLINE(bugprone-use-after-move)
     EXPECT_EQ(same.Bytes(), 0U);
     first.Reset();
     EXPECT_EQ(memory.Bytes(), 64U);
@@ -338,15 +391,15 @@ TEST(SharedMemoryReservations, OneChargeRollbackMoveAndPersistentCommit) {
     EXPECT_EQ(memory.Bytes(), 0U);
     EXPECT_EQ(budget.ReservedBytes(), 0U);
     EXPECT_EQ(budget.Stats().live_bytes, 0U);
-    auto retained = memory.Reserve(&identities[1], 128);
+    auto retained = memory.Reserve(&kIdentities[1], 128);
     retained.Commit();
     retained.Reset();
     EXPECT_EQ(memory.Bytes(), 128U);
     const auto committed_allocations = budget.Stats().allocations;
     {
-      auto reuse = memory.Reserve(&identities[1], 128);
+      auto reuse = memory.Reserve(&kIdentities[1], 128);
       EXPECT_EQ(budget.Stats().allocations, committed_allocations);
-      auto pending = memory.Reserve(&identities[0], 64);
+      auto pending = memory.Reserve(&kIdentities[0], 64);
       reuse = std::move(pending);
       EXPECT_EQ(memory.Bytes(), 192U);
     }
@@ -360,18 +413,18 @@ TEST(SharedMemoryReservations, OneChargeRollbackMoveAndPersistentCommit) {
 }
 
 TEST(SharedMemoryReservations, CapacityAndMetadataFailureCanRetry) {
-  static const int identity = 0;
+  static const int kIdentity = 0;
   TestBackend origin;
   BudgetAllocator<true> budget(origin.GetAllocator(), 8192);
   SharedMemoryReservations memory(budget);
   origin.fail = true;
-  EXPECT_THROW(memory.Reserve(&identity, 256), std::bad_alloc);
+  EXPECT_THROW(memory.Reserve(&kIdentity, 256), std::bad_alloc);
   EXPECT_EQ(memory.Bytes(), 0U);
   EXPECT_EQ(budget.ReservedBytes(), 0U);
   EXPECT_EQ(budget.Stats().live_bytes, 0U);
   origin.fail = false;
   {
-    auto accepted = memory.Reserve(&identity, 256);
+    auto accepted = memory.Reserve(&kIdentity, 256);
     const auto live = budget.Stats().live_bytes;
     EXPECT_THROW(memory.Reserve(&origin, budget.Limit()), ArrayError);
     EXPECT_EQ(memory.Bytes(), 256U);

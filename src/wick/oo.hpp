@@ -14,11 +14,16 @@
 #include <type_traits>
 #include <utility>
 
+#include "mol/basis.hpp"
+#include "mol/gto_types.hpp"
 #include "scf/soscf.hpp"
 #include "utils/allocator.hpp"
+#include "utils/blas.hpp"
 #include "utils/linear_solver.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/newton.hpp"
+#include "utils/solver.hpp"
+#include "utils/threading.hpp"
 #include "wick/orbital.hpp"
 
 namespace autoqc {
@@ -240,47 +245,47 @@ class CorrelatedOrbitalResult {
   CorrelatedOrbitalResult& operator=(const CorrelatedOrbitalResult&) = delete;
   CorrelatedOrbitalResult& operator=(CorrelatedOrbitalResult&&) = delete;
   bool Converged() const {
-    return report_.status == SolverStatus::kConverged;
+    return orbital_report.status == SolverStatus::kConverged;
   }
   double TotalEnergy() const {
-    return report_.total_energy;
+    return orbital_report.total_energy;
   }
   double CorrelationEnergy() const {
-    return report_.total_energy - report_.reference_energy;
+    return orbital_report.total_energy - orbital_report.reference_energy;
   }
   const ReportType& Report() const {
-    return report_;
+    return orbital_report;
   }
   const Reference& ReferenceState() const& {
-    return reference_;
+    return reference_state;
   }
   const Reference& ReferenceState() const&& = delete;
   NDArray<const T, 2> Coefficients(std::size_t set = 0) const& {
-    ArrayRequire(report_.output_valid, ArrayErrorCode::kNumeric);
+    ArrayRequire(orbital_report.output_valid, ArrayErrorCode::kNumeric);
     return CoefficientView(set);
   }
   NDArray<const T, 2> Coefficients(std::size_t = 0) const&& = delete;
   NDArray<const T, 1> Amplitudes() const& {
-    ArrayRequire(report_.output_valid, ArrayErrorCode::kNumeric);
-    return {amplitudes_.Span(), {amplitudes_.Size()}};
+    ArrayRequire(orbital_report.output_valid, ArrayErrorCode::kNumeric);
+    return {amplitude_buffer.Span(), {amplitude_buffer.Size()}};
   }
   NDArray<const T, 1> Amplitudes() const&& = delete;
   NDArray<const T, 1> Lambda() const& {
-    ArrayRequire(report_.output_valid, ArrayErrorCode::kNumeric);
-    return {lambda_.Span(), {lambda_.Size()}};
+    ArrayRequire(orbital_report.output_valid, ArrayErrorCode::kNumeric);
+    return {lambda_buffer.Span(), {lambda_buffer.Size()}};
   }
   NDArray<const T, 1> Lambda() const&& = delete;
   NDArray<const T, 1> Coordinates(std::size_t set = 0) const& {
-    return CoordinateView(point_, set);
+    return CoordinateView(point_buffer, set);
   }
   NDArray<const T, 1> Coordinates(std::size_t = 0) const&& = delete;
   NDArray<const T, 1> OrbitalGradient(std::size_t set = 0) const& {
-    return CoordinateView(gradient_, set);
+    return CoordinateView(gradient_buffer, set);
   }
   NDArray<const T, 1> OrbitalGradient(std::size_t = 0) const&& = delete;
   std::span<const SCFOrbitalChart::Pair> Pairs(std::size_t set = 0) const& {
     ArrayRequire(set < kCoefficientSets, ArrayErrorCode::kBounds);
-    return pairs_[set].Span();
+    return pair_buffers[set].Span();
   }
   std::span<const SCFOrbitalChart::Pair> Pairs(std::size_t = 0) const&& =
       delete;
@@ -289,28 +294,145 @@ class CorrelatedOrbitalResult {
   CorrelatedOrbitalResult(CorrelatedOrbitalResult&&) = default;
   ~CorrelatedOrbitalResult() = default;
   explicit CorrelatedOrbitalResult(Reference reference)
-      : reference_(std::move(reference)) {}
+      : reference_state(std::move(reference)) {}
+  // ROHF CC numbers occupied lists relative to the majority spin.
+  template <class Occupied>
+  void PrepareChart(std::size_t s, std::optional<SCFOrbitalChart>& chart,
+                    NDArray<const T, 2> base, const Occupied& occupied,
+                    EinsumExecutionPolicy execution, Allocator scratch,
+                    std::size_t majority = 0) {
+    const auto& scf = reference_state.SCF();
+    const auto owner = scf.Molecule().ResourceOwner();
+    const auto allocator = scf.Molecule().GetAllocator();
+    const auto rank = scf.Report().rank, rows = base.shape()[0];
+    ArrayRequire(!base.IsConjugated() && base.IsNonOverlapping(),
+                 ArrayErrorCode::kLayout);
+    // Check only the metric, not a canonical Fock gauge (ROHF differs).
+    {
+      auto sc = AllocateSolverBuffer<T>(scratch, ArrayMultiply(rows, rank));
+      auto gram = AllocateSolverBuffer<T>(scratch, ArrayMultiply(rank, rank));
+      NDArray<T, 2> product(sc.Span(), {rows, rank}),
+          metric(gram.Span(), {rank, rank});
+      ArrayRequire(
+          MatmulWorkspace(scf.Overlap(), base, product) == 0 &&
+              MatmulWorkspace(base.Adjoint(), product.AsConst(), metric) == 0,
+          ArrayErrorCode::kWorkspace);
+      MatmulInto(execution, scf.Overlap(), base, product);
+      MatmulInto(execution, base.Adjoint(), product.AsConst(), metric);
+      for (std::size_t p = 0; p < rank; ++p) {
+        for (std::size_t q = 0; q < rank; ++q) {
+          ArrayRequire(SolverFinite(metric.At({p, q})) &&
+                           std::abs(metric.At({p, q}) - T(p == q)) <= 1e-8,
+                       ArrayErrorCode::kNumeric);
+        }
+      }
+    }
+    constexpr auto occupation_rows =
+        kCoefficientSets == 2 ? 1 : Physical::kFockChannels;
+    {
+      auto occupations = AllocateSolverBuffer<double>(
+          scratch, ArrayMultiply(occupation_rows, rank));
+      auto active = AllocateSolverBuffer<std::uint8_t>(scratch, rank);
+      std::fill(active.Span().begin(), active.Span().end(), std::uint8_t{1});
+      for (std::size_t h = 0; h < occupation_rows; ++h) {
+        const auto spin = kCoefficientSets == 2 ? s : h;
+        const auto o = occupied[spin ^ majority];
+        for (std::size_t p = 0; p < rank; ++p) {
+          const auto n = scf.Occupations(spin)[p];
+          occupations.Span()[h * rank + p] = n;
+          if (n > 0 && std::ranges::find(o, p) == o.end()) {
+            active.Span()[p] = 0;
+          }
+        }
+      }
+      chart.emplace(
+          NDArray<const double, 2>(occupations.Span(), {occupation_rows, rank}),
+          scratch, active.Span(), owner->AvailableBytes());
+    }
+    const auto count = chart->Coordinates();
+    coordinate_offsets[s + 1] = ArraySizeAdd(coordinate_offsets[s], count);
+    orbital_report.coordinates[s] = count;
+    pair_buffers[s] =
+        AllocateSolverBuffer<SCFOrbitalChart::Pair>(allocator, count);
+    std::ranges::copy(chart->Pairs(), pair_buffers[s].Span().begin());
+    coefficient_buffers[s] =
+        AllocateSolverBuffer<T>(allocator, base.Storage().size());
+    std::ranges::copy(base.Storage(), coefficient_buffers[s].Span().begin());
+  }
+  void PrepareVariables(std::size_t count, std::span<const T> initial_point) {
+    const auto allocator = reference_state.SCF().Molecule().GetAllocator();
+    const auto coordinates = coordinate_offsets.back();
+    ArrayRequire(initial_point.empty() || initial_point.size() == coordinates,
+                 ArrayErrorCode::kShape);
+    amplitude_buffer = AllocateSolverBuffer<T>(allocator, count);
+    lambda_buffer = AllocateSolverBuffer<T>(allocator, count);
+    point_buffer = AllocateSolverBuffer<T>(allocator, coordinates);
+    gradient_buffer = AllocateSolverBuffer<T>(allocator, coordinates);
+  }
+  using Charts = std::array<std::optional<SCFOrbitalChart>, kCoefficientSets>;
+
+  typename Physical::Coefficients Rotate(
+      const Charts& charts, const typename Physical::Coefficients& base,
+      std::span<const T> x) {
+    typename Physical::Coefficients c{};
+    for (std::size_t s = 0; s < kCoefficientSets; ++s) {
+      c[s] = CoefficientView(s);
+      const auto xs =
+          x.subspan(coordinate_offsets[s], orbital_report.coordinates[s]);
+      NDArray<T, 2> target(
+          coefficient_buffers[s].Span(), {c[s].shape()[0], c[s].shape()[1]},
+          {c[s].strides()[0], c[s].strides()[1]}, c[s].Origin());
+      charts[s]->RotateInto(base[s], {xs, {xs.size()}}, target);
+    }
+    return c;
+  }
+  void RotationGradient(const Charts& charts,
+                        const typename Physical::Coefficients& base,
+                        std::span<const T> x,
+                        const typename Physical::Adjoints& cbars,
+                        std::span<T> scratch) {
+    auto gradient = gradient_buffer.Span();
+    std::ranges::fill(gradient, T{});
+    for (std::size_t s = 0; s < kCoefficientSets; ++s) {
+      const auto c = CoefficientView(s);
+      const auto xs =
+          x.subspan(coordinate_offsets[s], orbital_report.coordinates[s]);
+      charts[s]->RotateVjpInto(
+          base[s], {xs, {xs.size()}}, c.Rebind(cbars[s], c.Origin()),
+          gradient.subspan(coordinate_offsets[s], xs.size()), scratch);
+    }
+  }
+  std::size_t OrbitalResultBytes() const {
+    auto bytes = ArraySizeAdd(
+        ArraySizeAdd(amplitude_buffer.Bytes(), lambda_buffer.Bytes()),
+        ArraySizeAdd(point_buffer.Bytes(), gradient_buffer.Bytes()));
+    for (std::size_t s = 0; s < kCoefficientSets; ++s) {
+      bytes = ArraySizeAdd(bytes, ArraySizeAdd(coefficient_buffers[s].Bytes(),
+                                               pair_buffers[s].Bytes()));
+    }
+    return bytes;
+  }
   NDArray<const T, 2> CoefficientView(std::size_t set) const {
     ArrayRequire(set < kCoefficientSets, ArrayErrorCode::kBounds);
-    const auto original = reference_.SCF().Coefficients(set);
-    return {coefficients_[set].Span(),
-            {original.shape()[0], reference_.SCF().Report().rank},
+    const auto original = reference_state.SCF().Coefficients(set);
+    return {coefficient_buffers[set].Span(),
+            {original.shape()[0], reference_state.SCF().Report().rank},
             {original.strides()[0], original.strides()[1]},
             original.Origin()};
   }
   NDArray<const T, 1> CoordinateView(const Buffer<T>& data,
                                      std::size_t set) const {
-    ArrayRequire(report_.output_valid, ArrayErrorCode::kNumeric);
+    ArrayRequire(orbital_report.output_valid, ArrayErrorCode::kNumeric);
     ArrayRequire(set < kCoefficientSets, ArrayErrorCode::kBounds);
-    const auto count = offsets_[set + 1] - offsets_[set];
-    return {data.Span().subspan(offsets_[set], count), {count}};
+    const auto count = coordinate_offsets[set + 1] - coordinate_offsets[set];
+    return {data.Span().subspan(coordinate_offsets[set], count), {count}};
   }
-  Reference reference_;
-  std::array<Buffer<T>, kCoefficientSets> coefficients_;
-  std::array<Buffer<SCFOrbitalChart::Pair>, kCoefficientSets> pairs_;
-  std::array<std::size_t, kCoefficientSets + 1> offsets_{};
-  Buffer<T> amplitudes_, lambda_, point_, gradient_;
-  ReportType report_;
+  Reference reference_state;
+  std::array<Buffer<T>, kCoefficientSets> coefficient_buffers;
+  std::array<Buffer<SCFOrbitalChart::Pair>, kCoefficientSets> pair_buffers;
+  std::array<std::size_t, kCoefficientSets + 1> coordinate_offsets{};
+  Buffer<T> amplitude_buffer, lambda_buffer, point_buffer, gradient_buffer;
+  ReportType orbital_report;
 };
 
 template <class Result>
@@ -522,13 +644,7 @@ void WithCorrelatedHessian(const Reference& reference, const Result& result,
   const auto admission = owner->ReserveExternalBytes(fixed);
   WithCorrelatedOrbitalWorkspace(
       result.ReferenceState(), backend, execution, [&](Physical& physical) {
-        const EinsumExecutionPolicy local{
-            execution.max_threads,
-            execution.mode == ExecutionMode::kSerial ? EinsumThreading::kSerial
-            : execution.mode == ExecutionMode::kInnerBlas
-                ? EinsumThreading::kGemm
-                : EinsumThreading::kAuto,
-            execution.blas};
+        const auto local = EinsumPolicyFor(execution);
         Work work(physical, result.Report().frozen_core, local);
         BudgetAllocator phase(scf.Molecule().GetAllocator(),
                               owner->AvailableBytes());

@@ -171,10 +171,14 @@ void CheckWhitening() {
   std::array<double, 3> eigenvalues{};
   for (auto mode :
        {Whitening::kCanonical, Whitening::kSymmetric, Whitening::kCholesky}) {
+    const auto minimum = WhiteningWorkspace<T>(3, false, mode);
     const auto before = budget.Stats().allocations;
     auto report =
         WhitenInto(s, x, NDArray<double, 1>(eigenvalues, {3}),
-                   LapackWorkspace<T>{scalar.Span(), real.Span(), {}}, {mode});
+                   LapackWorkspace<T>{scalar.Span().first(minimum.scalar),
+                                      real.Span().first(minimum.real),
+                                      {}},
+                   {mode});
     ASSERT_EQ(report.status, SolverStatus::kConverged);
     ASSERT_EQ(report.rank, 3);
     EXPECT_EQ(budget.Stats().allocations, before);
@@ -216,6 +220,38 @@ void CheckWhitening() {
                       LapackWorkspace<T>{scalar.Span(), real.Span(), {}});
   EXPECT_EQ(report.status, SolverStatus::kInvalidAssumption);
   EXPECT_EQ(output, saved);
+}
+
+TEST(Orthogonalization, HermitianPartUsesSeparateOutputAndScratch) {
+  using T = std::complex<double>;
+  const std::array<T, 4> matrix{T{1, 3}, T{1, 2}, T{-.5, .5}, T{2, -1}};
+  const NDArray<const T, 2> input(matrix, {2, 2});
+  const auto work = LapackEighWorkspace<T>(2);
+  constexpr auto output = 2 * sizeof(double) + 4 * sizeof(T);
+  const auto scratch = work.scalar * sizeof(T) + work.real * sizeof(double);
+  BudgetAllocator result(SystemAllocator(), output),
+      temp(SystemAllocator(), scratch);
+  {
+    const auto reserved = temp.ReserveBytes(1);
+    ASSERT_TRUE(reserved);
+    EXPECT_THROW((void)HermitianPartEigenpairs(input, result.GetAllocator(),
+                                               temp.GetAllocator()),
+                 std::bad_alloc);
+    EXPECT_EQ(result.Stats().live_bytes, 0U);
+  }
+  auto [values, vectors] = HermitianPartEigenpairs(input, result.GetAllocator(),
+                                                   temp.GetAllocator());
+  EXPECT_EQ(result.Stats().live_bytes, output);
+  EXPECT_EQ(temp.Stats().live_bytes, 0U);
+  EXPECT_EQ(temp.Stats().peak_bytes, scratch);
+  const NDArray<const T, 2> vec(vectors.Span(), {2, 2});
+  for (auto j = 0UZ; j < 2; ++j) {
+    const auto x = vec.At({0, j}), y = vec.At({1, j});
+    EXPECT_NEAR(std::norm(x) + std::norm(y), 1., 1e-14);
+    EXPECT_LT(std::abs(x + T(.25, .75) * y - values.Data()[j] * x), 1e-14);
+    EXPECT_LT(std::abs(T(.25, -.75) * x + 2. * y - values.Data()[j] * y),
+              1e-14);
+  }
 }
 
 TEST(Orthogonalization, ComplexWhiteningSpdPsdAndIndefiniteFailure) {

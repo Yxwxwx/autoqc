@@ -6,22 +6,25 @@
 #include <cmath>
 #include <complex>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <optional>
 #include <span>
 #include <type_traits>
-#include <utility>
 
 #include "ao2mo/plan.hpp"
+#include "mol/basis.hpp"
+#include "mol/mole.hpp"
+#include "utils/allocator.hpp"
 #include "utils/cast.hpp"
+#include "utils/combinatorics.hpp"
 #include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
-#include "utils/symmetry.hpp"
 
 namespace autoqc {
 
-enum class CIOrbitalLayout { kSpinOrbital, kInterleavedSpatial };
-enum class CIProjection {
+enum class CIOrbitalLayout : std::uint8_t { kSpinOrbital, kInterleavedSpatial };
+enum class CIProjection : std::uint8_t {
   kNone,
   kX2CMolecularProjector,
   kDiracNoPair,
@@ -37,6 +40,7 @@ struct CIActiveSpaceIdentity {
   AO2MODataVersion orbitals;
   std::span<const std::size_t> columns;
   std::size_t channel = 0;
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::span<const std::size_t> frozen_columns{};
   CIProjection projection = CIProjection::kNone;
   BasisDigest molecule_state{};
@@ -153,6 +157,9 @@ struct CINativePartner {
 };
 
 struct CINativeCovariance {
+  // Preserve partial aggregate initialization under
+  // -Wmissing-field-initializers.
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::span<const CINativePartner> partners{};
   bool conjugate = false;
 
@@ -235,12 +242,13 @@ struct CIHamiltonianView {
                      electrons <= Modes(),
                  ArrayErrorCode::kShape);
     if (HasCanonicalPairs()) {
-      ArrayRequire(
-          layout == CIOrbitalLayout::kSpinOrbital && chemists.Size() == 0 &&
-              unsigned(bool(pair_integrals)) + unsigned(bool(pair_rows)) +
-                      unsigned(bool(pair_blocks)) ==
-                  1,
-          ArrayErrorCode::kLayout);
+      ArrayRequire(layout == CIOrbitalLayout::kSpinOrbital &&
+                       chemists.Size() == 0 &&
+                       as<unsigned>(bool(pair_integrals)) +
+                               as<unsigned>(bool(pair_rows)) +
+                               as<unsigned>(bool(pair_blocks)) ==
+                           1,
+                   ArrayErrorCode::kLayout);
       const auto pairs = PairCount(n, PairKind::kAntisymmetric);
       const auto validate_block = [](NDArray<const T, 2> block) {
         for (auto a = 0UZ; a < block.shape()[0]; ++a) {

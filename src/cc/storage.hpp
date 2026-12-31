@@ -1,21 +1,33 @@
 #ifndef AUTOQC_CC_STORAGE_HPP
 #define AUTOQC_CC_STORAGE_HPP
 
+#include "ao2mo/plan.hpp"
 #include "cc/cc.hpp"
+#include "cc/iteration.hpp"
+#include "mol/basis.hpp"
+#include "mol/gto_backend.hpp"
+#include "mol/gto_types.hpp"
+#include "mol/mole.hpp"
+#include "utils/allocator.hpp"
 #include "utils/cast.hpp"
+#include "utils/combinatorics.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/resources.hpp"
+#include "utils/storage.hpp"
+#include "utils/threading.hpp"
+#include "wavefunction.hpp"
 
 #if defined(AUTOQC_USE_HDF5)
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <concepts>
 #include <cstddef>
 #include <optional>
 #include <span>
-#include <tuple>
 
 #include "ao2mo/storage.hpp"
 #include "utils/scratch.hpp"
-#include "utils/symmetry.hpp"
 
 namespace autoqc {
 
@@ -31,9 +43,7 @@ class RCCSDDiskIntegrals {
   }
 
   std::size_t ContextAvailableBytes() const {
-    const auto ceiling = scratch_.Context().MemoryLimit();
-    const auto used = process_->Limit() - process_->AvailableBytes();
-    return ceiling - std::min(ceiling, used);
+    return process_->AvailableBytes(scratch_.Context().MemoryLimit());
   }
 
   void Prepare(const Mole& molecule, GtoBackend backend,

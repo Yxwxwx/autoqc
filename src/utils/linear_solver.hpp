@@ -3,10 +3,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <concepts>
 #include <cstddef>
 #include <limits>
 #include <new>
 #include <optional>
+#include <span>
 #include <type_traits>
 #include <utility>
 
@@ -27,7 +29,7 @@ struct LinearSolverOptions {
   OrthogonalizationOptions orthogonalization;
   SolverExecutionPolicy execution;
   bool profile = false;
-  void Validate() const {
+  constexpr void Validate() const {
     tolerance.Validate();
     orthogonalization.Validate();
     (void)SolverThreads(execution);
@@ -41,8 +43,9 @@ struct LinearSolverOptions {
 };
 
 template <class Space>
-auto PcgWorkspace(const Space& space, const LinearSolverOptions& options = {},
-                  std::size_t limit = kMaxAllocation) {
+constexpr auto PcgWorkspace(const Space& space,
+                            const LinearSolverOptions& options = {},
+                            std::size_t limit = kMaxAllocation) {
   options.Validate();
   if (!space.Dimension()) {
     return SolverWorkspacePlan<Space>::Prepare(space, 0, 0, 0, 0, {}, limit);
@@ -50,9 +53,9 @@ auto PcgWorkspace(const Space& space, const LinearSolverOptions& options = {},
   return SolverWorkspacePlan<Space>::Prepare(space, 6, 0, 0, 0, {}, limit);
 }
 template <class Space>
-auto MinresWorkspace(const Space& space,
-                     const LinearSolverOptions& options = {},
-                     std::size_t limit = kMaxAllocation) {
+constexpr auto MinresWorkspace(const Space& space,
+                               const LinearSolverOptions& options = {},
+                               std::size_t limit = kMaxAllocation) {
   options.Validate();
   if (!space.Dimension()) {
     return SolverWorkspacePlan<Space>::Prepare(space, 0, 0, 0, 0, {}, limit);
@@ -60,9 +63,9 @@ auto MinresWorkspace(const Space& space,
   return SolverWorkspacePlan<Space>::Prepare(space, 10, 0, 0, 0, {}, limit);
 }
 template <class Space>
-static auto GmresWorkspaceWithVectors(const Space& space,
-                                      const LinearSolverOptions& options,
-                                      std::size_t vectors, std::size_t limit) {
+static constexpr auto GmresWorkspaceWithVectors(
+    const Space& space, const LinearSolverOptions& options, std::size_t vectors,
+    std::size_t limit) {
   options.Validate();
   if (!space.Dimension()) {
     return SolverWorkspacePlan<Space>::Prepare(space, 0, 0, 0, 0, {}, limit);
@@ -76,9 +79,10 @@ static auto GmresWorkspaceWithVectors(const Space& space,
 }
 
 template <class Space>
-auto GmresWorkspace(const Space& space, const LinearSolverOptions& options = {},
-                    std::size_t limit = kMaxAllocation,
-                    bool identity_preconditioner = false) {
+constexpr auto GmresWorkspace(const Space& space,
+                              const LinearSolverOptions& options = {},
+                              std::size_t limit = kMaxAllocation,
+                              bool identity_preconditioner = false) {
   return GmresWorkspaceWithVectors(
       space, options,
       ArraySizeAdd(

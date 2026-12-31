@@ -25,14 +25,14 @@ Each example is a short, self-contained C++23 program (~30–80 lines) demonstra
 ### 4. CI / CASCI & DMRG under Symmetries
 | File | Topic | AutoQC Highlights |
 |---|---|---|
-| [07_casci_symmetry.cpp](07_casci_symmetry.cpp) | Spatial CASCI symmetries | `CASCI` on `N2 CAS(6,6)` comparing `D2h + FixedSz` (`SpatialFCI`), `D2h + FixedTotalSpin` (`SpinCSFFCI`), and `C1` |
+| [07_casci_symmetry.cpp](07_casci_symmetry.cpp) | Spatial CASCI symmetries | N₂ CAS(6,6) with D2h FixedSz BinSim and its refreshable local specialization (one and three roots, residuals), fixed-spin CSFs and a C1 reference |
 | [08_casci_relativistic.cpp](08_casci_relativistic.cpp) | Relativistic spinor CASCI | 2c `X2C1e` in double group `D2h*` + Kramers (`RequireTimeReversal`) and 4c `Dirac-Coulomb` positive-energy spinors |
 | [09_casci_dmrg.cpp](09_casci_dmrg.cpp) | Native `block2` DMRG | `DMRGSolver<>` (`SU2`) with `D2h` symmetry labels and explicit sweep/noise/Davidson schedule |
 
 ### 5. MCSCF / CASSCF & SA-CASSCF
 | File | Topic | AutoQC Highlights |
 |---|---|---|
-| [10_mcscf_symmetry.cpp](10_mcscf_symmetry.cpp) | Point-group SA-CASSCF | `D2h` state-averaged `CASSCF` (`States(ag, b1u).Weights(...)`) with second-order `WMK` & `MCSCFSTP<D2h>` |
+| [10_mcscf_symmetry.cpp](10_mcscf_symmetry.cpp) | Point-group SA-CASSCF | `D2h` state-averaged `CASSCF` (`States(ag, b1u).Weights(...)`) with `WMK` and CSF Graph |
 | [11_mcscf_relativistic.cpp](11_mcscf_relativistic.cpp) | Relativistic Kramers SA-CASSCF | `X2C1e` in `D2h*` + `RequireTimeReversal` averaging `E1g` / `E1u` Kramers doublets |
 
 ### 6. Multi-Reference Dynamic Correlation (NEVPT2, CASPT2, MRCI)
@@ -51,9 +51,13 @@ Each example is a short, self-contained C++23 program (~30–80 lines) demonstra
 
 | File | Topic | AutoQC Highlights |
 |---|---|---|
-| [16_mr_dmrg.cpp](16_mr_dmrg.cpp), [17_mr_spinor_dmrg.cpp](17_mr_spinor_dmrg.cpp) | DMRG-SCF and internally contracted methods | Accepted SU2 and X2C1e SGF references reused by NEVPT2, CASPT2, and MRCI |
+| [16_mr_dmrg.cpp](16_mr_dmrg.cpp), [17_mr_spinor_dmrg.cpp](17_mr_spinor_dmrg.cpp) | DMRG-SCF and internally contracted methods | Accepted `DMRGSCF` SU2 and X2C1e SGF references reused by NEVPT2, CASPT2, and MRCI |
 | [18_mps_nevpt2.cpp](18_mps_nevpt2.cpp), [19_mps_spinor_nevpt2.cpp](19_mps_spinor_nevpt2.cpp) | Hybrid MPS-NEVPT2 | Water with scalar or spinor MPS response in AAAV and CAAA and six contracted classes using at most rank-3 densities |
 | [20_bigsite_nevpt2.cpp](20_bigsite_nevpt2.cpp), [21_bigsite_spinor_nevpt2.cpp](21_bigsite_spinor_nevpt2.cpp) | Uncontracted BigSite-NEVPT2 and BigSite-MRCISD | All eight NEVPT2 sectors and two coupled CI roots with relaxed-reference +Q and +Qr on a scalar or spinor DMRG-SCF reference |
+
+Check `wCAS` for each MRCISD root. The renormalized Davidson correction
+divides the +Q correction by this weight. A nearly zero weight, as seen for
+the second root of example 21, makes +Qr unreliable even with a small CI residual.
 
 ### 9. Orbital preparation
 
@@ -61,7 +65,8 @@ Each example is a short, self-contained C++23 program (~30–80 lines) demonstra
 |---|---|---|
 | [22_orbital_preparation.cpp](22_orbital_preparation.cpp) | Spatial and spinor AVAS | Atomic targets, occupation splitting, and PM |
 | [23_orbital_preparation_rkb.cpp](23_orbital_preparation_rkb.cpp) | Explicit DHF target | Full RKB metric and fixed electronic-space localization |
-| [24_prepared_mcscf.cpp](24_prepared_mcscf.cpp) | CASSCF and DMRG-SCF | An AVAS/PM frame passed directly to both solvers |
+| [24_prepared_mcscf.cpp](24_prepared_mcscf.cpp) | CASSCF, STP-CASSCF and DMRG-SCF | One AVAS/PM frame shared by all three drivers |
+| [25_hbr_4c_nevpt2.cpp](25_hbr_4c_nevpt2.cpp) | HBr with four-component spinors | Dirac–Coulomb DF, atomic AVAS, WMK CASSCF and FIC-NEVPT2 |
 
 ## Building and Running
 
@@ -70,6 +75,7 @@ With an installed AutoQC SDK CLI:
 ```sh
 autoqc run examples/01_mole_constexpr.cpp
 autoqc run examples/06_mp2_ccsd.cpp
+autoqc run examples/25_hbr_4c_nevpt2.cpp --memory 8GiB --threads 4
 ```
 
 From the paired CMake build trees (`build/` for OpenMP-only, `build-mpi/` for MPI+OpenMP):

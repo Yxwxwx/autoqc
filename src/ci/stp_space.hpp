@@ -2,13 +2,16 @@
 #define AUTOQC_CI_STP_SPACE_HPP
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <span>
 
 #include "ci/space.hpp"
 #include "utils/allocator.hpp"
+#include "utils/cast.hpp"
 #include "utils/solver.hpp"
 
 namespace autoqc {
@@ -144,6 +147,31 @@ class CIStringProductSpace {
                  ArrayErrorCode::kAliasing);
     const auto tail = modes_ % CIDeterminantSpace::kWordBits;
     ArrayRequire(!tail || (bits.back() >> tail) == 0, ArrayErrorCode::kBounds);
+    if (partitions == 2 && Width(0) <= 8 && Width(1) <= 8) {
+      // Byte values with the same population are already in colex order.
+      static constexpr auto kRanks = [] {
+        std::array<std::uint8_t, 256> rank{};
+        std::array<std::uint8_t, 9> next{};
+        for (auto x = 0U; x < rank.size(); ++x) {
+          rank[x] = next[as<std::size_t>(std::popcount(x))]++;
+        }
+        return rank;
+      }();
+      const auto local = [&](std::size_t a) {
+        const auto m = Width(a);
+        const auto mask = (Word{1} << m) - 1;
+        const auto u = (bits.front() >> modes_prefix_.Data()[a]) & mask;
+        const auto n = as<std::size_t>(std::popcount(u));
+        counts[a] = holes_ ? m - n : n;
+        return kRanks[n <= m - n ? u : mask ^ u];
+      };
+      const auto left = local(0), right = local(1);
+      ArrayRequire(counts[0] + counts[1] == minority_, ArrayErrorCode::kLayout);
+      // With a fixed total the first count labels consecutive categories.
+      const auto bin = counts[0] - occupations_.Data()[0];
+      return offsets_.Data()[bin] + left * Binomial(Width(1), counts[1]) +
+             right;
+    }
     for (std::size_t a = 0; a < partitions; ++a) {
       counts[a] = 0;
       ForPartitionWords(a, [&](auto word, Word mask) {

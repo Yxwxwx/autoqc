@@ -14,24 +14,35 @@
 #include <optional>
 #include <span>
 #include <type_traits>
+#include <utility>
 
 #include "ao2mo/fitting.hpp"
 #include "ao2mo/plan.hpp"
+#include "ci/abelian_space.hpp"
 #include "ci/double_group_space.hpp"
 #include "ci/integrals.hpp"
 #include "ci/orbital_frame.hpp"
 #include "ci/relativistic_eri.hpp"
 #include "ci/space.hpp"
+#include "method.hpp"
+#include "mol/gto_backend.hpp"
+#include "mol/gto_types.hpp"
 #include "mol/mole_builder.hpp"
 #include "scf/dhf.hpp"
+#include "scf/dirac.hpp"
+#include "scf/iteration.hpp"
 #include "scf/jk.hpp"
 #include "scf/rkb.hpp"
 #include "scf/symmetry_state.hpp"
 #include "scf/x2cmp.hpp"
 #include "utils/allocator.hpp"
 #include "utils/cast.hpp"
+#include "utils/combinatorics.hpp"
 #include "utils/group_action.hpp"
+#include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
+#include "utils/threading.hpp"
+#include "wavefunction.hpp"
 
 namespace autoqc {
 
@@ -275,7 +286,7 @@ class CIDenseSpinorInput {
 
  private:
   struct ShellShard {
-    enum class Stage { kPreparing, kReducing, kWriting };
+    enum class Stage : std::uint8_t { kPreparing, kReducing, kWriting };
 
     ExecutionContext& context;
     Stage stage = Stage::kPreparing;
@@ -304,7 +315,7 @@ class CIDenseSpinorInput {
   };
 
  public:
-  enum class Transform { kAntisymmetric, kKramersPacked };
+  enum class Transform : std::uint8_t { kAntisymmetric, kKramersPacked };
 
   template <class Reference>
     requires std::same_as<typename Reference::Model::Representation,
@@ -415,8 +426,7 @@ class CIDenseSpinorInput {
       context.Require(active.size() % 2 == 0, ArrayErrorCode::kLayout);
     } else if (target) {
       const auto pairs = PairCount(active.size(), PairKind::kAntisymmetric);
-      target->tile_rows =
-          pairs - context.MaxCount(pairs - std::min(pairs, target->tile_rows));
+      target->tile_rows = context.MinCount(std::min(pairs, target->tile_rows));
     }
     const bool has_pairs = active.size() >= 2;
     ShellShard shard{context};
@@ -510,7 +520,7 @@ class CIDenseSpinorInput {
                      mol.state_hash == method.Molecule().View().state_hash &&
                      frame_ == model.MakeFrame(mol),
                  ArrayErrorCode::kLayout);
-    ArrayRequire(bool(owner_), ArrayErrorCode::kWorkspace);
+    ArrayRequire(as<bool>(owner_), ArrayErrorCode::kWorkspace);
     const auto work_frame = [&] {
       if constexpr (kMolecularProjector) {
         ArrayRequire(
@@ -523,7 +533,7 @@ class CIDenseSpinorInput {
       }
     }();
     const auto allocator = molecule.GetAllocator();
-    auto available = std::min(owner_->AvailableBytes(), local.MemoryLimit());
+    auto available = owner_->AvailableBytes(local.MemoryLimit());
     if (trial) {
       const auto live = ArraySizeAdd(reference.Bytes(), trial->Bytes());
       ArrayRequire(live <= local.MemoryLimit(), ArrayErrorCode::kWorkspace);
@@ -978,8 +988,7 @@ class CIDenseSpinorInput {
             if (shard) {
               shard->MatchFrame(CollectiveIdentity(*this, reference, active));
               if (coalesce_rows) {
-                sweep_rows = output_pairs -
-                             collective->MaxCount(output_pairs - sweep_rows);
+                sweep_rows = collective->MinCount(sweep_rows);
               }
               shard->stage = ShellShard::Stage::kWriting;
             }
@@ -1159,6 +1168,9 @@ class CIDenseSpinorInput {
   }
 
  public:
+  ~CIDenseSpinorInput() = default;
+  CIDenseSpinorInput(const CIDenseSpinorInput&) = delete;
+  CIDenseSpinorInput& operator=(const CIDenseSpinorInput&) = delete;
   CIDenseSpinorInput(CIDenseSpinorInput&&) = default;
   CIDenseSpinorInput& operator=(CIDenseSpinorInput&&) = delete;
 

@@ -17,6 +17,7 @@
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
 #include "utils/cast.hpp"
+#include "utils/combinatorics.hpp"
 #include "utils/einsum.hpp"
 #include "utils/memory_plan.hpp"
 #include "utils/ndarray.hpp"
@@ -27,43 +28,6 @@
 #endif
 
 namespace autoqc {
-
-enum class PairKind : std::uint8_t { kSymmetric, kAntisymmetric };
-
-constexpr std::size_t PairCount(std::size_t n, PairKind kind) {
-  ArrayRequire(kind <= PairKind::kAntisymmetric, ArrayErrorCode::kLayout);
-  ArrayRequire(n <= kMaxAllocation, ArrayErrorCode::kOverflow);
-  if (n == 0) {
-    return 0;
-  }
-  auto other = kind == PairKind::kSymmetric ? ArraySizeAdd(n, 1) : n - 1;
-  if (n % 2 == 0) {
-    n /= 2;
-  } else {
-    other /= 2;
-  }
-  return ArrayMultiply(n, other);
-}
-constexpr std::size_t PairIndex(std::size_t i, std::size_t j, PairKind kind) {
-  ArrayRequire(kind == PairKind::kSymmetric ? i >= j : i > j,
-               ArrayErrorCode::kBounds);
-  return ArraySizeAdd(PairCount(i, kind), j);
-}
-constexpr std::array<std::size_t, 2> PairCoordinates(std::size_t index,
-                                                     std::size_t n,
-                                                     PairKind kind) {
-  ArrayRequire(index < PairCount(n, kind), ArrayErrorCode::kBounds);
-  std::size_t low = kind == PairKind::kSymmetric ? 0 : 1, high = n;
-  while (low + 1 < high) {
-    const auto mid = low + (high - low) / 2;
-    if (PairCount(mid, kind) <= index) {
-      low = mid;
-    } else {
-      high = mid;
-    }
-  }
-  return {low, index - PairCount(low, kind)};
-}
 
 // identity denotes the scientific space (AO/MO, spin, occupation, basis or
 // coefficient set and ordering), never a data pointer or just its extent.

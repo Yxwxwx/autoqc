@@ -1,8 +1,9 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <chrono>
+#include <cmath>
 #include <complex>
+#include <concepts>
 #include <cstddef>
 #include <cstdlib>
 #include <filesystem>
@@ -13,11 +14,26 @@
 
 #include <gtest/gtest.h>
 
+#include "ci/dmrg.hpp"
+#include "ci/dmrg_response.hpp"
+#include "ci/integrals.hpp"
 #include "ic/dmrg_reference.hpp"
+#include "ic/integrals.hpp"
+#include "ic/reference.hpp"
+#include "ic/spaces.hpp"
 #include "icmr/l0_method_oracle.hpp"
 #include "icmr/l0_oracle.hpp"
+#include "mol/basis.hpp"
+#include "nevpt2/plan.hpp"
 #include "nevpt2/uncontracted.hpp"
+#include "utils/allocator.hpp"
 #include "utils/cast.hpp"
+#include "utils/lapack.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/parallel.hpp"
+#include "utils/resources.hpp"
+#include "utils/solver.hpp"
+#include "wick/multireference.hpp"
 
 namespace autoqc {
 
@@ -205,11 +221,7 @@ static void CheckNativeMultirootUncontracted(NEVPT2SemiInternalSolver layout) {
                                               .node_threads = 4,
                                               .node_memory_bytes = 2UZ << 30}});
   ExecutionContext context(runtime);
-  auto id = as<std::uint64_t>(
-      std::chrono::steady_clock::now().time_since_epoch().count());
-  context.Broadcast(std::span(&id, 1), 0);
-  const auto scratch = std::filesystem::path(AUTOQC_TEST_TMP_DIR) /
-                       ("nevpt2-ms-" + std::to_string(id));
+  const auto scratch = ICMRTestScratch(context, "nevpt2-ms-");
   const auto shared = scratch / "mps";
   const auto local = scratch / ("rank-" + std::to_string(context.Rank()));
   context.Validate([&] {
@@ -399,11 +411,7 @@ TEST(NEVPT2, NativeBigSiteScalarMultistate) {
                                               .node_threads = 4,
                                               .node_memory_bytes = 1UZ << 30}});
   ExecutionContext context(runtime);
-  auto id = as<std::uint64_t>(
-      std::chrono::steady_clock::now().time_since_epoch().count());
-  context.Broadcast(std::span(&id, 1), 0);
-  const auto scratch = std::filesystem::path(AUTOQC_TEST_TMP_DIR) /
-                       ("nevpt2-scalar-ms-" + std::to_string(id));
+  const auto scratch = ICMRTestScratch(context, "nevpt2-scalar-ms-");
   const auto shared = scratch / "mps";
   const auto local = scratch / std::to_string(context.Rank());
   context.Validate([&] {

@@ -13,7 +13,9 @@
 
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
+#include "utils/cast.hpp"
 #include "utils/eigensolver.hpp"
+#include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/orthogonalization.hpp"
 #include "utils/solver.hpp"
@@ -24,7 +26,7 @@ struct TrustRegionOptions {
   SolverTolerance tolerance;
   double radius_relative = 1e-10;
   std::size_t max_iterations = 128;
-  void Validate() const {
+  constexpr void Validate() const {
     tolerance.Validate();
     ArrayRequire(std::isfinite(radius_relative) && radius_relative > 0 &&
                      radius_relative < 1,
@@ -218,7 +220,7 @@ struct TrustRegionDirectionOptions {
   std::size_t max_subspace = 32, max_iterations = 128, max_matvecs = 512;
   double radius = 1;
   double hermitian_relative = 512 * std::numeric_limits<double>::epsilon();
-  void Validate(std::size_t dimension) const {
+  constexpr void Validate(std::size_t dimension) const {
     reduced.Validate();
     tolerance.Validate();
     orthogonalization.Validate();
@@ -243,10 +245,9 @@ struct TrustRegionDirectionReport {
 };
 
 template <class Space>
-auto TrustRegionWorkspace(const Space& space,
-                          const TrustRegionDirectionOptions& options = {},
-                          std::size_t limit = kMaxAllocation,
-                          bool optimal = true) {
+constexpr auto TrustRegionWorkspace(
+    const Space& space, const TrustRegionDirectionOptions& options = {},
+    std::size_t limit = kMaxAllocation, bool optimal = true) {
   static_assert(std::same_as<typename Space::Scalar, double>);
   options.Validate(space.Dimension());
   const auto m = std::min(space.Dimension(), options.max_subspace);
@@ -690,10 +691,10 @@ class AugmentedHessianSpace {
 // Borrowed prepared storage for a fixed H and changing gradient. Only pure
 // H-images survive gradient updates; cached full AH images would become stale.
 template <class Space>
-auto CoiterativeAHWorkspace(const Space& space, std::size_t capacity,
-                            std::size_t limit = kMaxAllocation,
-                            bool optimal = true,
-                            EighDriver driver = EighDriver::kQr) {
+constexpr auto CoiterativeAHWorkspace(const Space& space, std::size_t capacity,
+                                      std::size_t limit = kMaxAllocation,
+                                      bool optimal = true,
+                                      EighDriver driver = EighDriver::kQr) {
   static_assert(std::same_as<typename Space::Scalar, double>);
   ArrayRequire(capacity > 0 && capacity <= space.Dimension(),
                ArrayErrorCode::kShape);
@@ -737,7 +738,8 @@ class CoiterativeAHSubspace {
   CoiterativeAHSubspace& operator=(const CoiterativeAHSubspace&) = delete;
   // Required whenever the physical Hessian or orbital coordinate frame changes.
   void Reset() {
-    columns_ = 0;
+    columns_ = projected_columns_ = 0;
+    projection_ = {};
     coordinate_images_ = false;
   }
   std::size_t Columns() const {
@@ -790,7 +792,7 @@ class CoiterativeAHSubspace {
     if (!SolverInvoke(hessian, space_.ReadOnly(q), hq)) {
       report.status = SolverStatus::kOperatorFailure;
       report.rank = 0;
-    } else if (!std::isfinite(space_.Norm(hq))) {
+    } else if (!SolverFiniteNorm(space_, hq)) {
       report.status = SolverStatus::kNonfinite;
       report.rank = 0;
     } else {
@@ -823,7 +825,7 @@ class CoiterativeAHSubspace {
                  ArrayErrorCode::kNumeric);
     CoiterativeAHReport report;
     report.columns = columns_;
-    if (!std::isfinite(space_.Norm(gradient))) {
+    if (!SolverFiniteNorm(space_, gradient)) {
       report.status = SolverStatus::kNonfinite;
       return report;
     }
@@ -832,50 +834,47 @@ class CoiterativeAHSubspace {
     }
     const auto d = columns_ + 1,
                storage = ArrayMultiply(capacity_ + 1, capacity_ + 1);
-    auto matrix = NDArray<double, 2>(work_.Small().first(storage), {d, d});
+    // The basis is append-only until Reset. A fixed leading dimension keeps
+    // Q^T H Q in place across expansions, new gradients and radius retries.
+    const NDArray<double, 2> matrix(work_.Small().first(storage), {d, d},
+                                    {as<std::ptrdiff_t>(capacity_ + 1), 1});
     auto vectors =
         NDArray<double, 2>(work_.Small().subspan(storage, storage), {d, d});
-    FillInto(matrix, 0.);
     const auto all = work_.Vectors();
-    if constexpr (kCoordinateImages) {
-      if (coordinate_images_) {
-        const auto read = [](auto vector, std::size_t i) {
-          const auto half = vector.Size();
-          return i < half ? std::real(vector.At({i}))
-                          : std::imag(vector.At({i - half}));
-        };
-        for (auto j = 0UZ; j < columns_; ++j) {
-          matrix.At({0, j + 1}) = matrix.At({j + 1, 0}) = read(gradient, j);
-          const auto hq = space_.Column(all, capacity_ + j);
-          for (auto i = 0UZ; i < columns_; ++i) {
-            matrix.At({i + 1, j + 1}) = read(hq, i);
-          }
+    const auto project = [&](std::size_t i, auto v) {
+      if constexpr (kCoordinateImages) {
+        if (coordinate_images_) {
+          const auto half = v.Size();
+          return i < half ? std::real(v.At({i})) : std::imag(v.At({i - half}));
         }
       }
-    }
-    if (!coordinate_images_) {
-      for (std::size_t i = 0; i < columns_; ++i) {
-        const auto qi = space_.Column(all, i);
-        matrix.At({0, i + 1}) = matrix.At({i + 1, 0}) =
-            space_.Dotc(qi, gradient);
-        for (std::size_t j = 0; j < columns_; ++j) {
-          matrix.At({i + 1, j + 1}) =
-              space_.Dotc(qi, space_.Column(all, capacity_ + j));
-        }
+      return space_.Dotc(space_.Column(all, i), v);
+    };
+    for (auto i = projected_columns_; i < columns_; ++i) {
+      const auto hi = space_.Column(all, capacity_ + i);
+      const auto diagonal = project(i, hi);
+      projection_.ObservePair(diagonal, diagonal);
+      matrix.At({i + 1, i + 1}) = diagonal;
+      for (auto j = 0UZ; j < i; ++j) {
+        const auto a = project(i, space_.Column(all, capacity_ + j)),
+                   b = project(j, hi);
+        // Retain the defect of the original columns, before symmetrizing.
+        projection_.ObservePair(a, b);
+        matrix.At({i + 1, j + 1}) = matrix.At({j + 1, i + 1}) = .5 * a + .5 * b;
       }
     }
-    const auto check = CheckSolverHermitian(matrix);
+    projected_columns_ = columns_;
+    auto check = projection_;
+    matrix.At({0, 0}) = 0.;
+    for (auto i = 0UZ; i < columns_; ++i) {
+      const auto g = project(i, gradient);
+      check.ObservePair(g, g);
+      matrix.At({0, i + 1}) = matrix.At({i + 1, 0}) = g;
+    }
     if (!check.finite || check.defect > 1e-10 * check.scale) {
       report.status = check.finite ? SolverStatus::kInvalidAssumption
                                    : SolverStatus::kNonfinite;
       return report;
-    }
-    // Average only roundoff-level skew, after checking the physical assumption.
-    for (std::size_t i = 0; i < d; ++i) {
-      for (std::size_t j = 0; j < i; ++j) {
-        matrix.At({i, j}) = matrix.At({j, i}) =
-            .5 * matrix.At({i, j}) + .5 * matrix.At({j, i});
-      }
     }
     auto values = NDArray<double, 1>(work_.Real().first(d), {d});
     auto projected = work_.Small().last(capacity_).first(columns_);
@@ -1041,7 +1040,8 @@ class CoiterativeAHSubspace {
  private:
   const Space& space_;
   SolverWorkspace<Space>& work_;
-  std::size_t capacity_, columns_ = 0;
+  std::size_t capacity_, columns_ = 0, projected_columns_ = 0;
+  HermitianCheck projection_;
   EighDriver driver_;
   bool coordinate_images_ = false;
 };
@@ -1187,7 +1187,7 @@ AugmentedHessianReport AugmentedHessianDirectionInto(
   report.curvature = space.Dotc(candidate, hstep);
   report.predicted_reduction =
       -report.directional_derivative - .5 * report.curvature;
-  if (!std::isfinite(report.norm) || !std::isfinite(space.Norm(hstep)) ||
+  if (!std::isfinite(report.norm) || !SolverFiniteNorm(space, hstep) ||
       !std::isfinite(report.directional_derivative) ||
       !std::isfinite(report.curvature) ||
       !std::isfinite(report.predicted_reduction)) {
@@ -1290,8 +1290,8 @@ void AddBFGSHessianUpdateInto(const Space& space, Vector q, Difference y,
 }
 
 template <class Space>
-auto BFGSWorkspace(const Space& space, std::size_t capacity,
-                   std::size_t limit = kMaxAllocation) {
+constexpr auto BFGSWorkspace(const Space& space, std::size_t capacity,
+                             std::size_t limit = kMaxAllocation) {
   static_assert(std::same_as<typename Space::Scalar, double>,
                 "BFGS needs real geometry, including for complex storage");
   ArrayRequire(capacity > 0, ArrayErrorCode::kShape);
@@ -1388,7 +1388,7 @@ BFGSDirectionReport BFGSDirectionInto(const Space& space,
     alpha[p] = rho[p] * space.Dotc(space.Column(block, p), q);
     space.Axpy(-alpha[p], space.Column(block, capacity + p), q);
   }
-  if (!std::isfinite(space.Norm(q))) {
+  if (!SolverFiniteNorm(space, q)) {
     report.status = SolverStatus::kNonfinite;
     return report;
   }

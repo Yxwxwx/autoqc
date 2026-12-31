@@ -46,7 +46,7 @@
 #include "utils/allocator.hpp"
 #include "utils/cast.hpp"
 #include "utils/eigensolver.hpp"
-#include "utils/kramers.hpp"
+#include "utils/lapack.hpp"
 #include "utils/msg.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
@@ -79,27 +79,48 @@ TEST(HF, RkbMetricRetainsCouplingsAndAppliesTheGlobalCutoff) {
                         buf.subspan(4 * nn, nn),
                         eps,
                         occ};
-  SCFWorkspace<C> work(n, 1, budget.GetAllocator(), SCFOptions{});
+  SCFOptions options;
+  options.mixing.history = 6;
+  constexpr SCFWorkspace<C>::Plan minimum(n, 1, 6);
+  constexpr auto need = minimum.Bytes();
+  constexpr auto backing = need - sizeof(SCFWorkspace<C>);
+  static_assert(minimum.numeric.counts[2] == EighWorkspace<C>(n, false).scalar);
+  static_assert(SCFWorkspace<double, true, true>::Plan(
+                    31, 2, 6, true, 0, EighDriver::kDivideConquer)
+                    .numeric.used == 8);
+  BudgetAllocator tight(SystemAllocator(), backing);
+  EXPECT_THROW(
+      (void)SCFWorkspace<C>(n, 1, tight.GetAllocator(), options, need - 1),
+      ArrayError);
+  EXPECT_EQ(tight.Stats().allocations, 0UZ);
+  SCFWorkspace<C> minimum_work(n, 1, tight.GetAllocator(), options, need);
+  ASSERT_EQ(minimum_work.Bytes(), need);
+  EXPECT_EQ(tight.Stats().live_bytes, backing);
+  SCFWorkspace<C> work(n, 1, budget.GetAllocator(), options);
   const auto build = [&](SCFStateView<C> current, std::span<C> effective) {
     std::ranges::copy(h.Storage(), current.fock.begin());
     std::ranges::copy(current.fock, effective.begin());
   };
   const std::array filling{SCFOccupation{1}};
-  const auto check = [&](double coupling, std::size_t rank) {
+  const auto check = [&](auto& workspace, double coupling, std::size_t rank) {
     s.At({0, n / 2}) = C{0, 2 * coupling};
     s.At({n / 2, 0}) = C{0, -2 * coupling};
     const SCFProblemView<C> problem{frame, s.AsConst(), h.AsConst()};
-    const auto report = work.Run(problem, filling, state, build, false,
-                                 SCFIndependentOrbitals{}, nullptr);
+    const auto report = workspace.Run(problem, filling, state, build, false,
+                                      SCFIndependentOrbitals{}, nullptr);
     EXPECT_TRUE(report.converged);
     EXPECT_EQ(report.rank, rank);
     EXPECT_NEAR(report.energy, -1. / (1. - coupling), 1e-11);
     EXPECT_LT(report.orthogonality_error, 1e-11);
   };
-  check(0, n);
-  check(.25, n);
-  s.At({1, 1}) = 2 * SCFOptions{}.overlap_cutoff;
-  check(0, n - 1);
+  for (auto* workspace : {&work, &minimum_work}) {
+    s.At({1, 1}) = 1.;
+    check(*workspace, 0, n);
+    check(*workspace, .25, n);
+    s.At({1, 1}) = 2 * options.overlap_cutoff;
+    check(*workspace, 0, n - 1);
+  }
+  EXPECT_EQ(tight.Stats().peak_bytes, backing);
 #if defined(AUTOQC_USE_ZQUATEV)
   // S and H are two time-reversed copies of the same L/S pencil.
   constexpr auto k = n / 4;

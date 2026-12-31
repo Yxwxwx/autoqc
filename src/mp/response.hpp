@@ -11,6 +11,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "utils/allocator.hpp"
 #include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
 
@@ -216,9 +217,6 @@ void MP2VjpInto(
 
 #if defined(AUTOQC_MP_AUTODIFF_COMPILE) || \
     defined(AUTOQC_MP_SERIES_AUTODIFF_COMPILE)
-#include <algorithm>
-#include <type_traits>
-
 #if defined(AUTOQC_MP_AUTODIFF_COMPILE)
 #include "mp/kernels.hpp"
 #endif

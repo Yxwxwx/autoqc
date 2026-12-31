@@ -24,7 +24,6 @@
 #include "utils/newton.hpp"
 #include "utils/orthogonalization.hpp"
 #include "utils/solver.hpp"
-#include "utils/threading.hpp"
 
 namespace autoqc {
 
@@ -74,8 +73,9 @@ void SCFCheckHermitian(NDArray<const T, 2> matrix,
     reduction(max : scale, defect) reduction(&& : finite)
       for (auto i = 0UZ; i < n; ++i) {
         HermitianCheck row;
-        for (auto j = 0UZ; j <= i; ++j)
+        for (auto j = 0UZ; j <= i; ++j) {
           row.ObservePair(matrix.At({i, j}), matrix.At({j, i}));
+        }
         scale = std::max(scale, row.scale);
         defect = std::max(defect, row.defect);
         finite = finite && row.finite;
@@ -164,17 +164,11 @@ class SCFOrbitalChart {
   template <LapackScalar T>
   void RotateInto(NDArray<const T, 2> base, NDArray<const T, 1> coordinates,
                   NDArray<T, 2> output) const {
-    CheckCoordinates(coordinates);
-    ArrayRequire(base.shape()[1] == orbitals_ &&
-                     output.shape()[1] == orbitals_ &&
-                     base.shape()[0] == output.shape()[0],
+    CheckRotationBase(base, coordinates);
+    ArrayRequire(std::ranges::equal(base.shape(), output.shape()),
                  ArrayErrorCode::kShape);
     CheckWritable(output);
     ArrayCheckOutput(output, base, coordinates);
-    for (std::size_t i = 0; i < base.Size(); ++i) {
-      ArrayRequire(SolverFinite(base.Read(base.LinearOffset(i))),
-                   ArrayErrorCode::kNumeric);
-    }
     CopyInto(base, output);
     for (std::size_t k = 0; k < Coordinates(); ++k) {
       RotatePair(output, pairs_.Span()[k], coordinates.At({k}));
@@ -283,9 +277,12 @@ class SCFOrbitalChart {
       // share its trace and the off-diagonal inner product.
       double trace = 0;
       T coupling{};
-      for (auto i = 0UZ; i < base.shape()[0]; ++i) {
-        const auto cp = c.At({i, pair[0]}), cq = c.At({i, pair[1]});
-        const auto ap = a.At({i, pair[0]}), aq = a.At({i, pair[1]});
+      const auto n = base.shape()[0];
+      for (auto i = 0UZ; i < n; ++i) {
+        const auto cp = c.data()[pair[0] * n + i],
+                   cq = c.data()[pair[1] * n + i];
+        const auto ap = a.data()[pair[0] * n + i],
+                   aq = a.data()[pair[1] * n + i];
         trace += std::real(ArrayConjugate(ap) * cp + ArrayConjugate(aq) * cq);
         coupling += ArrayConjugate(ap) * cq - aq * ArrayConjugate(cp);
       }
@@ -293,10 +290,11 @@ class SCFOrbitalChart {
         const auto [dc, off] = PairDifferential(z, unit);
         return std::real(dc) * trace + std::real(off * coupling);
       };
-      if constexpr (std::same_as<T, double>)
+      if constexpr (std::same_as<T, double>) {
         gradient[k] = component(1.);
-      else
+      } else {
         gradient[k] = T(component(T{1, 0}), component(T{0, 1}));
+      }
       ArrayRequire(SolverFinite(gradient[k]), ArrayErrorCode::kNumeric);
       RotatePair(a, pair, -z);
     }
@@ -772,16 +770,19 @@ class SCFOrbitalChart {
   }
   template <class T>
   static void RotatePair(NDArray<T, 2> matrix, Pair pair, T z) {
-    if (z == T{}) {
+    if (z == T{} || matrix.shape()[0] == 0) {
       return;
     }
     const auto radius = std::abs(z);
     const auto c = std::cos(radius);
     const auto b = Sinc(radius) * z;
-    for (std::size_t i = 0; i < matrix.shape()[0]; ++i) {
-      const auto p = matrix.At({i, pair[0]}), q = matrix.At({i, pair[1]});
-      matrix.At({i, pair[0]}) = c * p + b * q;
-      matrix.At({i, pair[1]}) = -ArrayConjugate(b) * p + c * q;
+    auto* left = &matrix.At({0, pair[0]});
+    auto* right = &matrix.At({0, pair[1]});
+    for (auto i = 0UZ; i < matrix.shape()[0]; ++i) {
+      const auto offset = as<std::ptrdiff_t>(i) * matrix.strides()[0];
+      const auto p = left[offset], q = right[offset];
+      left[offset] = c * p + b * q;
+      right[offset] = -ArrayConjugate(b) * p + c * q;
     }
   }
   template <LapackScalar T>
@@ -1270,7 +1271,7 @@ template <class T>
 class SCFRealCoordinateSpace : public NDArraySpace<T, double> {
  public:
   using NDArraySpace<T, double>::NDArraySpace;
-  std::size_t Dimension() const {
+  constexpr std::size_t Dimension() const {
     return this->StorageElements(1);
   }
   void Project(NDArray<T, 1> vector) const {

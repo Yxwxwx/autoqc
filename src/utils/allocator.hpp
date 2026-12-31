@@ -34,6 +34,9 @@
 namespace autoqc {
 
 inline constexpr std::size_t kDefaultAlignment = 64;
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+inline constexpr std::size_t kHugePageBytes = 2UZ << 20;
+#endif
 inline constexpr std::size_t kMaxAllocation =
     as<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max());
 // Shared checked bounds and fixed diagnostics for arrays and execution
@@ -166,6 +169,8 @@ inline MemoryResult<std::size_t> CheckedBytes(
   }
   return MemoryResult<std::size_t>{count * element_size};
 }
+enum class BufferInitialization : std::uint8_t { kValue, kDefault, kOverwrite };
+
 // Typed allocation value-initializes numerical/POD elements. Owning containers
 // and custom constructors that might allocate are deliberately excluded.
 template <class T>
@@ -193,9 +198,15 @@ class Allocator {
     void* (*remap)(void*, void*, std::size_t, std::size_t,
                    std::size_t) noexcept;
     void (*free)(void*, void*, std::size_t, std::size_t) noexcept;
+    std::size_t (*available)(const void*) = nullptr;
   };
   constexpr Allocator(void* context, const VTable& vtable) noexcept
       : context_(context), vtable_(&vtable) {}
+  // Upper bound for planning only. Unknown physical capacity, padding and
+  // concurrent allocations can still cause an admitted request to fail.
+  [[nodiscard]] std::size_t AvailableBytes() const {
+    return vtable_->available ? vtable_->available(context_) : kMaxAllocation;
+  }
   [[nodiscard]] MemoryResult<std::span<std::byte>> AllocBytes(
       std::size_t bytes, std::size_t alignment = kDefaultAlignment,
       std::source_location location =
@@ -301,7 +312,8 @@ class Allocator {
       std::size_t count, std::size_t alignment = kDefaultAlignment,
       std::source_location location =
           std::source_location::current()) const noexcept {
-    return AllocInitialized<T, false>(count, alignment, location);
+    return AllocInitialized<T, BufferInitialization::kValue>(count, alignment,
+                                                             location);
   }
   // Starts object lifetimes. Trivial elements remain indeterminate until
   // written; complex and other nontrivial default constructors stay safe.
@@ -310,7 +322,8 @@ class Allocator {
       std::size_t count, std::size_t alignment = kDefaultAlignment,
       std::source_location location =
           std::source_location::current()) const noexcept {
-    return AllocInitialized<T, true>(count, alignment, location);
+    return AllocInitialized<T, BufferInitialization::kDefault>(count, alignment,
+                                                               location);
   }
   template <AllocatorElement T>
   void Free(std::span<T> memory,
@@ -367,7 +380,7 @@ class Allocator {
   template <AllocatorElement>
   friend class Buffer;
 
-  template <AllocatorElement T, bool overwrite>
+  template <AllocatorElement T, BufferInitialization init>
   [[nodiscard]] MemoryResult<std::span<T>> AllocInitialized(
       std::size_t count, std::size_t alignment = kDefaultAlignment,
       std::source_location location = std::source_location::current(),
@@ -390,7 +403,26 @@ class Allocator {
       return Result{std::span<T>{}};
     }
     auto* pointer = reinterpret_cast<T*>(raw.Value().data());
-    if constexpr (overwrite && std::is_trivially_default_constructible_v<T>) {
+    if constexpr (init == BufferInitialization::kOverwrite) {
+      static_assert(std::is_trivially_copy_constructible_v<T>);
+#if defined(_OPENMP) && defined(__linux__) && defined(MADV_HUGEPAGE)
+      // Fault in the large pages before a parallel, strided producer. A
+      // single store per page avoids streaming the whole output twice.
+      if (workers > 1 && bytes.Value() >= (64UZ << 20) && !omp_get_level()) {
+        const auto size = bytes.Value();
+        auto* base = raw.Value().data();
+#pragma omp parallel for schedule(static) num_threads(workers)
+        for (auto i = 0UZ; i < size; i += kHugePageBytes) {
+          base[i] = std::byte{};
+        }
+      }
+#endif
+      // The non-allocating placement overload starts implicit-lifetime
+      // objects in this slice even when the allocator reuses an arena.
+      pointer =
+          static_cast<T*>(::operator new(bytes.Value(), raw.Value().data()));
+    } else if constexpr (init == BufferInitialization::kDefault &&
+                         std::is_trivially_default_constructible_v<T>) {
       std::uninitialized_default_construct_n(pointer, count);
 #ifdef _OPENMP
     } else if (workers > 1 && bytes.Value() >= (1UZ << 20) &&
@@ -425,11 +457,11 @@ inline Allocator SystemAllocator() noexcept {
             std::nothrow);
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
         // Hint only on whole 2 MiB ranges owned by this allocation.
-        constexpr std::size_t kPage = 2UZ << 20;
         void* interior = base;
         if (base && bytes >= (64UZ << 20) &&
-            std::align(kPage, kPage, interior, bytes)) {
-          (void)::madvise(interior, bytes - bytes % kPage, MADV_HUGEPAGE);
+            std::align(kHugePageBytes, kHugePageBytes, interior, bytes)) {
+          (void)::madvise(interior, bytes - bytes % kHugePageBytes,
+                          MADV_HUGEPAGE);
         }
 #endif
         return base;
@@ -521,7 +553,8 @@ class BudgetAllocator {
   }
   std::size_t AvailableBytes() const {
     const std::lock_guard guard(mutex_);
-    return limit_ - reserved_bytes_ - stats_.live_bytes;
+    return std::min(limit_ - reserved_bytes_ - stats_.live_bytes,
+                    child_.AvailableBytes());
   }
   MemoryResult<Reservation> ReserveBytes(
       std::size_t bytes,
@@ -611,7 +644,11 @@ class BudgetAllocator {
     self.stats_.live_bytes -= bytes;
     --self.stats_.live_allocations;
   }
-  static constexpr Allocator::VTable kVTable{Alloc, Resize, Remap, Free};
+  static std::size_t Available(const void* context) {
+    return static_cast<const BudgetAllocator*>(context)->AvailableBytes();
+  }
+  static constexpr Allocator::VTable kVTable{Alloc, Resize, Remap, Free,
+                                             Available};
   Allocator child_;
   std::size_t limit_;
   std::size_t reserved_bytes_ = 0;
@@ -720,7 +757,12 @@ class FixedBufferAllocator {
       self.used_ -= bytes;
     }
   }
-  static constexpr Allocator::VTable kVTable{Alloc, Resize, Remap, Free};
+  static std::size_t Available(const void* context) {
+    const auto& self = *static_cast<const FixedBufferAllocator*>(context);
+    return self.Capacity() - self.Used();
+  }
+  static constexpr Allocator::VTable kVTable{Alloc, Resize, Remap, Free,
+                                             Available};
   std::span<std::byte> storage_;
   std::size_t used_ = 0;
   // Never reused, including across Reset; stale/copied tokens cannot rewind.
@@ -914,12 +956,14 @@ class Buffer {
     return MemoryResult<Buffer>{Buffer(allocator, result.Value(), alignment)};
   }
   // Only first touch is parallel. The allocator is called once on the caller.
+  // kOverwrite leaves numerical initialization to the producer.
+  template <BufferInitialization init = BufferInitialization::kValue>
   [[nodiscard]] static MemoryResult<Buffer> CreateParallel(
       Allocator allocator, std::size_t count, int workers,
       std::source_location location =
           std::source_location::current()) noexcept {
-    auto result = allocator.AllocInitialized<T, false>(count, kDefaultAlignment,
-                                                       location, workers);
+    auto result = allocator.AllocInitialized<T, init>(count, kDefaultAlignment,
+                                                      location, workers);
     if (!result) {
       return MemoryResult<Buffer>{result.Error()};
     }

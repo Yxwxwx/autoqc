@@ -7,13 +7,15 @@
 #include <cstdint>
 #include <span>
 #include <type_traits>
-#include <utility>
 
 #include "ci/integrals.hpp"
 #include "ci/rdm.hpp"
 #include "ci/space.hpp"
+#include "utils/allocator.hpp"
 #include "utils/cast.hpp"
+#include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
+#include "utils/solver.hpp"
 
 namespace autoqc {
 
@@ -87,7 +89,7 @@ T CIDeterminantDiagonal(const H<T>& h,
 template <LapackScalar T, class H = CIHamiltonianView<T>>
 class CIDeterminantOperator {
  public:
-  static std::size_t Bytes(std::size_t modes, std::size_t electrons) {
+  static constexpr std::size_t Bytes(std::size_t modes, std::size_t electrons) {
     return ArraySizeAdd(CIDeterminantSpace::TableBytes(modes, electrons),
                         ArrayMultiply(CIDeterminantSpace::Words(modes),
                                       sizeof(CIDeterminantSpace::Word)));

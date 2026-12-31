@@ -1,20 +1,75 @@
 # Exact full configuration interaction
 
-The local SDK entry is `Method<CIHamiltonianView<T>, SpinOrbitalFCI,
-NoSymmetry>::Bind(input, backend)`, which returns an
-`FCISolver<CIHamiltonianView<T>, SpinOrbitalFCI, NoSymmetry>`.
-Supported scalar types are `double` and `std::complex<double>`.
-The active space contains every determinant at the specified total electron
-number. For spatial integral input, mode `2*i + spin` denotes the indicated
-spin of spatial orbital `i`. Both spin occupations participate in the total-N
-space. [H₂ SDK input](../examples/07_casci_symmetry.cpp)
+Use `CISolver(h, backend, spin)` with an active Hamiltonian and a
+`CILocalBackend`. The solver borrows the integral views and molecule.
+Keep them alive through the last use of a prepared operator. The compact
+entry uses the existing `Method` bindings and Davidson solver.
+
+## Exact solver selection
+
+Use `solver.Prepare(...)` to select an action for the requested basis. Inspect
+`op.Action()` to see the choice. The action changes how σ = H C is evaluated.
+The sector, row order, phases, density conventions and Davidson machinery
+are shared with the existing exact solvers.
+
+| Binding | Default action |
+| --- | --- |
+| `SpinOrbitalFCI` at fixed total N | BinSim |
+| `SpatialFCI` at fixed Nα and Nβ | BinSim, with a real common-orbital fast path |
+| `SpinorFCI`, including double groups and Kramers sectors | BinSim |
+| `SpinCSFFCI` at fixed total spin | CSF Graph |
+
+For a common spatial Hamiltonian use `FixedSz{}` for a determinant sector or
+`FixedTotalSpin{}` for spin-adapted CSFs. Use `NoSymmetry{}` on a C1 spinor
+Hamiltonian. A full `SymmetrySpec<Group, Spin, Antiunitary>{}` carries the
+point group and time reversal treatment. For example, the following two
+operator choices use the same fixed projection and orbital ordering.
+
+```cpp
+const auto sz = CISolver(h_spatial, backend, FixedSz{});
+const CISpatialSectorSelection sector{n_alpha};
+auto op = sz.Prepare(sector);  // BinSim
+// To use STP instead, construct op with sz.PrepareSTP(sector).
+```
+
+`FixedSz` fixes Nα and Nβ without constraining S². For a fixed total spin,
+pass `CISpinCSFSelection{twice_spin}` to the corresponding solver. Its
+`PrepareSTP` uses the hybrid CSF expansion and determinant STP action.
+The lower-level `Method<CIHamiltonianView<T>, SpinOrbitalFCI>::Bind` also
+supports the full total-N basis. On spatial input this includes all spin
+occupations with interleaved modes `2*i + spin`.
+
+STP and [DMRG](casci.md) require explicit selection. Adding MPI ranks,
+changing the orbital count or reducing the budget never selects another
+solver. BinSim can shrink its vector batch to fit. A distributed BinSim
+action charges the replicated working panels to each rank, including the
+underlying subgroup basis for coupled representations. If the minimum
+workspace cannot fit, preparation reports a workspace error. Use
+`PrepareSTP` for a distributed exact solve with removal panels.
+
+```cpp
+const auto solver = CISolver(h_ci, backend, NoSymmetry{});
+const auto m = h_ci.Modes();
+const std::array widths{m / 2, m - m / 2};  // m >= 2
+auto op = solver.Prepare(widths, {.roots = 3}, &ctx);
+WithCISTPEigenstates(op, backend, ctx, options,
+                     [](auto&, auto, auto energies, auto) {
+                       msg::println("Ground state {:.12f} Eh", energies[0]);
+                     });
+```
+
+The existing `WithCISTPEigenstates` callback works with all three actions.
+The low-level `CISTPOperator` constructor retains its original STP default.
+The solver's named preparation methods set the action for the caller.
+
+## Spinor inputs
 
 The local C1 spinor entry uses `SpinorFCI` and complex scalar storage.
 `CIX2CCorrInput` reuses the molecular-projector X2C preparation and its RKB
 lift. It validates the active and inactive coefficient metric, and records the
 projection and frozen columns. The provider returns an inactive-vacuum
 Hamiltonian with the core energy and core contribution to the one-body term
-already included. [X2C SDK input](../examples/08_casci_relativistic.cpp)
+already included.
 
 For native two-component Coulomb input, use
 `CINativeSpinorInput(problem, reference, inactive, active, local_context)`
@@ -26,9 +81,10 @@ scales both the active ERIs and the inactive-density contribution. For
 `CIX2CCorrInput` is the separate molecular-projector Hamiltonian with
 electron–electron picture change. Select retained SCF columns, and assign
 every occupied column to the active or inactive list. Each inactive column
-has unit occupation. The native example runs with `--native-spinor` and
-checks the 15-state water spectrum against independent PySCF spinor X2C1e
-at Coulomb coefficient 0.8. [Native 2C SDK input](../examples/08_casci_relativistic.cpp)
+has unit occupation. The [relativistic example](../examples/08_casci_relativistic.cpp)
+uses `WithFCISolver<SymmetrySpec<D2hStar>>` to prepare the H₂ X2C1e
+sector. In this callback `Prepare` selects BinSim and `PrepareSTP` selects
+STP on the same double-group rows.
 
 For native four-component input, bind the Dirac electronic Hamiltonian to
 a DHF reference and pass its converged SCF result to
@@ -46,11 +102,8 @@ X2C solver binding. The adapter owns the dense, raw chemists' integrals
 and uses the reference `Hcore()` and the bound Dirac model's Coulomb,
 magnetic and classical terms. Frozen-core normal ordering is performed
 once. References with energy-only corrections are rejected. Preparation
-uses a caller-supplied local context. The small MPI example prepares the
-dense input on each rank and uses owner-distributed STP for σ, Davidson
-and RDMs. It checks the full 15-state water spectrum against an independent
-PySCF Dirac–Coulomb–Breit calculation with the same active and frozen spaces.
-[4C SDK input](../examples/08_casci_relativistic.cpp)
+uses a caller-supplied local context. The 4C part of the same example uses
+`WithFCISolver` on four positive-energy spinors in C1.
 
 The direct native 2C, 4C and X2C molecular-projector adapters accumulate
 chemists' integrals into their owned row-major output using bounded shell
@@ -65,10 +118,7 @@ spinor order. The direct transform forms
 the exchange difference in each shell block. The returned view provides
 `pair_integrals`, and the solver applies time-reversal checks with the
 two-creation/two-annihilation phase. Orbital and frozen-core validation
-apply to both storage choices. The native 2C, 4C and X2C SDK inputs compare
-canonical pairs with the raw transform. The X2C input uses the molecular
-projector on each rank, then solves and evaluates densities with the
-owner-distributed STP operator.
+apply to both storage choices.
 
 With HDF5 enabled, native 2C, molecular-projector X2C and RKB 4C inputs can
 write bounded canonical row blocks to `CIPairScratch<T>`. Register a temporary file in a rank-local
@@ -77,7 +127,7 @@ row capacity, then pass `storage.Target()` after `kCanonicalPairs` when
 constructing `CINativeSpinorInput` or `CIDiracInput`. For `CIX2CCorrInput`,
 pass it after the local execution context pointer. Release the operator,
 input, and storage owner in that order before finishing the session. Use
-`PrepareSTP` and the existing Davidson entry points with the returned view.
+`Prepare` or `PrepareSTP` and the existing Davidson entry points with the returned view.
 Set `AUTOQC_FCI_PAIR_STORAGE=1` in the Dirac or X2C SDK example to exercise
 this workflow.
 
@@ -89,8 +139,9 @@ its symmetry partner. The checks copy one row into temporary operator
 workspace because the partner read may invalidate the first view. The
 workspace is released after validation. With a budget too tight for that
 row, preparation validates the same entries through scalar access.
-STP packs the active symmetry channels of those rows into its existing
-GEMM panel. Read failures propagate through the existing collective stages.
+BinSim consumes each borrowed row before the next read and retains its
+selected coefficients. STP can instead stream rows into a GEMM panel.
+Read failures propagate through the existing collective stages.
 In the general direct transform, each output row block traverses the
 shells and the scratch file stores `C(K,2)²` coefficients per rank. Native
 double-group bindings can partition both the AO shell work and the output by
@@ -119,9 +170,11 @@ pair matrix. Spatial input is lifted
 during access with matching spin deltas. Input views and their allocator
 owners must outlive the solver and its prepared operator.
 
-`solver.Plan(options).Bytes()` gives the peak new controlled allocation for
-the determinant table and scratch, diagonal, local eigensolver workspace,
-copied column mapping, energies, root reports, and coefficients.
+`solver.Plan(options).Bytes()` gives a conservative bound for local
+`Solve`. It prepares and releases a temporary BinSim operator and adds its
+peak to the diagonal, Davidson workspace and retained results. Calling
+`Plan` before `Solve` is optional. The static `CIWorkspacePlan::Prepare`
+estimate describes the Slater–Condon table and common solver storage.
 The Mole owner accounts for its already-live allocations. Set
 `CILocalBackend::memory_limit` to the available increment after reserving any
 borrowed or external capacity outside the Mole budget. The owning CI result
@@ -138,12 +191,12 @@ Hamiltonian. The active count plus the closed spinor count must equal it.
 The process-wide `AUTOQC_MEMORY` ceiling defaults to 256 MiB and also
 bounds Mole allocations. Set it before constructing the first Runtime
 or Mole for a large CI calculation. Allow for the live SCF result and
-integrals, STP links, and the Davidson workspace together.
+integrals, CI factors and the Davidson workspace together.
 
 ## Operator and result
 
 ```cpp
-auto op = solver.PrepareOperator();
+auto op = solver.Prepare();
 op.ApplyBlock(x.AsConst(), y);
 op.DiagonalInto(diagonal);
 const auto result = solver.Solve(initial.AsConst(), options);
@@ -152,10 +205,11 @@ op.RDM2Into(result.State(0), result.State(1), transition);
 ```
 
 The Into operations overwrite their outputs and reject aliasing. A prepared
-operator uses one reusable occupation buffer. Concurrent callers require
-separate operators. The local σ uses Slater–Condon connections and traverses
-each connection once per input block. The eigensolver is the shared
-Hermitian block Davidson implementation with a diagonal preconditioner.
+operator reuses its scratch. Concurrent callers require separate operators.
+`Prepare()` and `Solve(initial, options)` both use the full colex basis.
+`PrepareOperator()` retains the explicit Slater–Condon reference in that
+basis. The eigensolver is the shared Hermitian block Davidson implementation
+with a diagonal preconditioner.
 Set `options.restart_cluster_gap` to an absolute Ritz gap in hartree to keep
 restart clusters whole. `kRestartCapacity` and `restart_required_keep` report
 when a cluster containing a requested root exceeds the planned capacity.
@@ -171,6 +225,24 @@ For a normalized state the traces are `N` and `N(N-1)`.
 A transition density uses the ordered bra and ket supplied by the caller.
 
 ## Distributed Davidson workspace
+
+For the lowest roots, the distributed BinSim and STP operators apply a
+positive floor of at least 0.01 Eh to Davidson denominators. With mixed
+starting vectors a signed correction can be nearly parallel to the seed
+and converge to an excited state while missing a lower one. The floor only
+affects search directions. Energies and residuals use the original Hamiltonian.
+
+CSF Graph keeps its signed preconditioner. The automatic cold start embeds
+the lowest diagonal CSFs and seeds the remaining entries with a small,
+deterministic component indexed by global CSF address and root. A single
+diagonal CSF can lie entirely in a higher invariant subspace, for example
+in a C₁ calculation on C₂. The additional component stays within the chosen
+spin and spatial symmetry sector. Explicit `SolveWithCSFGuessInto` calls
+still default to the pure projected guess. User-provided seeds are unchanged.
+Insufficient memory during CSF Graph or BinSim preparation reports
+`ArrayErrorCode::kWorkspace` both locally and across ranks. WMK can then
+release optional data before retrying. Explicit STP keeps its existing
+allocator error behavior.
 
 `GlobalArraySpace<T>` uses a balanced contiguous basis interval on each rank.
 A bank stores one GA tile per nonempty interval, with the vectors physically
@@ -205,6 +277,53 @@ caller's BLAS scope. Bind ranks and workers to disjoint physical cores
 and keep the per-rank thread count within the scheduler allocation and
 `context.ThreadLimit()` when a node thread budget is configured.
 
+## Spinor BinSim
+
+Split the ordered spinors into consecutive strings A and B at ⌊K/2⌋.
+For FixedSz the cut separates the α and β orbitals. A block of the
+coefficient matrix has left population k and charge g. Its right population
+is N−k and its right charge is the active target times the dual of g. Only
+compatible blocks exist. C1 partition widths define the public address
+order independently of this internal cut.
+
+Each canonical monomial uses its directed one-body coefficient or
+`<pq||rs>` once. Let c and a count creators and annihilators on A. Acting
+on an initial k-electron A string gives the cross-string sign
+`(-1)^((c+a)*(k+a))`. The target population is k+c−a. Transfers of one
+and two electrons in both directions are essential for general spinors.
+Within each string the links include the occupation parity. Complex
+integrals keep both directions, without assuming independent real pair
+reversals. The scalar shift contributes once.
+
+For each transfer charge, gather incoming edges of one string. When
+several spectators give the same source, sum their signed weights in
+worker scratch and pack that source once. Multiply a bounded window by
+the weight matrix and scatter through the other string's links.
+Large blocks use `Wᵀ X`. If the complete three-column sector fits within
+256 lanes, keep the original channel order and use `Xᵀ W` without sorting.
+Both layouts use an ordinary transpose. For complex products with each
+dimension at most 32 and at most 256 multiply-adds, the native kernel
+avoids general BLAS packing and dispatch overhead.
+A projected basis applies the ket map U on input and U† on output. Pure
+single-string terms can share a dense matrix when it fits in the space of
+their sparse edges and there is more than one spectator. There is no
+joint edge list or complete Hamiltonian in the product kernel.
+
+For unprojected spin-orbital strings that fit in a single 64-bit word,
+preparation saves `h_pp` and `<pq||pq>` in a small triangle. Workers then
+sum the occupied entries in Slater–Condon order for their local diagonal.
+Longer strings keep general addressing. Projected diagonals retain the
+cross terms between symmetry partners.
+
+Each worker owns disjoint output rows along the current axis. With MPI,
+the public vectors stay owner-local. Ranks combine the selected product
+input, compute disjoint contributions, then sum the image before projecting
+back. The scratch planner reduces the root batch and panel width to fit.
+`Bytes()` and `PeakBytes()` include controlled operator storage. This is
+separate from user vectors, solver banks and vendor workspace. Reprepare
+when any general spinor input changes. The refresh interface below applies
+to the real common-orbital specialization.
+
 ## STP contraction and distributed C1 solve
 
 `solver.PrepareSTP(widths, options)` prepares the local block operator.
@@ -238,6 +357,12 @@ matrix and links still supply the diagonal and 1-RDM. C1 uses this path for
 resident integrals when every rank can cache the effective matrix. Abelian
 sectors prepare same-charge effective blocks and can read their input from
 pair-row storage. Tight budgets use the separate one- and two-body panels.
+
+For a C1 string product with two partitions of at most eight modes each,
+a compile-time table ranks each occupied byte within its population. A
+local majority uses the complementary byte. The first partition's count of the global minority
+species fixes the category, so the address needs no binary search. Wider or
+more numerous partitions use the general colex ranking with the same order.
 
 An unlabelled complex spinor sector on a single rank can process independent
 spectator pages with OpenMP when the effective pair matrix and links are
@@ -409,7 +534,6 @@ The returned options record the original numerical settings. The caller
 chooses the execution policy for the new run. Use the loaded bank as the
 initial block to `SolveInto` to measure fresh residuals. A failed load
 leaves the coefficient contents unspecified if it has begun reading them.
-[H₂ SDK input](../examples/07_casci_symmetry.cpp)
 
 Local and one-rank Davidson use the same CGS2 projection kernels.
 The real projection uses the local Gram kernel, and the complex projection
@@ -554,6 +678,14 @@ count and whether the retry disabled filtering.
 
 ### State and transition densities
 
+For spin-free determinant RDMs, use
+`CISpinFreeRDMPlan::Prepare<T>(n, alpha, beta, rank, transition, packed, owner)`
+from `ci/rdm_layout.hpp` to query the same layout at compile time or at run time.
+`peak_bytes` covers construction and use of the removal links, the packed column
+map and the phase-reused workspace. Equal spin populations share a link table.
+Count the borrowed CI coefficients and caller's RDM output separately. The
+`owner` flag distinguishes the rank responsible for the final density.
+
 `CISTPOperator::RawRDMInto<k>(bra, ket, output)` writes the active
 spin-orbital 1–4 RDM in the raw SGF order used by socutils MRPT.
 Axes are the creators followed by the annihilators in operator order.
@@ -625,7 +757,7 @@ Bind `Method<CIHamiltonianView<T>, SpinOrbitalFCI, SymmetrySpec<Group>>`
 with an ordinary `PointGroupTable`. For the X2C spinor binding, use
 `SpinorFCI` with a one-dimensional `DoublePointGroupTable`, such as
 `DoublePointGroupTable<PointGroup::kC2>`. Call
-`solver.PrepareSTP(widths, CISTPSectorSelection{labels, total_irrep, frozen_labels},
+`solver.Prepare(widths, CISTPSectorSelection{labels, total_irrep, frozen_labels},
 options, context)`. Each label describes a mode in the supplied orbital frame,
 with both spin modes labeled for interleaved spatial input. Frozen labels follow
 the order of `input.identity.frozen_columns`. The active irrep is the total irrep
@@ -648,11 +780,9 @@ with irrep \(\Gamma_\mathrm{active}\,\lambda^*\). The same signed links
 serve all requested roots. MPI gathers bounded panels of compatible channels
 and scatters into the owned rows of the target sector.
 
-The H₂ example derives inversion parity from the AO coefficients, checks the
-forbidden transformed integrals against roundoff, and compares the combined
-even and odd spectra with the PySCF reference. The X2C example checks the
-complex action with frozen spinors through the C1 double-group binding.
-[H₂ SDK input](../examples/07_casci_symmetry.cpp)
+The N₂ example derives the frozen and active labels from symmetry-adapted
+RHF orbitals and compares the D2h Ag and full C1 ground energies.
+[N₂ SDK input](../examples/07_casci_symmetry.cpp)
 [X2C SDK input](../examples/08_casci_relativistic.cpp)
 
 ## Spatial α/β determinants
@@ -660,7 +790,7 @@ complex action with frozen spinors through the C1 double-group binding.
 Bind `Method<CISpatialHamiltonianView<T>, SpatialFCI,
 SymmetrySpec<Group, FixedSz>>` for a spin-conserving Hamiltonian. Use
 `PointGroupTable<PointGroup::kC1>` for an explicit spin sector without
-point-group reduction. `solver.PrepareSTP({n_alpha}, options, context)`
+point-group reduction. `solver.Prepare({n_alpha}, options, context)`
 selects the active α count in C1. The active β count is
 `input.electrons - n_alpha`. With a point group, supply the symmetry
 selection as the second member of `CISpatialSectorSelection`. The existing
@@ -678,19 +808,125 @@ all α modes followed by all β modes. If present, frozen labels use the same
 spin-block order.
 
 The coefficient address is the α-irrep block followed by the product of
-the two compact colex string addresses, with β varying fastest. One-body
-panels separate the two spins. Two-body panels use αα, αβ and ββ removal
+the two compact colex string addresses, with β varying fastest. In STP,
+one-body panels separate the two spins. Two-body panels use αα, αβ and ββ removal
 channels, with exchange only in the same-spin blocks. Each panel selects
 the compatible spectator spin counts and irrep. The prepared operator
 uses the same local `ApplyBlock` and distributed `SolveInto` entry points
-as the determinant STP path. [H₂ SDK input](../examples/07_casci_symmetry.cpp)
+as the determinant STP path.
+
+### Refreshable real spatial BinSim
+
+`solver.Prepare(sector)` selects the general FixedSz interface. For shared
+real spatial orbitals, `PrepareBinSim(sector)` exposes the local refreshable
+specialization with the same coefficient order. For C1 use `{n_alpha}`. For
+a point group repeat both the active and the frozen labels in spin-block
+order. The total irrep includes the frozen orbitals. A fixed spin projection
+can contain several total spins.
+
+The [single-file N₂ example](../examples/07_casci_symmetry.cpp) builds
+STO-3G CAS(6e,6o) with four doubly occupied inactive orbitals. The C1
+FixedSz space has 400 rows, the D2h Ag sector has 56 and an interleaved
+total-N calculation would have 924. Inside `CASCI::WithHamiltonian` the
+local solve is
+
+```cpp
+const auto hs = CISpatialHamiltonianView<double>::Restricted(h_ci);
+const auto solver = Method<decltype(hs), SpatialFCI,
+                           SymmetrySpec<D2h, FixedSz>>::Bind(hs, backend);
+const CISpatialSectorSelection sector{3, {spin_active, kAg, spin_frozen}};
+auto op = solver.PrepareBinSim(sector, {.threads = 4});
+EigenSolverOptions options{};
+options.nroots = options.block_size = 3;
+options.max_subspace = 64;
+options.tolerance = {.absolute = 1e-11, .relative = 0};
+const auto result = solver.Solve(op, options);
+ArrayRequire(result.report.converged_roots == options.nroots,
+             ArrayErrorCode::kNumeric);
+const auto energy = result.Values()[0];
+const auto state = result.State(0);
+```
+
+`Solve` uses local Davidson with the cached diagonal and deterministic
+perturbed lowest-diagonal starts. Supply a full initial block as the third
+argument to reuse trial vectors. The result owns its columns and orbital
+identifiers. Check the report before using a root. The example solves for
+one and three roots and evaluates each residual. `CIBinSimOptions::threads`
+sets the operator's worker cap. `options.execution.max_threads` separately
+controls the solver's vector operations. Run the installed SDK
+example with `autoqc run examples/07_casci_symmetry.cpp` in a libcint-enabled
+build. This specialization only needs the real active-space input.
+
+- Use FP64, one common real spatial frame, a spin-free one-body term and
+  eightfold-symmetric Coulomb integrals in chemists' order. Preparation
+  requires matching orbital and frozen identities and shared integral views,
+  as produced by `Restricted`. It checks the individual pair swaps as well
+  as pair exchange, and requires structural zeros between forbidden charges.
+  Supported groups have real one-dimensional Abelian irreps. Independent
+  spin frames, complex or spinor integrals and CSFs cannot use this action.
+- `op.Dimension()` is the full selected sector size D. `op(x, y)` handles a
+  single vector. `op.ApplyBlock(x, y)` overwrites disjoint local
+  `[D,nvec]` arrays, including strided views, and accepts zero columns.
+  `op.DiagonalInto(d)` writes D values. Each worker owns a disjoint range of
+  output α rows. MPI builds support these local calls on complete inputs.
+  Distributed STP remains available for owner-local vector fragments.
+- Preparation borrows the source only while reading it. The operator retains
+  the molecular resource owner, copies the selection and stores numerical
+  factors. The columns in `op.Identity()` and the span returned by
+  `op.Diagonal()` borrow operator storage. Copy the diagonal with
+  `DiagonalInto` to retain it across updates.
+  Call `op.Refresh(next_hs, sector)` after updating data versions.
+  The one-argument form keeps the same labels. The frame, columns, occupations
+  and symmetry must match. All allowed edges survive zero coefficients.
+  Use a new operator for structural changes. Calls on the same operator
+  require exclusive access to its scratch and weights.
+- `CIBinSimOptions` defaults to one worker, a window of 256 β source strings
+  and up to three columns per panel. Wider blocks are processed in batches.
+  `Threads()` reports the admitted team cap. `Bytes()` includes
+  `WorkspaceBytes()` for all workers. `PeakBytes()` also accounts for
+  temporary addressing tables. Before enumerating any transitions, the
+  planner checks that the selected diagonal can fit. An empty sector needs
+  no edges or panels. The planner shrinks panels to fit the local budget
+  and rejects a budget below the minimum. Davidson additionally admits
+  the retained result, optional starts and its solver workspace. Caller
+  inputs and BLAS/OpenMP internal allocations have separate lifetimes.
+  The byte queries count dynamic buffer payloads. Each spin irrep must fit
+  a 32-bit string count. Preparation limits the sum of squared channel
+  counts to 2³¹−1, leaving one bit in each 32-bit key for the fermion sign.
+
+The implementation uses the shared spin-string factorization described by
+[Li et al.](https://arxiv.org/abs/2612.32130) and the separation of topology
+and numerical updates in the
+[BinSim DGEMM reference](https://github.com/halili138/BinSim/tree/eb2f848cbb013abd7be605669e9b4cb7b4f90507/dgemm).
+It computes real factors analytically in AutoQC. No external solver, Pauli
+expansion or numerical SVD is needed.
+
+The diagonal includes the supplied core once, occupied one-body terms,
+same-spin \(J-K\) pairs and opposite-spin \(J\). A single hop uses its
+fermion sign, the one-body and same-spin \(J-K\) weight and the other
+string's Coulomb field. The two-occupied to two-vacant substitution
+\(r<s\to p<q\) uses \((pr|qs)-(ps|qr)\) with the sign of
+\(a_p^\dagger a_q^\dagger a_s a_r\). Sparse rows use single-spin links.
+Dense enough rows use bounded slabs of those weights for GEMM.
+
+For distinct orbitals \(u=(p,q),p<q\), let
+\(T^u=a_p^\dagger a_q+a_q^\dagger a_p\).
+For compatible transfer irreps the mixed action is
+\(\sum_{u,v}(pq|rs)T^u_\alpha C(T^v_\beta)^\mathsf{T}\), including
+\(u=v\) with unit multiplicity. For a fixed output α string, a signed
+weight gather and a GEMM contract the allowed α hops against a window
+of source β strings and roots. The signed β hops consume that panel
+immediately. The two axes share tables for equal occupations. The
+`SingleEdges()` and `DoubleEdges()` counts are stored directed single-spin
+links, independent of the number of roots. No joint edge list, C1
+expansion of a selected sector, or full Hamiltonian is materialized.
 
 ## Fixed-total-spin CSFs
 
 Bind `Method<CIHamiltonianView<T>, SpinCSFFCI,
 SymmetrySpec<Group, FixedTotalSpin>>` with a spin-free, interleaved
 spatial Hamiltonian in a common orbital frame. Call
-`solver.PrepareSTP(CISpinCSFSelection{twice_spin, symmetry}, options, context)`.
+`solver.Prepare(CISpinCSFSelection{twice_spin, symmetry}, options, context)`.
 The spin label is `2S` and the operator uses the highest-weight component
 `M_S = S`. The input electron count is for the active space. A frozen
 spatial orbital is doubly occupied and contributes the square of its irrep
@@ -776,15 +1012,21 @@ of that panel, applies the existing spatial integral contraction, and
 projects back by the adjoint spin transform. MPI owns CSF coefficients
 and reduces only the bounded removal panel.
 
-Select `CISTPOptions{.cached_link_bytes = budget,
-.csf_sigma = CISpinCSFSigma::kGraph}` for the native graph σ. It groups
+For fixed total spin, `solver.Prepare(sector)` and the ordinary graph
+CASSCF solve give signed links up to half the remaining operator budget.
+The smallest allowance across ranks sets the limit. To choose a fixed
+cap, pass `CISTPOptions{.cached_link_bytes = bytes}`. An explicit
+`CISTPOptions{}` or zero cap keeps the on-demand generator. Use
+`kMaxAllocation` for automatic sizing when setting other options.
+`PrepareSTP` retains its own defaults.
+
+The native graph groups
 `E_pq` by excitation irrep and visits the corresponding full intermediate
 DRT at the same electron number and total spin. For each intermediate
 page it gathers a block of roots through native links, contracts the
 integrals with GEMM, and scatters through the same links with the adjoint
-orientation. If the corrected integral matrix of a symmetry block fits in
-packing scratch, its tiles are packed once and reused across pages during
-the current σ or projected-matrix call. The optional larger scratch is
+orientation. A corrected integral matrix that fits in packing scratch
+can be reused across pages of a symmetry block. The optional larger scratch is
 bounded by one intermediate panel and the remaining operator budget. The
 GEMM row tile still follows `pair_rows`. Blocks that exceed the available
 scratch are packed a tile at a time on each page.
@@ -803,14 +1045,19 @@ The cache budget counts complete pages of owner-local signed links. When
 the intermediate row and the combined owner row and channel each fit in
 32 bits, a cached link stores those two fields and its full double-precision
 weight. Larger graphs retain full-width addresses. Later pages are regenerated
-exactly. For a complete owner sector with at most 48 possible single
-occupations, cache preparation counts links by advancing the two possible
-twice-spin differences between the excitation endpoints. It allocates the
-counted pages before generating any addresses or weights for the cache.
-With distributed ownership, the same counting algorithm runs in the forward
-direction from each owned row. One traversal counts links for all excitation
-irreps using the adjoint relation. If the complete cache exceeds the budget,
-preparation uses the bounded generator to count a prefix of complete pages.
+exactly. For compact indices, self-dual orbital irreps, at most 64 orbitals
+and at most 48 possible single occupations, preparation can share a graph
+of paired DRT prefixes. An open substitution records the first endpoint
+and the signs of the electron and twice-spin differences. At closure the
+remaining suffixes have identical ranks, so one edge supplies an interval
+of links with one recoupling weight. A rank counts a fully owned prefix
+from its stored multiplicity and expands only prefixes crossing an ownership
+boundary. Workers count and fill disjoint intermediate rows. The
+prefix graph and fill cursors use temporary space in the cache budget.
+
+When that scratch does not fit, the row generator remains available.
+Distributed row counting uses the adjoint relation to count all excitation
+irreps from each owned row. A partial cache always ends at a complete page.
 A row-indexed cache stores each intermediate CSF address once as a link
 range. When the cache covers a complete symmetry bin and the owner holds
 at most a third as many rows as that bin, preparation can generate the
@@ -818,8 +1065,8 @@ weighted links directly from the owned CSFs and group them by intermediate
 address. The temporary records for one bin must fit alongside the cache
 within the link budget. In the shared-weight layout, a staged record with a
 16-bit channel stores the intermediate address, channel and weight code.
-One record per source CSF supplies its link count. Partial bins and bins
-without staging space use the inverse generator. Each link stores its
+One record per source CSF supplies its link count. The inverse generator
+can populate partial bins without staging space. Each link stores its
 packed owner address and channel with the original double-precision weight.
 `CachedLinkBytes()` includes the offsets. The planner uses row indexing when
 it retains more links in budget or saves space for a dense owner slice. Sparse
@@ -829,6 +1076,8 @@ For larger row-indexed caches, separate arrays store a 32-bit owner address
 and channel field and a 16-bit weight index, for six bytes per link. A bounded
 table stores both signs of each distinct magnitude at full double precision.
 The table is charged to the link budget.
+Even when the budget would allow more than 32 bits of offsets, a graph
+whose links fit in the compact index range remains eligible.
 If the table fills or the compact layout cannot be admitted, preparation
 uses the original weight storage.
 Each decoded path supplies the prefix
@@ -854,7 +1103,7 @@ the destination DRT, the reachable addresses of successive intact prefixes
 are nested intervals. A bounded walk can skip every channel whose first
 endpoint follows a prefix that misses the requested address interval.
 MPI sums the bounded intermediate panels
-and writes only owner-local output rows. The hybrid σ is the default.
+and writes only owner-local output rows. Use `PrepareSTP` with default options for hybrid σ.
 
 If both orbital pairs of the two-electron integrals have exact exchange
 symmetry, the corrected one-electron matrix is exactly symmetric, and each
@@ -878,6 +1127,17 @@ Without a mask cache, the cross-node reduction builds masks in the
 contraction buffer. Cache preparation and page fallback use the configured
 `spectators` size.
 
+For complete local caches, workers process disjoint intermediate rows
+with single-threaded BLAS. The first worker accumulates into the output.
+Each extra worker owns a panel pair, packed coefficients and a partial
+sum for up to two columns of the local CI coefficients. A row-wise
+reduction combines partial sums. These buffers count toward `op.Bytes()`
+separately from `CachedLinkBytes()`. The planner limits extra storage to
+half the link bytes and half the remaining scratch allowance. It uses
+fewer workers when needed. The thread limit follows `options.threads`
+and the execution policy. The serial path handles partial caches and
+backends without concurrent single-threaded BLAS calls.
+
 The graph can cache bit masks for the intermediate rows using spare link
 cache budget. With a complete link cache on all ranks, it uses this cache
 across nodes, or on one node when a full work panel exceeds the configured
@@ -894,6 +1154,18 @@ work panel and checks its packed length once. MPI splits the packed
 payload at the configured transfer limit and keeps up to four slices
 outstanding on the context communicator.
 
+On one node, a complete C₁ graph with shared weights can partition the
+intermediate CSF rows. The intermediate and coefficient spaces coincide
+and the CSF generators obey `E_pqᵀ = E_qp`, even with complex integral
+coefficients. Transposing the link index and exchanging p and q lets each
+rank contract both factors of the same middle rows. Each root then needs
+two vector sums. The core energy is added once on the output owner.
+The index costs six bytes per link plus 32-bit row offsets. The two
+vectors and worker reductions are charged separately. The original
+directional links remain available for RDMs. This route currently requires
+at least 1024 rows per rank and at most 32768 CSFs. A width or memory
+limit on any rank keeps the original panel strategy on all ranks.
+
 On a single MPI node, a complete cached graph with more CSFs than elements
 in a work panel can gather into a shared MPI window. Each rank sums and
 contracts a disjoint slice of complete intermediate rows. The shared
@@ -901,10 +1173,13 @@ result holds the contracted panel, which each rank scatters to its local
 CSF coefficients. For a large excitation irrep, each shared batch draws
 rows from separated intervals of that irrep to balance the owner-local
 link work before publishing the panel. One- and two-root link traversal
-uses fixed loop bounds. The shared batch can hold up to eight work panels,
-bounded by the number of ranks so each slice fits the existing contraction
-scratch. The budget reserves one shared batch per rank and an additional
-result batch on rank zero. If all ranks cannot admit the window, the graph
+uses fixed loop bounds. The shared batch can hold up to eight work panels.
+Workers scatter the previous batch and gather the next in the same team,
+then contract the rank's slice in tiles that fit their private panels.
+Only the calling thread enters MPI. The budget reserves one shared batch
+per rank and one additional batch on rank zero. Rank zero alternates its
+two buffers so the sum can start in place while the previous result is
+still available to all readers. If any rank cannot admit the window, the graph
 tries progressively smaller batches before using the ordinary panel
 reduction with the configured transfer limit. A graph eligible for the
 shared window reserves the fallback mask buffer during preparation if the
@@ -1036,9 +1311,10 @@ page traverses its generator links once. A state uses one panel for both
 sides of the contraction. It reflects one triangle of the generator Gram
 matrix before the normal-ordering correction. When the panel workspace
 has spare capacity, each irrep's Gram block accumulates across pages
-before writing the density tensors. Smaller workspaces accumulate the
-density one page at a time. Different total
-spins give zero. MPI reduces each symmetry block in a panel sweep to the root,
+before writing the density tensors. Local state and transition densities
+within one fully cached graph can reuse the worker panels for private Gram
+blocks. Smaller workspaces accumulate the density one page at a time.
+Different total spins give zero. MPI reduces each symmetry block in a panel sweep to the root,
 which supplies both output views. Across nodes, both resident and paged
 graphs batch intermediate rows in the existing panel workspace. The
 planner first reserves the Gram block when it fits alongside a base page
@@ -1057,13 +1333,13 @@ as the representative of its node and receives the complete panel directly.
 `RDM1Into` and `RDM2Into` give spin-orbital densities through the removal
 panels, including spin-changing transitions.
 
-[H₂ SDK input](../examples/07_casci_symmetry.cpp)
+[N₂ SDK input](../examples/07_casci_symmetry.cpp)
 
 ## Non-Abelian spinor double groups
 
 The complex spinor binding accepts `SymmetrySpec<DoublePointGroupTable<G>>`
 with `G` equal to `kD2`, `kC2v` or `kD2h`. For this binding, call
-`solver.PrepareSTP(widths, CIDoubleGroupSelection{doublets, irrep, row,
+`solver.Prepare(widths, CIDoubleGroupSelection{doublets, irrep, row,
 frozen_doublets}, options, context)`. The selected orbital frame must
 contain complete doublets, each in adjacent row-0, row-1 order in the
 parent table's gauge. Use `CIDoubletLabelsInto` for checking and extracting
@@ -1129,15 +1405,15 @@ Frozen columns must also form complete Kramers pairs.
 
 Preparation checks time-reversal covariance of raw `h` and `g`, the
 unitary group rules, and the reality of each retained contraction block
-to numerical roundoff. The resulting operator uses real STP panels, GEMM,
-Davidson vectors and MPI banks. Its generalized determinant occupations
+to numerical roundoff. Both actions use real Davidson vectors and MPI
+banks. The explicit STP action uses real panels and GEMM. The generalized determinant occupations
 and row multiplicity are those of the unitary double-group basis. For
 even electron counts Theta preserves the row. For odd counts it exchanges
 the two quaternionic rows, so the Schur multiplicity matrix is real
 in this gauge and the two rows account for the Kramers degeneracy.
 Broken time reversal is rejected by this binding. The ordinary complex
 binding remains available for that Hamiltonian.
-[H₂ native 2C and 4C Kramers SDK checks](../examples/08_casci_relativistic.cpp)
+[Kramers basis and operator checks](../unit_test/ci/double_group_fci_test.cpp)
 
 For an odd-electron quaternion-group irrep, solve one row and use
 `op.CopyPartnerRowInto(coefficients, partner, output)` to write the same
@@ -1153,16 +1429,13 @@ node and prepare that irrep's operator and coefficient banks on the child
 context. The Davidson and partner checks then communicate within the child.
 Cross-sector transition densities require both states on a common context.
 
-The N₂⁺ Dirac–Coulomb example uses the positive-energy projector of
-neutral N₂ at 1.10 Å. It freezes the three lowest-energy Kramers doublets
-and applies the spinor STP operator directly to the seven-electron,
-fourteen-spinor Hamiltonian in that fixed projector. The two rows of
-each fermionic D₂h* irrep give the Kramers-degenerate spectrum. The example
-solves one row of each irrep, checks both rows' residuals, and compares the
-combined dimension and the three lowest pairs against an
-independent determinant diagonalization using PySCF orbitals. It also
-checks the full residuals and state and transition densities.
-[N₂⁺ odd-electron no-pair SDK check](../examples/08_casci_relativistic.cpp)
+The N₂⁺ Dirac–Coulomb comparison used the positive-energy projector of
+neutral N₂ at 1.10 Å. Freezing the three lowest Kramers doublets left seven
+electrons in fourteen spinors. The calculation used STP explicitly to
+solve one row of each fermionic D₂h* irrep and checked the residuals
+of both Kramers partners. It compared the combined dimension and three
+lowest pairs with an independent determinant diagonalization using PySCF
+orbitals and checked the state and transition densities.
 
 ### Compile-time spinor integral storage
 
@@ -1198,7 +1471,6 @@ Hamiltonian retains the original two-component frame, column addresses, and
 the table. The optional typed row target supports bounded HDF5 output.
 A multi-rank context splits the two-electron AO shell work. A certified
 time-reversal binding also accepts `Transform::kKramersPacked`.
-[X2C projector example](../examples/08_casci_relativistic.cpp)
 
 Preparation verifies the SCF convention and complete active and frozen
 doublets where required. The one-body matrix connects equal diagonal
@@ -1243,7 +1515,6 @@ the conversion tile is bounded by the largest charge block width. All
 charge blocks for a tile share one AO shell sweep and the first sweep also
 builds the inactive-core contribution. Multiple canonical row tiles can
 require multiple sweeps.
-[2C and 4C checks](../examples/08_casci_relativistic.cpp)
 
 For a certified Kramers binding, pass the adapter's
 `Transform::kKramersPacked` after the optional row target to select the
@@ -1273,7 +1544,6 @@ When the workspace admits an extra bra and ket buffer, the packed
 transform retains two recent density panels on each side within the shell
 sweep. This reuses panels across electron-interchanged shell pairs.
 The default uses direct antisymmetrized pair contraction.
-[Packed Kramers SDK use](../examples/08_casci_relativistic.cpp)
 
 For native 2C or 4C pairs, `CIDenseSpinorInput::PrepareKramersPackedCollective`
 uses the certified Kramers transform across the supplied context. All ranks
@@ -1328,7 +1598,7 @@ partners are separated in orbital order. Explicit actions can also supply
 quarter-turn phases. Each active and frozen pair must span conjugate orbital
 labels, and the raw integrals must satisfy time reversal.
 
-For odd electron counts, `PrepareSTP` prepares one of the two conjugate CI
+For odd electron counts, `Prepare` prepares one of the two conjugate CI
 irreps. Solve the representative with complex Davidson. `TimeReversedActiveIrrep()`
 identifies the partner, and `TimeReverseInto(source, partner, output)` writes
 the antisymmetrized antiunitary image in the partner's determinant order. Both
@@ -1338,7 +1608,8 @@ subsequent use. With MPI, the map is collective and writes only owner-local
 rows. It reads needed remote coefficients in bounded batches from the source
 bank. The source and destination coefficient views must be disjoint.
 
-For even electron counts, use `PrepareKramersRealSTP` for a self-dual irrep.
+For even electron counts, use `PrepareKramersReal` for a self-dual irrep.
+Use `PrepareKramersRealSTP` to force the STP action.
 Each determinant pair supplies a normalized sum and a phase-weighted
 difference. Each fixed determinant supplies one phase-adjusted coordinate.
 `BasisComponentsInto` exposes their coefficients in the original orbital
@@ -1348,7 +1619,7 @@ complex integral panels. It folds conjugate charges and spectator orbits when
 the corresponding integral covariance is exact, and retains every panel when
 covariance holds to roundoff. State and transition densities use the complete
 spectator space and return complex tensors in the original spinor frame.
-[H₂ native 2C C₂h* spectrum check](../examples/08_casci_relativistic.cpp)
+[Abelian Kramers sector checks](../unit_test/ci/double_group_fci_test.cpp)
 
 ## Relativistic performance acceptance
 
@@ -1407,6 +1678,7 @@ tags within the supplied scratch lifetime. SGF/SGFCPX accepts the C1 sector.
 | CI-06 | GA-backed Davidson geometry validated on one and two ranks, including unequal and empty intervals, complex remote action and coordinated failures |
 | CI-07 | Complete STP catalog, signed removal links, bounded pair GEMM, and owner-local σ. Cached dense cross-node sweeps reduce each spectator over the group or within its owning node and agree on a page schedule |
 | CI-08 | Fixed-Mₛ α/β determinant products, restricted and unequal UHF orbital spaces, Abelian point-group blocks, and spin-separated batched σ |
+| BinSim | Default exact determinant action, complex spinors, projected sectors and a refreshable common-orbital specialization |
 | CI-09a | Complete fixed-spin DRT basis, native spin-free generator links and diagonal, explicit restricted frozen cores, local or MPI hybrid and native graph CSF σ, and graph-native spatial state and transition 1-/2-RDMs. Spin-orbital densities reuse the removal panels |
 | CI-09b | Abelian and D₂*/C₂v*/D₂h* spinor sectors, row and multiplicity addressing, even-electron spectator folding, and cached quaternion-group σ with exact one-body absorption and weighted coefficient packets. Abelian groups support real self-dual sectors and odd-electron dual-sector reconstruction. Quaternion-group Kramers arithmetic uses the standard gauge |
 | CI-10 | Compressed coefficient input and indexed MPI exchange, opt-in bounded exact trial and Hamiltonian image banks, capacity-triggered thick restart, direction dropping, and fresh residual verification |

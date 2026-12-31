@@ -18,9 +18,14 @@
 #include "ic/integrals.hpp"
 #include "ic/reference.hpp"
 #include "ic/spaces.hpp"
+#include "mol/gto_types.hpp"
+#include "mol/mole_builder.hpp"
+#include "nevpt2/mps_response.hpp"
 #include "nevpt2/nevpt2.hpp"
+#include "nevpt2/plan.hpp"
 #include "utils/allocator.hpp"
 #include "utils/cast.hpp"
+#include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
 #include "utils/timer.hpp"
@@ -387,21 +392,10 @@ class BigSiteNEVPT2 {
     const auto reservation = reference_.ReserveNative(context);
     const auto parent = mol.GetAllocator();
     const auto native_bytes = mcscf.native_reservation_bytes;
-    context.Require(native_bytes < context.MemoryLimit(),
-                    ArrayErrorCode::kWorkspace);
-    const auto cap = ICCommonCapacity(
-        &context, std::min(context.MemoryLimit() - native_bytes,
-                           owner->AvailableBytes()));
-    using Budget = BudgetAllocator<true>;
-    std::shared_ptr<Budget> prep;
-    context.Validate([&] {
-      prep = std::allocate_shared<Budget>(
-          ResourceAllocator<Budget, decltype(owner)>(parent, owner), parent,
-          cap);
-    });
+    auto prep = reference_.CreateBudget(context, 0);
     const auto allocator = prep->GetAllocator();
     const auto partition =
-        ICOrbitalPartition::FromMCSCF(mcscf, allocator, options.extra_frozen);
+        reference_.Partition(context, *prep, options.extra_frozen);
     const Timer<> timer;
     auto ints = ICMOIntegrals<T>::FromMCSCF(
         context, hf_, mcscf, partition, ICIntegralDemand::kNEVPT2, allocator,

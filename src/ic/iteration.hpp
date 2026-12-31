@@ -15,13 +15,17 @@
 #include <utility>
 #include <vector>
 
+#include "ci/rdm_layout.hpp"
 #include "ic/driver.hpp"
 #include "ic/equations.hpp"
 #include "ic/integrals.hpp"
+#include "ic/metric.hpp"
 #include "ic/reference.hpp"
 #include "ic/spaces.hpp"
 #include "utils/allocator.hpp"
+#include "utils/blas.hpp"
 #include "utils/cast.hpp"
+#include "utils/combinatorics.hpp"
 #include "utils/ga.hpp"
 #include "utils/ga_solver.hpp"
 #include "utils/lapack.hpp"
@@ -32,8 +36,7 @@
 #include "utils/scratch.hpp"
 #include "utils/solver.hpp"
 #include "utils/storage.hpp"
-#include "utils/symmetry.hpp"
-#include "wick/multireference.hpp"
+#include "utils/threading.hpp"
 
 namespace autoqc {
 
@@ -71,6 +74,7 @@ struct ICIterationMemory {
   // The outer molecular build may own transformed integrals and the CAS
   // reference concurrently with the low-level solve.
   std::size_t input_live_bytes = 0, input_peak_bytes = 0;
+  std::size_t tuple_bytes = 0;
 };
 
 inline std::size_t ICIterationLimit(const ICIterationOptions& options,
@@ -84,11 +88,58 @@ inline std::size_t ICIterationLimit(const ICIterationOptions& options,
              : available;
 }
 
-inline std::size_t ICCommonCapacity(ExecutionContext* context,
-                                    std::size_t local) {
-  return context && context->Size() > 1
-             ? kMaxAllocation - context->MaxCount(kMaxAllocation - local)
-             : local;
+// The solver's long-vector operations run between the parallel Wick phases.
+// Only a thread-local BLAS override may borrow the outer team here.
+inline SolverExecutionPolicy ICSolverPolicy(const ExecutionContext* context,
+                                            std::size_t length) {
+  if (!context) {
+    const auto blas = ConfiguredBlasCapabilities();
+    return {
+        blas.local_thread_override ? DefaultThreadLimit() : blas.fixed_threads,
+        blas};
+  }
+  const auto& policy = context->Policy();
+  const auto team = ThreadingFor(policy);
+  const auto threads =
+      policy.blas.local_thread_override &&
+              length / as<std::size_t>(context->Size()) >= 65536
+          ? std::max(team.blas_threads, team.outer_threads)
+          : team.blas_threads;
+  return {threads, policy.blas};
+}
+
+// A dense metric belongs to one rank. Its LAPACK solve and congruences
+// run between outer teams, including when other ranks own different blocks.
+inline int ICMetricBlasThreads(const ExecutionContext* context, std::size_t n) {
+  if (!context || n <= 256 || !context->Policy().blas.local_thread_override) {
+    return 0;
+  }
+  const auto& policy = context->Policy();
+  const auto team = ThreadingFor(policy);
+  return SolverThreads(
+      {std::max(team.outer_threads, team.blas_threads), policy.blas});
+}
+
+// Local contiguous chunks only. A worker owns all components of a tuple.
+template <class F>
+void ICForRows(ExecutionContext* context, std::size_t rows,
+               std::size_t elements, F&& work) {
+  if (!rows) {
+    return;
+  }
+  const auto lanes =
+      context && elements >= 65536
+          ? std::min(rows, as<std::size_t>(
+                               ThreadingFor(context->Policy()).outer_threads))
+          : 1UZ;
+  if (lanes == 1) {
+    work(0UZ, rows);
+    return;
+  }
+  context->ForEach(lanes, [&](auto lane, WorkerContext) {
+    const auto begin = PartitionOffset(rows, lanes, lane);
+    work(begin, PartitionOffset(rows, lanes, lane + 1) - begin);
+  });
 }
 
 inline std::pair<std::size_t, std::size_t> ICOwnedRange(
@@ -111,70 +162,32 @@ constexpr ICIterationMemory ICIterationPreflight(
     std::span<const std::size_t> largest_blocks = {},
     std::size_t lapack_bytes = 0, std::size_t wick_worker_bytes = 0,
     bool prepaid_frame = false) {
-  ArrayRequire(
-      largest_blocks.empty() || largest_blocks.size() == ICClassCount<T>(),
-      ArrayErrorCode::kShape);
+  const auto classes =
+      ICPlanClasses<T>(dims, states, ICClassSelection::kAll, largest_blocks);
   ICIterationMemory result{.limit = limit};
-  const std::array lengths{dims.n_inactive, dims.n_active, dims.n_external};
-  constexpr std::array domains{MROrbitalDomain::kInactive,
-                               MROrbitalDomain::kActive,
-                               MROrbitalDomain::kExternal};
-  const auto n2 = ArrayMultiply(dims.Total(), dims.Total());
-  auto integrals =
-      ArrayMultiply(4, n2);  // Full and blocked core and state-averaged Fock.
-  for (const auto n : lengths) {
-    integrals = ArraySizeAdd(integrals, ArrayMultiply(n, n));
-  }
-  for (std::size_t a = 0; a < 3; ++a) {
-    for (std::size_t b = 0; b < 3; ++b) {
-      for (std::size_t c = 0; c < 3; ++c) {
-        for (std::size_t d = 0; d < 3; ++d) {
-          if (ICBlockRequired(demand, domains[a], domains[b], domains[c],
-                              domains[d])) {
-            integrals = ArraySizeAdd(
-                integrals,
-                ArrayMultiply(ArrayMultiply(lengths[a], lengths[b]),
-                              ArrayMultiply(lengths[c], lengths[d])));
-          }
-        }
-      }
-    }
-  }
-  std::size_t matrices = 0, sources = 0, largest = 0, tile = 0;
-  for (std::size_t c = 0; c < ICClassCount<T>(); ++c) {
-    const auto d = ICClassActiveDim<T>(c, dims.n_active),
-               md = ArrayMultiply(states, d);
-    const auto matrix = ArrayMultiply(md, md),
-               tuples = ICExternalTupleCount<T>(c, dims);
-    matrices = ArraySizeAdd(matrices, ArrayMultiply(2, matrix));
-    tile = std::max(tile, ArrayMultiply(d, d));
-    if (tuples) {
-      const auto block = largest_blocks.empty() ? md : largest_blocks[c];
-      ArrayRequire(block <= md, ArrayErrorCode::kShape);
-      largest = std::max(largest, ArrayMultiply(block, block));
-      sources = ArraySizeAdd(sources,
-                             ArrayMultiply(tuples, ArrayMultiply(md, states)));
-    }
-  }
-  result.pair_bytes = ICRDMPairBytes<T>(dims.n_active, 4, layout);
-  // A private molecular frame may already be charged to the input budget.
-  if (prepaid_frame) {
-    integrals = 0;
-  }
-  result.integral_bytes = ArrayMultiply(integrals, sizeof(T));
-  const auto eigensystem = ArrayMultiply(
-      2, largest);  // Hermitian working copy and raw eigenvectors.
+  const auto largest = ArrayMultiply(classes.largest, classes.largest);
+  result.pair_bytes = ICRDMPairBytes<T>(
+      dims.n_active, ICDyallRDMRank(ICClassSelection::kAll), layout);
+  result.integral_bytes =
+      prepaid_frame ? 0UZ : ICPlanIntegrals<T>(dims, demand).Bytes();
+  result.tuple_bytes = ArrayMultiply(classes.tuples, sizeof(ICExternalTuple));
   result.eigh_bytes =
-      ArraySizeAdd(ArrayMultiply(eigensystem, sizeof(T)), lapack_bytes);
+      std::max(ICMetricSpace<T>::PeakBytes(classes.largest),
+               ArraySizeAdd(ArrayMultiply(ArrayMultiply(2, largest), sizeof(T)),
+                            lapack_bytes));
   const auto workspace = [&](bool disk, std::size_t worker = 0) {
-    return ModuleMemoryPlan<7>::Prepare(
-               {ModuleMemorySlot::For<T>(integrals, 0, 3,
-                                         MemoryPurpose::kPersistent),
-                ModuleMemorySlot::For<T>(sources, 1, 3, MemoryPurpose::kPhase),
-                ModuleMemorySlot::For<T>(disk ? 0 : matrices, 1, 3,
+    return ModuleMemoryPlan<8>::Prepare(
+               {ModuleMemorySlot::For<std::byte>(result.integral_bytes, 0, 3,
+                                                 MemoryPurpose::kPersistent),
+                ModuleMemorySlot::For<std::byte>(result.tuple_bytes, 1, 3,
+                                                 MemoryPurpose::kPhase),
+                ModuleMemorySlot::For<T>(classes.sources, 1, 3,
                                          MemoryPurpose::kPhase),
-                ModuleMemorySlot::For<T>(disk ? ArrayMultiply(2, tile) : 0, 1,
-                                         3, MemoryPurpose::kWorker),
+                ModuleMemorySlot::For<T>(disk ? 0 : classes.matrices, 1, 3,
+                                         MemoryPurpose::kPhase),
+                ModuleMemorySlot::For<T>(
+                    disk ? ArrayMultiply(2, classes.tile) : 0, 1, 3,
+                    MemoryPurpose::kWorker),
                 ModuleMemorySlot::For<std::byte>(
                     ArraySizeAdd(result.pair_bytes, worker), 1, 2,
                     MemoryPurpose::kWorker),
@@ -199,10 +212,11 @@ constexpr ICIterationMemory ICIterationPreflight(
   (void)wick_worker_bytes;
 #endif
   result.class_bytes = ArrayMultiply(
-      ArraySizeAdd(sources, result.stream_active_matrices
-                                ? ArraySizeAdd(ArrayMultiply(2, largest),
-                                               ArrayMultiply(2, tile))
-                                : matrices),
+      ArraySizeAdd(classes.sources,
+                   result.stream_active_matrices
+                       ? ArraySizeAdd(ArrayMultiply(2, largest),
+                                      ArrayMultiply(2, classes.tile))
+                       : classes.matrices),
       sizeof(T));
   result.planned_bytes = workspace(result.stream_active_matrices);
   ArrayRequire(result.planned_bytes <= limit, ArrayErrorCode::kWorkspace);
@@ -524,31 +538,6 @@ decltype(auto) ICWithSolverSpace([[maybe_unused]] ExecutionContext* context,
                static_cast<ICDistributedCoordinates<T>*>(nullptr));
 }
 
-// A declared irrep split may be used only if the numerical operator respects
-// it.
-template <LapackScalar T>
-bool ICRespectsSectors(NDArray<const T, 2> matrix,
-                       std::span<const std::uint8_t> bra,
-                       std::span<const std::uint8_t> ket) {
-  ArrayRequire(
-      matrix.shape()[0] == bra.size() && matrix.shape()[1] == ket.size(),
-      ArrayErrorCode::kShape);
-  double scale = 1., off = 0.;
-  for (std::size_t i = 0; i < bra.size(); ++i) {
-    for (std::size_t j = 0; j < ket.size(); ++j) {
-      const double v = std::norm(matrix.At({i, j}));
-      if (!std::isfinite(v)) {
-        return false;
-      }
-      scale = std::max(scale, v);
-      if (bra[i] != ket[j]) {
-        off = std::max(off, v);
-      }
-    }
-  }
-  return off <= 1e-20 * scale;
-}
-
 // Each locally owned unordered transition is produced by ICPrepareBundle.
 // A disk read supplies both directed Wick actions, with independent amplitudes.
 template <LapackScalar T>
@@ -740,9 +729,7 @@ class ICTransitionStore {
              ICRespectsSectors<T>({op.Span(), {n, n}}, sectors, sectors);
     }
 #if defined(AUTOQC_USE_HDF5)
-    const auto failed = as<std::size_t>(cross_sector_[c]);
-    return !(context_ && context_->Size() > 1 ? context_->MaxCount(failed)
-                                              : failed);
+    return !cross_sector_[c];
 #else
     (void)c;
     return false;
@@ -930,7 +917,7 @@ class ICTransitionStore {
   }
   template <bool layouts_only = false, class Apply>
   void ForEach(Apply&& apply, auto& batch) {
-    if (!batch) {
+    if (!batch || states_ == 1) {
       ForEach<layouts_only>(std::forward<Apply>(apply));
       return;
     }
@@ -1149,8 +1136,13 @@ class ICIterationChannels {
  public:
   template <class Bases>
   ICIterationChannels(const ICMOIntegrals<T>& ints, const Bases& bases,
-                      std::size_t states, Allocator allocator)
-      : dims_(ints.dims), states_(states), pmr_(allocator), views_(&pmr_) {
+                      std::size_t states, Allocator allocator,
+                      ExecutionContext* context = nullptr)
+      : context_(context),
+        dims_(ints.dims),
+        states_(states),
+        pmr_(allocator),
+        views_(&pmr_) {
     std::array<std::size_t, kChannels + 1> offsets{};
     for (std::size_t ch = 0; ch < kChannels; ++ch) {
       const auto& desc = std::same_as<T, double> ? kICScalarChannels[ch]
@@ -1201,30 +1193,33 @@ class ICIterationChannels {
     return std::span(views_).subspan(ket * kChannels, kChannels);
   }
   void Lift(std::span<const T> input) {
-    std::ranges::fill(amplitudes_.Span(), T{});
-    for (std::size_t c = 0; c < kClasses; ++c) {
-      auto& b = classes_[c];
-      if (b.tuples.empty()) {
-        continue;
-      }
-      const auto m = b.tuples.size(), d = b.x.shape()[0], r = b.x.shape()[1];
-      // The lift finishes before any Wick application; reuse the sigma buffer.
-      MatmulInto(NDArray<const T, 2>(input.subspan(b.offset, m * r), {m, r}),
-                 b.x.TransposeView({1, 0}),
-                 NDArray<T, 2>(b.sigma.Span(), {m, d}));
-      for (std::size_t st = 0; st < states_; ++st) {
-        std::array<std::span<T>, kChannels> amplitudes;
-        std::size_t offset = st * (amplitudes_.Size() / states_);
-        for (std::size_t ch = 0; ch < kChannels; ++ch) {
-          const auto length = views_[st * kChannels + ch].Size();
-          amplitudes[ch] = amplitudes_.Span().subspan(offset, length);
-          offset += length;
-        }
-        ICScatterClassToChannels<T>(c, b.tuples, dims_,
-                                    StateRows(b, st).AsConst(), amplitudes);
-      }
-      std::ranges::fill(b.sigma.Span(), T{});
+    // Spinor tuple slots are unique and overwritten on every application.
+    // Scalar plus and minus families accumulate into the same channels.
+    if constexpr (std::same_as<T, double>) {
+      ICForRows(context_, amplitudes_.Size(), amplitudes_.Size(),
+                [&](auto first, auto n) {
+                  std::fill_n(amplitudes_.Data() + first, n, T{});
+                });
     }
+    ForClasses([&](std::size_t c, const Class& b, auto tuples, auto offset,
+                   NDArray<T, 2> sigma) {
+      const auto m = tuples.size(), r = b.x.shape()[1];
+      MatmulInto(NDArray<const T, 2>(input.subspan(offset, m * r), {m, r}),
+                 b.x.TransposeView({1, 0}), sigma);
+      for (auto st = 0UZ; st < states_; ++st) {
+        std::array<std::span<T>, kChannels> amplitudes;
+        auto begin = st * (amplitudes_.Size() / states_);
+        for (auto ch = 0UZ; ch < kChannels; ++ch) {
+          const auto size = views_[st * kChannels + ch].Size();
+          amplitudes[ch] = amplitudes_.Span().subspan(begin, size);
+          begin += size;
+        }
+        auto rows = StateRows(sigma, st).AsConst();
+        ICMapClassChannelsImpl<T, true, !std::same_as<T, double>>(
+            c, tuples, dims_, amplitudes, rows);
+      }
+      FillInto(sigma, T{});
+    });
   }
   template <class Meta, class Workspace>
   void Gather(std::size_t bra, const Workspace& ws) {
@@ -1235,38 +1230,51 @@ class ICIterationChannels {
         outputs[ch] = ws.Output(slot);
       }
     }
-    for (std::size_t c = 0; c < kClasses; ++c) {
-      auto& b = classes_[c];
-      if (!b.tuples.empty()) {
-        ICGatherChannelsToClass<T>(c, b.tuples, dims_, outputs,
-                                   StateRows(b, bra));
-      }
-    }
+    ForClasses([&](std::size_t c, const Class&, auto tuples, auto, auto sigma) {
+      ICGatherChannelsToClass<T>(c, tuples, dims_, outputs,
+                                 StateRows(sigma, bra));
+    });
   }
   void ProjectAdd(std::span<T> output) {
-    for (auto& b : classes_) {
-      if (b.tuples.empty()) {
-        continue;
-      }
-      const auto m = b.tuples.size(), d = b.x.shape()[0], r = b.x.shape()[1];
+    ForClasses([&](auto, const Class& b, auto tuples, auto offset, auto sigma) {
+      const auto m = tuples.size(), d = b.x.shape()[0], r = b.x.shape()[1];
       auto x = b.x;
       if constexpr (!std::same_as<T, double>) {
         x = {b.conjugate.Span(), {d, r}};
       }
-      MatmulInto(NDArray<const T, 2>(b.sigma.Span(), {m, d}), x,
-                 NDArray<T, 2>(output.subspan(b.offset, m * r), {m, r}), {},
-                 T{1}, T{1});
-    }
+      MatmulInto(sigma.AsConst(), x,
+                 NDArray<T, 2>(output.subspan(offset, m * r), {m, r}), {}, T{1},
+                 T{1});
+    });
   }
 
  private:
-  NDArray<T, 2> StateRows(Class& b, std::size_t st) const {
-    const auto d = b.x.shape()[0], active = d / states_;
-    return {b.sigma.Span(),
-            {b.tuples.size(), active},
+  // ICEnumerateExternalTuples assigns each canonical pair to one row.
+  // Keep the class loop ordered for families that share an amplitude.
+  template <class F>
+  void ForClasses(F&& work) {
+    for (auto c = 0UZ; c < kClasses; ++c) {
+      auto& b = classes_[c];
+      if (b.tuples.empty()) {
+        continue;
+      }
+      const auto d = b.x.shape()[0], r = b.x.shape()[1];
+      ICForRows(
+          context_, b.tuples.size(), b.sigma.Size(), [&](auto first, auto m) {
+            const NDArray<T, 2> sigma(b.sigma.Span().subspan(first * d, m * d),
+                                      {m, d});
+            work(c, b, b.tuples.subspan(first, m), b.offset + first * r, sigma);
+          });
+    }
+  }
+  NDArray<T, 2> StateRows(NDArray<T, 2> sigma, std::size_t st) const {
+    const auto d = sigma.shape()[1], active = d / states_;
+    return {sigma.Storage(),
+            {sigma.shape()[0], active},
             {as<std::ptrdiff_t>(d), 1},
             st * active};
   }
+  ExecutionContext* context_;
   ICSpaceDimensions dims_;
   std::size_t states_;
   PmrResource pmr_;

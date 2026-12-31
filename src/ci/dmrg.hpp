@@ -9,7 +9,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
-#include <block2.hpp>
+#include <block2.hpp>  // IWYU pragma: keep
 #include <charconv>
 #include <cmath>
 #include <complex>
@@ -19,22 +19,64 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <ios>
+#include <istream>
 #include <iterator>
 #include <limits>
 #include <memory>
 #include <memory_resource>
 #include <optional>
+#include <ostream>
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
+#include <core/allocator.hpp>
+#include <core/expr.hpp>
+#include <core/integral.hpp>
+#include <core/integral_general.hpp>  // IWYU pragma: export
+#include <core/matrix.hpp>
+#include <core/operator_functions.hpp>
+#include <core/rule.hpp>
+#include <core/sparse_matrix.hpp>
+#include <core/spin_permutation.hpp>
+#include <core/state_info.hpp>  // IWYU pragma: export
+#include <core/symbolic.hpp>
+#include <core/symmetry.hpp>
+#include <core/tensor_functions.hpp>
+#include <core/utils.hpp>
+#include <dmrg/determinant.hpp>
+#include <dmrg/dmrg_driver.hpp>
+#include <dmrg/effective_hamiltonian.hpp>
+#include <dmrg/general_mpo.hpp>
+#include <dmrg/general_npdm.hpp>
+#include <dmrg/moving_environment.hpp>
+#include <dmrg/mpo.hpp>
+#include <dmrg/mpo_simplification.hpp>
+#include <dmrg/mps.hpp>
+#include <dmrg/mps_unfused.hpp>
+#include <dmrg/parallel_mpo.hpp>
+#include <dmrg/parallel_simple.hpp>
+#include <dmrg/qc_mpo.hpp>
+#include <dmrg/state_averaged.hpp>
+#include <dmrg/sweep_algorithm.hpp>
+
+#if defined(AUTOQC_USE_MPI) && defined(_HAS_MPI)
+#include <mpi.h>
+
+#include <core/parallel_mpi.hpp>
+#endif
+
 #include "ci/dmrg_partner.hpp"
 #include "ci/integrals.hpp"
 #include "ci/space.hpp"
+#include "mol/basis.hpp"
 #include "utils/allocator.hpp"
+#include "utils/blas.hpp"
 #include "utils/group_action.hpp"
 #include "utils/msg.hpp"
 #include "utils/ndarray.hpp"
@@ -54,14 +96,20 @@ struct DMRGOptions {
   double energy_tolerance = 1e-5;
   double davidson_tolerance = 0.;  // Zero uses the sweep schedule.
   std::uint32_t seed = 1234;
+  // Preserve partial aggregate initialization under
+  // -Wmissing-field-initializers.
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::span<const block2::ubond_t> bond_dimensions{};
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::span<const double> noises{};
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::span<const double> davidson_thresholds{};
   std::size_t initial_bond_dimension = 0;
   double cutoff = 1e-14;
   int davidson_max_iterations = 5000;
   int davidson_soft_max_iterations = 4000;
   bool two_site_only = false;
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::string_view mps_directory{};
 };
 
@@ -69,10 +117,14 @@ struct DMRGOptions {
 // particle-number character used by the caller's parent representation.
 // Root weights share one truncation basis within the selected sector.
 struct DMRGSector {
+  // Preserve partial aggregate initialization under
+  // -Wmissing-field-initializers.
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::span<const std::uint16_t> site_irreps{};
   std::uint16_t irrep = 0;
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::span<const double> root_weights{};
-  std::optional<int> twice_spin{};
+  std::optional<int> twice_spin = std::nullopt;
   double final_davidson_threshold = 0.;  // Block2 uses a squared residual.
   int row_swap_sign = 0;  // Even SGF, adjacent spinor rows of -i sigma_x.
   double model_sweep_energy_tolerance =
@@ -82,7 +134,7 @@ struct DMRGSector {
 struct DMRGSweepReport {
   std::size_t sweeps = 0;
   double discarded_weight = 0.;
-  std::optional<double> energy_change{};
+  std::optional<double> energy_change = std::nullopt;
   double davidson_threshold = 0.;
   std::size_t bond_dimension = 0;
 };
@@ -98,7 +150,7 @@ struct DMRGNPDMProfile {
   double sweep_seconds = 0., sort_seconds = 0., fragment_reduce_seconds = 0.;
 };
 
-enum class DMRGSolveMode { kInitial, kTrial, kModel };
+enum class DMRGSolveMode : std::uint8_t { kInitial, kTrial, kModel };
 
 template <class T>
 class DMRGResponseSession;
@@ -210,15 +262,15 @@ class DMRGSolver {
     if (context_) {
       context_->MatchWords(std::array<std::uint64_t, 15>{
           as<std::uint64_t>(mode), sizeof(Scalar), options.stack_bytes,
-          options.bond_dimension, std::uint64_t(options.sweeps),
-          std::uint64_t(options.threads),
+          options.bond_dimension, as<std::uint64_t>(options.sweeps),
+          as<std::uint64_t>(options.threads),
           std::bit_cast<std::uint64_t>(options.energy_tolerance),
           std::bit_cast<std::uint64_t>(options.davidson_tolerance),
-          std::uint64_t(std::int64_t(options.twice_spin)), options.seed,
+          as<std::uint64_t>(as<std::int64_t>(options.twice_spin)), options.seed,
           options.initial_bond_dimension,
           std::bit_cast<std::uint64_t>(options.cutoff),
-          std::uint64_t(options.davidson_max_iterations),
-          std::uint64_t(options.davidson_soft_max_iterations),
+          as<std::uint64_t>(options.davidson_max_iterations),
+          as<std::uint64_t>(options.davidson_soft_max_iterations),
           options.two_site_only});
       BasisHash schedule;
       schedule.Word(bond_dimensions_.size());
@@ -290,11 +342,12 @@ class DMRGSolver {
         ArrayErrorCode::kLayout);
     context.MatchWords(std::array<std::uint64_t, 1>{slots});
     context.Validate([&] {
-      ArrayRequire(slots && std::ranges::none_of(states_,
-                                                 [](const auto& state) {
-                                                   return bool(state.accepted);
-                                                 }),
-                   ArrayErrorCode::kLayout);
+      ArrayRequire(
+          slots && std::ranges::none_of(states_,
+                                        [](const auto& state) {
+                                          return as<bool>(state.accepted);
+                                        }),
+          ArrayErrorCode::kLayout);
       states_.resize(slots);
       selected_ = 0;
     });
@@ -317,7 +370,7 @@ class DMRGSolver {
   }
 
   bool HasTrial() const {
-    return bool(Current().trial);
+    return as<bool>(Current().trial);
   }
 
   void ClearModel() {
@@ -475,7 +528,7 @@ class DMRGSolver {
           using StateType =
               std::conditional_t<std::same_as<InfoType, Info>, MPS, Multi>;
           info->load_data(archive);
-          ArrayRequire(bool(archive), ArrayErrorCode::kBackend);
+          ArrayRequire(as<bool>(archive), ArrayErrorCode::kBackend);
           info->tag = "AUTOQC-MPS-RESTORE-" + std::to_string(slot);
           state.accepted = std::allocate_shared<StateType>(
               std::pmr::polymorphic_allocator<StateType>(&resource_), info);
@@ -499,11 +552,11 @@ class DMRGSolver {
                 std::ofstream output(path, std::ios::binary | std::ios::trunc);
                 CopyArchiveBytes(archive, output, buffer, length[0]);
                 output.close();
-                ArrayRequire(bool(output), ArrayErrorCode::kBackend);
+                ArrayRequire(as<bool>(output), ArrayErrorCode::kBackend);
               } else {
                 archive.seekg(static_cast<std::streamoff>(length[0]),
                               std::ios::cur);
-                ArrayRequire(bool(archive), ArrayErrorCode::kBackend);
+                ArrayRequire(as<bool>(archive), ArrayErrorCode::kBackend);
               }
             });
       }
@@ -590,7 +643,7 @@ class DMRGSolver {
 
   DMRGSweepReport SweepReport() const {
     const auto& state = Current();
-    ArrayRequire(bool(state.accepted), ArrayErrorCode::kLayout);
+    ArrayRequire(as<bool>(state.accepted), ArrayErrorCode::kLayout);
     return state.trial ? state.trial_report : state.accepted_report;
   }
 
@@ -792,6 +845,9 @@ class DMRGSolver {
         auto chain = accepted->deep_copy("AQ-PARTNER-SOURCE");
         struct SourceFiles {
           const MPS& mps;
+          explicit SourceFiles(const MPS& source) : mps(source) {}
+          SourceFiles(const SourceFiles&) = delete;
+          SourceFiles& operator=(const SourceFiles&) = delete;
           ~SourceFiles() {
             RemovePartnerFiles(mps);
           }
@@ -1077,6 +1133,10 @@ class DMRGSolver {
     const DensityEnvironment& environment;
     bool fragments;
 
+    DensityFiles(const DensityEnvironment& env, bool has_fragments)
+        : environment(env), fragments(has_fragments) {}
+    DensityFiles(const DensityFiles&) = delete;
+    DensityFiles& operator=(const DensityFiles&) = delete;
     ~DensityFiles() {
       try {
         environment.remove_partition_files();
@@ -1088,7 +1148,7 @@ class DMRGSolver {
           }
         }
       } catch (...) {
-        // Cleanup must not replace the original density error.
+        msg::ReportError("Failed to remove DMRG density files");
       }
     }
   };
@@ -1205,7 +1265,7 @@ class DMRGSolver {
           std::filesystem::path(block2::frame_<double>()->mps_dir);
       remove((directory / (mps.info->tag + "-info.bin")).string());
     } catch (...) {
-      // Scratch cleanup runs during stack unwinding.
+      msg::ReportError("Failed to remove DMRG partner files");
     }
   }
 
@@ -1254,8 +1314,9 @@ class DMRGSolver {
           }
         }
         int index = 0;
-        const auto* last = tail.data() + tail.size();
-        const auto [end, status] = std::from_chars(tail.data(), last, index);
+        const auto* first = tail.data();
+        const auto* last = first + tail.size();
+        const auto [end, status] = std::from_chars(first, last, index);
         return status == std::errc{} && end == last;
       }
       return false;
@@ -1285,7 +1346,7 @@ class DMRGSolver {
         remove_file(std::filesystem::path(frame.save_dir) / name);
       }
     } catch (...) {
-      // Do not throw during solver destruction.
+      msg::ReportError("Failed to remove DMRG scratch files");
     }
   }
 
@@ -1663,7 +1724,7 @@ class DMRGSolver {
     // Four unfused two-state site tensors live at once outside our allocator.
     auto native = budget.ReserveBytes(
         ArrayMultiply(8 * sizeof(Scalar), ArrayMultiply(bond, bond)));
-    ArrayRequire(bool(native), ArrayErrorCode::kWorkspace);
+    ArrayRequire(as<bool>(native), ArrayErrorCode::kWorkspace);
     const BlasThreadScope threads(1);
     auto start = AllocateSolverBuffer<Scalar>(origin, 1);
     start.Span()[0] = 1.;
@@ -2040,7 +2101,7 @@ class DMRGSolver {
     const auto append = [&](std::size_t bond, std::size_t count, double noise,
                             double threshold) {
       const auto end = ArraySizeAdd(bonds.size(), count);
-      ArrayRequire(end <= std::size_t(std::numeric_limits<int>::max()) &&
+      ArrayRequire(end <= as<std::size_t>(std::numeric_limits<int>::max()) &&
                        ArrayMultiply(
                            end, sizeof(block2::ubond_t) + 2 * sizeof(double)) <=
                            byte_limit_ - options_.stack_bytes,
@@ -2225,14 +2286,14 @@ class DMRGSolver {
   static void WriteArchiveWords(std::ostream& output,
                                 const std::array<Word, n>& words) {
     output.write(reinterpret_cast<const char*>(words.data()), sizeof(Word) * n);
-    ArrayRequire(bool(output), ArrayErrorCode::kBackend);
+    ArrayRequire(as<bool>(output), ArrayErrorCode::kBackend);
   }
 
   template <class Word, std::size_t n>
   static void ReadArchiveWords(std::istream& input,
                                std::array<Word, n>& words) {
     input.read(reinterpret_cast<char*>(words.data()), sizeof(Word) * n);
-    ArrayRequire(bool(input), ArrayErrorCode::kBackend);
+    ArrayRequire(as<bool>(input), ArrayErrorCode::kBackend);
   }
 
   static void CopyArchiveBytes(std::istream& input, std::ostream& output,
@@ -2243,7 +2304,8 @@ class DMRGSolver {
                    ArrayErrorCode::kOverflow);
       input.read(buffer.data(), static_cast<std::streamsize>(count));
       output.write(buffer.data(), static_cast<std::streamsize>(count));
-      ArrayRequire(bool(input) && bool(output), ArrayErrorCode::kBackend);
+      ArrayRequire(as<bool>(input) && as<bool>(output),
+                   ArrayErrorCode::kBackend);
       bytes -= count;
     }
   }
@@ -2257,7 +2319,7 @@ class DMRGSolver {
       visit(mps.info->get_filename(false, i), true);
     }
     for (auto i = 0; i < static_cast<int>(sites); ++i) {
-      const bool present = saving && bool(mps.tensors[i]);
+      const bool present = saving && as<bool>(mps.tensors[i]);
       visit(mps.get_filename(i), present);
     }
     if (roots > 1) {
@@ -2288,7 +2350,8 @@ class DMRGSolver {
       context_->MatchWords(std::array<std::uint64_t, 1>{accept});
     }
     auto& state = Current();
-    Phase([&] { ArrayRequire(bool(state.trial), ArrayErrorCode::kLayout); });
+    Phase(
+        [&] { ArrayRequire(as<bool>(state.trial), ArrayErrorCode::kLayout); });
     if (!accept) {
       state.trial.reset();
     } else if (state.model_trial) {
@@ -2330,7 +2393,7 @@ class DMRGSolver {
     const auto electrons = input.electrons;
     const auto core = input.core_energy;
     const auto spin =
-        std::int64_t(sector.twice_spin.value_or(options_.twice_spin));
+        as<std::int64_t>(sector.twice_spin.value_or(options_.twice_spin));
     const bool warm =
         update == DMRGSolveMode::kTrial || update == DMRGSolveMode::kModel;
     auto& state = Current();
@@ -2425,9 +2488,9 @@ class DMRGSolver {
     double weight_scale = 1.;
     double row_shift = 0.;
     Phase([&] {
-      const auto magnitude = std::uint64_t(std::abs(spin));
+      const auto magnitude = as<std::uint64_t>(std::abs(spin));
       ArrayRequire(
-          (warm ? bool(state.accepted) && !state.trial &&
+          (warm ? as<bool>(state.accepted) && !state.trial &&
                       state.sites == sites && state.electrons == electrons &&
                       state.roots == energies.size() && state.identity == digest
                 : update == DMRGSolveMode::kInitial && !state.accepted) &&
@@ -2495,14 +2558,16 @@ class DMRGSolver {
       if (driver_slot_ == kMaxAllocation) {
         const std::vector<typename Symmetry::pg_t> labels(
             sector.site_irreps.begin(), sector.site_irreps.end());
-        driver_->initialize_system(int(sites), int(electrons), int(spin),
-                                   sector.irrep, labels, -1, 0, false);
+        driver_->initialize_system(as<int>(sites), as<int>(electrons),
+                                   as<int>(spin), sector.irrep, labels, -1, 0,
+                                   false);
         site_identity_ = site_identity;
       } else {
         // Different sectors share the same labeled local Hilbert spaces.
         // Only the target quantum number changes between their MPS solves.
         ArrayRequire(site_identity_ == site_identity, ArrayErrorCode::kLayout);
-        driver_->target = Symmetry(int(electrons), int(spin), sector.irrep);
+        driver_->target =
+            Symmetry(as<int>(electrons), as<int>(spin), sector.irrep);
       }
       driver_slot_ = selected_;
       complete_integrals = std::allocate_shared<IntegralView>(

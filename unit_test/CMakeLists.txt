@@ -26,6 +26,10 @@ endfunction()
 
 add_executable(wick_test wick/wick_test.cpp)
 target_link_libraries(wick_test PRIVATE autoqc::core GTest::gtest_main)
+if(AUTOQC_ENABLE_AUTODIFF)
+  target_link_libraries(wick_test PRIVATE autoqc::autodiff)
+  target_compile_definitions(wick_test PRIVATE AUTOQC_TEST_HAS_AUTODIFF=1)
+endif()
 autoqc_core_test(wick_test "wick" 60)
 
 if(AUTOQC_BUILD_SDK AND AUTOQC_ENABLE_NUMERICS AND NOT CMAKE_CROSSCOMPILING AND
@@ -227,7 +231,7 @@ if(AUTOQC_ENABLE_BLOCK2)
 endif()
 
 if(AUTOQC_BUILD_SDK AND AUTOQC_ENABLE_NUMERICS)
-  add_executable(fcisolver_test ci/fcisolver_test.cpp ci/double_group_fci_test.cpp
+  add_executable(fcisolver_test ci/fcisolver_test.cpp ci/binsim_test.cpp ci/double_group_fci_test.cpp
                               ci/spin_csf_fci_test.cpp ci/stp_rdm_test.cpp
                               ci/mr_rdm_test.cpp)
   target_include_directories(fcisolver_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -253,6 +257,10 @@ if(AUTOQC_BUILD_SDK AND AUTOQC_ENABLE_NUMERICS)
     target_compile_definitions(nevpt2_test PRIVATE AUTOQC_TEST_TMP_DIR="${autoqc_test_tmp}")
   endif()
   autoqc_ci_test(nevpt2_test "icmr;nevpt2" AUTOQC_ICMR_TEST_MPI)
+  if(AUTOQC_GTO_BACKEND MATCHES "^(Md|Libcint)$")
+    add_executable(example_25_hbr_4c_nevpt2 ../examples/25_hbr_4c_nevpt2.cpp)
+    target_link_libraries(example_25_hbr_4c_nevpt2 PRIVATE autoqc::sdk autoqc::native autoqc::gto)
+  endif()
   if(AUTOQC_ENABLE_LIBCINT)
     add_executable(casci_test ci/casci_test.cpp)
     target_link_libraries(casci_test PRIVATE autoqc::sdk autoqc::native autoqc::gto GTest::gtest_main)

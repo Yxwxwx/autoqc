@@ -9,7 +9,10 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <new>
+#include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "mol/basis.hpp"  // IWYU pragma: export
@@ -47,6 +50,69 @@ struct MoleMemory {
   BasisLayoutCounts layout;
   std::size_t payload_bytes;
 };
+constexpr MoleMemory PlanMoleMemory(std::size_t atoms, std::size_t bases,
+                                    BasisLayoutCounts counts) {
+  ArrayRequire(atoms > 0, ArrayErrorCode::kLayout);
+  const auto offsets = ArraySizeAdd(
+      ArraySizeAdd(atoms, 1), ArrayMultiply(3, ArraySizeAdd(counts.shells, 1)));
+  auto bytes = ArrayMultiply(
+      atoms, sizeof(CenterBasis) + sizeof(NuclearCenter) + sizeof(BasisDigest));
+  bytes = ArraySizeAdd(bytes, ArrayMultiply(bases, sizeof(BasisView)));
+  bytes = ArraySizeAdd(
+      bytes, ArrayMultiply(counts.shells, sizeof(BasisShellInstance)));
+  bytes = ArraySizeAdd(bytes, ArrayMultiply(offsets, sizeof(std::size_t)));
+  return {counts, bytes};
+}
+
+constexpr std::uint64_t MoleElectronCount(
+    std::span<const NuclearCenter> centers, std::int64_t charge,
+    LengthUnit unit) {
+  ArrayRequire(unit <= LengthUnit::kAngstrom, ArrayErrorCode::kLayout);
+  std::uint64_t nuclear_charge = 0;
+  for (const auto& center : centers) {
+    ArrayRequire(center.charge <= 118 &&
+                     center.model <= NuclearModel::kGaussian &&
+                     std::isfinite(center.zeta) &&
+                     (center.model == NuclearModel::kPoint ? center.zeta == 0
+                                                           : center.zeta > 0),
+                 ArrayErrorCode::kNumeric);
+    for (double position : center.position) {
+      ArrayRequire(std::isfinite(position) &&
+                       (unit == LengthUnit::kBohr ||
+                        std::isfinite(position / kBohrInAngstrom)),
+                   ArrayErrorCode::kNumeric);
+    }
+    ArrayRequire(
+        nuclear_charge <=
+            as<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) -
+                center.charge,
+        ArrayErrorCode::kOverflow);
+    nuclear_charge += center.charge;
+  }
+  if (charge >= 0) {
+    ArrayRequire(as<std::uint64_t>(charge) <= nuclear_charge,
+                 ArrayErrorCode::kNumeric);
+    return nuclear_charge - as<std::uint64_t>(charge);
+  }
+  const auto extra = as<std::uint64_t>(-(charge + 1)) + 1;
+  ArrayRequire(
+      extra <= std::numeric_limits<std::uint64_t>::max() - nuclear_charge,
+      ArrayErrorCode::kOverflow);
+  return nuclear_charge + extra;
+}
+constexpr void ConvertCentersToBohr(std::span<NuclearCenter> centers,
+                                    LengthUnit unit) {
+  for (auto& center : centers) {
+    for (double& position : center.position) {
+      if (unit == LengthUnit::kAngstrom) {
+        position /= kBohrInAngstrom;
+      }
+      if (position == 0) {
+        position = 0.;
+      }
+    }
+  }
+}
 struct MoleView {
   std::span<const CenterBasis> assignments;
   std::span<const NuclearCenter> centers;
@@ -175,6 +241,9 @@ class Mole {
   std::shared_ptr<const MoleOwner> ResourceOwner() const {
     return owner_;
   }
+  // Remaining controlled capacity for an owning molecule. The absolute
+  // process ceiling comes from the caller and never triggers a collective.
+  std::size_t AvailableBytes(std::size_t process_limit) const;
   // Owning snapshot, including when the source uses the low-level borrowed API.
   Mole WithGeometry(std::span<const NuclearCenter> centers,
                     LengthUnit unit) const;
@@ -185,13 +254,19 @@ class Mole {
 
  private:
   friend class MoleOwner;
+  friend class AuxiliaryBasis;
   friend class DF;
+  struct Prepared {
+    MoleMemory memory;
+    std::uint64_t electrons;
+  };
   Mole(std::span<const CenterBasis> assignments,
        std::span<const BasisView> bases, std::span<const NuclearCenter> centers,
        std::int64_t charge, LengthUnit unit,
        std::shared_ptr<const MoleOwner> owner, Allocator allocator,
        std::size_t max_memory,
-       std::shared_ptr<const CoulombFactors> coulomb = {});
+       std::shared_ptr<const CoulombFactors> coulomb = {},
+       std::optional<Prepared> prepared = {}, const Mole* snapshot = nullptr);
   // Declared first: vectors and PMR adapter must die before their owner.
   std::shared_ptr<const MoleOwner> owner_;
   std::shared_ptr<const CoulombFactors> coulomb_;
@@ -219,24 +294,26 @@ inline MoleMemory Mole::Plan(std::span<const CenterBasis> assignments,
                  ArrayErrorCode::kLayout);
   }
   const auto counts = CountBasisLayout(assignments, bases);
-  const auto offsets =
-      ArraySizeAdd(ArraySizeAdd(assignments.size(), 1),
-                   ArrayMultiply(3, ArraySizeAdd(counts.shells, 1)));
-  auto bytes = ArrayMultiply(
-      assignments.size(),
-      sizeof(CenterBasis) + sizeof(NuclearCenter) + sizeof(BasisDigest));
-  bytes = ArraySizeAdd(bytes, ArrayMultiply(bases.size(), sizeof(BasisView)));
-  bytes = ArraySizeAdd(
-      bytes, ArrayMultiply(counts.shells, sizeof(BasisShellInstance)));
-  bytes = ArraySizeAdd(bytes, ArrayMultiply(offsets, sizeof(std::size_t)));
-  return {counts, bytes};
+  return PlanMoleMemory(assignments.size(), bases.size(), counts);
 }
 
 inline Mole::Mole(std::span<const CenterBasis> assignments,
                   std::span<const BasisView> bases,
                   std::span<const NuclearCenter> centers, std::int64_t charge,
                   LengthUnit unit, Allocator allocator, std::size_t max_memory)
-    : budget_(allocator, MoleMemoryBytes(max_memory)),
+    : Mole(assignments, bases, centers, charge, unit, {}, allocator,
+           max_memory) {}
+
+inline Mole::Mole(std::span<const CenterBasis> assignments,
+                  std::span<const BasisView> bases,
+                  std::span<const NuclearCenter> centers, std::int64_t charge,
+                  LengthUnit unit, std::shared_ptr<const MoleOwner> owner,
+                  Allocator allocator, std::size_t max_memory,
+                  std::shared_ptr<const CoulombFactors> coulomb,
+                  std::optional<Prepared> prepared, const Mole* snapshot)
+    : owner_(std::move(owner)),
+      coulomb_(std::move(coulomb)),
+      budget_(allocator, MoleMemoryBytes(max_memory)),
       allocator_(budget_.GetAllocator()),
       max_memory_(max_memory),
       resource_(allocator_),
@@ -247,54 +324,41 @@ inline Mole::Mole(std::span<const CenterBasis> assignments,
       offsets_(&resource_),
       center_basis_values_(&resource_),
       charge_(charge) {
-  const auto plan = Plan(assignments, bases);
+  // Only the private owner path can supply immutable payloads already
+  // verified by ParseNwchem or Clone. Raw inputs still need the full check.
+  if (snapshot) {
+    prepared = Prepared{
+        PlanMoleMemory(assignments.size(), bases.size(), snapshot->counts_),
+        snapshot->electrons_};
+  }
+  const auto plan = prepared ? prepared->memory
+                    : owner_
+                        ? PlanMoleMemory(assignments.size(), bases.size(),
+                                         CountBasisLayout(assignments, bases))
+                        : Plan(assignments, bases);
   counts_ = plan.layout;
   ArrayRequire(centers.size() == assignments.size() &&
                unit <= LengthUnit::kAngstrom);
-  std::uint64_t nuclear_charge = 0;
-  for (const auto& center : centers) {
-    ArrayRequire(center.charge <= 118 &&
-                     center.model <= NuclearModel::kGaussian &&
-                     std::isfinite(center.zeta) &&
-                     (center.model == NuclearModel::kPoint ? center.zeta == 0
-                                                           : center.zeta > 0),
-                 ArrayErrorCode::kNumeric);
-    for (double position : center.position) {
-      ArrayRequire(std::isfinite(position) &&
-                       (unit == LengthUnit::kBohr ||
-                        std::isfinite(position / kBohrInAngstrom)),
-                   ArrayErrorCode::kNumeric);
-    }
-    ArrayRequire(
-        nuclear_charge <=
-            as<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) -
-                center.charge,
-        ArrayErrorCode::kOverflow);
-    nuclear_charge += center.charge;
-  }
-  if (charge >= 0) {
-    ArrayRequire(as<std::uint64_t>(charge) <= nuclear_charge,
-                 ArrayErrorCode::kNumeric);
-    electrons_ = nuclear_charge - as<std::uint64_t>(charge);
-  } else {
-    const auto extra = as<std::uint64_t>(-(charge + 1)) + 1;
-    ArrayRequire(
-        extra <= std::numeric_limits<std::uint64_t>::max() - nuclear_charge,
-        ArrayErrorCode::kOverflow);
-    electrons_ = nuclear_charge + extra;
+  electrons_ =
+      prepared ? prepared->electrons : MoleElectronCount(centers, charge, unit);
+  // Preserve the PMR allocation failure contract even on early rejection.
+  if (plan.payload_bytes > allocator_.AvailableBytes()) {
+    throw std::bad_alloc{};
   }
   assignments_.assign(assignments.begin(), assignments.end());
   bases_.assign(bases.begin(), bases.end());
   centers_.assign(centers.begin(), centers.end());
-  for (auto& center : centers_) {
-    for (double& position : center.position) {
-      if (unit == LengthUnit::kAngstrom) {
-        position /= kBohrInAngstrom;
-      }
-      if (position == 0) {
-        position = 0.;
-      }
-    }
+  if (snapshot) {
+    shells_ = snapshot->shells_;
+    offsets_ = snapshot->offsets_;
+    center_basis_values_ = snapshot->center_basis_values_;
+    layout_hash_ = snapshot->layout_hash_;
+    state_hash_ = snapshot->state_hash_;
+    allocator_ = allocator;
+    return;
+  }
+  if (!prepared) {
+    ConvertCentersToBohr(centers_, unit);
   }
   shells_.resize(counts_.shells);
   const auto atoms = assignments.size();
@@ -305,7 +369,8 @@ inline Mole::Mole(std::span<const CenterBasis> assignments,
       assignments, bases, shells_, offsets.first(atoms + 1),
       {offsets.subspan(atoms + 1, shell_offsets),
        offsets.subspan(atoms + 1 + shell_offsets, shell_offsets),
-       offsets.subspan(atoms + 1 + 2 * shell_offsets, shell_offsets)});
+       offsets.subspan(atoms + 1 + 2 * shell_offsets, shell_offsets)},
+      counts_);
   center_basis_values_.resize(atoms);
   for (std::size_t i = 0; i < atoms; ++i) {
     center_basis_values_[i] =
@@ -316,6 +381,9 @@ inline Mole::Mole(std::span<const CenterBasis> assignments,
   const auto identity = IdentifyMole(View());
   layout_hash_ = identity.layout;
   state_hash_ = identity.state;
+  if (owner_) {
+    allocator_ = allocator;
+  }
 }
 
 inline MoleIdentity IdentifyMole(MoleView input) {

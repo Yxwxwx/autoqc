@@ -455,8 +455,9 @@ bool BlasGemm(BlasOperation op_a, BlasOperation op_b, std::size_t m,
         op_a == BlasOperation::kNone && op_b == BlasOperation::kAdjoint &&
         alpha.imag() == 0 && beta.imag() == 0) {
       const auto hermitian = [&] {
-        if (beta == T{})
+        if (beta == T{}) {
           return true;
+        }
         for (auto i = 0UZ; i < m; ++i) {
           if (c[i * ldc + i].imag() != 0) {
             return false;
@@ -552,7 +553,9 @@ template <class T>
   requires(std::is_same_v<T, double> || std::is_same_v<T, std::complex<double>>)
 bool BlasTryAxpy(std::size_t n, T alpha, const T* x, T* y) {
 #if defined(AUTOQC_USE_MKL) || defined(AUTOQC_USE_CBLAS)
-  if (n >= 4096 && n <= BlasCapabilities::kIntegerLimit && alpha != T{}) {
+  // Complex AXPY amortizes the call even on short Davidson columns.
+  constexpr auto kMinimum = std::is_same_v<T, double> ? 4096UZ : 128UZ;
+  if (n >= kMinimum && n <= BlasCapabilities::kIntegerLimit && alpha != T{}) {
     if constexpr (std::is_same_v<T, double>) {
       cblas_daxpy(as<int>(n), alpha, x, 1, y, 1);
     } else {

@@ -20,6 +20,7 @@
 #include "scf/iteration.hpp"
 #include "scf/jk.hpp"
 #include "utils/allocator.hpp"
+#include "utils/blas.hpp"
 #include "utils/cast.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
@@ -344,8 +345,9 @@ class SCFJKService {
           return d.occupied && d.occupied->columns.shape()[1] <= columns_ &&
                  d.occupied->weight == densities.front().occupied->weight;
         })) {
-      for (auto h = 0UZ; h < rhs_; ++h)
+      for (auto h = 0UZ; h < rhs_; ++h) {
         densities[h].occupied->PackInto(Columns(h));
+      }
       header_[std::to_underlying(kFlags)] |=
           densities.front().occupied->weight == 1 ? 4 : 8;
     }
@@ -626,8 +628,9 @@ class SCFJKService {
           report = local_.Compute(inputs, outputs, with_j, with_k,
                                   GtoWrite::kAssign, RequestLevel(), range_);
         }
-        for (auto& d : inputs)
+        for (auto& d : inputs) {
           d.occupied = nullptr;
+        }
         ArrayRequire(report.integral_batches ==
                          partitions_[Stage(RequestLevel())].local_batches,
                      ArrayErrorCode::kBackend);

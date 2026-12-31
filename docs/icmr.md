@@ -76,13 +76,33 @@ See runnable single-file examples:
 
 ### Orbital Partition and Integrals
 
+`ICPlanIntegrals<T>(dims, demand)` sizes only the integral blocks needed by
+the requested method. This permits a compile-time check of block offsets and
+bytes without forming the fourth power of the entire orbital dimension.
+The runtime admission check also accounts for the live reference, the
+molecule and process limits, and the common capacity of participating ranks.
+
 Orbitals are partitioned as `[frozen | inactive (I) | active (A) | external (E)]` while strictly preserving the accepted MCSCF orbital frame, signs, and Kramers partner pairing.
 
 For fitted four-component Dirac–Coulomb references with SSSS, the partition
 contains only the electronic columns selected by the SCF energy projector.
 Their original column numbers survive the projection. Frozen and inactive
-spinors enter the closed density and energy. Only the correlated Fock block
-is transformed and broadcast. A four-component reference with Gaunt, Breit,
+spinors enter the closed density and energy. Without frozen orbitals, a
+Coulomb request with at least two external legs already provides the blocks
+needed to build the core Fock matrix. Each inactive orbital contributes
+`2(pq|ii) − (pi|iq)` for spatial orbitals or `<pi||qi>` for spinors to
+`F[p,q]`, starting from `h[p,q]`. This uses the scaled integrals once.
+The closed energy adds the inactive trace of `h + F` to the classical energy
+for spatial orbitals, and half that trace for spinors. Frozen and active-only
+requests use the AO response. Only the correlated core Fock block and the
+closed energy need broadcasting for this step.
+
+For unfitted spatial integrals, ranks split the first MO index of each
+transformation of spherical s4. If a rank cannot fit the packed source or
+its transform, rank zero streams shell quartets through a half-transformed
+bra and publishes the canonical MO blocks. Unfitted two-component integrals
+use bounded batches of spinor transformations. Neither path requires a
+second complete copy of the MO tensor. A four-component reference with Gaunt, Breit,
 omitted SSSS or no joint RKB fit is rejected at the IC boundary.
 
 The generated spinor RI/CD contraction evaluates one block per ordered
@@ -196,6 +216,13 @@ const auto roots = autoqc::MRCI(hf, casscf).Run(context, ci);
 
 For one state, full-Fock CASPT2 and MRCISD with a tiled external ladder can share the single resident transition. Each rank must have room for its copy. The planner assigns each generated Wick output to one rank, estimates work from operand and result sizes, and includes the external ladder cost on rank zero. Each worker prepares just the dependencies of its assigned outputs. Shared intermediates may be computed on several workers. The existing channel reduction combines the disjoint contributions. The external ladder stays on its original owner. A disk-backed transition or a failed copy keeps the original transition assignment.
 
+When a class has one active generator and its metric retains that generator,
+CASPT2 and MRCISD apply the conjugated scalar to the existing source buffer.
+Single-state CASPT2 also keeps its verified image and solution alive for
+the Hylleraas product. Only explicit out-of-core storage writes these
+columns to HDF5. Multistate solves still retain the columns needed for
+cross-state contractions.
+
 Cross-node publication of large fitted MO blocks can omit one triangle
 when both pair domains coincide or an individual pair has repeated domains.
 For spinor `<pq||rs>`, pair exchange conjugates the value and an intra-pair
@@ -203,6 +230,39 @@ swap negates it. For real `(pq|rs)` both operations preserve the value.
 A resident real external ladder may also keep both pair-parity matrices
 for repeated applications. `eri_packed_bytes` counts these matrices along
 with the original pair rows. The work columns remain solver scratch.
+For at least 40 real external orbitals the molecular driver can also
+reuse its private, semicanonical eightfold-symmetric EEEE block. It
+packs the lower triangles in place, then uses the remaining elements
+for the two parity matrices and their largest trial block. These bytes
+are already charged to input storage. A borrowed, unverified or too
+small block keeps the ordinary dense program. Only ranks owning an
+external transition prepare the pair values.
+
+Spinor MRCISD can also reduce the two spectator indices when the
+generated Wick expression proves that interchanging them changes the
+sign. The ladder works on at most 64 columns of the strict triangle at
+a time, then scatters both signs. Equal extents alone keep the full
+domain. Compact triangular storage and the disk path need no extra
+columns.
+
+For a raw metric of order 512 or larger, the Hermitian solve prefers
+divide and conquer. Its temporary arrays fit within the full-rank
+metric plan. A tighter scratch allocator or an LP64 work length
+overflow selects QR before the solve. Both drivers retain the same
+negative-eigenvalue gate, rank threshold and Gram checks.
+
+When the backend supports a thread limit local to the caller, a dense
+metric block larger than 256 rows can use the rank's thread budget for
+its eigensolve and basis transformations. The scope restores the local
+limit before returning. OpenMP workers do not start a second team.
+
+With two ranks, a resident single-state or MS-MR FIC-NEVPT2 calculation
+can assign AAAV and CAAA to different ranks. This requires the full
+class set, no symmetry splitting, nonempty external tuples and at least
+512 rows in both active metrics. Each rank solves its class once, then
+the two ranks combine the effective Hamiltonian and norm contributions
+and exchange the per-class diagnostics. Other layouts retain the
+block or tuple distribution. Disk-backed solves keep their I/O order.
 
 `result.profile` reports rank-local RDM, active-class, external-integral, root-column and solver-bank traffic in bytes, operator applications, binding and execution time, and the measured child allocator peak. The molecular input construction has separate live and peak counters. `planned_bytes` is the preparation admission estimate, `retained_basis_bytes` accounts for the retained transforms, source columns and spectra, and `solver_live_bytes` is sampled immediately before solver workspace admission. Each class reports raw and retained metric extrema, rank, largest symmetry block, maximum Gram defect and discarded-space source norm. The full-Fock and MRCISD applications still couple distinct excitation classes.
 

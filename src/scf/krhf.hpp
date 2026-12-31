@@ -26,6 +26,8 @@
 #include "scf/smh.hpp"
 #include "scf/soscf.hpp"
 #include "utils/allocator.hpp"
+#include "utils/blas.hpp"
+#include "utils/cast.hpp"
 #include "utils/kramers.hpp"
 #include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
@@ -549,7 +551,7 @@ class KramersReferenceDriver
           ArrayErrorCode::kLayout);
       const JKPlan<Scalar> plan(owned.View(), request, algorithm,
                                 GtoSymmetry::kS1, owned.GetAllocator(), context,
-                                limit);
+                                limit, {}, rhs);
       JKWorkspace<Scalar> workspace(
           plan, rhs, owned.GetAllocator(),
           JKContractionPolicy(algorithm, GtoSymmetry::kS1, rhs,

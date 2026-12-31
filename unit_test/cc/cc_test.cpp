@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <complex>
 #include <concepts>
 #include <cstddef>
 #include <cstdlib>
@@ -12,16 +13,18 @@
 
 #include <gtest/gtest.h>
 
-#include "cc/distributed_uccsd.hpp"
+#include "cc/distributed_ccsd.hpp"
+#include "cc/distributed_uccsd.hpp"  // IWYU pragma: keep
 #include "cc/hierarchy_orbital.hpp"
 #include "cc/iteration.hpp"
 #include "cc/kernels.hpp"
-#include "cc/molecular_distributed.hpp"
+#include "cc/molecular_distributed.hpp"  // IWYU pragma: keep
 #include "df.hpp"
 #include "mol/gto_types.hpp"
 #include "mol/mole_builder.hpp"
 #include "mp/mp.hpp"
 #include "scf/ghf.hpp"
+#include "scf/guess.hpp"
 #include "scf/iteration.hpp"
 #include "scf/jk.hpp"
 #include "scf/rhf.hpp"
@@ -100,8 +103,35 @@ static CCSDOptions CCSDTTestOptions() {
 }
 
 TEST(CCSD, RealLadderKeepsBothPairParities) {
+  constexpr CCSDFieldLayout reduced_fields{3, 5, 2, true},
+      full_fields{3, 5, 2, false};
+  static_assert(reduced_fields.Needs(9) && !reduced_fields.Needs(6));
+  static_assert(reduced_fields.LocalBytes<double>(2, 0) <
+                full_fields.LocalBytes<double>(2, 0));
+  static_assert(reduced_fields.LocalBytes<double>(2, 1) <
+                full_fields.LocalBytes<double>(2, 1));
+  constexpr CCSDLayout<double, 1> compact({3}, {5}, true), dense({3}, {5});
+  constexpr CCSDLayout<double, 1, true> disk({3}, {5});
+  static_assert(compact.memory.Bytes() < dense.memory.Bytes() &&
+                disk.memory.counts[19] == 0);
+  static_assert(compact.shapes[21] == std::array{3UZ, 3UZ, 5UZ, 5UZ} &&
+                compact.sources[16] == 7);
+  static_assert(compact.amplitudes.offsets[1] == 15 &&
+                compact.amplitudes.elements == 240);
+  static_assert(compact.WorkingBytes(7, 11) ==
+                compact.memory.Bytes() + 240 * sizeof(double) + 11);
+  constexpr CCSDLayout<double, 2> spin({3, 2}, {5, 7}, true);
+  static_assert(spin.shapes[59] == std::array{3UZ, 2UZ, 5UZ, 7UZ});
+  // (oo|vv) shares (vv|oo) only for the same MO basis.
+  static_assert(spin.sources[20] == 11 && spin.sources[36] == 36);
+  EXPECT_THROW((void)(CCSDLayout<std::complex<double>, 1>({3}, {5}, true)),
+               ArrayError);
   constexpr auto n = 5UZ, k = 3UZ;
   const WickRealPairLadder ladder(n, {});
+  const CCSDLayout<double, 1> reduced({k}, {n}, true, &ladder);
+  EXPECT_EQ(reduced.memory.counts[19], ladder.Elements(225));
+  EXPECT_THROW((void)(CCSDLayout<double, 1>({k}, {n + 1}, true, &ladder)),
+               ArrayError);
   std::array<double, k * n * n> factors{};
   std::array<double, n * n * 4> trial{}, result{};
   const NDArray<double, 3> b(factors, {k, n, n});

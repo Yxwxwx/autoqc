@@ -3,16 +3,18 @@
 
 #include <algorithm>
 #include <complex>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <memory_resource>
 #include <span>
 #include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
+#include "mol/mole.hpp"
+#include "scf/jk.hpp"
 #include "scf/rkb.hpp"
 #include "utils/allocator.hpp"
 #include "utils/cast.hpp"
@@ -21,7 +23,7 @@
 
 namespace autoqc {
 
-enum class CIDensityTimeParity { kEven, kOdd };
+enum class CIDensityTimeParity : std::uint8_t { kEven, kOdd };
 
 // Chemists' integrals for a certified Kramers frame. Coulomb is time-even on
 // each density leg; Gaunt and Breit are time-odd. Keep those components apart.
@@ -151,6 +153,7 @@ class CIRawKramersERI {
     ArrayRequire(offset == elements, ArrayErrorCode::kLayout);
   }
 
+  ~CIRawKramersERI() = default;
   CIRawKramersERI(const CIRawKramersERI&) = delete;
   CIRawKramersERI& operator=(const CIRawKramersERI&) = delete;
 

@@ -10,6 +10,9 @@
 #include <tuple>
 #include <utility>
 
+#include "utils/allocator.hpp"
+#include "utils/blas.hpp"
+#include "utils/lapack.hpp"
 #include "utils/mixing.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/solver.hpp"
@@ -47,6 +50,8 @@ struct CCSDReport {
   double reference_energy = 0, correlation_energy = 0, imaginary_energy = 0;
   double residual_norm = 0, energy_change = 0;
   std::size_t iterations = 0, occupied = 0, virtuals = 0, frozen_core = 0;
+  // Public report fields retain the DIIS spelling.
+  // NOLINTNEXTLINE(readability-identifier-naming)
   std::size_t DIIS_extrapolations = 0, DIIS_fallbacks = 0;
   std::array<std::size_t, 2> spin_occupied{}, spin_virtuals{};
   std::size_t controlled_peak_upper_bound_bytes = 0, external_payload_bytes = 0;
@@ -153,9 +158,8 @@ static void CCSDIterate(std::span<T> amplitudes, std::span<T> residual,
     }
     previous = energy;
     if constexpr (stream) {
-      ArrayRequire(
-          std::isfinite(update_norm) && std::isfinite(space.Norm(next)),
-          ArrayErrorCode::kNumeric);
+      ArrayRequire(std::isfinite(update_norm) && SolverFiniteNorm(space, next),
+                   ArrayErrorCode::kNumeric);
       mixing.StoreStagedState(slot);
       history = updated;
     } else {

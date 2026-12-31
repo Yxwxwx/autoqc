@@ -8,14 +8,13 @@
 #include <complex>
 #include <concepts>
 #include <cstddef>
+#include <cstdint>
 #include <initializer_list>
-#include <memory_resource>
 #include <numeric>
 #include <optional>
 #include <span>
 #include <string_view>
 #include <system_error>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -23,6 +22,7 @@
 #include "mol/basis.hpp"
 #include "mol/gto_types.hpp"
 #include "mol/mole.hpp"
+#include "mol/mole_builder.hpp"
 #include "mol/selection.hpp"
 #include "mol/symmetry.hpp"
 #include "orbitals/atomic.hpp"
@@ -30,11 +30,17 @@
 #include "orbitals/pm.hpp"
 #include "orbitals/projection.hpp"
 #include "scf/dhf.hpp"
+#include "scf/dirac.hpp"
 #include "scf/iteration.hpp"
 #include "scf/symmetry_state.hpp"
 #include "utils/allocator.hpp"
 #include "utils/cast.hpp"
+#include "utils/double_group.hpp"
+#include "utils/kramers.hpp"
+#include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
+#include "utils/orthogonalization.hpp"
+#include "utils/point_group.hpp"
 #include "utils/solver.hpp"
 #include "utils/symmetry_basis.hpp"
 #include "wavefunction.hpp"
@@ -541,9 +547,9 @@ auto AVASFromFactor(const HF& hf, const SCFResult<AVASScalar<HF>>& reference,
 
 template <class HF>
   requires std::same_as<AVASScalar<HF>, std::complex<double>>
-auto AVAS(const HF& hf, const SCFResult<std::complex<double>>& reference,
-          NoPairProjectedAtomic target, AVASOptions options = {},
-          std::size_t byte_limit = kMaxAllocation) {
+auto NoPairAVAS(const HF& hf, const SCFResult<std::complex<double>>& reference,
+                NoPairProjectedAtomic target, AVASOptions options,
+                std::size_t byte_limit, AVASAtomicTargetsView atomic) {
   using T = std::complex<double>;
   const auto frame = reference.Frame();
   const auto n = frame.dimension, count = n / 2;
@@ -578,7 +584,15 @@ auto AVAS(const HF& hf, const SCFResult<std::complex<double>>& reference,
   return AVASFromFactor(hf, reference, frame, projector.Dual().Adjoint(),
                         WhiteningReport{.rank = rank}, options,
                         limit - phase.Stats().live_bytes, excluded,
-                        space.identity);
+                        space.identity, atomic);
+}
+
+template <class HF>
+  requires std::same_as<AVASScalar<HF>, std::complex<double>>
+auto AVAS(const HF& hf, const SCFResult<std::complex<double>>& reference,
+          NoPairProjectedAtomic target, AVASOptions options = {},
+          std::size_t byte_limit = kMaxAllocation) {
+  return NoPairAVAS(hf, reference, target, options, byte_limit, {});
 }
 
 template <class HF>
@@ -617,7 +631,7 @@ constexpr GtoBackend DefaultAVASOverlapBackend() {
 #endif
 }
 
-static inline void CheckAVASAtomicTargetClosure(
+inline void CheckAVASAtomicTargetClosure(
     const Mole& source, AoRepresentation representation,
     std::span<const AtomicOrbitalLabel> labels, SCFPointGroupStateView symmetry,
     Allocator allocator) {
@@ -681,7 +695,6 @@ auto AVAS(const HF& hf, const SCFResult<AVASScalar<HF>>& reference,
   const auto frame = reference.Frame();
   const auto limit = std::min(byte_limit, mol.MaxMemoryBytes());
   ArrayRequire(reference.Bytes() <= limit, ArrayErrorCode::kWorkspace);
-  ArrayRequire(frame.layout != AOFrameLayout::kRkb, ArrayErrorCode::kLayout);
   const auto run = [&]<LapackScalar U>(bool lift) {
     GtoRequest request{backend, GtoOperator::kOverlap, frame.representation};
     if (backend == GtoBackend::kMd) {
@@ -701,20 +714,52 @@ auto AVAS(const HF& hf, const SCFResult<AVASScalar<HF>>& reference,
           CheckAVASAtomicTargetClosure(source, frame.representation, labels,
                                        reference.PointGroupState(), alloc);
           const auto m = cross.shape()[0], n = cross.shape()[1];
+          const auto available = [&] {
+            return phase.Limit() - phase.Stats().live_bytes;
+          };
+          const AVASAtomicTargetsView atomic{source.View().bases[0].identity,
+                                             labels};
+          if constexpr (std::same_as<U, std::complex<double>>) {
+            if (frame.layout == AOFrameLayout::kRkb) {
+              ArrayRequire(frame.dimension == ArrayMultiply(2, n),
+                           ArrayErrorCode::kLayout);
+              // A minimal spinor target lives in the large component. Lift
+              // [S_LL^+ S_LT; 0] through the full electronic projector.
+              auto seed = AllocateSolverBuffer<U>(
+                  alloc, ArrayMultiply(frame.dimension, m));
+              const NDArray<U, 2> a(seed.Span(), {frame.dimension, m});
+              FillInto(a, U{});
+              {
+                const auto large = NDArraySlice::Range(0, n);
+                const auto s =
+                    reference.Overlap().SliceAxis(0, large).SliceAxis(1, large);
+                auto unit = AllocateSolverBuffer<U>(alloc, ArrayMultiply(m, m));
+                const NDArray<U, 2> identity(unit.Span(), {m, m});
+                FillInto(identity, U{});
+                for (auto j = 0UZ; j < m; ++j) {
+                  identity.At({j, j}) = 1.;
+                }
+                OrbitalProjectionWorkspace<U> projection(n, m, m, alloc,
+                                                         available());
+                projection.Compute(s, cross.Adjoint(), identity.AsConst(),
+                                   a.SliceAxis(0, large));
+              }
+              return NoPairAVAS(hf, reference, {frame, a.AsConst()}, options,
+                                ArraySizeAdd(reference.Bytes(), available()),
+                                atomic);
+            }
+          }
           auto data = AllocateSolverBuffer<U>(alloc, cross.Size());
           const NDArray<U, 2> f(data.Span(), {m, n});
           const auto report = AVASTargetFactorInto<U>(
-              metric, cross, f, alloc, options.metric_cutoff,
-              phase.Limit() - phase.Stats().live_bytes);
+              metric, cross, f, alloc, options.metric_cutoff, available());
           const auto kept = f.SliceAxis(0, NDArraySlice::Range(0, report.rank));
           const auto finish = [&](NDArray<const T, 2> factor) {
             auto target = report;
             target.rank = factor.shape()[0];
-            return AVASFromFactor(
-                hf, reference, frame, factor, target, options,
-                ArraySizeAdd(reference.Bytes(),
-                             phase.Limit() - phase.Stats().live_bytes),
-                {}, {}, {source.View().bases[0].identity, labels});
+            return AVASFromFactor(hf, reference, frame, factor, target, options,
+                                  ArraySizeAdd(reference.Bytes(), available()),
+                                  {}, {}, atomic);
           };
           if constexpr (std::same_as<T, U>) {
             ArrayRequire(!lift && frame == atomic_frame,
@@ -748,52 +793,93 @@ auto AVAS(const HF& hf, const SCFResult<AVASScalar<HF>>& reference,
   return run.template operator()<T>(false);
 }
 
-// An element label such as "N 2p" selects the entire shell on every
-// matching center. Use AtomicOrbitalTarget for explicit center/component IDs.
-template <class HF>
+// "N 2p" selects a complete shell on every N center. The actual target
+// binds to a scientific snapshot only after the SCF reference is known.
+struct AVASLabel {
+  static constexpr std::string_view kAngular = "spdfghiklmnoqrtuvwxyz";
+  std::uint32_t element;
+  std::size_t shell = 0, l;
+
+  template <std::size_t n>
+  explicit(false) consteval AVASLabel(const char (&text)[n])
+      : AVASLabel(std::string_view{text, n - 1}) {
+    ArrayRequire(text[n - 1] == '\0', ArrayErrorCode::kLayout);
+  }
+  explicit(false) constexpr AVASLabel(
+      const std::convertible_to<std::string_view> auto& text) {
+    const std::string_view label(text);
+    const auto space = label.find(' ');
+    ArrayRequire(space != std::string_view::npos && label.size() - space >= 3,
+                 ArrayErrorCode::kLayout);
+    element = ElementNumber(label.substr(0, space));
+    l = kAngular.find(label.back());
+    const auto last = label.data() + label.size() - 1;
+    const auto parsed = std::from_chars(label.data() + space + 1, last, shell);
+    ArrayRequire(element && l != std::string_view::npos && shell > l &&
+                     parsed.ec == std::errc{} && parsed.ptr == last,
+                 ArrayErrorCode::kLayout);
+  }
+  template <std::size_t atoms>
+  constexpr std::size_t Count(const MoleSpec<atoms>& spec) const {
+    auto count = 0UZ;
+    for (auto i = 0UZ; i < atoms; ++i) {
+      count += spec.Center(i).element == element;
+    }
+    ArrayRequire(count != 0, ArrayErrorCode::kBounds);
+    return count;
+  }
+};
+
+template <class Labels>
+concept AVASLabelList =
+    std::same_as<Labels, std::initializer_list<AVASLabel>> ||
+    std::same_as<Labels, std::initializer_list<std::string_view>>;
+
+template <class HF, AVASLabelList Labels = std::initializer_list<AVASLabel>>
   requires(!std::same_as<typename HF::WaveFunctionType, UhfWaveFunction>)
 auto AVAS(const HF& hf, const SCFResult<AVASScalar<HF>>& reference,
-          std::initializer_list<std::string_view> labels,
-          AVASOptions options = {}, std::size_t byte_limit = kMaxAllocation,
+          Labels labels, AVASOptions options = {},
+          std::size_t byte_limit = kMaxAllocation,
           GtoBackend backend = DefaultAVASOverlapBackend()) {
   const auto& mol = reference.Molecule();
   const auto input = mol.View();
-  const auto visit = [&](auto&& consume) {
-    for (const auto label : labels) {
-      const auto space = label.find(' ');
-      ArrayRequire(space != std::string_view::npos && label.size() - space >= 3,
-                   ArrayErrorCode::kLayout);
-      const auto element = ElementNumber(label.substr(0, space));
-      const auto l =
-          std::string_view("spdfghiklmnoqrtuvwxyz").find(label.back());
-      std::size_t shell = 0;
-      const auto last = label.data() + label.size() - 1;
-      const auto parsed =
-          std::from_chars(label.data() + space + 1, last, shell);
-      ArrayRequire(element != 0 && l != std::string_view::npos && shell > l &&
-                       parsed.ec == std::errc{} && parsed.ptr == last,
-                   ArrayErrorCode::kLayout);
-      bool matched = false;
-      for (std::size_t i = 0; i < input.assignments.size(); ++i) {
-        if (input.assignments[i].element == element) {
-          consume(AtomicOrbitalTarget{MakeCenterId(input, i), shell, l});
-          matched = true;
-        }
-      }
-      ArrayRequire(matched, ArrayErrorCode::kBounds);
-    }
-  };
+  std::array<std::size_t, 119> counts{};
+  for (const auto center : input.assignments) {
+    ArrayRequire(center.element < counts.size(), ArrayErrorCode::kBounds);
+    ++counts[center.element];
+  }
   std::size_t size = 0;
-  visit([&](const auto&) { size = ArraySizeAdd(size, 1); });
+  for (const AVASLabel label : labels) {
+    ArrayRequire(label.element && label.element < counts.size() &&
+                     label.l < AVASLabel::kAngular.size() &&
+                     label.shell > label.l,
+                 ArrayErrorCode::kLayout);
+    ArrayRequire(counts[label.element], ArrayErrorCode::kBounds);
+    size = ArraySizeAdd(size, counts[label.element]);
+  }
   const auto bytes = ArrayMultiply(size, sizeof(AtomicOrbitalTarget));
   const auto limit = std::min(byte_limit, mol.MaxMemoryBytes());
   ArrayRequire(bytes <= limit, ArrayErrorCode::kWorkspace);
   PmrResource target_resource(mol.GetAllocator());
   std::pmr::vector<AtomicOrbitalTarget> targets(&target_resource);
   targets.reserve(size);
-  visit([&](const auto& target) { targets.push_back(target); });
+  for (const AVASLabel label : labels) {
+    for (auto i = 0UZ; i < input.assignments.size(); ++i) {
+      if (input.assignments[i].element == label.element) {
+        targets.push_back({MakeCenterId(input, i), label.shell, label.l});
+      }
+    }
+  }
   return AVAS(hf, reference, std::span<const AtomicOrbitalTarget>(targets),
               options, limit - bytes, backend);
+}
+
+template <class HF, AVASLabelList Labels = std::initializer_list<AVASLabel>>
+  requires requires(const HF& hf) { hf.LatestResult(); }
+auto AVAS(const HF& hf, Labels labels, AVASOptions options = {}) {
+  const auto& reference = hf.LatestResult();
+  ArrayRequire(reference.Report().converged, ArrayErrorCode::kNumeric);
+  return AVAS(hf, reference, labels, options);
 }
 
 template <LapackScalar T>

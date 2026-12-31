@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "utils/allocator.hpp"
+#include "utils/blas.hpp"
 #include "utils/cast.hpp"
 #include "utils/ga.hpp"
 #include "utils/lapack.hpp"
@@ -51,6 +52,7 @@ class GlobalArraySpace {
 
   class Bank {
    public:
+    ~Bank() = default;
     Bank(const Bank&) = delete;
     Bank& operator=(const Bank&) = delete;
     Bank(Bank&&) = default;

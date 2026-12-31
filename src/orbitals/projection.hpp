@@ -33,7 +33,7 @@ class OrbitalProjectionWorkspace {
                              std::size_t columns, Allocator allocator,
                              std::size_t limit = kMaxAllocation)
       : n_(target), m_(source), capacity_(columns) {
-    const auto size = WhiteningWorkspace<T>(n_);
+    const auto size = WhiteningWorkspace<T>(n_, true, Whitening::kCanonical);
     numeric_plan_.Add(std::array{n_, n_});
     numeric_plan_.Add(std::array{n_, m_});
     numeric_plan_.Add(std::array{n_, std::max(m_, capacity_)});
@@ -275,7 +275,7 @@ class MetricProjectorWorkspace {
                      frame.representation == AoRepresentation::kSpherical)) &&
                        frame.small_component_scale == 1),
         ArrayErrorCode::kLayout);
-    const auto white = WhiteningWorkspace<T>(n_);
+    const auto white = WhiteningWorkspace<T>(n_, true, Whitening::kCanonical);
     const auto svd = SvdWorkspace<T>(n_, m_);
     ArrayRequire(white.integer == 0 && svd.integer == 0,
                  ArrayErrorCode::kBackend);

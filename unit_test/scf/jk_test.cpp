@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <complex>
+#include <concepts>
 #include <cstddef>
 #include <limits>
 #include <new>
@@ -17,11 +18,39 @@
 #include "mol/mole_builder.hpp"
 #include "scf/rkb.hpp"
 #include "utils/cast.hpp"
+#include "utils/combinatorics.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
 #include "utils/threading.hpp"
 
 namespace autoqc {
+
+static_assert([] {
+  using enum DiracCoulombLevel;
+  for (auto interaction : {DiracInteraction::kCoulomb, DiracInteraction::kGaunt,
+                           DiracInteraction::kBreit}) {
+    for (bool ssss : {true, false}) {
+      const auto table = RkbTermTable::Make(
+          {.interaction = interaction, .with_ssss = ssss}, RkbCoulomb::kFull);
+      const auto mixed = table.Active(kSSLL);
+      const auto magnetic = interaction != DiracInteraction::kCoulomb;
+      if (table.Active(kLLLL).size() != 1 ||
+          table.Active(kSSSS).size() != 3UZ + ssss + 4UZ * magnetic ||
+          mixed.size() !=
+              (magnetic && (!ssss || interaction == DiracInteraction::kGaunt)
+                   ? 7UZ
+                   : 3UZ)) {
+        return false;
+      }
+      for (auto i = 0UZ; i < mixed.size(); ++i) {
+        if (mixed[i] != i + (ssss && i >= 3)) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}());
 
 TEST(JK, LibcintP1VXP1MatchesPySCFGeneralContractions) {
   BudgetAllocator<true> budget(SystemAllocator(), 8UZ * 1024 * 1024);

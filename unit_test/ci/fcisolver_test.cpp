@@ -1,25 +1,49 @@
 #include "ci/fcisolver.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
 #include <complex>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <limits>
 #include <span>
 
 #include <gtest/gtest.h>
 
+#include "ao2mo/plan.hpp"
 #include "ci/abelian_space.hpp"
 #include "ci/checkpoint.hpp"
 #include "ci/integrals.hpp"
+#include "ci/sigma.hpp"
+#include "ci/space.hpp"
+#include "ci/spatial_space.hpp"
 #include "ci/stp_sigma.hpp"
 #include "ci/stp_space.hpp"
+#include "method.hpp"
+#include "mol/basis.hpp"
+#include "mol/mole.hpp"
 #include "sparse_input_check.hpp"
+#include "utils/allocator.hpp"
+#include "utils/blas.hpp"
 #include "utils/cast.hpp"
 #include "utils/double_group.hpp"
+#include "utils/eigensolver.hpp"
+#include "utils/msg.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/orthogonalization.hpp"
+#include "utils/parallel.hpp"
+#include "utils/point_group.hpp"
+#include "utils/resources.hpp"
+#include "utils/scratch.hpp"
+#include "utils/solver.hpp"
+#include "utils/storage.hpp"
+#include "utils/threading.hpp"
+#include "wavefunction.hpp"
 
 namespace autoqc {
 
@@ -55,14 +79,15 @@ static void CheckNativeRoundoffProjection() {
   EXPECT_EQ(values, invalid);
 }
 
+template <std::size_t modes = kModes>
 struct CIComplexFixture {
-  std::array<std::size_t, kModes> columns{0, 1, 2, 3};
-  std::array<CIComplex, kModes * kModes> h_values{};
-  std::array<CIComplex, kModes * kModes * kModes * kModes> g_values{};
-  NDArray<CIComplex, 2> h{h_values, {kModes, kModes}};
-  NDArray<CIComplex, 4> g{g_values, {kModes, kModes, kModes, kModes}};
+  std::array<std::size_t, modes> columns{};
+  std::array<CIComplex, modes * modes> h_values{};
+  std::array<CIComplex, modes * modes * modes * modes> g_values{};
+  NDArray<CIComplex, 2> h{h_values, {modes, modes}};
+  NDArray<CIComplex, 4> g{g_values, {modes, modes, modes, modes}};
   CIHamiltonianView<CIComplex> input{
-      {{BasisDigest{1}, AoRepresentation::kSpherical, kModes},
+      {{BasisDigest{1}, AoRepresentation::kSpherical, modes},
        {BasisDigest{2}, 1},
        {BasisDigest{3}, 1},
        columns},
@@ -74,13 +99,15 @@ struct CIComplexFixture {
 
   CIComplexFixture() {
     const auto factor = [](std::size_t p, std::size_t q) {
-      return CIComplex(.04 * (p + 1) * (q + 1), .07 * (as<double>(p) - q));
+      return CIComplex(.04 * as<double>((p + 1)) * as<double>((q + 1)),
+                       .07 * (as<double>(p) - as<double>(q)));
     };
-    for (std::size_t p = 0; p < kModes; ++p) {
-      for (std::size_t q = 0; q < kModes; ++q) {
-        h.At({p, q}) = factor(p, q) + (p == q ? -.7 + .3 * p : 0.);
-        for (std::size_t r = 0; r < kModes; ++r) {
-          for (std::size_t s = 0; s < kModes; ++s) {
+    for (std::size_t p = 0; p < modes; ++p) {
+      columns[p] = p;
+      for (std::size_t q = 0; q < modes; ++q) {
+        h.At({p, q}) = factor(p, q) + (p == q ? -.7 + .3 * as<double>(p) : 0.);
+        for (std::size_t r = 0; r < modes; ++r) {
+          for (std::size_t s = 0; s < modes; ++s) {
             const auto a = factor(p, q), b = factor(r, s);
             g.At({p, q, r, s}) = a * b + .07 * std::conj(a) * std::conj(b);
           }
@@ -100,7 +127,7 @@ TEST(FCISolver, CheckpointRestartsWithDifferentRanks) {
                                   .node_memory_bytes = 256UZ * 1024 * 1024}});
   ExecutionContext context(runtime);
   {
-    BudgetAllocator budget(SystemAllocator(), 16 * 1024 * 1024);
+    BudgetAllocator budget(SystemAllocator(), 16UZ * 1024 * 1024);
     const auto allocator = budget.GetAllocator();
     const CIComplexFixture fixture;
     constexpr std::array kWidths{2UZ, 2UZ};
@@ -318,9 +345,9 @@ static void CheckCanonicalChargePairBlocks() {
   const CISTPSectorSelection selection{labels, Group::kIdentity};
   const auto allocator = SystemAllocator();
   CISTPOperator<CIComplex, Group> packed(view, widths, selection, options,
-                                         allocator, 1024 * 1024);
+                                         allocator, 1024UZ * 1024);
   CISTPOperator<CIComplex, Group> plain(reference, widths, selection, options,
-                                        allocator, 1024 * 1024);
+                                        allocator, 1024UZ * 1024);
   ASSERT_EQ(packed.Dimension(), 4);
   const std::array<CIComplex, 4> x{1., z, -std::conj(z), .3};
   std::array<CIComplex, 4> actual{}, expected{};
@@ -406,7 +433,7 @@ static void CheckColexAcrossWordsAndElectronLimits() {
 static void CheckFullStringProductCatalogAcrossWordBoundary() {
   constexpr std::array<std::size_t, 3> kWidths{2, 63, 3};
   constexpr std::size_t kModes = 68;
-  constexpr std::size_t kLimit = 64 * 1024;
+  constexpr std::size_t kLimit = 64UZ * 1024;
   const auto allocator = SystemAllocator();
   for (const auto electrons : {0UZ, 1UZ, 2UZ, 66UZ, 67UZ, 68UZ}) {
     const CIStringProductSpace stp(kWidths, electrons, allocator, kLimit);
@@ -438,6 +465,22 @@ static void CheckFullStringProductCatalogAcrossWordBoundary() {
       }
     }
   }
+  for (const auto& widths : {std::array{3UZ, 8UZ}, std::array{8UZ, 8UZ}}) {
+    const auto modes = widths[0] + widths[1];
+    for (auto electrons = 0UZ; electrons <= modes; ++electrons) {
+      const CIStringProductSpace space(widths, electrons, allocator, kLimit);
+      std::array<CIStringProductSpace::Word, 1> bits{};
+      std::array<std::size_t, 2> scratch{};
+      for (auto i = 0UZ; i < space.Dimension(); ++i) {
+        space.UnrankInto(i, bits);
+        ASSERT_EQ(space.Rank(bits, scratch), i);
+      }
+      bits[0] ^= 1;
+      EXPECT_THROW(space.Rank(bits, scratch), ArrayError);
+      bits[0] = 1ULL << modes;
+      EXPECT_THROW(space.Rank(bits, scratch), ArrayError);
+    }
+  }
   EXPECT_THROW(CIStringProductSpace(kWidths, 2, allocator, 32), ArrayError);
   const CIStringProductSpace vacuum({}, 0, allocator, kLimit);
   vacuum.UnrankInto(0, {});
@@ -448,14 +491,14 @@ static void CheckSparseSTPDavidson(ExecutionContext& context) {
   using T = CIComplex;
   using Op = CISTPOperator<T>;
   constexpr std::array widths{kModes};
-  constexpr std::size_t bytes = 512 * 1024;
+  constexpr std::size_t bytes = 512UZ * 1024;
   BudgetAllocator budget(SystemAllocator(), bytes);
   const auto allocator = budget.GetAllocator();
   CIComplexFixture fixture;
   fixture.input.electrons = 1;
   FillInto(fixture.h, T{});
   for (std::size_t i = 0; i < kModes; ++i) {
-    fixture.h.At({i, i}) = T(.7 * i);
+    fixture.h.At({i, i}) = T(.7 * as<double>(i));
   }
   for (std::size_t i = 0; i + 1 < kModes; ++i) {
     constexpr std::array coupling{T(.01), T(0., .6), T(.4)};
@@ -468,7 +511,7 @@ static void CheckSparseSTPDavidson(ExecutionContext& context) {
   const auto reference_plan = SolverWorkspacePlan<NDArraySpace<T>>::Prepare(
       local_space, 0, 0, 0, 0, EighWorkspace<T>(kModes));
   auto reference_scratch = reference_plan.Allocate(allocator);
-  context.Require(bool(reference_scratch), ArrayErrorCode::kWorkspace);
+  context.Require(as<bool>(reference_scratch), ArrayErrorCode::kWorkspace);
   SolverWorkspace reference(reference_plan, local_space,
                             reference_scratch.Value().Span());
   context.Require(
@@ -749,7 +792,7 @@ static void CheckSparseCapacityRestart(ExecutionContext& context) {
   fixture.input.electrons = 1;
   FillInto(fixture.h, T{});
   for (auto i = 0UZ; i < kModes; ++i) {
-    fixture.h.At({i, i}) = T(.7 * i);
+    fixture.h.At({i, i}) = T(.7 * as<double>(i));
   }
   constexpr std::array couplings{T(.01), T(0., .6), T(.4)};
   for (auto i = 0UZ; i < couplings.size(); ++i) {
@@ -766,7 +809,7 @@ static void CheckSparseCapacityRestart(ExecutionContext& context) {
   space.WithLocal(initial, [&](auto tile) {
     for (auto i = 0UZ; i < tile.shape()[0]; ++i) {
       const auto row = space.LocalBegin() + i;
-      tile.At({i, 0}) = row ? T(.02 * (row + 1), .01) : T(1., .125);
+      tile.At({i, 0}) = row ? T(.02 * as<double>((row + 1)), .01) : T(1., .125);
     }
   });
   EigenSolverOptions options;
@@ -784,7 +827,7 @@ static void CheckSparseCapacityRestart(ExecutionContext& context) {
   // The full-dimensional logical plan still needs room for rotation.
   EXPECT_GT(plan.Vectors(), EigenWorkspace(space, options).Vectors());
   auto backing = plan.Allocate(allocator);
-  context.Require(bool(backing), ArrayErrorCode::kWorkspace);
+  context.Require(as<bool>(backing), ArrayErrorCode::kWorkspace);
   SolverWorkspace workspace(plan, space, backing.Value().Span());
   workspace.PrepareVectorBank(
       allocator, space.BankRequirements(plan.Vectors()).metadata_bytes);
@@ -828,7 +871,7 @@ static void CheckPackedTrialRejectsNonfiniteImageOutsideItsSupport() {
   }
   const auto allocator = SystemAllocator();
   const std::array widths{kModes};
-  Op op(fixture.input, widths, {}, allocator, 512 * 1024);
+  Op op(fixture.input, widths, {}, allocator, 512UZ * 1024);
   const NDArraySpace<T> space(kModes);
   std::array<T, kModes> seed{T{1}, T{1}};
   std::array<T, kModes> output{};
@@ -861,21 +904,21 @@ static void CheckDenseSTPRitzBetweenDiagonals(ExecutionContext& context) {
   fixture.h_values.fill({});
   fixture.g_values.fill({});
   for (auto i = 0UZ; i < kModes; ++i) {
-    fixture.h.At({i, i}) = double(2 * i);
+    fixture.h.At({i, i}) = as<double>(2 * i);
   }
   fixture.h.At({0, 1}) = {0., .25};
   fixture.h.At({1, 0}) = {0., -.25};
   const auto allocator = SystemAllocator();
   const std::array widths{kModes};
-  CISTPOperator<CIComplex> op(fixture.input, widths, {}, allocator, 512 * 1024,
-                              &context);
+  CISTPOperator<CIComplex> op(fixture.input, widths, {}, allocator,
+                              512UZ * 1024, &context);
   const auto& space = op.DistributedSpace();
   auto seed = space.MakeBank(1, allocator);
   auto result = space.MakeBank(1, allocator);
   const auto x = space.Bind(seed);
   space.WithLocal(x, [&](auto local) {
     for (auto i = 0UZ; i < space.LocalRows(); ++i) {
-      local.At({i, 0}) = double(space.LocalBegin() + i < 2);
+      local.At({i, 0}) = as<double>(space.LocalBegin() + i < 2);
     }
   });
   EigenSolverOptions options;
@@ -900,8 +943,39 @@ static void CheckDenseSTPRitzBetweenDiagonals(ExecutionContext& context) {
   EXPECT_LT(roots.front().residual, 1e-12);
 }
 
+// Odd cut, repeated spectators, both transfer directions and a short root
+// batch.
+static void CheckGroupedSpinorAction() {
+  constexpr auto modes = 9UZ, electrons = 4UZ;
+  constexpr auto rows = CIDeterminantSpace::Dimension(modes, electrons);
+  constexpr std::array widths{modes};
+  CIComplexFixture<modes> fixture;
+  fixture.input.electrons = electrons;
+  BudgetAllocator budget(SystemAllocator(), 4UZ << 20);
+  const auto allocator = budget.GetAllocator();
+  CIDeterminantOperator direct(fixture.input, allocator,
+                               budget.AvailableBytes());
+  CISTPOperator product(fixture.input, widths,
+                        {.roots = 2, .action = CIAction::kBinSim, .threads = 2},
+                        allocator, budget.AvailableBytes());
+  std::array<double, rows> reference_diagonal{}, diagonal{};
+  direct.DiagonalInto({reference_diagonal, {rows}});
+  product.DiagonalInto({diagonal, {rows}});
+  EXPECT_EQ(diagonal, reference_diagonal);
+  std::array<CIComplex, rows * 3> seed{}, expected{}, actual{};
+  for (auto i = 0UZ; i < seed.size(); ++i) {
+    seed[i] = {CISTPSeedElement(i, 17), CISTPSeedElement(i, 29)};
+  }
+  const NDArray<const CIComplex, 2> x(seed, {rows, 3});
+  direct.ApplyBlock(x, {expected, {rows, 3}});
+  product.ApplyBlock(x, {actual, {rows, 3}});
+  for (auto i = 0UZ; i < seed.size(); ++i) {
+    EXPECT_LT(std::abs(actual[i] - expected[i]), 1e-12);
+  }
+}
+
 static void CheckC1Action(ExecutionContext& context) {
-  BudgetAllocator budget(SystemAllocator(), 4 * 1024 * 1024);
+  BudgetAllocator budget(SystemAllocator(), 4UZ * 1024 * 1024);
   const auto allocator = budget.GetAllocator();
   CIComplexFixture fixture;
   using T = CIComplex;
@@ -924,7 +998,8 @@ static void CheckC1Action(ExecutionContext& context) {
         ArrayColumnMatrix(std::span<T>(local_values), dimension, kColumns);
     for (std::size_t j = 0; j < kColumns; ++j) {
       for (std::size_t i = 0; i < dimension; ++i) {
-        x.At({i, j}) = T(.2 * (i + 1), .09 * double(j) - .04 * double(i));
+        x.At({i, j}) = T(.2 * as<double>((i + 1)),
+                         .09 * as<double>(j) - .04 * as<double>(i));
       }
     }
     // A unit vector on the last row crosses owner boundaries. A much smaller
@@ -935,6 +1010,28 @@ static void CheckC1Action(ExecutionContext& context) {
       x.At({i, 2}) = i == 0 ? T(kSmall, -kSmall) : T{};
     }
     oracle.ApplyBlock(x.AsConst(), y);
+    if (electrons == 2) {
+      const std::array full{kModes};
+      CISTPOperator op(fixture.input, full,
+                       {.roots = 2, .action = CIAction::kBinSim, .threads = 1},
+                       allocator, budget.AvailableBytes());
+      const auto reverse = NDArraySlice::Range({}, {}, -1);
+      const auto reversed_input = x.SliceAxis(0, reverse).Conjugate();
+      auto reversed = result.SliceAxis(1, reverse);
+      std::array<T, 6 * kColumns> expected{};
+      auto reference =
+          ArrayColumnMatrix(std::span<T>(expected), dimension, kColumns);
+      oracle.ApplyBlock(reversed_input, reference);
+      op.ApplyBlock(reversed_input, reversed);
+      for (auto i = 0UZ; i < dimension; ++i) {
+        for (auto j = 0UZ; j < kColumns; ++j) {
+          EXPECT_LT(std::abs(reference.At({i, j}) - reversed.At({i, j})),
+                    2e-14);
+        }
+      }
+      op.ApplyBlock(NDArray<const T, 2>({}, {dimension, 0}),
+                    NDArray<T, 2>({}, {dimension, 0}));
+    }
     for (auto widths : {std::span<const std::size_t>(kSeparate),
                         std::span<const std::size_t>(kUneven)}) {
       CISTPOperator local(fixture.input, widths, kTiles, allocator,
@@ -1030,6 +1127,49 @@ static void CheckC1Action(ExecutionContext& context) {
         EXPECT_EQ(geometry.LocalRows(), 0);
       }
       EXPECT_THROW(op.ApplyBlock(geometry.ReadOnly(input), input), ArrayError);
+      // The same colex permutation tests both transferring particles across
+      // the cut and the empty owner ranks of one-determinant sectors.
+      tiles.action = CIAction::kBinSim;
+      tiles.threads = 2;
+      if (separate && electrons == 2) {
+        const auto live = budget.Stats().live_bytes;
+        EXPECT_THROW((void)CISTPOperator(fixture.input, widths, tiles,
+                                         allocator, local.Bytes()),
+                     ArrayError);
+        EXPECT_EQ(budget.Stats().live_bytes, live);
+      }
+      CISTPOperator product(fixture.input, widths, tiles, allocator,
+                            budget.AvailableBytes(), &context);
+      EXPECT_EQ(product.Action(), CIAction::kBinSim);
+      const auto& space = product.DistributedSpace();
+      auto source = space.MakeBank(kColumns, allocator),
+           target = space.MakeBank(kColumns, allocator);
+      auto a = space.Bind(source), b = space.Bind(target);
+      space.WithLocal(a, [&](auto view) {
+        for (auto i = 0UZ; i < view.shape()[0]; ++i) {
+          for (auto j = 0UZ; j < kColumns; ++j) {
+            view.At({i, j}) = ordered.At({space.LocalBegin() + i, j});
+          }
+        }
+      });
+      const auto before = budget.Stats().allocations;
+      product.ApplyBlock(space.ReadOnly(a), b);
+      EXPECT_EQ(budget.Stats().allocations, before);
+      const auto check = [&](auto tile) {
+        for (auto i = 0UZ; i < tile.shape()[0]; ++i) {
+          for (auto j = 0UZ; j < kColumns; ++j) {
+            EXPECT_LT(std::abs(tile.At({i, j}) -
+                               y.At({colex[space.LocalBegin() + i], j})),
+                      j == 2 ? 2e-14 * kSmall : 2e-14);
+          }
+        }
+      };
+      space.WithLocal(b, check);
+      space.WithLocal(space.ReadOnly(a), [&](auto view) {
+        ApplySparseFixtureBlock(product, view, b, allocator);
+      });
+      space.WithLocal(b, check);
+      EXPECT_THROW(product.ApplyBlock(space.ReadOnly(a), a), ArrayError);
       const auto local_entry = std::min(1UZ, geometry.LocalRows());
       const std::array single_offsets{0UZ, local_entry};
       constexpr std::array single_row{0UZ};
@@ -1054,7 +1194,8 @@ static void CheckC1Action(ExecutionContext& context) {
         const auto local_y = geometry.Bind(dense_to);
         for (std::size_t j = 0; j < kDenseColumns; ++j) {
           for (std::size_t i = 0; i < dimension; ++i) {
-            dense_x.At({i, j}) = T(.15 * (i + 1), .02 * (j + 1));
+            dense_x.At({i, j}) =
+                T(.15 * as<double>((i + 1)), .02 * as<double>((j + 1)));
           }
         }
         geometry.WithLocal(local_x, [&](auto tile) {
@@ -1183,11 +1324,11 @@ static void CheckAbelianSTP(ExecutionContext& context,
   using Basis = CIAbelianDeterminantSpace<Group>;
   const auto multiply = Basis::Product;
   const auto allocator = SystemAllocator();
-  constexpr std::size_t kLimit = 1024 * 1024;
+  constexpr std::size_t kLimit = 1024UZ * 1024;
   constexpr std::array<std::size_t, 2> kWidths{1, 3};
   constexpr CISTPOptions kPaged{.spectators = 2, .pair_rows = 2, .roots = 2};
   auto cached = kPaged;
-  cached.cached_link_bytes = 64 * 1024;
+  cached.cached_link_bytes = 64UZ * 1024;
   CIComplexFixture fixture;
   for (std::size_t p = 0; p < kModes; ++p) {
     for (std::size_t q = 0; q < kModes; ++q) {
@@ -1410,7 +1551,7 @@ static void CheckSpatialAction(ExecutionContext& context) {
   using Spatial = CISpatialHamiltonianView<T>;
   using Op = CISTPOperator<T, Group, Spatial>;
   const auto allocator = SystemAllocator();
-  constexpr std::size_t kLimit = 1024 * 1024;
+  constexpr std::size_t kLimit = 1024UZ * 1024;
   constexpr std::size_t a = 3, b = 2, k = a + b;
   constexpr std::array<std::uint16_t, k> kLabels{0, 1, 0, 1, 0};
   const std::array<std::size_t, a> a_cols{2, 0, 1};
@@ -1435,12 +1576,13 @@ static void CheckSpatialAction(ExecutionContext& context) {
   const NDArray<T, 4> g(g_values, {k, k, k, k});
 
   const auto factor = [](std::size_t p, std::size_t q) {
-    return T(.043 * (p + q + 1), .029 * (double(p) - double(q)));
+    return T(.043 * as<double>((p + q + 1)),
+             .029 * (as<double>(p) - as<double>(q)));
   };
   for (std::size_t p = 0; p < k; ++p) {
     for (std::size_t r = 0; r < k; ++r) {
       if ((p < a) == (r < a) && kLabels[p] == kLabels[r]) {
-        h.At({p, r}) = factor(p, r) + (p == r ? .21 * p - .8 : 0.);
+        h.At({p, r}) = factor(p, r) + (p == r ? .21 * as<double>(p) - .8 : 0.);
       }
       for (std::size_t q = 0; q < k; ++q) {
         for (std::size_t s = 0; s < k; ++s) {
@@ -1516,7 +1658,9 @@ static void CheckSpatialAction(ExecutionContext& context) {
       unsigned membership = 0;
       for (std::uint16_t irrep = 0; irrep < Group::kIrrepCount; ++irrep) {
         const CISpatialSectorSelection selection{n_alpha, {kLabels, irrep}};
-        Op local(spatial, selection, kPaged, allocator, kLimit);
+        auto settings = kPaged;
+        settings.action = CIAction::kBinSim;
+        Op local(spatial, selection, settings, allocator, kLimit);
         const auto n = local.Dimension();
         total += n;
         if (!n) {
@@ -1588,7 +1732,7 @@ static void CheckSpatialAction(ExecutionContext& context) {
               SolverWorkspacePlan<NDArraySpace<T>>::Prepare(
                   dense, 0, 0, 0, 0, EighWorkspace<T>(n));
           auto lapack_backing = lapack_plan.Allocate(allocator);
-          context.Require(bool(lapack_backing));
+          context.Require(as<bool>(lapack_backing));
           SolverWorkspace lapack(lapack_plan, dense,
                                  lapack_backing.Value().Span());
           std::array<double, 6> expected{}, energy{}, diagonal{};
@@ -1602,7 +1746,7 @@ static void CheckSpatialAction(ExecutionContext& context) {
           options.orthogonalization.method = GramSchmidt::kCgs2;
           const auto plan = EigenWorkspace(geometry, options);
           auto backing = plan.Allocate(allocator);
-          context.Require(bool(backing));
+          context.Require(as<bool>(backing));
           SolverWorkspace workspace(plan, geometry, backing.Value().Span());
           workspace.PrepareVectorBank(
               allocator,
@@ -1669,7 +1813,7 @@ static void CheckComplexBatchActionAndTransitionDensity() {
       const int sign = OracleAction(occupied, actions, target);
       if (sign) {
         const auto to = std::ranges::find(masks, target) - masks.begin();
-        ref.At({as<std::size_t>(to), from}) += double(sign) * coefficient;
+        ref.At({as<std::size_t>(to), from}) += as<double>(sign) * coefficient;
       }
     };
     for (int p = 1; p <= 4; ++p) {
@@ -1727,6 +1871,13 @@ static void CheckComplexBatchActionAndTransitionDensity() {
     const auto solver =
         Method<CIHamiltonianView<CIComplex>, SpinOrbitalFCI>::Bind(input,
                                                                    backend);
+    const auto plan = solver.Plan(options);
+    EXPECT_GT(plan.operator_bytes, 0UZ);
+    EXPECT_EQ(solver.Prepare().Action(), CIAction::kBinSim);
+    const std::array widths{kModes};
+    EXPECT_EQ(solver.PrepareSTP(widths).Action(), CIAction::kSTP);
+    auto product = solver.PrepareBinSim(widths, {.roots = 1});
+    EXPECT_THROW(product.ApplyBlock(x.AsConst(), x), ArrayError);
     return solver.Solve(x.AsConst(), options);
   }();
   EXPECT_EQ(result.Identity().columns[0], 0);
@@ -1746,8 +1897,8 @@ static void CheckComplexBatchActionAndTransitionDensity() {
 
   std::array<CIComplex, kDimension> bra_values{}, ket_values{};
   for (std::size_t i = 0; i < kDimension; ++i) {
-    bra_values[i] = {double(i) / 10, .07};
-    ket_values[i] = {.12, double(i) / 11};
+    bra_values[i] = {as<double>(i) / 10, .07};
+    ket_values[i] = {.12, as<double>(i) / 11};
   }
   const NDArray<const CIComplex, 1> bra(bra_values, {kDimension});
   const NDArray<const CIComplex, 1> ket(ket_values, {kDimension});
@@ -1806,7 +1957,16 @@ static_assert(!MethodBindingTraits<CIHamiltonianView<double>, SpinorFCI,
                                    NoSymmetry, CILocalBackend>::kValid);
 
 TEST(FCISolver, DeterminantsAndSTP) {
+  constexpr auto plan = CIWorkspacePlan<CIComplex>::Prepare(10, 8, 12);
+  static_assert(plan.diagonal_bytes == 45 * sizeof(double));
+  static_assert(plan.Memory().resident ==
+                12 * sizeof(std::size_t) + 45 * sizeof(CIComplex) +
+                    sizeof(double) + sizeof(EigenRootReport));
+  EXPECT_THROW((void)CIWorkspacePlan<CIComplex>::Prepare(10, 8, 12, {},
+                                                         plan.Bytes() - 1),
+               ArrayError);
   CheckNativeRoundoffProjection();
+  CheckGroupedSpinorAction();
   CheckCanonicalChargePairBlocks();
   CheckRejectsInvalidCanonicalInput();
   CheckPackedTrialRejectsNonfiniteImageOutsideItsSupport();
@@ -1841,7 +2001,7 @@ TEST(FCISolver, DeterminantsAndSTP) {
 
 }  // namespace autoqc
 
-int main(int argc, char** argv) {
+int main(int argc, char** argv) try {
   // Keep MPI initialized while the independent CI cases use their own policies.
   autoqc::Runtime runtime(std::getenv("AUTOQC_FCI_STP_MPI") != nullptr, &argc,
                           &argv);
@@ -1849,4 +2009,7 @@ int main(int argc, char** argv) {
   const auto result = RUN_ALL_TESTS();
   runtime.Shutdown();
   return result;
+} catch (const std::exception& error) {
+  autoqc::msg::ReportError(error.what());
+  return EXIT_FAILURE;
 }

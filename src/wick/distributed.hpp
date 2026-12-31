@@ -4,14 +4,12 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <compare>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <functional>
 #include <map>
-#include <memory_resource>
 #include <new>
 #include <optional>
 #include <span>
@@ -26,7 +24,11 @@
 #include "utils/einsum.hpp"
 #include "utils/einsum_response.hpp"
 #include "utils/ga.hpp"
+#include "utils/lapack.hpp"
 #include "utils/memory_plan.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/parallel.hpp"
+#include "utils/threading.hpp"
 #include "wick/program.hpp"
 
 namespace autoqc {
@@ -276,8 +278,8 @@ class DistributedWickEquationPlan {
       return Hash(key) % keys.Size();
     }
   };
-  enum class Operation : std::uint64_t {
-    kPrepare = 0x5749434b44495354,
+  enum class Operation : std::uint8_t {
+    kPrepare,
     kValue,
     kResidual,
     kResidualTiles,
@@ -285,6 +287,9 @@ class DistributedWickEquationPlan {
     kPrepareDirectionalPullback,
     kSeedTiles
   };
+  static constexpr std::uint64_t OperationTag(Operation op) {
+    return 0x5749434b44495354ULL + std::to_underlying(op);
+  }
   enum class Evaluation : std::uint8_t { kValue, kJvp, kVjp, kVjpJvp };
   enum class BindingRole : std::uint8_t { kPrimal, kDirection, kAdjoint };
   struct Domain {
@@ -378,7 +383,7 @@ class DistributedWickEquationPlan {
         resource_(budget_.GetAllocator()) {
     constexpr auto header = 5UZ;
     std::array<std::uint64_t, header + 3 * Data::kBindings> words{
-        as<std::uint64_t>(Operation::kPrepare), ArrayMpiTypeTag<T>(),
+        OperationTag(Operation::kPrepare), ArrayMpiTypeTag<T>(),
         RecipeIdentity(), derivatives, std::to_underlying(bindings_)};
     context_.Validate([&] {
       ArrayRequire(bindings_ <= Bindings::kStructuralZeros,
@@ -458,7 +463,7 @@ class DistributedWickEquationPlan {
   DistributedWickEquationPlan(const DistributedWickEquationPlan&) = delete;
   DistributedWickEquationPlan& operator=(const DistributedWickEquationPlan&) =
       delete;
-  ~DistributedWickEquationPlan() {
+  ~DistributedWickEquationPlan() try {
     for (const auto& slot : inputs_) {
       std::visit(
           [](auto view) {
@@ -469,6 +474,8 @@ class DistributedWickEquationPlan {
           slot);
     }
     context_.ReleaseResource();
+  } catch (...) {
+    std::terminate();
   }
 
   std::size_t MemoryBytes() const {
@@ -584,7 +591,7 @@ class DistributedWickEquationPlan {
     requires derivatives
   {
     context_.MatchWords(std::array<std::uint64_t, 3>{
-        std::to_underlying(Operation::kPrepareDirectionalPullback), identity_,
+        OperationTag(Operation::kPrepareDirectionalPullback), identity_,
         mixed_ready_});
     if (mixed_ready_) {
       return mixed_.Bytes();
@@ -1009,8 +1016,8 @@ class DistributedWickEquationPlan {
         mode == Evaluation::kJvp || mode == Evaluation::kVjpJvp;
     const auto bits = GlobalArrayScalarWords(seed);
     context_.MatchWords(std::array<std::uint64_t, 5>{
-        as<std::uint64_t>(Operation::kValue), identity_,
-        as<std::uint64_t>(mode), bits[0], bits[1]});
+        OperationTag(Operation::kValue), identity_, as<std::uint64_t>(mode),
+        bits[0], bits[1]});
     if constexpr (mode == Evaluation::kVjpJvp) {
       context_.MatchWords(GlobalArrayScalarWords(seed_direction));
       CheckDirectionalPullback(*directions, *bars);
@@ -1146,7 +1153,7 @@ class DistributedWickEquationPlan {
                            : local_seed ? Operation::kPackedSeed
                                         : Operation::kResidual;
     context_.MatchWords(std::array<std::uint64_t, 6>{
-        as<std::uint64_t>(operation), identity_, as<std::uint64_t>(mode),
+        OperationTag(operation), identity_, as<std::uint64_t>(mode),
         output.Descriptor().Identity(), output.IsConjugated(), accumulate});
     if constexpr (forward) {
       CheckBindings(*directions, direction_sources);

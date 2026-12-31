@@ -6,7 +6,6 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
-#include <span>
 #include <type_traits>
 
 #include "utils/allocator.hpp"
@@ -75,6 +74,22 @@ ICEffectiveReport SolveEffectiveHamiltonianInto(
     return report;
   }
 
+  ArrayRequire(
+      complex_eigenvalues.Size() == 0 || complex_eigenvalues.Size() == n,
+      ArrayErrorCode::kShape);
+  for (const auto shape : {hermitian_vectors.shape(), left_vectors.shape(),
+                           right_vectors.shape()}) {
+    ArrayRequire(
+        shape[0] == 0 || shape[1] == 0 || (shape[0] == n && shape[1] == n),
+        ArrayErrorCode::kShape);
+  }
+  ArrayCheckOutput(energies, heff_raw);
+  ArrayCheckOutput(complex_eigenvalues, heff_raw, energies);
+  ArrayCheckOutput(hermitian_vectors, heff_raw, energies, complex_eigenvalues);
+  ArrayCheckOutput(left_vectors, heff_raw, energies, complex_eigenvalues,
+                   hermitian_vectors);
+  ArrayCheckOutput(right_vectors, heff_raw, energies, complex_eigenvalues,
+                   hermitian_vectors, left_vectors);
   // Measure Frobenius norm of anti-Hermitian part ||H - H†||_F.
   double anti_sq = 0.;
   for (std::size_t i = 0; i < n; ++i) {
@@ -90,40 +105,34 @@ ICEffectiveReport SolveEffectiveHamiltonianInto(
   report.non_hermiticity_norm = std::sqrt(anti_sq);
 
   if (options.mode == ICEffectiveMode::kHermitian) {
-    auto sym_buf = AllocateSolverBuffer<T>(allocator, ArrayMultiply(n, n));
-    const NDArray<T, 2> sym(sym_buf.Span(), {n, n});
-    for (std::size_t i = 0; i < n; ++i) {
-      for (std::size_t j = 0; j < n; ++j) {
-        sym.At({i, j}) = T{0.5} * (heff_raw.At({i, j}) +
-                                   ArrayConjugate(heff_raw.At({j, i})));
+    auto [values, vectors] =
+        HermitianPartEigenpairs(heff_raw, allocator, allocator);
+    const NDArray<const T, 2> vecs(vectors.Span(), {n, n});
+    // Residual ||sym * vecs - vecs * diag(E)||_F.
+    double res_sq = 0.;
+    for (std::size_t j = 0; j < n; ++j) {
+      for (std::size_t i = 0; i < n; ++i) {
+        T hv{};
+        for (std::size_t k = 0; k < n; ++k) {
+          hv += T{.5} *
+                (heff_raw.At({i, k}) + ArrayConjugate(heff_raw.At({k, i}))) *
+                vecs.At({k, j});
+        }
+        res_sq += std::norm(hv - T(values.Data()[j]) * vecs.At({i, j}));
       }
     }
-    const auto ws_size = EighWorkspace<T>(n);
-    auto ws_s = AllocateSolverBuffer<T>(allocator, ws_size.scalar);
-    auto ws_r = AllocateSolverBuffer<double>(allocator, ws_size.real);
-    auto ws_i = AllocateSolverBuffer<int>(allocator, ws_size.integer);
-    auto vec_buf = AllocateSolverBuffer<T>(allocator, ArrayMultiply(n, n));
-    const NDArray<T, 2> vecs(vec_buf.Span(), {n, n});
-    const int info =
-        EighInto(sym.AsConst(), energies, vecs,
-                 LapackWorkspace<T>{ws_s.Span(), ws_r.Span(), ws_i.Span()});
-    ArrayRequire(info == 0, ArrayErrorCode::kBackend);
+    report.right_residual = report.left_residual = std::sqrt(res_sq);
+    CopyInto(NDArray<const double, 1>(values.Span(), {n}), energies);
     if (hermitian_vectors.Size()) {
-      ArrayRequire(hermitian_vectors.shape()[0] == n &&
-                       hermitian_vectors.shape()[1] == n,
-                   ArrayErrorCode::kShape);
-      CopyInto(vecs.AsConst(), hermitian_vectors);
+      CopyInto(vecs, hermitian_vectors);
     }
     if (complex_eigenvalues.Size()) {
-      ArrayRequire(complex_eigenvalues.Size() == n, ArrayErrorCode::kShape);
       for (std::size_t i = 0; i < n; ++i) {
         complex_eigenvalues.At({i}) = {energies.At({i}), 0.};
       }
     }
     for (auto out : {left_vectors, right_vectors}) {
       if (out.Size()) {
-        ArrayRequire(out.shape()[0] == n && out.shape()[1] == n,
-                     ArrayErrorCode::kShape);
         for (std::size_t i = 0; i < n; ++i) {
           for (std::size_t j = 0; j < n; ++j) {
             out.At({i, j}) = std::complex<double>(vecs.At({i, j}));
@@ -131,33 +140,14 @@ ICEffectiveReport SolveEffectiveHamiltonianInto(
         }
       }
     }
-    // Residual ||sym * vecs - vecs * diag(E)||_F.
-    double res_sq = 0.;
-    for (std::size_t j = 0; j < n; ++j) {
-      for (std::size_t i = 0; i < n; ++i) {
-        T hv{};
-        for (std::size_t k = 0; k < n; ++k) {
-          hv += sym.At({i, k}) * vecs.At({k, j});
-        }
-        res_sq += std::norm(hv - T(energies.At({j})) * vecs.At({i, j}));
-      }
-    }
-    report.right_residual = report.left_residual = std::sqrt(res_sq);
     return report;
   }
 
   // Non-Hermitian Bloch mode via LapackZgeev.
   using Z = std::complex<double>;
-  ArrayRequire(
-      complex_eigenvalues.Size() == 0 || complex_eigenvalues.Size() == n,
-      ArrayErrorCode::kShape);
-  for (const auto shape : {hermitian_vectors.shape(), left_vectors.shape(),
-                           right_vectors.shape()}) {
-    ArrayRequire(
-        shape[0] == 0 || shape[1] == 0 || (shape[0] == n && shape[1] == n),
-        ArrayErrorCode::kShape);
-  }
   const auto nn = ArrayMultiply(n, n);
+  const auto ws = LapackZgeevWorkspace(n, true, true, true);
+  ArrayRequire(ws.info == 0, ArrayErrorCode::kBackend);
   auto a_buf = AllocateSolverBuffer<Z>(allocator, nn);
   auto vl_buf = AllocateSolverBuffer<Z>(allocator, nn);
   auto vr_buf = AllocateSolverBuffer<Z>(allocator, nn);
@@ -167,8 +157,6 @@ ICEffectiveReport SolveEffectiveHamiltonianInto(
       a_buf.Data()[i + j * n] = Z(heff_raw.At({i, j}));
     }
   }
-  const auto ws = LapackZgeevWorkspace(n, true, true, true);
-  ArrayRequire(ws.info == 0, ArrayErrorCode::kBackend);
   auto work = AllocateSolverBuffer<Z>(allocator, ws.scalar);
   auto rwork = AllocateSolverBuffer<double>(allocator, ws.real);
   const int info = LapackZgeev(static_cast<int>(n), a_buf.Data(), w_buf.Data(),
@@ -208,34 +196,19 @@ ICEffectiveReport SolveEffectiveHamiltonianInto(
       report.max_imaginary_eigenvalue <= options.imaginary_failure_tolerance,
       ArrayErrorCode::kNumeric);
 
-  // Biorthogonalize (vl, vr) via G = vl† * vr: transform vl_new = vl *
-  // (G^{-1})† so that vl_new† * vr = G^{-1} * (vl† * vr) = I, preserving right
-  // unit norms!
-  auto gram_buf = AllocateSolverBuffer<Z>(allocator, nn);
-  const NDArray<Z, 2> gram(gram_buf.Span(), {n, n});
+  // G X = L† gives X R = I. Reuse the raw LAPACK outputs for the
+  // column-major solve after sorting, then publish X† as the left vectors.
+  const NDArray<Z, 2> gram(a_buf.Span(), {n, n});
   MatmulInto(vl.Adjoint(), vr.AsConst(), gram);
-
-  // Solve G^H * X = I -> X = (G^{-1})^H, then vl <- vl * X!
-  auto gh_buf = AllocateSolverBuffer<Z>(allocator, nn);
-  auto inv_gh_buf = AllocateSolverBuffer<Z>(allocator, nn);
+  const auto g = ArrayColumnMatrix(vr_buf.Span(), n, n);
+  const auto x = ArrayColumnMatrix(vl_buf.Span(), n, n);
+  CopyInto(gram.AsConst(), g);
+  CopyInto(vl.Adjoint(), x);
   auto pivots = AllocateSolverBuffer<int>(allocator, n);
-  for (std::size_t j = 0; j < n; ++j) {
-    for (std::size_t i = 0; i < n; ++i) {
-      // Column-major G^H: entry (i, j) is conj(gram(j, i)).
-      gh_buf.Data()[i + j * n] = std::conj(gram.At({j, i}));
-      inv_gh_buf.Data()[i + j * n] = (i == j) ? Z{1., 0.} : Z{};
-    }
-  }
-  ArrayRequire(
-      LapackSolve(static_cast<int>(n), static_cast<int>(n), gh_buf.Data(),
-                  inv_gh_buf.Data(), pivots.Data()) == 0,
-      ArrayErrorCode::kNumeric);
-  const NDArray<Z, 2> vl_new(a_buf.Span(), {n, n});
-  // inv_gh_buf is column-major (i + j*n).
-  const NDArray<const Z, 2> inv_gh(inv_gh_buf.Span(), {n, n},
-                                   {1, as<std::ptrdiff_t>(n)});
-  MatmulInto(vl.AsConst(), inv_gh, vl_new);
-  CopyInto(vl_new.AsConst(), vl);
+  ArrayRequire(LapackSolve(as<int>(n), as<int>(n), g.data(), x.data(),
+                           pivots.Data()) == 0,
+               ArrayErrorCode::kNumeric);
+  CopyInto(x.Adjoint(), vl);
 
   // Measure biorthogonality defect ||vl† * vr - I||_max and left/right
   // residuals.
@@ -298,6 +271,41 @@ ICEffectiveReport SolveEffectiveHamiltonianInto(
     }
   }
   return report;
+}
+
+// Both perturbation theories keep mixed and reference-state energies in the
+// same root order. The caller chooses Hermitian or Bloch diagonalization.
+template <LapackScalar T, class Result>
+void ICFinalizePT2(Result& res, ICEffectiveOptions options, Allocator allocator,
+                   double* solve_seconds = nullptr) {
+  using Z = std::complex<double>;
+  const auto n = res.n_states, nn = ArrayMultiply(n, n);
+  ArrayRequire(n && res.ref_energies.Size() == n && res.h_eff.Size() == nn,
+               ArrayErrorCode::kShape);
+  options.Validate();
+  res.total_energies = AllocateSolverBuffer<double>(allocator, n);
+  res.corr_energies = AllocateSolverBuffer<double>(allocator, n);
+  res.complex_eigenvalues = AllocateSolverBuffer<Z>(allocator, n);
+  res.mixing_vectors = AllocateSolverBuffer<T>(allocator, nn);
+  res.left_vectors = AllocateSolverBuffer<Z>(allocator, nn);
+  res.right_vectors = AllocateSolverBuffer<Z>(allocator, nn);
+  {
+    const SolverTimingScope timing(solve_seconds);
+    res.effective_report = SolveEffectiveHamiltonianInto<T>(
+        NDArray<const T, 2>(res.h_eff.Span(), {n, n}),
+        NDArray<double, 1>(res.total_energies.Span(), {n}),
+        NDArray<Z, 1>(res.complex_eigenvalues.Span(), {n}),
+        NDArray<T, 2>(res.mixing_vectors.Span(), {n, n}),
+        NDArray<Z, 2>(res.left_vectors.Span(), {n, n}),
+        NDArray<Z, 2>(res.right_vectors.Span(), {n, n}), allocator, options);
+  }
+  for (auto i = 0UZ; i < n; ++i) {
+    res.corr_energies.Data()[i] =
+        res.total_energies.Data()[i] - res.ref_energies.Data()[i];
+  }
+  res.e_ref = res.ref_energies.Data()[0];
+  res.e_total = res.total_energies.Data()[0];
+  res.e_corr = res.corr_energies.Data()[0];
 }
 
 }  // namespace autoqc

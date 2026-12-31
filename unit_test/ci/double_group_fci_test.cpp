@@ -8,15 +8,35 @@
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <new>
 #include <span>
 #include <type_traits>
+#include <utility>
 
 #include <gtest/gtest.h>
 
+#include "ao2mo/plan.hpp"
+#include "ci/abelian_space.hpp"
+#include "ci/double_group_space.hpp"
 #include "ci/fcisolver.hpp"
+#include "ci/integrals.hpp"
+#include "ci/sigma.hpp"
+#include "ci/space.hpp"
+#include "ci/stp_sigma.hpp"
+#include "method.hpp"
+#include "mol/basis.hpp"
 #include "sparse_input_check.hpp"
+#include "utils/allocator.hpp"
 #include "utils/cast.hpp"
+#include "utils/combinatorics.hpp"
 #include "utils/double_group.hpp"
+#include "utils/eigensolver.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/orthogonalization.hpp"
+#include "utils/parallel.hpp"
+#include "utils/point_group.hpp"
+#include "utils/solver.hpp"
+#include "wavefunction.hpp"
 
 namespace autoqc {
 
@@ -60,7 +80,8 @@ struct DoubleGroupFCIModel {
       }
     }
     const auto factor = [](unsigned p, unsigned q) {
-      return T(double((p + 1) * (q + 1)) / 128., (double(p) - double(q)) / 64.);
+      return T(as<double>((p + 1) * (q + 1)) / 128.,
+               (as<double>(p) - as<double>(q)) / 64.);
     };
     for (unsigned p = 0; p < kSpinors; ++p) {
       for (unsigned q = 0; q < kSpinors; ++q) {
@@ -79,7 +100,8 @@ struct DoubleGroupFCIModel {
           }
         }
         if (p == q) {
-          h.At({p, p}) += double(p / 2) / 8. - 1.;
+          const auto pair = p / 2;
+          h.At({p, p}) += as<double>(pair) / 8. - 1.;
         }
       }
     }
@@ -110,7 +132,7 @@ static void FCIDenseSpectrum(NDArray<const FCIComplex, 2> matrix,
   const auto plan = SolverWorkspacePlan<NDArraySpace<FCIComplex>>::Prepare(
       space, 0, 0, 0, 0, EighWorkspace<FCIComplex>(values.size()));
   auto work = plan.Allocate(SystemAllocator());
-  context.Require(bool(work));
+  context.Require(as<bool>(work));
   SolverWorkspace workspace(plan, space, work.Value().Span());
   std::array<FCIComplex, kMaxSector * kMaxSector> vectors{};
   context.Require(EighInto(matrix, NDArray<double, 1>(values, {values.size()}),
@@ -118,10 +140,31 @@ static void FCIDenseSpectrum(NDArray<const FCIComplex, 2> matrix,
                            workspace.Lapack()) == 0);
 }
 
-template <PointGroup Point>
+template <class Op, class H, class Sector, class T>
+static void CheckProductProjection(const H& h,
+                                   std::span<const std::size_t> widths,
+                                   Sector selection, NDArray<const T, 2> input,
+                                   NDArray<T, 2> reference) {
+  const auto n = reference.shape()[0];
+  std::array<T, kMaxSector * kMaxSector> storage{};
+  auto result = ArrayColumnMatrix(std::span<T>(storage), n, n);
+  Op op(h, widths, selection,
+        {.roots = 2, .action = CIAction::kBinSim, .threads = 2},
+        SystemAllocator(), 2UZ << 20);
+  ASSERT_EQ(op.Dimension(), n);
+  op.ApplyBlock(input, result);
+  for (auto i = 0UZ; i < n; ++i) {
+    for (auto j = 0UZ; j < n; ++j) {
+      EXPECT_NEAR(std::abs(result.At({i, j}) - reference.At({i, j})), 0.,
+                  4e-14);
+    }
+  }
+}
+
+template <PointGroup point_group>
 static void CheckDoubleGroupFCI(ExecutionContext& context, bool all_counts) {
   using T = FCIComplex;
-  using Group = DoublePointGroupTable<Point>;
+  using Group = DoublePointGroupTable<point_group>;
   using Op = CISTPOperator<T, Group>;
   using Word = CIDeterminantSpace::Word;
   using Dense = std::array<T, kMaxSector * kMaxSector>;
@@ -210,6 +253,8 @@ static void CheckDoubleGroupFCI(ExecutionContext& context, bool all_counts) {
           initial.At({i, i}) = 1.;
         }
         local.ApplyBlock(initial.AsConst(), sigma);
+        CheckProductProjection<Op>(model.input, kWidths, selection,
+                                   initial.AsConst(), sigma);
         MatmulInto(q.AsConst().TransposeView({1, 0}),
                    h.AsConst().TransposeView({1, 0}),
                    reference.TransposeView({1, 0}));
@@ -432,7 +477,7 @@ static void CheckDoubleGroupSpectatorFallback(ExecutionContext& context) {
       const auto a = ArrayColumnMatrix(std::span<T>(block_output), n, 1);
       const auto b = ArrayColumnMatrix(std::span<T>(link_output), n, 1);
       for (std::size_t i = 0; i < n; ++i) {
-        x.At({i, 0}) = T(.1 * double(i + 1), .2);
+        x.At({i, 0}) = T(.1 * as<double>(i + 1), .2);
       }
       blocks.ApplyBlock(x.AsConst(), a);
       links.ApplyBlock(x.AsConst(), b);
@@ -448,15 +493,15 @@ static void CheckDoubleGroupSpectatorFallback(ExecutionContext& context) {
     for (std::size_t i = 0; i < n; ++i) {
       std::array<Word, 1> a{}, b{};
       const auto w = op.BasisComponentsInto(i, a, b);
-      const T coefficient(.1 * double(i + 1), .2);
+      const T coefficient(.1 * as<double>(i + 1), .2);
       lifted.At({oracle.Space().Rank(a), 0}) = w[0] * coefficient;
-      if (w[1]) {
+      if (w[1] != 0.) {
         lifted.At({oracle.Space().Rank(b), 0}) = w[1] * coefficient;
       }
     }
     oracle.ApplyBlock(lifted.AsConst(), result);
     const auto check = [&](Op& candidate, std::size_t roots) {
-      const auto scale = [](std::size_t j) { return 1. + double(j) / 64.; };
+      const auto scale = [](std::size_t j) { return 1. + as<double>(j) / 64.; };
       const auto& geometry = candidate.DistributedSpace();
       auto xbank = geometry.MakeBank(roots, allocator);
       auto ybank = geometry.MakeBank(roots, allocator);
@@ -465,7 +510,7 @@ static void CheckDoubleGroupSpectatorFallback(ExecutionContext& context) {
         for (std::size_t i = 0; i < tile.shape()[0]; ++i) {
           const auto row = geometry.LocalBegin() + i;
           for (std::size_t j = 0; j < roots; ++j) {
-            tile.At({i, j}) = scale(j) * T(.1 * double(row + 1), .2);
+            tile.At({i, j}) = scale(j) * T(.1 * as<double>(row + 1), .2);
           }
         }
       });
@@ -478,7 +523,7 @@ static void CheckDoubleGroupSpectatorFallback(ExecutionContext& context) {
           const auto w =
               candidate.BasisComponentsInto(geometry.LocalBegin() + i, a, b);
           auto expected = w[0] * result.At({oracle.Space().Rank(a), 0});
-          if (w[1]) {
+          if (w[1] != 0.) {
             expected += w[1] * result.At({oracle.Space().Rank(b), 0});
           }
           for (std::size_t j = 0; j < roots; ++j) {
@@ -540,30 +585,41 @@ static void CheckQuaternionRows(ExecutionContext& context) {
   CheckDoubleGroupSpectatorFallback(context);
 }
 
-template <PointGroup Point>
-using KramersIntegralScalar = CISpinorIntegralScalar<SymmetrySpec<
-    DoublePointGroupTable<Point>, NoSpinRestriction, RequireTimeReversal>>;
+template <class Group>
+using KramersIntegralScalar = CISpinorIntegralScalar<
+    SymmetrySpec<Group, NoSpinRestriction, RequireTimeReversal>>;
+static_assert(std::is_same_v<
+              KramersIntegralScalar<DoublePointGroupTable<PointGroup::kC1>>,
+              FCIComplex>);
+static_assert(std::is_same_v<
+              KramersIntegralScalar<DoublePointGroupTable<PointGroup::kCi>>,
+              FCIComplex>);
+static_assert(std::is_same_v<
+              KramersIntegralScalar<DoublePointGroupTable<PointGroup::kC2>>,
+              FCIComplex>);
+static_assert(std::is_same_v<
+              KramersIntegralScalar<DoublePointGroupTable<PointGroup::kCs>>,
+              FCIComplex>);
+static_assert(std::is_same_v<
+              KramersIntegralScalar<DoublePointGroupTable<PointGroup::kC2h>>,
+              FCIComplex>);
+static_assert(std::is_same_v<
+              KramersIntegralScalar<DoublePointGroupTable<PointGroup::kC2v>>,
+              double>);
 static_assert(
-    std::is_same_v<KramersIntegralScalar<PointGroup::kC1>, FCIComplex>);
-static_assert(
-    std::is_same_v<KramersIntegralScalar<PointGroup::kCi>, FCIComplex>);
-static_assert(
-    std::is_same_v<KramersIntegralScalar<PointGroup::kC2>, FCIComplex>);
-static_assert(
-    std::is_same_v<KramersIntegralScalar<PointGroup::kCs>, FCIComplex>);
-static_assert(
-    std::is_same_v<KramersIntegralScalar<PointGroup::kC2h>, FCIComplex>);
-static_assert(std::is_same_v<KramersIntegralScalar<PointGroup::kC2v>, double>);
-static_assert(std::is_same_v<KramersIntegralScalar<PointGroup::kD2>, double>);
-static_assert(std::is_same_v<KramersIntegralScalar<PointGroup::kD2h>, double>);
+    std::is_same_v<
+        KramersIntegralScalar<DoublePointGroupTable<PointGroup::kD2>>, double>);
+static_assert(std::is_same_v<
+              KramersIntegralScalar<DoublePointGroupTable<PointGroup::kD2h>>,
+              double>);
 static_assert(
     std::is_same_v<CISpinorIntegralScalar<
                        SymmetrySpec<DoublePointGroupTable<PointGroup::kD2h>>>,
                    FCIComplex>);
 
-template <PointGroup Point>
+template <PointGroup point_group>
 static void CheckKramersRealFCI(ExecutionContext& context) {
-  using Group = DoublePointGroupTable<Point>;
+  using Group = DoublePointGroupTable<point_group>;
   using ComplexOp = CISTPOperator<FCIComplex, Group>;
   using RealOp = CISTPOperator<double, Group, CIHamiltonianView<FCIComplex>>;
   constexpr std::array<std::size_t, 2> widths{3, 3};
@@ -572,7 +628,7 @@ static void CheckKramersRealFCI(ExecutionContext& context) {
   constexpr CISTPOptions options{.spectators = 3,
                                  .pair_rows = 3,
                                  .roots = 3,
-                                 .cached_link_bytes = 128 * 1024};
+                                 .cached_link_bytes = 128UZ * 1024};
   constexpr auto bytes = 2UZ * 1024 * 1024;
   const auto allocator = SystemAllocator();
   DoubleGroupFCIModel<Group> model;
@@ -725,11 +781,15 @@ static void CheckKramersRealFCI(ExecutionContext& context) {
       }
       reference.ApplyBlock(a.AsConst(), b);
       ApplySparseFixtureBlock(local, c.AsConst(), d, allocator);
+      const auto initial_reads = rows.reads;
+      CheckProductProjection<RealOp>(streamed, widths, selection, c.AsConst(),
+                                     d);
+      EXPECT_LE(rows.reads - initial_reads, 8 * kPairs);
       if (electrons % 2) {
         std::array<FCIComplex, kMaxSector> source{}, mapped{}, action{},
             image{};
         for (auto i = 0UZ; i < n; ++i) {
-          source[i] = {.1 * (i + 1), -.2 * i};
+          source[i] = {.1 * as<double>((i + 1)), -.2 * as<double>(i)};
         }
         const auto view = [&](std::span<FCIComplex> data) {
           return ArrayColumnMatrix(data, n, 1);
@@ -861,7 +921,7 @@ static void CheckKramersRealFCI(ExecutionContext& context) {
   EXPECT_THROW(RealOp(model.input, widths, wrong_gauge, options, allocator,
                       bytes, &context),
                ArrayError);
-  if constexpr (Point == PointGroup::kD2h) {
+  if constexpr (point_group == PointGroup::kD2h) {
     auto frozen_input = model.input;
     constexpr std::array<std::size_t, 2> frozen_columns{kSpinors, kSpinors + 1};
     constexpr std::array<std::size_t, 2> frozen_partners{1, 0};
@@ -915,7 +975,8 @@ static void CheckOddPairRowsWithTightCache(ExecutionContext& context) {
     columns[i] = i;
     partners[i] = i ^ 1UZ;
     phases[i] = 2 * (i % 2);
-    one[i * kModes + i] = double(i / 2) / 8.;
+    const auto pair = i / 2;
+    one[i * kModes + i] = as<double>(pair) / 8.;
   }
   auto data = AllocateSolverBuffer<C>(allocator, kPairs * kPairs);
   const NDArray<C, 2> pair(data.Span(), {kPairs, kPairs});
@@ -968,7 +1029,7 @@ static void CheckOddPairRowsWithTightCache(ExecutionContext& context) {
   CISTPOptions options{.spectators = 3,
                        .pair_rows = 7,
                        .roots = 2,
-                       .cached_link_bytes = 64 * 1024};
+                       .cached_link_bytes = 64UZ * 1024};
   const auto check_action = [&](auto& op, CIHamiltonianView<C> dense,
                                 auto selected, bool cached,
                                 std::size_t columns = 2) {
@@ -992,7 +1053,7 @@ static void CheckOddPairRowsWithTightCache(ExecutionContext& context) {
         output(y.Span(), {n, columns});
     for (std::size_t i = 0; i < n; ++i) {
       for (std::size_t j = 0; j < columns; ++j) {
-        const auto phase = .4 * double(i + 3 * j + 1);
+        const auto phase = .4 * as<double>(i + 3 * j + 1);
         input.At({i, j}) = std::sin(phase);
         if constexpr (std::same_as<Scalar, C>) {
           input.At({i, j}) += C(0., std::cos(phase));
@@ -1033,7 +1094,7 @@ static void CheckOddPairRowsWithTightCache(ExecutionContext& context) {
     auto dense = canonical, paged = streamed;
     dense.electrons = paged.electrons = 5;
     options.spectators = 2;
-    options.cached_link_bytes = 512 * 1024;
+    options.cached_link_bytes = 512UZ * 1024;
     RealOp op(paged, kWidths, real, options, allocator, kMemory, &context);
     EXPECT_GT(op.CachedLinkBytes(), 0U);
     check_action(op, dense, sector, true, 3);
@@ -1051,7 +1112,7 @@ static void CheckOddPairRowsWithTightCache(ExecutionContext& context) {
     complex_one[kModes] = C(0., -.125);
     dense.one_body = {complex_one, {kModes, kModes}};
     options.spectators = 2;
-    options.cached_link_bytes = 1024 * 1024;
+    options.cached_link_bytes = 1024UZ * 1024;
     CISTPOperator<C> complex_op(dense, kWidths, options, allocator, kMemory,
                                 &context);
     EXPECT_GT(complex_op.CachedLinkBytes(), 0U);
@@ -1111,7 +1172,7 @@ static void CheckOddPairRowsWithTightCache(ExecutionContext& context) {
     check_action(folded, dense, even, true, 3);
     // Leave room for the page offsets as well as the compact weighted links.
     options.spectators = 32;
-    options.cached_link_bytes = 96 * 1024;
+    options.cached_link_bytes = 96UZ * 1024;
     RealOp limited(dense, kWidths, even_real, options, allocator, kMemory,
                    &context);
     EXPECT_GT(limited.CachedLinkBytes(), 0U);
@@ -1223,7 +1284,7 @@ static void CheckAbelianRealSector(ExecutionContext& context,
   CISTPOperator<T, Group> reference(input, widths, selection.sector, options,
                                     allocator, bytes);
   RealOp local(input, widths, selection, options, allocator, bytes);
-  options.cached_link_bytes = 128 * 1024;
+  options.cached_link_bytes = 128UZ * 1024;
   RealOp distributed(input, widths, selection, options, allocator, bytes,
                      &context);
   const auto n = reference.Dimension();
@@ -1278,6 +1339,8 @@ static void CheckAbelianRealSector(ExecutionContext& context,
   }
   reference.ApplyBlock(u.AsConst(), hu);
   local.ApplyBlock(basis.AsConst(), sigma);
+  CheckProductProjection<RealOp>(input, widths, selection, basis.AsConst(),
+                                 sigma);
   std::array<double, kMaxSector> diagonal{};
   local.DiagonalInto({std::span(diagonal).first(n), {n}});
   for (std::size_t j = 0; j < n; ++j) {
@@ -1377,9 +1440,9 @@ static void CheckAbelianRealSector(ExecutionContext& context,
   }
 }
 
-template <PointGroup Point>
+template <PointGroup point_group>
 static void CheckAbelianKramersPartners(ExecutionContext& context) {
-  using Group = DoublePointGroupTable<Point>;
+  using Group = DoublePointGroupTable<point_group>;
   using T = FCIComplex;
   using Op = CISTPOperator<T, Group>;
   using Word = CIDeterminantSpace::Word;
@@ -1407,9 +1470,10 @@ static void CheckAbelianKramersPartners(ExecutionContext& context) {
   const NDArray<T, 4> v(v_memory, {kSpinors, kSpinors, kSpinors, kSpinors});
   for (std::size_t p = 0; p < kSpinors; ++p) {
     const auto a = std::min(p, permutation[p]);
-    h.At({p, p}) = .25 * a - 1.;
+    h.At({p, p}) = .25 * as<double>(a) - 1.;
     for (std::size_t q = 0; q < kSpinors; ++q) {
-      v.At({p, p, q, q}) = .0625 * (1 + a + std::min(q, permutation[q]));
+      v.At({p, p, q, q}) =
+          .0625 * as<double>((1 + a + std::min(q, permutation[q])));
     }
   }
   h.At({0, 1}) = T(.125, .0625);
@@ -1455,7 +1519,7 @@ static void CheckAbelianKramersPartners(ExecutionContext& context) {
   NDArray<T, 1> y(std::span(mapped_storage).first(n), {n});
   NDArray<T, 1> z(std::span(roundtrip).first(n), {n});
   for (std::size_t i = 0; i < n; ++i) {
-    x.At({i}) = T(1. + i, .25 * i);
+    x.At({i}) = T(1. + as<double>(i), .25 * as<double>(i));
     std::array<Word, 1> bits{}, other{};
     source.UnrankInto(i, bits);
     Word destination = 0;
@@ -1540,10 +1604,10 @@ static void CheckAbelianKramersPartners(ExecutionContext& context) {
   EXPECT_THROW(Op(input, widths, even, options, allocator, bytes, &context),
                ArrayError);
   CheckAbelianRealSector<Group>(context, input, even);
-  even.sector.total_irrep = Point == PointGroup::kC2h ? 3 : 1;
+  even.sector.total_irrep = point_group == PointGroup::kC2h ? 3 : 1;
   CheckAbelianRealSector<Group>(context, input, even);
   auto mixed_parity = labels;
-  if constexpr (Point == PointGroup::kC2h) {
+  if constexpr (point_group == PointGroup::kC2h) {
     mixed_parity[2] = dual + 2;
     mixed_parity[3] = g + 2;
     even.sector.active_labels = mixed_parity;
@@ -1551,7 +1615,7 @@ static void CheckAbelianKramersPartners(ExecutionContext& context) {
   even.sector.total_irrep = Group::kIdentity;
   input.electrons = 4;
   CheckAbelianRealSector<Group>(context, input, even);
-  even.sector.total_irrep = Point == PointGroup::kC2h ? 2 : 1;
+  even.sector.total_irrep = point_group == PointGroup::kC2h ? 2 : 1;
   CheckAbelianRealSector<Group>(context, input, even);
   even.sector.total_irrep = Group::kIdentity;
   input.electrons = 3;

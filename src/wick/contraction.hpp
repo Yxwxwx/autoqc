@@ -4,51 +4,19 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
-#include <numeric>
 #include <span>
 #include <type_traits>
 #include <utility>
 
+#include "utils/allocator.hpp"
 #include "utils/cast.hpp"
+#include "utils/combinatorics.hpp"
 #include "utils/ndarray.hpp"
 
 namespace autoqc {
 
 constexpr std::size_t WickCombinationCount(std::size_t n, std::size_t k) {
-  static constexpr auto kSmall = [] {
-    constexpr std::size_t kRows = 17;
-    std::array<std::array<std::size_t, kRows>, kRows> values{};
-    values[0][0] = 1;
-    for (std::size_t row = 1; row < values.size(); ++row) {
-      values[row][0] = 1;
-      for (std::size_t column = 1; column <= row; ++column) {
-        values[row][column] =
-            values[row - 1][column - 1] + values[row - 1][column];
-      }
-    }
-    return values;
-  }();
-  if (n < kSmall.size()) {
-    return k <= n ? kSmall[n][k] : 0;
-  }
-  ArrayRequire(n <= kMaxAllocation, ArrayErrorCode::kOverflow);
-  if (k > n) {
-    return 0;
-  }
-  k = std::min(k, n - k);
-  std::size_t result = 1;
-  for (std::size_t i = 1; i <= k; ++i) {
-    auto numerator = n - k + i, denominator = i;
-    const auto a = std::gcd(numerator, denominator);
-    numerator /= a;
-    denominator /= a;
-    const auto b = std::gcd(result, denominator);
-    result /= b;
-    denominator /= b;
-    ArrayRequire(denominator == 1, ArrayErrorCode::kOverflow);
-    result = ArrayMultiply(result, numerator);
-  }
-  return result;
+  return CombinationCount(n, k);
 }
 
 // General fermionic T_rank, not spatial RCC or PSA coordinates. Increasing
@@ -109,25 +77,16 @@ class WickExcitationLayout {
     for (std::size_t a = 0; a < at.size(); ++a) {
       ArrayRequire(at[a] < shape_[a], ArrayErrorCode::kBounds);
     }
-    std::array<std::size_t, 2> pair{};
-    int sign = 1;
-    for (std::size_t group = 0; group < 2; ++group) {
-      const auto begin = group * rank;
-      for (std::size_t a = 1; a < rank; ++a) {
-        for (auto b = a; b > 0 && at[begin + b] < at[begin + b - 1]; --b) {
-          std::swap(at[begin + b], at[begin + b - 1]);
-          sign = -sign;
-        }
-      }
-      for (std::size_t a = 0; a < rank; ++a) {
-        if (a && at[begin + a] == at[begin + a - 1]) {
-          return {0, 0};
-        }
-        pair[group] = ArraySizeAdd(pair[group],
-                                   WickCombinationCount(at[begin + a], a + 1));
-      }
+    const auto [row, bra] = AntisymmetricColexIndex(std::span(at).first(rank));
+    if (!bra) {
+      return {0, 0};
     }
-    return {ArraySizeAdd(ArrayMultiply(pair[0], packed_[1]), pair[1]), sign};
+    const auto [column, ket] =
+        AntisymmetricColexIndex(std::span(at).last(rank));
+    if (!ket) {
+      return {0, 0};
+    }
+    return {ArraySizeAdd(ArrayMultiply(row, packed_[1]), column), bra * ket};
   }
 
   // Explicit full output only: no hidden restore or numerical allocation.

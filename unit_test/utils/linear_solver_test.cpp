@@ -22,7 +22,12 @@ namespace autoqc {
 template <class T>
 void CheckLinearSolvers() {
   constexpr std::size_t kN = 8;
-  NDArraySpace<T> space(kN);
+  constexpr NDArraySpace<T> space(kN);
+  static_assert(PcgWorkspace(space).Vectors() == 6 &&
+                MinresWorkspace(space).Vectors() == 10);
+  constexpr LinearSolverOptions kOptions{};
+  static_assert(GmresWorkspace(space, kOptions).Vectors() ==
+                2 * kOptions.restart + 5);
   std::array<T, kN * kN> matrix{};
   std::array<T, kN> rhs{}, solution{}, truth{};
   for (std::size_t i = 0; i < kN; ++i) {
@@ -170,13 +175,14 @@ static void CheckGmresPeriodicResiduals() {
   std::array<T, kN * kN> matrix{};
   std::array<T, kN> rhs{}, solution{}, truth{};
   const auto scalar = [](double real, double imaginary) -> T {
-    if constexpr (std::same_as<T, double>)
+    if constexpr (std::same_as<T, double>) {
       return real;
-    else
+    } else {
       return {real, imaginary};
+    }
   };
   for (std::size_t i = 0; i < kN; ++i) {
-    truth[i] = scalar(std::cos(double(i + 1)), std::sin(double(i + 2)));
+    truth[i] = scalar(std::cos(as<double>(i + 1)), std::sin(as<double>(i + 2)));
     matrix[i * kN + i] = T(i + 1);
     if (i + 1 < kN) {
       matrix[i * kN + i + 1] = scalar(.4, .2);
@@ -186,8 +192,9 @@ static void CheckGmresPeriodicResiduals() {
   const auto action = [&](auto x, auto y) {
     for (std::size_t i = 0; i < kN; ++i) {
       T value{};
-      for (std::size_t j = 0; j < kN; ++j)
+      for (std::size_t j = 0; j < kN; ++j) {
         value += matrix[i * kN + j] * x.At({j});
+      }
       y.At({i}) = value;
     }
   };
@@ -214,8 +221,9 @@ static void CheckGmresPeriodicResiduals() {
   double residual = 0;
   for (std::size_t i = 0; i < kN; ++i) {
     T value = -rhs[i];
-    for (std::size_t j = 0; j < kN; ++j)
+    for (std::size_t j = 0; j < kN; ++j) {
       value += matrix[i * kN + j] * solution[j];
+    }
     residual = std::hypot(residual, std::abs(value));
     EXPECT_LT(std::abs(solution[i] - truth[i]), 1e-10);
   }
@@ -274,18 +282,20 @@ static void CheckGmresPeriodicResiduals() {
 
 TEST(LinearSolver, PeriodicResidualChecksPreserveArnoldiBasis) {
   using C = std::complex<double>;
-  constexpr auto n = 4099UZ;
-  const NDArraySpace<C> space(n);
-  auto data = AllocateSolverBuffer<C>(SystemAllocator(), 2 * n);
-  const NDArray<C, 1> x(data.Span().first(n), {n}), y(data.Span().last(n), {n});
-  FillInto(x, C{1, -2});
-  FillInto(y, C{4, 2});
-  space.Axpy(C{2, 1}, x.AsConst(), y);
-  EXPECT_EQ(y.At({n - 1}), (C{8, -1}));
-  space.Axpy(C{-1}, x.Conjugate(), y);
-  EXPECT_EQ(y.At({0}), (C{7, -3}));
-  space.Axpy(C{1}, y.AsConst(), y);
-  EXPECT_EQ(y.At({1}), (C{14, -6}));
+  for (const auto n : {127UZ, 128UZ, 924UZ, 4099UZ}) {
+    const NDArraySpace<C> space(n);
+    auto data = AllocateSolverBuffer<C>(SystemAllocator(), 2 * n);
+    const NDArray<C, 1> x(data.Span().first(n), {n}),
+        y(data.Span().last(n), {n});
+    FillInto(x, C{1, -2});
+    FillInto(y, C{4, 2});
+    space.Axpy(C{2, 1}, x.AsConst(), y);
+    EXPECT_EQ(y.At({n - 1}), (C{8, -1}));
+    space.Axpy(C{-1}, x.Conjugate(), y);
+    EXPECT_EQ(y.At({0}), (C{7, -3}));
+    space.Axpy(C{1}, y.AsConst(), y);
+    EXPECT_EQ(y.At({1}), (C{14, -6}));
+  }
   CheckGmresPeriodicResiduals<double>();
   CheckGmresPeriodicResiduals<std::complex<double>>();
 }

@@ -2,12 +2,16 @@
 #define AUTOQC_CI_PAIR_STORAGE_HPP
 
 #include "utils/cast.hpp"
+#include "utils/combinatorics.hpp"
+#include "utils/lapack.hpp"
+#include "utils/point_group.hpp"
 #include "utils/scratch.hpp"
 
 #if defined(AUTOQC_USE_HDF5)
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <span>
@@ -21,7 +25,6 @@
 #include "utils/ndarray.hpp"
 #include "utils/solver.hpp"
 #include "utils/storage.hpp"
-#include "utils/symmetry.hpp"
 
 namespace autoqc {
 
@@ -40,6 +43,7 @@ class CIPairScratch {
         file_(Open(session, id, modes, rows, io_bytes, limits, faults)),
         first_{pairs_, pairs_} {}
 
+  ~CIPairScratch() = default;
   CIPairScratch(const CIPairScratch&) = delete;
   CIPairScratch& operator=(const CIPairScratch&) = delete;
 
@@ -152,9 +156,10 @@ class CIPairScratch {
                           sizeof(CIPairBlockAddress) + sizeof(std::size_t)),
             ArraySizeAdd(ArrayMultiply(stage, sizeof(T)),
                          ArrayMultiply(width, sizeof(CINativePartner)))));
-    ArrayRequire(bytes <= std::min({capacity, owner_->AvailableBytes(),
-                                    file_.File().Context().MemoryLimit()}),
-                 ArrayErrorCode::kWorkspace);
+    ArrayRequire(
+        bytes <= std::min(capacity, owner_->AvailableBytes(
+                                        file_.File().Context().MemoryLimit())),
+        ArrayErrorCode::kWorkspace);
     if (external) {
       charge_admission_.emplace(owner_->ReserveExternalBytes(external));
     }
@@ -363,7 +368,7 @@ class CIPairScratch {
                       sizeof(T)),
         ArraySizeAdd(transfer.packed_bytes, transfer.converted_bytes));
     const auto available =
-        std::min(owner_->AvailableBytes(), session.Context().MemoryLimit());
+        owner_->AvailableBytes(session.Context().MemoryLimit());
     ArrayRequire(ArraySizeAdd(external, work) <= available,
                  ArrayErrorCode::kWorkspace);
     return owner_->ReserveExternalBytes(external);

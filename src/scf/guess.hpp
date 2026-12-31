@@ -70,7 +70,8 @@ inline Buffer<double> MakeSAPDensity(const Mole& molecule, GtoRequest request,
   const auto remaining = [&] {
     return limit - bytes - budget.Stats().live_bytes;
   };
-  const auto lapack = WhiteningWorkspace<double>(n);
+  const auto lapack =
+      WhiteningWorkspace<double>(n, true, Whitening::kCanonical);
   ArrayRequire(lapack.integer == 0, ArrayErrorCode::kBackend);
   TensorMemoryPlan<double, 8> plan;
   for (int i = 0; i < 5; ++i) {
@@ -385,7 +386,8 @@ inline Buffer<double> MakeHuckelDensity(
     }
     return output;
   }
-  const auto lapack = WhiteningWorkspace<double>(m);
+  const auto lapack =
+      WhiteningWorkspace<double>(m, true, Whitening::kCanonical);
   ArrayRequire(lapack.integer == 0, ArrayErrorCode::kBackend);
   TensorMemoryPlan<double, 10> plan;
   plan.Add(std::array{n, m});

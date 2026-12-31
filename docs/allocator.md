@@ -1,5 +1,9 @@
 # allocator.hpp
 
+`ExecutionContext::AllocateBuffer<T>` 默认值初始化。只有首个生产者覆盖全部可读元素时，
+才使用 `AllocateBuffer<T, BufferInitialization::kOverwrite>`。此模式启动对象生命周期，
+不保证初值。空任务、增量和回退路径必须先写入有效值，再读取或参与归约。
+
 `BudgetAllocator::ReserveBytes(bytes)` 返回不分配 backing 的可移动作用域预留；
 额度与普通分配、resize/remap 共用上限，析构或 `Reset()` 归还。失败不改变额度，
 通过 `MemoryResult` 报错。`AvailableBytes()` 已扣除受控分配和预留，
@@ -149,6 +153,11 @@ TensorMemoryPlan 的每-slot 对齐字段会改变对象布局；所有混用头
 重新编译，不能将旧头文件构建的对象与新对象跨 ABI 传递。
 
 ## SDK 默认资源
+
+`Allocator::AvailableBytes()` 查询当前可用的受控容量。没有提供该查询的后端返回
+`kMaxAllocation`。嵌套的 `BudgetAllocator` 取本层余量与下游余量的较小值。
+`mol.AvailableBytes(process_limit)` 还考虑本进程已经存活的其他对象。
+查询不预留容量，多个并发任务必须分别取得预算。分配器返回值仍需检查。
 
 `utils/resources.hpp` 为普通 Mole 用户管理进程内显式资源来源。`AcquireDefaultResources()`
 返回 intrusive lease；注册表不持有 owner，最后一个 lease 释放 backing。高级调用者仍可

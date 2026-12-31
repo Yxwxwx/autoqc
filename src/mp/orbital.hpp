@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -15,12 +16,25 @@
 #include <type_traits>
 #include <utility>
 
+#include "method.hpp"
+#include "mol/basis.hpp"
+#include "mol/gto_types.hpp"
+#include "mp/kernels.hpp"
 #include "mp/mp.hpp"
 #include "scf/soscf.hpp"
+#include "utils/allocator.hpp"
+#include "utils/blas.hpp"
 #include "utils/cast.hpp"
+#include "utils/combinatorics.hpp"
 #include "utils/linear_solver.hpp"
+#include "utils/memory_plan.hpp"
+#include "utils/ndarray.hpp"
 #include "utils/newton.hpp"
+#include "utils/parallel.hpp"
+#include "utils/solver.hpp"
 #include "utils/symmetry.hpp"
+#include "utils/threading.hpp"
+#include "wavefunction.hpp"
 #include "wick/oo.hpp"
 #include "wick/orbital.hpp"
 
@@ -827,7 +841,7 @@ class OOMPResult : public CorrelatedOrbitalResult<Reference, OOMPReport> {
   using T = Reference::Scalar;
   static constexpr std::size_t kPerturbationOrder = Work::kPerturbationOrder;
   std::span<const T> Corrections() const& {
-    ArrayRequire(this->report_.output_valid, ArrayErrorCode::kNumeric);
+    ArrayRequire(this->orbital_report.output_valid, ArrayErrorCode::kNumeric);
     return corrections_;
   }
   std::span<const T> Corrections() const&& = delete;
@@ -949,17 +963,11 @@ class OOMPMethod {
     const auto owner = scf.Molecule().ResourceOwner();
     ArrayRequire(static_cast<bool>(owner), ArrayErrorCode::kWorkspace);
     const auto allocator = scf.Molecule().GetAllocator();
-    const EinsumExecutionPolicy execution{
-        execution_.max_threads,
-        execution_.mode == ExecutionMode::kSerial ? EinsumThreading::kSerial
-        : execution_.mode == ExecutionMode::kInnerBlas ? EinsumThreading::kGemm
-                                                       : EinsumThreading::kAuto,
-        execution_.blas};
+    const auto execution = EinsumPolicyFor(execution_);
     using Physical = CorrelatedOrbitalWorkspace<Reference>;
-    constexpr auto sets = Physical::kCoefficientSets,
-                   channels = Physical::kFockChannels;
+    constexpr auto sets = Physical::kCoefficientSets;
     OOMPResult<Reference, Work> result(reference_);
-    auto& report = result.report_;
+    auto& report = result.orbital_report;
     report.functional = Work::kFunctional;
     report.perturbation_order = Work::kPerturbationOrder;
     report.frozen_core = frozen_core_;
@@ -971,67 +979,14 @@ class OOMPMethod {
             return AllocateSolverBuffer<T>(phase.GetAllocator(), n);
           };
           const auto base = physical.BaseCoefficients();
-          const auto rank = scf.Report().rank, rows = base[0].shape()[0];
+          const auto rows = base[0].shape()[0];
           std::array<std::optional<SCFOrbitalChart>, sets> charts;
           std::array<Buffer<T>, sets> cb;
           typename Physical::Adjoints cbars{};
           std::size_t chart_scratch_count = 0;
           for (std::size_t s = 0; s < sets; ++s) {
-            ArrayRequire(!base[s].IsConjugated() && base[s].IsNonOverlapping(),
-                         ArrayErrorCode::kLayout);
-            // Check only the metric, not a canonical Fock gauge (ROHF differs).
-            auto sc = allocate(ArrayMultiply(rows, rank));
-            auto gram = allocate(ArrayMultiply(rank, rank));
-            NDArray<T, 2> product(sc.Span(), {rows, rank}),
-                metric(gram.Span(), {rank, rank});
-            ArrayRequire(
-                MatmulWorkspace(scf.Overlap(), base[s], product) == 0 &&
-                    MatmulWorkspace(base[s].Adjoint(), product.AsConst(),
-                                    metric) == 0,
-                ArrayErrorCode::kWorkspace);
-            MatmulInto(execution, scf.Overlap(), base[s], product);
-            MatmulInto(execution, base[s].Adjoint(), product.AsConst(), metric);
-            for (std::size_t p = 0; p < rank; ++p) {
-              for (std::size_t q = 0; q < rank; ++q) {
-                ArrayRequire(
-                    SolverFinite(metric.At({p, q})) &&
-                        std::abs(metric.At({p, q}) - T(p == q)) <= 1e-8,
-                    ArrayErrorCode::kNumeric);
-              }
-            }
-            constexpr auto occupation_rows = sets == 2 ? 1 : channels;
-            auto occupations = AllocateSolverBuffer<double>(
-                phase.GetAllocator(), ArrayMultiply(occupation_rows, rank));
-            auto active =
-                AllocateSolverBuffer<std::uint8_t>(phase.GetAllocator(), rank);
-            std::fill(active.Span().begin(), active.Span().end(),
-                      std::uint8_t{1});
-            for (std::size_t h = 0; h < occupation_rows; ++h) {
-              const auto spin = sets == 2 ? s : h;
-              for (std::size_t p = 0; p < rank; ++p) {
-                const auto n = scf.Occupations(spin)[p];
-                occupations.Span()[h * rank + p] = n;
-                const auto o = method.Occupied()[spin];
-                if (n > 0 && std::find(o.begin(), o.end(), p) == o.end()) {
-                  active.Span()[p] = 0;
-                }
-              }
-            }
-            charts[s].emplace(NDArray<const double, 2>(occupations.Span(),
-                                                       {occupation_rows, rank}),
-                              phase.GetAllocator(), active.Span(),
-                              owner->AvailableBytes());
-            const auto count = charts[s]->Coordinates();
-            result.offsets_[s + 1] = ArraySizeAdd(result.offsets_[s], count);
-            report.coordinates[s] = count;
-            result.pairs_[s] =
-                AllocateSolverBuffer<SCFOrbitalChart::Pair>(allocator, count);
-            std::ranges::copy(charts[s]->Pairs(),
-                              result.pairs_[s].Span().begin());
-            result.coefficients_[s] =
-                AllocateSolverBuffer<T>(allocator, base[s].Storage().size());
-            std::ranges::copy(base[s].Storage(),
-                              result.coefficients_[s].Span().begin());
+            result.PrepareChart(s, charts[s], base[s], method.Occupied(),
+                                execution, phase.GetAllocator());
             cb[s] = allocate(base[s].Storage().size());
             cbars[s] = cb[s].Span();
             chart_scratch_count =
@@ -1039,16 +994,12 @@ class OOMPMethod {
                          charts[s]->RotateVjpWorkspaceElements(rows));
           }
           const auto count = method.AmplitudeElements(),
-                     coordinates = result.offsets_.back();
-          ArrayRequire(
-              initial_point.empty() || initial_point.size() == coordinates,
-              ArrayErrorCode::kShape);
-          result.amplitudes_ = AllocateSolverBuffer<T>(allocator, count);
-          result.lambda_ = AllocateSolverBuffer<T>(allocator, count);
-          result.point_ = AllocateSolverBuffer<T>(allocator, coordinates);
-          result.gradient_ = AllocateSolverBuffer<T>(allocator, coordinates);
-          auto q = result.amplitudes_.Span(), z = result.lambda_.Span(),
-               point = result.point_.Span(), gradient = result.gradient_.Span();
+                     coordinates = result.coordinate_offsets.back();
+          result.PrepareVariables(count, initial_point);
+          auto q = result.amplitude_buffer.Span(),
+               z = result.lambda_buffer.Span(),
+               point = result.point_buffer.Span(),
+               gradient = result.gradient_buffer.Span();
           std::fill(point.begin(), point.end(), T{});
           if (!initial_point.empty()) {
             std::ranges::copy(initial_point, point.begin());
@@ -1143,17 +1094,7 @@ class OOMPMethod {
           const auto evaluate = [&](std::span<const T> x) {
             ++report.evaluations;
             Evaluation value;
-            typename Physical::Coefficients c = base;
-            for (std::size_t s = 0; s < sets; ++s) {
-              const auto out = result.CoefficientView(s);
-              NDArray<T, 2> target(result.coefficients_[s].Span(), {rows, rank},
-                                   {out.strides()[0], out.strides()[1]},
-                                   out.Origin());
-              const auto xs =
-                  x.subspan(result.offsets_[s], report.coordinates[s]);
-              charts[s]->RotateInto(base[s], vector(xs), target);
-              c[s] = target.AsConst();
-            }
+            const auto c = result.Rotate(charts, base, x);
             physical.Update(c);
             method.Update();
             value.reference =
@@ -1243,19 +1184,8 @@ class OOMPMethod {
               zero(bar);
             }
             physical.VjpInto(c, fields.Span(), cbars, physical_scratch.Span());
-            zero(gradient);
-            for (std::size_t s = 0; s < sets; ++s) {
-              const auto cs = c[s];
-              const NDArray<const T, 2> bar(cbars[s], {rows, rank},
-                                            {cs.strides()[0], cs.strides()[1]},
-                                            cs.Origin());
-              const auto xs =
-                  x.subspan(result.offsets_[s], report.coordinates[s]);
-              charts[s]->RotateVjpInto(
-                  base[s], vector(xs), bar,
-                  gradient.subspan(result.offsets_[s], report.coordinates[s]),
-                  chart_scratch.Span());
-            }
+            result.RotationGradient(charts, base, x, cbars,
+                                    chart_scratch.Span());
             value.norm = outer.Norm(vector(gradient));
             if (!std::isfinite(value.norm)) {
               value.status = SolverStatus::kNonfinite;
@@ -1263,14 +1193,7 @@ class OOMPMethod {
             }
             return value;
           };
-          auto result_bytes = ArraySizeAdd(
-              ArraySizeAdd(result.amplitudes_.Bytes(), result.lambda_.Bytes()),
-              ArraySizeAdd(result.point_.Bytes(), result.gradient_.Bytes()));
-          for (std::size_t s = 0; s < sets; ++s) {
-            result_bytes = ArraySizeAdd(
-                result_bytes, ArraySizeAdd(result.coefficients_[s].Bytes(),
-                                           result.pairs_[s].Bytes()));
-          }
+          const auto result_bytes = result.OrbitalResultBytes();
           report.result_bytes = result_bytes;
           const auto n = scf.Molecule().NumAOs(scf.Frame().representation);
           report.resident_allocation_bytes = ArraySizeAdd(

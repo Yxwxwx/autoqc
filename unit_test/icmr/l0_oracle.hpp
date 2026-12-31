@@ -6,24 +6,46 @@
 #include <bit>
 #include <cmath>
 #include <complex>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
-#include <numeric>
+#include <cstdlib>
 #include <span>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
-#include "ic/effective.hpp"
 #include "ic/equations.hpp"
-#include "ic/metric.hpp"
 #include "ic/spaces.hpp"
 #include "utils/allocator.hpp"
 #include "utils/cast.hpp"
+#include "utils/combinatorics.hpp"
 #include "utils/lapack.hpp"
 #include "utils/ndarray.hpp"
+#include "wick/multireference.hpp"
+
+#ifdef AUTOQC_TEST_TMP_DIR
+#include <chrono>
+#include <filesystem>
+#include <string>
+
+#include "utils/parallel.hpp"
+#endif
 
 namespace autoqc {
+
+#ifdef AUTOQC_TEST_TMP_DIR
+// The MPS directory must be visible to every rank in this fixture.
+inline std::filesystem::path ICMRTestScratch(ExecutionContext& context,
+                                             const char* prefix) {
+  auto id = as<std::uint64_t>(
+      std::chrono::steady_clock::now().time_since_epoch().count());
+  context.Broadcast(std::span(&id, 1), 0);
+  const auto* path = std::getenv("AUTOQC_DMRG_TEST_SCRATCH");
+  return std::filesystem::path(path && *path ? path : AUTOQC_TEST_TMP_DIR) /
+         (prefix + std::to_string(id));
+}
+#endif
 
 // ============================================================================
 // Independent Explicit Slater-Determinant Hilbert-Space L0 Oracle
@@ -463,7 +485,7 @@ struct L0SpinorSystem {
                                   std::span<const T> ket) const {
     const auto n_i = dims.n_inactive;
     const auto n_a = dims.n_active;
-    const auto n_comb = WickCombinationCount(n_a, rank);
+    const auto n_comb = CombinationCount(n_a, rank);
     std::vector<T> out(n_comb * n_comb, T{});
     std::vector<std::vector<std::size_t>> combs(n_comb);
     // Enumerate in colex order: code = sum_j C(p_j, j+1).
@@ -472,7 +494,7 @@ struct L0SpinorSystem {
       if (pos == rank) {
         std::size_t code = 0;
         for (std::size_t j = 0; j < rank; ++j) {
-          code += WickCombinationCount(cur[j], j + 1);
+          code += CombinationCount(cur[j], j + 1);
         }
         combs[code] = cur;
         return;

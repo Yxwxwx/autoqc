@@ -6,6 +6,7 @@
 #include <bit>
 #include <cmath>
 #include <complex>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
@@ -14,11 +15,21 @@
 #include <tuple>
 #include <utility>
 
+#include "ao2mo/plan.hpp"
 #include "ao2mo/response.hpp"
+#include "ao2mo/storage.hpp"
 #include "mp/distributed.hpp"
 #include "mp/kernels.hpp"
+#include "mp/mp.hpp"
 #include "mp/response.hpp"
+#include "utils/allocator.hpp"
 #include "utils/ga.hpp"
+#include "utils/lapack.hpp"
+#include "utils/ndarray.hpp"
+#include "utils/parallel.hpp"
+#include "utils/scratch.hpp"
+#include "utils/threading.hpp"
+#include "wavefunction.hpp"
 
 namespace autoqc {
 
@@ -35,8 +46,8 @@ static void CheckMP2OwnerLayout(ExecutionContext& context,
   GlobalArrayMatchLayout(model, view);
 }
 
-static inline void MatchMP2OwnerEnergies(ExecutionContext& context,
-                                         std::span<const double> fields) {
+inline void MatchMP2OwnerEnergies(ExecutionContext& context,
+                                  std::span<const double> fields) {
   context.Validate([&] {
     for (const auto value : fields) {
       ArrayRequire(std::isfinite(value), ArrayErrorCode::kNumeric);
@@ -84,12 +95,15 @@ static void CheckMP2OwnerResponse(
                    ArrayErrorCode::kAliasing);
     };
     const auto check_read = [&](Bytes out) {
-      for (const auto a : primals)
+      for (const auto a : primals) {
         disjoint(out, bytes(a));
-      for (const auto a : read_arrays)
+      }
+      for (const auto a : read_arrays) {
         disjoint(out, bytes(a));
-      for (const auto v : read_buffers)
+      }
+      for (const auto v : read_buffers) {
         disjoint(out, v);
+      }
       for (const auto field : orbital_energies) {
         disjoint(out, std::as_bytes(field));
       }
@@ -97,16 +111,19 @@ static void CheckMP2OwnerResponse(
     };
     for (auto i = write_buffers.begin(); i != write_buffers.end(); ++i) {
       check_read(*i);
-      for (auto j = write_buffers.begin(); j != i; ++j)
+      for (auto j = write_buffers.begin(); j != i; ++j) {
         disjoint(*i, *j);
+      }
     }
     for (std::size_t i = 0; i < write; ++i) {
       const auto out = bytes(outputs[i]);
       check_read(out);
-      for (const auto b : write_buffers)
+      for (const auto b : write_buffers) {
         disjoint(out, b);
-      for (std::size_t j = 0; j < i; ++j)
+      }
+      for (std::size_t j = 0; j < i; ++j) {
         disjoint(out, bytes(outputs[j]));
+      }
     }
   });
   if (context.Size() > 1) {
@@ -114,10 +131,12 @@ static void CheckMP2OwnerResponse(
     ids[0] = rank;
     ids[1] = read;
     auto next = ids.begin() + 2;
-    for (const auto a : read_arrays)
+    for (const auto a : read_arrays) {
       *next++ = a.Descriptor().Identity();
-    for (const auto a : outputs)
+    }
+    for (const auto a : outputs) {
       *next++ = a.Descriptor().Identity();
+    }
     context.MatchWords(ids);
   }
 }
@@ -196,8 +215,7 @@ class RestrictedMP2DistributedResponse {
               {std::as_bytes(workspace)}, workspace);
     auto work = Bind(workspace);
     T energy{};
-    ForEachTile(work, [&](std::size_t id, std::size_t,
-                          const MP2KernelInputs<kResidual, T>& inputs) {
+    ForEachTile(work, [&](std::size_t id, std::size_t, const auto& inputs) {
       const auto tile = residual.WriteLocalTile(id);
       const auto r = Excitations(tile.View());
       RestrictedMP2OwnerResidualInto(inputs, r.AsDynamic());
@@ -229,8 +247,7 @@ class RestrictedMP2DistributedResponse {
     std::ranges::copy(occupied_direction, work.eo_aux.begin());
     std::ranges::copy(virtual_direction, work.ev_aux.begin());
     T energy{};
-    ForEachTile(work, [&](std::size_t id, std::size_t i,
-                          const MP2KernelInputs<kResidual, T>& inputs) {
+    ForEachTile(work, [&](std::size_t id, std::size_t i, const auto& inputs) {
       const auto dg = g_direction.LocalTile(id);
       const auto dt = t_direction.LocalTile(id);
       const std::array<std::span<const T>, 5> direction{
@@ -274,8 +291,7 @@ class RestrictedMP2DistributedResponse {
     auto work = Bind(workspace);
     std::ranges::fill(work.eo_aux, T{});
     std::ranges::fill(work.ev_aux, T{});
-    ForEachTile(work, [&](std::size_t id, std::size_t i,
-                          const MP2KernelInputs<kResidual, T>& inputs) {
+    ForEachTile(work, [&](std::size_t id, std::size_t i, const auto& inputs) {
       const auto g = integral_adjoint.WriteLocalTile(id);
       const auto t = amplitude_adjoint.WriteLocalTile(id);
       const auto r = residual_seed.LocalTile(id);
@@ -349,9 +365,8 @@ class RestrictedMP2DistributedResponse {
         const auto excitations = Excitations(t.View());
         const NDArray<const T, 1> owned(work.eo.subspan(i, 1), {1});
         action(id, i,
-               MP2KernelInputs<kResidual, T>{
-                   integrals.AsDynamic(), excitations.AsDynamic(),
-                   eo.AsDynamic(), ev.AsDynamic(), owned.AsDynamic()});
+               std::array{integrals.AsDynamic(), excitations.AsDynamic(),
+                          eo.AsDynamic(), ev.AsDynamic(), owned.AsDynamic()});
       }
     });
   }
@@ -627,10 +642,9 @@ class SpinMP2DistributedResponse {
                                 axis(work.energies[1]), axis(work.energies[2]),
                                 axis(work.energies[3])};
         action(id, i,
-               MP2KernelInputs<kR, T>{
-                   view.AsDynamic(), t.View().AsDynamic(),
-                   levels[0].AsDynamic(), levels[1].AsDynamic(),
-                   levels[2].AsDynamic(), levels[3].AsDynamic()});
+               std::array{view.AsDynamic(), t.View().AsDynamic(),
+                          levels[0].AsDynamic(), levels[1].AsDynamic(),
+                          levels[2].AsDynamic(), levels[3].AsDynamic()});
       }
     });
   }
@@ -883,15 +897,13 @@ RestrictedMP2Method<Reference>::RunCorrelationGradient(
   const auto prepare = [&] {
     context.Validate([&] {
       const auto owner = molecule.ResourceOwner();
-      const auto process = AcquireDefaultResources();
-      const auto used = process->Limit() - process->AvailableBytes();
-      const auto room =
-          context.MemoryLimit() - std::min(context.MemoryLimit(), used);
+
       const auto count = ArrayMultiply(n, rank);
       const auto bytes = ArraySizeAdd(ArrayMultiply(count, sizeof(T)),
                                       ArrayMultiply(rank, sizeof(double)));
-      ArrayRequire(owner && bytes <= std::min(owner->AvailableBytes(), room),
-                   ArrayErrorCode::kWorkspace);
+      ArrayRequire(
+          owner && bytes <= owner->AvailableBytes(context.MemoryLimit()),
+          ArrayErrorCode::kWorkspace);
       coefficients = GtoAllocate<T>(molecule.GetAllocator(), count);
       energies = GtoAllocate<double>(molecule.GetAllocator(), rank);
       std::ranges::fill(coefficients.Span(), T{});
@@ -1313,7 +1325,7 @@ SpinMP2Method<Reference>::RunCorrelationGradient(ExecutionContext& context,
   const auto& scf = reference_.SCF();
   const auto& molecule = scf.Molecule();
   const auto n = scf.Frame().dimension, rank = scf.Report().rank;
-  const auto process = AcquireDefaultResources();
+
   Buffer<T> coefficients;
   Buffer<double> energies;
   constexpr auto components = std::same_as<W, GhfWaveFunction> ? 2UZ : 1UZ;
@@ -1321,15 +1333,12 @@ SpinMP2Method<Reference>::RunCorrelationGradient(ExecutionContext& context,
   context.Validate([&] {
     reference_.Validate();
     const auto owner = molecule.ResourceOwner();
-    const auto used = process->Limit() - process->AvailableBytes();
-    const auto limit = context.MemoryLimit();
     const auto slice = ArrayMultiply(n, rank);
     const auto elements = ArrayMultiply(kChannels, slice);
     const auto levels = ArrayMultiply(kChannels, rank);
     const auto bytes = ArraySizeAdd(ArrayMultiply(elements, sizeof(T)),
                                     ArrayMultiply(levels, sizeof(double)));
-    ArrayRequire(owner && bytes <= std::min(owner->AvailableBytes(),
-                                            limit - std::min(limit, used)),
+    ArrayRequire(owner && bytes <= owner->AvailableBytes(context.MemoryLimit()),
                  ArrayErrorCode::kWorkspace);
     coefficients = GtoAllocate<T>(molecule.GetAllocator(), elements);
     energies = GtoAllocate<double>(molecule.GetAllocator(), levels);
@@ -1387,10 +1396,7 @@ SpinMP2Method<Reference>::RunCorrelationGradient(ExecutionContext& context,
       const auto bytes = ArraySizeAdd(
           ArrayMultiply(ArraySizeAdd(output_count, work_count), sizeof(T)),
           ArrayMultiply(columns, sizeof(std::size_t)));
-      const auto used = process->Limit() - process->AvailableBytes();
-      const auto limit = context.MemoryLimit();
-      ArrayRequire(bytes <= std::min(owner->AvailableBytes(),
-                                     limit - std::min(limit, used)),
+      ArrayRequire(bytes <= owner->AvailableBytes(context.MemoryLimit()),
                    ArrayErrorCode::kWorkspace);
       output = GtoAllocate<T>(allocator, output_count);
       work = GtoAllocate<T>(allocator, work_count);
@@ -1416,12 +1422,7 @@ SpinMP2Method<Reference>::RunCorrelationGradient(ExecutionContext& context,
     if (context.Size() > 1) {
       context.Sum(work.Span().first(2 * mo_square));
     }
-    const EinsumExecutionPolicy execution{
-        execution_.max_threads,
-        execution_.mode == ExecutionMode::kSerial ? EinsumThreading::kSerial
-        : execution_.mode == ExecutionMode::kInnerBlas ? EinsumThreading::kGemm
-                                                       : EinsumThreading::kAuto,
-        execution_.blas};
+    const auto execution = EinsumPolicyFor(execution_);
     context.Validate([&] {
       for (std::size_t spin = 0; spin < 2; ++spin) {
         const auto t = result.Singles(spin);

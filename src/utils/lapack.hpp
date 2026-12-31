@@ -171,7 +171,7 @@ int LapackSolve(int n, int nrhs, T* a, T* b, int* pivots) {
 #endif
 }
 
-inline bool LapackWorkLength(double value) {
+constexpr bool LapackWorkLength(double value) {
   return std::isfinite(value) && value >= 1 &&
          value <= std::numeric_limits<int>::max();
 }
@@ -270,8 +270,8 @@ int LapackTriangularSolve(int n, int nrhs, T* a, T* b, bool adjoint = false) {
 #endif
 }
 template <LapackScalar T>
-LapackWorkspaceSize LapackEighWorkspace(std::size_t n, bool optimal = true,
-                                        EighDriver driver = EighDriver::kQr) {
+constexpr LapackWorkspaceSize LapackEighWorkspace(
+    std::size_t n, bool optimal = true, EighDriver driver = EighDriver::kQr) {
   if (driver > EighDriver::kDivideConquer ||
       n > static_cast<std::size_t>(std::numeric_limits<int>::max()) / 3) {
     return {0, 0, 0, std::to_underlying(LapackError::kInvalidWorkspace)};
@@ -330,8 +330,8 @@ LapackWorkspaceSize LapackEighWorkspace(std::size_t n, bool optimal = true,
   return size;
 }
 template <LapackScalar T>
-LapackWorkspaceSize LapackSvdWorkspace(std::size_t m, std::size_t n,
-                                       bool optimal = true) {
+constexpr LapackWorkspaceSize LapackSvdWorkspace(std::size_t m, std::size_t n,
+                                                 bool optimal = true) {
   if (m > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
       n > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
     return {0, 0, 0, std::to_underlying(LapackError::kInvalidWorkspace)};

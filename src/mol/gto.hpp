@@ -23,8 +23,10 @@
 #include "utils/allocator.hpp"
 #include "utils/blas.hpp"
 #include "utils/cast.hpp"
+#include "utils/combinatorics.hpp"
 #include "utils/ndarray.hpp"
 #include "utils/parallel.hpp"
+#include "utils/resources.hpp"
 #include "utils/threading.hpp"
 
 #ifdef AUTOQC_USE_LIBCINT
@@ -1345,16 +1347,13 @@ inline void GtoEngine::ComputeBatch(
   Compute(current, first, outputs, write);
 }
 
-inline std::size_t GtoPair(std::size_t i, std::size_t j) {
-  if (i < j) {
-    std::swap(i, j);
-  }
-  return ArraySizeAdd(ArrayMultiply(i, ArraySizeAdd(i, 1)) / 2, j);
+constexpr std::size_t GtoPair(std::size_t i, std::size_t j) {
+  return PairIndex(std::max(i, j), std::min(i, j), PairKind::kSymmetric);
 }
 inline void GtoPlan::PrepareSchwarz(MoleView molecule, Allocator allocator,
                                     std::size_t execution_limit) {
   const auto shells = molecule.layout.shells.size();
-  const auto pairs = shells == 0 ? 0 : GtoPair(shells - 1, shells - 1) + 1;
+  const auto pairs = PairCount(shells, PairKind::kSymmetric);
   schwarz_ = GtoAllocate<double>(allocator, pairs);
   if (pairs == 0) {
     return;
@@ -1432,68 +1431,32 @@ inline GtoPlan::GtoPlan(GtoRequest request, MoleView molecule,
                         GtoSymmetry symmetry, Allocator allocator,
                         std::size_t execution_limit)
     : request_(request) {
-  Whole whole{{}, GtoRank(request.op), 0, symmetry, false};
-  ArrayRequire(symmetry <= GtoSymmetry::kS8 &&
-                   (symmetry == GtoSymmetry::kS1 ||
-                    (request.op == GtoOperator::kCoulomb &&
-                     request.representation != AoRepresentation::kSpinor)),
+  ArrayRequire(molecule.layout.shells.size() == molecule.layout.counts.shells,
                ArrayErrorCode::kLayout);
+  const auto whole = Describe(request, molecule.layout.counts, symmetry);
   const std::array inputs{molecule};
   const auto capability = QueryGto(request, inputs);
   ArrayRequire(capability.support == GtoSupport::kNative ||
                    capability.support == GtoSupport::kAdapted,
                ArrayErrorCode::kBackend);
-  const auto n =
-      molecule.layout.counts.nao[as<std::size_t>(request.representation)];
-  whole.rank = GtoRank(request.op);
-  std::fill_n(whole.shape.begin(), whole.rank, n);
-  if (symmetry != GtoSymmetry::kS1) {
-    const auto pairs = n == 0 ? 0 : GtoPair(n - 1, n - 1) + 1;
-    whole.rank = symmetry == GtoSymmetry::kS4 ? 2 : 1;
-    whole.shape[0] = symmetry == GtoSymmetry::kS4 ? pairs
-                     : pairs == 0                 ? 0
-                                  : GtoPair(pairs - 1, pairs - 1) + 1;
-    whole.shape[1] = pairs;
-  }
-  (void)ArrayMultiply(ArrayProduct(std::span(whole.shape).first(whole.rank)),
-                      request.representation == AoRepresentation::kSpinor
-                          ? sizeof(std::complex<double>)
-                          : sizeof(double));
   const auto shells = molecule.layout.shells.size();
-  const bool symmetric = request.op == GtoOperator::kCoulomb &&
-                         request.representation != AoRepresentation::kSpinor;
-  const auto pairs = shells == 0 ? 0 : GtoPair(shells - 1, shells - 1) + 1;
-  const auto count = GtoRank(request.op) == 2 ? ArrayMultiply(shells, shells)
-                     : symmetric
-                         ? pairs == 0 ? 0 : GtoPair(pairs - 1, pairs - 1) + 1
-                         : ArrayMultiply(ArrayMultiply(shells, shells),
-                                         ArrayMultiply(shells, shells));
-  whole.count = count;
-  whole.compact =
-      GtoRank(request.op) == 4 && (request.backend == GtoBackend::kMd ||
-                                   request.backend == GtoBackend::kLibcint);
-  auto tasks = GtoAllocate<GtoTask>(
-      allocator, whole.compact
-                     ? (symmetric ? pairs : ArrayMultiply(shells, shells))
-                     : count);
+  auto tasks = GtoAllocate<GtoTask>(allocator, whole.stored_blocks);
   std::size_t t = 0;
-  for (std::size_t i = 0; i < shells; ++i) {
-    for (std::size_t j = 0; j < shells; ++j) {
-      if (symmetric && i < j) {
-        continue;
-      }
+  const auto two = GtoRank(request.op) == 2;
+  for (auto i = 0UZ; i < shells; ++i) {
+    for (auto j = 0UZ; j < (whole.symmetric ? i + 1 : shells); ++j) {
       if (whole.compact) {
         tasks.Span()[t++] = GtoTask{
             {GtoShell{0, i}, GtoShell{0, j}, GtoShell{0, i}, GtoShell{0, j}}};
         continue;
       }
-      for (std::size_t k = 0; k < (GtoRank(request.op) == 2 ? 1 : shells);
-           ++k) {
-        for (std::size_t l = 0; l < (GtoRank(request.op) == 2 ? 1 : shells);
-             ++l) {
-          if (symmetric && (k < l || GtoPair(i, j) < GtoPair(k, l))) {
-            continue;
-          }
+      // For s8, (k,l) <= (i,j) lexicographically in the lower triangle.
+      const auto rows = two ? 1 : whole.symmetric ? i + 1 : shells;
+      for (auto k = 0UZ; k < rows; ++k) {
+        const auto cols = two               ? 1
+                          : whole.symmetric ? (k == i ? j : k) + 1
+                                            : shells;
+        for (auto l = 0UZ; l < cols; ++l) {
           tasks.Span()[t++] = GtoTask{
               {GtoShell{0, i}, GtoShell{0, j}, GtoShell{0, k}, GtoShell{0, l}}};
         }
@@ -1506,11 +1469,12 @@ inline GtoPlan::GtoPlan(GtoRequest request, MoleView molecule,
   }
   Prepare(inputs, tasks.Span(), allocator, execution_limit);
   if (!fit_ && whole.compact && request.backend == GtoBackend::kMd &&
-      symmetric) {
+      whole.symmetric) {
+    const auto pairs = whole.stored_blocks;
     for (const auto& block : blocks_.Span()) {
       external_.batch_payload_bytes =
           std::max(external_.batch_payload_bytes,
-                   ArrayMultiply(ArrayMultiply(std::min(std::size_t{64}, count),
+                   ArrayMultiply(ArrayMultiply(std::min(64UZ, whole.count),
                                                ArrayProduct(block.shape)),
                                  sizeof(double)));
     }
@@ -1545,9 +1509,10 @@ inline GtoPlan::GtoPlan(GtoRequest request, MoleView molecule,
                 });
       const auto end = [&](std::size_t begin) {
         const auto key = shape_key(pair_order_.Span()[begin]);
-        const auto width =
-            std::clamp(std::size_t{24} / ArrayMultiply(key[1], key[3]),
-                       std::size_t{1}, std::size_t{8});
+        const auto contractions = ArrayMultiply(key[1], key[3]);
+        ArrayRequire(contractions != 0, ArrayErrorCode::kLayout);
+        const auto width = std::clamp(std::size_t{24} / contractions,
+                                      std::size_t{1}, std::size_t{8});
         auto next = begin + 1;
         while (next < pairs && next - begin < width &&
                shape_key(pair_order_.Span()[next]) ==
@@ -1583,23 +1548,16 @@ inline GtoPlan::GtoPlan(GtoRequest request, MoleView molecule,
 
 inline std::span<const std::size_t> GtoPlan::Shape() const& {
   ArrayRequire(whole_.has_value(), ArrayErrorCode::kLayout);
-  return std::span(whole_->shape).first(whole_->rank);
+  return whole_->Shape();
 }
 inline GtoPlan::Block GtoPlan::Quartet(std::size_t index) const {
   if (request_.op != GtoOperator::kCoulomb ||
       request_.representation == AoRepresentation::kSpinor) {
     return Quartet(index / blocks_.Size(), index % blocks_.Size());
   }
-  std::size_t low = 0, high = blocks_.Size();
-  while (low + 1 < high) {
-    const auto mid = low + (high - low) / 2;
-    if (GtoPair(mid, 0) <= index) {
-      low = mid;
-    } else {
-      high = mid;
-    }
-  }
-  return Quartet(low, index - GtoPair(low, 0));
+  const auto [bra, ket] =
+      PairCoordinates(index, blocks_.Size(), PairKind::kSymmetric);
+  return Quartet(bra, ket);
 }
 inline GtoPlan::Block GtoPlan::Quartet(std::size_t bra,
                                        std::size_t ket_index) const {
@@ -1942,6 +1900,7 @@ inline void GtoPlan::Compute(MoleView molecule, NDArray<T> output,
                                         blocks_.Span()[bra.front()].shape[1]),
                           ArrayMultiply(blocks_.Span()[ket.front()].shape[0],
                                         blocks_.Span()[ket.front()].shape[1]));
+        ArrayRequire(elements != 0, ArrayErrorCode::kLayout);
         const auto cells = std::min(kBatchLimit, worker_elements / elements);
         ArrayRequire(cells != 0, ArrayErrorCode::kWorkspace);
         for (std::size_t begin = 0; begin < bra.size();) {
@@ -2004,25 +1963,19 @@ inline void GtoPlan::Into(MoleView molecule,
   Compute(molecule, output, allocator, context);
 }
 
-// Full kappa=0 basis change; caller owns output, transient shell scratch is
-// charged to allocator. No Hermitian/Kramers projection is involved.
-inline void GtoMolecularSpinorTransformInto(
-    MoleView molecule, NDArray<std::complex<double>, 2> output,
-    Allocator allocator) {
-  using C = std::complex<double>;
+// Stream kappa=0 shell blocks in AO order. Sparse consumers need no dense
+// molecular transformation matrix.
+template <class Emit>
+void ForEachSpinorCoefficient(MoleView molecule, Emit&& emit) {
   const auto spatial = molecule.layout.ao_loc[1],
              native = molecule.layout.ao_loc[2];
+  ArrayRequire(
+      spatial.size() == ArraySizeAdd(molecule.layout.shells.size(), 1) &&
+          native.size() == spatial.size() && spatial.front() == 0 &&
+          native.front() == 0,
+      ArrayErrorCode::kLayout);
   const auto n = spatial.back();
-  ArrayRequire(output.shape()[0] == ArrayMultiply(2, n) &&
-               output.shape()[1] == output.shape()[0]);
-  FillInto(output, C{});
-  std::size_t maximum = 0;
-  for (const auto& instance : molecule.layout.shells) {
-    const auto shell =
-        molecule.bases[instance.basis_slot].shells[instance.radial_shell];
-    maximum = std::max(maximum, SpinorAngularSize(shell.l));
-  }
-  auto angular = GtoAllocate<C>(allocator, ArrayMultiply(maximum, maximum));
+  ArrayRequire(native.back() == ArrayMultiply(2, n), ArrayErrorCode::kLayout);
   for (std::size_t s = 0; s < molecule.layout.shells.size(); ++s) {
     const auto instance = molecule.layout.shells[s];
     const auto shell =
@@ -2034,20 +1987,149 @@ inline void GtoMolecularSpinorTransformInto(
             native[s + 1] - native[s] == ArrayMultiply(shell.nctr, nt) &&
             spatial[s + 1] - spatial[s] == ArrayMultiply(shell.nctr, ns),
         ArrayErrorCode::kLayout);
-    const NDArray<C, 2> transform(angular.Span(), {nt, nt});
-    SphericalToSpinorInto(shell.l, transform);
-    for (std::size_t c = 0; c < shell.nctr; ++c) {
-      for (std::size_t spin = 0; spin < 2; ++spin) {
-        for (std::size_t a = 0; a < ns; ++a) {
-          for (std::size_t b = 0; b < nt; ++b) {
-            output.At(
-                {spin * n + spatial[s] + c * ns + a, native[s] + c * nt + b}) =
-                transform.At({spin * ns + a, b});
+    ForEachAngularSpinor(shell.l, 0, [&](auto row, auto column, auto value) {
+      const auto i = (row / ns) * n + spatial[s] + row % ns;
+      for (std::size_t c = 0; c < shell.nctr; ++c) {
+        emit(i + c * ns, native[s] + c * nt + column, value);
+      }
+    });
+  }
+}
+
+// U maps native spinors to real spherical harmonics times spin. There
+// are at most two real harmonics per spin and two kappa branches per |m|.
+class GtoSpinorTransform {
+  using C = std::complex<double>;
+  struct Row {
+    std::array<std::size_t, 4> index{};
+    std::array<C, 4> value{};
+    std::size_t count = 0;
+    void Add(std::size_t k, C z) {
+      ArrayRequire(count < index.size(), ArrayErrorCode::kLayout);
+      index[count] = k;
+      value[count++] = z;
+    }
+  };
+  std::vector<Row, ResourceAllocator<Row>> rows_;
+
+ public:
+  enum class Order : std::uint8_t { kSpinMajor, kInterleaved };
+  enum class Product : std::uint8_t {
+    kLeft,
+    kLeftAdjoint,
+    kRight,
+    kRightAdjoint
+  };
+
+  static constexpr std::size_t StorageBytes(std::size_t m) {
+    return ArrayMultiply(2 * sizeof(Row), m);
+  }
+  GtoSpinorTransform(MoleView mol, Allocator allocator,
+                     Order order = Order::kSpinMajor)
+      : rows_(ResourceAllocator<Row>(allocator)) {
+    const auto m = mol.layout.counts.nao[2], n = m / 2;
+    ArrayRequire(order <= Order::kInterleaved && m &&
+                     m == ArrayMultiply(2, mol.layout.counts.nao[1]),
+                 ArrayErrorCode::kLayout);
+    ArrayRequire(StorageBytes(m) <= allocator.AvailableBytes(),
+                 ArrayErrorCode::kWorkspace);
+    rows_.resize(2 * m);
+    ForEachSpinorCoefficient(mol, [&](auto i, auto j, C z) {
+      ArrayRequire(i < m && j < m, ArrayErrorCode::kLayout);
+      if (order == Order::kInterleaved) {
+        i = 2 * (i % n) + i / n;
+      }
+      rows_[i].Add(j, z);
+      rows_[m + j].Add(i, std::conj(z));
+    });
+  }
+  ~GtoSpinorTransform() = default;
+  GtoSpinorTransform(const GtoSpinorTransform&) = delete;
+  GtoSpinorTransform& operator=(const GtoSpinorTransform&) = delete;
+  auto Forward() const& {
+    return std::span(rows_).first(rows_.size() / 2);
+  }
+  auto Adjoint() const& {
+    return std::span(rows_).last(rows_.size() / 2);
+  }
+  auto Forward() const&& = delete;
+  auto Adjoint() const&& = delete;
+  // The right products gather columns of U from rows of its adjoint.
+  template <Product product = Product::kLeft,
+            GtoWrite write = GtoWrite::kAssign>
+  void ApplyInto(NDArray<const C, 2> input, NDArray<C, 2> output,
+                 int threads = 1) const {
+    static_assert(product <= Product::kRightAdjoint &&
+                  write <= GtoWrite::kAccumulate);
+    constexpr bool right =
+        product == Product::kRight || product == Product::kRightAdjoint;
+    const auto rows =
+        product == Product::kLeft || product == Product::kRightAdjoint
+            ? Forward()
+            : Adjoint();
+    ArrayRequire(std::ranges::equal(input.shape(), output.shape()) &&
+                     input.shape()[right ? 1 : 0] == rows.size(),
+                 ArrayErrorCode::kShape);
+    ArrayCheckOutput(output, input);
+    ArrayRequire((right || output.strides()[1] == 1) && !output.IsConjugated(),
+                 ArrayErrorCode::kLayout);
+    ArrayRequire(threads > 0, ArrayErrorCode::kThread);
+    if (!output.Size()) {
+      return;
+    }
+    const auto nr = output.shape()[0], nc = output.shape()[1];
+    const auto* data = input.data();
+    const auto read = [&](std::size_t i, std::size_t j) {
+      const auto value = data[as<std::ptrdiff_t>(i) * input.strides()[0] +
+                              as<std::ptrdiff_t>(j) * input.strides()[1]];
+      return input.IsConjugated() ? std::conj(value) : value;
+    };
+    ForEachWorker(output.Size() >= 16384 ? threads : 1, [&](int id, int team) {
+      const auto part = [&](int p) {
+        return PartitionOffset(nr, as<std::size_t>(team), as<std::size_t>(p));
+      };
+      for (auto i = part(id), last = part(id + 1); i < last; ++i) {
+        auto* out = output.data() + as<std::ptrdiff_t>(i) * output.strides()[0];
+        if constexpr (right) {
+          for (auto j = 0UZ; j < nc; ++j) {
+            const auto& r = rows[j];
+            C z{};
+            for (auto a = 0UZ; a < r.count; ++a) {
+              z += read(i, r.index[a]) * std::conj(r.value[a]);
+            }
+            auto& dest = out[as<std::ptrdiff_t>(j) * output.strides()[1]];
+            if constexpr (write == GtoWrite::kAccumulate) {
+              dest += z;
+            } else {
+              dest = z;
+            }
+          }
+        } else {
+          const auto& r = rows[i];
+          if constexpr (write == GtoWrite::kAssign) {
+            std::fill_n(out, nc, C{});
+          }
+          for (auto a = 0UZ; a < r.count; ++a) {
+            for (auto j = 0UZ; j < nc; ++j) {
+              out[j] += r.value[a] * read(r.index[a], j);
+            }
           }
         }
       }
-    }
+    });
   }
+};
+
+// No Hermitian/Kramers projection is involved.
+inline void GtoMolecularSpinorTransformInto(
+    MoleView molecule, NDArray<std::complex<double>, 2> output, Allocator) {
+  const auto spatial = molecule.layout.ao_loc[1];
+  ArrayRequire(!spatial.empty() &&
+               output.shape()[0] == ArrayMultiply(2, spatial.back()) &&
+               output.shape()[1] == output.shape()[0]);
+  FillInto(output, std::complex<double>{});
+  ForEachSpinorCoefficient(
+      molecule, [&](auto i, auto j, auto value) { output.At({i, j}) = value; });
 }
 
 // Preparation-time rectangular overlap, including different bases/geometry.
