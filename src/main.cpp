@@ -346,13 +346,26 @@ static void CopyProgram(const char* source, const std::pmr::string& output,
   }
 }
 
+static bool SourceNeedsDmrg(std::string_view text) {
+  for (const std::string_view token : std::initializer_list<std::string_view>{
+           "ci/dmrg", "ic/dmrg_reference", "ic/mps_integrals",
+           "nevpt2/mps_response", "nevpt2/uncontracted", "mrci/mps",
+           "block2.hpp", "AUTOQC_USE_BLOCK2", "DMRGSolver", "DMRGSCF",
+           "DMRGReference", "BigSite", "MpsNevpt2", "block2::"}) {
+    if (text.find(token) != std::string_view::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static int Cli(std::span<const char* const> arguments) {
   if (arguments.size() == 2 && std::string_view(arguments[1]) == "--help") {
     autoqc::msg::println<0>(
         "{}",
         "autoqc build|run file.cpp [-o program] [--memory 2GiB] [--threads 8]\n"
         "  [--cache-dir path] [--build-type Debug|Release|RelWithDebInfo]\n"
-        "  [--compiler path] [--jobs N] [-- program arguments]");
+        "  [--compiler path] [--jobs N] [--dmrg] [-- program arguments]");
     return 0;
   }
   if (arguments.size() < 3) {
@@ -372,6 +385,7 @@ static int Cli(std::span<const char* const> arguments) {
     build_type = "Release";
   }
   std::pmr::string jobs("1", &resource);
+  bool require_dmrg = false;
   CliArguments program_args(&resource);
   for (std::size_t i = 3; i < arguments.size(); ++i) {
     const std::string_view option(arguments[i]);
@@ -380,6 +394,10 @@ static int Cli(std::span<const char* const> arguments) {
         program_args.emplace_back(arguments[i]);
       }
       break;
+    }
+    if (option == "--dmrg") {
+      require_dmrg = true;
+      continue;
     }
     if (++i == arguments.size()) {
       Fail("missing option value", arguments[i - 1]);
@@ -417,6 +435,17 @@ static int Cli(std::span<const char* const> arguments) {
   if (output == source) {
     Fail("output must not overwrite source");
   }
+  bool auto_dmrg = false;
+  if (!require_dmrg) {
+    auto source_text = ReadBasisText(source.c_str(), budget.GetAllocator(),
+                                     std::size_t{16} * 1024 * 1024);
+    if (source_text) {
+      auto_dmrg = SourceNeedsDmrg(
+          {source_text.Value().Data(), source_text.Value().Size()});
+    }
+  }
+  const std::string_view dmrg_mode =
+      require_dmrg ? "required" : (auto_dmrg ? "auto" : "none");
   const auto directory = ExecutableDirectory(&resource);
   std::pmr::string config_path(directory, &resource);
   config_path += "autoqc-driver.conf";
@@ -459,9 +488,16 @@ static int Cli(std::span<const char* const> arguments) {
            Environment("AUTOQC_USE_PCH"),
            Environment("AUTOQC_USE_PRECOMPILED_SCF"),
            std::string_view(generator), Environment("CMAKE_GENERATOR_PLATFORM"),
-           Environment("CMAKE_GENERATOR_TOOLSET")}) {
+           Environment("CMAKE_GENERATOR_TOOLSET"), dmrg_mode}) {
     identity.Word(value.size());
     identity.Text(value);
+  }
+  if (require_dmrg || auto_dmrg) {
+    for (std::string_view value : std::initializer_list<std::string_view>{
+             Environment("CMAKE_PREFIX_PATH"), Environment("block2_DIR")}) {
+      identity.Word(value.size());
+      identity.Text(value);
+    }
   }
   struct stat compiler_stat{};
   if (stat(compiler.c_str(), &compiler_stat) != 0) {
@@ -517,13 +553,31 @@ static int Cli(std::span<const char* const> arguments) {
   content += ")\ntarget_link_libraries(program PRIVATE autoqc::sdk)\n";
   content +=
       "if(autoqc_WITH_NUMERICS)\n"
-      "  find_package(autoqc CONFIG REQUIRED COMPONENTS native gto)\n"
+      "  find_package(autoqc CONFIG REQUIRED COMPONENTS native gto PATHS ";
+  content += CmakeString(package, &resource);
+  content +=
+      " NO_DEFAULT_PATH)\n"
       "  target_link_libraries(program PRIVATE autoqc::native autoqc::gto)\n"
-      "endif()\n"
-      "if(autoqc_WITH_BLOCK2)\n"
-      "  find_package(autoqc CONFIG REQUIRED COMPONENTS dmrg)\n"
-      "  target_link_libraries(program PRIVATE autoqc::dmrg)\n"
-      "endif()\n"
+      "endif()\n";
+  if (require_dmrg) {
+    content += "find_package(autoqc CONFIG REQUIRED COMPONENTS dmrg PATHS ";
+    content += CmakeString(package, &resource);
+    content +=
+        " NO_DEFAULT_PATH)\n"
+        "target_link_libraries(program PRIVATE autoqc::dmrg)\n";
+  } else if (auto_dmrg) {
+    content +=
+        "if(autoqc_WITH_BLOCK2)\n"
+        "  find_package(autoqc CONFIG QUIET COMPONENTS dmrg PATHS ";
+    content += CmakeString(package, &resource);
+    content +=
+        " NO_DEFAULT_PATH)\n"
+        "  if(autoqc_dmrg_FOUND)\n"
+        "    target_link_libraries(program PRIVATE autoqc::dmrg)\n"
+        "  endif()\n"
+        "endif()\n";
+  }
+  content +=
       "autoqc_precompile_target(program)\n"
       "autoqc_prepare_wick_target(program)\n";
   for (const char* property :

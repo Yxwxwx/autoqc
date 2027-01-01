@@ -102,8 +102,33 @@ add_executable(molecular_symmetry_test mol/symmetry_test.cpp)
 target_link_libraries(molecular_symmetry_test PRIVATE autoqc::core GTest::gtest_main)
 autoqc_core_test(molecular_symmetry_test "mol;symmetry" 60)
 
-set(utils_tests allocator cast msg timer simd point_group ndarray memory_plan blas lapack parallel storage
-  scratch checkpoint ga orthogonalization linear_solver newton)
+add_executable(utils_core_test
+  utils/allocator_test.cpp
+  utils/cast_test.cpp
+  utils/msg_test.cpp
+  utils/timer_test.cpp
+  utils/simd_test.cpp
+  utils/memory_plan_test.cpp)
+target_link_libraries(utils_core_test PRIVATE autoqc::core GTest::gtest_main Threads::Threads)
+autoqc_core_test(utils_core_test "utils;core" 90)
+
+set(utils_linalg_sources
+  utils/blas_test.cpp
+  utils/lapack_test.cpp
+  utils/orthogonalization_test.cpp
+  utils/linear_solver_test.cpp
+  utils/newton_test.cpp)
+if(AUTOQC_ENABLE_NUMERICS)
+  list(APPEND utils_linalg_sources utils/eigensolver_test.cpp)
+  set(utils_linalg_component autoqc::native)
+else()
+  set(utils_linalg_component autoqc::core)
+endif()
+add_executable(utils_linalg_test ${utils_linalg_sources})
+target_link_libraries(utils_linalg_test PRIVATE ${utils_linalg_component} GTest::gtest_main Threads::Threads)
+autoqc_core_test(utils_linalg_test "utils;linalg" 120)
+
+set(utils_tests point_group ndarray parallel storage scratch checkpoint ga)
 if(AUTOQC_ENABLE_AUTODIFF)
   list(APPEND utils_tests autodiff)
 endif()
@@ -114,7 +139,7 @@ if(AUTOQC_ENABLE_MPI)
   list(APPEND utils_tests parallel_mpi ndarray_mpi)
 endif()
 if(AUTOQC_ENABLE_NUMERICS)
-  list(APPEND utils_tests eigensolver mixing)
+  list(APPEND utils_tests mixing)
 endif()
 set(custom_main_tests scratch checkpoint ga storage_integration
   parallel_mpi ndarray_mpi)
@@ -133,8 +158,8 @@ foreach(name IN LISTS utils_tests)
   endif()
   if(name STREQUAL "autodiff")
     set(test_component autoqc::autodiff)
-  elseif(name MATCHES "^(allocator|msg|timer|simd|point_group|memory_plan)$" OR
-     (NOT AUTOQC_ENABLE_NUMERICS AND name MATCHES "^(ndarray|blas|lapack|orthogonalization|linear_solver|newton)$"))
+  elseif(name STREQUAL "point_group" OR
+     (NOT AUTOQC_ENABLE_NUMERICS AND name STREQUAL "ndarray"))
     set(test_component autoqc::core)
   else()
     set(test_component autoqc::native)

@@ -46,10 +46,13 @@ function(autoqc_precompile_target target)
     target_link_libraries(${target} PRIVATE autoqc::precompiled)
     set(pch_name headers_scf)
   endif()
-  if(@AUTOQC_BUILD_PCH@ AND AUTOQC_USE_PCH AND EXISTS "${pch_dir}/${pch_name}.pch")
+  get_target_property(_autoqc_target_libs ${target} LINK_LIBRARIES)
+  if(@AUTOQC_BUILD_PCH@ AND AUTOQC_USE_PCH AND EXISTS "${pch_dir}/${pch_name}.pch" AND
+     NOT "autoqc::dmrg" IN_LIST _autoqc_target_libs)
     target_compile_options(${target} PRIVATE @autoqc_pch_validation@ -include-pch "${pch_dir}/${pch_name}.pch")
     message(STATUS "autoqc: reusing ${pch_name}.pch")
   endif()
+  unset(_autoqc_target_libs)
 endfunction()
 
 # Called only at installation, after the SDK headers and dependencies exist.

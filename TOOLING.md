@@ -24,7 +24,7 @@ Prefer CMake's actual build commands; never hard-code GCC include paths or
 site-specific compilers in `.clangd`.
 
 ```bash
-tools/dev-env.sh cmake --preset native-release
+cmake --preset native-release-local
 # Let clangd discover the MPI-disabled build from src/ and unit_test/.
 ln -sfn build/compile_commands.json compile_commands.json
 ```
@@ -40,14 +40,12 @@ the compiler's builtin headers in the real build commands. This prevents
 editor-only errors such as a missing `omp.h`, without suppressing diagnostics:
 
 ```bash
-tools/dev-env.sh bash -c '
-  resource_dir=$("$CXX" -print-resource-dir)
-  cmake --preset native-release "-DCMAKE_CXX_FLAGS=-resource-dir=$resource_dir"
-'
+resource_dir=$("$CXX" -print-resource-dir)
+cmake --preset native-release-local "-DCMAKE_CXX_FLAGS=-resource-dir=$resource_dir"
 ```
 
-This site profile uses Clang. Preserve any additional locally configured
-`CMAKE_CXX_FLAGS` when applying the command to a different build.
+Preserve any additional locally configured `CMAKE_CXX_FLAGS` when applying this
+command to a different build.
 
 If your AutoQC workflow compiles a standalone calculation input with GCC or
 Clang, generate the database from that **real** invocation, e.g.:

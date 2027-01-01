@@ -1,3 +1,7 @@
+// Four-component relativistic multi-reference pipeline on HBr:
+// Density-fitted Dirac-Coulomb DHF -> atomic AVAS(H 1s, Br 4p) ->
+// second-order WMK CASSCF -> relativistic spinor FIC-NEVPT2.
+
 #include <exception>
 
 #include "mcscf/mcscf.hpp"

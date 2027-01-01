@@ -938,7 +938,7 @@ if(AUTOQC_BUILD_SDK)
   list(APPEND autoqc_orbitals_headers src/orbitals/atomic.hpp src/orbitals/prepared.hpp)
 endif()
 install(FILES ${autoqc_orbitals_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/autoqc/orbitals)
-install(FILES docs/wick_qc.LICENSE docs/xsimd.LICENSE
+install(FILES LICENSE docs/wick_qc.LICENSE docs/xsimd.LICENSE
   DESTINATION ${CMAKE_INSTALL_DATADIR}/autoqc/licenses)
 # Keep the header-only dependency with the relocatable, offline SDK.
 install(DIRECTORY "${autoqc_xsimd_include_dir}/xsimd"

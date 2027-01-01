@@ -15,11 +15,11 @@
 - MPI 保留 1/2 rank 核心检查；节点内使用 OpenMP。可选依赖只在启用时测试。
 - CI 运行 FCI、CASCI 和可选的 native block2 DMRG 测试。相对论 SDK 示例可独立运行。
 
-在分配的计算节点上，先完成 `build/` 和 `build-mpi/` 的构建，再执行：
+完成 `build/` 和 `build-mpi/` 的构建后，执行：
 
 ```sh
-tools/dev-env.sh ctest --test-dir build -j 4 --output-on-failure
-tools/dev-env.sh ctest --test-dir build-mpi -j 4 --output-on-failure
+ctest --test-dir build -j 4 --output-on-failure
+ctest --test-dir build-mpi -j 4 --output-on-failure
 ```
 
 两条命令的累计墙钟时间须小于 300 秒；同时核对两套 `ctest -N` 的总条目数。
