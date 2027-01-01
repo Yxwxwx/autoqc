@@ -176,4 +176,4 @@ Explore the architecture overview, all 25 runnable examples, and detailed topic 
 
 ## License
 
-AutoQC is released under the [MIT License](LICENSE). Third-party components retain their respective licenses (installed under `share/autoqc/licenses/`).
+AutoQC is released under the [GNU Lesser General Public License v3.0 (LGPL-3.0)](LICENSE). Third-party components retain their respective licenses (installed under `share/autoqc/licenses/`).

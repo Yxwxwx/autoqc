@@ -176,4 +176,4 @@ cmake --install build
 
 ## 许可证
 
-AutoQC 基于 [MIT 许可证](../../LICENSE) 开源。第三方依赖保留其各自许可证（安装于 `share/autoqc/licenses/`）。
+AutoQC 基于 [GNU 宽通用公共许可证 v3.0（LGPL-3.0）](../../LICENSE) 开源。第三方依赖保留其各自许可证（安装于 `share/autoqc/licenses/`）。
